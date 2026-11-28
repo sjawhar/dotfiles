@@ -120,15 +120,13 @@ class BoundedTestCase(unittest.TestCase):
         input: str | bytes | None = None,
         text: bool = True,
         timeout: float = LAUNCH_TIMEOUT,
-        pass_fds: tuple[int, ...] = (),
-        stdin: int | None = None,
     ) -> subprocess.CompletedProcess:
         """ARGV with exactly the environment ENV (this process's when None), in a session and process group of its own
         and in a cgroup of its own whose task limit is self.task_limit and whose memory limit is self.memory_limit
-        (MEMORY_LIMIT unless a test sets it), with OOMPolicy=kill, stdin the descriptor STDIN, else /dev/null unless
-        INPUT is given. A command that outlives TIMEOUT fails the test after its whole cgroup and process group are
-        killed, descendants holding its pipes included. A command a signal ended fails the test as past the memory
-        limit when its cgroup recorded an OOM kill: on the host the scope's Result=oom-kill, in a box the shim's
+        (MEMORY_LIMIT unless a test sets it), with OOMPolicy=kill, stdin /dev/null unless INPUT is given. A command
+        that outlives TIMEOUT fails the test after its whole cgroup and process group are killed, descendants holding
+        its pipes included. A command a signal ended fails the test as past the memory limit when its cgroup recorded
+        an OOM kill: on the host the scope's Result=oom-kill, in a box the shim's
         BOX_OOM_REPORT line. Any signal, not only SIGKILL: on the host an OOM kill ends the command by the kernel's
         group kill (memory.oom.group, SIGKILL) or by the user manager's stop of the unit (OOMPolicy=kill, SIGTERM),
         whichever reaches it first. Under 8 parallel runs on sami-devbox on 2026-11-25 the SIGTERM came first in 6 of
@@ -159,12 +157,11 @@ class BoundedTestCase(unittest.TestCase):
         process = subprocess.Popen(
             command,
             cwd=cwd,
-            stdin=stdin if stdin is not None else subprocess.DEVNULL if input is None else subprocess.PIPE,
+            stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=text,
             start_new_session=True,
-            pass_fds=pass_fds,
         )
         try:
             stdout, stderr = process.communicate(input, timeout=timeout)

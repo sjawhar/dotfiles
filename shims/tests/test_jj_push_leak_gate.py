@@ -2652,6 +2652,117 @@ class JjPushLeakGateTest(unittest.TestCase):
         self.assertFalse((copy / "jj").exists(), "the wrapper did not delete the running jj")
         self.assert_refused(r, c)
 
+    def test_the_gate_refusal_names_a_plain_push_or_a_jj_push(self):
+        # shims/git tells the gate's hook whether jj ran the push. Here the hook cannot read git's update lines (its
+        # standard input is open only for writing), so it refuses, naming what it refused, before any check runs.
+        hook = SHIMS / "jj-push-hooks" / "pre-push"
+        self.as_person()
+        for extra, what in (({}, "push"), ({"GIT_SHIM_JJ_PUSH": "1"}, "jj push")):
+            with self.subTest(what=what):
+                read_end, write_end = os.pipe()
+                try:
+                    result = run_bounded([str(hook), "origin", ROCQ], self.repo,
+                                         self.env | {"GIT_SHIM_PUBLIC_CHECK": "0"} | extra, stdin=write_end)
+                finally:
+                    os.close(read_end)
+                    os.close(write_end)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(
+                    f"error: git shim: cannot read the updates git gave the pre-push hook, so this {what} to {ROCQ} is refused.",
+                    result.stderr,
+                )
+
+    def test_push_options_keep_their_values_after_verification_is_rebuilt(self):
+        # The gate runs a person's verified push again with --verify and its own hooks path (push_parse, PUSH_REBUILT):
+        # each option of the push keeps its value there, as git reads it.
+        self.as_person()
+        subprocess.run(["/usr/bin/git", "push", "-q", "--no-verify", "origin", f"{self.init}:refs/heads/bootstrap"],
+                       cwd=self.repo, env=self.env, check=True, capture_output=True)
+        sink = dict(ln.split("\t") for ln in Path(f"{self.sinks}.log").read_text(encoding="utf-8").splitlines())[ROCQ]
+        received = self.tmp / "received-push-option"
+        hook = Path(sink) / "hooks" / "pre-receive"
+        hook.write_text(f"#!/bin/sh\nprintf '%s' \"${{GIT_PUSH_OPTION_0-unset}}\" > '{received}'\n", encoding="utf-8")
+        hook.chmod(0o755)
+        subprocess.run(["/usr/bin/git", "--git-dir", sink, "config", "receive.advertisePushOptions", "true"], check=True)
+        clean = self.commit("push-option-clean.v", "(* clean *)", "Clean")
+        for label, options, expected in (
+            ("no-veri", ("--no-veri",), "unset"),
+            ("long", ("--push-opt", "marker"), "marker"),
+            ("short", ("-o", "--no-verify"), "--no-verify"),
+            ("attached", ("--push-option=--no-verify",), "--no-verify"),
+            ("no-no-verify", ("--no-no-verify",), "unset"),
+            ("no-force-with-lease", ("--no-force-with-lease",), "unset"),
+            ("end-of-options", ("--end-of-options",), "unset"),
+            ("short-attached", ("-ovalue",), "value"),
+            ("short-bundled-value", ("-oo",), "o"),
+            ("repo-beside-positional", ("--repo=origin",), "unset"),
+        ):
+            with self.subTest(option=label):
+                result = run_bounded(["git", "push", *options, "origin", f"{clean}:refs/heads/{label}"], self.repo, self.env)
+                self.assert_pushed(result, clean)
+                self.assertEqual(received.read_text(encoding="utf-8"), expected)
+
+    def test_push_agent_guarded_checkout_keeps_its_public_check_for_private_url(self):
+        clean = self.commit("private-direct-clean.v", "(* clean *)", "Clean")
+        invoked = self.tmp / "private-direct-public-check"
+        self.check.write_text(f"#!/bin/sh\n: > '{invoked}'\nexit 9\n", encoding="utf-8")
+        result = run_bounded(["git", "push", f"sink::{PRIVATE}", f"{clean}:refs/heads/private-direct"], self.repo, self.env)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(invoked.exists(), result.stderr)
+        self.assertNotIn(PRIVATE, self.received(clean), result.stderr)
+
+    def test_jj_push_refuses_a_tag_whose_ref_moves_after_the_plan(self):
+        # jj's plan names a tag's commit, but jj pushes the backing repository's tag ref: a ref that moves between the
+        # plan and the push would send an object the gate never read, so the gate refuses the push.
+        agent = self.env
+        self.as_person()
+        person = self.env
+        workspace = self.tmp / "noncolocated"
+        initialized = run_bounded(["jj", "git", "init", str(workspace)], self.repo, person)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        target_file = workspace / ".jj" / "repo" / "store" / "git_target"
+        target = (target_file.parent / target_file.read_text(encoding="utf-8").strip()).resolve()
+        self.assertTrue(target.is_dir(), target)
+
+        def git(*arguments: str) -> str:
+            result = run_bounded(["/usr/bin/git", f"--git-dir={target}", *arguments], workspace, person)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        git("config", "user.name", "T")
+        git("config", "user.email", "t@example.com")
+        git("remote", "add", "origin", ROCQ)
+        git("config", "remote.origin.vcs", "sink")
+        tree = git("mktree")
+        base = git("commit-tree", tree, "-m", "base")
+        planned = git("commit-tree", tree, "-p", base, "-m", "planned")
+        actual = git("commit-tree", tree, "-p", base, "-m", "actual")
+        tag = "v-plan"
+        git("update-ref", "refs/heads/main", planned)
+        git("tag", tag, planned)
+        imported = run_bounded(["jj", "git", "import"], workspace, person)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        changed = self.tmp / "tag-ref-moved"
+        mover = self.tmp / "tag-mover"
+        mover.mkdir()
+        (mover / "git").write_text(
+            "#!/bin/bash\n"
+            f"if [[ ! -e '{changed}' && \"$*\" == *'rev-parse --verify'* ]]; then\n"
+            f"    : > '{changed}'\n"
+            f"    /usr/bin/git --git-dir='{target}' update-ref refs/tags/{tag} {actual}\n"
+            "fi\n"
+            f"exec '{SHIMS / 'git'}' \"$@\"\n", encoding="utf-8")
+        (mover / "git").chmod(0o755)
+        for caller, environment in (("agent", agent), ("person", person)):
+            with self.subTest(caller=caller):
+                git("update-ref", f"refs/tags/{tag}", planned)
+                changed.unlink(missing_ok=True)
+                result = run_bounded(["jj", "--config", "git.executable-path=/usr/bin/git", "git", "push", "--tag", "glob:*"],
+                                     workspace, environment | {"PATH": f"{mover}{os.pathsep}{environment['PATH']}"})
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("cannot tell which object jj sends for a tag in the plan. Nothing was pushed.", result.stderr)
+                self.assertEqual((self.received(planned), self.received(actual)), ([], []))
+
 
 def _with_the_installed_check(test, reason: str):
     @needs_the_installed_check(reason)

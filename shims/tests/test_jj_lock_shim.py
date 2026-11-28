@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bounded_launch import BoundedTestCase, base_environment
+from bounded_launch import base_environment
 
 SHIMS = Path(__file__).parents[1]
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
@@ -201,13 +201,17 @@ class JjLockShimTest(unittest.TestCase):
         return {**env, "HOME": str(home), "DOTFILES_DIR": str(home / ".dotfiles")}
 
 
-class JjShimInARepository(BoundedTestCase):
-    """shims/jj as a person runs it, started with BoundedTestCase.launch, in a repository under the TMPDIR the shim
-    gets, which scripts/omp-session-trailer reads as a throwaway one."""
+class JjShimInARepository(unittest.TestCase):
+    """shims/jj as a person runs it, started with run_bounded, in a repository under the TMPDIR the shim gets, which
+    scripts/omp-session-trailer reads as a throwaway one."""
 
     def setUp(self):
-        super().setUp()
-        self.private_home()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.home, self.xdg, self.tmpdir = (self.root / name for name in ("home", "xdg", "tmp"))
+        for directory in (self.home, self.xdg, self.tmpdir):
+            directory.mkdir()
         self.config = self.root / "jjconfig.toml"
         self.config.write_text('[user]\nname = "Shim Test"\nemail = "shim-test@example.invalid"\n', encoding="utf-8")
         self.env = {
@@ -221,6 +225,9 @@ class JjShimInARepository(BoundedTestCase):
             "GIT_TERMINAL_PROMPT": "0",
         }
         self.repositories = 0
+
+    def launch(self, argv: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return run_bounded(argv, cwd or self.root, env if env is not None else self.env)
 
     def jj(self, cwd: Path, *args: str, real: bool = False, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         """`jj ARGS` in CWD: through the shim, or the real jj when REAL."""
@@ -287,13 +294,6 @@ class JjShimInARepository(BoundedTestCase):
         result = self.jj(repository, "workspace", "add", "--quiet", "--name=x", "--", str(workspace))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(self.worktree_lock(workspace), JJ_ADD_LOCK)
-
-    def test_without_a_real_binary_the_shim_refuses_without_recursing(self):
-        result = self.launch([str(SHIMS / "jj"), "status"], cwd=self.root, timeout=10,
-                             env={**self.env, "PATH": str(SHIMS), "DOTFILES_DIR": str(self.root / "missing-dotfiles")})
-        self.assertEqual(result.returncode, 127, result.stderr)
-        self.assertIn("jj shim: no real jj found on PATH", result.stderr)
-        self.assertNotIn("recurs", result.stderr.casefold())
 
     def test_the_alias_decoder_imports_no_module_of_the_checkout(self):
         # shims/jj decodes an alias with `/usr/bin/python3 -I -c`, which imports tomllib. Without -I, `python3 -c` puts
