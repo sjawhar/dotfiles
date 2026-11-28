@@ -1082,5 +1082,50 @@ class APodNoWorkerHoldsIsSaidToBeGone(unittest.TestCase):
         self.assert_says_gone(headline)
 
 
+class AWorkerThatCannotBeReadIsNotCalledEmpty(unittest.TestCase):
+    """A worker whose read fails is not a worker that holds no pod. kubectl answers NotFound when the worker holds no
+    pod of that name. Any other failure leaves the worker unread: a refused token, a context that the box's
+    ~/.kube/config lacks because gcloud-sdk.sh has not run again since it learned the worker, a timeout. Then the
+    watch may not say that no worker holds the pod, or that Kueue deleted it, which sends the owner to Cloud Logging
+    for a pod that may still run. It names the worker it could not read and kubectl's error, as job_where does for a
+    refused read (running-heavy-jobs, references/job-where.md: "A refused read prints the refusal: a grant is
+    missing, not the Job")."""
+
+    DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
+    CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"
+    ERRORS = ("error: You must be logged in to the server (Unauthorized)",
+              f"error: context was not found for specified context: {CENTRAL}")
+
+    def run_main(self, central_error: str) -> dict:
+        """main() on builds-ossv/p, with kubectl answering NotFound on dispatch and central_error on
+        theorem-us-central1, at the boundary where the watch runs kubectl."""
+        import contextlib
+        import io
+        import subprocess
+
+        def run(args, **kwargs):
+            if list(args[:1]) == ["kubectl"] and self.DISPATCH in args:
+                return subprocess.CompletedProcess(args, 1, "", 'Error from server (NotFound): pods "p" not found\n')
+            if list(args[:1]) == ["kubectl"] and self.CENTRAL in args:
+                return subprocess.CompletedProcess(args, 1, "", central_error + "\n")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        out = io.StringIO()
+        with patch.object(WATCH.subprocess, "run", side_effect=run), contextlib.redirect_stdout(out):
+            WATCH.main(["--pod", "builds-ossv/p", "--json"])
+        return json.loads(out.getvalue())
+
+    def test_an_unreadable_worker_is_named_and_the_pod_is_not_called_gone(self) -> None:
+        for error in self.ERRORS:
+            with self.subTest(error=error):
+                got = self.run_main(error)
+                text = json.dumps(got)
+                self.assertFalse(got["evidence"]["pod_found"])
+                self.assertNotIn("no worker holds", text)
+                self.assertNotIn("Kueue deletes the Job's copy", text)
+                self.assertIn("theorem-us-central1", got["message"])
+                self.assertIn(error, text)
+
+
 if __name__ == "__main__":
     unittest.main()
