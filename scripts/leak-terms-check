@@ -3867,10 +3867,7 @@ def gh_shlex_split(text: str) -> list[str]:
     takes no alias of such a key, and refuses a call through such an expansion. Its blanks are a space, a tab, a
     carriage return and a line feed; a `\\` keeps the next character in the word outside quotes, and drops itself
     before any character inside double quotes; single quotes keep every character; a `#` where a word would begin
-    starts a comment to the end of the line. Python's shlex keeps the `\\` inside double quotes before a character
-    other than `\\`, `"`, `$` or a backquote, and reads no comment, so it splits some keys and expansions otherwise than
-    gh does: until the review of 968e7dee (its finding 1) the check split an expansion with it, and
-    `--body "See <term-\\7>"` hid the term that gh sends."""
+    starts a comment to the end of the line."""
     words: list[str] = []
     value: list[str] = []
     state = "start"
@@ -4121,15 +4118,17 @@ def gh_aliases(path: Path) -> GhAliases:
 def gh_expand_alias(expansion: str, arguments: Sequence[str]) -> list[str] | None:
     """gh 2.106.0's expansion of an alias (`$1`… take the arguments, the rest follow), split as gh splits it
     (gh_shlex_split; pkg/cmd/root/alias.go expandAlias); None where a `$N` is left that the arguments do not fill, for
-    which gh refuses the call itself. ValueError where google/shlex cannot split it (gh_alias_command refuses the
-    call)."""
+    which gh refuses the call itself. gh tests for that `$N` with Go's regexp (`\\$\\d`, alias.go:91), whose `\\d` is
+    `[0-9]` alone, so for gh a `$` before another digit, such as U+0663, is no `$N`, and gh runs the alias: until the
+    review of be950b9c (its finding 1) the check tested with Python's `\\d`, which takes every Unicode digit, and let
+    such a call go unread. ValueError where google/shlex cannot split it (gh_alias_command refuses the call)."""
     extra: list[str] = []
     for number, argument in enumerate(arguments, start=1):
         if "$" not in expansion:
             extra.append(argument)
         else:
             expansion = expansion.replace(f"${number}", argument)
-    if re.search(r"\$\d", expansion):
+    if re.search(r"\$[0-9]", expansion):
         return None
     return [*gh_shlex_split(expansion), *extra]
 
@@ -4169,12 +4168,14 @@ def gh_unsplit(name: str, line: int, path: Path, error: ValueError, filled: bool
     """Why a call that runs the alias NAME, whose key is on LINE of config.yml at PATH, is refused where google/shlex
     cannot split the alias's expansion with the call's arguments in place of its `$N` (gh_expand_alias, gh_shlex_split)
     (ERROR, its message): the check reads a call through an alias as the command it expands to, so it cannot judge that
-    call; gh splits it the same way and returns that error itself (pkg/cmd/root/alias.go expandAlias), and the check
-    refuses the call before gh runs, naming the alias. gh_alias_command asks only then, and splits the expansion as
+    call, and refuses it before gh runs, naming the alias. gh_alias_command asks only then, and splits the expansion as
     config.yml holds it on its own to choose FILLED. For FILLED false that expansion cannot be split on its own, and the
-    refusal says to fix that line; gh 2.98.0 refuses to write, and does not run, an alias whose own expansion
-    google/shlex cannot split either. For FILLED true it splits on its own, and only the expansion with the call's
-    arguments cannot: the refusal says to change the arguments, and points at no line to fix."""
+    refusal says to fix that line: gh registers no alias whose own expansion google/shlex cannot split
+    (pkg/cmd/alias/shared/validations.go:42-45; with gh 2.106.0 on 2026-11-28, `u: 'issue zz "abc'` made `gh u` fail
+    with `unknown command "u" for "gh"`, where `u: 'issue zz abc'` ran `gh issue zz abc`), and gh 2.98.0 refused to
+    write one. For FILLED true it splits on its own, and only the expansion with the call's arguments cannot: gh splits
+    it the same way and returns that error itself (pkg/cmd/root/alias.go expandAlias), and the refusal says to change
+    the arguments, and points at no line to fix."""
     if filled:
         return (f"the call's arguments, put in place of the $N of gh's alias {name} (line {line} of {path}), make its "
                 f"expansion a text google/shlex cannot split ({error}), so the check cannot judge the call: change the "

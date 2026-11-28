@@ -2949,37 +2949,49 @@ class GhLeakTerms(unittest.TestCase):
             self.setUp_calls()
             self.assert_sent(self.run_gh(["note"], CLEAN.encode(), env), ["note"], CLEAN.encode())
         # gh refuses a call that leaves an alias's `$N` unfilled itself (`not enough arguments for alias`), so the check
-        # tests the `$N` before it splits the alias: with `z: "api -X GET zen --jq $1 # Sami's"`, `gh z` with no
-        # argument goes out to gh (measured 2026-11-21 with gh 2.98.0, which refused it, exit 1).
+        # tests the `$N` before it splits the alias, as gh does: with `z: api -X GET zen --jq $1 $2`, `gh z "it's"`
+        # fills `$1` with a text google/shlex cannot split, leaves `$2` unfilled and goes out to gh, which refused it
+        # (measured 2026-11-28 with gh 2.106.0: `not enough arguments for alias: api -X GET zen --jq it's $2`, exit 1).
+        # A check that split the expansion first would refuse the call as one it cannot split.
         env = self.gh_config("unsplit-unfilled", None, gh_config_yml(
-            "\n    co: pr checkout\n    z: \"api -X GET zen --jq $1 # Sami's\""))
-        with self.subTest(row="an unfilled $N", call="z"):
+            "\n    co: pr checkout\n    z: api -X GET zen --jq $1 $2"))
+        with self.subTest(row="an unfilled $N", call="z it's"):
             self.setUp_calls()
-            self.assert_sent(self.run_gh(["z"], env=env), ["z"])
+            self.assert_sent(self.run_gh(["z", "it's"], env=env), ["z", "it's"])
 
     def test_an_alias_expansion_is_split_as_gh_splits_it(self) -> None:
-        # gh splits an alias's expansion with google/shlex, which drops a `\` inside double quotes before any
-        # character (pkg/cmd/root/alias.go expandAlias), where Python's shlex keeps it: measured by the review of
-        # 968e7dee (its finding 1) with gh 2.106.0, the alias `u: issue "zz\q"` made `gh u` print `unknown command "zzq"
-        # for "gh issue"`. So `--body "See <term with a \ before its last letter>"` sends the term whole. The check
-        # splits the expansion the same way (gh_shlex_split) and refuses the call for the term; until that review it
-        # split it with Python's shlex, saw `\7`, and the call went out. Controls: the same alias without the `\` is
-        # refused for the term, and one with the `\` before a clean word goes out.
+        # gh splits an alias's expansion with google/shlex, which drops a `\` inside double quotes before any character
+        # (pkg/cmd/root/alias.go expandAlias), where Python's shlex keeps it: measured by the review of 968e7dee (its
+        # finding 1) with gh 2.106.0, the alias `u: issue "zz\q"` made `gh u` print `unknown command "zzq" for "gh
+        # issue"`. So `--body "See <term with a \ before its last character>"` sends the term whole. The check splits
+        # the expansion the same way (gh_shlex_split) and refuses the call for the term; until that review it split it
+        # with Python's shlex, saw `\7`, and the call went out. Controls: the same alias without the `\` is refused for
+        # the term, and one with the `\` inside a clean word goes out. gh tests for an unfilled `$N` with Go's regexp,
+        # whose `\d` is `[0-9]` alone: measured by the review of be950b9c (its finding 1) and again on 2026-11-28 with
+        # gh 2.106.0, `u: "issue $1 zz$\u0663"` made `gh u one` print `unknown command "one" for "gh issue"`, so gh ran
+        # the alias, where `$3` in its place gives `not enough arguments for alias`. So `--body "$1 $\u0663"`, called
+        # with the term, sends the term, and the check refuses the call (gh_expand_alias tests `\$[0-9]`); until that
+        # review it tested Python's `\d`, which takes U+0663, and the call went out. Control: the same alias with `$1`
+        # alone is refused for the term.
         term = CANARY.upper()
-        rows = (("a \\ before the term's last letter",
-                 f"pp: issue comment 1 -R {PUBLIC} --body \"See {term[:-1]}\\{term[-1]}\"", True),
-                ("control: no \\", f"pp: issue comment 1 -R {PUBLIC} --body \"See {term}\"", True),
+        rows = (("a \\ before the term's last character",
+                 f"pp: issue comment 1 -R {PUBLIC} --body \"See {term[:-1]}\\{term[-1]}\"", ["pp"], True),
+                ("control: no \\", f"pp: issue comment 1 -R {PUBLIC} --body \"See {term}\"", ["pp"], True),
                 ("control: a \\ in clean text", f"pp: issue comment 1 -R {PUBLIC} --body \"Reviewed at abc12\\3\"",
-                 False))
-        for number, (row, alias, refused) in enumerate(rows):
+                 ["pp"], False),
+                ("a $ before U+0663", f"pp: 'issue comment 1 -R {PUBLIC} --body \"$1 $\u0663\"'",
+                 ["pp", f"See {term} now"], True),
+                ("control: $1 alone", f"pp: 'issue comment 1 -R {PUBLIC} --body \"$1\"'", ["pp", f"See {term} now"],
+                 True))
+        for number, (row, alias, argv, refused) in enumerate(rows):
             env = self.gh_config(f"expansion-{number}", None, gh_config_yml(f"\n    co: pr checkout\n    {alias}\n"))
             with self.subTest(row=row):
                 self.setUp_calls()
-                result = self.run_gh(["pp"], env=env)
+                result = self.run_gh(argv, env=env)
                 if refused:
                     self.assert_refused(result, "--body", line=1)
                 else:
-                    self.assert_sent(result, ["pp"])
+                    self.assert_sent(result, argv)
 
     def test_an_argument_that_makes_an_alias_unsplittable_refuses_the_call_and_names_the_arguments(self) -> None:
         # gh puts a call's arguments in place of an alias's `$N` before it splits the alias with google/shlex, and so
