@@ -56,6 +56,7 @@ when you are away from the laptop.
 | 8776 | LocalForward | 127.0.0.1:8776 | Personal Dispatch (default omp profile) |
 | 9030 | LocalForward | 127.0.0.1:9030 | Personal Envoy listener |
 | 4223 | LocalForward | 127.0.0.1:4223 | Personal Envoy NATS |
+| 47820 | LocalForward | 127.0.0.1:47820 | Personal ctx server (`shims/ctx` in personal-context sessions, through `~/.local/share/ctx-personal/server-url`) |
 
 ## Oryx
 
