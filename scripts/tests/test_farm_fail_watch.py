@@ -998,21 +998,23 @@ class APodIsReadOnTheWorkerThatRunsIt(unittest.TestCase):
     CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"
 
     def run_main(self, argv: list[str], holder: str | None) -> tuple[list[str], dict]:
-        """main() with the pod in builds-ossv on holder alone; the contexts kubectl was asked, and the JSON."""
+        """main() with the pod in builds-ossv on holder alone, and kubectl answering NotFound on each other worker;
+        the contexts kubectl was asked, and the JSON."""
         import contextlib
         import io
+        import subprocess
         asked: list[str] = []
 
-        def commands(args: list[str], timeout: int = 90) -> str | None:
+        def run(args, **kwargs):
             if args[0] != "kubectl":
-                return None
+                return subprocess.CompletedProcess(args, 1, "", "")
             asked.append(args[2])
             if args[2] == holder and args[3:] == ["-n", "builds-ossv", "get", "pod", "p", "-o", "json"]:
-                return json.dumps(pod(name="p"))
-            return None
+                return subprocess.CompletedProcess(args, 0, json.dumps(pod(name="p")), "")
+            return subprocess.CompletedProcess(args, 1, "", 'Error from server (NotFound): pods "p" not found\n')
 
         out = io.StringIO()
-        with patch.object(WATCH, "run_text", side_effect=commands), contextlib.redirect_stdout(out):
+        with patch.object(WATCH.subprocess, "run", side_effect=run), contextlib.redirect_stdout(out):
             self.assertEqual(WATCH.main([*argv, "--pod", "builds-ossv/p", "--json"]), 0)
         return asked, json.loads(out.getvalue())
 
@@ -1125,6 +1127,39 @@ class AWorkerThatCannotBeReadIsNotCalledEmpty(unittest.TestCase):
                 self.assertNotIn("Kueue deletes the Job's copy", text)
                 self.assertIn("theorem-us-central1", got["message"])
                 self.assertIn(error, text)
+
+
+class AFarmRunsUnreadWorkerIsNamedInItsMissingEntry(unittest.TestCase):
+    """A farm run's failed pod is read on each build worker as --pod reads it. When kubectl answers NotFound on
+    dispatch and refuses the token on theorem-us-central1, the run's missing entry names theorem-us-central1 and
+    kubectl's error, and does not say that no worker holds the pod: the pod may still run there."""
+
+    DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
+    CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"
+    UNAUTHORIZED = "error: You must be logged in to the server (Unauthorized)"
+    POD = "ossv-farm-20261104t210028z-2d717d-kx45t-qw6vn"
+
+    def test_the_failed_pods_unread_worker_is_named_with_kubectls_error(self) -> None:
+        import subprocess
+        not_found = f'Error from server (NotFound): pods "{self.POD}" not found\n'
+
+        def run(args, **kwargs):
+            if list(args[:1]) == ["kubectl"] and self.DISPATCH in args:
+                return subprocess.CompletedProcess(args, 1, "", not_found)
+            if list(args[:1]) == ["kubectl"] and self.CENTRAL in args:
+                return subprocess.CompletedProcess(args, 1, "", self.UNAUTHORIZED + "\n")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        with patch.object(WATCH, "read_object", side_effect=[job_record(), result_record(2025984000, 21106288640)]), \
+                patch.object(WATCH.subprocess, "run", side_effect=run):
+            found, missing = WATCH.collect("farm/20261104t210028z-2d717d", list(WATCH.BUILD_WORKERS))
+        [entry] = [m for m in missing if m.startswith("the pod ")]
+        self.assertTrue(entry.startswith(f"the pod {self.POD}, which is not on dispatch (NotFound)"), entry)
+        self.assertIn(f"theorem-us-central1 ({self.UNAUTHORIZED})", entry)
+        self.assertIn("may still run on theorem-us-central1", entry)
+        self.assertNotIn("no worker holds", entry)
+        self.assertNotIn("Kueue deletes the Job's copy", entry)
+        self.assertEqual(found["workers_unread"], {"theorem-us-central1": self.UNAUTHORIZED})
 
 
 if __name__ == "__main__":
