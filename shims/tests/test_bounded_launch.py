@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""BoundedTestCase.launch (bounded_launch.py), made to fire: its timeout kills a command's whole cgroup and process
+group, its task limit stops the command's own forks and no other process's, and its memory limit's OOM kill, and a
+plain SIGKILL, each fail the test that ran the command, by name."""
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from bounded_launch import BOX_SCOPE_RUNNER, BoundedTestCase, scope_runner
+
+
+class BoundedLaunch(BoundedTestCase):
+    def test_harness_launch_kills_its_group_and_caps_tasks(self) -> None:
+        # The bound itself, made to fire: a child that outlives the timeout while it holds the output pipes, and a
+        # command that starts more tasks than its budget allows.
+        pid_file = self.root / "sleeper.pid"
+        # 10 s, not 2: the timeout must fire after the shell wrote the pid file. In a suite run with six workers at a
+        # load average near 600, the 2 s bound fired before the file was written (FileNotFoundError, 2026-11-21 11:05Z,
+        # INFRA-4943), and five runs of this test alone at a load near 460 passed.
+        with self.assertRaisesRegex(AssertionError, "process group were killed"):
+            self.launch(["/bin/sh", "-c", f"sleep 300 & echo $! > {shlex.quote(str(pid_file))}; wait"], timeout=10)
+        sleeper = Path(f"/proc/{int(pid_file.read_text(encoding='ascii'))}/stat")
+
+        def gone() -> bool:
+            # One read: a process reaped after an exists() check makes the read fail with ESRCH, which is gone too
+            # (ProcessLookupError in the 14:18Z suite run of 2026-11-17).
+            try:
+                return sleeper.read_text(encoding="ascii").rsplit(")", 1)[1].split()[0] == "Z"
+            except (ProcessLookupError, FileNotFoundError):
+                return True
+
+        for _ in range(100):
+            if gone():
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the timed-out command's background child survived the group kill")
+
+        self.task_limit = 50
+        spawner = (
+            "import subprocess\n"
+            "started = []\n"
+            "try:\n"
+            "    for _ in range(400):\n"
+            "        started.append(subprocess.Popen(['sleep', '30'], stdin=subprocess.DEVNULL,\n"
+            "                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))\n"
+            "except BlockingIOError:\n"
+            "    pass\n"
+            "finally:\n"
+            "    for process in started:\n"
+            "        process.kill()\n"
+            "        process.wait()\n"
+            "print(len(started))\n"
+        )
+        result = self.launch([sys.executable, "-c", spawner], timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(int(result.stdout), self.task_limit, "the task limit did not stop the forks")
+        self.assertGreater(int(result.stdout), 0, "the command could not fork at all")
+
+    def test_harness_launch_names_an_oom_kill_and_a_plain_sigkill(self) -> None:
+        # The memory bound made to fire: a child of the command that runs past the limit takes the whole command with
+        # it, the shell that would go on to write a file included, and the failure names the limit; a SIGKILL with no
+        # OOM kill behind it is named as only that (on the host -9; in a box 137, the same as an exit of 137), and an
+        # exit of 137 in a box too.
+        self.memory_limit = "64M"
+        after = self.root / "after"
+        eater = "x = bytearray()\nfor _ in range(400):\n    x += bytearray(1024 * 1024)\n"
+        with self.assertRaisesRegex(AssertionError, r"ran past MemoryMax=64M, and its cgroup's OOM policy killed the "
+                                                    r"whole command"):
+            self.launch(["/bin/sh", "-c", f"{shlex.quote(sys.executable)} -c {shlex.quote(eater)}; "
+                                          f"echo after > {shlex.quote(str(after))}"], timeout=60)
+        self.assertFalse(after.exists(), "the shell went on after its child's OOM kill")
+        plain = (r"(was killed by SIGKILL|exited 137 \(SIGKILL, or the command exited 137\)), and its cgroup recorded no "
+                 r"OOM kill")
+        with self.assertRaisesRegex(AssertionError, plain):
+            self.launch(["/bin/sh", "-c", "kill -KILL $$"], timeout=60)
+        if scope_runner() == BOX_SCOPE_RUNNER:
+            with self.assertRaisesRegex(AssertionError, plain):
+                self.launch(["/bin/sh", "-c", "exit 137"], timeout=60)
+        else:
+            self.assertEqual(self.launch(["/bin/sh", "-c", "exit 137"], timeout=60).returncode, 137)
+
+    def test_harness_task_limit_counts_only_the_commands_own_tasks(self) -> None:
+        # The failure the per-uid cap had: once a command runs, other processes of this uid start more tasks than the
+        # command's whole limit, and the command must still fork. Under RLIMIT_NPROC at the uid's tasks plus a margin,
+        # such forks failed with EAGAIN.
+        self.task_limit = 64
+        ready, go = self.root / "ready", self.root / "go"
+        child = (
+            "import pathlib, subprocess, sys, time\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            f"go = pathlib.Path({str(go)!r})\n"
+            "deadline = time.monotonic() + 60\n"
+            "while not go.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "started = []\n"
+            "try:\n"
+            "    for _ in range(32):\n"
+            "        started.append(subprocess.Popen(['sleep', '30']))\n"
+            "except OSError as error:\n"
+            "    print(error, file=sys.stderr)\n"
+            "finally:\n"
+            "    for process in started:\n"
+            "        process.kill()\n"
+            "        process.wait()\n"
+            "print(len(started))\n"
+        )
+        outcome: dict[str, subprocess.CompletedProcess] = {}
+        runner = threading.Thread(
+            target=lambda: outcome.setdefault("result", self.launch([sys.executable, "-c", child], timeout=90))
+        )
+        runner.start()
+        held: list[subprocess.Popen] = []
+        try:
+            deadline = time.monotonic() + 60
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), "the command never started")
+            for _ in range(3 * self.task_limit):
+                held.append(subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL))
+        finally:
+            go.touch()
+            runner.join(timeout=120)
+            for process in held:
+                process.kill()
+                process.wait()
+        self.assertEqual(len(held), 3 * self.task_limit)
+        self.assertIn("result", outcome, "the command did not finish")
+        result = outcome["result"]
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "32"), result.stderr)
+
+    def test_harness_task_limit_stops_a_fork_loop_and_leaves_the_box_forking(self) -> None:
+        # The protection the limit is for, made to fire: a command whose every copy forks again without end, as a shim
+        # that finds itself does, stays at its limit and dies whole at its timeout, while this process, outside its
+        # cgroup, starts more processes than that limit.
+        self.task_limit = 64
+        where = self.root / "cgroup"
+        loop = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(where)!r}).write_text(open('/proc/self/cgroup').read())\n"
+            "while True:\n"
+            "    try:\n"
+            "        os.fork()\n"
+            "    except OSError:\n"
+            "        time.sleep(0.01)\n"
+        )
+
+        def members(cgroup: str) -> list[str]:
+            """Every process whose cgroup is CGROUP, read from /proc. Read as bytes: any process's cgroup path may hold
+            any bytes, and this walks every process on the host."""
+            want = f"0::{cgroup}\n".encode()
+            found = []
+            for entry in os.scandir("/proc"):
+                if entry.name.isdigit():
+                    try:
+                        if want in Path(f"/proc/{entry.name}/cgroup").read_bytes():
+                            found.append(entry.name)
+                    except OSError:
+                        pass  # the process exited while /proc was read
+            return found
+
+        seen: dict[str, object] = {}
+
+        def watch() -> None:
+            deadline = time.monotonic() + 30
+            while not where.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            unified = [line for line in where.read_text(encoding="utf-8").splitlines() if line.startswith("0::")]
+            seen["cgroup"] = cgroup = unified[0].removeprefix("0::")
+            directory = Path("/sys/fs/cgroup" + cgroup)
+            while time.monotonic() < deadline:
+                if int((directory / "pids.current").read_text(encoding="ascii")) >= self.task_limit:
+                    break
+                time.sleep(0.05)
+            seen["max"] = (directory / "pids.max").read_text(encoding="ascii").strip()
+            seen["refused"] = int((directory / "pids.events").read_text(encoding="ascii").split()[1])
+            seen["members"] = len(members(cgroup))
+            outside = []
+            try:
+                for _ in range(2 * self.task_limit):
+                    outside.append(subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL))
+            finally:
+                seen["outside"] = len(outside)
+                for process in outside:
+                    process.kill()
+                    process.wait()
+            if (directory / "pids.peak").exists():
+                seen["peak"] = int((directory / "pids.peak").read_text(encoding="ascii"))
+
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        try:
+            with self.assertRaisesRegex(AssertionError, "cgroup and process group were killed"):
+                self.launch([sys.executable, "-c", loop], timeout=10)
+        finally:
+            watcher.join(timeout=60)
+        self.assertEqual(seen["max"], str(self.task_limit))
+        self.assertGreater(seen["refused"], 0, "no fork reached the limit")
+        self.assertGreater(seen["members"], 1, "the /proc scan saw no copy of the loop while it ran")
+        self.assertLessEqual(seen["members"], self.task_limit)
+        self.assertLessEqual(seen.get("peak", 0), self.task_limit)
+        self.assertEqual(seen["outside"], 2 * self.task_limit, "a process outside the loop's cgroup could not fork")
+        deadline = time.monotonic() + 10
+        while members(seen["cgroup"]) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(members(seen["cgroup"]), [], "a copy of the loop outlived the kill")
+
+
+if __name__ == "__main__":
+    unittest.main()

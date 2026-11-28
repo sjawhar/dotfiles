@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """shims/jj against the real jj, in scratch colocated repositories."""
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -8,7 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bounded_launch import BoundedTestCase, base_environment
+
 SHIMS = Path(__file__).parents[1]
+SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
+# The reason shims/jj gives git for the lock of each worktree `jj workspace add` makes, its issue key held as a pattern.
+JJ_ADD_LOCK = re.compile(r"^locked jj shim: locked on add \([A-Z]+-[0-9]+\)$", re.MULTILINE)
 
 
 def real_binary(name: str) -> Path:
@@ -193,6 +199,152 @@ class JjLockShimTest(unittest.TestCase):
         shim's lookup past PATH (shims/tests/test_shim_moved_home.py) has no pin to look up."""
         env = {name: value for name, value in self.env.items() if name not in ("MISE_GLOBAL_CONFIG_FILE", "XDG_CONFIG_HOME")}
         return {**env, "HOME": str(home), "DOTFILES_DIR": str(home / ".dotfiles")}
+
+
+class JjShimInARepository(BoundedTestCase):
+    """shims/jj as a person runs it, started with BoundedTestCase.launch, in a repository under the TMPDIR the shim
+    gets, which scripts/omp-session-trailer reads as a throwaway one."""
+
+    def setUp(self):
+        super().setUp()
+        self.private_home()
+        self.config = self.root / "jjconfig.toml"
+        self.config.write_text('[user]\nname = "Shim Test"\nemail = "shim-test@example.invalid"\n', encoding="utf-8")
+        self.env = {
+            **base_environment("JJ_EDITOR", "VISUAL", "EDITOR"),
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.xdg),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": os.pathsep.join([str(SHIMS), real_jj_dir(), os.environ["PATH"]]),
+            "JJ_CONFIG": str(self.config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        self.repositories = 0
+
+    def jj(self, cwd: Path, *args: str, real: bool = False, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        """`jj ARGS` in CWD: through the shim, or the real jj when REAL."""
+        return self.launch([str(real_jj()) if real else "jj", *args], cwd=cwd, env={**self.env, **(extra or {})})
+
+    def repository(self) -> Path:
+        self.repositories += 1
+        repository = self.tmpdir / f"repo-{self.repositories}"
+        repository.mkdir()
+        made = self.jj(repository, "git", "init")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        return repository
+
+    def description(self, repository: Path, revision: str = "@") -> str:
+        result = self.jj(repository, "--ignore-working-copy", "log", "-r", revision, "--no-graph", "-T", "description", real=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def worktree_lock(self, workspace: Path) -> str:
+        """The porcelain block git lists for the worktree of WORKSPACE."""
+        listed = self.launch(["/usr/bin/git", "-C", str(workspace), "worktree", "list", "--porcelain"], env=self.env)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        blocks = {block.splitlines()[0]: block for block in listed.stdout.strip().split("\n\n")}
+        name = f"worktree {os.path.realpath(workspace)}"
+        self.assertIn(name, blocks, listed.stdout)
+        return blocks[name]
+
+    def real_session_overlay(self) -> Path:
+        """The session's attribution overlay where omp/extensions/session-env.ts writes a real session's: under
+        ~/.cache, no temporary root, so its trailer stays out of a throwaway repository (scripts/omp-session-trailer)."""
+        cache = Path.home() / ".cache"
+        cache.mkdir(exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="jj-shim-overlay-", dir=cache))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        overlay = directory / f"omp-attribution-{SESSION}.toml"
+        overlay.write_text(f"[templates]\ncommit_trailers = '\"Omp-Session: {SESSION}\"'\n", encoding="utf-8")
+        return overlay
+
+    def test_jj_header_marker_is_first_in_the_first_512_bytes(self):
+        # The lookup of the real jj passes over a file with this marker in its first 512 bytes, a copy of this shim.
+        header = (SHIMS / "jj").read_bytes()[:512].decode("utf-8")
+        self.assertTrue(header.startswith("#!/bin/bash\n# jj-lock-shim:"))
+
+    def test_workspace_add_after_global_options_is_locked(self):
+        repository = self.repository()
+        workspace = self.root / "workspace"
+        result = self.jj(repository, "workspace", "--quiet", "add", str(workspace))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.worktree_lock(workspace), JJ_ADD_LOCK)
+
+    def test_workspace_add_with_an_attached_name_is_locked_and_its_help_runs(self):
+        repository = self.repository()
+        workspace = self.root / "named-workspace"
+        result = self.jj(repository, "workspace", "add", "--quiet", "--name=w2", str(workspace))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.worktree_lock(workspace), JJ_ADD_LOCK)
+        helped = self.jj(repository, "workspace", "add", "--help")
+        self.assertEqual(helped.returncode, 0, helped.stderr)
+        self.assertIn("Usage:", helped.stdout)
+
+    def test_workspace_add_with_a_destination_after_double_dash_is_locked(self):
+        repository = self.repository()
+        workspace = self.root / "dashed-workspace"
+        result = self.jj(repository, "workspace", "add", "--quiet", "--name=x", "--", str(workspace))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.worktree_lock(workspace), JJ_ADD_LOCK)
+
+    def test_without_a_real_binary_the_shim_refuses_without_recursing(self):
+        result = self.launch([str(SHIMS / "jj"), "status"], cwd=self.root, timeout=10,
+                             env={**self.env, "PATH": str(SHIMS), "DOTFILES_DIR": str(self.root / "missing-dotfiles")})
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertIn("jj shim: no real jj found on PATH", result.stderr)
+        self.assertNotIn("recurs", result.stderr.casefold())
+
+    def test_the_alias_decoder_imports_no_module_of_the_checkout(self):
+        # shims/jj decodes an alias with `/usr/bin/python3 -I -c`, which imports tomllib. Without -I, `python3 -c` puts
+        # the working directory first on sys.path, so a checkout's tomllib.py would run inside the shim. In a checkout
+        # that holds one, which writes a marker when imported, an alias call runs and writes none, while the same
+        # interpreter without -I imports it there (the control).
+        repository = self.repository()
+        marker = self.root / "tomllib-imported"
+        (repository / "tomllib.py").write_text(
+            f"import pathlib\npathlib.Path({str(marker)!r}).write_text('imported')\n", encoding="utf-8")
+        configured = self.jj(repository, "config", "set", "--repo", "aliases.shown",
+                             '["log", "-r", "@", "--no-graph", "-T", "commit_id"]', real=True)
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        result = self.jj(repository, "shown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists(), "the alias decoder imported the checkout's tomllib.py")
+        control = self.launch(["/usr/bin/python3", "-c", "import tomllib"], cwd=repository, env=self.env)
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertTrue(marker.exists(), "python3 -c did not import the checkout's tomllib.py, so the row shows nothing")
+
+    def test_an_attached_repository_option_decides_the_trailer(self):
+        # `-R=<repository>` names the throwaway repository the trailer decision is about; read as no repository, the
+        # call would keep the session's trailer, since the directory it runs in holds none.
+        overlay = self.real_session_overlay()
+        repository = self.repository()
+        result = self.jj(self.root, f"-R={repository}", "describe", "-m", "clean",
+                         extra={"JJ_CONFIG": f"{self.config}{os.pathsep}{overlay}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.description(repository), "clean\n")
+
+    def test_an_empty_description_under_a_session_overlay_runs_quietly(self):
+        # In a throwaway repository the shim runs jj with the trailer template empty: that configuration is jj's to
+        # read, and with --quiet an empty description is set with nothing said.
+        overlay = self.real_session_overlay()
+        repository = self.repository()
+        result = self.jj(repository, "--quiet", "describe", "-m", "",
+                         extra={"JJ_CONFIG": f"{self.config}{os.pathsep}{overlay}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_a_repository_named_after_the_command_decides_the_trailer(self):
+        # A writing command (`jj squash`) names its repository after the command: the trailer decision is that
+        # repository's, not the current directory's.
+        overlay = self.real_session_overlay()
+        repository = self.repository()
+        made = self.jj(repository, "commit", "-m", "base")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        result = self.jj(self.root, "squash", "-R", str(repository), "-m", "clean",
+                         extra={"JJ_CONFIG": f"{self.config}{os.pathsep}{overlay}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.description(repository, "@-"), "clean\n")
 
 
 if __name__ == "__main__":
