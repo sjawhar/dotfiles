@@ -32,8 +32,6 @@ import unittest.mock
 from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(DOTFILES / "shims" / "tests"))
-from leak_terms_fixture import fixture_environment  # noqa: E402 - found through the path above
 
 SCRIPT = DOTFILES / "scripts" / "dotfiles-follow"
 LOADER = importlib.machinery.SourceFileLoader("dotfiles_follow", str(SCRIPT))
@@ -140,7 +138,6 @@ class Harness(unittest.TestCase):
             for key, value in os.environ.items()
             if not key.startswith(("GIT_", "ENVOY", "MISE_", "DOTFILES_", "XDG_CONFIG", "XDG_STATE"))
         }
-        env.update(fixture_environment())
         env.update(
             HOME=str(self.home),
             PATH=f"{fakebin}:{os.environ['PATH']}",
@@ -1819,7 +1816,7 @@ class KnivesRegistry(RegistryCopy, Harness):
         return [call.args[0] for call in logged.call_args_list]
 
     def test_a_checkout_that_is_not_home_dotfiles_writes_no_copy(self) -> None:
-        # The copy is what scripts/leak-terms-check reads, so only ~/.dotfiles writes it: git mode
+        # The copy is the machine's knives configuration, so only ~/.dotfiles writes it: git mode
         # follows any --repo, and DOTFILES_DIR names the default one. A run in another clone at its
         # main writes no copy when there is none yet, leaves the one ~/.dotfiles wrote as it was,
         # named by --repo or by DOTFILES_DIR, and writes none in a HOME with no ~/.dotfiles. Each

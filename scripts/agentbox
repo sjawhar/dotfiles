@@ -8215,9 +8215,8 @@ move_to_fg() {
 
 # The first git on PATH that is not shims/git (its header names git-worktree-shim), as shims/git's
 # own real_git finds it; else plain `git`. A move pushes a tree's commits to the same tree on another
-# box over ssh (`<user>@<host>:<path>`), never to GitHub, so the shims' public-push leak-term check
-# does not apply; through the shim the ssh URL reads as of unknown visibility and the push would be
-# scanned and could be refused. The push already runs with --no-verify, so no leak check ran before.
+# box over ssh (`<user>@<host>:<path>`), never to GitHub, so none of the shims' push checks applies
+# to it. The push already runs with --no-verify, so no leak check ran before.
 move_real_git() {
     local IFS=':' dir candidate header
     for dir in $PATH; do

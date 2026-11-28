@@ -11,7 +11,6 @@ from pathlib import Path
 SHIMS = Path(__file__).parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
-from leak_terms_fixture import leak_check_environment  # noqa: E402
 AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
                  "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
@@ -69,12 +68,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         for cmd in (["git", "init", "-q"], ["git", "commit", "-q", "--allow-empty", "-m", "init"]):
             subprocess.run(cmd, cwd=path, env=self.plain, check=True, capture_output=True)
         return path
-
-    def add_remote(self) -> None:
-        """Give self.repo a remote, so it is no throwaway repository (scripts/throwaway-repository.sh), whose commit
-        the shim runs without the leak-term hooks."""
-        subprocess.run(["/usr/bin/git", "remote", "add", "origin", "https://example.invalid/shim-test.git"], cwd=self.repo,
-                       env=self.plain, check=True, capture_output=True)
 
     def use_shared_store(self) -> None:
         """Point self.tmp and self.repo under ~/src, where a prune must stay refused."""
@@ -154,8 +147,7 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertIn(str(path), self.registrations())
 
     def test_an_agents_commit_over_ssh_names_the_ssh_rule(self):
-        # `git commit` takes the leak-term hooks ahead of the other agent-session rules; the notice still comes first.
-        self.add_remote()
+        # The notice comes before the agent-session rules of a commit.
         result = run_without_tty(["git", "commit", "-q", "--allow-empty", "-m", "over ssh"], cwd=self.repo,
                                  env={**self.plain, "SSH_CONNECTION": SSH_CONNECTION})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -392,32 +384,6 @@ class GitWorktreeShimTest(unittest.TestCase):
                     # the shim it leads back until it does, and then past it.
                     self.assertEqual(runs.read_text().splitlines(), ["run", "run"])
 
-    def test_a_commit_through_a_git_that_execs_the_shim_by_its_path_is_still_scanned(self):
-        # The shim hands the commit to the fake with `-c core.hooksPath=<its git-hooks>`. A second pass
-        # over the call the fake hands back took that for the caller's own hooks path, and the commit
-        # went in without the leak-term scan. The scan runs once: in the hooks of the one real git.
-        fake = self.tmp / "fake"
-        fake.mkdir()
-        (fake / "git").write_text(f"#!/bin/sh\nexec '{SHIMS / 'git'}' \"$@\"\n")
-        (fake / "git").chmod(0o755)
-        self.add_remote()
-        (self.repo / "leak.txt").write_text("zorbleplex\n")
-        subprocess.run(["/usr/bin/git", "add", "leak.txt"], cwd=self.repo, env=self.plain, check=True)
-        head = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout
-        for who, env in (("a person", self.plain), ("an agent", self.agent)):
-            with self.subTest(who=who):
-                subprocess.run(["/usr/bin/git", "reset", "-q", "--soft", head.strip()], cwd=self.repo, env=self.plain, check=True)
-                try:
-                    result = subprocess.run([str(fake / "git"), "commit", "-q", "-m", "a commit with a term"], cwd=self.repo,
-                                            env={**env, **leak_check_environment(str(fake))}, capture_output=True, text=True,
-                                            check=False, timeout=60)
-                except subprocess.TimeoutExpired:
-                    self.fail("the shim chose the git that handed the call back and the two exec'd each other until the timeout")
-                self.assertNotEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr.count('leak terms: leak.txt:1: "zorbleplex" (the global list)'), 1, result.stderr)
-                self.assertEqual(subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
-                                                check=True).stdout, head)
-
     def test_a_git_that_runs_the_shim_as_a_child_is_stopped_by_the_hop_count(self):
         # A fake that runs the git it found as a child, not with exec, comes back to the shim in a new pid
         # each time, so the skip of a git named in that pid never sees it: the chain grew one process deep
@@ -438,39 +404,31 @@ class GitWorktreeShimTest(unittest.TestCase):
                 self.assertIn("git shim: refusing: this chain of processes already ran this shim 8 times", result.stderr)
                 self.assertEqual(len(runs.read_text().splitlines()), 9, result.stderr)
 
-    def test_a_marker_the_caller_sets_skips_no_commit_check(self):
-        # DOTFILES_GIT_SHIM changes only which git the shim hands a call to, never which checks run: a commit
-        # that names the caller's own pid (the pid the shim runs in, by exec), or a hop count one below the
-        # limit, is scanned like any other; at the limit the shim refuses with the hop count's named error,
-        # and commits nothing.
-        self.add_remote()
-        env_path = leak_check_environment(os.pathsep.join([str(SHIMS), "/usr/bin", "/bin"]))
+    def test_a_marker_the_caller_sets_changes_no_commit(self):
+        # DOTFILES_GIT_SHIM changes only which git the shim hands a call to: a commit that names the caller's own
+        # pid (the pid the shim runs in, by exec), or a hop count one below the limit, is made as any other; at the
+        # limit the shim refuses with the hop count's named error, and commits nothing.
         head = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout
         rows = (("its own pid", '$$ 0 /nonexistent/git'), ("a hop count one below the limit", "1 7 /usr/bin/git"),
                 ("a hop count at the limit", "1 8 /usr/bin/git"))
         for who, env in (("a person", self.plain), ("an agent", self.agent)):
             for name, marker in rows:
-                for content in ("zorbleplex", "clean"):
-                    with self.subTest(who=who, marker=name, content=content):
-                        subprocess.run(["/usr/bin/git", "reset", "-q", "--hard", head.strip()], cwd=self.repo, env=self.plain, check=True)
-                        (self.repo / "staged.txt").write_text(f"{content}\n")
-                        subprocess.run(["/usr/bin/git", "add", "staged.txt"], cwd=self.repo, env=self.plain, check=True)
-                        result = subprocess.run(["/bin/bash", "-c", f'DOTFILES_GIT_SHIM="{marker}" exec git commit -q -m staged'],
-                                                cwd=self.repo, env={**env, **env_path}, capture_output=True, text=True,
-                                                check=False, timeout=60)
-                        moved = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
-                                               check=True).stdout != head
-                        if name == "a hop count at the limit":
-                            self.assertEqual(result.returncode, 127, result.stderr)
-                            self.assertIn("git shim: refusing: this chain of processes already ran this shim 8 times", result.stderr)
-                            self.assertFalse(moved, result.stderr)
-                        elif content == "zorbleplex":
-                            self.assertNotEqual(result.returncode, 0, result.stderr)
-                            self.assertIn('leak terms: staged.txt:1: "zorbleplex" (the global list)', result.stderr)
-                            self.assertFalse(moved, result.stderr)
-                        else:
-                            self.assertEqual(result.returncode, 0, result.stderr)
-                            self.assertTrue(moved, result.stderr)
+                with self.subTest(who=who, marker=name):
+                    subprocess.run(["/usr/bin/git", "reset", "-q", "--hard", head.strip()], cwd=self.repo, env=self.plain, check=True)
+                    (self.repo / "staged.txt").write_text("clean\n")
+                    subprocess.run(["/usr/bin/git", "add", "staged.txt"], cwd=self.repo, env=self.plain, check=True)
+                    result = subprocess.run(["/bin/bash", "-c", f'DOTFILES_GIT_SHIM="{marker}" exec git commit -q -m staged'],
+                                            cwd=self.repo, env={**env, "PATH": os.pathsep.join([str(SHIMS), "/usr/bin", "/bin"])},
+                                            capture_output=True, text=True, check=False, timeout=60)
+                    moved = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
+                                           check=True).stdout != head
+                    if name == "a hop count at the limit":
+                        self.assertEqual(result.returncode, 127, result.stderr)
+                        self.assertIn("git shim: refusing: this chain of processes already ran this shim 8 times", result.stderr)
+                        self.assertFalse(moved, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(moved, result.stderr)
 
     def clone_with_branch(self) -> Path:
         """A clone of self.repo, whose branch `b` exists upstream."""

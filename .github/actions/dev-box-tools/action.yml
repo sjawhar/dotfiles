@@ -2,7 +2,7 @@ name: the dev box's tools
 description: >-
   Gives an ubuntu-24.04 runner the tools sami-devbox has, where sami-devbox keeps them, for a test
   suite of this repository: git from Ubuntu noble; mise as installers/mise.sh installs it, with
-  mise.toml as its global configuration; uv, sops, age and the suite's pins from mise.toml, each on
+  mise.toml as its global configuration; uv and the suite's pins from mise.toml, each on
   PATH ahead of the runner's own; the Google Cloud SDK installers/gcloud-sdk.sh pins, at
   ~/.gcloud/google-cloud-sdk; and no runner copy of a pinned command line in the system directories.
   The job's GitHub token is in the environment of the step that runs mise alone; a caller must check
@@ -15,7 +15,7 @@ inputs:
     default: ""
   tools:
     description: >-
-      The mise.toml pins the suite calls, besides uv, sops and age, as mise names them, separated by
+      The mise.toml pins the suite calls, besides uv, as mise names them, separated by
       spaces or new lines.
     required: true
   binaries:
@@ -64,11 +64,9 @@ runs:
           { echo "mise's global configuration is not mise.toml" >&2; exit 1; }
         echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
     # The pins, each command's directory on PATH ahead of the runner's own, as .bashrc's
-    # `mise activate` puts it. uv first: mise installs the pipx: pins with it. sops and age always:
-    # shims/tests/leak_terms_fixture.py encrypts the tests' term list with them, and
-    # scripts/tests/conftest.py loads it. The token is for mise's release lookups (the shared
-    # anonymous rate limit is too low). It is in this step's environment alone, and this step runs
-    # mise alone (see the description for the caller's part).
+    # `mise activate` puts it. uv first: mise installs the pipx: pins with it. The token is for
+    # mise's release lookups (the shared anonymous rate limit is too low). It is in this step's
+    # environment alone, and this step runs mise alone (see the description for the caller's part).
     - name: mise's pins
       shell: bash
       env:
@@ -83,8 +81,8 @@ runs:
         mise="$GITHUB_WORKSPACE/bin/mise"
         cd /
         "$mise" install uv
-        "$mise" install sops age "${tools[@]}"
-        for binary in uv sops age "${binaries[@]}"; do
+        "$mise" install "${tools[@]}"
+        for binary in uv "${binaries[@]}"; do
           found="$("$mise" which "$binary")"
           [[ -x "$found" ]] || { echo "mise names no $binary: '$found'" >&2; exit 1; }
           printf '%s\n' "${found%/*}" >> "$GITHUB_PATH"

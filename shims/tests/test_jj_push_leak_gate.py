@@ -1256,7 +1256,10 @@ class JjPushLeakGateTest(unittest.TestCase):
         r = self.jj("git", "push", "--remote", "unknown", "-b", "b1")
         self.assert_refused_unknown(r, c, unknown, "theorem-labs/never-looked-up")
         self.assertEqual(self.received(c), [PRIVATE])
-        self.assertTrue(self.gh_calls(), "the visibility read went to the fake gh")
+        # FIXTURE_CHECK reads no visibility and refuses the content, so with it no read is made; the installed check
+        # reads the visibility of every remote, and its reads must go to the fake gh.
+        if not self.with_fixture_check:
+            self.assertTrue(self.gh_calls(), "the visibility read went to the fake gh")
 
     def test_a_fully_qualified_github_ssh_host_is_guarded(self):
         # The red team's finding 1, over git's own ssh transport (the local-only adapter), the checkout's only remote:
@@ -2623,7 +2626,7 @@ class JjPushLeakGateTest(unittest.TestCase):
         (shims / "jj-push-hooks" / "pre-push").unlink()
         self.env["PATH"] = self.path_with(shims)
         c = self.leak()
-        self.assert_refused_unread(self.jj("--quiet", "git", "push", "-b", "b1"), c, "the leak gate's hook")
+        self.assert_refused_unread(self.jj("--quiet", "git", "push", "-b", "b1"), c, "the public-check gate's hook")
 
     @needs_the_installed_check(OWN_UNREADABLE_REFUSAL)
     def test_a_visibility_failure_is_not_called_leaked_text(self):

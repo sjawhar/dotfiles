@@ -1,31 +1,27 @@
 #!/bin/bash
 # jj-push-gate: the pre-push hook of every `git push` shims/git directs through
-# this gate: every push but one from a checkout that is not guarded to one of its
-# configured remotes. jj runs git with --no-verify, so the checkout's own pre-push
+# this gate: every push that needs the shared public leak check where no hook of
+# the checkout runs it. jj runs git with --no-verify, so the checkout's own pre-push
 # hook, which runs the shared public leak check, never runs for a jj push; a
 # repository's own hooks path overrides the global hooks dispatcher. shims/git
 # drops every --no-verify and points core.hooksPath here (shims/git, its push gate).
-# First, when the URL git pushes to is a public or unreadable GitHub repository,
-# it runs the encrypted term check as
-# `leak-terms-check push --remote <remote> --url <url>` with git's own update
-# lines on stdin. So the URL is the one git is pushing to, and the updates are
-# the ones it is about to send: an up-to-date ref is not among them. Then, when
-# GIT_SHIM_PUBLIC_CHECK=1, or when it is `url` and that URL is a public or
-# unreadable GitHub repository (shims/git sets `url` for a checkout that is not
-# guarded, pushing to a destination that is no configured remote), it makes the
-# call the hook that install-prepush-hook.sh
-# installs makes (a hook that runs no term check), with the same
+# When GIT_SHIM_PUBLIC_CHECK=1, or when it is `url` and the URL git pushes to is a
+# public or unreadable GitHub repository (shims/git sets `url` for a checkout that is
+# not guarded, pushing to a destination that is no configured remote), it makes the
+# call the hook that install-prepush-hook.sh installs makes, with the same
 # `$PUBLIC_LEAK_CHECK`, PATH, then
 # `${XDG_CONFIG_HOME:-~/.config}/public-leak-check/path` lookup for the shared
-# check. The public check alone still decides where it is enabled, for every
+# check, and git's own update lines on stdin: the URL is the one git is pushing to,
+# and the updates are the ones it is about to send, so an up-to-date ref is not
+# among them. The public check alone still decides where it is enabled, for every
 # target, sjawhar/dotfiles included since its scrub (dispatch://INFRA-974).
 # GIT_SHIM_JJ_PUSH=1 says jj ran the push, so a refusal names a jj push, else a
 # push. The differences:
 # - for a jj push, the checkout's own pre-push (pre-push.local included) does
 #   not run, as it did not before this gate; for a plain verified push,
 #   shims/git names the repository's own hooks directory in
-#   GIT_SHIM_OWN_HOOKS, and its pre-push runs after a clean term and public
-#   check with the same arguments and stdin, without the shim's -c or that
+#   GIT_SHIM_OWN_HOOKS, and its pre-push runs after the public check passes,
+#   with the same arguments and stdin, without the shim's -c or that
 #   variable, exactly as git would have run it;
 # - every line of a refusal starts with `error: `, the only git output jj still
 #   shows under --quiet, so the lines naming the commit and the text that
@@ -47,29 +43,6 @@ url="${2:-}"
 in="$(cat)" || refuse "cannot read the updates git gave the pre-push hook, so this $what to $url is refused." \
     "Nothing was pushed, and nothing is wrong with your commits: your commits were not read."
 scripts="${0%/*}/../../scripts"
-sshcmd="$(git config --get core.sshCommand 2> /dev/null)" || sshcmd=""
-visibility="$(GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-$sshcmd}" "$scripts/github-repo-visibility" "$url" 2> /dev/null)" || visibility=unknown
-# The URL git pushes to is guarded by the rule a checkout's remote URL is (shims/git): a public or unreadable GitHub
-# repository, or a URL whose host part cannot be parsed. It decides the term scan here, and the public check below
-# when GIT_SHIM_PUBLIC_CHECK=url.
-case "$visibility" in
-    private | internal | not-github) url_guarded=0 ;;
-    *) url_guarded=1 ;;
-esac
-if ((url_guarded)); then
-    term_rc=0
-    term_out="$(
-        printf '%s' "$in" | "$scripts/leak-terms-check" push --remote "${1:-}" --url "$url" 2>&1
-        statuses=("${PIPESTATUS[@]}")
-        ((statuses[0] == 0)) || exit "${statuses[0]}"
-        exit "${statuses[1]}"
-    )" || term_rc=$?
-    if ((term_rc)); then
-        while IFS= read -r line; do [[ -z "$line" ]] || printf 'error: %s\n' "$line"; done <<< "$term_out" >&2
-        ((term_rc != 3)) || refuse "this push to $url holds a listed leak term. Nothing was pushed."
-        refuse "the leak-term check did not pass, so this push to $url is refused. Nothing was pushed."
-    fi
-fi
 exec_own_hook() {
     [[ -n "$own" && -x "$own/pre-push" ]] || exit 0
     # The shim's entry comes back out of GIT_CONFIG_PARAMETERS, as ./hook takes it out (the last one equal to it).
@@ -89,8 +62,17 @@ exec_own_hook() {
     if [[ -n "$in" ]]; then exec "$own/pre-push" "$@" <<< "$in"; fi
     exec "$own/pre-push" "$@" < /dev/null
 }
-# `url`: the URL git pushes to decides, as a remote's URL guards a checkout.
-[[ "$public" != url ]] || public=$url_guarded
+# `url`: the URL git pushes to decides, by the rule a checkout's remote URL is guarded by (shims/git): a public or
+# unreadable GitHub repository, or a URL whose host part cannot be parsed.
+if [[ "$public" == url ]]; then
+    sshcmd="$(git config --get core.sshCommand 2> /dev/null)" || sshcmd=""
+    visibility="$(GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-$sshcmd}" "$scripts/github-repo-visibility" "$url" 2> /dev/null)" ||
+        visibility=unknown
+    case "$visibility" in
+        private | internal | not-github) public=0 ;;
+        *) public=1 ;;
+    esac
+fi
 [[ "$public" == 1 ]] || exec_own_hook "$@"
 chk="${PUBLIC_LEAK_CHECK:-}"
 [[ -n "$chk" ]] || chk="$(command -v public-leak-check.sh 2> /dev/null || true)"

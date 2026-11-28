@@ -313,7 +313,7 @@ class AgentboxMove(unittest.TestCase):
     # ── the git a move pushes with ──────────────────────────────────────────────────────────
     def test_a_move_pushes_with_the_git_past_the_dotfiles_shim(self) -> None:
         """A move's push goes to the same tree on another box over ssh, never to GitHub, so it skips shims/git and
-        its leak-term push check, and takes the first git past it (a stub here), as shims/git's real_git does."""
+        its push checks, and takes the first git past it (a stub here), as shims/git's real_git does."""
         write_stub(self.stubs, "git", 'exec /usr/bin/git "$@"')
         shimmed = {"PATH": ":".join([str(DOTFILES / "shims"), str(self.stubs), "/usr/bin", "/bin"])}
         result = self.run_bash("move_real_git", shimmed)
