@@ -8,8 +8,9 @@ never reached GitHub. In an agent session the shim now reads each such stream in
 gate and points the same descriptor at that file (gh_shim_buffer_fds), so the gate and then gh read the same bytes.
 
 A fake gh, first on PATH, records each call's arguments and the bytes it read from each file the call names. The
-gate's check is a stub, which reads a --body-file whole and refuses one that is not a regular file, as the shared check
-does. Each case runs a caller's bash line through BoundedTestCase.launch, so the process substitution is bash's own."""
+gate's check is a stub, which reads whole each file the call names, as the fake gh does, and refuses one that is not a
+regular file, as the shared check does. Each case runs a caller's bash line through BoundedTestCase.launch, so the
+process substitution is bash's own."""
 from __future__ import annotations
 
 import json
