@@ -48,18 +48,19 @@ for a in "$@"; do
 done
 exit 0
 """
-# The public text gate's check as an agent's call meets it: it reads a --body-file whole, as the shared check does,
-# in both of gh's forms (`--body-file X` and `--body-file=X`), and refuses one that is not a regular file, as the
-# shared check does (`file_ok`).
+# The public text gate's check as an agent's call meets it: it reads whole each file the call names, as FAKE_GH does
+# (an option's file, a field's @file), and refuses one that is not a regular file, as the shared check does
+# (`file_ok`). It appends what it reads to $GATE_READ.
 GATE_STUB = r"""#!/bin/bash
 prev=""
 for a in "$@"; do
     path=""
-    [[ "$prev" != --body-file ]] || path="$a"
-    [[ "$a" != --body-file=* ]] || path="${a#--body-file=}"
+    case "$prev" in --body-file | -F | --input) path="$a" ;; esac
+    case "$a" in --body-file=* | --input=*) path="${a#*=}" ;; esac
+    [[ "$path" != *=@* ]] || path="${path#*=@}"
     if [[ -n "$path" ]]; then
         [[ -f "$path" ]] || { echo "gate stub: $path is not a regular file" >&2; exit 2; }
-        cat -- "$path" > "$GATE_READ"
+        cat -- "$path" >> "$GATE_READ"
     fi
     prev="$a"
 done
@@ -152,9 +153,8 @@ class GhPipeBody(BoundedTestCase):
                 sent = json.dumps({"body": LONG}) if "--input" in name else LONG
                 arguments = self.assert_sent(result, sent.encode())
                 self.assertTrue(any(re.search(r"/dev/fd/\d+$", argument) for argument in arguments), arguments)
-                if "--body-file" in name:
-                    # The gate stub refuses a --body-file that is not a regular file: it read the shim's buffer.
-                    self.assertEqual(self.gate_read.read_bytes(), LONG.encode())
+                # The gate stub refuses a file that is not a regular file: it read the shim's buffer.
+                self.assertEqual(self.gate_read.read_bytes(), sent.encode())
 
     def test_a_regular_file_and_standard_input_still_reach_gh(self) -> None:
         (self.work / "body.md").write_text(LONG, encoding="utf-8")

@@ -12,7 +12,7 @@ from pathlib import Path
 SHIMS = Path(__file__).parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
-from bounded_launch import base_environment, write_executable  # noqa: E402
+from bounded_launch import BoundedTestCase, base_environment, write_executable  # noqa: E402
 AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
                  "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
@@ -515,21 +515,20 @@ def on_path(path: str, shims: Path) -> str:
     return os.pathsep.join(str(shims) if entry == str(ROOT / "shims") else entry for entry in path.split(os.pathsep))
 
 
-class GitAliasesTest(unittest.TestCase):
-    """shims/git's own reading of a git alias, which it expands for every caller, as a person and as an agent."""
+class GitAliasesTest(BoundedTestCase):
+    """shims/git's reading of a git alias, in scratch repositories, each command started with BoundedTestCase.launch."""
 
     session = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.home, self.xdg, self.tmpdir = (self.root / name for name in ("home", "xdg", "tmp"))
-        for directory in (self.home, self.xdg, self.tmpdir):
-            directory.mkdir()
+        super().setUp()
+        self.private_home()
         self.config = self.root / "gitconfig"
-        self.config.write_text("[user]\n\tname = Shim Test\n\temail = shim-test@example.invalid\n"
-                               "[init]\n\tdefaultBranch = main\n", encoding="utf-8")
+        self.config.write_text(
+            "[user]\n\tname = Leak Test\n\temail = leak-test@example.invalid\n"
+            "[init]\n\tdefaultBranch = main\n",
+            encoding="utf-8",
+        )
         self.person = {
             **base_environment(),
             "HOME": str(self.home),
@@ -544,26 +543,44 @@ class GitAliasesTest(unittest.TestCase):
         self.repositories = 0
 
     def environment(self, agent: bool, **extra: str) -> dict[str, str]:
+        """The test's agent or person environment (self.agent, self.person) with EXTRA."""
         return {**(self.agent if agent else self.person), **extra}
 
     def git_run(self, repository: Path, *arguments: str, agent: bool, real: bool = False,
-                extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        command = ["/usr/bin/git" if real else "git", *arguments]
-        return run_without_tty(command, cwd=repository, env=self.environment(agent, **(extra or {})), timeout=60)
+            extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        command_arguments = list(arguments)
+        subcommand = 0
+        while subcommand < len(command_arguments):
+            option = command_arguments[subcommand]
+            if option in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"}:
+                subcommand += 2
+            elif option.startswith("-"):
+                subcommand += 1
+            else:
+                break
+        if subcommand < len(command_arguments) and command_arguments[subcommand] == "commit" and "--allow-empty" not in command_arguments:
+            command_arguments.insert(subcommand + 1, "--allow-empty")
+        command = ["/usr/bin/git" if real else "git", *command_arguments]
+        return self.launch(command, cwd=repository, env=self.environment(agent, **(extra or {})))
 
-    def repository(self, agent: bool) -> Path:
-        """A new repository under the TMPDIR the shim gets. Its remote keeps it from being a throwaway repository
-        (scripts/throwaway-repository.sh)."""
+    def repository(self, agent: bool, remote: bool = True, under: Path | None = None) -> Path:
+        """A new repository under UNDER, else under the TMPDIR the shim gets. Its remote keeps it from being a
+        throwaway repository (scripts/throwaway-repository.sh), whose agent commit gets no Omp-Session trailer; REMOTE false leaves it one when it is under a temporary
+        root, whatever TMPDIR this test runs under."""
         self.repositories += 1
-        repository = self.tmpdir / f"repo-{self.repositories}"
+        repository = (under or self.tmpdir) / f"repo-{self.repositories}"
         repository.mkdir()
-        for arguments in (("init", "-q"), ("remote", "add", "origin", "https://example.invalid/alias-test.git")):
-            result = self.git_run(repository, *arguments, agent=agent)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        initialized = self.git_run(repository, "init", "-q", agent=agent)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        if remote:
+            added = self.git_run(repository, "remote", "add", "origin", "https://example.invalid/leak-test.git", agent=agent)
+            self.assertEqual(added.returncode, 0, added.stderr)
         return repository
 
     def stage(self, repository: Path, name: str, text: str, agent: bool) -> None:
-        (repository / name).write_text(text, encoding="utf-8")
+        path = repository / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
         added = self.git_run(repository, "add", name, agent=agent)
         self.assertEqual(added.returncode, 0, added.stderr)
 
@@ -584,7 +601,7 @@ class GitAliasesTest(unittest.TestCase):
                 environment = {"PATH": on_path(self.environment(agent)["PATH"], shims)}
                 status = self.git_run(repository, "status", "--short", agent=agent, extra=environment)
                 self.assertEqual(status.returncode, 0, status.stderr)
-                self.stage(repository, "alias.txt", "alias\n", agent)
+                self.stage(repository, "alias.txt", "Quillfeather Lane 9\n", agent)
                 before = self.head(repository, agent)
                 result = self.git_run(repository, "ci", "-m", "blocked", agent=agent, extra=environment)
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -614,8 +631,7 @@ class GitAliasesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(path.name for path in markers.iterdir()), [],
                          "the alias read ran the checkout's mise config")
-        control = run_without_tty(["python3", "-c", "pass"], cwd=repository, env=self.environment(False, **environment),
-                                  timeout=60)
+        control = self.launch(["python3", "-c", "pass"], cwd=repository, env=self.environment(False, **environment))
         self.assertEqual(control.returncode, 0, control.stderr)
         self.assertEqual(sorted(path.name for path in markers.iterdir()), ["python", "source"])
 

@@ -2652,7 +2652,7 @@ class JjPushLeakGateTest(unittest.TestCase):
         self.assertFalse((copy / "jj").exists(), "the wrapper did not delete the running jj")
         self.assert_refused(r, c)
 
-    def test_the_gate_refusal_names_a_plain_push_or_a_jj_push(self):
+    def test_push_gate_refusal_names_a_plain_push_or_a_jj_push(self):
         # shims/git tells the gate's hook whether jj ran the push. Here the hook cannot read git's update lines (its
         # standard input is open only for writing), so it refuses, naming what it refused, before any check runs.
         hook = SHIMS / "jj-push-hooks" / "pre-push"
@@ -2673,10 +2673,9 @@ class JjPushLeakGateTest(unittest.TestCase):
                 )
 
     def test_push_options_keep_their_values_after_verification_is_rebuilt(self):
-        # The gate runs a person's verified push again with --verify and its own hooks path (push_parse, PUSH_REBUILT):
-        # each option of the push keeps its value there, as git reads it.
+        destination = f"sink::{ROCQ}"
         self.as_person()
-        subprocess.run(["/usr/bin/git", "push", "-q", "--no-verify", "origin", f"{self.init}:refs/heads/bootstrap"],
+        subprocess.run(["/usr/bin/git", "push", "-q", "--no-verify", destination, f"{self.init}:refs/heads/bootstrap"],
                        cwd=self.repo, env=self.env, check=True, capture_output=True)
         sink = dict(ln.split("\t") for ln in Path(f"{self.sinks}.log").read_text(encoding="utf-8").splitlines())[ROCQ]
         received = self.tmp / "received-push-option"
@@ -2698,7 +2697,7 @@ class JjPushLeakGateTest(unittest.TestCase):
             ("repo-beside-positional", ("--repo=origin",), "unset"),
         ):
             with self.subTest(option=label):
-                result = run_bounded(["git", "push", *options, "origin", f"{clean}:refs/heads/{label}"], self.repo, self.env)
+                result = run_bounded(["git", "push", *options, destination, f"{clean}:refs/heads/{label}"], self.repo, self.env)
                 self.assert_pushed(result, clean)
                 self.assertEqual(received.read_text(encoding="utf-8"), expected)
 
@@ -2712,8 +2711,6 @@ class JjPushLeakGateTest(unittest.TestCase):
         self.assertNotIn(PRIVATE, self.received(clean), result.stderr)
 
     def test_jj_push_refuses_a_tag_whose_ref_moves_after_the_plan(self):
-        # jj's plan names a tag's commit, but jj pushes the backing repository's tag ref: a ref that moves between the
-        # plan and the push would send an object the gate never read, so the gate refuses the push.
         agent = self.env
         self.as_person()
         person = self.env
