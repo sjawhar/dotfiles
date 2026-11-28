@@ -124,18 +124,6 @@ def load_check():
     return module
 
 
-def spellings(module, name: str) -> list[list[str]]:
-    """The command NAME of the check MODULE's tables (`codespace list`) in each spelling gh runs it by: its words, and
-    its words with gh's aliases of them in their place (GH_GROUP_ALIASES, GH_SUBCOMMAND_ALIASES: `cs list`, `codespace
-    ls`, `cs ls`)."""
-    words = name.split()
-    spelled = [words, *([alias, *words[1:]] for alias, group in module.GH_GROUP_ALIASES.items() if group == words[0])]
-    for (parent, alias), sub in module.GH_SUBCOMMAND_ALIASES.items():
-        if parent.split() == words[:-1] and sub == words[-1]:
-            spelled += [[*each[:-1], alias] for each in spelled]
-    return spelled
-
-
 class GhLeakTerms(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="gh-leak-terms-"))
@@ -2633,7 +2621,7 @@ class GhLeakTerms(unittest.TestCase):
                     f"leak terms: gh trail: {env['GH_CONFIG_DIR']}/config.yml holds an alias key on line 9, a form the "
                     "check does not read"))
 
-    def test_an_alias_key_whose_name_holds_a_line_break_refuses_each_call_whose_name_stands_in_it(self) -> None:
+    def test_an_alias_key_whose_name_holds_a_line_break_refuses_every_call(self) -> None:
         # gh writes the key of an alias name that holds a line break after `? `, double-quoted with yaml.v3's escape of
         # the break, in a flow mapping and, for a carriage return, in a block mapping, and runs the alias as the words
         # around the break. Measured 2026-11-21 with gh 2.98.0, under `env -i` with no token in a scratch GH_CONFIG_DIR:
@@ -2910,25 +2898,26 @@ class GhLeakTerms(unittest.TestCase):
             self.setUp_calls()
             self.assert_sent(self.run_gh(argv, env=env), argv)
 
-    def test_an_alias_shlex_cannot_split_refuses_each_call_that_runs_it(self) -> None:
-        # The check splits an alias as a shell line with Python's shlex; gh splits it with google/shlex, for which a `#`
-        # begins a comment, so from `pr comment 1 -R o/pub --body-file - # Sami's alias` gh runs `pr comment 1 -R o/pub
-        # --body-file -`, which reads standard input, where Python's shlex refuses the apostrophe. A call that runs such
-        # an alias of a config.yml the reader reads, here a double-quoted value, is refused with exit 4, the refusal
-        # naming the alias, the line of its key and shlex's message. Where the reader does not read config.yml, the
-        # alias is refused for the form config.yml holds, before shlex reads it: a folded `>-` alias, and the shell
-        # alias `sh1` beside the `? |` key, as gh 2.98.0 wrote them on 2026-11-20 (`gh alias set --shell sh1 "gh pr
-        # comment … # don't wrap"`, then `gh alias set $'trail\n' 'pr view'`). A clean `pr comment`, which runs no
-        # alias, goes out beside the alias the reader reads, and is refused beside the two it does not read, as every
-        # call is there (gh_aliases; until the review of 3e4d1931 it went out). Control: the double-quoted alias with no
-        # apostrophe is read, and its standard input with it: it is refused for the term on it (exit 3), and with a
-        # clean standard input it goes out.
-        unsplit = ("leak terms: gh {name}: shlex cannot split gh's alias {name}, on line {line} of {config}, as a "
-                   "shell line (No closing quotation)")
+    def test_an_alias_google_shlex_cannot_split_refuses_each_call_that_runs_it(self) -> None:
+        # The check splits an alias's expansion as gh does, with google/shlex (gh_shlex_split). One google/shlex cannot
+        # split, here a double quote left open, which gh 2.98.0 does not write and refuses to run, is refused with exit
+        # 4 for each call that runs it, the refusal naming the alias, the line of its key and google/shlex's message.
+        # Where the reader does not read config.yml, the alias is refused for the form config.yml holds, before it is
+        # split: a folded `>-` alias, and the shell alias `sh1` beside the `? |` key, as gh 2.98.0 wrote them on
+        # 2026-11-20 (`gh alias set --shell sh1 "gh pr comment … # don't wrap"`, then `gh alias set $'trail\n' 'pr
+        # view'`). A clean `pr comment`, which runs no alias, goes out beside the alias the reader reads, and is
+        # refused beside the two it does not read, as every call is there (gh_aliases; until the review of 3e4d1931 it
+        # went out). For google/shlex a `#` where a word begins starts a comment, so from `pr comment 1 -R o/pub
+        # --body-file - # Sami's alias` gh runs `pr comment 1 -R o/pub --body-file -`, which reads standard input:
+        # the check reads it so, where Python's shlex, which it used until the review of 968e7dee, refused the
+        # apostrophe. That alias is refused for a term on its standard input (exit 3), and with a clean standard input
+        # it goes out.
+        unsplit = ("leak terms: gh {name}: google/shlex cannot split gh's alias {name}, on line {line} of {config} "
+                   "(EOF found when expecting closing quote)")
         unread = "leak terms: gh {name}: {config} holds {form} on line {line}, a form the check does not read"
         for number, (row, aliases, name, shown) in enumerate((
-                ("a double-quoted alias the reader reads",
-                 f"\n    co: pr checkout\n    note: \"pr comment 1 -R {PUBLIC} --body-file - # Sami's alias\"", "note",
+                ("an alias with a quote left open",
+                 f"\n    co: pr checkout\n    note: 'pr comment 1 -R {PUBLIC} --body \"open'", "note",
                  unsplit.replace("{line}", "9")),
                 ("a folded alias",
                  f"\n    co: pr checkout\n    note: >-\n        pr comment 1 -R {PUBLIC} --body-file - # Sami's alias",
@@ -2949,39 +2938,63 @@ class GhLeakTerms(unittest.TestCase):
                     continue
                 self.setUp_calls()
                 self.assert_sent(self.run_gh(argv, env=env), argv)
-        env = self.gh_config("unsplit-control", None, gh_config_yml(
-            f"\n    co: pr checkout\n    note: \"pr comment 1 -R {PUBLIC} --body-file - # Sams alias\""))
-        with self.subTest(control="no apostrophe", term=True):
+        env = self.gh_config("unsplit-comment", None, gh_config_yml(
+            f"\n    co: pr checkout\n    note: \"pr comment 1 -R {PUBLIC} --body-file - # Sami's alias\""))
+        with self.subTest(row="a comment holding an apostrophe", term=True):
             refused = self.check(["note"], env, TEXT.encode())
             stderr = refused.stderr.decode("utf-8", "replace")
             self.assertEqual(refused.returncode, 3, stderr)
             self.assertIn(": --body-file - (standard input) line 1: ", stderr)
-        with self.subTest(control="no apostrophe", term=False):
+        with self.subTest(row="a comment holding an apostrophe", term=False):
             self.setUp_calls()
             self.assert_sent(self.run_gh(["note"], CLEAN.encode(), env), ["note"], CLEAN.encode())
         # gh refuses a call that leaves an alias's `$N` unfilled itself (`not enough arguments for alias`), so the check
-        # tests the `$N` before it splits the alias: with `z: "api -X GET zen --jq $1 # Sami's"`, which shlex cannot
-        # split, `gh z` with no argument goes out to gh (measured 2026-11-21 with gh 2.98.0, which refused it, exit 1).
+        # tests the `$N` before it splits the alias: with `z: "api -X GET zen --jq $1 # Sami's"`, `gh z` with no
+        # argument goes out to gh (measured 2026-11-21 with gh 2.98.0, which refused it, exit 1).
         env = self.gh_config("unsplit-unfilled", None, gh_config_yml(
             "\n    co: pr checkout\n    z: \"api -X GET zen --jq $1 # Sami's\""))
         with self.subTest(row="an unfilled $N", call="z"):
             self.setUp_calls()
             self.assert_sent(self.run_gh(["z"], env=env), ["z"])
 
+    def test_an_alias_expansion_is_split_as_gh_splits_it(self) -> None:
+        # gh splits an alias's expansion with google/shlex, which drops a `\` inside double quotes before any
+        # character (pkg/cmd/root/alias.go expandAlias), where Python's shlex keeps it: measured by the review of
+        # 968e7dee (its finding 1) with gh 2.106.0, the alias `u: issue "zz\q"` made `gh u` print `unknown command "zzq"
+        # for "gh issue"`. So `--body "See <term with a \ before its last letter>"` sends the term whole. The check
+        # splits the expansion the same way (gh_shlex_split) and refuses the call for the term; until that review it
+        # split it with Python's shlex, saw `\7`, and the call went out. Controls: the same alias without the `\` is
+        # refused for the term, and one with the `\` before a clean word goes out.
+        term = CANARY.upper()
+        rows = (("a \\ before the term's last letter",
+                 f"pp: issue comment 1 -R {PUBLIC} --body \"See {term[:-1]}\\{term[-1]}\"", True),
+                ("control: no \\", f"pp: issue comment 1 -R {PUBLIC} --body \"See {term}\"", True),
+                ("control: a \\ in clean text", f"pp: issue comment 1 -R {PUBLIC} --body \"Reviewed at abc12\\3\"",
+                 False))
+        for number, (row, alias, refused) in enumerate(rows):
+            env = self.gh_config(f"expansion-{number}", None, gh_config_yml(f"\n    co: pr checkout\n    {alias}\n"))
+            with self.subTest(row=row):
+                self.setUp_calls()
+                result = self.run_gh(["pp"], env=env)
+                if refused:
+                    self.assert_refused(result, "--body", line=1)
+                else:
+                    self.assert_sent(result, ["pp"])
+
     def test_an_argument_that_makes_an_alias_unsplittable_refuses_the_call_and_names_the_arguments(self) -> None:
-        # gh puts a call's arguments in place of an alias's `$N` before it splits the alias as a shell line, and so
-        # does the check (gh_expand_alias), so an argument can make what the alias runs a text shlex cannot split,
-        # though the alias's own line splits. With `note: pr comment 1 -R o/pub --body $1`, as `gh alias set` wrote
-        # it (measured 2026-11-20 with gh 2.98.0), `gh note "it's"` is refused with exit 4 before gh runs, the refusal
-        # naming the arguments to change and no line of config.yml to fix. Control: `gh note ok` goes out.
+        # gh puts a call's arguments in place of an alias's `$N` before it splits the alias with google/shlex, and so
+        # does the check (gh_expand_alias), so an argument can make what the alias runs a text google/shlex cannot
+        # split, though the alias's own line splits. With `note: pr comment 1 -R o/pub --body $1`, as `gh alias set`
+        # wrote it (measured 2026-11-20 with gh 2.98.0), `gh note "it's"` is refused with exit 4 before gh runs, the
+        # refusal naming the arguments to change and no line of config.yml to fix. Control: `gh note ok` goes out.
         env = self.gh_config("unsplit-argument", None, gh_config_yml(
             f"\n    co: pr checkout\n    note: pr comment 1 -R {PUBLIC} --body $1"))
         argv = ["note", "it's"]
         with self.subTest(call="note it's"):
             self.assert_alias_refused(argv, env, (
                 "leak terms: gh note: the call's arguments, put in place of the $N of gh's alias note (line 9 of "
-                f"{env['GH_CONFIG_DIR']}/config.yml), make its expansion a text shlex cannot split as a shell line (No "
-                "closing quotation), so the check cannot judge the call: change the arguments"))
+                f"{env['GH_CONFIG_DIR']}/config.yml), make its expansion a text google/shlex cannot split (EOF found "
+                "when expecting closing quote), so the check cannot judge the call: change the arguments"))
             self.assertNotIn("fix that line", self.check(argv, env).stderr.decode("utf-8", "replace"))
         with self.subTest(control="note ok"):
             self.setUp_calls()

@@ -22,7 +22,6 @@ import json
 import os
 import pwd
 import re
-import shlex
 import shutil
 import signal
 import stat
@@ -3860,14 +3859,18 @@ def gh_yaml_flow(line: str, start: int) -> tuple[dict[str, str], int] | None:
         index = gh_blanks_end(line, index + 1)
 
 
-def gh_shlex_split(text: str) -> list[str] | None:
+def gh_shlex_split(text: str) -> list[str]:
     """TEXT split into words as google/shlex's Split splits it (shlex.go scanStream, at the e7afc7fbc510 that gh
-    2.106.0's go.mod pins), which gh splits an alias's key with; None where Split returns an error, a quote left open
-    or an escape at the end, for which gh takes no alias. Its blanks are a space, a tab, a carriage return and a line
-    feed; a `\\` keeps the next character in the word outside quotes, and drops itself before any character inside
-    double quotes; single quotes keep every character; a `#` where a word would begin starts a comment to the end of
-    the line. Python's shlex keeps the `\\` inside double quotes before a character other than `\\`, `"`, `$` or a
-    backquote, and reads no comment, so it splits some keys otherwise than gh does."""
+    2.106.0's go.mod pins), which gh splits an alias's key and its expansion with (pkg/cmd/root/root.go:209-241,
+    pkg/cmd/root/alias.go expandAlias). ValueError where Split returns an error, with its message: a quote left open
+    (`EOF found when expecting closing quote`) or an escape at the end (`EOF found after escape character`); gh then
+    takes no alias of such a key, and refuses a call through such an expansion. Its blanks are a space, a tab, a
+    carriage return and a line feed; a `\\` keeps the next character in the word outside quotes, and drops itself
+    before any character inside double quotes; single quotes keep every character; a `#` where a word would begin
+    starts a comment to the end of the line. Python's shlex keeps the `\\` inside double quotes before a character
+    other than `\\`, `"`, `$` or a backquote, and reads no comment, so it splits some keys and expansions otherwise than
+    gh does: until the review of 968e7dee (its finding 1) the check split an expansion with it, and
+    `--body "See <term-\\7>"` hid the term that gh sends."""
     words: list[str] = []
     value: list[str] = []
     state = "start"
@@ -3906,8 +3909,10 @@ def gh_shlex_split(text: str) -> list[str] | None:
             state = "start"
     if state == "word":
         words.append("".join(value))
-    elif state != "start" and state != "comment":
-        return None
+    elif state in ("escape", "double escape"):
+        raise ValueError("EOF found after escape character")
+    elif state in ("double", "single"):
+        raise ValueError("EOF found when expecting closing quote")
     return words
 
 
@@ -3933,7 +3938,10 @@ def gh_alias_place(key: str, commands: frozenset[str]) -> tuple[str, str, bool] 
     `pr`, and `environment  x` (two spaces) and `telemetry "y"` are `x` under `environment` and `y` under `telemetry`.
     A name that is empty or an option is one no call reaches (cobra reads such a word as an option), and is None
     here."""
-    words = gh_shlex_split(key)
+    try:
+        words = gh_shlex_split(key)
+    except ValueError:
+        return None
     if not words:
         return None
 
@@ -4011,9 +4019,9 @@ def gh_aliases(path: Path) -> GhAliases:
     an escape yaml.v3 does not write, a key indented otherwise than the first, an aliases key given twice, a line at
     column 0 that holds no key at the root, a flow mapping or a block scalar the reader does not read, and a `|` block
     scalar that runs to the end of a file with no final line feed, which yaml.v3 reads with no final break. A call
-    through an alias whose expansion, with the call's arguments in place of its `$N`, shlex cannot split is refused
-    (gh_alias_command, gh_unsplit); one whose `$N` the arguments do not fill goes to gh, which refuses it. A config.yml
-    that cannot be read holds no alias: gh does not start with it, so it sends nothing."""
+    through an alias whose expansion, with the call's arguments in place of its `$N`, google/shlex cannot split is
+    refused (gh_alias_command, gh_unsplit); one whose `$N` the arguments do not fill goes to gh, which refuses it. A
+    config.yml that cannot be read holds no alias: gh does not start with it, so it sends nothing."""
     try:
         text = gh_config_text(path.read_bytes().decode("utf-8"))
     except (OSError, UnicodeDecodeError):
@@ -4111,9 +4119,10 @@ def gh_aliases(path: Path) -> GhAliases:
 
 
 def gh_expand_alias(expansion: str, arguments: Sequence[str]) -> list[str] | None:
-    """gh 2.98.0's expansion of an alias (`$1`… take the arguments, the rest follow), split as a shell line; None where
-    a `$N` is left that the arguments do not fill, for which gh refuses the call itself. ValueError where shlex cannot
-    split it (gh_alias_command refuses the call)."""
+    """gh 2.106.0's expansion of an alias (`$1`… take the arguments, the rest follow), split as gh splits it
+    (gh_shlex_split; pkg/cmd/root/alias.go expandAlias); None where a `$N` is left that the arguments do not fill, for
+    which gh refuses the call itself. ValueError where google/shlex cannot split it (gh_alias_command refuses the
+    call)."""
     extra: list[str] = []
     for number, argument in enumerate(arguments, start=1):
         if "$" not in expansion:
@@ -4122,7 +4131,7 @@ def gh_expand_alias(expansion: str, arguments: Sequence[str]) -> list[str] | Non
             expansion = expansion.replace(f"${number}", argument)
     if re.search(r"\$\d", expansion):
         return None
-    return [*shlex.split(expansion), *extra]
+    return [*gh_shlex_split(expansion), *extra]
 
 
 def gh_next_command(arguments: Sequence[str], flags: Sequence[str] = ("--help", "--version")
@@ -4157,21 +4166,21 @@ class GhUnjudgedError(Exception):
 
 
 def gh_unsplit(name: str, line: int, path: Path, error: ValueError, filled: bool) -> str:
-    """Why a call that runs the alias NAME, whose key is on LINE of config.yml at PATH, is refused where shlex cannot
-    split the alias's expansion with the call's arguments in place of its `$N` (gh_expand_alias) as a shell line
-    (ERROR, shlex's message): the check reads a call through an alias as the command it expands to, so it cannot judge
-    that call, and gh, which splits with google/shlex, may run it (a `#` begins a comment there). gh_alias_command
-    asks only then, and splits the expansion as config.yml holds it on its own to choose FILLED. For FILLED false that
-    expansion cannot be split on its own, and the refusal says to fix that line; gh 2.98.0 refuses to write, and does
-    not run, an alias whose own expansion google/shlex cannot split either. For FILLED true it splits on its own, and
-    only the expansion with the call's arguments cannot: the refusal says to change the arguments, and points at no
-    line to fix."""
+    """Why a call that runs the alias NAME, whose key is on LINE of config.yml at PATH, is refused where google/shlex
+    cannot split the alias's expansion with the call's arguments in place of its `$N` (gh_expand_alias, gh_shlex_split)
+    (ERROR, its message): the check reads a call through an alias as the command it expands to, so it cannot judge that
+    call; gh splits it the same way and returns that error itself (pkg/cmd/root/alias.go expandAlias), and the check
+    refuses the call before gh runs, naming the alias. gh_alias_command asks only then, and splits the expansion as
+    config.yml holds it on its own to choose FILLED. For FILLED false that expansion cannot be split on its own, and the
+    refusal says to fix that line; gh 2.98.0 refuses to write, and does not run, an alias whose own expansion
+    google/shlex cannot split either. For FILLED true it splits on its own, and only the expansion with the call's
+    arguments cannot: the refusal says to change the arguments, and points at no line to fix."""
     if filled:
         return (f"the call's arguments, put in place of the $N of gh's alias {name} (line {line} of {path}), make its "
-                f"expansion a text shlex cannot split as a shell line ({error}), so the check cannot judge the call: "
-                "change the arguments")
-    return (f"shlex cannot split gh's alias {name}, on line {line} of {path}, as a shell line ({error}), so the check "
-            "cannot judge a call through it: fix that line")
+                f"expansion a text google/shlex cannot split ({error}), so the check cannot judge the call: change the "
+                "arguments")
+    return (f"google/shlex cannot split gh's alias {name}, on line {line} of {path} ({error}), so the check cannot "
+            "judge a call through it: fix that line")
 
 
 def gh_commands() -> frozenset[str]:
@@ -4495,10 +4504,11 @@ def gh_alias_command(typed: str, alias: GhAlias, rest: Sequence[str], environmen
     call past three aliases in a row went out unread. GhUnjudgedError, refusing the call, where the call comes back to
     ALIAS (its key in SEEN), a loop of aliases, which gh 2.106.0 does not register (on 2026-11-27 `gh c1`, config.yml
     holding `c1: c2` and `c2: c1`, failed with `unknown command "c1"` in 40 of 40 runs) and the check does not follow;
-    and where shlex cannot split ALIAS's expansion with REST in place of its `$N` (gh_expand_alias, which tests the `$N`
-    first): only then is the expansion as config.yml holds it split on its own, to choose the refusal's message
-    (gh_unsplit). gh splits an alias with google/shlex, which splits text Python's shlex refuses, a `#` beginning a
-    comment there."""
+    and where google/shlex cannot split ALIAS's expansion with REST in place of its `$N` (gh_expand_alias, which tests
+    the `$N` first): only then is the expansion as config.yml holds it split on its own, to choose the refusal's message
+    (gh_unsplit). The check splits an expansion as gh does (gh_shlex_split): until the review of 968e7dee (its finding
+    1) it split it with Python's shlex, which keeps a `\\` inside double quotes that gh drops, and reads no `#` as a
+    comment."""
     path = gh_config_directory(environment) / "config.yml"
     if alias.key in seen:
         raise GhUnjudgedError(typed, f"the call comes back to gh's alias {alias.key}, on line {alias.line} of {path}, "
@@ -4510,7 +4520,7 @@ def gh_alias_command(typed: str, alias: GhAlias, rest: Sequence[str], environmen
         expanded = gh_expand_alias(alias.expansion, rest)
     except ValueError as error:
         try:
-            shlex.split(alias.expansion)
+            gh_shlex_split(alias.expansion)
         except ValueError as own:
             raise GhUnjudgedError(typed, gh_unsplit(alias.key, alias.line, path, own, filled=False)) from None
         raise GhUnjudgedError(typed, gh_unsplit(alias.key, alias.line, path, error, filled=True)) from None
