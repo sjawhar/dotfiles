@@ -166,11 +166,11 @@ fi
 # defined, else the machine's own default below; a misread costs only these links.
 #
 # A machine whose bare `omp` starts a named profile says so in a file of its own, outside this
-# repo: ${XDG_CONFIG_HOME:-$HOME/.config}/omp/profile, holding the profile's name. Sami's personal
-# machine (oryx) holds `personal`, so his sessions there start on his own accounts and memory
-# without a flag. A machine without the file keeps the default profile. The shim exports the name
-# as OMP_PROFILE, so omp, its subagents, its scripted `omp -p` runs and shims/ctx (which picks the
-# personal memory server by it) all see it. `--profile default` still starts the default profile.
+# repo: ${XDG_CONFIG_HOME:-$HOME/.config}/omp/profile, holding the profile's name. A machine
+# without the file keeps the default profile; oryx, Sami's personal machine, has none, and its
+# omp/context file says `personal` instead. The shim exports the name as OMP_PROFILE, so omp, its
+# subagents, its scripted `omp -p` runs and shims/ctx all see it. `--profile default` still starts
+# the default profile.
 # omp removes OMP_PROFILE from a default-profile session's environment, so on such a machine a
 # launch that resolves to the default exports OMP_IN_DEFAULT_PROFILE=1, and an omp it starts with
 # no profile named stays in the default instead of taking the file's.
