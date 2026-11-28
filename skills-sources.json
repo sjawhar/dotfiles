@@ -1,11 +1,11 @@
 {
-  "$comment": "Vendored/adopted skill pools fed to OMP by omp/extensions/dotfiles-skills.ts (resources_discover skillPaths). Marketplace-installed pools do NOT belong here - installers/omp.sh installs them into omp's own plugin tree with omp plugin install (omp does not read Claude Code's plugin registry). Fields: root = package root relative to the dotfiles dir (skills expected at <root>/skills); ompSkillsDir = a skills directory to use instead of <root>/skills; omp=false = skip the pool. installers/omp.sh clones the vendor/ checkouts.",
+  "$comment": "Vendored/adopted skill pools. shims/omp's scope step lists each pool's skills directory in skills.customDirectories of the profile's agent/config.scopes.yml, which omp reads at every skill discovery; omp skips a directory that does not exist. Marketplace-installed pools do NOT belong here - installers/omp.sh installs them into omp's own plugin tree with omp plugin install (omp does not read Claude Code's plugin registry). Fields: root = package root relative to the dotfiles dir (skills expected at <root>/skills); ompSkillsDir = a skills directory to use instead of <root>/skills; omp=false = skip the pool. installers/omp.sh clones the vendor/ checkouts.",
   "sources": [
     {
       "root": "plugins/sjawhar"
     },
     {
-      "$comment": "Skills that name a customer, kept out of this public repository: the private repository theorem-labs/sami, cloned at .secrets, holds them under dotfiles/skills. A machine without that clone has no such pool, and dotfiles-skills.ts skips it.",
+      "$comment": "Skills that name a customer, kept out of this public repository: the private repository theorem-labs/sami, cloned at .secrets, holds them under dotfiles/skills. A machine without that clone has no such pool, and omp skips the missing directory.",
       "root": ".secrets/dotfiles"
     },
     {

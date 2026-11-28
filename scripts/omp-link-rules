@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Link every omp/rules/*.md into ~/.omp/agent/rules/, except memory-graph.md, which
-# installers/ctx-memory.sh links only on a machine whose ctx server answers. Run by
-# installers/omp.sh at install, by scripts/dotfiles-follow after a pull, and by the tools step of
-# scripts/dotfiles-sync (and so of dotfiles-publish) after a move, so a rule file added by commit
-# goes live on its own, without a hand-run installer (a new rule used to stay dark until someone
+# installers/ctx-memory.sh links only on a machine whose ctx server answers, and remove each link in
+# ~/.omp/agent/extensions/ into this checkout's omp/extensions/ whose file the dotfiles deleted
+# (omp would try to load the dangling link at every launch). Run by installers/omp.sh at install, by
+# scripts/dotfiles-follow after a pull, and by the tools step of scripts/dotfiles-sync (and so of
+# dotfiles-publish) after a move, so a rule file added by commit goes live, and a retired extension
+# goes away, on its own, without a hand-run installer (a new rule used to stay dark until someone
 # re-ran the installer).
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
@@ -13,4 +15,10 @@ for rule in "${DOTFILES_DIR}"/omp/rules/*.md; do
   name="$(basename "$rule")"
   [ "${name}" = "memory-graph.md" ] && continue
   ensure_link "${rule}" "${OMP_AGENT_DIR}/rules/${name}"
+done
+for link in "${OMP_AGENT_DIR}"/extensions/*; do
+  [ -L "${link}" ] && [ ! -e "${link}" ] || continue
+  case "$(readlink "${link}")" in
+    "${DOTFILES_DIR}"/omp/extensions/* | "${HOME}"/.dotfiles/omp/extensions/*) rm -f "${link}" ;;
+  esac
 done

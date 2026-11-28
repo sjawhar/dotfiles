@@ -72,7 +72,6 @@ ensure_link "${DOTFILES_DIR}/omp/hooks"       "${OMP_AGENT_DIR}/hooks"
 if [ -L "${OMP_AGENT_DIR}/extensions" ]; then rm "${OMP_AGENT_DIR}/extensions"; fi
 mkdir -p "${OMP_AGENT_DIR}/extensions"
 rm -f "${OMP_AGENT_DIR}/extensions/jj-snapshot.ts"
-ensure_link "${DOTFILES_DIR}/omp/extensions/dotfiles-skills.ts" "${OMP_AGENT_DIR}/extensions/dotfiles-skills.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-env.ts" "${OMP_AGENT_DIR}/extensions/session-env.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-project.ts" "${OMP_AGENT_DIR}/extensions/session-project.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/compaction-reminder.ts" "${OMP_AGENT_DIR}/extensions/compaction-reminder.ts"
@@ -244,9 +243,11 @@ install_marketplace_plugin theorem-labs/core-ops core-ops@core-ops
 # starts omp without it and omp holds its own install.
 install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugins-official
 
-# Skills: pools are declared once in skills-sources.json;
-# omp/extensions/dotfiles-skills.ts feeds them to
-# OMP via resources_discover at session start and /reload-plugins. The old
+# Skills: pools are declared once in skills-sources.json. shims/omp's scope step lists them in
+# skills.customDirectories of each profile's agent/config.scopes.yml, which omp reads at every skill
+# discovery. omp/extensions/dotfiles-skills.ts fed them through resources_discover until 2026-11-28,
+# and omp's rediscovery for an unknown skill:// name drops those directories (dispatch://HOME-380);
+# scripts/omp-link-rules (below, and after every pull) removes its leftover link. The old
 # flat symlink farm (scripts/omp-sync-skills -> ~/.omp/agent/skills) is
 # retired: live sessions snapshotted farm paths, so every re-sync prune broke
 # them mid-flight.
