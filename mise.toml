@@ -120,6 +120,29 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # upgrade.auto_prune=false below keeps replaced versions installed - live sessions still exec
 # them for hub/worker spawns.
 #
+# v18.18.6-sami.20261128-194243 (commit dafcc186, Cut27) carries what the pin before it,
+# v18.18.6-sami.20261127-164628 (Cut18, 95097f22), lacked: Cut19 to Cut27. Cut18 is an ancestor of
+# it, and each release's notes say it carries every commit of the one before. From Cut18 to Cut27,
+# 85 files change, and three changelog lines say what a session does differently:
+# - `omp --restore` no longer keeps every subagent transcript of the session in memory while a
+#   subagent it relaunched still runs (dispatch://INFRA-6479; Cut27, fork member
+#   fix/command-key-retry-worker-eval-and-stop 984b800b). On a copy of the BET-83 lead session
+#   (775 transcripts, 15 subagents relaunched, model calls that never answer), Cut18 held 4.6 GiB of
+#   heap and 5.8 GB RSS while they ran; Cut27's linux-x64 asset holds 0.27 GiB and 1.1 GB
+#   (measured 2026-11-28 near 20:03Z).
+# - Skipped `session_stop` extension hooks run, also while a background handoff generates
+#   (dispatch://INFRA-6452, Cut26, upstream can1357/oh-my-pi#20917).
+# - bash mode names a timed `( … )` that a signal killed as bash does.
+# The rest is restored test coverage (Cut23 to Cut25), test fixes and sami-checks rows.
+# Cut27's linux-x64 asset (sha256 41c1f4376847122a27512cca9f96a97df6678caa8787e518a59ee480dd1030fd)
+# gives `omp --version` omp/18.18.6 and `omp --smoke-test` ok, and `gh attestation verify --repo
+# cybermonklabs/oh-my-pi` finds its SLSA provenance from sami-build.yml on release-candidate (run
+# 46182477605); run 46183304700 on sami published it at 2026-11-28 19:53:30Z.
+# packages/mnemopi does not change from Cut18 to Cut27 (`git diff 95097f22 dafcc186 --
+# packages/mnemopi` lists no file; its control, b40fd3c3 to 34021711, lists 11), so the
+# "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+#
+# Cut18's own record, which still holds:
 # v18.18.6-sami.20261127-164628 (commit 95097f22, Cut18) carries what the pin before it,
 # v18.18.6-sami.20261126-222037 (Cut15, 5a19b165), lacked: Cut16 (e75e8d95), Cut17 (d4db2228) and
 # Cut18's 12 members. Cut15 is an ancestor of it, and each release's notes say it carries every
@@ -174,7 +197,8 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # 2026-11-27 20:40Z, after every published version), so "npm:@oh-my-pi/pi-mnemopi" below stays
 # 18.18.6, the upstream version this fork builds on. That CLI keeps both row bugs until upstream
 # ships #20613 and #20808.
-# Release: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261127-164628
+# Release: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-194243
+# (Cut18: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261127-164628)
 #
 # There is NO macOS split here, and do not add one. The fork's CI builds and smoke-tests a
 # darwin-arm64 asset on a macos-15 runner, but no Mac of Sami's runs it. On 2026-11-10 this file
@@ -182,7 +206,7 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # plainly that he does not have a Mac and runs Linux (dispatch://INFRA-1876/ask/6ad5d62f). The hold
 # protected nobody and would have rotted into a permanently stale second pin.
 #
-# This release is an Actions build: run 46036206410 of "Build sami branch" on release-candidate
+# Cut18 was an Actions build: run 46036206410 of "Build sami branch" on release-candidate
 # (https://github.com/cybermonklabs/oh-my-pi/actions/runs/46036206410) built and smoke-tested
 # linux-x64 on ubuntu-22.04 and darwin-arm64 on macos-15, and run 46040143934 on sami published it
 # at 2026-11-27 17:15:17Z. Its linux-x64 archive has a build attestation: `gh attestation verify
@@ -190,7 +214,8 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # release-candidate at 95097f22 (run 46036206410), and answers 404 for a file with none. The
 # release-candidate "sami checks" run 46036206702 failed (rust test listings, the Bazel Rust tests,
 # the platforms report and the summary), as Cut15's run 45903894088 failed.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261127-164628"
+# Cut27's report-only "sami checks" run 46182477766 was still queued when this pin moved.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261128-194243"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
