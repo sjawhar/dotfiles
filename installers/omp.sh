@@ -169,8 +169,17 @@ marketplace_version_at_least() {
     done
     return 0
 }
+# A machine skips every plugin of a marketplace that its ${XDG_CONFIG_HOME:-$HOME/.config}/omp/skip-marketplaces
+# names, one owner/repo per line (`#` starts a comment). The laptop lists theorem-labs/verification-skills
+# and theorem-labs/core-ops: Sami wants no skill of either on it (dispatch://HOME-383). A skipped
+# plugin that is already installed stays installed; `omp plugin uninstall` removes it.
 install_marketplace_plugin() {
     local marketplace="$1" plugin="$2" lock="${DOTFILES_DIR}/omp/plugins/omp-plugins.lock.json" want have
+    local skip="${XDG_CONFIG_HOME:-$HOME/.config}/omp/skip-marketplaces"
+    if [ -f "$skip" ] && awk -v m="$marketplace" '{ sub(/#.*/, ""); gsub(/^[ \t]+|[ \t]+$/, "") } $0 == m { found = 1 } END { exit !found }' "$skip"; then
+        echo "omp: ${plugin} not installed: ${skip} names ${marketplace}"
+        return 0
+    fi
     omp plugin marketplace list | grep -q "$marketplace" || omp plugin marketplace add "$marketplace"
     want=$(marketplace_lock_version "${plugin%@*}")
     have=$(marketplace_plugin_version "$plugin")
