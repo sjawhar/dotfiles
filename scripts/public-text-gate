@@ -44,8 +44,7 @@ fi
 # No check on this machine. Refuse the calls that publish text, and let every other call run: each
 # gh command that sends text at gh 2.106.0, the version mise.toml pins, under each alias gh gives it,
 # its words found past the options before each, an option written apart from any value, but --help
-# and --version, taking the next word as its value. shims/tests/test_gh_public_text_gate.py runs the
-# gate on each of these commands.
+# and --version, taking the next word as its value.
 _words=()
 _skip=0
 for _a in "$@"; do

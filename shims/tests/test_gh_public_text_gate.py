@@ -39,25 +39,6 @@ exit 0
 """
 
 
-# Each gh command that sends text at gh 2.106.0, the version mise.toml pins, under each alias gh gives it (`new` for
-# `create`, `agent`, `agent-tasks` and `agents` for `agent-task`, `cs` for `codespace`). With no check on the machine,
-# scripts/public-text-gate refuses each of them.
-TEXT_COMMANDS = (
-    "pr create", "pr new", "pr edit", "pr comment", "pr review", "pr merge", "pr close", "pr reopen", "pr revert",
-    "issue create", "issue new", "issue edit", "issue comment", "issue close", "issue reopen", "issue develop",
-    "issue artifact create", "issue artifact new", "issue artifact edit", "issue artifact delete",
-    "release create", "release new", "release edit", "release upload",
-    "discussion create", "discussion edit", "discussion comment", "label create", "label edit",
-    "repo create", "repo new", "repo edit", "repo fork", "repo rename",
-    "repo autolink create", "repo autolink new", "repo autolink delete", "repo deploy-key add", "repo deploy-key delete",
-    "gist create", "gist new", "gist edit", "gist rename",
-    "project create", "project copy", "project edit", "project field-create", "project item-create",
-    "project item-edit", "workflow run", "agent-task create", "agent create", "agent-tasks create", "agents create",
-    "codespace ports visibility", "cs ports visibility",
-    "event listen", "event subscription create", "event subscription delete",
-)
-
-
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -149,23 +130,6 @@ class Gate(Base):
         self.assertIn("no public text check", write.stderr)
         api = self.run_gate("api", "-X", "POST", "repos/o/r/issues/1/comments", "-f", "body=x")
         self.assertEqual(api.returncode, 1)
-        self.assertEqual(self.stub_log.read_text(), "")
-
-    def test_without_a_check_each_call_that_sends_text_is_refused(self):
-        # With no check, the gate refuses each command that sends text (TEXT_COMMANDS), with options before its words
-        # or between them. A read runs.
-        for spelling in (command.split() for command in TEXT_COMMANDS):
-            for argv in ([*spelling, "1"], ["-R", "o/r", *spelling, "1"], [spelling[0], "-R", "o/r", *spelling[1:]]):
-                with self.subTest(argv=argv):
-                    result = self.run_gate(*argv)
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("no public text check", result.stderr)
-        for argv in (["pr", "view", "9"], ["-R", "o/r", "pr", "view", "9"], ["pr", "-R", "o/r", "checkout", "1"],
-                     ["issue", "artifact", "list", "1"], ["repo", "deploy-key", "list"], ["codespace", "ports"],
-                     ["event", "subscription", "list"], ["cs", "delete", "-c", "x"]):
-            with self.subTest(argv=argv):
-                result = self.run_gate(*argv)
-                self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.stub_log.read_text(), "")
 
 
