@@ -2,8 +2,8 @@
 # omp-models-build -- write the models.yml omp reads: omp/models.yml with the machine's gitignored
 # omp/models.local.yml merged over it (omp/models.yml, its header). installers/omp.sh runs it, and so does
 # every writer of a key file named below. Usage: omp-models-build [OUT], OUT ~/.omp/agent/models.yml by default.
-# No provider uses `apiKeyFile` today: the model-gateway providers mint an identity token per call
-# (scripts/gateway-token), so there is no key file to write into this output.
+# No provider uses `apiKeyFile` today: the gateway entries (the built-in `anthropic`, `openai` and `google`) mint an
+# identity token per call (scripts/gateway-token), so there is no key file to write into this output.
 #
 # A provider in models.local.yml may give `apiKeyFile: <path>` in place of `apiKey`. The output then holds that
 # file's contents as a literal `apiKey`, so omp gets the key without starting a process. omp starts a Bun
@@ -44,8 +44,8 @@ yq '(.providers // {}) | to_entries | .[] | select(.value.apiKeyFile != null) | 
             echo "omp-models-build: $file is missing or empty; provider $provider reads it with a command" >&2
         fi
     done
-# Every Anthropic-format provider a machine points at its own address (Theorem's model gateway, as `model-gateway`
-# or as `anthropic` with a gateway baseUrl) gets the 1-hour prompt-cache marker. omp sends `ttl: 1h` only to
+# Every Anthropic-format provider a machine points at its own address (Theorem's model gateway, as `anthropic` with a
+# gateway baseUrl) gets the 1-hour prompt-cache marker. omp sends `ttl: 1h` only to
 # Anthropic's own address unless `compat.supportsLongCacheRetention` is set, so `providers.cacheRetention: long`
 # (omp/config.yml) gave these routes 5-minute entries (dispatch://INFRA-1058). The gateway honours the marker:
 # probes on sami-rocqperf and sami-devbox on 2026-11-03 wrote ephemeral_1h tokens. Only providers the merged file
