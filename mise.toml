@@ -120,6 +120,30 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # upgrade.auto_prune=false below keeps replaced versions installed - live sessions still exec
 # them for hub/worker spawns.
 #
+# v18.18.6-sami.20261128-204313 (commit d512ac7f, Cut28) carries what the pin before it,
+# v18.18.6-sami.20261128-194243 (Cut27, dafcc186), lacked: the landing of the fork member
+# legion/INFRA-3530 (cybermonklabs/oh-my-pi#10, dispatch://INFRA-3530) on Cut27. Cut27 is an
+# ancestor of it. From Cut27 to Cut28, 305 files change. What a session does differently:
+# - A long session's memory follows its live context, not its age: a resume under SQL storage reads
+#   the transcript in byte ranges instead of as one string, entries before the latest compaction
+#   keep their large values on disk, and a recovered retry, a compaction stamp or an elide pass
+#   appends a small entry_patch record instead of rewriting the whole session file.
+# - On Linux, bash tool commands and eval kernels, with the processes they start, are preferred
+#   over omp when the kernel's OOM killer picks one process to kill.
+# - The status line and /context count each image as the notice a request sends in its place when
+#   images are blocked or the model cannot read them.
+# INFRA-3530's tester measured Cut28's own linux-x64 archive (every R2 reading PASS, recorded
+# 2026-11-29 09:59Z, dispatch://INFRA-3530/artifact/tester-round18-cut28-pod-runs-tgz): VmRSS
+# medians at 60 s after a resume of 1,056.3 and 1,105.2 MiB, and a growth of 0.025 to 0.066 MiB a
+# model call against the pinned build's 7.34.
+# Cut28's linux-x64 asset (sha256 f0e4be23cafc7261b2bea7d698d2be8e245d9244b5b2574b0facf9c42faa6a0d)
+# gives `omp --version` omp/18.18.6 and `omp --smoke-test` ok, and `gh attestation verify --repo
+# cybermonklabs/oh-my-pi` finds its SLSA provenance from sami-build.yml on release-candidate (run
+# 46187694327); run 46190783186 on sami published it at 2026-11-28 21:18:38Z.
+# packages/mnemopi does not change from Cut27 to Cut28 (`git diff dafcc186 d512ac7f --
+# packages/mnemopi` lists no file), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+#
+# Cut27's own record, which still holds:
 # v18.18.6-sami.20261128-194243 (commit dafcc186, Cut27) carries what the pin before it,
 # v18.18.6-sami.20261127-164628 (Cut18, 95097f22), lacked: Cut19 to Cut27. Cut18 is an ancestor of
 # it, and each release's notes say it carries every commit of the one before. From Cut18 to Cut27,
@@ -197,8 +221,9 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # 2026-11-27 20:40Z, after every published version), so "npm:@oh-my-pi/pi-mnemopi" below stays
 # 18.18.6, the upstream version this fork builds on. That CLI keeps both row bugs until upstream
 # ships #20613 and #20808.
-# Release: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-194243
-# (Cut18: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261127-164628)
+# Release: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-204313
+# (Cut27: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-194243;
+# Cut18: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261127-164628)
 #
 # There is NO macOS split here, and do not add one. The fork's CI builds and smoke-tests a
 # darwin-arm64 asset on a macos-15 runner, but no Mac of Sami's runs it. On 2026-11-10 this file
@@ -215,7 +240,7 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # release-candidate "sami checks" run 46036206702 failed (rust test listings, the Bazel Rust tests,
 # the platforms report and the summary), as Cut15's run 45903894088 failed.
 # Cut27's report-only "sami checks" run 46182477766 was still queued when this pin moved.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261128-194243"
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261128-204313"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
