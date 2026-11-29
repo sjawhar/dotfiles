@@ -8,8 +8,14 @@
 # from the wrong family. So the cutover is not "read it carefully", it is these two readings.
 #
 # The literal old names below are GUARDS, not the gateway's name: the gateway is Theorem's model
-# gateway, reached as the `model-gateway*` providers (Sami, INFRA-481). `ossv-model-gateway.
-# tail12ec1c.ts.net` is the RETIRING VM's hostname, matched here only to find sessions still on it.
+# gateway, reached through omp's built-in providers `anthropic`, `openai` and `google`
+# (dispatch://INFRA-5923). `ossv-model-gateway.tail12ec1c.ts.net` is the RETIRED VM's hostname,
+# matched here only to find sessions still on it.
+#
+# A chain KEY may name a retired provider id: that is a migration key, which sends a session saved
+# on the old selector to the same model under its built-in id (INFRA-5923, "The cutover"; the pinned
+# omp walks it on restore). It passes when it has a step and every step resolves, and the check
+# counts it; a key with no step, or with a step that does not resolve, fails like any other id.
 #
 #   gateway-cutover-check.sh          both sections
 #   gateway-cutover-check.sh --count  only the live-session count
@@ -60,25 +66,30 @@ ID = re.compile(r"[a-z0-9][a-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._/-]*(:[a-z]+)?|[a-z0
 SENTINELS = {"default"}
 
 # Providers come from EVERY models file a session can resolve, not only the default profile's:
-# a role may name a provider declared in a profile overlay (pbc-gateway lives in
+# a role may name a model declared in a profile's own file (the `pbc/` ids live in
 # ~/.omp/profiles/pbc/agent/models.overlay.yml), and omp declares some itself (anthropic,
-# openai-codex, opencode-zen). Reading one file reported 20 providers as missing that exist.
+# openai, google, moonshot, openai-codex, opencode-zen). Reading one file reported 20 providers as
+# missing that exist.
 providers = set()
 for path in [models_path] + sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname(models_path)), "profiles/*/agent/models*.yml"))):
     try:
         providers |= set((yaml.safe_load(open(path)) or {}).get("providers") or {})
     except Exception:
         pass
-providers |= {"anthropic", "openai-codex", "opencode-zen", "openai", "vertex", "google"}
+providers |= {"anthropic", "openai", "google", "moonshot", "openai-codex", "opencode-zen"}
 
 cfg = yaml.safe_load(open(os.path.join(dotfiles, "omp/config.yml"))) or {}
 
-chains = (cfg.get("retry") or {}).get("fallbackChains") or {}
 named = set()
-for key, chain in chains.items():
-    named.add(key)
-    for step in chain or []:
-        named.add(step)
+# Every chain key with its steps, per file: config.yml and each machine-local overlay below. A key is
+# judged within its own file, since each overlay loads alone for its own profile.
+keys = []
+def add_chains(doc):
+    for key, chain in ((doc.get("retry") or {}).get("fallbackChains") or {}).items():
+        keys.append((key, list(chain or [])))
+        for step in chain or []:
+            named.add(step)
+add_chains(cfg)
 
 # The machine-local role routes. These are gitignored and in no commit, which is exactly why
 # they were missed twice: on 2026-11-05 the long-context threshold stopped applying because
@@ -108,6 +119,7 @@ for local in ("omp/config.local.yml",) + tuple(
             for v in node:
                 walk(v)
     walk(doc)
+    add_chains(doc)
 agents = os.path.join(dotfiles, "omp/agents")
 for name in sorted(os.listdir(agents)):
     if not name.endswith(".md"):
@@ -117,17 +129,26 @@ for name in sorted(os.listdir(agents)):
         if m and ID.fullmatch(m.group(1)):
             named.add(m.group(1))
 
-bad = []
-for ident in sorted(named):
+def resolves(ident):
     # A bare word is a role name or an omp sentinel, not a provider-qualified model id.
     if ident in SENTINELS or "/" not in ident:
-        continue
-    prov = ident.split("/", 1)[0]
-    if prov and prov not in providers:
-        bad.append((ident, prov))
+        return True
+    return ident.split("/", 1)[0] in providers
+
+migration = set()
+for key, steps in keys:
+    if resolves(key):
+        named.add(key)
+    elif steps and all(resolves(s) for s in steps):
+        migration.add(key)
+    else:
+        named.add(key)
+
+bad = [(i, i.split("/", 1)[0]) for i in sorted(named) if not resolves(i)]
 
 print("  providers declared, over every models file: %d" % len(providers))
 print("  ids named by chains, roles and agents: %d" % len(named))
+print("  migration keys (a retired provider's selector, every step resolving): %d" % len(migration))
 if bad:
     for ident, prov in bad:
         print("  UNRESOLVED %-55s provider %r is declared nowhere" % (ident, prov))

@@ -23,10 +23,10 @@ const SUB_FILE = `/s/-src-oss-verifier/2026-10-26T01-40-04-106Z_${LANE_SESSION_I
 const OTHER_ID = "01a17998-6996-746c-9585-6e829280c54e";
 const OTHER_FILE = `/s/-src-y/2026-10-26T19-30-00-000Z_${OTHER_ID}.jsonl`;
 const OTHER_SUB_FILE = `/s/-src-y/2026-10-26T19-30-00-000Z_${OTHER_ID}/Helper.jsonl`;
-/** The `sol` agent's patterns (omp/agents/sol.md), and the `@review` role's first two. */
-const SOL = ["model-gateway-openai/openai/gpt-6.1-sol:xhigh", "model-gateway/openai/gpt-6.1-sol:xhigh"];
-const REVIEW = ["model-gateway-openai/openai/gpt-6.1-sol-flex:xhigh", "model-gateway/openai/gpt-6.1-sol-flex:xhigh"];
-const CLAUDE = ["model-gateway/claude-opus-5-5:xhigh"];
+/** The `sol` agent's patterns on sami-devbox (omp/config.local.yml there, then omp/agents/sol.md), and the `@review` role's. */
+const SOL = ["openai/gpt-6.1-sol:xhigh", "openai-codex/gpt-6.1-sol:xhigh"];
+const REVIEW = ["openai/gpt-6.1-sol-flex:xhigh", "openai/gpt-6.1-sol:xhigh"];
+const CLAUDE = ["anthropic/claude-opus-5-5:xhigh"];
 const DEEP = ["openai-codex/gpt-5.6-terra:xhigh"];
 
 type Pr = { state: "open" | "closed"; merged: boolean; base: string; files: Array<string | { filename: string; previous_filename: string }>; changed?: number };
@@ -72,7 +72,7 @@ const models = {
 		const slash = bare.indexOf("/");
 		return { provider: bare.slice(0, slash), id: bare.slice(slash + 1) };
 	},
-	current: () => ({ provider: "model-gateway", id: "claude-opus-5-5" }),
+	current: () => ({ provider: "anthropic", id: "claude-opus-5-5" }),
 };
 
 /** A session: its id, its transcript path (`null`: --no-session), main or sub, and its entries. */
@@ -187,10 +187,10 @@ describe("checking a pull request on GitHub", () => {
 
 describe("which models a spawn runs on", () => {
 	test("Claude on any route is Claude; GPT, Gemini, an unresolved role or no model is not", () => {
-		expect(classifyModels(CLAUDE, { models })).toEqual({ claude: true, models: ["model-gateway/claude-opus-5-5"] });
-		expect(classifyModels(["anthropic/claude-opus-5-5:xhigh", "model-gateway/anthropic/claude-fable-5-1"], { models }).claude).toBe(true);
+		expect(classifyModels(CLAUDE, { models })).toEqual({ claude: true, models: ["anthropic/claude-opus-5-5"] });
+		expect(classifyModels(["anthropic/claude-opus-5-5:xhigh", "anthropic/pbc/claude-fable-5-1"], { models }).claude).toBe(true);
 		expect(classifyModels(SOL, { models }).claude).toBe(false);
-		expect(classifyModels(["model-gateway/claude-opus-5-5", ...DEEP], { models }).claude).toBe(false);
+		expect(classifyModels(["anthropic/claude-opus-5-5", ...DEEP], { models }).claude).toBe(false);
 		expect(classifyModels(["google/gemini-3.7-flash:medium"], { models }).claude).toBe(false);
 		expect(classifyModels(["@review"], { models })).toEqual({ claude: false, models: ["@review"] });
 		expect(classifyModels([], { models: { resolve: () => undefined } }).claude).toBe(false);
@@ -206,7 +206,7 @@ describe("a dispatch in the lane", () => {
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toContain("#3687 (open, not merged (base release/zlib-batch-2026-11-25); it changes projects/zlib/README.md)");
 		expect(result?.reason).toContain("fresh Claude reader");
-		expect(result?.reason).toContain("model-gateway-openai/openai/gpt-6.1-sol");
+		expect(result?.reason).toContain("openai/gpt-6.1-sol");
 		expect(g.lines).toHaveLength(1);
 		expect(g.lines[0]).toMatchObject({ outcome: "refuse", why: "guarded pull request", refs: [3687], agent: "sol", spawnKey: "Rev3687Sol", session: LANE_SESSION_ID });
 	});
@@ -332,11 +332,11 @@ describe("a dispatch in the lane", () => {
 	test("a per-call model is matched to the spawn that runs it", async () => {
 		const g = bind();
 		g.task([
-			{ agent: "task", model: "model-gateway-openai/openai/gpt-6.1-sol", task: "Review #3687." },
+			{ agent: "task", model: "openai/gpt-6.1-sol", task: "Review #3687." },
 			{ agent: "task", task: "Review #3831." },
 		]);
 		expect(await g.spawn("task", CLAUDE, "Gen1")).toBeUndefined();
-		expect((await g.spawn("task", ["model-gateway-openai/openai/gpt-6.1-sol"], "Gen2"))?.block).toBe(true);
+		expect((await g.spawn("task", ["openai/gpt-6.1-sol"], "Gen2"))?.block).toBe(true);
 	});
 
 	test("a task in a file the guard does not read is refused for a non-Claude reader", async () => {

@@ -4,10 +4,10 @@
 # gcloud's own start-up against this box's load. The load average was 228 when this was written
 # (2026-10-30), and a cold `gcloud auth print-access-token` call costs ~2.5 s unloaded.
 #
-# It backs the `google-vertex` provider in omp/models.local.yml: Vertex AI takes a
-# bearer token of the box's keyless identity (on sami-devbox, the account the
-# metadata relay serves: dev-box@theorem-agent-infra once installers/agent-identity.sh
-# switches the host to it, the VM's own dev-sjawhar@ before), so nothing here is key
+# It backs scripts/gcloud-metadata-emulator. Until 2026-11-29 it also backed omp's custom `vertex` provider, which
+# went when the model gateway took Gemini (dispatch://INFRA-5923). The token is the box's keyless identity (on
+# sami-devbox, the account the metadata relay serves: dev-box@theorem-agent-infra once
+# installers/agent-identity.sh switches the host to it, the VM's own dev-sjawhar@ before), so nothing here is key
 # material and the cache holds only a token that expires by itself.
 #
 # Google's access tokens are opaque, not JWTs, so freshness comes from the cache
