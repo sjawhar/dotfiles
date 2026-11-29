@@ -605,18 +605,15 @@ git_target() {
 # reaches jj as DOTFILES_GIT_EMAIL, which .jjconfig.toml turns into user.name and user.email with one
 # `--when.environments` scope per identity scripts/git-identity knows. Those scopes are user config, so a
 # repository's or workspace's own jj user.email (`git-identity`, `jj config set --repo`) still wins, and
-# JJ_EMAIL (the Legion daemon's) wins over both; with JJ_EMAIL set nothing is read. An identity git reads from the
-# command scope (GIT_CONFIG_COUNT or GIT_CONFIG_PARAMETERS: an agent session's gh-app-routes.gitconfig, or a caller's
-# `git -c`) wins over the repository's own git config, so it reaches jj as JJ_USER and JJ_EMAIL, which win over the
-# repository's and workspace's own jj config in the same way; DOTFILES_GIT_EMAIL is set too, for the re-author below.
-# The repository is the backing git repository of the jj repository the command works in. `jj git init` reads the
-# git repository it makes jj's (DESTINATION's, or --git-repo's), and `jj git clone` asks git about its source as a
-# remote URL: jj keeps the author of the working-copy commit those two make, so it must be right from the start.
+# JJ_EMAIL (the Legion daemon's) wins over both; with JJ_EMAIL set nothing is read. The repository is the
+# backing git repository of the jj repository the command works in. `jj git init` reads the git repository
+# it makes jj's (DESTINATION's, or --git-repo's), and `jj git clone` asks git about its source as a remote
+# URL: jj keeps the author of the working-copy commit those two make, so it must be right from the start.
 # A jj run through this shim never takes an inherited DOTFILES_GIT_EMAIL: it is dropped first. Each case only picks
 # the repository git reads; the one read clears GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR, so no caller's git
 # environment picks another repository (--git-dir does not override GIT_COMMON_DIR).
 git_identity() {
-    local index a scoped email="" name="" git_repo="" sub=""
+    local index a email="" git_repo="" sub=""
     local -a positional=() repository=()
     unset DOTFILES_GIT_EMAIL
     [[ -z "${JJ_EMAIL:-}" ]] || return 0
@@ -662,16 +659,9 @@ git_identity() {
     esac
     ((${#repository[@]})) || return 0
     identity_git
-    scoped="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
-        "$_identity_git" "${repository[@]}" config --show-scope --get user.email 2> /dev/null)" || scoped=""
-    email="${scoped#*$'\t'}"
-    [[ -n "$email" ]] || return 0
-    if [[ "$scoped" == command$'\t'* ]]; then
-        name="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
-            "$_identity_git" "${repository[@]}" config --get user.name 2> /dev/null)" || name=""
-        [[ -z "$name" ]] || export JJ_USER="$name" JJ_EMAIL="$email"
-    fi
-    export DOTFILES_GIT_EMAIL="$email"
+    email="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+        "$_identity_git" "${repository[@]}" config --get user.email 2> /dev/null)" || email=""
+    [[ -z "$email" ]] || export DOTFILES_GIT_EMAIL="$email"
 }
 # The git that git_identity reads config with: the first git on PATH that is not shims/git, judged by content as
 # shims/git judges itself. shims/git hands a config read to that git unchanged, so running it directly spares every
@@ -1032,9 +1022,7 @@ jj_parse_protected
 # - jj's user.email now is git's address, DOTFILES_GIT_EMAIL: a run whose JJ_CONFIG leaves out the identity scopes, and
 #   a repository's or workspace's own jj address, re-author nothing;
 # - @ is mutable and has no description and no bookmark, and its author is one of the addresses scripts/git-identity
-#   knows or the agent session's (gh-app-routes.gitconfig), so one jj set itself, and not git's: an author someone set
-#   on purpose stays. So an undescribed @ that a person's session made takes the agent's identity when an agent session
-#   runs commit, describe or new on it, and the other way round.
+#   knows (one jj set itself) and not git's: an author someone set on purpose stays.
 # The rewrite is an operation of its own, and two of them on one @ at once leave its change divergent, so it runs
 # holding a lock in the repository directory, after a second look under the lock. The lock stays held until the real
 # jj exits, so commands that queued behind it run one at a time, except while an editor is open (below). It is a bash
@@ -1057,7 +1045,6 @@ working_copy_stale() {
     [[ "$current" == "$DOTFILES_GIT_EMAIL" && "$author" != "$current" ]] || return 1
     case "$author" in
         sami@trajectorylabs.net | sami@thecybermonk.com | sami@theorem.dev | sjawhar@users.noreply.github.com) return 0 ;;
-        "329211056+sjawhar-agent[bot]@users.noreply.github.com") return 0 ;;
     esac
     return 1
 }
