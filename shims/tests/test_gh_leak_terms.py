@@ -3115,7 +3115,10 @@ class Tables(unittest.TestCase):
         if gh is None:
             self.skipTest("no gh on PATH")
         module = self.scanner()
-        line = re.compile(r"^\s+(?:(-[A-Za-z0-9]), )?(--[A-Za-z0-9][A-Za-z0-9-]*)( \S+)?(?:\s{2,}|$)")
+        # An option line of FLAGS or INHERITED FLAGS: `-b, --body string   …` takes a value; `-d, --draft   …` takes
+        # none, and so does `-d, --draft[=true|false]   …`, the form gh 2.106.0 (spf13/pflag 1.1.0) prints for a flag.
+        line = re.compile(r"^\s+(?:(-[A-Za-z0-9]), )?(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\[=true\|false\]|( \S+))?"
+                          r"(?:\s{2,}|$)")
         commands = set(module.GH_TEXT_COMMANDS)
         self.assertLessEqual(module.GH_REPOSITORY_ARGUMENT, commands)
         self.assertLessEqual(module.GH_URL_ARGUMENT, commands)
@@ -3127,7 +3130,10 @@ class Tables(unittest.TestCase):
                 for help_line in text.splitlines():
                     if help_line and not help_line.startswith(" "):
                         section = help_line.strip()
-                    elif section in ("FLAGS", "INHERITED FLAGS") and (m := line.match(help_line)):
+                    elif section in ("FLAGS", "INHERITED FLAGS") and help_line.strip():
+                        m = line.match(help_line)
+                        self.assertIsNotNone(m, f"an option line this test cannot read: {help_line!r}")
+                        assert m is not None
                         (values if m.group(3) else flags).update(n for n in m.group(1, 2) if n)
                     elif section == "USAGE" and not usage:
                         usage = help_line.split()
