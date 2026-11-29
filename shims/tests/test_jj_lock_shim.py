@@ -219,27 +219,22 @@ class JjShimInARepository(BoundedTestCase):
             "TMPDIR": str(self.tmpdir),
             "PATH": f"{SHIMS}{os.pathsep}{os.environ['PATH']}",
             "JJ_CONFIG": str(self.config),
-            # One commit timestamp, so a snapshot of the same working copy gives the same commit ids anywhere.
-            "JJ_TIMESTAMP": "2026-01-01T00:00:00+00:00",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
         }
-        self.agent = {**self.person, "OMP_SESSION_ID": self.session}
         self.jj_binary = real_jj()
         self.repositories = 0
 
     def environment(self, agent: bool, **extra: str) -> dict[str, str]:
-        """The test's agent or person environment (self.agent, self.person) with EXTRA."""
-        return {**(self.agent if agent else self.person), **extra}
+        """The test's person environment with EXTRA: every moved test runs jj as a person (AGENT false)."""
+        return {**self.person, **extra}
 
-    def jj(self, repository: Path, *arguments: str, agent: bool, real: bool = False, input: str | bytes | None = None,
-           extra: dict[str, str] | None = None, text: bool = True) -> subprocess.CompletedProcess[str]:
+    def jj(self, repository: Path, *arguments: str, agent: bool, real: bool = False,
+           extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return self.launch(
             [self.jj_binary if real else "jj", *arguments],
             cwd=repository,
             env=self.environment(agent, **(extra or {})),
-            input=input,
-            text=text,
         )
 
     def repository(self, agent: bool) -> Path:
@@ -355,8 +350,8 @@ class JjShimInARepository(BoundedTestCase):
         self.assertEqual(result.stderr, "")
 
     def test_jj_message_reads_a_repository_after_the_command_for_trailer_decisions(self) -> None:
-        # A writing command the shim does not check (`jj squash`) names its repository after the command: the trailer
-        # decision is that repository's, not the current directory's.
+        # A writing command (`jj squash`) names its repository after the command: the trailer decision is that
+        # repository's, not the current directory's.
         overlay = self.real_session_overlay()
         repository = self.repository(False)
         made = self.jj(repository, "commit", "-m", "base", agent=False)

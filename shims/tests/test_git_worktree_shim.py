@@ -548,39 +548,23 @@ class GitAliasesTest(BoundedTestCase):
 
     def git_run(self, repository: Path, *arguments: str, agent: bool, real: bool = False,
             extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        command_arguments = list(arguments)
-        subcommand = 0
-        while subcommand < len(command_arguments):
-            option = command_arguments[subcommand]
-            if option in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"}:
-                subcommand += 2
-            elif option.startswith("-"):
-                subcommand += 1
-            else:
-                break
-        if subcommand < len(command_arguments) and command_arguments[subcommand] == "commit" and "--allow-empty" not in command_arguments:
-            command_arguments.insert(subcommand + 1, "--allow-empty")
-        command = ["/usr/bin/git" if real else "git", *command_arguments]
+        command = ["/usr/bin/git" if real else "git", *arguments]
         return self.launch(command, cwd=repository, env=self.environment(agent, **(extra or {})))
 
-    def repository(self, agent: bool, remote: bool = True, under: Path | None = None) -> Path:
-        """A new repository under UNDER, else under the TMPDIR the shim gets. Its remote keeps it from being a
-        throwaway repository (scripts/throwaway-repository.sh), whose agent commit gets no Omp-Session trailer; REMOTE false leaves it one when it is under a temporary
-        root, whatever TMPDIR this test runs under."""
+    def repository(self, agent: bool) -> Path:
+        """A new repository under the TMPDIR the shim gets, whose remote keeps it from being a throwaway repository
+        (scripts/throwaway-repository.sh), where an agent's commit gets no Omp-Session trailer."""
         self.repositories += 1
-        repository = (under or self.tmpdir) / f"repo-{self.repositories}"
+        repository = self.tmpdir / f"repo-{self.repositories}"
         repository.mkdir()
         initialized = self.git_run(repository, "init", "-q", agent=agent)
         self.assertEqual(initialized.returncode, 0, initialized.stderr)
-        if remote:
-            added = self.git_run(repository, "remote", "add", "origin", "https://example.invalid/leak-test.git", agent=agent)
-            self.assertEqual(added.returncode, 0, added.stderr)
+        added = self.git_run(repository, "remote", "add", "origin", "https://example.invalid/leak-test.git", agent=agent)
+        self.assertEqual(added.returncode, 0, added.stderr)
         return repository
 
     def stage(self, repository: Path, name: str, text: str, agent: bool) -> None:
-        path = repository / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        (repository / name).write_text(text, encoding="utf-8")
         added = self.git_run(repository, "add", name, agent=agent)
         self.assertEqual(added.returncode, 0, added.stderr)
 
