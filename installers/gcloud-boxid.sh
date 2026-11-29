@@ -16,8 +16,8 @@ set -euo pipefail
 #                                            reads dispatch as before; and
 #                                            gke_theorem-agent-infra_us-central1_theorem-multikueue,
 #                                            the Kueue MultiKueue manager, where a box creates and
-#                                            reads its build Jobs (dispatch://INFRA-5858, R3). It
-#                                            holds no credential: gke-gcloud-auth-plugin takes its
+#                                            reads its build Jobs.
+#                                            It holds no credential: gke-gcloud-auth-plugin takes its
 #                                            token from gcloud. While ~/.kube/config has no context
 #                                            of the manager (installers/gcloud-sdk.sh ran before it
 #                                            named the manager), the file holds dispatch's context

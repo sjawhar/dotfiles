@@ -8,7 +8,7 @@ auto-provisioned and their names carry no meaning), it prints the nodes in that 
 and memory they hold, what the pods on them ask for, and the share that is asked for -- the
 packing. It reads nodes and pods and writes nothing. With no --context it reads each worker
 cluster of the Kueue MultiKueue manager theorem-multikueue, since the manager sends each build or
-grade Job to one of them and runs no pod itself (dispatch://INFRA-5858, R3).
+grade Job to one of them and runs no pod itself.
 
 Why it is here rather than in /tmp: this reading is half of the build-farm target in the speed
 log (dispatch://INFRA-6), and the two helper scripts that used to take it lived in /tmp, were

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Doctor's probes ask the route a box uses: Docker Hub's configured credential route, not a hardcoded broker
-helper, and the build pool's Job right on the Kueue MultiKueue manager, where a box creates its build Jobs
-(dispatch://INFRA-5858, R3)."""
+helper, and the build pool's Job right on the Kueue MultiKueue manager, where a box creates its build Jobs."""
 
 from __future__ import annotations
 

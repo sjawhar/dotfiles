@@ -259,7 +259,7 @@ cat "$STUB_DIR/az-reader"
 """
 DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
 GRADE = "gke_theorem-agent-infra_us-west1-b_grade-us-west1"
-# The Kueue MultiKueue manager: each check of a right to create Jobs asks it (dispatch://INFRA-5858, R3).
+# The Kueue MultiKueue manager: each check of a right to create Jobs asks it.
 MANAGER = "gke_theorem-agent-infra_us-central1_theorem-multikueue"
 FARM_SIGNER = "ossv-runs-signer@theorem-agent-infra.iam.gserviceaccount.com"
 BOX_SIGNER = "build-io-signer@theorem-agent-infra.iam.gserviceaccount.com"

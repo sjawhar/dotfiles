@@ -91,8 +91,8 @@ ALONE_CORES = 1.5
 RUNS_BUCKET = "gs://theorem-ossv-runs"
 # The build workers of the Kueue MultiKueue manager theorem-multikueue, in the order the manager
 # lists them (agent-infra cluster-grants/manager.go, managerWorkerNames): the manager sends a
-# builds-ossv Job to dispatch or to theorem-us-central1, and runs no pod itself
-# (dispatch://INFRA-5858, R3). read_pod says why it reads each of them.
+# builds-ossv Job to dispatch or to theorem-us-central1, and runs no pod itself.
+# read_pod says why it reads each of them.
 BUILD_WORKERS = (
     "gke_theorem-agent-infra_us-west1_dispatch",
     "gke_theorem-agent-infra_us-central1_theorem-us-central1",
@@ -861,7 +861,7 @@ def pod_not_read(pod: str, contexts: Sequence[str], unread: Mapping[str, str]) -
 
     With no unread worker, no worker holds the pod. That is not a wrong name: it is the usual
     state of a pod whose Job ended. So the text says why the pod is gone and where its evidence
-    remains (dispatch://INFRA-5858/comment/c1a9cbcd-928e-47a3-955b-d0becfcfb3e1).
+    remains.
 
     With an unread worker, the pod may still run there. So the text does not say that no worker
     holds the pod or that Kueue deleted it. It names each worker that answered NotFound, each

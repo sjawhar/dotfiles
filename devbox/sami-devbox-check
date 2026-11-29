@@ -60,7 +60,7 @@ KUBE_CONTEXT=gke_theorem-agent-infra_us-west1_dispatch
 # The Kueue MultiKueue manager theorem-multikueue (installers/gcloud-sdk.sh, KUBE_CLUSTERS). A box
 # creates its build Jobs and its grade Jobs there, and the manager sends each Job to a worker. So each
 # check of a right to create a Job, and each read of Jobs, asks the manager, and wants the answer that
-# agent-infra's grants on the manager give ACCOUNT (dispatch://INFRA-5858, R3).
+# agent-infra's grants on the manager give ACCOUNT.
 MANAGER_KUBE_CONTEXT=gke_theorem-agent-infra_us-central1_theorem-multikueue
 # The box-identity paths scripts from sami-rocqperf name (installers/gcloud-boxid.sh); the box half
 # gets the directory at the same path (agentbox binds it into every box). Named from HOME, not
@@ -387,8 +387,8 @@ n6_check() {
 # box: the farm's URL signer ossv-runs-signer@ and its run bucket, which the farm's own pods use
 # (row U05). Each is refused, and a failure that is not a refusal (REFUSED) fails the line.
 #
-# The grade pool: the MultiKueue manager, where a box creates its grade Jobs (dispatch://INFRA-5858,
-# R3). On grade-us-west1 ACCOUNT may create no grade Job: a Legion pod submits them there as
+# The grade pool: the MultiKueue manager, where a box creates its grade Jobs.
+# On grade-us-west1 ACCOUNT may create no grade Job: a Legion pod submits them there as
 # grade-submit@ (the census's row U15). On the manager the RoleBinding submit of namespace grade
 # names ACCOUNT, and its Role submit holds create on Jobs (agent-infra
 # grade/testdata/manager-grade.yaml, the render of grade/managergrade_test.go's managerGradeRender).

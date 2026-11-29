@@ -125,7 +125,7 @@ class GcloudSdkInstallerTest(unittest.TestCase):
                 self.assertEqual([call for call in again if call.startswith("--configuration ")], [])
 
     def test_the_multikueue_manager_gets_a_context_and_dispatch_stays_the_default(self) -> None:
-        """A box creates its build and grade Jobs on the manager theorem-multikueue (dispatch://INFRA-5858, R3), so
+        """A box creates its build and grade Jobs on the manager theorem-multikueue, so
         the installer writes the manager's context beside the others. A kubeconfig with no current context still
         gets dispatch's: the manager runs no pod, so a bare read of a Job's pods there would find none."""
         self.env["STUB_CONTEXT"] = ""

@@ -3,7 +3,7 @@
 
 Scripts written on sami-rocqperf name KUBECONFIG=/mnt/nvme/<user>/boxid/infra-kubeconfig. A script
 that names no context reads dispatch, as before. A box creates and reads its build Jobs on the Kueue
-MultiKueue manager theorem-multikueue (dispatch://INFRA-5858, R3), so the file holds the manager's
+MultiKueue manager theorem-multikueue, so the file holds the manager's
 context too. Both come from ~/.kube/config, where installers/gcloud-sdk.sh writes them, and neither
 holds a credential: gke-gcloud-auth-plugin takes its token from gcloud. A ~/.kube/config that an
 earlier gcloud-sdk.sh wrote has no context of the manager: the run then exits 0, says so, and writes

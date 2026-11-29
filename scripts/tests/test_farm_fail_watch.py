@@ -991,7 +991,7 @@ class APodNamedDirectly(unittest.TestCase):
 
 class APodIsReadOnTheWorkerThatRunsIt(unittest.TestCase):
     """The MultiKueue manager theorem-multikueue runs no pod: it sends a builds-ossv Job to dispatch or to
-    theorem-us-central1 (dispatch://INFRA-5858, R3). The watch has the pod's name and not the Job's, so it reads
+    theorem-us-central1. The watch has the pod's name and not the Job's, so it reads
     the pod by that name on each build worker in turn and keeps the first that has it."""
 
     DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
@@ -1044,8 +1044,7 @@ class APodIsReadOnTheWorkerThatRunsIt(unittest.TestCase):
 class APodNoWorkerHoldsIsSaidToBeGone(unittest.TestCase):
     """A pod that no worker holds is the usual state of a pod whose Job ended, not a wrong name: Kueue deletes the
     Job's copy on the worker, and its pods, seconds after the Job ends. So each message that says the pod was not
-    read says that, and names where the evidence remains: the farm's record (result.json) and Cloud Logging (the
-    architect's condition, dispatch://INFRA-5858/comment/c1a9cbcd-928e-47a3-955b-d0becfcfb3e1)."""
+    read says that, and names where the evidence remains: the farm's record (result.json) and Cloud Logging."""
 
     GONE = "Kueue deletes the Job's copy on the worker, and its pods, seconds after the Job ends"
 
@@ -1165,7 +1164,7 @@ class AFarmRunsUnreadWorkerIsNamedInItsMissingEntry(unittest.TestCase):
 
 class APodsMessageSaysWhyThePodWasNotReadOnce(unittest.TestCase):
     """For --pod, the text that says why no worker gave the pod (pod_not_read) is the message's headline. The message
-    gives that text one time: "Could not be read:" does not give it again in other words (dispatch://INFRA-5858)."""
+    gives that text one time: "Could not be read:" does not give it again in other words."""
 
     DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
     CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"

@@ -10801,7 +10801,7 @@ probe_gcloud() {
 }
 probe_gke() {
     # The build pool the agents submit jobs to: the Kueue MultiKueue manager, which sends each Job
-    # to a worker (dispatch://INFRA-5858, R3). Each account holds the Job verbs there that it holds
+    # to a worker. Each account holds the Job verbs there that it holds
     # in builds on dispatch (agent-infra cluster-grants/managersubmit.go, managerSubmitGrants). The
     # plugin that gets its credential (gke-gcloud-auth-plugin) is a symlink into the SDK, so this
     # fails wherever gcloud does.

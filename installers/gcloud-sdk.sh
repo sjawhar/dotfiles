@@ -42,7 +42,7 @@ KUBE_PROJECT=theorem-agent-infra
 # default (dispatch://INFRA-4466, asked for by dispatch://INFRA-5098 R3), and a build worker of the
 # manager. theorem-multikueue: the Kueue MultiKueue manager, where a box creates its build and grade
 # Jobs and reads them, and which sends each Job to one of its workers, dispatch, theorem-us-central1
-# and grade-us-west1 (dispatch://INFRA-5858, R3). sami-rocqperf's ~/.kube/config on 2026-11-03 had
+# and grade-us-west1. sami-rocqperf's ~/.kube/config on 2026-11-03 had
 # the first two and three stockprobe-gke-* contexts, whose clusters no longer exist (`gcloud
 # container clusters list`).
 KUBE_CLUSTERS=(
