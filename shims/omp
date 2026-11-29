@@ -166,11 +166,11 @@ fi
 # defined, else the machine's own default below; a misread costs only these links.
 #
 # A machine whose bare `omp` starts a named profile says so in a file of its own, outside this
-# repo: ${XDG_CONFIG_HOME:-$HOME/.config}/omp/profile, holding the profile's name. Sami's personal
-# machine (oryx) holds `personal`, so his sessions there start on his own accounts and memory
-# without a flag. A machine without the file keeps the default profile. The shim exports the name
-# as OMP_PROFILE, so omp, its subagents, its scripted `omp -p` runs and shims/ctx (which picks the
-# personal memory server by it) all see it. `--profile default` still starts the default profile.
+# repo: ${XDG_CONFIG_HOME:-$HOME/.config}/omp/profile, holding the profile's name. A machine
+# without the file keeps the default profile; oryx, Sami's personal machine, has none, and its
+# omp/context file says `personal` instead. The shim exports the name as OMP_PROFILE, so omp, its
+# subagents, its scripted `omp -p` runs and shims/ctx all see it. `--profile default` still starts
+# the default profile.
 # omp removes OMP_PROFILE from a default-profile session's environment, so on such a machine a
 # launch that resolves to the default exports OMP_IN_DEFAULT_PROFILE=1, and an omp it starts with
 # no profile named stays in the default instead of taking the file's.
@@ -464,10 +464,18 @@ fi
 # or changed the built one (omp's /mcp disable writes it), keeps that file, unscoped from then on.
 # config.scopes.yml is a settings overlay whose skills.ignoredSkills is omp/config.yml's
 # list, the local overlay's when it sets one, and every skill the context and host exclude: a
-# later overlay's list replaces an earlier one's, so it must carry all three. It goes right after
-# the dotfiles overlays, so a caller's own overlays still win. Each file is written whole under a
-# temporary name and renamed into place, so concurrent launches never leave or read a partial file.
-# Without a yq that reads all three, the session starts unscoped and says so.
+# later overlay's list replaces an earlier one's, so it must carry all three. Its
+# skills.customDirectories holds, in this order, the directories the local overlay, omp/config.yml
+# and the profile's own agent/config.yml list (oryx's names ~/src/dojo/skills), then the skill pools
+# skills-sources.json names: <root>/skills under this checkout, or the pool's ompSkillsDir. omp
+# skips one that does not exist, so a pool a machine lacks costs nothing. omp reads the setting at
+# every skill discovery; the pools came from an extension's resources_discover until 2026-11-28,
+# which omp's rediscovery for an unknown skill:// name drops (dispatch://HOME-380), so a session
+# lost every pool the first time it named a skill it lacked. The list also replaces a project's own
+# skills.customDirectories (on 2026-11-28 no project under ~/src set one). The overlay goes right
+# after the dotfiles overlays, so a caller's own overlays still win. Each file is written whole under
+# a temporary name and renamed into place, so concurrent launches never leave or read a partial file.
+# Without a yq that reads them all, the session starts unscoped and says so.
 # Claude Code's CLAUDE_CONFIG_DIR (.bashrc points it at the tracked .claude/) also opts omp into
 # Claude Code's user root, and omp then loads the stale plugin copies of Claude Code's plugin
 # registry (.claude/plugins/cache) as duplicate skills (sjawhar/*, superpowers/*, knives/*) in
@@ -483,16 +491,26 @@ scope_excluded() {
 }
 scope_build() { # scope_build AGENT_DIR CONTEXT HOST
     local dir="$1" lists='(load(strenv(SCOPE_CONFIG)).skills.ignoredSkills // [])'
+    local dirs='(load(strenv(SCOPE_CONFIG)).skills.customDirectories // [])'
     local built="$1/mcp.json.built.$$" settings="$1/config.scopes.yml"
     local -x SCOPE_MANIFEST="$DOTFILES_DIR/omp/scopes.yml" SCOPE_CONTEXT="$2" SCOPE_HOST="$3" \
-        SCOPE_CONFIG="$overlay" SCOPE_LOCAL="$local_overlay"
-    [[ -f "$local_overlay" ]] && lists+=' + (load(strenv(SCOPE_LOCAL)).skills.ignoredSkills // [])'
+        SCOPE_CONFIG="$overlay" SCOPE_LOCAL="$local_overlay" SCOPE_PROFILE="$1/config.yml" \
+        SCOPE_POOLS="$DOTFILES_DIR/skills-sources.json" SCOPE_DOTFILES="$DOTFILES_DIR"
+    if [[ -f "$local_overlay" ]]; then
+        lists+=' + (load(strenv(SCOPE_LOCAL)).skills.ignoredSkills // [])'
+        dirs="(load(strenv(SCOPE_LOCAL)).skills.customDirectories // []) + $dirs"
+    fi
+    [[ -f "$SCOPE_PROFILE" ]] && dirs+=' + (load(strenv(SCOPE_PROFILE)).skills.customDirectories // [])'
+    [[ -f "$SCOPE_POOLS" ]] && dirs+=' + [load(strenv(SCOPE_POOLS)).sources[] | select(.omp != false)
+            | (.ompSkillsDir // (strenv(SCOPE_DOTFILES) + "/" + .root + "/skills"))]'
     if yq -o=json -I2 "(load(strenv(SCOPE_MANIFEST)) | $(scope_excluded mcp)) as \$drop
             | .mcpServers |= with_entries(select((.key as \$k | \$drop | any_c(. == \$k)) | not))
             | .disabledServers = ((.disabledServers // []) + \$drop | unique)
             | del(.disabledServers | select(length == 0))" \
             "$DOTFILES_DIR/omp/mcp.json" >"$built" \
-        && yq "($lists + ($(scope_excluded skills))) | unique | {\"skills\": {\"ignoredSkills\": .}}" \
+        && yq "{\"skills\": {\"ignoredSkills\": (($lists + ($(scope_excluded skills))) | unique),
+                \"customDirectories\": (($dirs) | unique)}}
+            | del(.skills.customDirectories | select(length == 0))" \
             "$SCOPE_MANIFEST" >"$settings.new.$$"; then
         mirror_copy "$built" "$dir" mcp.json
         if cmp -s "$settings.new.$$" "$settings"; then rm -f "$settings.new.$$"; else mv -f "$settings.new.$$" "$settings"; fi

@@ -506,7 +506,7 @@ class OmpProfileLinks(unittest.TestCase):
         self.assertFalse((self.omp / "profiles").exists())
 
     def test_a_machine_file_names_the_profile_of_a_bare_launch(self) -> None:
-        """oryx, Sami's personal machine, holds `personal` in $XDG_CONFIG_HOME/omp/profile."""
+        """A machine's $XDG_CONFIG_HOME/omp/profile names the profile of a bare launch."""
         (self.home / ".config" / "omp").mkdir()
         (self.home / ".config" / "omp" / "profile").write_text("theorem\n", encoding="utf-8")
         self.assertEqual(self.launched_env(), ("theorem", "unset"))

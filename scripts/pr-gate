@@ -113,7 +113,7 @@ fi
 # A GitHub-native review (state APPROVED / CHANGES_REQUESTED, often an empty body - Sami's own approve on #20200)
 # is bound to its commit_id; fold it in as "<state> at <commit_id>" so it names its head and carries grammar. A bot
 # review names its head in the BODY, which is read first and wins (the queue's body-not-commit_id rule, 2026-09-25).
-# The merge queue's own APPROVE (merge-one.sh / rest-merge.sh) posts under the admin PAT, so it is ALSO login
+# The merge queue's own APPROVE (merge-one.sh / rest-merge.sh) was posted as sjawhar, so it is ALSO login
 # sjawhar with state APPROVED - indistinguishable from a human approve by identity, only by its body (the queue's
 # "Verified ... at head <sha>" format). A failed merge leaves that approve behind; it must never read as a verdict
 # for the next gate run (#20200's 01:51 approve was misread as Sami's, 2026-09-26). Excluded by body on both reads.
