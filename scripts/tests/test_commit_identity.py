@@ -5,8 +5,10 @@ Every cybermonklabs repository but oh-my-pi (noreply, by its checkout's own conf
 commits as sami@thecybermonk.com; every theorem-labs repository commits as sami@theorem.dev. git
 matches a clone by its remote URL (.gitconfig's includes), so a git clone with a remote in both
 organizations commits as cybermonk. jj takes the identity git resolves for the backing git repository,
-through shims/jj. Each case makes one commit in a scratch repository under a HOME of its own, whose
-~/.dotfiles is this checkout, and reads the commit's author and committer.
+through shims/jj. An agent session, whose launcher includes gh-app-routes.gitconfig, commits as the
+GitHub App's bot over every one of these, a repository's own config included. Each case makes one
+commit in a scratch repository under a HOME of its own, whose ~/.dotfiles is this checkout, and reads
+the commit's author and committer.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 
 from leak_terms_fixture import leak_check_environment  # scripts/tests/conftest.py puts shims/tests on sys.path
@@ -34,6 +37,8 @@ DEFAULT = "Sami Jawhar <sami@trajectorylabs.net>"
 CYBERMONK = "Sami Jawhar <sami@thecybermonk.com>"
 THEOREM = "Sami Jawhar <sami@theorem.dev>"
 NOREPLY = "Sami Jawhar <sjawhar@users.noreply.github.com>"
+AGENT = "sjawhar-agent[bot] <329211056+sjawhar-agent[bot]@users.noreply.github.com>"
+LEGION_ROLE = "legion-implementer[bot] <343353655+legion-implementer[bot]@users.noreply.github.com>"
 
 
 def wait_for_child(pid: int, comm: str, limit: float = 600) -> bool:
@@ -86,34 +91,80 @@ class Home(unittest.TestCase):
                     "GIT_CONFIG_NOSYSTEM": "1", "TMPDIR": str(self.tmp),
                     "JJ_CONFIG": f"{machine}{os.pathsep}{self.home / '.dotfiles' / '.jjconfig.toml'}"}
 
-    def run_ok(self, *argv: str, cwd: Path, env: dict[str, str | None] | None = None) -> str:
+    def run_ok(self, *argv: str, cwd: Path, env: Mapping[str, str | None] | None = None) -> str:
         r = self.run_command(*argv, cwd=cwd, env=env)
         self.assertEqual(r.returncode, 0, f"{argv}: {r.stdout}{r.stderr}")
         return r.stdout
 
-    def run_command(self, *argv: str, cwd: Path, env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
+    def run_command(self, *argv: str, cwd: Path, env: Mapping[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
         """ARGV in this HOME's environment, with ENV's variables set over it (None removes one)."""
         merged = {**self.env, **(env or {})}
         return subprocess.run(argv, cwd=cwd, env={k: v for k, v in merged.items() if v is not None},
                               capture_output=True, text=True, timeout=300, check=False)
 
+    def agent_session(self) -> dict[str, str]:
+        """The include every agent launcher exports (scripts/agent-session, scripts/agentbox, shims/gh)."""
+        return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path",
+                "GIT_CONFIG_VALUE_0": str(self.home / ".dotfiles" / "gh-app-routes.gitconfig")}
+
 
 class GitIdentityTest(Home):
-    def git(self, *argv: str, cwd: Path) -> str:
-        return self.run_ok(REAL_GIT, *argv, cwd=cwd)
+    def git(self, *argv: str, cwd: Path, env: Mapping[str, str | None] | None = None) -> str:
+        return self.run_ok(REAL_GIT, *argv, cwd=cwd, env=env)
 
-    def commit_identity(self, *remotes: str, local_email: str | None = None) -> tuple[str, str]:
-        """The author and committer of one commit in a new repository with REMOTES."""
+    def commit_identity(self, *remotes: str, local_email: str | None = None, worktree: bool = False,
+                        options: tuple[str, ...] = (), env: Mapping[str, str | None] | None = None) -> tuple[str, str]:
+        """The author and committer of one commit in a new repository with REMOTES, or in a linked worktree of it,
+        made with git's OPTIONS in ENV. LOCAL_EMAIL is the repository's own identity, as `git-identity` sets it."""
         repo = Path(tempfile.mkdtemp(dir=self.tmp, prefix="repo-"))
         self.git("init", "-q", str(repo), cwd=self.tmp)
         for i, url in enumerate(remotes):
             self.git("remote", "add", f"r{i}", url, cwd=repo)
         if local_email:
+            self.git("config", "--local", "user.name", "Sami Jawhar", cwd=repo)
             self.git("config", "--local", "user.email", local_email, cwd=repo)
+        where = repo
+        if worktree:
+            self.git("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+            where = Path(f"{repo}-worktree")
+            self.git("worktree", "add", "-q", "--detach", str(where), cwd=repo)
         # The scratch HOME has no signing key, and signing is not what is under test.
-        self.git("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
-        author, committer = self.git("log", "-1", "--format=%an <%ae>%n%cn <%ce>", cwd=repo).splitlines()
+        self.git(*options, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x", cwd=where, env=env)
+        author, committer = self.git("log", "-1", "--format=%an <%ae>%n%cn <%ce>", cwd=where).splitlines()
         return author, committer
+
+    def test_an_agent_session_commits_as_the_github_app_over_the_repositorys_own_identity(self) -> None:
+        # A clone whose own config names Sami (`git-identity th`) shares it with every linked worktree of it, and
+        # .gitconfig's rules name him for every theorem-labs and cybermonklabs clone. git reads the include as
+        # command-line config, after all of them.
+        for remotes in (("https://github.com/theorem-labs/agent-infra.git",),
+                        ("https://github.com/cybermonklabs/legion.git",), ()):
+            for local_email in ("sami@theorem.dev", None):
+                for worktree in (False, True):
+                    with self.subTest(remotes=remotes, local_email=local_email, worktree=worktree):
+                        self.assertEqual(self.commit_identity(*remotes, local_email=local_email, worktree=worktree,
+                                                              env=self.agent_session()), (AGENT, AGENT))
+
+    def test_a_persons_shell_keeps_the_repositorys_own_identity(self) -> None:
+        # The same clone and worktree without the include: the clone's own address, not the theorem-labs rule's.
+        for worktree in (False, True):
+            with self.subTest(worktree=worktree):
+                self.assertEqual(self.commit_identity("https://github.com/theorem-labs/agent-infra.git",
+                                                      local_email="sjawhar@users.noreply.github.com", worktree=worktree),
+                                 (NOREPLY, NOREPLY))
+
+    def test_a_callers_own_identity_still_wins_in_an_agent_session(self) -> None:
+        # A caller's `git -c`, which git reads after GIT_CONFIG_COUNT, and the Legion daemon's GIT_AUTHOR_* and
+        # GIT_COMMITTER_*, which give each role its own App.
+        name, email = LEGION_ROLE.removesuffix(">").split(" <")
+        for how, options, env in (
+                ("git -c", ("-c", f"user.name={name}", "-c", f"user.email={email}"), self.agent_session()),
+                ("environment", (), {**self.agent_session(), "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                                     "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email})):
+            with self.subTest(how=how):
+                self.assertEqual(self.commit_identity("https://github.com/theorem-labs/agent-infra.git",
+                                                      local_email="sami@theorem.dev", options=options, env=env),
+                                 (LEGION_ROLE, LEGION_ROLE))
 
     def test_a_cybermonklabs_remote_in_each_url_form_commits_as_cybermonk(self) -> None:
         for repository in ("cybermonklabs/legion", "cybermonklabs/oh-my-pi"):
@@ -192,7 +243,7 @@ class JjIdentityTest(Home):
         # The shim scans each message for leak terms, so it reads the test term list.
         self.env.update(leak_check_environment(path))
 
-    def jj(self, *argv: str, cwd: Path, signed: bool = False, env: dict[str, str | None] | None = None) -> str:
+    def jj(self, *argv: str, cwd: Path, signed: bool = False, env: Mapping[str, str | None] | None = None) -> str:
         # The scratch HOME has no signing key and no watchman, and only the signing case is about signing.
         return self.run_ok("jj", *self.jj_options(signed), *argv, cwd=cwd, env=env)
 
@@ -653,17 +704,24 @@ class JjIdentityTest(Home):
 
     def test_the_shim_jj_config_and_git_identity_name_the_same_addresses(self) -> None:
         # The scopes turn git's address into jj's, git-identity sets one of them, and the shim re-authors only from
-        # one of them: an address missing from any list would leave @ with an author nothing replaces.
+        # one of them or the agent session's: an address missing from any list would leave @ with an author nothing
+        # replaces. The agent session's reaches jj as JJ_EMAIL, not through a scope, so its one source is
+        # gh-app-routes.gitconfig.
         scopes = set(re.findall(r'^--when\.environments = \["DOTFILES_GIT_EMAIL=([^"]+)"\]$',
                                 (DOTFILES / ".jjconfig.toml").read_text(encoding="utf-8"), re.M))
         known = set(re.findall(r'^[A-Z]+_EMAIL="([^"]+)"$', (DOTFILES / "scripts" / "git-identity").read_text(encoding="utf-8"),
                                re.M))
-        cases = re.findall(r"^\s+((?:[\w.+-]+@[\w.-]+)(?: \| [\w.+-]+@[\w.-]+)*)\) return 0 ;;$",
-                           (DOTFILES / "shims" / "jj").read_text(encoding="utf-8"), re.M)
+        shim = (DOTFILES / "shims" / "jj").read_text(encoding="utf-8")
+        cases = re.findall(r"^\s+((?:[\w.+-]+@[\w.-]+)(?: \| [\w.+-]+@[\w.-]+)*)\) return 0 ;;$", shim, re.M)
+        agent = re.findall(r'^\s+"([^"]+)"\) return 0 ;;$', shim, re.M)
+        routes = {key: self.run_ok(REAL_GIT, "config", "--file", str(DOTFILES / "gh-app-routes.gitconfig"), "--get",
+                                   f"user.{key}", cwd=self.tmp).strip() for key in ("name", "email")}
         self.assertEqual(len(cases), 1, cases)
         self.assertEqual(len(scopes), 4, scopes)
         self.assertEqual(scopes, known)
         self.assertEqual(set(cases[0].split(" | ")), scopes)
+        self.assertEqual(agent, [routes["email"]])
+        self.assertEqual(AGENT, f"{routes['name']} <{routes['email']}>")
 
     def test_a_working_copy_commit_made_with_another_known_address_takes_gits(self) -> None:
         # The noreply address, say, from a repository that commits as cybermonk now.
@@ -857,6 +915,41 @@ class JjIdentityTest(Home):
         bot = "sjawhar-agent[bot] <329211056+sjawhar-agent[bot]@users.noreply.github.com>"
         self.env.update(JJ_USER="sjawhar-agent[bot]", JJ_EMAIL="329211056+sjawhar-agent[bot]@users.noreply.github.com")
         self.assertEqual(self.commit_identity(repo), (bot, bot))
+
+    def test_an_agent_session_commits_as_the_github_app_over_the_repositorys_own_identity(self) -> None:
+        # `git-identity th` sets the clone's git identity and its jj one; git's command-line config wins over both in
+        # git, so the shim gives it to jj as JJ_USER and JJ_EMAIL, which win over both in jj.
+        self.env.update(self.agent_session())
+        for own in ("none", "git", "git-and-jj"):
+            with self.subTest(own=own):
+                repo = self.init(f"src/agent-infra-{own}", "https://github.com/theorem-labs/agent-infra")
+                if own != "none":
+                    self.git("config", "--local", "user.email", "sami@theorem.dev", cwd=repo)
+                if own == "git-and-jj":
+                    self.jj("config", "set", "--repo", "user.email", "sami@theorem.dev", cwd=repo)
+                self.assertEqual(self.commit_identity(repo), (AGENT, AGENT))
+
+    def test_legions_jj_user_and_jj_email_still_win_in_an_agent_session(self) -> None:
+        name, email = LEGION_ROLE.removesuffix(">").split(" <")
+        self.env.update(self.agent_session())
+        self.env.update(JJ_USER=name, JJ_EMAIL=email)
+        repo = self.init("src/agent-infra", "https://github.com/theorem-labs/agent-infra")
+        self.assertEqual(self.commit_identity(repo), (LEGION_ROLE, LEGION_ROLE))
+
+    def test_an_undescribed_working_copy_commit_takes_the_identity_of_the_session_that_commits_it(self) -> None:
+        # A checkout a person's session and agent sessions share, as ~/.dotfiles is: the undescribed @ one of them made
+        # is the other's work once the other commits it.
+        repo = self.init("src/agent-infra", "https://github.com/theorem-labs/agent-infra")
+        self.jj("describe", "--quiet", "-m", "base", cwd=repo)
+        self.jj("new", "--quiet", cwd=repo)
+        (repo / "f").write_text("an agent's work\n", encoding="utf-8")
+        self.assertEqual(self.identity(repo), (THEOREM, THEOREM))
+        self.jj("commit", "--quiet", "-m", "an agent's change", cwd=repo, env=self.agent_session())
+        self.assertEqual(self.identity(repo, "@-"), (AGENT, AGENT))
+        (repo / "g").write_text("a person's work\n", encoding="utf-8")
+        self.assertEqual(self.identity(repo)[0], AGENT)  # the person's jj log snapshots @, so it is the committer
+        self.jj("commit", "--quiet", "-m", "a person's change", cwd=repo)
+        self.assertEqual(self.identity(repo, "@-"), (THEOREM, THEOREM))
 
     def test_any_other_checkout_commits_with_the_default_identity(self) -> None:
         for path, remotes in (("src/other", ()), ("src/legion-other", ("https://github.com/sjawhar/pivot",)),

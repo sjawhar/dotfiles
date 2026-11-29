@@ -1,4 +1,4 @@
-# Dynamic GitHub App credential routing.
+# Dynamic GitHub App credential routing, and the commit identity of the App.
 # This file is included into git config only by agent launchers (cld/oc/omp),
 # never by interactive shells. gh-app-token derives the owner from each
 # credential request path (useHttpPath) and answers or quits for every
@@ -11,3 +11,18 @@
 [credential "https://github.com/"]
 	helper =
 	helper = !gh-app-token agent
+
+# An agent session commits as the App it pushes as: sjawhar-agent, the [gh-app "agent"]
+# profile in .gitconfig (app-id 4943528), whose bot account is GitHub user 329211056.
+# Launchers include this file through GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n and
+# GIT_CONFIG_VALUE_n (scripts/agent-session, scripts/agentbox, shims/gh). git reads those as
+# command-line config, after the system, global, local and worktree files, so this identity
+# wins over .gitconfig's remote-URL rules (sami@theorem.dev for every theorem-labs clone) and
+# over a clone's own user.* (`git-identity`), which every linked worktree of the clone shares.
+# A person's shell does not include this file and keeps those identities. Three things still
+# win over this one: a caller's own `git -c user.*`, which git reads after GIT_CONFIG_COUNT;
+# GIT_AUTHOR_* and GIT_COMMITTER_*, which the Legion daemon sets to each role's App; and
+# `git commit --author`. jj gets this identity from shims/jj, as JJ_USER and JJ_EMAIL.
+[user]
+	name = sjawhar-agent[bot]
+	email = 329211056+sjawhar-agent[bot]@users.noreply.github.com
