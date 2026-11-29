@@ -155,7 +155,7 @@ retry:
     # key reaches, then the Codex subscription when its window is open — and
     # when no link is usable the spawn refuses, naming the chain key and every
     # link it tried, instead of answering. The caller then runs a Claude reader
-    # that did not write the change, and labels that review same-family.
+    # that did not write the change.
     #
     # They were `[]` until 2026-10-29, which is why no cross-family review ran
     # between the Codex usage limit of 2026-10-29 and its 2026-11-04 reset, and
