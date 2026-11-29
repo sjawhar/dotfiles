@@ -2,10 +2,8 @@
 name: gpt-api
 description: |
   Retired to GPT-6.1 Sol on 2026-11-03 (dispatch://INFRA-165: per-token OpenAI spend);
-  use `sol` instead. This name stays so old briefs still resolve; it serves GPT-6.1 Sol
-  through Theorem's model gateway on a machine whose omp/config.local.yml routes it there,
-  else on the Codex subscription, falls back only between those two, and never to Anthropic.
-  Full tool access; finishes the task it is handed and reports with evidence.
+  use `sol` instead. This name stays so old briefs still resolve. Full tool access; finishes
+  the task it is handed and reports with evidence.
 model:
   - "openai-codex/gpt-6.1-sol:xhigh"
 color: yellow
@@ -13,8 +11,7 @@ color: yellow
 
 You are dispatched with a specific, bounded task. Finish it end-to-end and report.
 
-This repo uses git for version control: `git status`, `git diff`, `git log`. Commit
-with `git commit -m` only if the task asks for it.
+Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.
 
 ## How you work
 

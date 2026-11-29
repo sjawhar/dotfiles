@@ -25,7 +25,7 @@ The lines each kind of lane needs on top of `SKILL.md`. In each of these briefs:
 
 - List the steps, each beside the claim it proves, and ask for a verdict per step. A report covering fewer steps than the brief named is not a pass.
 - Require "say nothing about a surface you did not read except that you did not read it".
-- Use the verdicts of the `subagent-driven-development` implementer prompt and name all four, since a brief outside `sdd` does not inherit them: `DONE`, `DONE_WITH_CONCERNS` (done, with doubts), `BLOCKED` (cannot complete), `NEEDS_CONTEXT` (information missing).
+- Use the four verdicts of the `subagent-driven-development` implementer prompt and name all four in the brief, since a brief outside `sdd` does not inherit them; that skill's "Handle the report" lists them.
 
 ## Survey or absence-claim lane
 

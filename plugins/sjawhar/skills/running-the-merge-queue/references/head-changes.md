@@ -19,7 +19,7 @@ jj log --no-graph -r '<verdict-sha> & ::<current-head>' -T 'commit_id ++ "\n"'
 
 ## 2. Classify the history shape
 
-- When an old verdict carries to a new head is in `landing-a-pr`'s review-and-readiness reference ("Review gates tied to a head"): a forward merge of the reviewed head, or a comparison of the PR's own diffs (section 3). The queue adds:
+- When an old verdict carries to a new head is in `landing-a-pr`'s review-and-readiness reference ("Review gates tied to a head"); section 3 is the comparison of the PR's own diffs. The queue adds:
 - A forward merge of main with no conflict keeps the approval: it changes none of the PR's own lines, and a PR need not contain the latest main. A merge that resolved a conflict is an integration update.
 - Appended commits keep ancestry, but the delta is not proven harmless. A round the owner documents as prose-only keeps the verdict and the thermonuclear pair when the diff between the two heads touches only comments and docs; check that diff with section 3. A code change needs review at the resulting code head.
 - An integration update keeps prior review only if its conflicts were prose-only and the PR's own code contribution is unchanged.

@@ -13,9 +13,9 @@ Theorem has now that it did not have at <window start>, and why that matters to 
 
 ## Sources, in this order
 1. The stream's records on its stream issue <KEY>: `stream.md` (its ledger: merged, measured, done), the latest
-   `summary.md`, and `scoreboard.json` (`dispatch read --issue <KEY> --artifact <name>`).
-2. Merged pull requests in the shared file <path> (fields: repo, number, title, user, merged_at, url, labels, body).
-   It is an index, not evidence: each body is cut to 600 characters, so open the pull request
+   `summary.md`, and `scoreboard.json` (`dispatch doc-read` reads each).
+2. Merged pull requests in the shared file <path>.
+   It is an index, not evidence: each body is cut short, so open the pull request
    (`gh pr view <n> -R <owner>/<repo>`) before you rest a claim on it. Run no broad GitHub search: the machine
    shares one rate limit.
 3. Releases, closed issues and result documents that the records link.

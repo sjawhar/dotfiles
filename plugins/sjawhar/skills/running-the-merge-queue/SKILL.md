@@ -20,7 +20,7 @@ Owners drive their PRs. You, the controller, check the gates and merge under the
 - Record each decision's source, time and scope: standing approvals (kept through handoffs until superseded), holds, release conditions, priorities, merge windows. Read the record again at each wake and before each merge.
 - Only a current decision sets a hold or a quiet window: never restore a lifted hold or infer a window from history.
 - Merge only by an ordinary protected squash merge, never under a permission inferred from earlier use. A grant given to this queue session stays live for it. Ask Sami once for a merge window: a span to merge READY PRs without asking per PR.
-- At registration, check the author, the account this session writes as (`gh api user --jq .login`), required reviews and CODEOWNERS. An approval that account cannot give is unmet until `landing-a-pr`'s repo merge rules name who gives it.
+- At registration, check the author, the account this session writes as (`gh api graphql -f query='{viewer{login}}'`), required reviews and CODEOWNERS. An approval that account cannot give is unmet until `landing-a-pr`'s repo merge rules name who gives it.
 - With no explicit priority, merge first what Sami's stated goal needs, then parents before children, then a corpus change (one that adds or rewrites a body of content, such as task data, that other open PRs edit) before those PRs, so they integrate with it. Never by READY arrival order.
 - Ask Sami with `dispatch ask` on the Dispatch issue the PR names, or on the queue record for a question about the whole queue. Dispatch is the issue tracker the `dispatch` skill covers.
 - Read [sequencing](references/sequencing.md) for holds that need a composition test, migration batches, colliding PRs, stacks, or reading a Dispatch answer.
@@ -29,7 +29,7 @@ Owners drive their PRs. You, the controller, check the gates and merge under the
 
 - Register each PR when it opens: owner, purpose, intended published parent, file scope, required gates, and the end-to-end scenarios the owner will run before merge. Give the owner the gate list then, so the packet arrives complete.
 - Act on packets, and on CI events for PRs that have one. Do not sweep all owners.
-- Owners drive their PRs while they are live. Every 30 minutes, find orphans: PRs whose owner is gone (`envoy_sessions` lists its session as neither live nor unresponsive) and that nobody will packet. Close or reassign one only under a current decision from Sami that names it. Until then it stays yours: keep it registered and report it in each queue status.
+- Owners drive their PRs while they are live. Every 30 minutes, find orphans: PRs whose owner is gone (`skill://envoy`, "Whether a session is live") and that nobody will packet. Close or reassign one only under a current decision from Sami that names it. Until then it stays yours: keep it registered and report it in each queue status.
 - Who sends the packet:
   - a PR for an issue a coordinator (the `sdd` lead) owns: that coordinator's gate packet, naming the head;
   - a PR with an active gate session (the session a coordinator assigned to check its gates): that session's packet, or a verdict on the PR naming the head from any other reviewer who is not the author;
@@ -54,7 +54,7 @@ Before you declare READY or merge, read [review evidence](references/review-evid
 
 ## 5. Check every gate
 
-- Run `pr-gate <owner/repo> <N> <head>` for GitHub's side of the gates, and read its reasons, not only its exit code.
+- Run `pr-gate` on the PR with the head you check (its header gives the arguments) for GitHub's side of the gates, and read its reasons, not only its exit code.
 - CI, mergeability, holds, the base, the file and commit scope and the Dispatch key at the head: check each as [merge mechanics](references/merge-mechanics.md) lists them.
 - Review: an independent review artifact on the PR names the head, with every blocking finding closed and every other one dispositioned. Your approval is not one.
 - Runtime code, CI configuration, scripts, Dockerfiles and infrastructure: after the ordinary review rounds, the owner (under `sdd`, the coordinator) runs `ce-simplify-code` once, then the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head. Never waived. Order and exceptions: [review evidence](references/review-evidence.md).

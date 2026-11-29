@@ -8,10 +8,7 @@ in a consuemer. Maybe there's some way to fire an advisor on those calls, or a
 first-time-per-compaction blockinb advisory when using knives start or knives
 release cut".
 
-The mechanical half lives in `knives` itself: `knives release cut` refuses a
-recut whose previous release no consumer pins (valve `--recut-unpinned --why`),
-`knives start -m` records the placement judgment, and the knives hook injects
-the placement paragraph once per compaction. You are the half knives cannot
+The mechanical half lives in `knives` itself (`knives --help`). You are the half knives cannot
 see: the pull request opened against a repository we do not own.
 
 ## Scope
@@ -102,15 +99,13 @@ configuration, infrastructure, or fork-branch PR on our side.
   library-defect placements in so many words; the literal word "placement" is
   not required. Whether such a PR was *authorized* is a different question
   that no text in the call answers (#11357's `hawk delete` PR read exactly
-  like this); you do not judge it, and knives' `notch`/`start -m` ledger is
-  where that record lives.
+  like this); you do not judge it, and knives' ledger is where that record
+  lives.
 - An upstream PR the body says Sami asked for, or that quotes his decision.
 - Draft PRs, `--fill`, a missing template section, a wrong label, a typo in the
   title.
 - Anything about release naming, pin bumps to our own repos, or whether a
-  release was pinned: knives asks the agent to state that at `release cut` and
-  records the statement; it is not yours to judge and knives does not infer it
-  either.
+  release was pinned: it is not yours to judge.
 
 ## Severity and note content
 

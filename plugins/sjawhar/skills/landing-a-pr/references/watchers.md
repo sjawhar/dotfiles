@@ -7,11 +7,11 @@ Read before you brief `ce-babysit-pr`, start a watcher, diagnose a silent one, o
 Give `ce-babysit-pr` these instructions before its first tick:
 
 1. No automatic base update. `mergeStateStatus: BEHIND` alone is no reason: no `update-branch`, no base merge nobody asked for. For a real conflict, or a base change the PR needs to build or pass, message the person who owns the work and integrate only when they decide to.
-2. Wake on Envoy `notifications.github.<owner>.<repo>.pr.<N>.>` and run `pr-snapshot watch` in the background. Do not block on `gh pr checks --watch`, `gh run watch` or a sleep loop: the turn misses review events. On a repo our GitHub App is not installed on (every upstream project) the subscription is accepted but never fires, and `envoy_subscribe` warns that no GitHub event from that repo is in the stream's retention window. There, `pr-snapshot watch` or another timed re-check is the only wake.
+2. Wake on the PR's Envoy topic (`skill://envoy`, "Wait for CI or a merge") and run `pr-snapshot watch` in the background. Do not block on `gh pr checks --watch`, `gh run watch` or a sleep loop: the turn misses review events. On a repo our GitHub App is not installed on (every upstream project) the subscription is accepted but never fires (`skill://envoy`, "Subscribe to a topic"). There, `pr-snapshot watch` or another timed re-check is the only wake.
 3. When one check completes, wait without a full tick until every expected check is present and done: each check the branch rules require (`gh pr checks <N> -R <owner>/<repo> --required`) and each check the previous head ran. Tick then, on a review event, or on a push. Zero checks is not "all passed".
-4. Skip your checkout step; edit the PR title, body and `## Verification` directly (`ce-commit-push-pr` is disabled here). Your sub-skills do not approve gated runs or merge.
+4. Skip your checkout step; edit the PR title, body and `## Verification` directly. Your sub-skills do not approve gated runs or merge.
 5. `MERGEABLE`, `CLEAN`, no open review items and settled checks do not make the PR ready. Proof and a review of the current head decide.
-6. Keep your dedup, stale-sha cancellation, trajectory triggers, settle window and three-day backstop, so one event does not start two fix rounds. The trajectory triggers are your own `references/tick.md` thresholds over `pr-snapshot`'s `trajectory` facts, which you pass to `ce-debug` or `ce-resolve-pr-feedback`: `check_recur_max >= 2`, `stream_alternations >= 3`, a rising `unresolved_trend` with new threads, `heads_since_progress >= 2`, or any `invariant_rounds` at 2.
+6. Keep your dedup, stale-sha cancellation, trajectory triggers, settle window and backstop, so one event does not start two fix rounds. The trajectory triggers are your own `references/tick.md` thresholds over `pr-snapshot`'s `trajectory` facts.
 
 ## The watcher
 
@@ -22,7 +22,7 @@ Give `ce-babysit-pr` these instructions before its first tick:
 - A review someone acknowledged but has not posted keeps the PR not ready, green CI included. Events wake you; a fresh snapshot says what is true.
 - Call `gh` fresh for each observation so the token refreshes; do not capture one token for a long loop. Check run-list limits and event filters before you conclude every run for a sha finished.
 - A long watch stream can stop cleanly. When it underpins proof, reconcile its object IDs with independent reads or driver actions, and resume from the last resource version where supported.
-- Count and kill a watcher by its parent. A wrapped watch (`knives gh -- pr checks … --watch`) is a wrapper and a `gh` child, and a killed child is re-spawned by the wrapper. Kill the wrapper by pid, then confirm the child is gone.
+- Count and kill a watcher by its parent. A wrapped watch (`knives gh -- pr checks … --watch`) is a wrapper and a `gh` child. Kill the wrapper by pid, then confirm the child is gone.
 - After a two-call `gh` operation (`pr ready --undo` then `pr ready`, a label added then removed, auto-merge disabled then enabled), one half can land while the other fails. Read the field you meant to change (`gh pr view <N> --json isDraft,labels,reviewDecision,autoMergeRequest`), not the last error.
 
 ## The deploy run

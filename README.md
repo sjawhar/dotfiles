@@ -35,53 +35,40 @@ again.
 
 ## SSH to oryx
 
-oryx has one SSH hostname, `oryx.thecybermonk.com`, which Cloudflare Access sends
-to sshd on oryx's port 22. `ssh oryx` offers the 1Password key first, then the
-YubiKey key (`~/.ssh/id_ed25519_sk_oryx_sami`). `forward-oryx` uses
-`forward/forward-oryx.ssh-config`, its own key and the service token. It never
-shares an SSH connection with `ssh oryx`. The phone setup below is a backup for
-when you are away from the laptop.
+`laptop/ssh-config` says how `ssh oryx` reaches oryx and which keys it offers;
+`forward/forward-oryx.ssh-config` says how `forward-oryx` does. The phone setup
+below is a backup for when you are away from the laptop.
 
 ## Oryx tunnel ports
 
-| Port on oryx `127.0.0.1` | Direction | Laptop end | Use |
-| --- | --- | --- | --- |
-| 12800 | RemoteForward | 127.0.0.1:12800 | URL (`forward open`) |
-| 12801 | LocalForward | 127.0.0.1:12801 | Callback bridge and `forward port` |
-| 12802 | LocalForward | 127.0.0.1:12802 | File preview |
-| 12803 | RemoteForward | 127.0.0.1:12803 | Browser relay |
-| 12804 | RemoteForward | 127.0.0.1:12804 | PC/SC for YubiKey use |
-| 12805 | LocalForward | 127.0.0.1:12805 | Browser grant feed |
-| 12806 | RemoteForward | 127.0.0.1:12806 | Audio |
-| 8776 | LocalForward | 127.0.0.1:8776 | Personal Dispatch (default omp profile) |
-| 9030 | LocalForward | 127.0.0.1:9030 | Personal Envoy listener |
-| 4223 | LocalForward | 127.0.0.1:4223 | Personal Envoy NATS |
-| 47820 | LocalForward | 127.0.0.1:47820 | Personal ctx server (`shims/ctx` in personal-context sessions, through `~/.local/share/ctx-personal/server-url`) |
+`forward/forward-oryx.ssh-config` lists the tunnel's ports and their direction. What forward's own
+ports carry:
+
+| Port | Use |
+| --- | --- |
+| 12800 | URL (`forward open`) |
+| 12801 | Callback bridge and `forward port` |
+| 12802 | File preview |
+| 12803 | Browser relay |
+| 12804 | PC/SC for YubiKey use |
+| 12805 | Browser grant feed |
+| 12806 | Audio |
 
 ## Oryx
 
-Run `bash ~/.dotfiles/oryx/install.sh` once on oryx. It arms the
-`dotfiles-follow` user timer with oryx's drop-in, so oryx's `~/.dotfiles`
-follows `origin/main` every 10 minutes.
-It needs no Tailscale; `oryx-edge-cutover` writes oryx's forward configuration.
-Run it as `agent`, the sudo user: it also enables and starts `bluetooth` and
-turns on lingering for `sami`, because the Galaxy A15 agent phone line pairs with
-oryx over Bluetooth and its bridge runs in `sami`'s user session.
+Run `bash ~/.dotfiles/oryx/install.sh` once on oryx, as `agent`, the sudo user;
+its header says what it does.
 
-Oryx has no packaged 1Password CLI, so the installer first links
-`~/.config/mise/conf.d/op.toml` to `~/.dotfiles/oryx/mise-op.toml`, oryx's own
-mise pin of `op`, then runs `mise install op` while it holds
-`$MISE_DATA_DIR/.dotfiles-install.lock`. `bash ~/.dotfiles/oryx/install.sh op`
-runs only that step, with no `sudo`. The shared `mise.toml` pins no `op`, so the
+Oryx has no packaged 1Password CLI, so the installer links oryx's own mise pin
+of `op`. The shared `mise.toml` pins no `op`, so the
 laptop keeps its packaged `/usr/bin/op`. To roll back, revert, then remove
 `~/.config/mise/conf.d/op.toml` on oryx; a revert alone leaves a dangling link
 that `mise` skips.
 
 `oryx-tunnel-enrol`, which `bash ~/.dotfiles/installers/forward.sh daemon` runs,
 writes the line in `oryx/oryx-tunnel.key-options` in front of the laptop's
-tunnel key in `agent`'s `~/.ssh/authorized_keys`. sshd on oryx must also set
-`AllowStreamLocalForwarding no`. The tunnel reaches sshd on port 22, so this
-setting applies to every session there.
+tunnel key in `agent`'s `~/.ssh/authorized_keys`. The header of
+`oryx/oryx-tunnel.key-options` says what sshd on oryx must also set.
 
 ## Phone
 

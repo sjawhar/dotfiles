@@ -48,11 +48,11 @@ Read `references/briefs.md` before the first dispatch, and `references/acceptanc
 
 ## 6. Acceptance after each slice
 
-Once a slice's tasks are merged into its branch, dispatch `deep` acceptance for its outcome; the last slice runs every driver in the plan (the script or command that runs a scenario through the real surface). The acceptance worker dispatches no reviewer: it writes a failing test for each defect and sends both to the implementer session that built the slice. Mark every scenario `RAN`, `BLOCKED` or `WAIVED-BY-SAMI` as `references/acceptance.md` defines them. A `BLOCKED` scenario holds that slice's merge until every scenario runs or Sami waives its named blocker; independent work continues.
+Once a slice's tasks are merged into its branch, dispatch `deep` acceptance for its outcome; the last slice runs every driver in the plan (the script or command that runs a scenario through the real surface). The acceptance worker dispatches no reviewer: it writes a failing test for each defect and sends both to the implementer session that built the slice. Mark every scenario with its marker as `references/acceptance.md` says. A `BLOCKED` scenario holds that slice's merge until every scenario runs or Sami waives its named blocker; independent work continues.
 
 ## 7. Review, then merge
 
-Run each on the branch tip the one before it left: the final `reviewer`; `ce-simplify-code` once for a runtime change, scoped to the PR's diff (a change it applies is the new head for CI, review and proof); then `thermonuclear-deep-review` and `thermonuclear-code-quality` once at that commit, which you dispatch because the `reviewer` agent cannot, and whose findings the final reviewer weighs. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
+Run each on the branch tip the one before it left: the final `reviewer`; `ce-simplify-code` once for a runtime change, scoped to the PR's diff (a change it applies is the new head for CI, review and proof); then `thermonuclear-deep-review` and `thermonuclear-code-quality` once at that commit, which you dispatch, and whose findings the final reviewer weighs. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
 
 Judge the result against the issue's goal and every requirement, not only the plan's scenarios, and say so in each review brief. What passes, and what the `reviewer`'s verdict must hold: `references/review-and-merge.md`, "Judging the result".
 

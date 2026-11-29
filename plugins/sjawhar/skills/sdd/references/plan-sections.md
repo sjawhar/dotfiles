@@ -15,8 +15,8 @@ Hold an architectural change as a conversation with Sami in the issue's spec, wr
 ## Workspaces
 
 - Keep your starting workspace. Each worker uses the one its task names, normally the same tree for sequential steps; make a second only when two workers edit different files at once.
-- Outside an agent box, make each further tree with `agent-workspace new <repo> <name>` and remove it with `agent-workspace rm`, not `rm -rf` (`agent-workspace --help`). Do not `git clone` a repository already checked out on the machine: a plain clone copies its whole object store.
-- When a tree needs refs the source must not see, use `agent-workspace new --separate-repo`, a `git clone --shared` that borrows the source's objects. `--independent` makes a full clone that pays for a private copy of every object.
-- Do not remove or move the canonical checkout (`~/src/<repo>`): every worktree and `--shared` clone of it stops working. `agent-workspace list` names each broken tree and says what to do.
+- Outside an agent box, make each further tree with `agent-workspace` and remove it with `agent-workspace` too, not `rm -rf` (`agent-workspace --help`). Do not `git clone` a repository already checked out on the machine: a plain clone copies its whole object store.
+- When a tree needs refs the source must not see, give it its own refs with objects it borrows from the source, not a full clone, which pays for a private copy of every object (`agent-workspace new --help`).
+- Do not remove or move the canonical checkout (`~/src/<repo>`): every worktree and `--shared` clone of it stops working.
 - Inside an agent box, put it beside your workspace in the box's own tree (`<boxes>/<box>/<name>`).
 - Never `/tmp`: it is cleared between sessions and a box does not share it, so a resumed worker finds no tree.

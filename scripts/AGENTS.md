@@ -14,7 +14,7 @@
 
 ## Acting on the system
 
-- Check the state you act on before you act. An installer leaves a unit that is disabled and inactive alone and says so, since someone stopped it on purpose; a sweep confirms each thing it removes.
+- Check the state you act on before you act: `installers/AGENTS.md` says what that means for a unit, and a sweep confirms each thing it removes.
 - Read a value before you set a new one (a memory or pids cap, a limit) and print `old → new`. If new is smaller, stop and ask the owner whether they meant it: `docker update --memory` shrinks as readily as it grows.
 - A permission denial is a fact about the caller. Before it becomes a claim about the resource, ask again as another identity, or read what the code grants.
 - A census counts paths as they are and groups only in what it prints: a path normalised before counting measures its parent.

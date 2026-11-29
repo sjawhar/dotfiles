@@ -3,7 +3,7 @@ name: code-reviewer
 description: |
   Review code for adherence to project guidelines, style guides, and best practices.
   Use proactively after writing or modifying code, especially before committing changes or creating pull requests.
-  In omp it runs on the @review role (config.yml task.agentModelOverrides): GPT-6.1 Sol through Theorem's model gateway, not Claude.
+  In omp it runs on a non-Anthropic model, set by `omp/config.yml`'s `task.agentModelOverrides`.
 tools: Read, Glob, Grep, Bash, Task, TodoWrite
 model: opus
 color: green

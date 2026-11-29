@@ -13,7 +13,7 @@ Rewrite or shorten a skill so that it keeps each rule an agent needs and loses t
 1. **Copy the old text** to a scratch directory: `old="$(mktemp -d)/old" && cp -r <skill> "$old"`. Steps 1 and 3 compare against `$old`.
 2. **Measure the old text** with step 4.
 3. **Keep that output:** the commit reports old and new numbers.
-4. **Find what the skill is for in practice.** `tq search --commands 'skill://<name>' --days 30 --limit 20` lists sessions that loaded it. Read two or three at the point of load. List what each needed: a command, a fact, a correction the user gave.
+4. **Find what the skill is for in practice.** A `tq search` of tool-call commands for `skill://<name>` over the last 30 days lists sessions that loaded it (`using-transcript-store`). Read two or three at the point of load. List what each needed: a command, a fact, a correction the user gave.
 5. **Write rules for those needs**, not for what the old text says.
 
 ## Step 1: Map every instruction
@@ -89,7 +89,7 @@ It counts explicit `read` calls only.
 
 - **Run no control arm:** this step compares old and new text, to show that the rewrite lost nothing.
 
-1. **Pick three cases** from real sessions that loaded the skill, at least one where the agent got it wrong or the user corrected it (`tq search --human '<the skill's subject>'`).
+1. **Pick three cases** from real sessions that loaded the skill, at least one where the agent got it wrong or the user corrected it (a `tq search` of human messages for the skill's subject).
 2. **Write each case as the raw task** the session got, with no hint of the expected answer.
 3. **Write the pass bar** for each case: an action or output a transcript shows.
 4. **Run both arms.** Run each case three times with the old text and three times with the new, each in a fresh session that is not told it is a test, as `testing.md`'s "Running a body test" says.
@@ -103,7 +103,7 @@ It counts explicit `read` calls only.
 
 1. **Run `check_skill.py`** on each skill, as SKILL.md's "Step 5: Check the skill" says.
 2. **Move a rule that would not fit** into a reference, with its whole block, named at its step.
-3. **Never go over the limits** in SKILL.md's "Limits" to keep a rule.
-4. **Watch the week after it merges.** Run the check on each rewritten skill daily for a week, with `--log ~/.cache/skill-sizes.tsv` (one dated row per skill): rewritten instruction files regrow.
+3. **Never go over the limits** `check_skill.py --help` gives to keep a rule.
+4. **Watch the week after it merges.** Run the check on each rewritten skill daily for a week, logging its sizes to `~/.cache/skill-sizes.tsv` (`check_skill.py --help` gives the option): rewritten instruction files regrow.
 5. **Post the week's rows** on the rewrite's pull request.
 6. **Shrink a skill that goes over a limit** as SKILL.md, "Step 4: Remove rules", says.
