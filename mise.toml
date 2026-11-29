@@ -120,6 +120,16 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # upgrade.auto_prune=false below keeps replaced versions installed - live sessions still exec
 # them for hub/worker spawns.
 #
+# Cut32 (7e8843fd) retains Cut28 and adds Cut29 to Cut32. It releases native
+# AbortSignal references and closed edit stores, drops evicted raw SSE records,
+# removes duplicate worker messages and inherited skill lists, and closes
+# finished subagents' MCP tool scopes. A revived /tan restores its grants in
+# the same process. A loader's new tool is offered on the next request.
+# The parked terminal observer row fix is not in this release (#21030).
+# Linux x64 SHA-256: b7c2d1936769e596273fbebe08d5c2b391a09ba29522b9dc39e3affe9fc7ea37
+# Build: https://github.com/cybermonklabs/oh-my-pi/actions/runs/46296804936
+# No packages/mnemopi changes since Cut28. Rollback: 18.18.6-sami.20261128-204313.
+#
 # v18.18.6-sami.20261128-204313 (commit d512ac7f, Cut28) carries what the pin before it,
 # v18.18.6-sami.20261128-194243 (Cut27, dafcc186), lacked: the landing of the fork member
 # legion/INFRA-3530 (cybermonklabs/oh-my-pi#10, dispatch://INFRA-3530) on Cut27. Cut27 is an
@@ -221,7 +231,8 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # 2026-11-27 20:40Z, after every published version), so "npm:@oh-my-pi/pi-mnemopi" below stays
 # 18.18.6, the upstream version this fork builds on. That CLI keeps both row bugs until upstream
 # ships #20613 and #20808.
-# Release: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-204313
+# Release: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261129-184440
+# Cut28: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-204313
 # (Cut27: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-194243;
 # Cut18: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261127-164628)
 #
@@ -240,7 +251,7 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # release-candidate "sami checks" run 46036206702 failed (rust test listings, the Bazel Rust tests,
 # the platforms report and the summary), as Cut15's run 45903894088 failed.
 # Cut27's report-only "sami checks" run 46182477766 was still queued when this pin moved.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261128-204313"
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261129-184440"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
