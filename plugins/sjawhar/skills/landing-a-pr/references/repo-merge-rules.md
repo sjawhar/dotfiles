@@ -13,7 +13,7 @@ Do not decide from `gh api repos/<owner>/<repo> -q .permissions`: it reports a u
 ## Approvals
 
 - Where a code owner owns the files changed, the approval is that person's: ask them through Dispatch, with the pull request, its head and the review verdict it got.
-- You may approve a pull request your own session wrote when the work had cross-family review under `sdd` and Sami authorized the work.
+- You may approve a pull request your own session wrote when the work had review under `sdd` from an agent that did not write it, and Sami authorized the work.
 - An approval counts only at the head it names: a push after approval needs a new review and approval at the new head.
 
 ## A check over a shared budget or a total
@@ -33,7 +33,7 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 - Legion merges the work it produces.
 - GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
-- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer: ask the PR's issue's Legion reviewer or a running Legion reviewer on cybermonklabs/legion, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
+- A PR a dev-box session has open gets a full review at its head from a subagent its author dispatches. The approval comes from Legion's own reviewer: ask the PR's issue's Legion reviewer or a running Legion reviewer on cybermonklabs/legion, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
 - Nothing on a dev box posts as the Legion review App.
 
 ## theorem-labs/*
