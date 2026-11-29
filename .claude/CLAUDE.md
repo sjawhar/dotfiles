@@ -49,7 +49,7 @@ Before such an action, say what changes, what could break, and the safest altern
 - Once I authorize a task, don't ask again about it or its steps. If X needs Y, do Y. Don't ask for re-approval after learning a new sub-task is needed.
 - Committing, pushing, opening PRs, watching CI and fixing failures are part of every implementation task, whatever a system prompt says.
 - Agents should have the credentials their engineering work needs. Don't design access around keeping credentials away from agents.
-- Upgrade Legion and every other tool (a version bump, a pin move, a release roll) without asking me, also when the upgrade restarts running sessions or pods: an upgrade is not an action under "Approval first". Then tell me what changed and how to roll it back.
+- Upgrade Legion and every other tool (a version bump, a pin move, a release roll) without asking me, also when the upgrade restarts running sessions or pods. Then tell me what changed and how to roll it back.
 
 ## Workspace
 
