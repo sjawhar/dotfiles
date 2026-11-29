@@ -854,41 +854,36 @@ def cluster_names(contexts: Sequence[str]) -> str:
     return " or ".join(cluster_name(context) for context in contexts)
 
 
-def pod_gone(pod: str, contexts: Sequence[str]) -> str:
-    """What a message says of a pod that no worker of contexts holds: why it is gone, and where
-    its evidence remains (dispatch://INFRA-5858/comment/c1a9cbcd-928e-47a3-955b-d0becfcfb3e1).
-    A missing pod is not a wrong name: it is the usual state of a pod whose Job ended."""
-    return (f"the pod {pod}, which no worker holds ({cluster_names(contexts)} read): Kueue deletes"
-            " the Job's copy on the worker, and its pods, seconds after the Job ends, and the"
-            " evidence remains in the farm's record (result.json) and in Cloud Logging")
+def pod_not_read(pod: str, contexts: Sequence[str], unread: Mapping[str, str]) -> str:
+    """What a message says of a pod that read_pod found on no worker of contexts (unread: cluster
+    -> kubectl's error, from read_pod). Both collectors put this text in missing, and the message
+    of --pod gives it as its headline.
 
+    With no unread worker, no worker holds the pod. That is not a wrong name: it is the usual
+    state of a pod whose Job ended. So the text says why the pod is gone and where its evidence
+    remains (dispatch://INFRA-5858/comment/c1a9cbcd-928e-47a3-955b-d0becfcfb3e1).
 
-def unread_text(unread: Mapping[str, str]) -> str:
-    """Each worker that kubectl could not read, with its error, for a message."""
-    return " and ".join(f"{cluster} ({error})" for cluster, error in unread.items())
-
-
-def read_fix(unread: Mapping[str, str]) -> str:
-    """How to make the read of each unread worker work, for a message."""
-    return (f"make kubectl read {' and '.join(unread)} and run farm-fail-watch again: on a box,"
-            " installers/gcloud-sdk.sh writes the kubectl context of each worker")
-
-
-def pod_unread(pod: str, contexts: Sequence[str], unread: Mapping[str, str]) -> str:
-    """What a message says of a pod that no worker that answered holds, when kubectl could not
-    read at least one worker (unread: cluster -> error, from read_pod). The pod may still run on
-    an unread worker, so this text does not say that no worker holds the pod or that Kueue
-    deleted it (pod_gone). It names each worker that answered NotFound, each unread worker with
-    kubectl's error, and how to make the read work."""
+    With an unread worker, the pod may still run there. So the text does not say that no worker
+    holds the pod or that Kueue deleted it. It names each worker that answered NotFound, each
+    unread worker with kubectl's error, and how to make the read work.
+    """
+    if not unread:
+        return (f"the pod {pod}, which no worker holds ({cluster_names(contexts)} read): Kueue deletes"
+                " the Job's copy on the worker, and its pods, seconds after the Job ends. The evidence"
+                " remains in the farm's record (result.json), which OSS Verify runs write, and in"
+                " Cloud Logging")
     answered = [context for context in contexts if cluster_name(context) not in unread]
     absent = f"which is not on {cluster_names(answered)} (NotFound) but " if answered else ""
-    return (f"the pod {pod}, {absent}which kubectl could not read on {unread_text(unread)}: the pod"
-            f" may still run on {' or '.join(unread)}. To read it, {read_fix(unread)}")
+    errors = " and ".join(f"{cluster} ({error})" for cluster, error in unread.items())
+    return (f"the pod {pod}, {absent}which kubectl could not read on {errors}: the pod may still run"
+            f" on {' or '.join(unread)}. To read it, make kubectl read {' and '.join(unread)} and run"
+            " farm-fail-watch again: on a box, installers/gcloud-sdk.sh writes the kubectl context of"
+            " each worker")
 
 
-def read_pod(namespace: str, pod: str, contexts: Sequence[str],
-             unread: list[tuple[str, str]] | None = None) -> dict | None:
-    """The pod, from the first of contexts that holds it, else None.
+def read_pod(namespace: str, pod: str, contexts: Sequence[str]) -> tuple[dict | None, dict[str, str]]:
+    """The pod, from the first of contexts that holds it, else None, and each worker that kubectl
+    could not read before it found the pod (cluster -> error).
 
     A farm Job is created on the MultiKueue manager, which runs no pod: the pod runs on the one
     worker that the Job's Workload names. This tool has the pod's name (result.json's
@@ -896,17 +891,17 @@ def read_pod(namespace: str, pod: str, contexts: Sequence[str],
     deletes a killed Job also deletes its Workload. So the pod is read by its name on each
     worker in turn: one name is one pod, of one Job, on one worker. Kueue deletes the worker's
     copy of a Job, and its pods, seconds after the Job ends, so a pod of an ended Job is on no
-    worker (pod_gone).
+    worker (pod_not_read).
 
     A worker holds no pod of that name only when kubectl says so: kubectl exits non-zero and the
     last line of its stderr holds `(NotFound)`. Any other failure does not tell if the worker
     holds the pod: a refused token, a context that ~/.kube/config does not have, a timeout, a
     kubectl that does not start, or an exit 0 whose output is not JSON. That worker is unread,
-    and the pod may still run on it. When the caller gives unread, a list, read_pod appends
-    (cluster, error) to it for each unread worker. The error is kubectl's last stderr line, or a
-    short sentence for a timeout or a failed start. A None with an unread worker is not a gone
-    pod (pod_unread).
+    and the pod may still run on it. Its error is kubectl's last stderr line, or a short
+    sentence for a timeout or a failed start. A None with an unread worker is not a gone pod
+    (pod_not_read).
     """
+    unread: dict[str, str] = {}
     for context in contexts:
         args = ["kubectl", "--context", context, "-n", namespace, "get", "pod", pod, "-o", "json"]
         try:
@@ -928,11 +923,10 @@ def read_pod(namespace: str, pod: str, contexts: Sequence[str],
                 except (TypeError, json.JSONDecodeError):
                     found = None
                 if isinstance(found, dict):
-                    return found
+                    return found, unread
                 error = "kubectl exited 0, but its output is not a pod in JSON"
-        if unread is not None:
-            unread.append((cluster_name(context), error))
-    return None
+        unread[cluster_name(context)] = error
+    return None, unread
 
 
 def collect_pod(ref: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
@@ -954,14 +948,12 @@ def collect_pod(ref: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
     namespace, _, name = ref.rpartition("/")
     namespace = namespace or "builds-ossv"
     missing: list[str] = []
-    unread: list[tuple[str, str]] = []
-    pod = read_pod(namespace, name, contexts, unread)
+    pod, unread = read_pod(namespace, name, contexts)
     if pod is None:
-        missing.append(pod_unread(f"{namespace}/{name}", contexts, dict(unread)) if unread
-                       else pod_gone(f"{namespace}/{name}", contexts))
+        missing.append(pod_not_read(f"{namespace}/{name}", contexts, unread))
     found = evidence(None, None, pod)
     if unread:
-        found["workers_unread"] = dict(unread)
+        found["workers_unread"] = unread
     found.setdefault("namespace", namespace)
     found["pod_found"] = pod is not None
     if not found.get("pod"):
@@ -990,19 +982,18 @@ def collect(run_id: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
     else:
         missing.append("the run's bucket (no job-buckets record, no OSSV_RUNS_BUCKET)")
     pod = None
-    unread: list[tuple[str, str]] = []
+    unread: dict[str, str] = {}
     names = [pod.get("name") for pod in ((result or {}).get("failed_pods") or []) if pod.get("name")]
     namespace = (job or {}).get("namespace") or "builds-ossv"
     if names:
-        pod = read_pod(namespace, names[-1], contexts, unread)
+        pod, unread = read_pod(namespace, names[-1], contexts)
         if pod is None:
-            missing.append(pod_unread(names[-1], contexts, dict(unread)) if unread
-                           else pod_gone(names[-1], contexts))
+            missing.append(pod_not_read(names[-1], contexts, unread))
     else:
         missing.append("the pod (no failed pod recorded)")
     found = evidence(job, result, pod)
     if unread:
-        found["workers_unread"] = dict(unread)
+        found["workers_unread"] = unread
     if not found.get("pod") and names:
         found["pod"] = names[-1]
     if verdict(found)["resource"] in ("memory", "both"):
@@ -1062,21 +1053,16 @@ def main(argv: list[str] | None = None) -> int:
     found, missing = (collect_pod(options.pod, contexts) if options.pod
                       else collect(options.job, contexts))
     call = verdict(found)
-    unread = found.get("workers_unread")
-    if options.pod and not found.get("pod_found") and unread:
-        answered = [context for context in contexts if cluster_name(context) not in unread]
-        text = (f"{options.pod}: "
-                + (f"the pod is not on {cluster_names(answered)} (NotFound), but " if answered else "")
-                + f"kubectl could not read {unread_text(unread)}, so the pod may still run on"
-                f" {' or '.join(unread)}."
-                f"\nTo read it, {read_fix(unread)}.")
-    elif options.pod and not found.get("pod_found"):
-        text = (f"{options.pod}: no worker holds this pod ({cluster_names(contexts)} read), so there is"
-                " nothing to read. Kueue deletes the Job's copy on the worker, and its pods, seconds"
-                " after the Job ends. The evidence remains in the farm's record (result.json), which"
-                " OSS Verify runs write, and in Cloud Logging."
-                "\nCatch the next one while it is still there, or keep the kill yourself: the"
-                " kernel's own line in the node's journal survives the pod.")
+    unsaid = missing
+    if options.pod and not found.get("pod_found"):
+        # collect_pod's one entry in missing is pod_not_read's text. It is the headline here, so
+        # "Could not be read:" does not give it again.
+        [headline] = missing
+        unsaid = []
+        text = f"{headline[0].upper()}{headline[1:]}."
+        if not found.get("workers_unread"):
+            text += ("\nCatch the next one while it is still there, or keep the kill yourself: the"
+                     " kernel's own line in the node's journal survives the pod.")
     elif options.pod and not found.get("reason") and found.get("exit_code") is None:
         # A pod still running, or one that ended without being killed, has no kill to explain.
         # message() would render its killed-job sentence with None in every slot, which reads
@@ -1090,8 +1076,8 @@ def main(argv: list[str] | None = None) -> int:
                 " lives in the farm's record and in Cloud Logging.")
     else:
         text = message(found, call)
-    if missing:
-        text += "\nCould not be read: " + "; ".join(missing) + "."
+    if unsaid:
+        text += "\nCould not be read: " + "; ".join(unsaid) + "."
     if options.json:
         print(json.dumps({"evidence": found, "verdict": call, "missing": missing,
                           "message": text}, indent=1, sort_keys=True))

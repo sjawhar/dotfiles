@@ -90,13 +90,15 @@ SESSION = r"""#!/bin/bash
 [[ "$*" == "list --all" ]] && exit "$(cat "$STUB_DIR/sessions")"
 exit 2
 """
-# Each answer of `kubectl auth can-i` and what it makes of a line that wants a refusal: `no`, bare or with the reason GKE
-# gives (as GKE answered sami-devbox on 2026-11-22 at 12:07Z), passes; a grant, nothing, an error, and a word that only
-# begins with "no" fail.
+# The refusal with its reason that GKE gave sami-devbox on 2026-11-22 at 12:07Z.
+NO_WITH_REASON = (
+    'no - requires one of ["container.secrets.get"] permission(s) in Cloud IAM or a Kubernetes RBAC role with verb "get" '
+    'for resource "secrets". (Error ID: CiQwMWEyMDMyNy05MmNhLTc3OGQtYTZhYS1lY2IzZWVjYzAyZDISAA==)')
+# Each answer of `kubectl auth can-i` and what it makes of a line that wants a refusal: `no`, bare or with GKE's reason
+# (NO_WITH_REASON), passes; a grant, nothing, an error, and a word that only begins with "no" fail.
 CAN_I_ANSWERS = (
     ("no", "ok"),
-    ('no - requires one of ["container.secrets.get"] permission(s) in Cloud IAM or a Kubernetes RBAC role with verb "get" '
-     'for resource "secrets". (Error ID: CiQwMWEyMDMyNy05MmNhLTc3OGQtYTZhYS1lY2IzZWVjYzAyZDISAA==)', "ok"),
+    (NO_WITH_REASON, "ok"),
     ("yes", "FAIL"),
     ("", "FAIL"),
     ("error: You must be logged in to the server", "FAIL"),
@@ -106,7 +108,7 @@ CAN_I_ANSWERS = (
 CAN_I_GRANT_ANSWERS = (
     ("yes", "ok"),
     ("no", "FAIL"),
-    (CAN_I_ANSWERS[1][0], "FAIL"),
+    (NO_WITH_REASON, "FAIL"),
     ("", "FAIL"),
     ("error: You must be logged in to the server", "FAIL"),
     ("yesterday", "FAIL"),
