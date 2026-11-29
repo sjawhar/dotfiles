@@ -12,10 +12,10 @@ Do not decide from `gh api repos/<owner>/<repo> -q .permissions`: it reports a u
 
 ## Admin actions
 
-A GitHub admin action that work Sami already asked for needs (an App permission or installation, an admin merge, a repository or branch setting) is yours to do with his admin token from the credential broker; do not ask him to do it. `GITHUB_ADMIN_PAT` reaches theorem-labs repositories, `GITHUB_PERSONAL_ADMIN_PAT` sjawhar's own. The broker puts the token in the variable of its own name and gh reads only `GH_TOKEN` or `GITHUB_TOKEN`, so pass it in the command:
+A GitHub admin action that work Sami already asked for needs (an App permission or installation, an admin merge, a repository or branch setting) is yours to do with his GitHub login `GITHUB_SAMI` from the credential broker; do not ask him to do it. It reaches every repository he administers. The broker puts the token in the variable of its own name and gh reads only `GH_TOKEN` or `GITHUB_TOKEN`, so pass it in the command:
 
 ```sh
-agent-secrets GITHUB_ADMIN_PAT --reason '<what and why>' -- sh -c 'GH_TOKEN=$GITHUB_ADMIN_PAT exec gh "$@"' gh <the call>
+agent-secrets GITHUB_SAMI --reason '<what and why>' -- sh -c 'GH_TOKEN=$GITHUB_SAMI exec gh "$@"' gh <the call>
 ```
 
 - Sami approves the broker's grant card once per session. The card is not an ask: request the token without asking him first. The broker refuses a request for this token that carries no `--reason`.
