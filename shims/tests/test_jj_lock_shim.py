@@ -226,7 +226,7 @@ class JjShimInARepository(BoundedTestCase):
         self.repositories = 0
 
     def environment(self, agent: bool, **extra: str) -> dict[str, str]:
-        """The test's person environment with EXTRA: every moved test runs jj as a person (AGENT false)."""
+        """The test's person environment with EXTRA: every call in this class passes AGENT false."""
         return {**self.person, **extra}
 
     def jj(self, repository: Path, *arguments: str, agent: bool, real: bool = False,

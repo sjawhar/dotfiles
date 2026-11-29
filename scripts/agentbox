@@ -8217,7 +8217,7 @@ move_to_fg() {
 # own real_git finds it; else plain `git`. A move pushes a tree's commits to the same tree on another
 # box over ssh (`<user>@<host>:<path>`), never to GitHub. It goes past shims/git, so an agent's move
 # skips the shim's person-branch refusal (its call of person_branch_gate): through the shim, that
-# refusal turns away the one push, before the hang-up, of all the branches the target lacks, and a
+# refusal turns away the repository's one push before the hang-up, every branch in it, and a
 # person-named branch still reaches the target after it through refs/agentbox-move. The push already
 # runs with --no-verify, so no leak check ran before.
 move_real_git() {

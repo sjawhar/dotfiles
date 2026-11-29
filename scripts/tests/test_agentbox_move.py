@@ -314,8 +314,8 @@ class AgentboxMove(unittest.TestCase):
     def test_a_move_pushes_with_the_git_past_the_dotfiles_shim(self) -> None:
         """A move's push goes to the same tree on another box over ssh, never to GitHub, and takes the first git past
         shims/git (a stub here), as shims/git's real_git does. So an agent's move skips the shim's person-branch
-        refusal, which through the shim turns away the one push, before the hang-up, of all the branches the target
-        lacks, while a person-named branch still reaches the target through refs/agentbox-move."""
+        refusal, which through the shim turns away a repository's one push before the hang-up, every branch in it,
+        while a person-named branch still reaches the target through refs/agentbox-move."""
         write_stub(self.stubs, "git", 'exec /usr/bin/git "$@"')
         shimmed = {"PATH": ":".join([str(DOTFILES / "shims"), str(self.stubs), "/usr/bin", "/bin"])}
         result = self.run_bash("move_real_git", shimmed)
