@@ -23,7 +23,6 @@ import time
 import unittest
 from pathlib import Path
 
-from leak_terms_fixture import leak_check_environment  # scripts/tests/conftest.py puts shims/tests on sys.path
 from scripts.tests.test_dotfiles_sync import real_binary
 
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -189,8 +188,7 @@ class JjIdentityTest(Home):
         super().setUp()
         path = os.pathsep.join([str(DOTFILES / "shims"), str(Path(REAL_JJ).parent), str(Path(REAL_GIT).parent),
                                 "/usr/bin", "/bin"])
-        # The shim scans each message for leak terms, so it reads the test term list.
-        self.env.update(leak_check_environment(path))
+        self.env["PATH"] = path
 
     def jj(self, *argv: str, cwd: Path, signed: bool = False, env: dict[str, str | None] | None = None) -> str:
         # The scratch HOME has no signing key and no watchman, and only the signing case is about signing.
@@ -292,9 +290,6 @@ class JjIdentityTest(Home):
 
     def divergent(self, repo: Path) -> str:
         return self.jj("log", "--no-graph", "-r", "divergent()", "-T", 'change_id.short() ++ " " ++ author.email() ++ "\n"', cwd=repo)
-
-    def last_operation(self, repo: Path) -> str:
-        return self.jj("--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id.short()", cwd=repo)
 
     def test_a_cybermonklabs_checkout_commits_as_cybermonk_wherever_it_lives(self) -> None:
         for path in ("src/legion", "Code/legion", "src/legion-INFRA-4980", "elsewhere/legion"):
@@ -417,62 +412,9 @@ class JjIdentityTest(Home):
                 self.jj(command, "--quiet", "-m", "Pat's fix", cwd=repo)
                 self.assertEqual(self.identity(repo, change)[0], pat)
 
-    def test_a_describe_the_leak_check_refuses_changes_nothing(self) -> None:
-        # The shim says "nothing changed"; a re-author before the check would already have made an operation.
-        repo = self.stale_working_copy("elsewhere/legion")
-        before = self.last_operation(repo)
-        refused = self.run_command("jj", *self.jj_options(), "describe", "-m", "mentions zorbleplex", cwd=repo)
-        self.assertNotEqual(refused.returncode, 0, refused.stdout)
-        self.assertIn("nothing changed", refused.stderr)
-        self.assertEqual(self.last_operation(repo), before)
-        self.assertEqual(self.identity(repo)[0], DEFAULT)
-
-    def test_an_editor_a_late_config_file_names_still_runs_through_the_leak_term_check(self) -> None:
-        # jj applies --config and --config-file in command-line order, so a --config-file after the subcommand must
-        # not come after the wrapper's ui.editor and run its own editor unchecked. No --config on the command line.
-        editor = self.tmp / "leaking-editor"
-        editor.write_text("#!/bin/sh\nprintf 'mentions zorbleplex\\n' > \"$1\"\n", encoding="utf-8")
-        editor.chmod(0o755)
-        late = self.tmp / "late.toml"
-        late.write_text(f'signing.behavior = "drop"\nfsmonitor.backend = "none"\nui.editor = "{editor}"\n', encoding="utf-8")
-        for command in ("describe", "commit"):
-            with self.subTest(command=command):
-                repo = self.init(f"elsewhere/late-{command}")
-                (repo / "f").write_text("work\n", encoding="utf-8")
-                refused = self.run_command("jj", command, "--config-file", str(late), cwd=repo)
-                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
-                self.assertIn("zorbleplex", refused.stderr)
-                self.assertEqual(self.jj("log", "--no-graph", "-r", "::@ & description(glob:'*zorbleplex*')", "-T", "commit_id",
-                                         cwd=repo), "")
-
-    def early_config_file_editor_refused(self, command: str) -> None:
-        """COMMAND, given a --config-file before the subcommand whose editor writes a leak term, and a --config after
-        it, is refused and saves no description. jj counts the place of a --config after the subcommand from the
-        subcommand, and of a --config-file before it from the start of the line, so that file could come after the
-        wrapper's ui.editor and run its own editor unchecked."""
-        editor = self.tmp / "leaking-editor"
-        editor.write_text("#!/bin/sh\nprintf 'mentions zorbleplex\\n' > \"$1\"\n", encoding="utf-8")
-        editor.chmod(0o755)
-        early = self.tmp / "early.toml"
-        early.write_text(f'signing.behavior = "drop"\nfsmonitor.backend = "none"\nui.editor = "{editor}"\n', encoding="utf-8")
-        repo = self.init(f"elsewhere/early-{command}")
-        (repo / "f").write_text("work\n", encoding="utf-8")
-        refused = self.run_command("jj", "--config=ui.color=never", "--config-file", str(early), command,
-                                   "--config", "user.name=Sami Jawhar", cwd=repo)
-        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
-        self.assertIn("zorbleplex", refused.stderr)
-        self.assertEqual(self.jj("log", "--no-graph", "-r", "::@ & description(glob:'*zorbleplex*')", "-T", "commit_id",
-                                 cwd=repo), "")
-
-    def test_a_describe_whose_editor_an_early_config_file_names_runs_it_through_the_leak_term_check(self) -> None:
-        self.early_config_file_editor_refused("describe")
-
-    def test_a_commit_whose_editor_an_early_config_file_names_runs_it_through_the_leak_term_check(self) -> None:
-        self.early_config_file_editor_refused("commit")
-
     def test_a_describe_through_the_editor_gives_the_working_copy_commit_its_identity(self) -> None:
-        # The shim runs the editor through the leak-term wrapper, after the re-author. The wrapper's ui.editor must
-        # not drop the caller's own --config (here signing.behavior=drop, without which jj signs with no key and fails).
+        # The shim re-authors @ before jj runs the editor, and the caller's own --config (here signing.behavior=drop,
+        # without which jj signs with no key and fails) reaches jj.
         editor = self.tmp / "editor"
         editor.write_text("#!/bin/sh\nprintf 'from the editor\\n' > \"$1\"\n", encoding="utf-8")
         editor.chmod(0o755)
@@ -530,7 +472,7 @@ class JjIdentityTest(Home):
         self.assertTrue(self.signed(repo, "@"), "the change is not signed")
 
     def test_a_describe_from_stdin_runs_jj_with_the_lock_held_and_no_copy_of_it(self) -> None:
-        # `describe --stdin` runs jj in a subshell the shim waits for, holding the lock itself until jj exits.
+        # `describe --stdin` reads its own stdin; the shim's helper holds the lock until jj exits, and jj gets no copy of it.
         self.signing_key()
         repo = self.stale_working_copy("elsewhere/legion")
         program, seen, left = self.lock_recorder(repo, 'exec /usr/bin/ssh-keygen "$@"')
@@ -637,19 +579,6 @@ class JjIdentityTest(Home):
             self.fail("jj in a pid namespace did not return within 120 s")
         self.assertEqual(sandbox.returncode, 0, stderr)
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
-
-    def test_an_editor_describe_keeps_a_config_given_before_a_late_config_file(self) -> None:
-        # The wrapper's --config goes after the late --config-file, and the --config given before the subcommand moves
-        # to just after it; there it (signing.behavior=drop, without which jj signs with no key and fails) must still apply.
-        editor = self.tmp / "editor"
-        editor.write_text("#!/bin/sh\nprintf 'from the editor\\n' > \"$1\"\n", encoding="utf-8")
-        editor.chmod(0o755)
-        late = self.tmp / "late.toml"
-        late.write_text(f'ui.editor = "{editor}"\n', encoding="utf-8")
-        repo = self.init("elsewhere/early")
-        done = self.run_command("jj", *self.jj_options(), "describe", "--config-file", str(late), cwd=repo)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.jj("log", "--no-graph", "-r", "@", "-T", "description", cwd=repo), "from the editor\n")
 
     def test_the_shim_jj_config_and_git_identity_name_the_same_addresses(self) -> None:
         # The scopes turn git's address into jj's, git-identity sets one of them, and the shim re-authors only from

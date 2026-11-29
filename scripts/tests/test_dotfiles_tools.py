@@ -1116,7 +1116,7 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
         return clone
 
     def test_tools_mode_in_a_checkout_that_is_not_home_dotfiles_writes_no_copy(self) -> None:
-        # The copy is what scripts/leak-terms-check reads, so only ~/.dotfiles writes it, as only
+        # The copy is what every knives on the machine reads, so only ~/.dotfiles writes it, as only
         # ~/.dotfiles links the omp rules; a publish from another clone runs `--tools` there. That
         # clone writes no copy when there is none yet, leaves the one ~/.dotfiles wrote as it was,
         # whichever dotfiles-sync runs, and writes none in a HOME with no ~/.dotfiles. mise and Bun

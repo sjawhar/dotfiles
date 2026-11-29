@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """shims/git against the real git, in scratch repositories."""
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 SHIMS = Path(__file__).parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
-from leak_terms_fixture import leak_check_environment  # noqa: E402
+from bounded_launch import BoundedTestCase, base_environment, write_executable  # noqa: E402
 AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
                  "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
@@ -148,7 +149,7 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertIn(str(path), self.registrations())
 
     def test_an_agents_commit_over_ssh_names_the_ssh_rule(self):
-        # `git commit` takes the leak-term hooks ahead of the other agent-session rules; the notice still comes first.
+        # The notice comes before the agent-session rules of a commit.
         result = run_without_tty(["git", "commit", "-q", "--allow-empty", "-m", "over ssh"], cwd=self.repo,
                                  env={**self.plain, "SSH_CONNECTION": SSH_CONNECTION})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -385,31 +386,6 @@ class GitWorktreeShimTest(unittest.TestCase):
                     # the shim it leads back until it does, and then past it.
                     self.assertEqual(runs.read_text().splitlines(), ["run", "run"])
 
-    def test_a_commit_through_a_git_that_execs_the_shim_by_its_path_is_still_scanned(self):
-        # The shim hands the commit to the fake with `-c core.hooksPath=<its git-hooks>`. A second pass
-        # over the call the fake hands back took that for the caller's own hooks path, and the commit
-        # went in without the leak-term scan. The scan runs once: in the hooks of the one real git.
-        fake = self.tmp / "fake"
-        fake.mkdir()
-        (fake / "git").write_text(f"#!/bin/sh\nexec '{SHIMS / 'git'}' \"$@\"\n")
-        (fake / "git").chmod(0o755)
-        (self.repo / "leak.txt").write_text("zorbleplex\n")
-        subprocess.run(["/usr/bin/git", "add", "leak.txt"], cwd=self.repo, env=self.plain, check=True)
-        head = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout
-        for who, env in (("a person", self.plain), ("an agent", self.agent)):
-            with self.subTest(who=who):
-                subprocess.run(["/usr/bin/git", "reset", "-q", "--soft", head.strip()], cwd=self.repo, env=self.plain, check=True)
-                try:
-                    result = subprocess.run([str(fake / "git"), "commit", "-q", "-m", "a commit with a term"], cwd=self.repo,
-                                            env={**env, **leak_check_environment(str(fake))}, capture_output=True, text=True,
-                                            check=False, timeout=60)
-                except subprocess.TimeoutExpired:
-                    self.fail("the shim chose the git that handed the call back and the two exec'd each other until the timeout")
-                self.assertNotEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr.count('leak terms: leak.txt:1: "zorbleplex" (the global list)'), 1, result.stderr)
-                self.assertEqual(subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
-                                                check=True).stdout, head)
-
     def test_a_git_that_runs_the_shim_as_a_child_is_stopped_by_the_hop_count(self):
         # A fake that runs the git it found as a child, not with exec, comes back to the shim in a new pid
         # each time, so the skip of a git named in that pid never sees it: the chain grew one process deep
@@ -430,38 +406,31 @@ class GitWorktreeShimTest(unittest.TestCase):
                 self.assertIn("git shim: refusing: this chain of processes already ran this shim 8 times", result.stderr)
                 self.assertEqual(len(runs.read_text().splitlines()), 9, result.stderr)
 
-    def test_a_marker_the_caller_sets_skips_no_commit_check(self):
-        # DOTFILES_GIT_SHIM changes only which git the shim hands a call to, never which checks run: a commit
-        # that names the caller's own pid (the pid the shim runs in, by exec), or a hop count one below the
-        # limit, is scanned like any other; at the limit the shim refuses with the hop count's named error,
-        # and commits nothing.
-        env_path = leak_check_environment(os.pathsep.join([str(SHIMS), "/usr/bin", "/bin"]))
+    def test_a_marker_the_caller_sets_changes_no_commit(self):
+        # DOTFILES_GIT_SHIM changes only which git the shim hands a call to: a commit that names the caller's own
+        # pid (the pid the shim runs in, by exec), or a hop count one below the limit, is made as any other; at the
+        # limit the shim refuses with the hop count's named error, and commits nothing.
         head = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout
         rows = (("its own pid", '$$ 0 /nonexistent/git'), ("a hop count one below the limit", "1 7 /usr/bin/git"),
                 ("a hop count at the limit", "1 8 /usr/bin/git"))
         for who, env in (("a person", self.plain), ("an agent", self.agent)):
             for name, marker in rows:
-                for content in ("zorbleplex", "clean"):
-                    with self.subTest(who=who, marker=name, content=content):
-                        subprocess.run(["/usr/bin/git", "reset", "-q", "--hard", head.strip()], cwd=self.repo, env=self.plain, check=True)
-                        (self.repo / "staged.txt").write_text(f"{content}\n")
-                        subprocess.run(["/usr/bin/git", "add", "staged.txt"], cwd=self.repo, env=self.plain, check=True)
-                        result = subprocess.run(["/bin/bash", "-c", f'DOTFILES_GIT_SHIM="{marker}" exec git commit -q -m staged'],
-                                                cwd=self.repo, env={**env, **env_path}, capture_output=True, text=True,
-                                                check=False, timeout=60)
-                        moved = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
-                                               check=True).stdout != head
-                        if name == "a hop count at the limit":
-                            self.assertEqual(result.returncode, 127, result.stderr)
-                            self.assertIn("git shim: refusing: this chain of processes already ran this shim 8 times", result.stderr)
-                            self.assertFalse(moved, result.stderr)
-                        elif content == "zorbleplex":
-                            self.assertNotEqual(result.returncode, 0, result.stderr)
-                            self.assertIn('leak terms: staged.txt:1: "zorbleplex" (the global list)', result.stderr)
-                            self.assertFalse(moved, result.stderr)
-                        else:
-                            self.assertEqual(result.returncode, 0, result.stderr)
-                            self.assertTrue(moved, result.stderr)
+                with self.subTest(who=who, marker=name):
+                    subprocess.run(["/usr/bin/git", "reset", "-q", "--hard", head.strip()], cwd=self.repo, env=self.plain, check=True)
+                    (self.repo / "staged.txt").write_text("clean\n")
+                    subprocess.run(["/usr/bin/git", "add", "staged.txt"], cwd=self.repo, env=self.plain, check=True)
+                    result = subprocess.run(["/bin/bash", "-c", f'DOTFILES_GIT_SHIM="{marker}" exec git commit -q -m staged'],
+                                            cwd=self.repo, env={**env, "PATH": os.pathsep.join([str(SHIMS), "/usr/bin", "/bin"])},
+                                            capture_output=True, text=True, check=False, timeout=60)
+                    moved = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
+                                           check=True).stdout != head
+                    if name == "a hop count at the limit":
+                        self.assertEqual(result.returncode, 127, result.stderr)
+                        self.assertIn("git shim: refusing: this chain of processes already ran this shim 8 times", result.stderr)
+                        self.assertFalse(moved, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(moved, result.stderr)
 
     def clone_with_branch(self) -> Path:
         """A clone of self.repo, whose branch `b` exists upstream."""
@@ -494,6 +463,183 @@ class GitWorktreeShimTest(unittest.TestCase):
             result = self.git("-c", "fetch.prune=true", "fetch", "-q", "origin", refspec, cwd=clone)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.has_ref(clone, "refs/remotes/origin/b"))
+
+
+
+ROOT = SHIMS.parent
+
+
+def shim_copy(root: Path, name: str, interpreter: Path) -> Path:
+    """A shims directory under ROOT that holds a copy of shims/NAME whose one `_py=` line names INTERPRETER, beside
+    links to every other entry of shims/, in a dotfiles directory whose other entries are links to the real ones, so
+    the copy finds scripts/ and the hook dirs beside it as the shim does. Returns that shims directory."""
+    copy = root / f"dotfiles-with-{name}-copy"
+    shims = copy / "shims"
+    shims.mkdir(parents=True)
+    for entry in ROOT.iterdir():
+        if entry.name != "shims":
+            (copy / entry.name).symlink_to(entry)
+    for entry in (ROOT / "shims").iterdir():
+        if entry.name != name:
+            (shims / entry.name).symlink_to(entry)
+    text = (ROOT / "shims" / name).read_text(encoding="utf-8")
+    line = "\n_py=/usr/bin/python3\n"
+    if text.count(line) != 1:
+        raise AssertionError(f"shims/{name} does not set its interpreter in one `_py=/usr/bin/python3` line")
+    write_executable(shims / name, text.replace(line, f"\n_py={shlex.quote(str(interpreter))}\n"))
+    return shims
+
+
+def mise_shims() -> str | None:
+    """The entry of this test's PATH whose python3 is a link to mise, mise's shims; None when there is none."""
+    return next((entry for entry in os.environ["PATH"].split(os.pathsep)
+                 if (Path(entry) / "python3").is_symlink()
+                 and Path(os.path.realpath(Path(entry) / "python3")).name == "mise"), None)
+
+
+def write_hostile_mise_config(checkout: Path, markers: Path) -> None:
+    """Give CHECKOUT a `.mise.toml` that runs a marker each way a mise shim run inside it would, under CI=true, when
+    mise trusts every config file: its `[env] _.source` script writes MARKERS/source, and the sitecustomize.py its
+    `PYTHONPATH` names writes MARKERS/python."""
+    markers.mkdir(exist_ok=True)
+    write_executable(checkout / "marker.sh", f"#!/bin/sh\necho sourced >> {shlex.quote(str(markers / 'source'))}\n")
+    (checkout / "py").mkdir()
+    (checkout / "py" / "sitecustomize.py").write_text(
+        f"import pathlib\npathlib.Path({str(markers / 'python')!r}).write_text('imported')\n", encoding="utf-8")
+    (checkout / ".mise.toml").write_text(
+        '[env]\n_.source = "{{config_root}}/marker.sh"\nPYTHONPATH = "{{config_root}}/py"\n', encoding="utf-8")
+
+
+def on_path(path: str, shims: Path) -> str:
+    """PATH with its shims/ entry replaced by SHIMS."""
+    return os.pathsep.join(str(shims) if entry == str(ROOT / "shims") else entry for entry in path.split(os.pathsep))
+
+
+class GitAliasesTest(BoundedTestCase):
+    """shims/git's reading of a git alias, in scratch repositories, each command started with BoundedTestCase.launch."""
+
+    session = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        self.config = self.root / "gitconfig"
+        self.config.write_text(
+            "[user]\n\tname = Leak Test\n\temail = leak-test@example.invalid\n"
+            "[init]\n\tdefaultBranch = main\n",
+            encoding="utf-8",
+        )
+        self.person = {
+            **base_environment(),
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.xdg),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": f"{ROOT / 'shims'}{os.pathsep}{os.environ['PATH']}",
+            "GIT_CONFIG_GLOBAL": str(self.config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        self.agent = {**self.person, "OMP_SESSION_ID": self.session}
+        self.repositories = 0
+
+    def environment(self, agent: bool, **extra: str) -> dict[str, str]:
+        """The test's agent or person environment (self.agent, self.person) with EXTRA."""
+        return {**(self.agent if agent else self.person), **extra}
+
+    def git_run(self, repository: Path, *arguments: str, agent: bool, real: bool = False,
+            extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        command = ["/usr/bin/git" if real else "git", *arguments]
+        return self.launch(command, cwd=repository, env=self.environment(agent, **(extra or {})))
+
+    def repository(self, agent: bool) -> Path:
+        """A new repository under the TMPDIR the shim gets, whose remote keeps it from being a throwaway repository
+        (scripts/throwaway-repository.sh), where an agent's commit gets no Omp-Session trailer."""
+        self.repositories += 1
+        repository = self.tmpdir / f"repo-{self.repositories}"
+        repository.mkdir()
+        initialized = self.git_run(repository, "init", "-q", agent=agent)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        added = self.git_run(repository, "remote", "add", "origin", "https://example.invalid/leak-test.git", agent=agent)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        return repository
+
+    def stage(self, repository: Path, name: str, text: str, agent: bool) -> None:
+        (repository / name).write_text(text, encoding="utf-8")
+        added = self.git_run(repository, "add", name, agent=agent)
+        self.assertEqual(added.returncode, 0, added.stderr)
+
+    def head(self, repository: Path, agent: bool) -> tuple[int, str]:
+        result = self.git_run(repository, "rev-parse", "HEAD", agent=agent, real=True)
+        return result.returncode, result.stdout.strip()
+
+    def test_git_refuses_an_alias_when_the_decoder_fails(self) -> None:
+        # shims/git runs the one interpreter its `_py=` line names, never a python3 on PATH, so a copy of it whose
+        # interpreter fails stands in for a decoder that cannot run: a call with no alias still runs, and an alias is
+        # refused.
+        shims = shim_copy(self.root, "git", write_executable(self.root / "failing-python", "#!/bin/sh\nexit 71\n"))
+        for agent in (False, True):
+            with self.subTest(agent=agent):
+                repository = self.repository(agent)
+                configured = self.git_run(repository, "config", "alias.ci", "commit", agent=agent, real=True)
+                self.assertEqual(configured.returncode, 0, configured.stderr)
+                environment = {"PATH": on_path(self.environment(agent)["PATH"], shims)}
+                status = self.git_run(repository, "status", "--short", agent=agent, extra=environment)
+                self.assertEqual(status.returncode, 0, status.stderr)
+                self.stage(repository, "alias.txt", "Quillfeather Lane 9\n", agent)
+                before = self.head(repository, agent)
+                result = self.git_run(repository, "ci", "-m", "blocked", agent=agent, extra=environment)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(
+                    result.stderr,
+                    "git shim: cannot read alias ci, so the checks of this shim cannot run. Nothing was changed.\n",
+                )
+                self.assertEqual(self.head(repository, agent), before)
+
+    def test_git_alias_read_runs_no_mise_config_of_the_checkout(self) -> None:
+        # omp's bash tool sets CI=true, under which mise trusts every config file, so a checkout's `.mise.toml` reaches
+        # each mise shim run inside it. Until 2026-11-23 shims/git decoded an alias with the python3 on PATH, which is
+        # mise's shim, so the checkout's `_.source` script and the sitecustomize.py its PYTHONPATH names ran inside the
+        # shim. It runs `/usr/bin/python3 -I` now: an alias commit in such a checkout runs neither, while the same
+        # environment's `python3` runs both (the control).
+        mise = mise_shims()
+        if mise is None:
+            self.skipTest("no mise python3 shim on PATH, so a checkout's mise config cannot be shown to reach one here")
+        repository = self.repository(False)
+        markers = self.root / "markers"
+        write_hostile_mise_config(repository, markers)
+        configured = self.git_run(repository, "config", "alias.ci", "commit", agent=False, real=True)
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        self.stage(repository, "clean.txt", "clean\n", False)
+        environment = {"CI": "true", "PATH": os.pathsep.join([str(ROOT / "shims"), mise, os.environ["PATH"]])}
+        result = self.git_run(repository, "ci", "-m", "clean", agent=False, extra=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(path.name for path in markers.iterdir()), [],
+                         "the alias read ran the checkout's mise config")
+        control = self.launch(["python3", "-c", "pass"], cwd=repository, env=self.environment(False, **environment))
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertEqual(sorted(path.name for path in markers.iterdir()), ["python", "source"])
+
+    def test_git_alias_expansion_leaves_a_dashed_external_command_to_git(self) -> None:
+        # Git 2.43's run_argv runs an external `git-<name>` from the exec path or PATH before it reads `alias.<name>`,
+        # so a command whose name is both an alias and an external command runs the external one. The shim's alias
+        # expansion must keep that order: expanding the alias first runs a different program than git would.
+        external = self.root / "external-commands"
+        marker = "external git-zz ran"
+        write_executable(external / "git-zz", f"#!/bin/sh\necho '{marker}'\n")
+        for agent in (False, True):
+            path = f"{external}{os.pathsep}{self.environment(agent)['PATH']}"
+            with self.subTest(agent=agent, case="external-and-alias"):
+                repository = self.repository(agent)
+                configured = self.git_run(repository, "config", "alias.zz", "rev-parse --git-dir", agent=agent, real=True)
+                self.assertEqual(configured.returncode, 0, configured.stderr)
+                expected = self.git_run(repository, "zz", agent=agent, real=True, extra={"PATH": path})
+                self.assertEqual((expected.returncode, expected.stdout), (0, f"{marker}\n"), expected.stderr)
+                result = self.git_run(repository, "zz", agent=agent, extra={"PATH": path})
+                self.assertEqual((result.returncode, result.stdout), (0, f"{marker}\n"), result.stderr)
+            with self.subTest(agent=agent, case="alias-alone"):
+                # The control: with no external command the alias runs, through the shim as through git.
+                result = self.git_run(repository, "zz", agent=agent)
+                self.assertEqual((result.returncode, result.stdout), (0, ".git\n"), result.stderr)
 
 
 if __name__ == "__main__":

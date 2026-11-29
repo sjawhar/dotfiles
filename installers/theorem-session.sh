@@ -22,16 +22,16 @@ set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-VERSION=0.1.0
+VERSION=0.4.0
 TAG="theorem-session-v$VERSION"
 REPO=theorem-labs/agent-infra
-# Release theorem-session-v0.1.0 (its tag is commit d26310a43819), read on 2026-11-22: each
+# Release theorem-session-v0.4.0 (its tag is commit 39eb355e128), read on 2026-11-27: each
 # archive's line in its SHA256SUMS, which GitHub's own digest of the asset agrees with, and the
 # sha256 of the theorem-session each archive holds.
-SHA256_AMD64=eef2b631b12f554e071e73a7eee3f757339f5387525d7951ba6bca50eeb3a652
-SHA256_ARM64=96e1f7b87125d7e586c3bc82d92c66394d0672bc28a8c6aee5fbf32fccee33a2
-BINARY_SHA256_AMD64=f1159a3e619e5ba0cd6bcd3b0f92a347b93d26a506d88e31313ed28cae3e9fb1
-BINARY_SHA256_ARM64=f4e32e0b3aa7bdf9ee27f396774a3177fb2bef91437004a31212ff6cedec4c3f
+SHA256_AMD64=8a04805a682d93e8ec2dc81363fc39247fd97abcc5d5ae8fc61775d4ef2ee411
+SHA256_ARM64=f393ddc6080c14e123e0ceed1cfed7b12db707780cc4cb5f69a3f89575802b46
+BINARY_SHA256_AMD64=cb79a8356d7eaf070e4cff2a07a122163880b2eddeecba42c7280f0377184af1
+BINARY_SHA256_ARM64=f9f4f9b8cdbbbdc3863f31b883a50fb7cc5439d598945e39ad60626ba22cd896
 BIN_DIR="$HOME/.local/bin"
 BIN="$BIN_DIR/theorem-session"
 

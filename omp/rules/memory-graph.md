@@ -3,7 +3,7 @@ alwaysApply: true
 ---
 # The memory graph
 
-`ctx` reads the team's memory graph: decisions, commitments, open questions, owners, and what people wrote in Slack, mail, meetings and GitHub, each record with a link to its source. Reading costs one command and no approval.
+`ctx` reads the memory graph of this session's context: the team's in a Theorem session, Sami's personal one in a personal session (`shims/ctx` picks it). It holds decisions, commitments, open questions, owners, and what people wrote in chat, mail, meetings and GitHub, each record with a link to its source. Reading costs one command and no approval.
 
 - Before you write or approve a spec, a plan or a design: `ctx search "<the subject>"`.
 - When your task names a person, a customer, a vendor, a project or a past incident you have not looked up yet: `ctx dossier "<name>"`, once per name.

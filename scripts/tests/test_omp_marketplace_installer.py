@@ -222,6 +222,26 @@ class OmpMarketplaceInstaller(unittest.TestCase):
         self.assertEqual(self.calls(), calls)
         self.assertEqual(result.stderr.splitlines(), stderr_lines)
 
+    def test_a_machine_that_skips_the_marketplace_installs_none_of_its_plugins(self) -> None:
+        """A machine whose omp/skip-marketplaces names the marketplace gets no plugin of it and runs
+        no omp command, and a comment or another marketplace on the list does not skip it."""
+        skip = self.home / ".config/omp/skip-marketplaces"
+        skip.parent.mkdir(parents=True)
+        for text, skipped in (
+            (f"# no Theorem skills here\n  {MARKETPLACE}  # HOME-383\ntheorem-labs/core-ops\n", True),
+            (f"# {MARKETPLACE}\ntheorem-labs/core-ops\n", False),
+        ):
+            with self.subTest(skipped=skipped):
+                self.prepare(None, "0.3.1")
+                skip.write_text(text, encoding="utf-8")
+                result = self.install()
+                if skipped:
+                    self.assert_step(result, [], [])
+                    self.assertIn(f"{skip} names {MARKETPLACE}", result.stdout)
+                    self.assertNotIn(PLUGIN, json.loads(self.installed_path.read_text(encoding="utf-8"))["plugins"])
+                else:
+                    self.assert_step(result, ["plugin marketplace list", f"plugin install {PLUGIN}"], [])
+
     def test_above_the_entry_checks_the_catalog_without_upgrading(self) -> None:
         self.prepare("0.3.2", "0.3.1")
 
@@ -796,6 +816,24 @@ class TeamCatalogCall(unittest.TestCase):
         self.assert_returned(result)
         self.assertEqual(self.calls(), [["plugin", "marketplace", "list"], ["plugin", "marketplace", "update", CATALOG]])
         self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)})
+        self.assertEqual(result.stderr, "")
+
+    def test_renamed_catalog_respects_the_machine_skip_list(self) -> None:
+        installed = {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}
+        self.machine(installed, [[CATALOG, MARKETPLACE]], NEW)
+        config = self.root / "config"
+        self.env["XDG_CONFIG_HOME"] = str(config)
+        skip = config / "omp/skip-marketplaces"
+        skip.parent.mkdir(parents=True)
+        skip.write_text(f"# Skip the team catalog\n  {MARKETPLACE}\t # Leave the old install alone\n")
+
+        result = self.install()
+
+        self.assert_returned(result)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.installed(), installed)
+        self.assertEqual(self.registrations(), [[CATALOG, MARKETPLACE]])
+        self.assertIn("nothing fetched", result.stdout)
         self.assertEqual(result.stderr, "")
 
 

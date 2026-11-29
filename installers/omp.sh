@@ -61,17 +61,17 @@ ensure_link "${DOTFILES_DIR}/omp/hooks"       "${OMP_AGENT_DIR}/hooks"
 
 # Extensions: dotfiles-owned sources are linked here; everything else is an OMP
 # plugin installed from GitHub or npm. The pins live in the committed omp/plugins/package.json and
-# bun.lock, and they change only by a commit (made in a clone, then pushed; every machine pulls).
+# bun.lock, and they change only by a commit: edit them in ~/.dotfiles in place, install, then
+# `jj commit` them by name and run scripts/dotfiles-publish (the root AGENTS.md); every machine pulls.
 # This installer installs exactly what they pin and writes no tracked file: `bun install
 # --frozen-lockfile` never rewrites bun.lock, and the marketplace step puts the committed
-# omp-plugins.lock.json back. On 2026-11-03 a hand upgrade that edited the pin in a following
-# machine's checkout (sami-devbox) stopped scripts/dotfiles-follow there.
+# omp-plugins.lock.json back. On 2026-11-03 a hand upgrade that rewrote the pin in a following
+# machine's checkout (sami-devbox) and was never committed stopped scripts/dotfiles-follow there.
 # jj snapshotting is omp/hooks/post/jj-snapshot.ts alone (its header says so);
 # a stale extension copy is pruned so no second, awaited snapshotter loads.
 if [ -L "${OMP_AGENT_DIR}/extensions" ]; then rm "${OMP_AGENT_DIR}/extensions"; fi
 mkdir -p "${OMP_AGENT_DIR}/extensions"
 rm -f "${OMP_AGENT_DIR}/extensions/jj-snapshot.ts"
-ensure_link "${DOTFILES_DIR}/omp/extensions/dotfiles-skills.ts" "${OMP_AGENT_DIR}/extensions/dotfiles-skills.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-env.ts" "${OMP_AGENT_DIR}/extensions/session-env.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-project.ts" "${OMP_AGENT_DIR}/extensions/session-project.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/compaction-reminder.ts" "${OMP_AGENT_DIR}/extensions/compaction-reminder.ts"
@@ -87,6 +87,7 @@ ensure_link "${DOTFILES_DIR}/omp/extensions/refusal-cooldown.ts" "${OMP_AGENT_DI
 rm -f "${OMP_AGENT_DIR}/extensions/served-model-notice.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/running-script-guard.ts" "${OMP_AGENT_DIR}/extensions/running-script-guard.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/decision-review-gate.ts" "${OMP_AGENT_DIR}/extensions/decision-review-gate.ts"
+ensure_link "${DOTFILES_DIR}/omp/extensions/zlib-reader-guard.ts" "${OMP_AGENT_DIR}/extensions/zlib-reader-guard.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/path-guard.ts" "${OMP_AGENT_DIR}/extensions/path-guard.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/span-account.ts" "${OMP_AGENT_DIR}/extensions/span-account.ts"
 # The experiments extension: several session features, each behind its own gate (omp/extensions/experiments/index.ts).
@@ -170,8 +171,17 @@ marketplace_version_at_least() {
     done
     return 0
 }
+# A machine skips every plugin of a marketplace that its ${XDG_CONFIG_HOME:-$HOME/.config}/omp/skip-marketplaces
+# names, one owner/repo per line (`#` starts a comment). The laptop lists theorem-labs/verification-skills
+# and theorem-labs/core-ops: Sami wants no skill of either on it (dispatch://HOME-383). A skipped
+# plugin that is already installed stays installed; `omp plugin uninstall` removes it.
 install_marketplace_plugin() {
     local marketplace="$1" plugin="$2" lock="${DOTFILES_DIR}/omp/plugins/omp-plugins.lock.json" want have
+    local skip="${XDG_CONFIG_HOME:-$HOME/.config}/omp/skip-marketplaces"
+    if [ -f "$skip" ] && awk -v m="$marketplace" '{ sub(/#.*/, ""); gsub(/^[ \t]+|[ \t]+$/, "") } $0 == m { found = 1 } END { exit !found }' "$skip"; then
+        echo "omp: ${plugin} not installed: ${skip} names ${marketplace}"
+        return 0
+    fi
     omp plugin marketplace list | grep -q "$marketplace" || omp plugin marketplace add "$marketplace"
     want=$(marketplace_lock_version "${plugin%@*}")
     have=$(marketplace_plugin_version "$plugin")
@@ -225,9 +235,9 @@ install_marketplace_plugin() {
 # lock entry. When the name changed, it moves the four: it uninstalls them under the old name,
 # installs them under the new one, and removes the old registration last, only once all four are
 # under the new name, so a run that fails half way leaves that registration to mark the move for
-# the next run. No catalog name is written here, since `omp plugin marketplace update` refuses an
-# update across a change of name: the earlier rename, `verification-skills` to `agent-skills`,
-# left machines behind the lock.
+# the next run. `omp plugin marketplace update` refuses a rename, so the step reads the name from
+# the refreshed registration instead of hardcoding it. The machine's skip-marketplaces list can
+# skip the step without moving or removing its installed plugins.
 # The step is a python3 program and needs python3 3.9 or newer from the image (install.sh installs
 # none). Without python3 the call exits 127, env's message and the line below say so on stderr, and
 # install.sh goes on, as after any failure of the step.
@@ -246,9 +256,11 @@ install_marketplace_plugin theorem-labs/core-ops core-ops@core-ops
 # starts omp without it and omp holds its own install.
 install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugins-official
 
-# Skills: pools are declared once in skills-sources.json;
-# omp/extensions/dotfiles-skills.ts feeds them to
-# OMP via resources_discover at session start and /reload-plugins. The old
+# Skills: pools are declared once in skills-sources.json. shims/omp's scope step lists them in
+# skills.customDirectories of each profile's agent/config.scopes.yml, which omp reads at every skill
+# discovery. omp/extensions/dotfiles-skills.ts fed them through resources_discover until 2026-11-28,
+# and omp's rediscovery for an unknown skill:// name drops those directories (dispatch://HOME-380);
+# scripts/omp-link-rules (below, and after every pull) removes its leftover link. The old
 # flat symlink farm (scripts/omp-sync-skills -> ~/.omp/agent/skills) is
 # retired: live sessions snapshotted farm paths, so every re-sync prune broke
 # them mid-flight.
@@ -297,12 +309,12 @@ ensure_vendor https://github.com/pulumi/agent-skills.git pulumi-agent-skills 251
 # `gh skill install` places it in ~/.agents/skills (user scope), which OMP's
 # built-in "agents" discovery provider already reads natively (on by default) -
 # no skills-sources.json entry needed. This block only materializes/pins it:
-# pinned to the cli/cli v2.98.0 tag commit, matching mise.toml's
-# `gh = "2.98.0"` pin (a newer skill documents flags, e.g. `--attach`, that an
+# pinned to the cli/cli v2.106.0 tag commit, matching mise.toml's
+# `gh = "2.106.0"` pin (a newer skill documents flags, e.g. `--attach`, that an
 # older installed `gh` rejects) - re-pin here whenever mise.toml's gh version
 # moves. Non-fatal when `gh` is absent (agent boxes without it) or `gh skill`
 # is unavailable.
-GH_SKILL_PIN="a255baf71d13fe5947a4eb7ad521ffd412d64cee"
+GH_SKILL_PIN="529111a21612ff1e29dc45e567a157df24e0e243"
 GH_SKILL_FILE="${HOME}/.agents/skills/gh/SKILL.md"
 if command -v gh &>/dev/null; then
     gh_skill_present=0

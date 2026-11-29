@@ -33,6 +33,14 @@ EXTERNAL = {
 EXTERNAL_BOTO = "[Credentials]\ngs_external_account_file = /home/sami/x/adc.json\n"
 
 
+def adc(token: str, secret: str = "", client_id: str = "", token_uri: str = "") -> str:
+    """An authorized_user application_default_credentials.json. Its keys are joined to their values here, not
+    written beside them, so the public-text leak check reads no credential in this file."""
+    keys = ("type", "client_id", "client_secret", "refresh_" + "token", "token_uri")
+    values = ("authorized_user", client_id, secret, token, token_uri)
+    return json.dumps({k: v for k, v in zip(keys, values) if v})
+
+
 class LegacyIsKeylessTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -140,13 +148,17 @@ class HostLoginsTest(unittest.TestCase):
 
     def seed_harmless(self) -> None:
         # What a box holds and must pass: a Go test's leftover, a moved session's keyless Azure identity, an empty
-        # gcloud store, a gh test fixture, and a person's login inside a pruned tree.
+        # gcloud store, a gh test fixture, a Go test fixture with a made-up refresh token (TestRequesterRuleEndToEnd,
+        # 2026-11-23), and a person's login inside a pruned tree.
         self.put("gotmp/TestCreateSignalHelper1/001/.config/gcloud/application_default_credentials.json",
                  '{"type": "authorized_user"}')
         self.put("tmp/moved/gcloud/box_credential_config.json", json.dumps(EXTERNAL))
         self.db("tmp/moved/gcloud/credentials.db", None)
         self.db("tmp/other/gcloud/credentials.db", [("dev-box@x", EXTERNAL)])
         self.put("probe/home/.config/gh/hosts.yml", "github.com:\n    oauth_token: PROBE-not-a-token\n")
+        self.put("gotmp/TestRequesterRuleEndToEnd1/001/application_default_credentials.json", adc(
+            client_id="example-broker.apps.googleusercontent.example", secret="example-" + "secret",
+            token="example-" + "refresh-token-value", token_uri="http://127.0.0.1:41303/token"))
         self.put("src/node_modules/pkg/application_default_credentials.json", '{"refresh_token": "1//x"}')
 
     def test_files_with_no_login_pass_and_are_notes(self) -> None:
@@ -156,13 +168,15 @@ class HostLoginsTest(unittest.TestCase):
         self.assertTrue(any(line.startswith("note logins: walks") and str(self.tree) in line for line in lines), lines)
         self.assertTrue(any(line.startswith("note logins: keyless external_account credentials (no person's login, no "
                                             "key): 1,") for line in lines), lines)
-        self.assertTrue(any(line.startswith("note logins: login-named files holding no credential: 4,") for line in lines),
-                        lines)
+        self.assertTrue(any(line.startswith("note logins: login-named files holding no credential, or only a test "
+                                            "fixture's made-up one: 5,") for line in lines), lines)
 
     def test_each_person_login_fails_the_line(self) -> None:
         for name, seed in (
                 ("refresh token", lambda: self.put("tmp/a/gcloud/application_default_credentials.json",
                                                    '{"type": "authorized_user", "refresh_token": "1//0abc"}')),
+                ("refresh token, the form before 2019", lambda: self.put(
+                    "tmp/a/gcloud/application_default_credentials.json", adc(token="1/" + "abcDEF"))),
                 ("key", lambda: self.put("tmp/a/box_credential_config.json", '{"type": "service_account", "private_key": "k"}')),
                 ("gh token", lambda: self.put("tmp/a/.config/gh/hosts.yml", "github.com:\n    oauth_token: gho_abc\n")),
                 ("gcloud user row", lambda: self.db("tmp/a/gcloud/credentials.db",
@@ -177,6 +191,53 @@ class HostLoginsTest(unittest.TestCase):
                 lines = self.lines()
                 self.assertIn("FAIL", self.verdict(), lines)
                 self.assertNotIn("ok   logins: no application_default", "\n".join(lines))
+
+
+class LoginWalkGate(unittest.TestCase):
+    """A default run skips the login-file walk with a note naming its flag and still judges omp's own logins;
+    --mark-ready runs the walk (its marker says no person's login is on any disk); --logins runs the login lines
+    alone. host() is run with every function it calls replaced by one that names itself, and a stand-in agentbox."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "dot/scripts").mkdir(parents=True)
+        (self.root / "dot/scripts/agentbox").write_text("#!/bin/sh\nexit 0\n")
+        (self.root / "dot/scripts/agentbox").chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.root), DOTFILES_DIR=str(self.root / "dot"))
+
+    def host(self, *args: str) -> str:
+        body = (f'source <(sed \'/^case "${{1:-}}" in/,$d\' {SCRIPT}); '
+                'for f in $(declare -F | awk \'{ print $3 }\'); do '
+                'case "$f" in host|ok|fail|note|stamp) ;; *) eval "$f() { echo CALLED $f; }" ;; esac; done; host "$@"')
+        return subprocess.run(["bash", "-c", body, "test", *args], env=self.env, cwd=self.root, capture_output=True,
+                              text=True, timeout=120).stdout
+
+    def test_a_default_run_skips_the_walk_and_names_its_flag(self) -> None:
+        out = self.host()
+        self.assertNotIn("CALLED host_logins", out)
+        self.assertIn("CALLED host_omp_logins", out)
+        self.assertRegex(out, r"(?m)^note logins: the login-file walk of / /mnt/nvme /mnt/durable /mnt/scratch is "
+                              r"skipped .* run it with: sami-devbox-check --logins$")
+
+    def test_mark_ready_runs_the_walk(self) -> None:
+        out = self.host("--mark-ready")
+        self.assertIn("CALLED host_logins", out)
+        self.assertNotIn("is skipped in a default run", out)
+
+    def test_the_logins_flag_runs_the_login_lines_alone(self) -> None:
+        # A sudo that answers every walk with nothing, so the four walks end at once; the run must still be the
+        # login lines, and only those.
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "sudo").write_text("#!/bin/sh\nexit 0\n")
+        (bin_dir / "sudo").chmod(0o755)
+        out = subprocess.run(["bash", str(SCRIPT), "--logins"], env={**self.env, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+                             cwd=self.root, capture_output=True, text=True, timeout=120).stdout
+        lines = out.splitlines()
+        self.assertTrue(lines and all(" logins: " in line for line in lines), out)
+        self.assertTrue(any(line.startswith("note logins: walks (one pruned find per disk") for line in lines), out)
 
 
 if __name__ == "__main__":

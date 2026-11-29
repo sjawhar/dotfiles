@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """shims/jj against the real jj, in scratch colocated repositories."""
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -8,7 +9,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bounded_launch import BoundedTestCase, base_environment
+
 SHIMS = Path(__file__).parents[1]
+SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
+# The reason shims/jj gives git for the lock of each worktree `jj workspace add` makes: shims/git's JJ_LOCK_REASON,
+# which shims/git compares exactly before it lets an agent's `git worktree remove` past such a lock.
+JJ_LOCK_REASON = re.search(r'^JJ_LOCK_REASON="([^"]+)"$', (SHIMS / "git").read_text(encoding="utf-8"), re.MULTILINE).group(1)
 
 
 def real_binary(name: str) -> Path:
@@ -193,6 +200,174 @@ class JjLockShimTest(unittest.TestCase):
         shim's lookup past PATH (shims/tests/test_shim_moved_home.py) has no pin to look up."""
         env = {name: value for name, value in self.env.items() if name not in ("MISE_GLOBAL_CONFIG_FILE", "XDG_CONFIG_HOME")}
         return {**env, "HOME": str(home), "DOTFILES_DIR": str(home / ".dotfiles")}
+
+
+class JjShimInARepository(BoundedTestCase):
+    """shims/jj in scratch repositories, each command started with BoundedTestCase.launch."""
+
+    session = SESSION
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        self.config = self.root / "jjconfig.toml"
+        self.config.write_text("[user]\nname = \"Leak Test\"\nemail = \"leak-test@example.invalid\"\n", encoding="utf-8")
+        self.person = {
+            **base_environment("JJ_EDITOR", "VISUAL", "EDITOR"),
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.xdg),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": f"{SHIMS}{os.pathsep}{os.environ['PATH']}",
+            "JJ_CONFIG": str(self.config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        self.jj_binary = real_jj()
+        self.repositories = 0
+
+    def environment(self, agent: bool, **extra: str) -> dict[str, str]:
+        """The test's person environment with EXTRA: every call in this class passes AGENT false."""
+        return {**self.person, **extra}
+
+    def jj(self, repository: Path, *arguments: str, agent: bool, real: bool = False,
+           extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return self.launch(
+            [self.jj_binary if real else "jj", *arguments],
+            cwd=repository,
+            env=self.environment(agent, **(extra or {})),
+        )
+
+    def repository(self, agent: bool) -> Path:
+        self.repositories += 1
+        # Under the TMPDIR the shim gets, so scripts/omp-session-trailer reads it as a throwaway repository whatever
+        # TMPDIR this test runs under.
+        repository = self.tmpdir / f"repo-{self.repositories}"
+        repository.mkdir()
+        initialized = self.jj(repository, "git", "init", agent=agent)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        return repository
+
+    def description(self, repository: Path, agent: bool, revision: str = "@") -> str:
+        result = self.jj(repository, "--ignore-working-copy", "log", "-r", revision, "--no-graph", "-T", "description", agent=agent, real=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def real_session_overlay(self) -> Path:
+        """The session's attribution overlay where omp/extensions/session-env.ts writes a real session's: under
+        ~/.cache, no temporary root, so its trailer stays out of a throwaway repository (scripts/omp-session-trailer).
+        An overlay under a temporary root is a session the test made itself, whose trailer stays."""
+        cache = Path.home() / ".cache"
+        cache.mkdir(exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="jj-shim-overlay-", dir=cache))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        overlay = directory / f"omp-attribution-{self.session}.toml"
+        overlay.write_text(f"[templates]\ncommit_trailers = '\"Omp-Session: {self.session}\"'\n", encoding="utf-8")
+        return overlay
+
+    def test_jj_header_marker_is_first_in_the_first_512_bytes(self) -> None:
+        header = (SHIMS / "jj").read_bytes()[:512].decode("utf-8")
+        self.assertTrue(header.startswith("#!/bin/bash\n# jj-lock-shim:"))
+
+    def test_jj_locks_workspace_add_after_global_options(self) -> None:
+        repository = self.repository(False)
+        workspace = self.root / "workspace"
+        result = self.jj(repository, "workspace", "--quiet", "add", str(workspace), agent=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = self.launch(["/usr/bin/git", "-C", str(workspace), "worktree", "list", "--porcelain"], env=self.person)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(f"locked {JJ_LOCK_REASON}\n", listed.stdout)
+
+    def test_jj_workspace_add_with_an_attached_name_and_help(self) -> None:
+        repository = self.repository(False)
+        workspace = self.root / "named-workspace"
+        result = self.jj(repository, "workspace", "add", "--quiet", "--name=w2", str(workspace), agent=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = self.launch(["/usr/bin/git", "-C", str(workspace), "worktree", "list", "--porcelain"], env=self.person)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(f"locked {JJ_LOCK_REASON}\n", listed.stdout)
+        helped = self.jj(repository, "workspace", "add", "--help", agent=False)
+        self.assertEqual(helped.returncode, 0, helped.stderr)
+        self.assertIn("Usage:", helped.stdout)
+
+    def test_jj_locks_workspace_add_with_a_destination_after_double_dash(self) -> None:
+        repository = self.repository(False)
+        workspace = self.root / "dashed-workspace"
+        result = self.jj(repository, "workspace", "add", "--quiet", "--name=x", "--", str(workspace), agent=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = self.launch(["/usr/bin/git", "-C", str(workspace), "worktree", "list", "--porcelain"], env=self.person)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        blocks = {block.splitlines()[0]: block for block in listed.stdout.strip().split("\n\n")}
+        entry = blocks.get(f"worktree {os.path.realpath(workspace)}", "")
+        self.assertIn(f"locked {JJ_LOCK_REASON}", entry.splitlines(), listed.stdout)
+
+    def test_jj_alias_decoder_imports_no_module_of_the_checkout(self) -> None:
+        # shims/jj decodes an alias with `/usr/bin/python3 -I -c`, which imports tomllib. Without -I, `python3 -c` puts
+        # the working directory first on sys.path, so a checkout's tomllib.py would run inside the shim. In a checkout
+        # that holds one, which writes a marker when imported, an alias call runs and writes none, while the same
+        # interpreter without -I imports it there (the control).
+        repository = self.repository(False)
+        marker = self.root / "tomllib-imported"
+        (repository / "tomllib.py").write_text(
+            f"import pathlib\npathlib.Path({str(marker)!r}).write_text('imported')\n", encoding="utf-8")
+        configured = self.jj(repository, "config", "set", "--repo", "aliases.shown",
+                             '["log", "-r", "@", "--no-graph", "-T", "commit_id"]', agent=False, real=True)
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        result = self.jj(repository, "shown", agent=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists(), "the alias decoder imported the checkout's tomllib.py")
+        control = self.launch(["/usr/bin/python3", "-c", "import tomllib"], cwd=repository, env=self.environment(False))
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertTrue(marker.exists(), "python3 -c did not import the checkout's tomllib.py, so the row shows nothing")
+
+    def test_jj_message_uses_an_attached_repository_for_trailer_decisions(self) -> None:
+        overlay = self.real_session_overlay()
+        repository = self.repository(False)
+        result = self.jj(
+            self.root,
+            f"-R={repository}",
+            "describe",
+            "-m",
+            "clean",
+            agent=False,
+            extra={"JJ_CONFIG": f"{self.config}{os.pathsep}{overlay}"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.description(repository, False), "clean\n")
+
+    def test_jj_message_accepts_an_empty_description_with_session_trailer_overlay(self) -> None:
+        overlay = self.real_session_overlay()
+        repository = self.repository(False)
+        result = self.jj(
+            repository,
+            "--quiet",
+            "describe",
+            "-m",
+            "",
+            agent=False,
+            extra={"JJ_CONFIG": f"{self.config}{os.pathsep}{overlay}"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_jj_message_reads_a_repository_after_the_command_for_trailer_decisions(self) -> None:
+        # A writing command (`jj squash`) names its repository after the command: the trailer decision is that
+        # repository's, not the current directory's.
+        overlay = self.real_session_overlay()
+        repository = self.repository(False)
+        made = self.jj(repository, "commit", "-m", "base", agent=False)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        result = self.jj(
+            self.root,
+            "squash",
+            "-R",
+            str(repository),
+            "-m",
+            "clean",
+            agent=False,
+            extra={"JJ_CONFIG": f"{self.config}{os.pathsep}{overlay}"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.description(repository, False, "@-"), "clean\n")
 
 
 if __name__ == "__main__":

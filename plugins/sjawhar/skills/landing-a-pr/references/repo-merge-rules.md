@@ -1,6 +1,6 @@
 # Repository merge rules
 
-Read before you change an enabled auto-merge, merge in a repository named below, use an admin token, or merge a PR that adds or changes a database migration.
+Read before you change an enabled auto-merge, merge in a repository named below, or merge a PR that adds or changes a database migration.
 
 ## Changing an enabled auto-merge
 
@@ -10,20 +10,8 @@ To change the sha or message auto-merge uses, disable it (`gh pr merge <N> --dis
 
 Do not decide from `gh api repos/<owner>/<repo> -q .permissions`: it reports a user's permissions and reads all false for an App installation token, whatever the installation grants. Decide by the operation: a merge your identity already made in that repository, or a dry run.
 
-## Admin actions
-
-A GitHub admin action that work Sami already asked for needs (an App permission or installation, an admin merge, a repository or branch setting) is yours to do with his admin token from the credential broker; do not ask him to do it. `GITHUB_ADMIN_PAT` reaches theorem-labs repositories, `GITHUB_PERSONAL_ADMIN_PAT` sjawhar's own. The broker puts the token in the variable of its own name and gh reads only `GH_TOKEN` or `GITHUB_TOKEN`, so pass it in the command:
-
-```sh
-secret-run --register --reason '<what and why>' GITHUB_ADMIN_PAT -- sh -c 'GH_TOKEN=$GITHUB_ADMIN_PAT exec gh "$@"' gh <the call>
-```
-
-- Sami approves the broker's grant card once per session. The card is not an ask: request the token without asking him first. `--register` gives a session with no broker identity one, with no restart.
-- The token never skips a check that tests the work.
-
 ## Approvals
 
-- An approval of a pull request is not an admin action. No approval uses a person's token, the admin token included.
 - Where a code owner owns the files changed, the approval is that person's: ask them through Dispatch, with the pull request, its head and the review verdict it got.
 - You may approve a pull request your own session wrote when the work had cross-family review under `sdd` and Sami authorized the work.
 - An approval counts only at the head it names: a push after approval needs a new review and approval at the new head.
@@ -46,9 +34,9 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 ## cybermonklabs/legion
 
-- Work here goes to Legion, whose reviewer phase is the review; a dev-box session opens no new PR here. Legion merges the work it produces.
+- Legion merges the work it produces.
 - GitHub needs one approving review from an identity other than the PR author's.
-- A PR a dev-box session already has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer: ask the INFRA Legion controller (Envoy `notifications.role.legion-infra-controller`) which running Legion reviewer reads the repository, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
+- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer: ask the INFRA Legion controller (Envoy `notifications.role.legion-infra-controller`) which running Legion reviewer reads the repository, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
 - Nothing on a dev box posts as the Legion review App.
 
 ## theorem-labs/*

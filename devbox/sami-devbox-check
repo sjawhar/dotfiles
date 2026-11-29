@@ -4,16 +4,21 @@
 #
 #   sami-devbox-check               on sami-devbox, as sami: the host checks, then a new agent
 #                                   box that runs this script with --in-box; exit 0 only when
-#                                   every check of both passes.
-#   sami-devbox-check --mark-ready  the same, and on a pass writes the readiness marker that
-#                                   `agentbox move --to sami-devbox` requires before it moves
-#                                   any session (CUTOVER_DIR/target-ready).
+#                                   every check of both passes. The login-file walk of every disk
+#                                   (host_logins, about 80 min) is left out, with a note line
+#                                   that says so; omp's own login store is still judged.
+#   sami-devbox-check --mark-ready  the same with the login-file walk, and on a pass writes the
+#                                   readiness marker that `agentbox move --to sami-devbox`
+#                                   requires before it moves any session (CUTOVER_DIR/target-ready):
+#                                   the marker says no person's login is on any disk.
 #   sami-devbox-check --in-box      the box half; agentbox runs it, a person does not.
 #   sami-devbox-check --pins        only the pin lines (knives is mise.toml's pin, mise has every
 #                                   pin installed), on the host; scripts/dotfiles-follow runs it
 #                                   after each fast-forward. No log file, no marker.
 #   sami-devbox-check --root        only the root-disk lines (/ under 40 GiB, no directory over
 #                                   1 GiB outside the OS's own, /var/log under 4 GiB), on the
+#                                   host. No log file, no marker.
+#   sami-devbox-check --logins      only the login lines, with the walk of every disk, on the
 #                                   host. No log file, no marker.
 #
 # A2 asks that a NEW session on the machine runs in an agent box and reaches, from inside the
@@ -22,7 +27,8 @@
 # helper, the secrets broker, Envoy, Dispatch, MLflow,
 # the model gateway with a dev-box@ token and Azure; and that no person's login file is on any
 # mounted disk. Both halves also clone-check private theorem-labs repositories over https
-# (github_check) and read the transcript store with `tq` (tq_check). The host half also runs
+# (github_check) and read the transcript store with `tq` (tq_check). The host half also asks the
+# store whether it holds this machine's own sessions (tq_own_sessions_check) and runs
 # agent-infra's guard.sh check (host_guard). The box half is run through
 # `agentbox new`, the same launcher a session goes through, so a check passes only with what a
 # real box gets: its mounts, its relays, its env.
@@ -294,21 +300,15 @@ github_check() {
 # --- the N6 farm (the OSS Verify CI/CD lead's farm runs from sessions here) -----------------------
 # What bin/ossv-n6-farm and bin/ossv-job-farm need, checked as they use it, on the host and in a
 # box, since a session runs the farm in its box:
-#   1. the tools and the notes they read: ~/src/oss-verifier, the stream's live tree since the move
-#      of 2026-11-03 (dispatch://INFRA-993), each file there and not empty; on the host also that no
-#      ossv-tree-follow timer merges over it and that the stream's data copy has saved it within 2 h;
-#   2. the repository the farm stages from (`git archive`): ~/src/oss-verify-proofs-internal, whole
+#   1. the repository the farm stages from (`git archive`): ~/src/oss-verify-proofs-internal, whole
 #      (not shallow, not partial), on the state disk;
-#   3. the build bucket and its URL signer: ACCOUNT reads one object of gs://theorem-build-io (the
+#   2. the build bucket and its URL signer: ACCOUNT reads one object of gs://theorem-build-io (the
 #      team set) and signs as build-io-signer@ (census row U23's exception);
-#   4. what the farm's own pods do now (n6_routes_check): ACCOUNT mints no token of ossv-runs-signer@,
+#   3. what the farm's own pods do now (n6_routes_check): ACCOUNT mints no token of ossv-runs-signer@,
 #      lists nothing in gs://theorem-ossv-runs and creates no Job in builds-ossv;
-#   5. a release asset of the repository through shims/gh and the GitHub App;
-#   6. disk-gate on /mnt/nvme: status, and a reserve and release round trip; in a box also the
+#   4. a release asset of the repository through shims/gh and the GitHub App;
+#   5. disk-gate on /mnt/nvme: status, and a reserve and release round trip; in a box also the
 #      farm's work root and run index bound from the host (scripts/agentbox, agentbox/mounts).
-OSSV_TREE="$HOME/src/oss-verifier"
-OSSV_FILES=(bin/ossv-n6-farm bin/ossv-n6-shards bin/ossv-n6-pod bin/ossv-job bin/ossv-job-farm
-    notes/ossv-n6-peaks.tsv notes/ossv-n6.md notes/ossv-job.md)
 OVPI_DIR="$HOME/src/oss-verify-proofs-internal"
 OVPI_REPO=theorem-labs/oss-verify-proofs-internal
 # The farm's namespace (its own pods submit there now) and the account the farm signs its URLs with.
@@ -317,14 +317,8 @@ N6_NAMESPACE=builds-ossv
 # the grant, so it fails the line.
 REFUSED='PERMISSION_DENIED|[Pp]ermission .* denied|HTTPError 403|403 Forbidden'
 n6_check() {
-    local where="$1" f got differ="" prefix obj n tag asset size dir out
-    # 1. Each file in the live tree, readable and not empty.
-    for f in "${OSSV_FILES[@]}"; do
-        [[ -f "$OSSV_TREE/$f" && -r "$OSSV_TREE/$f" && -s "$OSSV_TREE/$f" ]] || differ+=" $f"
-    done
-    [[ -z "$differ" ]] && ok "N6 tools $where: the ${#OSSV_FILES[@]} files of the live tree $OSSV_TREE are there, readable and not empty" \
-        || fail "N6 tools $where: these files of the live tree $OSSV_TREE are missing, unreadable or empty:$differ"
-    # 2. The repository the farm stages from.
+    local where="$1" f got prefix obj n tag asset size dir out
+    # 1. The repository the farm stages from.
     got="$(git -C "$OVPI_DIR" rev-parse --is-shallow-repository 2>&1) $(git -C "$OVPI_DIR" config --get remote.origin.promisor) $(git -C "$OVPI_DIR" config --get extensions.partialclone)"
     n="$(git -C "$OVPI_DIR" archive HEAD 2>/dev/null | tar -t 2>/dev/null | head -100 | wc -l)"
     if [[ "$got" == "false  " && "$n" == 100 ]]; then
@@ -332,16 +326,16 @@ n6_check() {
     else
         fail "N6 repository $where: $OVPI_DIR: shallow/promisor/partialclone '$got', git archive HEAD | tar -t listed $n of the first 100 entries"
     fi
-    # 3. The build bucket, as the account the box writes builds with.
+    # 2. The build bucket, as the account the box writes builds with.
     prefix="$(gcloud storage ls "gs://theorem-build-io/out/ossv/" 2>/dev/null | sort | tail -1)"
     obj="$(gcloud storage ls "$prefix" 2>/dev/null | grep -v '/$' | head -1)"
     n="$(gcloud storage cat -r 0-63 "$obj" 2>/dev/null | wc -c)"
     [[ -n "$obj" && "$n" -gt 0 ]] && ok "N6 bucket $where: read $n bytes of $obj" \
         || fail "N6 bucket $where: gs://theorem-build-io: no object read under out/ossv/ (newest prefix '${prefix:-none}', object '${obj:-none}')"
-    # 4. The box's own URL signer, and what moved to the farm's own pods.
+    # 3. The box's own URL signer, and what moved to the farm's own pods.
     n6_box_signer_check "$where"
     n6_routes_check "$where"
-    # 5. A release asset through shims/gh, as an agent session's call (the App's token; the marker
+    # 4. A release asset through shims/gh, as an agent session's call (the App's token; the marker
     #    only for these calls, as azure_check does): the newest published release's smallest asset.
     local -a agent=(env "AGENTBOX_SESSION=${AGENTBOX_SESSION:-sami-devbox-check}")
     tag="$("${agent[@]}" gh release list --repo "$OVPI_REPO" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null)"
@@ -352,7 +346,7 @@ n6_check() {
     rm -rf "$dir"
     [[ -n "$asset" && "$n" == "$size" ]] && ok "N6 releases $where: gh release download $OVPI_REPO $tag -p $asset: $n bytes" \
         || fail "N6 releases $where: gh release download $OVPI_REPO '$tag' -p '$asset' (want $size bytes, got ${n:-none}): $(tail -1 <<<"$out")"
-    # 6. disk-gate on /mnt/nvme: status answers with a floor the disk's size sets (scripts/disk-gate,
+    # 5. disk-gate on /mnt/nvme: status answers with a floor the disk's size sets (scripts/disk-gate,
     #    floor_gib), and a reservation is granted, counted and released.
     local name="sami-devbox-check-${where// /-}-$$" status floor size_gib
     status="$(disk-gate status 2>&1 | head -1)"
@@ -438,41 +432,10 @@ n6_routes_check() {
         || fail "N6 farm $where: kubectl -n $N6_NAMESPACE auth can-i create jobs: want no, got: $(tail -1 <<<"$got")"
 }
 
-# The host half of check 1. ~/src/oss-verifier is the live tree: the stream's loops write it here, and
-# nothing may merge or reset over it, so no ossv-tree-follow timer runs (the follower kept it a clone
-# of ops until the freeze of 2026-11-03 22:59Z). Both trees are on the state disk.
-ossv_tree_host_check() {
-    local got f
-    got="$(systemctl --user is-active ossv-tree-follow.timer 2>&1)"
-    [[ "$got" != active ]] && ok "N6 tools: no ossv-tree-follow timer runs (is-active: $got), so nothing merges over the live tree $OSSV_TREE" \
-        || fail "N6 tools: ossv-tree-follow.timer is active and merges ops over the live tree $OSSV_TREE; stop it: systemctl --user disable --now ossv-tree-follow.timer"
-    # Check 2's disk: both trees are on the state disk (through the /home bind), not on root.
-    for f in "$OVPI_DIR" "$OSSV_TREE"; do
-        [[ "$(stat -c %d "$f" 2>/dev/null)" == "$(stat -c %d /mnt/nvme)" ]] && ok "N6: $f is on the state disk /mnt/nvme ($(findmnt -n -o SOURCE --target "$f"))" \
-            || fail "N6: $f is not on /mnt/nvme: $(findmnt -n -o SOURCE,TARGET --target "$f" 2>&1)"
-    done
-    data_copy_check
-}
-
-# data_copy_check [NOW] -- the stream's data copy (TOOLS's loop 6, /mnt/durable/sami/tools-loops/data-copy.sh)
-# saved the live tree to Cloud Storage within 2 h: after each verified snapshot it writes its UTC time to
-# OSSV_DATA_COPY_OK. The loop starts here in the freeze of 2026-11-03, so before OSSV_DATA_COPY_FROM the line
-# is a note, neither ok nor FAIL. NOW is the Unix time to judge at (default: now). The stamp is the one the
-# loop writes since 2026-11-06, in notes/: its old path in ops.git went with that retired directory.
-OSSV_DATA_COPY_OK=/mnt/nvme/sami/oss-verifier/notes/ossv-data-copy.ok
-OSSV_DATA_COPY_FROM=2026-11-04T00:30:00Z
-data_copy_check() {
-    local now="${1:-$(date +%s)}" from got at
-    from="$(date -d "$OSSV_DATA_COPY_FROM" +%s)"
-    got="$(head -c 64 "$OSSV_DATA_COPY_OK" 2>/dev/null | tr -d '\n')"
-    at="$(date -d "$got" +%s 2>/dev/null)" || at=""
-    if [[ -n "$got" && -n "$at" ]] && (( now - at <= 7200 )); then
-        ok "data copy: $OSSV_DATA_COPY_OK says the live tree was saved at $got, $(( (now - at) / 60 )) min ago (at most 120)"
-    elif (( now < from )); then
-        note "data copy: $OSSV_DATA_COPY_OK reads '${got:-nothing}'; a stamp within 2 h is not expected yet (from $OSSV_DATA_COPY_FROM)"
-    else
-        fail "data copy: $OSSV_DATA_COPY_OK reads '${got:-nothing}', want a time at most 2 h old (TOOLS's loop 6)"
-    fi
+# The host half of check 1: the repository is on the state disk (through the /home bind), not on root.
+n6_disk_host_check() {
+    [[ "$(stat -c %d "$OVPI_DIR" 2>/dev/null)" == "$(stat -c %d /mnt/nvme)" ]] && ok "N6: $OVPI_DIR is on the state disk /mnt/nvme ($(findmnt -n -o SOURCE --target "$OVPI_DIR"))" \
+        || fail "N6: $OVPI_DIR is not on /mnt/nvme: $(findmnt -n -o SOURCE,TARGET --target "$OVPI_DIR" 2>&1)"
 }
 
 # The pins: knives is mise.toml's pin, and mise has every pin of mise.toml installed. The box half
@@ -602,10 +565,11 @@ azure_check() {
 # (https://transcript-store.$TAILNET, agent-infra transcript-store/), which names this machine by
 # its owner's login, sami@theorem.dev, as Sami's own node, with no password (dispatch://INFRA-913,
 # dispatch://INFRA-1099). A read-only count of the sessions table must give a positive number:
-# stdout's last line. tq writes on stderr a warning when a host it expects has not loaded lately;
-# that is the store's import (since sami-rocqperf's deletion on 2026-11-12, dispatch://INFRA-1236),
-# not this read, so it is a note. Read with the count, as it was until 2026-11-22, the warning
-# took the count's place and failed the line.
+# stdout's last line. tq writes on stderr a warning when a host it expects has not loaded lately.
+# It names hosts by their loads, mostly other machines' (machcsl-gcp-*, linux-speedrun), so here it
+# is a note; whether the store holds THIS machine's sessions is tq_own_sessions_check's line, which
+# FAILs. Read with the count, as it was until 2026-11-22, the warning took the count's place and
+# failed the line.
 tq_check() {
     local where="$1" out err
     err="$(mktemp)"
@@ -614,6 +578,59 @@ tq_check() {
     [[ "$out" =~ ^[0-9]+$ && "$out" -gt 0 ]] && ok "transcript store $where: tq sql count of sessions -> $out" \
         || fail "transcript store $where: tq sql 'SELECT count() FROM sessions': ${out:-nothing on stdout}; stderr: $(tail -1 "$err")"
     if grep -q 'warning' "$err"; then note "transcript store $where: $(grep -m1 'warning' "$err")"; fi
+    rm -f "$err"
+}
+
+# How far behind this machine's own session files the store may be: the push sends them every 10
+# minutes (agent-infra transcript-store-infra/push-logs.py, transcript-store-push.timer), the
+# box's import job starts every 10 minutes, and one of its runs may take its whole deadline, 8
+# hours (importers.go's devBoxTable). 8 h 20 min, the store's own bound for this machine.
+TRANSCRIPT_LAG_S=30000
+# How many of this machine's newest session files, of those older than that, the store must hold.
+TRANSCRIPT_PROBES=50
+
+# This machine's own sessions in the store. tq_check's count passes on a store that stopped taking
+# them, and tq's warning cannot see it either: the box's import job loads every few hours from the
+# omp_sessions database, so the host sami-devbox kept loading while the store held no session file
+# of this machine newer than 2026-11-12, and the line said so only as a note, for a fortnight
+# (dispatch://INFRA-5287). So this line names the object it judges: the TRANSCRIPT_PROBES newest
+# top-level session files under ~/.omp/agent/sessions (<dir>/<start>_<id>.jsonl, the boxes' among
+# them, since a box writes the host's tree) that started more than TRANSCRIPT_LAG_S ago must each be
+# a session of the store, by its id; a copy the store keeps as <id>@<host>:<hash> is the same
+# session. A store further behind than that FAILs, naming how many it lacks and the newest. A read
+# that finds no such file has compared nothing, so it FAILs too rather than pass.
+tq_own_sessions_check() {
+    local sessions="$HOME/.omp/agent/sessions" cutoff names ids list out err rc held missing newest
+    cutoff="$(date -u -d "@$(( $(date -u +%s) - TRANSCRIPT_LAG_S ))" +%Y-%m-%dT%H-%M-%S)"
+    # <start> is 2026-11-20T16-55-50-382Z, so its first 19 characters sort as the time they name. The
+    # shape is held whole, so every id that reaches the query is a UUID and nothing else.
+    names="$(find "$sessions" -mindepth 2 -maxdepth 2 -name '20*_*.jsonl' -printf '%f\n' 2>/dev/null \
+        | grep -E '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$' \
+        | awk -v c="$cutoff" 'substr($0, 1, 19) < c' | sort | tail -n "$TRANSCRIPT_PROBES")"
+    if [[ -z "$names" ]]; then
+        fail "transcript store: this machine's sessions: found no session file under $sessions that started before $cutoff, so nothing was compared with the store"
+        return
+    fi
+    ids="$(sed -E 's/^[^_]+_//; s/\.jsonl$//' <<<"$names")"
+    list="$(sed "s/.*/'&'/" <<<"$ids" | paste -sd, -)"
+    err="$(mktemp)"
+    out="$(PATH="$HOME/.local/bin:$PATH" timeout 60 tq sql \
+        "SELECT DISTINCT splitByChar('@', session_id)[1] AS id FROM sessions_latest WHERE id IN ($list)" 2>"$err")"
+    rc=$?
+    if (( rc != 0 )); then
+        fail "transcript store: this machine's sessions: tq sql exited $rc; stderr: $(grep -v 'warning' "$err" | tail -1)"
+        rm -f "$err"
+        return
+    fi
+    held="$(tail -n +2 <<<"$out")"
+    missing="$(grep -vxF -f <(printf '%s\n' "$held") <<<"$ids")"
+    if [[ -z "$missing" ]]; then
+        ok "transcript store: this machine's sessions: the store holds each of the $(wc -l <<<"$ids") newest session files that started here before $cutoff (newest: $(tail -1 <<<"$names"))"
+    else
+        newest="$(PATH="$HOME/.local/bin:$PATH" timeout 60 tq sql \
+            "SELECT max(started_at) FROM sessions_latest WHERE startsWith(path, '$sessions/')" 2>>"$err" | tail -1)"
+        fail "transcript store: this machine's sessions: the store lacks $(wc -l <<<"$missing") of the $(wc -l <<<"$ids") newest session files that started here before $cutoff (newest it lacks: $(grep -m1 -F "_$(tail -1 <<<"$missing").jsonl" <<<"$names")); the newest session it holds from $sessions started at ${newest:-an unknown time}"
+    fi
     rm -f "$err"
 }
 
@@ -861,15 +878,17 @@ legacy_is_keyless() {
 
 # LOGIN_JUDGE_PY: judge, as root, each login file named on stdin (one path a line) by what it holds,
 # and print `<verdict>TAB<path>[TAB<accounts>]` a line (a tab, so a path may hold spaces). Verdicts:
-#   person   a person's login or a long-lived secret: a JSON credential with a refresh_token or a
-#            private_key, a gh hosts.yml with a GitHub token (gho_, ghp_, ghu_, ghs_, ghr_,
-#            github_pat_), a credentialed_accounts.db (A2 names it), a gcloud credentials.db with an
-#            authorized_user row (its accounts follow);
+#   person   a person's login or a long-lived secret: a JSON credential with a private_key or a refresh
+#            token of Google's form (it begins `1/`: `1//0…` since 2019, `1/…` before), a gh hosts.yml with
+#            a GitHub token (gho_, ghp_, ghu_, ghs_, ghr_, github_pat_), a credentialed_accounts.db (A2
+#            names it), a gcloud credentials.db with an authorized_user row (its accounts follow);
 #   machine  a keyless external_account (an Azure box's identity: no refresh token, no key);
-#   empty    no credential at all: a JSON or hosts.yml with neither, a credentials.db with no row or no
-#            credentials table. Go tests leave such files behind by the thousand: on 2026-11-22, 7,174
+#   empty    no credential at all, or only a test fixture's made-up one: a JSON or hosts.yml with no
+#            key and no token of a real form, a credentials.db with no row or no credentials table. Go
+#            tests leave such files behind by the thousand: on 2026-11-22, 7,174
 #            application_default_credentials.json holding only {"type": "authorized_user"} in
-#            TestCreateSignalHelper temp directories, each a FAIL while the check judged by name;
+#            TestCreateSignalHelper temp directories, each a FAIL while the check judged by name, and
+#            one TestRequesterRuleEndToEnd fixture whose refresh token is the word `example…`;
 #   gone     a file removed between the walk and this read (Go tests remove their temp files), a note
 #            as find_judge makes a path that went away during the walk;
 #   error    a file that could not be read, which says nothing, so it fails the line.
@@ -877,7 +896,7 @@ legacy_is_keyless() {
 # with no lock and no write (mode=ro alone answered "attempt to write a readonly database").
 LOGIN_JUDGE_PY='
 import json, os, re, sqlite3, sys
-SECRET = re.compile(r"\"(refresh_token|private_key)\"\s*:\s*\"[^\"]+")
+SECRET = re.compile(r"\"private_key\"\s*:\s*\"[^\"]+|\"refresh_token\"\s*:\s*\"1/")
 GH_TOKEN = re.compile(r"oauth_token:\s*[\x27\"]?(gh[opusr]_|github_pat_)")
 def say(*fields):
     print("\t".join(fields))
@@ -960,7 +979,7 @@ host_logins() {
         esac
     done < <((( ${#files[@]} )) && printf '%s\n' "${files[@]}" | sudo -n python3 -c "$LOGIN_JUDGE_PY" 2>&1)
     (( ${#machine[@]} )) && note "logins: keyless external_account credentials (no person's login, no key): $(login_paths_line machine)"
-    (( ${#empty[@]} )) && note "logins: login-named files holding no credential: $(login_paths_line empty)"
+    (( ${#empty[@]} )) && note "logins: login-named files holding no credential, or only a test fixture's made-up one: $(login_paths_line empty)"
     (( ${#gone[@]} )) && note "logins: login-named files removed between the walk and their read: $(login_paths_line gone)"
     (( ${#unread[@]} )) && fail "logins: login files that could not be read: $(login_paths_line unread)"
     if (( ${#person[@]} )); then
@@ -1228,6 +1247,9 @@ host_bwrap() {
 # The public-text leak check: ~/.local/share/public-leak-check holds the tag of agent-infra's
 # leak-check/ that devbox/leak-check-tag.env names (sami-devbox-provision's step leakcheck installs
 # it), so its launcher, Python module, README and must-pass fixture must have that file's sha256.
+# Where that tag's launcher has `--check-bytecode`, the bytecode an install built beside the module
+# (agent-infra leak-check/README.md, "The bytecode") must also be the one that launcher builds from
+# the module, byte for byte: a bytecode and hash file someone wrote together pass every sha256.
 leak_check_host_check() {
     local here d out rc=0
     # shellcheck source=leak-check-tag.env
@@ -1236,8 +1258,32 @@ leak_check_host_check() {
     [[ -x "$here" ]] || { fail "public-leak-check: the pointer names '$here', which is not an executable file here"; return; }
     d="$(dirname "$here")"
     out="$(cd "$d" && sha256sum -c <<<"$LEAK_CHECK_HOME_SHA256" 2>&1)" || rc=$?
-    (( rc == 0 )) && ok "public-leak-check: $d holds $LEAK_CHECK_TAG (${LEAK_CHECK_COMMIT:0:12}): $(tr '\n' ' ' <<<"$out")" \
-        || fail "public-leak-check: $d is not $LEAK_CHECK_TAG (sha256sum -c exit $rc): $(grep -v ': OK$' <<<"$out" | tr '\n' ' ')install it: sami-devbox-provision --only leakcheck"
+    (( rc == 0 )) || { fail "public-leak-check: $d is not $LEAK_CHECK_TAG (sha256sum -c exit $rc): $(grep -v ': OK$' <<<"$out" | tr '\n' ' ')install it: sami-devbox-provision --only leakcheck"; return; }
+    ok "public-leak-check: $d holds $LEAK_CHECK_TAG (${LEAK_CHECK_COMMIT:0:12}): $(tr '\n' ' ' <<<"$out")"
+    # A pair a check moved aside keeps this check red until a person reviews and deletes it, so
+    # forged code someone left stays visible (agent-infra leak-check/INSTALL.md, "The bytecode").
+    local refused
+    if refused="$(compgen -G "$d/__pycache__/*.refused.*")"; then
+        fail "public-leak-check bytecode: $d/__pycache__ holds files a bytecode check moved aside: $(tr '\n' ' ' <<<"$refused")a person reviews and deletes them, finds the cause, then runs sami-devbox-provision --only leakcheck"
+    fi
+    # Only now: the launcher run here is the one whose sha256 just passed. A tag from before the
+    # bytecode has no such mode, builds no bytecode and reads none.
+    grep -q -- --check-bytecode "$d/public-leak-check.sh" || return 0
+    local sums pyc f to at i moved=
+    rc=0
+    out="$(bash "$d/public-leak-check.sh" --check-bytecode 2>&1)" || rc=$?
+    (( rc == 0 )) && { ok "public-leak-check bytecode: $(tr '\n' ' ' <<<"$out")"; return; }
+    # As the install blocks do: a pair that does not pass is moved aside under names of its own, so
+    # runs compile the module from source, the code in it runs no more, and no evidence is replaced.
+    sums="$d/__pycache__/public_leak_check.$(/usr/bin/python3 -I -c 'import sys; print(sys.implementation.cache_tag)').sha256"
+    pyc="${sums%.sha256}.pyc"
+    at="$(date -u +%Y%m%dT%H%M%SZ)"
+    for f in "$sums" "$pyc"; do
+        to="$f.refused.$at"; i=0
+        while [[ -e "$to" ]]; do i=$((i + 1)); to="$f.refused.$at.$i"; done
+        [[ ! -e "$f" ]] || { mv -- "$f" "$to" && moved="$moved $to"; }
+    done
+    fail "public-leak-check bytecode: --check-bytecode exit $rc: $(tr '\n' ' ' <<<"$out")Moved aside what existed:$moved. Runs compile the module from source; a person reviews and deletes those files, finds the cause, then runs sami-devbox-provision --only leakcheck"
 }
 
 # The leak check's pre-push hook: every checkout under ~/src that pushes to a public repository has
@@ -1348,6 +1394,7 @@ dispatch_cli_check() {
     (( rc == 0 )) && ok "dispatch --help $where: exit 0" || fail "dispatch --help $where: exit $rc: $(head -1 <<<"$out")"
 }
 
+# host [--mark-ready]: the host half, then the box half. With --mark-ready it walks every disk for login files.
 host() {
     echo "== host $(hostname -s), $(stamp)"
     host_identity
@@ -1385,15 +1432,24 @@ host() {
     fi
     missing="$(yq '[.providers["model-gateway"].models[].id | select(test("^openai/"))] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" =~ ^[0-9]+$ && "$missing" -ge 2 ]] && ok "omp models.yml: model-gateway declares $missing openai/ models" || fail "omp models.yml: model-gateway's openai/ models: want 2 or more, got: $missing"
-    host_logins
+    # The login-file walk runs with --mark-ready (the marker says no person's login is on any disk) and
+    # alone with --logins. Its last measured run took 4,926 s (2026-11-23 04:12-05:34Z, at a load of 82
+    # to 131 on 288 CPUs), which made every default run take hours (dispatch://INFRA-5287).
+    if [[ "${1:-}" == --mark-ready ]]; then
+        host_logins
+    else
+        note "logins: the login-file walk of ${LOGIN_MOUNTS[*]} is skipped in a default run (its last run took 4,926 s, about 80 min, on 2026-11-23); run it with: sami-devbox-check --logins"
+        host_omp_logins
+    fi
     host_owners
     host_guard
     github_check "on the host"
     tq_check "on the host"
+    tq_own_sessions_check
     leak_check_host_check
     prepush_hook_host_check
     global_hooks_host_check
-    ossv_tree_host_check
+    n6_disk_host_check
     n6_check "on the host"
     echo "-- agentbox doctor (host and a throwaway box), for the record; A2 is decided by the lines above and the box half"
     # Bounded, and into a file rather than a pipe: it is for the record, and on 2026-11-02 a doctor
@@ -1453,6 +1509,7 @@ case "${1:-}" in
     --in-box) in_box; exit $? ;;
     --pins) knives_check; mise_check; (( fails == 0 )); exit $? ;;
     --root) host_rootfs; (( fails == 0 )); exit $? ;;
+    --logins) host_logins; (( fails == 0 )); exit $? ;;
     ""|--mark-ready) ;;
     *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" >&2; exit 2 ;;
 esac
@@ -1461,7 +1518,7 @@ mkdir -p "$CUTOVER_DIR" || exit 1
 # An old marker says nothing about this run: remove it first, so a failed or crashed run leaves none.
 rm -f "$CUTOVER_DIR/target-ready" || exit 1
 log="$CUTOVER_DIR/a2-$(date -u +%Y%m%dT%H%M%SZ).log"
-host 2>&1 | tee "$log"
+host "${1:-}" 2>&1 | tee "$log"
 status=("${PIPESTATUS[@]}")
 fails="$(grep -c '^FAIL' "$log")"
 echo "log: $log"

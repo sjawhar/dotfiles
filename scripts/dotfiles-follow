@@ -36,7 +36,7 @@ What one run does:
      render script renders again. A failed render is a condition and stops nothing: the tools
      step still runs. ~/.dotfiles with no scripts/knives-registry-render (a main older than the
      step) or no knives/repos.toml skips it, and an open condition clears. Only ~/.dotfiles
-     renders (rule A, below), since scripts/leak-terms-check reads the copy: another --repo logs
+     renders (rule A, below), since every knives on the machine reads the copy: another --repo logs
      that the copy is not written.
   7. After a fast-forward or marketplace-lock recovery, and on later runs until it passes at HEAD:
      `scripts/omp-link-rules`, which links omp/rules/*.md into ~/.omp/agent/rules/, only for
@@ -71,9 +71,9 @@ What one run does:
      has an empty or missing version is a failure. Lock entries without an installed marketplace
      record are skipped; install.sh bootstraps them.
      `mise install` holds `$MISE_DATA_DIR/.dotfiles-install.lock` (waiting for it at most
-     --mise-timeout), the lock dotfiles-sync's tools step, agent-session, shims/knives,
-     installers/mise.sh and installers/librarian-harness-host.sh hold too, so installs on one
-     MISE_DATA_DIR never run side by side and a launch waits for a running install. That
+     --mise-timeout), the lock oryx/install.sh's op step, dotfiles-sync's tools step, agent-session,
+     shims/knives, installers/mise.sh and installers/librarian-harness-host.sh hold too, so installs
+     on one MISE_DATA_DIR never run side by side and a launch waits for a running install. That
      `mise install` alone gets DOTFILES_INSTALL_LOCK_HELD=1, so a knives call under it that lacks
      its pin exits 127 at once instead of waiting on the lock. mise, Bun, the marketplace commands
      and the pin check get the MISE_CACHE_DIR that the checkout's .bashrc gives a shell (read under
@@ -659,6 +659,18 @@ def team_catalog_step(
     given), its own limit and the time left before DEADLINE (monotonic). The step writes the lock
     only to take one entry out of an install's way; its caller puts the lock back."""
     result = TeamCatalog()
+    skip = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "omp/skip-marketplaces"
+    try:
+        if skip.is_file() and any(
+            line.partition("#")[0].strip(" \t") == TEAM_CATALOG_SOURCE
+            for line in skip.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+        ):
+            result.notes.append(f"team catalog: {skip} names {TEAM_CATALOG_SOURCE}; nothing fetched")
+            return result
+    except OSError as error:
+        result.failures.append(f"cannot read {display_path(skip)}: {error}")
+        return result
+
     lock = repo / MARKETPLACE_LOCK
     installed_path = repo / "omp/plugins/installed_plugins.json"
 
@@ -1543,7 +1555,7 @@ def run_registry_step(
     (scripts/knives-registry-render --if-changed), shared by git mode and jj mode.
 
     Only ~/.dotfiles writes the copy (the one rule, A, in the module docstring):
-    scripts/leak-terms-check reads it, so a render from another checkout (git mode takes any
+    every knives on the machine reads it, so a render from another checkout (git mode takes any
     --repo) would put that checkout's registry there. For another checkout the step logs that it
     wrote no copy and renders nothing, so it never judges KNIVES REGISTRY NOT WRITTEN, on any
     state file.

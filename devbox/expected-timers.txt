@@ -57,14 +57,10 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # omps is a correctness hazard rather than a resource one, and src-symlink-watch (never in this
 # list) caught a symlink in ~/src pointing outside it, which every box on the machine mounts.
 # transcript-import.timer and transcript-lag-watch.timer were added here on 2026-11-05 and taken
-# out the same afternoon. sami-devbox has NO write path to the transcript store: 10.0.0.20:8123 is
-# the store VM's address inside Azure (200 from sami-rocqperf, TCP timeout from here), and the
-# store's tailnet HTTPS door ignores credentials entirely -- a deliberately wrong password still
-# answers as the read-only `ts_team` -- so an importer here exits 403 "Not enough privileges"
-# however it is configured. devbox's sessions reach the store through rocqperf's
-# transcript-mirror, which lists this host in its hosts.tsv and copies them; that is devbox's
-# importer and always was. Nothing transcript-related belongs on this host until the store is
-# writable from it (dispatch://INFRA-1235).
+# out the same afternoon. sami-devbox now pushes its own sessions through the transcript store's
+# front door, with transcript-store-push.service and transcript-store-push.timer, which the door's
+# install put in place on 2026-11-28 (dispatch://INFRA-6047). Those units belong to the store, not
+# to this repository.
 # omp-memory-watch.timer  owner: box-health lead. Retired by the SRE on 2026-11-05,
 #   after Sami stopped the watch on 2026-11-04 and the INFRA lead confirmed DELETE at 19:57Z.
 #   An unarmed linked service is unwanted box clutter. Its script, installer and units are

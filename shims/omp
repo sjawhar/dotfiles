@@ -5,6 +5,14 @@
 # pinned release ("github:sjawhar/oh-my-pi" in mise.toml), or a local build ahead of ~/.mise/shims.
 set -euo pipefail
 
+# mise's config trust comes from the global mise config (paranoid = true,
+# dispatch://INFRA-5432). An inherited MISE_TRUSTED_CONFIG_PATHS (precedence rank 2)
+# would override it (rank 4), and an old omp session that still carries the old
+# narrow value would pass it to every session it starts through run-seat.sh, making
+# every ~/src config read "not trusted". Clear it so this session and its children
+# read the global config.
+unset MISE_TRUSTED_CONFIG_PATHS
+
 # mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
 # (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
 # temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
@@ -158,11 +166,11 @@ fi
 # defined, else the machine's own default below; a misread costs only these links.
 #
 # A machine whose bare `omp` starts a named profile says so in a file of its own, outside this
-# repo: ${XDG_CONFIG_HOME:-$HOME/.config}/omp/profile, holding the profile's name. Sami's personal
-# machine (oryx) holds `personal`, so his sessions there start on his own accounts and memory
-# without a flag. A machine without the file keeps the default profile. The shim exports the name
-# as OMP_PROFILE, so omp, its subagents, its scripted `omp -p` runs and shims/ctx (which picks the
-# personal memory server by it) all see it. `--profile default` still starts the default profile.
+# repo: ${XDG_CONFIG_HOME:-$HOME/.config}/omp/profile, holding the profile's name. A machine
+# without the file keeps the default profile; oryx, Sami's personal machine, has none, and its
+# omp/context file says `personal` instead. The shim exports the name as OMP_PROFILE, so omp, its
+# subagents, its scripted `omp -p` runs and shims/ctx all see it. `--profile default` still starts
+# the default profile.
 # omp removes OMP_PROFILE from a default-profile session's environment, so on such a machine a
 # launch that resolves to the default exports OMP_IN_DEFAULT_PROFILE=1, and an omp it starts with
 # no profile named stays in the default instead of taking the file's.
@@ -319,7 +327,7 @@ same_content() {
     [[ -f "$a" && -f "$b" ]] || return 1
     cmp -s "$a" "$b" && return 0
     [[ "$a" == *.json && "$b" == *.json ]] || return 1
-    python3 - "$a" "$b" <<'PY'
+    /usr/bin/python3 -I - "$a" "$b" <<'PY'
 import json, sys
 STAMPS = {"updatedAt", "updated_at", "fetchedAt", "fetched_at", "lastChecked", "checkedAt"}
 
@@ -456,10 +464,18 @@ fi
 # or changed the built one (omp's /mcp disable writes it), keeps that file, unscoped from then on.
 # config.scopes.yml is a settings overlay whose skills.ignoredSkills is omp/config.yml's
 # list, the local overlay's when it sets one, and every skill the context and host exclude: a
-# later overlay's list replaces an earlier one's, so it must carry all three. It goes right after
-# the dotfiles overlays, so a caller's own overlays still win. Each file is written whole under a
-# temporary name and renamed into place, so concurrent launches never leave or read a partial file.
-# Without a yq that reads all three, the session starts unscoped and says so.
+# later overlay's list replaces an earlier one's, so it must carry all three. Its
+# skills.customDirectories holds, in this order, the directories the local overlay, omp/config.yml
+# and the profile's own agent/config.yml list (oryx's names ~/src/dojo/skills), then the skill pools
+# skills-sources.json names: <root>/skills under this checkout, or the pool's ompSkillsDir. omp
+# skips one that does not exist, so a pool a machine lacks costs nothing. omp reads the setting at
+# every skill discovery; the pools came from an extension's resources_discover until 2026-11-28,
+# which omp's rediscovery for an unknown skill:// name drops (dispatch://HOME-380), so a session
+# lost every pool the first time it named a skill it lacked. The list also replaces a project's own
+# skills.customDirectories (on 2026-11-28 no project under ~/src set one). The overlay goes right
+# after the dotfiles overlays, so a caller's own overlays still win. Each file is written whole under
+# a temporary name and renamed into place, so concurrent launches never leave or read a partial file.
+# Without a yq that reads them all, the session starts unscoped and says so.
 # Claude Code's CLAUDE_CONFIG_DIR (.bashrc points it at the tracked .claude/) also opts omp into
 # Claude Code's user root, and omp then loads the stale plugin copies of Claude Code's plugin
 # registry (.claude/plugins/cache) as duplicate skills (sjawhar/*, superpowers/*, knives/*) in
@@ -475,16 +491,26 @@ scope_excluded() {
 }
 scope_build() { # scope_build AGENT_DIR CONTEXT HOST
     local dir="$1" lists='(load(strenv(SCOPE_CONFIG)).skills.ignoredSkills // [])'
+    local dirs='(load(strenv(SCOPE_CONFIG)).skills.customDirectories // [])'
     local built="$1/mcp.json.built.$$" settings="$1/config.scopes.yml"
     local -x SCOPE_MANIFEST="$DOTFILES_DIR/omp/scopes.yml" SCOPE_CONTEXT="$2" SCOPE_HOST="$3" \
-        SCOPE_CONFIG="$overlay" SCOPE_LOCAL="$local_overlay"
-    [[ -f "$local_overlay" ]] && lists+=' + (load(strenv(SCOPE_LOCAL)).skills.ignoredSkills // [])'
+        SCOPE_CONFIG="$overlay" SCOPE_LOCAL="$local_overlay" SCOPE_PROFILE="$1/config.yml" \
+        SCOPE_POOLS="$DOTFILES_DIR/skills-sources.json" SCOPE_DOTFILES="$DOTFILES_DIR"
+    if [[ -f "$local_overlay" ]]; then
+        lists+=' + (load(strenv(SCOPE_LOCAL)).skills.ignoredSkills // [])'
+        dirs="(load(strenv(SCOPE_LOCAL)).skills.customDirectories // []) + $dirs"
+    fi
+    [[ -f "$SCOPE_PROFILE" ]] && dirs+=' + (load(strenv(SCOPE_PROFILE)).skills.customDirectories // [])'
+    [[ -f "$SCOPE_POOLS" ]] && dirs+=' + [load(strenv(SCOPE_POOLS)).sources[] | select(.omp != false)
+            | (.ompSkillsDir // (strenv(SCOPE_DOTFILES) + "/" + .root + "/skills"))]'
     if yq -o=json -I2 "(load(strenv(SCOPE_MANIFEST)) | $(scope_excluded mcp)) as \$drop
             | .mcpServers |= with_entries(select((.key as \$k | \$drop | any_c(. == \$k)) | not))
             | .disabledServers = ((.disabledServers // []) + \$drop | unique)
             | del(.disabledServers | select(length == 0))" \
             "$DOTFILES_DIR/omp/mcp.json" >"$built" \
-        && yq "($lists + ($(scope_excluded skills))) | unique | {\"skills\": {\"ignoredSkills\": .}}" \
+        && yq "{\"skills\": {\"ignoredSkills\": (($lists + ($(scope_excluded skills))) | unique),
+                \"customDirectories\": (($dirs) | unique)}}
+            | del(.skills.customDirectories | select(length == 0))" \
             "$SCOPE_MANIFEST" >"$settings.new.$$"; then
         mirror_copy "$built" "$dir" mcp.json
         if cmp -s "$settings.new.$$" "$settings"; then rm -f "$settings.new.$$"; else mv -f "$settings.new.$$" "$settings"; fi
@@ -621,14 +647,27 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
     mem_max="$OMP_MEMORY_MAX"
     unset OMP_MEMORY_MAX
     export OMP_MEMORY_SCOPE="$mem_max"
+    # The scope also gets a task ceiling, threads included: the 32768 an agent box gets
+    # (scripts/agentbox, BOX_PIDS), and OMP_TASKS_MAX=<n> for one launch, as AGENTBOX_PIDS is for
+    # a box. Without one a scope takes systemd's DefaultTasksMax, 15% of pid_max, which is 629,145
+    # on sami-devbox. On 2026-11-25 a host session's scope there filled with thousands of
+    # clitest.test processes, each sizing its Go runtime to the host's 288 CPUs; the box counted
+    # 669,042 tasks at 12:36Z, and nothing on it answered until a reset at 15:56Z
+    # (dispatch://INFRA-5874). At the ceiling a fork inside the scope fails, and the box goes on.
+    tasks_max=${OMP_TASKS_MAX:-32768}
+    unset OMP_TASKS_MAX
+    if [[ ! $tasks_max =~ ^[1-9][0-9]*$ ]]; then
+        echo "omp: OMP_TASKS_MAX=$tasks_max is not a number of tasks; using 32768." >&2
+        tasks_max=32768
+    fi
     # Under load the systemd user manager waits on the kernel's cgroup lock and a scope request
     # times out ("Failed to start transient scope unit: Connection timed out"): 5 of 7 tries did
     # between 05:04 and 05:20Z on 2026-11-02, at load 450-520. A session started then would run
     # with no ceiling and no OOMPolicy, so the probe tries once more after 10 s before falling
     # back. A box never reaches here: it took the branch above.
     scope_probe() {
-        systemd-run --user --scope -q -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p OOMPolicy=continue -- true \
-            >/dev/null 2>&1
+        systemd-run --user --scope -q -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p TasksMax="$tasks_max" \
+            -p OOMPolicy=continue -- true >/dev/null 2>&1
     }
     # The scope a background child runs in, once systemd-run has moved it out of this shell's cgroup.
     child_scope() {
@@ -667,7 +706,8 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
         # job the wrapper's own stdin through a spare descriptor. With job control off the job
         # stays in this shell's process group, so it still owns the terminal.
         exec 3<&0
-        systemd-run --user --scope -q -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p OOMPolicy=continue \
+        systemd-run --user --scope -q -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p TasksMax="$tasks_max" \
+            -p OOMPolicy=continue \
             -- "$DOTFILES_DIR/scripts/agent-session" omp "$@" <&3 3<&- &
         omp_pid=$!
         omp_since=$(date +%s)
