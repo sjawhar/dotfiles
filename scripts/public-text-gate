@@ -41,14 +41,47 @@ if [[ -x "$_check" ]]; then
     exec "$_check" gh-guard "$@"
 fi
 
-# No check on this machine. Refuse the calls that publish text, and let every other call run.
+# No check on this machine. Refuse the calls that publish text, and let every other call run: each
+# command scripts/leak-terms-check reads the text of (GH_TEXT_COMMANDS), under each alias gh gives it,
+# its words found as shims/gh finds them (gh_shim_is_write), past the options before each, an option
+# written apart from any value, but --help and --version, taking the next word as its value.
+# shims/tests/test_gh_public_text_gate.py holds this list to that table.
+_words=()
+_skip=0
+for _a in "$@"; do
+    if ((_skip)); then
+        _skip=0
+        continue
+    fi
+    case "$_a" in
+        --) break ;;
+        --help | --version | -*=*) ;;
+        --* | -?) _skip=1 ;;
+        -*) ;;
+        *)
+            _words+=("$_a")
+            ((${#_words[@]} < 3)) || break
+            ;;
+    esac
+done
 _writes=0
-case "${1:-} ${2:-}" in
-    'pr create' | 'pr edit' | 'pr comment' | 'pr review' | \
-    'issue create' | 'issue edit' | 'issue comment' | \
-    'release create' | 'release edit') _writes=1 ;;
+case "${_words[0]:-} ${_words[1]:-}" in
+    'pr create' | 'pr new' | 'pr edit' | 'pr comment' | 'pr review' | 'pr merge' | 'pr close' | 'pr reopen' | \
+    'pr revert' | 'issue create' | 'issue new' | 'issue edit' | 'issue comment' | 'issue close' | 'issue reopen' | \
+    'issue develop' | 'release create' | 'release new' | 'release edit' | 'release upload' | 'discussion create' | \
+    'discussion edit' | 'discussion comment' | 'label create' | 'label edit' | 'repo create' | 'repo new' | \
+    'repo edit' | 'repo fork' | 'repo rename' | 'gist create' | 'gist new' | 'gist edit' | 'gist rename' | \
+    'project create' | 'project copy' | 'project edit' | 'project field-create' | 'project item-create' | \
+    'project item-edit' | 'workflow run' | 'agent-task create' | 'agent-tasks create' | 'agent create' | \
+    'agents create' | 'event listen') _writes=1 ;;
 esac
-if [[ "${1:-}" == api ]]; then
+case "${_words[0]:-} ${_words[1]:-} ${_words[2]:-}" in
+    'issue artifact create' | 'issue artifact new' | 'issue artifact edit' | 'issue artifact delete' | \
+    'repo autolink create' | 'repo autolink new' | 'repo autolink delete' | 'repo deploy-key add' | \
+    'repo deploy-key delete' | 'codespace ports visibility' | 'cs ports visibility' | \
+    'event subscription create' | 'event subscription delete') _writes=1 ;;
+esac
+if [[ "${_words[0]:-}" == api ]]; then
     for _a in "$@"; do
         case "$_a" in
             POST | PATCH | PUT | --method=POST | --method=PATCH | --method=PUT | \
@@ -58,7 +91,7 @@ if [[ "${1:-}" == api ]]; then
 fi
 ((_writes)) || exit 0
 cat >&2 <<EOF
-gh shim: refusing "gh ${1:-} ${2:-}": this machine has no public text check, so nothing can tell
+gh shim: refusing "gh ${_words[*]}": this machine has no public text check, so nothing can tell
 whether the text holds an internal reference. Point at the check with
 PUBLIC_LEAK_CHECK=<path to public-leak-check.sh>, put that file on PATH, or write its path in
 ${XDG_CONFIG_HOME:-\$HOME/.config}/public-leak-check/path.

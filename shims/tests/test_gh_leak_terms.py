@@ -14,6 +14,7 @@ new place. Each refusal is shown with its control: the same text to a private re
 same stdin."""
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -282,6 +283,28 @@ class GhLeakTerms(unittest.TestCase):
              "--description"),
             ("workflow run -f", ["workflow", "run", "w.yml", "-R", repo, "-f", f"note={text}"], b"", "--raw-field note"),
             ("agent-task create", ["agent-task", "create", text, "-R", repo], b"", "argument 1"),
+            ("issue artifact create --body", ["issue", "artifact", "create", "142", "-R", repo, "--name", "n", "--body",
+                                              text], b"", "--body"),
+            ("issue artifact new FILE", ["issue", "artifact", "new", "142", f("plan.md", text), "-R", repo], b"",
+             "argument 2 plan.md"),
+            ("issue artifact create FILE#NAME", ["issue", "artifact", "create", "142", f"{f('named.md', 'x')}#{text}",
+                                                 "-R", repo], b"", "argument 2 name"),
+            ("issue artifact create URL", ["issue", "artifact", "create", "142", f"https://example.com/?{text}", "-R",
+                                           repo], b"", "argument 2"),
+            ("issue artifact create --name", ["issue", "artifact", "create", "142", f("plain.md", "x"), "-R", repo,
+                                              "--name", text], b"", "--name"),
+            ("issue artifact create -F -", ["issue", "artifact", "create", "142", "-R", repo, "-F", "-", "--name", "n"],
+             text.encode(), "--body-file - (standard input)"),
+            ("issue artifact edit --body-file FILE", ["issue", "artifact", "edit", "142", "2", "-R", repo,
+                                                      "--body-file", f("e.md", text)], b"", "--body-file e.md"),
+            ("issue -R REPO artifact edit --name", ["issue", "-R", repo, "artifact", "edit", "142", "2", "--name", text],
+             b"", "--name"),
+            ("repo autolink create", ["repo", "autolink", "create", "T-", f"https://example.com/?q=<num>&{text}", "-R",
+                                      repo], b"", "argument 2"),
+            ("repo deploy-key add --title", ["repo", "deploy-key", "add", f("k.pub", "ssh-ed25519 AAAA\n"), "-R", repo,
+                                             "--title", text], b"", "--title"),
+            ("repo deploy-key add -", ["repo", "deploy-key", "add", "-", "-R", repo], text.encode(),
+             "argument 1 - (standard input)"),
             ("api -f body=", ["api", "-X", "PATCH", f"repos/{repo}/pulls/11", "-f", f"body={text}"], b"",
              "--raw-field body"),
             ("api -F body=@FILE", ["api", f"repos/{repo}/issues/1/comments", "-F", f"body=@{f('c.md', text)}"], b"",
@@ -1624,6 +1647,22 @@ class GhLeakTerms(unittest.TestCase):
         self.setUp_calls()
         self.assert_sent(self.run_gh(argv), argv)
 
+    def test_a_gh_alias_under_a_command_of_two_words_is_read_as_the_command_it_expands_to(self) -> None:
+        # gh takes an alias under a command of two words that runs nothing itself, such as `issue artifact` or `repo
+        # license` (pkg/cmd/alias/shared, ValidAliasNameFunc), and runs it as what it expands to.
+        config = self.tmp / "config" / "gh"
+        config.mkdir()
+        (config / "config.yml").write_text("version: 1\naliases:\n    issue artifact say: issue comment\n"
+                                           "    repo license say: issue comment\n", encoding="utf-8")
+        for alias in (["issue", "artifact", "say"], ["repo", "license", "say"]):
+            with self.subTest(alias=" ".join(alias)):
+                self.setUp_calls()
+                self.assert_refused(self.run_gh([*alias, "11", "-R", PUBLIC, "--body", TEXT]), "--body")
+            with self.subTest(alias=" ".join(alias), control="a private repository"):
+                argv = [*alias, "11", "-R", PRIVATE, "--body", TEXT]
+                self.setUp_calls()
+                self.assert_sent(self.run_gh(argv), argv)
+
     def test_a_graphql_mutation_is_read_as_public_however_its_node_id_is_spelled(self) -> None:
         # The check reads no node id, so one spelled with a JSON escape (`\u0050R_…`) changes nothing: the mutation is
         # refused, read as public.
@@ -1708,6 +1747,84 @@ class GhLeakTerms(unittest.TestCase):
         subprocess.run([*git, "remote", "set-url", "origin", f"https://github.com/{PRIVATE}.git"], check=True,
                        env=self.env)
         argv = ["agent-task", "create", description]
+        self.setUp_calls()
+        self.assert_sent(self.run_gh(argv), argv)
+
+    def test_issue_artifact_create_names_its_repository_by_its_first_argument_alone(self) -> None:
+        # Its first argument is the issue, by number or by a URL, which names the issue's repository; the arguments
+        # after it are the artifacts it makes, a URL among them a link, text that goes to the issue's repository. From a
+        # private checkout, a public issue's URL makes the call public; from a public checkout, a link to a private
+        # repository that holds a term is refused, judged by the checkout's repository.
+        self.remotes(("origin", PRIVATE))
+        refused = self.run_gh(["issue", "artifact", "create", f"https://github.com/{PUBLIC}/issues/1", "--name", "n",
+                               "--body", TEXT])
+        self.assert_refused(refused, "--body")
+        self.assertIn(f"to {PUBLIC} (public)", refused.stderr.decode())
+        link = f"https://github.com/{PRIVATE}/wiki/{CANARY}"
+        self.remotes(("origin", PUBLIC))
+        self.setUp_calls()
+        refused = self.run_gh(["issue", "artifact", "create", "1", link])
+        self.assert_refused(refused, "argument 2", CANARY)
+        self.assertIn("to remote origin (public)", refused.stderr.decode())
+        # Control: from the private checkout, the same link goes out.
+        self.remotes(("origin", PRIVATE))
+        argv = ["issue", "artifact", "create", "1", link]
+        self.setUp_calls()
+        self.assert_sent(self.run_gh(argv), argv)
+
+    def test_the_name_issue_artifact_create_gives_after_a_file_is_read(self) -> None:
+        # Given no name, gh names an artifact after the file it makes it from, an argument or --body-file's, without the
+        # characters a name may not hold (`notes (1).md` is `notes 1.md`): a listed term in that name is refused for a
+        # public repository. Control: a name after `#` names the artifact instead, and the file's clean text goes out.
+        named = self.file(f"{CANARY} (1).md", CLEAN)
+        for form, argv, field in (
+                ("argument", ["issue", "artifact", "create", "142", named, "-R", PUBLIC], "argument 2 name"),
+                ("--body-file", ["issue", "artifact", "create", "142", "-R", PUBLIC, "--body-file", named],
+                 "--body-file name")):
+            with self.subTest(form=form):
+                self.setUp_calls()
+                self.assertIn(f"{CANARY} 1.md", self.assert_refused(self.run_gh(argv), field, CANARY))
+        argv = ["issue", "artifact", "create", "142", f"{named}#notes", "-R", PUBLIC]
+        self.setUp_calls()
+        self.assert_sent(self.run_gh(argv), argv)
+
+    def test_a_write_of_three_words_that_sends_no_text_has_its_arguments_read(self) -> None:
+        # A write of three words whose only text is its arguments goes to the check too, which reads each argument and
+        # option value as it reads any call's: a listed term there, bound for a public repository, is refused. Control:
+        # the same call with no term goes out.
+        self.remotes(("origin", PUBLIC))
+        for argv, field in ((["issue", "artifact", "delete", "142", "{}", "-R", PUBLIC, "--yes"], "argument 2"),
+                            (["repo", "autolink", "delete", "{}", "-R", PUBLIC, "--yes"], "argument 1"),
+                            (["repo", "deploy-key", "delete", "{}", "-R", PUBLIC], "argument 1"),
+                            (["codespace", "ports", "visibility", "{}", "-R", PUBLIC], "argument 1"),
+                            (["event", "subscription", "create", "--resource", f"https://github.com/{PUBLIC}/pull/1",
+                              "--event", "{}"], "--event"),
+                            (["event", "subscription", "delete", "{}"], "argument 1")):
+            with self.subTest(command=" ".join(argv[:3])):
+                self.setUp_calls()
+                self.assert_refused(self.run_gh([word.replace("{}", TEXT) for word in argv]), field)
+            with self.subTest(command=" ".join(argv[:3]), control="no term"):
+                clean = [word.replace("{}", CLEAN) for word in argv]
+                self.setUp_calls()
+                self.assert_sent(self.run_gh(clean), clean)
+
+    def test_the_subscription_event_listen_makes_is_read(self) -> None:
+        # `gh event listen` creates a subscription on the account for the resource and the event types it names, or
+        # reuses the one --subscription names, and the check reads them as any write's text: a listed term there is
+        # refused from a public checkout. Controls: the same call with no term goes out, and so does a term in its jq
+        # filter, which gh keeps to itself.
+        self.remotes(("origin", PUBLIC))
+        resource = f"https://github.com/{PUBLIC}/pull/1"
+        for argv, field in ((["event", "listen", "--resource", resource, "--event", "{}"], "--event"),
+                            (["event", "listen", "--subscription", "{}"], "--subscription")):
+            with self.subTest(option=field):
+                self.setUp_calls()
+                self.assert_refused(self.run_gh([word.replace("{}", TEXT) for word in argv]), field)
+            with self.subTest(option=field, control="no term"):
+                clean = [word.replace("{}", CLEAN) for word in argv]
+                self.setUp_calls()
+                self.assert_sent(self.run_gh(clean), clean)
+        argv = ["event", "listen", "--resource", resource, "--event", "x", "--jq", f'select(.type == "{CANARY}")']
         self.setUp_calls()
         self.assert_sent(self.run_gh(argv), argv)
 
@@ -3086,6 +3203,33 @@ class GhLeakTerms(unittest.TestCase):
         self.assertEqual(list((self.tmp / "t").iterdir()), [], "the shim left a stdin buffer behind")
 
 
+@functools.lru_cache(maxsize=None)
+def gh_tree(gh: str) -> dict[tuple[str, ...], tuple[list[tuple[str, ...]], list[str]]]:
+    """Each command of the gh GH by its words, as `gh help <words>` lists it under the command above it (an extension's
+    command and an alias of the user's left out), with each spelling of it that the ALIASES of its words give, the
+    command's own first (`gh cs ports visibility` after `gh codespace ports visibility`), and the commands it holds."""
+    entry = re.compile(r"^  ([A-Za-z0-9][A-Za-z0-9-]*):\s")
+    tree: dict[tuple[str, ...], tuple[list[tuple[str, ...]], list[str]]] = {}
+    pending: list[tuple[tuple[str, ...], list[tuple[str, ...]]]] = [((), [()])]
+    while pending:
+        words, above = pending.pop()
+        text = subprocess.run([gh, "help", *words], capture_output=True, text=True, check=True, timeout=60).stdout
+        section, names, children = "", list(words[-1:]), []
+        for help_line in text.splitlines():
+            if help_line and not help_line.startswith(" "):
+                section = help_line.strip()
+            elif section == "ALIASES":
+                names += [alias.split()[-1] for alias in help_line.split(",") if alias.strip()]
+            elif section.endswith("COMMANDS") and section not in ("EXTENSION COMMANDS", "ALIAS COMMANDS"):
+                found = entry.match(help_line)
+                if found:
+                    children.append(found[1])
+        spellings = [(*spelling, name) for spelling in above for name in dict.fromkeys(names)] if words else [()]
+        tree[words] = (spellings, children)
+        pending += [((*words, child), spellings) for child in children]
+    return tree
+
+
 class Tables(unittest.TestCase):
     """The check reads gh's arguments as gh does, from a table of each command's options and of the commands whose first
     argument is the repository the call goes to."""
@@ -3124,8 +3268,8 @@ class Tables(unittest.TestCase):
         self.assertLessEqual(module.GH_URL_ARGUMENT, commands)
         for (group, sub), table in module.GH_TEXT_COMMANDS.items():
             with self.subTest(command=f"{group} {sub}"):
-                text = subprocess.run([gh, group, *([sub] if sub else []), "--help"], capture_output=True, text=True,
-                                      check=True, timeout=60).stdout
+                text = subprocess.run([gh, *group.split(), *([sub] if sub else []), "--help"], capture_output=True,
+                                      text=True, check=True, timeout=60).stdout
                 values, flags, section, usage = set(), set(), "", []
                 for help_line in text.splitlines():
                     if help_line and not help_line.startswith(" "):
@@ -3142,14 +3286,69 @@ class Tables(unittest.TestCase):
                 self.assertEqual({name for name, takes in options.items() if not takes}, flags)
                 # The command's usage line, such as `gh repo edit [<repository>] [flags]`: a command whose first
                 # argument is `<repository>` is in GH_REPOSITORY_ARGUMENT, and no other; one whose arguments it names
-                # by URL, such as `gh pr comment [<number> | <url> | <branch>]`, is in GH_URL_ARGUMENT, and no other.
-                words = ["gh", group, *([sub] if sub else [])]
+                # by URL, such as `gh pr comment [<number> | <url> | <branch>]` or `gh issue artifact edit {<issue>
+                # <artifact-number> | <artifact-url>}`, is in GH_URL_ARGUMENT, and no other.
+                words = ["gh", *group.split(), *([sub] if sub else [])]
                 self.assertEqual(usage[:len(words)], words, text)
                 arguments = [word.strip("[]{}.") for word in usage[len(words):]]
                 first = arguments[0] if arguments else ""
                 self.assertEqual((group, sub) in module.GH_REPOSITORY_ARGUMENT, first == "<repository>", usage)
-                urls = {"<url>", "<urls>", "<discussion-url>", "<comment-url>"}
+                urls = {"<url>", "<urls>", "<discussion-url>", "<comment-url>", "<issue-url>", "<artifact-url>"}
                 self.assertEqual((group, sub) in module.GH_URL_ARGUMENT, bool(urls.intersection(arguments)), usage)
+
+    def test_each_command_of_three_words_is_a_read_the_shim_lists_or_a_write_the_check_reads(self) -> None:
+        # Under a command of two words that holds commands (GH_COMMAND_GROUPS), shims/gh and the check read a call by
+        # its third word: the shim lists each read there and takes every other word for a write, and the check reads
+        # the text of each write (GH_TEXT_COMMANDS). Walking the installed gh's help, each command of three words, in
+        # each spelling its ALIASES give, is a read the shim lists or a write the check reads, so a gh that adds one,
+        # or a command of four words, fails here until the shim and the check read it.
+        gh = self.real_gh()
+        if gh is None:
+            self.skipTest("no gh on PATH")
+        module = self.scanner()
+        tree = gh_tree(gh)
+        holders = {" ".join(words) for words, (_, children) in tree.items() if len(words) == 2 and children}
+        self.assertEqual(module.GH_COMMAND_GROUPS, holders)
+        for words, (spellings, children) in sorted(tree.items()):
+            if len(words) == 2 and children:
+                with self.subTest(command=" ".join(words)):
+                    self.assertTrue(Writes.is_write([*words, "a-command-gh-lacks"]),
+                                    "shims/gh does not read the commands under it by their third word")
+            if len(words) < 3:
+                continue
+            with self.subTest(command=" ".join(words)):
+                self.assertEqual((len(words), children), (3, []),
+                                 "shims/gh and the check read a command by three words at most")
+                writes = (" ".join(words[:2]), words[2]) in module.GH_TEXT_COMMANDS
+                for spelling in spellings:
+                    self.assertEqual(Writes.is_write(list(spelling)), writes, f"gh {' '.join(spelling)}: " + (
+                        "in GH_TEXT_COMMANDS, but shims/gh lists it as a read" if writes else
+                        "neither a read shims/gh lists nor a write GH_TEXT_COMMANDS reads"))
+
+    def test_an_alias_gh_gives_a_command_is_read_as_that_command(self) -> None:
+        # gh names a command by an alias of its own too (the ALIASES of its help: `gh cs delete`, `gh pr co`). Walking
+        # the installed gh's help, shims/gh reads each spelling of each command as it reads the command, and the check
+        # reads each spelling of a command whose text it reads (GH_TEXT_COMMANDS) as that command.
+        gh = self.real_gh()
+        if gh is None:
+            self.skipTest("no gh on PATH")
+        module = self.scanner()
+        with tempfile.TemporaryDirectory(prefix="gh-tree-") as directory:
+            for words, (spellings, _) in sorted(gh_tree(gh).items()):
+                if not words:
+                    continue
+                key = (" ".join(words[:-1]), words[-1]) if len(words) > 1 else (words[0], "")
+                reads_text = key in module.GH_TEXT_COMMANDS
+                if len(spellings) == 1 and not reads_text:
+                    continue
+                writes = Writes.is_write(list(words))
+                for spelling in spellings:
+                    with self.subTest(command=" ".join(words), spelling=" ".join(spelling)):
+                        self.assertEqual(Writes.is_write(list(spelling)), writes,
+                                         "shims/gh reads this alias otherwise than its command")
+                        if reads_text:
+                            self.assertEqual(module.gh_command(list(spelling), {"GH_CONFIG_DIR": directory}),
+                                             (*key, []))
 
     def test_each_name_text_is_an_option_or_argument_of_its_command(self) -> None:
         # GH_NAME_TEXTS names each text by the long spelling of a GH_TEXT_COMMANDS option, or `argument N`: a spelling
@@ -3186,7 +3385,7 @@ class Tables(unittest.TestCase):
             start = text.index(f"{name}() {{")
             functions += text[start:text.index("\n}\n", start) + 3]
         for group, sub in self.scanner().GH_TEXT_COMMANDS:
-            argv = [group, *([sub] if sub else ["-X", "POST", "repos/o/r/issues"])]
+            argv = [*group.split(), *([sub] if sub else ["-X", "POST", "repos/o/r/issues"])]
             with self.subTest(command=" ".join(argv)):
                 script = functions + "\ngh_shim_may_send_text " + " ".join(f"'{a}'" for a in argv) + " && echo yes"
                 out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60).stdout
@@ -3222,6 +3421,50 @@ class Writes(unittest.TestCase):
                      ["api", "-X", "GET", "repos/o/r"]):
             with self.subTest(argv=argv):
                 self.assertFalse(self.is_write(argv), f"{argv} should not be a write")
+
+    def test_a_command_of_three_words_is_read_by_its_third_word(self) -> None:
+        # Under a command of two words that holds commands, each write is a write, in each spelling gh gives it and past
+        # the options before each word, and so is a word gh does not have there; each read is not.
+        for argv in (["issue", "artifact", "create", "142", "plan.md"], ["issue", "artifact", "new", "142"],
+                     ["issue", "-R", "o/r", "artifact", "edit", "142", "2"], ["issue", "artifact", "delete", "142", "2"],
+                     ["repo", "autolink", "create", "T-", "u"], ["repo", "autolink", "new", "T-", "u"],
+                     ["repo", "autolink", "delete", "1"], ["repo", "deploy-key", "add", "k.pub"],
+                     ["repo", "deploy-key", "delete", "1"], ["codespace", "ports", "visibility", "80:public"],
+                     ["cs", "ports", "-c", "x", "visibility", "80:public"], ["event", "subscription", "create"],
+                     ["event", "subscription", "delete", "sub_1"], ["issue", "artifact", "a-command-gh-lacks"]):
+            with self.subTest(argv=argv):
+                self.assertTrue(self.is_write(argv), f"{argv} should be a write")
+        for argv in (["issue", "artifact", "list", "142"], ["issue", "artifact", "ls", "142"],
+                     ["issue", "artifact", "view", "142", "2"], ["issue", "artifact", "download", "142"],
+                     ["issue", "artifact"], ["repo", "deploy-key", "list"], ["repo", "deploy-key", "ls"],
+                     ["repo", "autolink", "view", "1"], ["repo", "gitignore", "view", "Go"], ["repo", "license", "list"],
+                     ["codespace", "ports"], ["codespace", "ports", "forward", "80:8080"],
+                     ["event", "subscription", "list"]):
+            with self.subTest(argv=argv):
+                self.assertFalse(self.is_write(argv), f"{argv} should not be a write")
+
+    def test_an_alias_gh_gives_a_write_is_that_write(self) -> None:
+        # gh's `cs` is `codespace`, `pr co` is `pr checkout`, and `rs` is `ruleset`: each alias, past the options
+        # before its words, is read as its command.
+        for alias, command in ((["cs", "delete", "-c", "x"], ["codespace", "delete", "-c", "x"]),
+                               (["cs", "edit", "-c", "x", "-d", "y"], ["codespace", "edit", "-c", "x", "-d", "y"]),
+                               (["cs", "stop"], ["codespace", "stop"]), (["cs", "create"], ["codespace", "create"]),
+                               (["-R", "o/r", "pr", "co", "1"], ["-R", "o/r", "pr", "checkout", "1"])):
+            with self.subTest(alias=alias):
+                self.assertTrue(self.is_write(alias), f"{alias} should be a write")
+                self.assertTrue(self.is_write(command), f"{command} should be a write")
+        for alias, command in ((["cs", "list"], ["codespace", "list"]), (["rs", "view", "1"], ["ruleset", "view", "1"]),
+                               (["ext", "list"], ["extension", "list"])):
+            with self.subTest(alias=alias):
+                self.assertFalse(self.is_write(alias), f"{alias} should not be a write")
+                self.assertFalse(self.is_write(command), f"{command} should not be a write")
+
+    def test_event_listen_is_a_write(self) -> None:
+        # It creates a subscription on the account for the resource and the event types it names, or reuses one.
+        for argv in (["event", "listen", "--resource", "https://github.com/o/r/pull/1", "--event", "x"],
+                     ["event", "listen", "--subscription", "sub_1"]):
+            with self.subTest(argv=argv):
+                self.assertTrue(self.is_write(argv), f"{argv} should be a write")
 
 
 class NestedAliases(unittest.TestCase):
