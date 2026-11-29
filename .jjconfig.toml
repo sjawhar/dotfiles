@@ -86,9 +86,11 @@ allowed-signers = "~/.dotfiles/jj-allowed-signers"
 # as cybermonk would lose its signature the first time jj rewrote it as
 # trajectorylabs. These scopes are user config, so a repository's or a
 # workspace's own jj user.email (`git-identity`, `jj config set --repo`) wins
-# over them, and JJ_USER/JJ_EMAIL, the Legion daemon's GitHub App identity,
-# over both. A jj run without the shim, or under an address git-identity does
-# not know, keeps the per-machine user.email.
+# over them, and JJ_USER/JJ_EMAIL over both: the Legion daemon sets them to a
+# role's GitHub App, and shims/jj to the identity git takes from the command
+# line or the environment, which is the GitHub App's in an agent session
+# (gh-app-routes.gitconfig). A jj run without the shim, or under an address
+# git-identity does not know, keeps the per-machine user.email.
 [[--scope]]
 --when.environments = ["DOTFILES_GIT_EMAIL=sami@trajectorylabs.net"]
 [--scope.user]
