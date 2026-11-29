@@ -3,7 +3,7 @@ name: oracle
 description: |
   Strategic technical advisor on a non-Anthropic model. Read-only. Use for architecture
   decisions, hard tradeoffs, and complex debugging where correctness matters more than
-  speed. If it refuses, the caller should run a Claude reader and label that read same-family.
+  speed. If it refuses, the caller should run a Claude reader.
 model:
   - "@oracle"
 tools: read, glob, grep, bash, todo
