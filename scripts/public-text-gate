@@ -42,10 +42,9 @@ if [[ -x "$_check" ]]; then
 fi
 
 # No check on this machine. Refuse the calls that publish text, and let every other call run: each
-# command scripts/leak-terms-check reads the text of (GH_TEXT_COMMANDS), under each alias gh gives it,
-# its words found as shims/gh finds them (gh_shim_is_write), past the options before each, an option
-# written apart from any value, but --help and --version, taking the next word as its value.
-# shims/tests/test_gh_public_text_gate.py holds this list to that table.
+# gh command that sends text at gh 2.106.0, the version mise.toml pins, under each alias gh gives it,
+# its words found past the options before each, an option written apart from any value, but --help
+# and --version, taking the next word as its value.
 _words=()
 _skip=0
 for _a in "$@"; do

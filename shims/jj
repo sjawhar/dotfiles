@@ -1,17 +1,13 @@
 #!/bin/bash
 # jj-lock-shim: every workspace `jj workspace add` creates in a colocated repo
-# gets its git worktree locked. This shim also refuses listed leak terms in the
-# diffs and explicit or editor-written descriptions of commit, ci, describe,
-# desc and new. From inside an agent box every other box's workspace path looks
+# gets its git worktree locked. From inside an agent box every other box's workspace path looks
 # missing, and an unlocked registration under <store>/.git/worktrees/ can
 # disappear (AGENTC-431); a locked one survives, and `jj workspace forget` still
 # removes it. In an agent session it refuses `jj git push --deleted`, refuses a
 # push whose plan adds to a remote a bookmark whose name starts with a person
 # token (scripts/person-branch-guard), and checks outgoing GitHub pushes with the
-# shared public leak check. Every `jj git push`
-# also dry-runs each destination and scans a public or unreadable GitHub
-# destination's outgoing commits for listed leak terms before that existing
-# gate; a person's DOTFILES_JJ_NO_LEAK_CHECK=1 skips only the public check.
+# shared public leak check, as it checks a person's push where the check is
+# installed; a person's DOTFILES_JJ_NO_LEAK_CHECK=1 skips it.
 # Where scripts/omp-session-trailer says no, it drops the session's
 # Omp-Session trailer. It gives jj the commit identity git resolves for the
 # repository (git_identity), and gives an undescribed working-copy commit made
@@ -29,8 +25,7 @@ _shim_dir="${_shim_dir%/*}"
 # The Python this shim runs, by path and in isolated mode (-I), never a python3 on PATH: that is mise's shim, and
 # under CI=true (omp's bash tool) mise trusts the checkout's `.mise.toml`, whose `[env]` ran its `_.source` script and
 # the sitecustomize.py its PYTHONPATH names inside this shim (measured 2026-11-23). It needs only the standard library,
-# tomllib included (3.11 or later). Tests replace this one line to make the interpreter fail (shim_copy in
-# shims/tests/test_leak_terms.py).
+# tomllib included (3.11 or later).
 _py=/usr/bin/python3
 
 # A jj that hands the call to the first jj on PATH re-enters this shim in the same
@@ -270,7 +265,7 @@ find_leak_check() {
 # and the gate then refuses the push unless its destination is confirmed private, as the leak check's wrapper and
 # dispatcher refuse a git push. shims/git's person gate makes the same test with its copy of find_leak_check. A
 # person's own `jj git push` from a terminal reaches no ordinary git hook (jj runs git with --no-verify) and no other
-# public-check gate: shims/git installs the encrypted term hook but preserves this public-check decision. So where the
+# public-check gate: shims/git leaves this public-check decision to this shim. So where the
 # check is installed this shim checks it (Sami, dispatch://BET-64/ask/0b96691d-1104-4a08-bda7-e544a32215b5: "Add a
 # hook somehow to my devbox for these leaks"). A machine where no source names a check (a laptop) is unchanged, and
 # DOTFILES_JJ_NO_LEAK_CHECK=1 skips it for one command, as `git push --no-verify` does for git. In an agent session
@@ -288,12 +283,8 @@ push_refuse() {
         printf 'error: jj shim: to push this one command without the public leak check, run it with DOTFILES_JJ_NO_LEAK_CHECK=1.\n' >&2
     exit 1
 }
-push_term_refuse() {
-    printf 'error: jj shim: %s\n' "$@" >&2
-    exit 1
-}
-# alias_refuse SUBJECT: an alias the shim cannot resolve may be a push, so the command is refused; where the push
-# gate runs, as push_refuse refuses.
+# alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a
+# command whose alias the shim cannot resolve is refused; where the push gate runs, as push_refuse refuses.
 alias_refuse() {
     [[ -z "$_gate" ]] || push_refuse "$1. Nothing was pushed."
     printf 'jj shim: %s. Nothing was changed.\n' "$1" >&2
@@ -440,7 +431,7 @@ if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     printf '%s\0%s\0' "$_jj_probe_command" "$(workspace_root "$(repository_option)")"
     exit 0
 fi
-# Expand aliases for every caller so the checked argv is the argv jj executes.
+# Expand aliases for every caller, so the push gate, the re-author and the workspace-add lock read the argv jj executes.
 # Agents retain the eight-level cap; people get 64 levels and leave a cycle to
 # jj, which reports its recursive-alias error without running the command.
 resolve_aliases() {
@@ -680,10 +671,8 @@ identity_git() {
 }
 git_identity
 
-# The leak-term scanner, for the push check below and the commit, describe and new checks after it.
-_jj_scanner="$_shim_dir/../scripts/leak-terms-check"
 push_gate() {
-    local target out rc=0 a remote="" kind ref action old new url urls slug check pointer visibility line sshcmd term_out term_rc start index dry=0 tag_object
+    local target out rc=0 a remote="" kind ref action old new url urls slug check pointer visibility line start index dry=0 tag_object
     local zero=0000000000000000000000000000000000000000
     local scripts="$_shim_dir/../scripts"
     local header='^Changes to push to (.+):$'
@@ -691,7 +680,7 @@ push_gate() {
     local add='^add to ([0-9a-f]+)$' delete='^delete from ([0-9a-f]+)$'
     local move='^move (forward|backward|sideways) from ([0-9a-f]+) to ([0-9a-f]+)$'
     local -a display=() remotes=() adds=()
-    local -A updates=() push_urls=()
+    local -A updates=()
     start=$((_jj_git_pi + 1))
     index=$start
     while ((index < ${#_pargs[@]})); do
@@ -759,32 +748,6 @@ push_gate() {
         [[ "$out" == *'Nothing changed.'* ]] || push_refuse "jj's dry-run gave no readable push plan. Nothing was pushed."
         return 0
     fi
-    sshcmd="$(git --git-dir="$target" config --get core.sshCommand 2> /dev/null)" || sshcmd=""
-    for remote in "${remotes[@]}"; do
-        urls="$(git --git-dir="$target" remote get-url --push --all "$remote" 2>/dev/null)" ||
-            push_term_refuse "cannot read push remote $remote. Nothing was pushed."
-        [[ -n "$urls" ]] || push_term_refuse "push remote $remote has no URL. Nothing was pushed."
-        push_urls[$remote]="$urls"
-        while IFS= read -r url; do
-            visibility="$(GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-$sshcmd}" "$scripts/github-repo-visibility" "$url" 2> /dev/null)" ||
-                visibility=unknown
-            case "$visibility" in private | internal | not-github) continue ;; esac
-            [[ -n "${updates[$remote]}" ]] || push_term_refuse "jj's dry-run gave no updates for $remote. Nothing was pushed."
-            term_rc=0
-            term_out="$(
-                printf '%s' "${updates[$remote]}" | GIT_DIR="$target" "$_jj_scanner" push --remote "$remote" --url "$url" 2>&1
-                statuses=("${PIPESTATUS[@]}")
-                ((statuses[0] == 0)) || exit "${statuses[0]}"
-                exit "${statuses[1]}"
-            )" || term_rc=$?
-            if ((term_rc)); then
-                while IFS= read -r line; do [[ -z "$line" ]] || printf 'error: %s\n' "$line"; done <<< "$term_out" >&2
-                ((term_rc == 3)) && push_term_refuse "this push to $url holds a listed leak term. Nothing was pushed."
-                push_term_refuse "the leak-term check did not pass, so this push to $url is refused. Nothing was pushed."
-            fi
-        done <<< "$urls"
-    done
-    [[ -n "$_gate" ]] || return 0
     # In an agent session, a bookmark the plan adds to a remote, whose name starts with a person token, is
     # refused before anything is pushed: scripts/person-branch-guard asks the remote whether it holds the name,
     # and prints the refusal with jj's hint. A move or a delete creates nothing and is not sent to it, and
@@ -806,7 +769,9 @@ push_gate() {
     find_leak_check
     check="$_check" pointer="$_pointer"
     for remote in "${remotes[@]}"; do
-        # The loop above refused a remote whose URLs it could not read.
+        urls="$(git --git-dir="$target" remote get-url --push --all "$remote" 2>/dev/null)" ||
+            push_refuse "cannot read push remote $remote. Nothing was pushed."
+        [[ -n "$urls" ]] || push_refuse "push remote $remote has no URL. Nothing was pushed."
         while IFS= read -r url; do
             slug="$("$scripts/github-repo-visibility" --slug "$url")" ||
                 push_refuse "cannot identify push remote $remote. Nothing was pushed."
@@ -825,97 +790,28 @@ push_gate() {
                 push_refuse "the public leak check did not pass (exit $rc). Nothing was pushed."
             fi
             [[ -z "$out" ]] || printf '%s\n' "$out" >&2
-        done <<< "${push_urls[$remote]}"
+        done <<< "$urls"
     done
 }
-if [[ $_jj_git_pi -ge 0 && "${_pargs[_jj_git_pi]:-}" == push ]]; then
+if [[ -n "$_gate" && $_jj_git_pi -ge 0 && "${_pargs[_jj_git_pi]:-}" == push ]]; then
     # Execute the same expanded argv that is checked, not a second alias lookup.
     push_gate "$@"
 fi
 
-_jj_final_config=()
-_jj_stdin=0
-_jj_stdin_text=""
-_jj_editor=0
-_jj_interactive=0
 _jj_help=0
 _jj_command=""
 _jj_global=()
-# Options after the caller's globals for a diff: --ignore-working-copy once a describe's revset read took the snapshot.
-_jj_diff_options=()
-_jj_positions=()
 _jj_revisions=()
-_jj_messages=()
-_jj_editor_ids=()
 _jj_no_edit=0
+# 1 when jj opens an editor, or the diff editor of `commit -i`, for the command: the re-author's lock is released
+# before jj runs (below).
+_jj_opens_editor=0
 
-jj_scan_refuse() {
-    printf 'jj shim: %s; nothing changed\n' "$1" >&2
-    exit 1
-}
-# jj_scan_diff REVISION PREFIX [FILESETS...]
-jj_scan_diff() {
-    local revision=$1 prefix=$2
-    shift 2
-    local -a statuses filesets=()
-    (($#)) && filesets=(-- "$@")
-    if DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${_jj_global[@]}" "${_jj_diff_options[@]}" --no-pager --color=never \
-        diff --git -r "$revision" "${filesets[@]}" | "$_jj_scanner" diff --place-prefix "$prefix"; then
-        statuses=("${PIPESTATUS[@]}")
-    else
-        statuses=("${PIPESTATUS[@]}")
-    fi
-    ((statuses[0] == 0)) || jj_scan_refuse "cannot read the diff for the leak-term check"
-    ((statuses[1] == 0)) || jj_scan_refuse "the leak-term check did not pass"
-}
-jj_scan_message() {
-    local text=$1 place=$2
-    local -a statuses
-    if printf '%s' "$text" | "$_jj_scanner" message --place "$place"; then
-        statuses=("${PIPESTATUS[@]}")
-    else
-        statuses=("${PIPESTATUS[@]}")
-    fi
-    ((statuses[0] == 0)) || jj_scan_refuse "cannot read the message for the leak-term check"
-    ((statuses[1] == 0)) || jj_scan_refuse "the leak-term check did not pass"
-}
-
-# Scan the -m texts as jj joins them: each paragraph ends in a newline, with a blank line between two.
-jj_scan_messages() {
-    local paragraph joined="" completed=0
-    for paragraph in "${_jj_messages[@]}"; do
-        ((completed)) && joined+=$'\n'
-        if [[ -n "$paragraph" && "$paragraph" != *$'\n' ]]; then
-            paragraph+=$'\n'
-        fi
-        joined+="$paragraph"
-        completed=1
-    done
-    jj_scan_message "$joined" "commit message"
-}
-
-jj_enable_editor() {
-    local named preflight ids mode rc=0
-    if ! named="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${_jj_global[@]}" --no-pager --color=never config list --include-defaults ui.editor -T 'name ++ "\t" ++ json(value) ++ "\n"')"; then
-        jj_scan_refuse "cannot read jj's configured editor for the leak-term check"
-    fi
-    # Its first line is the ui.editor setting that runs the wrapper, its second the editor jj would run. The
-    # statuses are the scanner's EDITOR_UNREADABLE_EXIT and EDITOR_WRAPPER_EXIT.
-    preflight="$("$_jj_scanner" jj-editor-preflight "$named")" || rc=$?
-    case "$rc" in
-        0) ;;
-        5) jj_scan_refuse "cannot read jj's configured editor for the leak-term check" ;;
-        6) jj_scan_refuse "configured jj editor resolves to leak-terms-check" ;;
-        *) jj_scan_refuse "cannot set the jj editor wrapper for the leak-term check" ;;
-    esac
-    if ((${#_jj_editor_ids[@]} > 1)); then mode=bulk; else mode=single; fi
-    local IFS=,
-    ids="${_jj_editor_ids[*]}"
-    export DOTFILES_JJ_EDITOR="${preflight#*$'\n'}" DOTFILES_JJ_EDITOR_MODE="$mode" DOTFILES_JJ_EDITOR_IDS="$ids"
-    _jj_final_config=(--config "${preflight%%$'\n'*}")
-}
-jj_parse_protected() {
-    local index=0 token after_options=0
+# jj_parse_command: reads commit, ci, describe, desc and new for the re-author below: the caller's global options, the
+# revisions named, --no-edit, and whether jj opens an editor (no -m and, for describe, no --stdin, or --editor) or a
+# diff editor (commit -i or --tool). An option it cannot read leaves the command to jj, with no re-author.
+jj_parse_command() {
+    local index=0 token after_options=0 message=0 stdin=0 editor=0 interactive=0
     case "${_pargs[_pi]:-}" in commit | ci | describe | desc | new) _jj_command="${_pargs[_pi]}" ;; *) return 0 ;; esac
     while ((index < ${#_pargs[@]})); do
         token="${_pargs[index]}"
@@ -924,10 +820,7 @@ jj_parse_protected() {
             continue
         fi
         if ((after_options)); then
-            case "$_jj_command" in
-                commit | ci) _jj_positions+=("$token") ;;
-                describe | desc | new) _jj_revisions+=("$token") ;;
-            esac
+            case "$_jj_command" in describe | desc | new) _jj_revisions+=("$token") ;; esac
             ((index += 1))
             continue
         fi
@@ -948,47 +841,45 @@ jj_parse_protected() {
             continue
         fi
         if ((index < _pi)); then
-            jj_scan_refuse "cannot read option $token, so the leak-term check cannot run"
+            _jj_command=""
+            return 0
         fi
         case "$token" in
             -m | --message)
-                ((index + 1 < ${#_pargs[@]})) || jj_scan_refuse "cannot read option $token, so the leak-term check cannot run"
-                _jj_messages+=("${_pargs[index + 1]}")
+                if ((index + 1 >= ${#_pargs[@]})); then _jj_command=""; return 0; fi
+                message=1
                 ((index += 2))
                 continue
                 ;;
-            -m?*) _jj_messages+=("${token:2}"); ((index += 1)); continue ;;
-            --message=*) _jj_messages+=("${token#*=}"); ((index += 1)); continue ;;
+            -m?* | --message=*) message=1; ((index += 1)); continue ;;
         esac
         case "$_jj_command" in
             commit | ci)
                 case "$token" in
-                    -i | --interactive) _jj_interactive=1 ;;
+                    -i | --interactive | --tool=*) interactive=1 ;;
                     --tool)
-                        ((index + 1 < ${#_pargs[@]})) || jj_scan_refuse "cannot read option $token, so the leak-term check cannot run"
-                        _jj_interactive=1
+                        if ((index + 1 >= ${#_pargs[@]})); then _jj_command=""; return 0; fi
+                        interactive=1
                         ((index += 2))
                         continue
                         ;;
-                    --tool=*) _jj_interactive=1 ;;
-                    --editor) _jj_editor=1 ;;
-                    -*) jj_scan_refuse "cannot read option $token, so the leak-term check cannot run" ;;
-                    *) _jj_positions+=("$token") ;;
+                    --editor) editor=1 ;;
+                    -*) _jj_command=""; return 0 ;;
                 esac
                 ;;
             describe | desc)
                 case "$token" in
                     -r | --revision)
-                        ((index + 1 < ${#_pargs[@]})) || jj_scan_refuse "cannot read option $token, so the leak-term check cannot run"
+                        if ((index + 1 >= ${#_pargs[@]})); then _jj_command=""; return 0; fi
                         _jj_revisions+=("${_pargs[index + 1]}")
                         ((index += 2))
                         continue
                         ;;
                     -r?*) _jj_revisions+=("${token:2}") ;;
                     --revision=*) _jj_revisions+=("${token#*=}") ;;
-                    --stdin) _jj_stdin=1 ;;
-                    --editor) _jj_editor=1 ;;
-                    -*) jj_scan_refuse "cannot read option $token, so the leak-term check cannot run" ;;
+                    --stdin) stdin=1 ;;
+                    --editor) editor=1 ;;
+                    -*) _jj_command=""; return 0 ;;
                     *) _jj_revisions+=("$token") ;;
                 esac
                 ;;
@@ -996,26 +887,31 @@ jj_parse_protected() {
                 case "$token" in
                     --no-edit) _jj_no_edit=1 ;;
                     -A | -B | -o | -r | --insert-after | --after | --insert-before | --before)
-                        ((index + 1 < ${#_pargs[@]})) || jj_scan_refuse "cannot read option $token, so the leak-term check cannot run"
+                        if ((index + 1 >= ${#_pargs[@]})); then _jj_command=""; return 0; fi
                         _jj_revisions+=("${_pargs[index + 1]}")
                         ((index += 2))
                         continue
                         ;;
                     -A?* | -B?* | -o?* | -r?*) _jj_revisions+=("${token:2}") ;;
                     --insert-after=* | --after=* | --insert-before=* | --before=*) _jj_revisions+=("${token#*=}") ;;
-                    -*) jj_scan_refuse "cannot read option $token, so the leak-term check cannot run" ;;
+                    -*) _jj_command=""; return 0 ;;
                     *) _jj_revisions+=("$token") ;;
                 esac
                 ;;
         esac
         ((index += 1))
     done
+    case "$_jj_command" in
+        commit | ci) if ((!message || editor || interactive)); then _jj_opens_editor=1; fi ;;
+        describe | desc) if ((!message && !stdin || editor)); then _jj_opens_editor=1; fi ;;
+    esac
+    return 0
 }
-jj_parse_protected
+jj_parse_command
 # A working-copy commit made before the repository's remote decided its identity keeps the address jj had then: `jj git
 # init` and then `jj git remote add`, or a `git remote set-url` in a colocated repository, which never passes this shim.
-# signing.behavior = "own" then leaves it unsigned, and a pull request carries the wrong author. So once commit,
-# describe and new pass the leak-term checks below, @ is re-authored with `jj metaedit --update-author`, as
+# signing.behavior = "own" then leaves it unsigned, and a pull request carries the wrong author. So before commit,
+# describe and new run, @ is re-authored with `jj metaedit --update-author`, as
 # scripts/git-identity does when it sets an identity, but only when every one of these holds:
 # - the command works on @ alone: commit, or a describe or new that names no revision but a literal @, and a new
 #   without --no-edit;
@@ -1027,15 +923,14 @@ jj_parse_protected
 # holding a lock in the repository directory, after a second look under the lock. The lock stays held until the real
 # jj exits, so commands that queued behind it run one at a time, except while an editor is open (below). It is a bash
 # file descriptor, which every child inherits, so each process the shim starts while it holds the lock closes it first
-# (the second look, the metaedit, the trailer check and the real jj), and nothing they start keeps it. Three keep it:
-# flock(1), which takes it, the helper that keeps it while jj runs, and the subshell that feeds `describe --stdin` its
-# description, which ends before the shim does. Without flock(1) @ is left as it is, and the shim says so. Succeeds
-# only when it re-authored @.
+# (the second look, the metaedit, the trailer check and the real jj), and nothing they start keeps it. Two keep it:
+# flock(1), which takes it, and the helper that keeps it while jj runs. Without flock(1) @ is left as it is, and the
+# shim says so. Succeeds only when it re-authored @.
 working_copy_stale() {
     local found author current
     local -a read_only=()
     [[ " ${_jj_global[*]} " == *" --ignore-working-copy "* ]] || read_only=(--ignore-working-copy)
-    # The caller's stdin, which `describe --stdin` has read already, is not this call's.
+    # The caller's stdin, which `describe --stdin` reads, is not this call's.
     found="$(DOTFILES_JJ_SHIM="$BASHPID $_handed"; [[ -z "${_jj_reauthor_fd:-}" ]] || exec {_jj_reauthor_fd}>&-
         exec "$_real" "${_jj_global[@]}" "${read_only[@]}" --no-pager --color=never \
         log --no-graph -r @ -T 'if(!immutable && !description && !bookmarks, author.email() ++ "\t" ++ config("user.email").as_string())' \
@@ -1083,74 +978,10 @@ reauthor_working_copy() {
         return 1
     fi
 }
-if [[ -n "$_jj_command" ]] && ((_jj_help == 0)); then
-    case "$_jj_command" in
-        commit | ci)
-            if ((_jj_interactive)); then
-                jj_scan_diff @ ""
-            else
-                jj_scan_diff @ "" "${_jj_positions[@]}"
-            fi
-            if ((${#_jj_messages[@]} && !_jj_editor)); then jj_scan_messages; fi
-            if ((!${#_jj_messages[@]} || _jj_editor)); then jj_enable_editor; fi
-            ;;
-        describe | desc)
-            ((${#_jj_revisions[@]})) || _jj_revisions=(@)
-            declare -A _jj_scanned=()
-            for _jj_revision in "${_jj_revisions[@]}"; do
-                if ! _jj_ids="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${_jj_global[@]}" --no-pager --color=never log --no-graph -r "$_jj_revision" -T 'commit_id ++ "\n"')"; then
-                    jj_scan_refuse "cannot resolve revision $_jj_revision for the leak-term check"
-                fi
-                # That read snapshotted the working copy, and the diff of a fixed commit id needs no other.
-                [[ " ${_jj_global[*]} " == *" --ignore-working-copy "* ]] || _jj_diff_options=(--ignore-working-copy)
-                mapfile -t _jj_id_list <<< "$_jj_ids"
-                for _jj_id in "${_jj_id_list[@]}"; do
-                    # A commit two revsets select is read once.
-                    [[ -n "$_jj_id" && -z "${_jj_scanned[$_jj_id]:-}" ]] || continue
-                    _jj_scanned[$_jj_id]=1
-                    _jj_editor_ids+=("${_jj_id:0:12}")
-                    jj_scan_diff "$_jj_id" "commit ${_jj_id:0:12} "
-                done
-            done
-            if ((_jj_stdin)); then
-                # Read whole into memory, never a file (no message is written to disk): a reader that reports
-                # its own status, so a read error refuses instead of reading as an empty description. Bash
-                # drops NUL bytes from a variable, so the reader refuses one (a description is text), and the
-                # trailing sentinel keeps final newlines, which $(...) strips.
-                _jj_stdin_status=0
-                _jj_stdin_text="$("$_py" -I -c '
-import sys
-try:
-    data = sys.stdin.buffer.read()
-except OSError:
-    raise SystemExit(2)
-if b"\0" in data:
-    raise SystemExit(3)
-sys.stdout.buffer.write(data + b"x")
-' 2> /dev/null)" || _jj_stdin_status=$?
-                case "$_jj_stdin_status" in
-                    0) _jj_stdin_text="${_jj_stdin_text%x}" ;;
-                    3) jj_scan_refuse "cannot read a NUL byte in a description from standard input" ;;
-                    *) jj_scan_refuse "cannot read the description from standard input" ;;
-                esac
-                ((!_jj_editor)) && jj_scan_message "$_jj_stdin_text" "commit message"
-            elif ((${#_jj_messages[@]} && !_jj_editor)); then
-                jj_scan_messages
-            fi
-            if ((!${#_jj_messages[@]} && !_jj_stdin || _jj_editor)); then jj_enable_editor; fi
-            ;;
-        new)
-            jj_scan_diff @ ""
-            if ((${#_jj_messages[@]})); then jj_scan_messages; fi
-            ;;
-    esac
-    # The editor wrapper checks commit ids only for several commits at once, and a describe re-authors @ only when
-    # it names @ alone, so the ids the wrapper was given stay right.
-    reauthor_working_copy || true
-fi
+reauthor_working_copy || true
 
 # Alias expansion is complete; keep the existing trailer dispatch on the exact
-# expanded argv that passed the leak-term check.
+# expanded argv.
 _pargs=("$@")
 command_index
 if [[ ":${JJ_CONFIG:-}:" == *"/omp-attribution-"* ]]; then
@@ -1164,61 +995,9 @@ fi
 
 # An editor, or the diff editor of `commit -i`, can stay open for minutes, and the lock serves the whole repository, so
 # a command that runs one does not hold it while jj runs.
-if ((${#_jj_final_config[@]} || _jj_interactive)) && [[ -n "${_jj_reauthor_fd:-}" ]]; then
+if ((_jj_opens_editor)) && [[ -n "${_jj_reauthor_fd:-}" ]]; then
     exec {_jj_reauthor_fd}>&-
     unset _jj_reauthor_fd
-fi
-_jj_exec=("$@")
-if ((${#_jj_final_config[@]})); then
-    # jj applies --config and --config-file in command-line order, the last one winning, but it counts the place of one
-    # given after the subcommand from the subcommand and the place of one given before it from the start of the line,
-    # and it drops the --config values given before the subcommand when any follow it (clap replaces a global's values
-    # given before the subcommand with those given after it). Before the subcommand, the wrapper's setting is dropped
-    # by a --config after it; after the subcommand, a --config-file given before it can still count as later and run
-    # its own editor unchecked. So every --config and --config-file given before the subcommand, _pre's first, moves to
-    # just after it, in its order, and the wrapper's setting goes after the last --config or --config-file that follows
-    # the subcommand (with none, after the moved ones): all of them are then counted alike, the wrapper's comes last,
-    # and none is dropped. It precedes any --.
-    _jj_kept=()
-    _jj_moved=(${_pre[@]+"${_pre[@]}"})
-    _pre=()
-    _jj_index=0
-    while ((_jj_index < _pi)); do
-        if jj_global_at "$_jj_index"; then
-            case "$_jj_global_name" in
-                --config | --config-file) _jj_moved+=("${_pargs[@]:_jj_index:_jj_global_size}") ;;
-                *) _jj_kept+=("${_pargs[@]:_jj_index:_jj_global_size}") ;;
-            esac
-            ((_jj_index += _jj_global_size))
-        else
-            _jj_kept+=("${_pargs[_jj_index]}")
-            ((_jj_index += 1))
-        fi
-    done
-    _jj_at=$((_pi + 1))
-    _jj_index=$_jj_at
-    while ((_jj_index < ${#_pargs[@]})) && [[ "${_pargs[_jj_index]}" != -- ]]; do
-        if jj_global_at "$_jj_index"; then
-            ((_jj_index += _jj_global_size))
-            case "$_jj_global_name" in --config | --config-file) _jj_at=$_jj_index ;; esac
-        else
-            ((_jj_index += 1))
-        fi
-    done
-    _jj_exec=(${_jj_kept[@]+"${_jj_kept[@]}"} "${_pargs[_pi]}" ${_jj_moved[@]+"${_jj_moved[@]}"}
-        "${_pargs[@]:_pi+1:_jj_at-_pi-1}" "${_jj_final_config[@]}" "${_pargs[@]:_jj_at}")
-fi
-
-if ((_jj_stdin)); then
-    # The bytes checked, through a pipe from a subshell that sets the marker and execs jj; the shim exits with jj's
-    # status.
-    if printf '%s' "$_jj_stdin_text" |
-        (DOTFILES_JJ_SHIM="$BASHPID $_handed"; [[ -z "${_jj_reauthor_fd:-}" ]] || exec {_jj_reauthor_fd}>&-; exec "$_real" "${_pre[@]}" "${_jj_exec[@]}"); then
-        _jj_statuses=("${PIPESTATUS[@]}")
-    else
-        _jj_statuses=("${PIPESTATUS[@]}")
-    fi
-    exit "${_jj_statuses[1]}"
 fi
 _add=0
 _add_destination=""
@@ -1269,14 +1048,14 @@ if [[ -n "${_jj_reauthor_fd:-}" ]]; then
     fi
     exec {_jj_reauthor_fd}>&-
 fi
-((_add)) || exec "$_real" "${_pre[@]}" "${_jj_exec[@]}"
+((_add)) || exec "$_real" "${_pre[@]}" "$@"
 
 _err="$(mktemp)"
 trap 'rm -f "$_err"' EXIT
 _rc=0
 # In a subshell that names its own pid in the marker, since a hand-back re-enters
 # this shim in that pid.
-(DOTFILES_JJ_SHIM="$BASHPID $_handed"; exec "$_real" "${_jj_exec[@]}") 2> "$_err" || _rc=$?
+(DOTFILES_JJ_SHIM="$BASHPID $_handed"; exec "$_real" "$@") 2> "$_err" || _rc=$?
 cat "$_err" >&2
 ((_rc == 0)) || exit "$_rc"
 

@@ -15,9 +15,9 @@ puts its wrapper first on its own PATH has the wrapper, then shims/.
 The stand-in for `legion gh` below is a script that runs a gh as a child with the environment unchanged: the first gh
 on PATH that is not its own wrapper, as legion's controller finds it, or the gh STUB_GH names by its path, as a test
 of legion gives it LEGION_GH_PATH. Each case runs in a cgroup of its own under a task limit and a timeout
-(`LeakTestCase.launch`), so a lookup that loops fails the case instead of forking without end. The environment is built
-from nothing: no agent context, no knives (KNIVES_GH_BYPASS=1), and a mise data dir and configuration of the test's
-own, so the only gh is the one each case puts on PATH or installs as the pin.
+(`BoundedTestCase.launch`), so a lookup that loops fails the case instead of forking without end. The environment is
+built from nothing: no agent context, no knives (KNIVES_GH_BYPASS=1), and a mise data dir and configuration of the
+test's own, so the only gh is the one each case puts on PATH or installs as the pin.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ import shutil
 import unittest
 from pathlib import Path
 
-from test_leak_terms import LeakTestCase
+from bounded_launch import BoundedTestCase
 
 SHIMS = Path(__file__).resolve().parents[1]
 GH = SHIMS / "gh"
@@ -64,7 +64,7 @@ def executable(path: Path, body: str) -> Path:
     return path
 
 
-class GhWrapperLoop(LeakTestCase):
+class GhWrapperLoop(BoundedTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.task_limit = TASK_LIMIT

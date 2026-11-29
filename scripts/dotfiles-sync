@@ -15,8 +15,8 @@
 # knives/repos.toml into ~/.config/knives/repos.toml and records beside it the source's sha256,
 # the oh-my-pi workspaces path it wrote and its own sha256; it writes nothing while the copy is a
 # plain file and the record holds all three as this run has them, and a checkout without the
-# script skips it. The render too runs only for ~/.dotfiles, since the copy is what
-# scripts/leak-terms-check reads: for another checkout the step says it wrote no copy, and goes
+# script skips it. The render too runs only for ~/.dotfiles, since the copy is what every knives
+# on the machine reads: for another checkout the step says it wrote no copy, and goes
 # on. Then `mise install` in the checkout, then `bun install --frozen-lockfile`
 # in omp/plugins when its package.json is there, with the mise binary and MISE_DATA_DIR (and
 # MISE_CACHE_DIR where it sets one) that the checkout's .bashrc gives a shell. It runs after every
@@ -37,9 +37,9 @@
 # for each of the four commands its limit plus that 10 s kill grace. The sync lock is released
 # before the step, so an install does not hold off another move.
 #
-# The step starts with python_check: /usr/bin/python3 must be Python 3.11 or later, since shims/git,
-# shims/jj and scripts/leak-terms-check run it by that path, never a python3 on PATH, and shims/jj and
-# the check import tomllib, which Python has from 3.11. A machine without one fails each of them
+# The step starts with python_check: /usr/bin/python3 must be Python 3.11 or later, since shims/git
+# and shims/jj run it by that path, never a python3 on PATH, and shims/jj imports tomllib, which
+# Python has from 3.11. A machine without one fails each of them
 # closed. The check names the interpreter, the version it found and why; the step then still runs,
 # and returns the check's status.
 #
@@ -203,7 +203,7 @@ tools_run() {
 # one line on stderr naming PYTHON, the version it reports, and why that version is needed.
 python_check() {
   local python="$1" version="" major="" minor="" found why
-  why="dotfiles needs Python 3.11 or later there: shims/git, shims/jj and scripts/leak-terms-check run it by that path, and shims/jj and scripts/leak-terms-check import tomllib, which Python has from 3.11"
+  why="dotfiles needs Python 3.11 or later there: shims/git and shims/jj run it by that path, and shims/jj imports tomllib, which Python has from 3.11"
   if [[ ! -f "$python" || ! -x "$python" ]]; then
     printf 'dotfiles-sync: tools step: there is no executable %s; %s\n' "$python" "$why" >&2
     return 1
@@ -248,7 +248,7 @@ tools_step() (
   # then the knives registry copy. Both only from ~/.dotfiles, the checkout every session runs: a
   # link made from another checkout would point every session's rules at it, and a copy rendered
   # from another checkout would put that checkout's registry into ~/.config/knives/repos.toml, which
-  # scripts/leak-terms-check reads. A failed render stops nothing: mise and Bun still run, and the
+  # every knives on the machine reads. A failed render stops nothing: mise and Bun still run, and the
   # step returns the render's status when they and the rule link pass. DOTFILES_DIR names this
   # checkout, never an inherited value: it is exported above only when the checkout has a .bashrc.
   if [[ ! "$dir" -ef "$HOME/.dotfiles" ]]; then

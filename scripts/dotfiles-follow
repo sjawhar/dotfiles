@@ -36,7 +36,7 @@ What one run does:
      render script renders again. A failed render is a condition and stops nothing: the tools
      step still runs. ~/.dotfiles with no scripts/knives-registry-render (a main older than the
      step) or no knives/repos.toml skips it, and an open condition clears. Only ~/.dotfiles
-     renders (rule A, below), since scripts/leak-terms-check reads the copy: another --repo logs
+     renders (rule A, below), since every knives on the machine reads the copy: another --repo logs
      that the copy is not written.
   7. After a fast-forward or marketplace-lock recovery, and on later runs until it passes at HEAD:
      `scripts/omp-link-rules`, which links omp/rules/*.md into ~/.omp/agent/rules/, only for
@@ -1063,7 +1063,7 @@ def run_registry_step(
     (scripts/knives-registry-render --if-changed), shared by git mode and jj mode.
 
     Only ~/.dotfiles writes the copy (the one rule, A, in the module docstring):
-    scripts/leak-terms-check reads it, so a render from another checkout (git mode takes any
+    every knives on the machine reads it, so a render from another checkout (git mode takes any
     --repo) would put that checkout's registry there. For another checkout the step logs that it
     wrote no copy and renders nothing, so it never judges KNIVES REGISTRY NOT WRITTEN, on any
     state file.

@@ -9,7 +9,7 @@ in such a pane exited 127 with `jj shim: no real jj found on PATH`, and ten pi-l
 the real binary failed on sami-devbox while CI passed them.
 
 Each case below runs a shim the way that pane does: the environment holds only what the case names,
-and the command runs in a cgroup of its own under a task limit and a timeout (`LeakTestCase.launch`),
+and the command runs in a cgroup of its own under a task limit and a timeout (`BoundedTestCase.launch`),
 so a lookup that finds the shim again fails the case instead of forking without end. The machine
 cases need this machine's own install of the pinned tool, under the uid's passwd home, and are
 skipped without it; the fixture cases build a dotfiles checkout and a mise data dir of their own.
@@ -29,8 +29,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from leak_terms_fixture import fixture_environment
-from test_leak_terms import LeakTestCase
+from bounded_launch import BoundedTestCase
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIMS = ROOT / "shims"
@@ -64,7 +63,7 @@ def machine_install(tool: str, binary: str) -> Path:
     raise unittest.SkipTest(f"{tool} {pin} is not installed under {install}")
 
 
-class MovedHome(LeakTestCase):
+class MovedHome(BoundedTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.home = self.root / "home"
@@ -117,53 +116,28 @@ class JjInATestPane(MovedHome):
         log = self.launch(["jj", "log", "--no-graph", "-r", "@", "-T", "author.email()"], cwd=repo, env=env)
         self.assertEqual((log.returncode, log.stdout), (0, "moved-home@example.invalid"), log.stderr)
 
-    def test_a_commit_through_the_link_runs_the_leak_term_check(self) -> None:
-        # The shim finds scripts/leak-terms-check beside itself, not beside the pane's link to it, and the scanner
-        # finds the pinned sops in mise's data dirs, since the pane's PATH holds none: until 2026-11-17 every commit
-        # through such a link was refused ("cannot read the diff for the leak-term check").
-        env = self.pane(SHIMS / "jj", "jj", JJ_USER="Moved Home", JJ_EMAIL="moved-home@example.invalid",
-                        **fixture_environment())
-        repo = self.root / "repo"
-        self.assertEqual(self.run_jj(env, "git", "init", str(repo)).returncode, 0)
-        (repo / "clean.txt").write_text("clean\n", encoding="utf-8")
-        clean = self.launch(["jj", "commit", "-m", "a clean commit"], cwd=repo, env=env)
-        self.assertEqual(clean.returncode, 0, clean.stderr)
-        (repo / "leak.txt").write_text("zorbleplex\n", encoding="utf-8")
-        leak = self.launch(["jj", "commit", "-m", "a commit with a term"], cwd=repo, env=env)
-        self.assertNotEqual(leak.returncode, 0, leak.stderr)
-        self.assertIn('leak terms: leak.txt:1: "zorbleplex" (the global list), in: zorbleplex\n', leak.stderr)
-        # A jj template's single-quoted string has no escapes; a double-quoted one reads "\n" as a newline.
-        log = self.launch(["jj", "log", "--no-graph", "-r", "::@", "-T", 'description.first_line() ++ "\\n"'], cwd=repo, env=env)
-        self.assertEqual(log.stdout.split("\n").count("a clean commit"), 1, log.stdout)
-        self.assertNotIn("a commit with a term", log.stdout)
-
 
 class GitInATestPane(MovedHome):
-    """shims/git reached by a link in a pane's bin runs its leak-term hooks from beside itself: until 2026-11-17
-    it gave git `core.hooksPath=<bin>/git-hooks`, which does not exist, so the commit ran with no scan."""
+    """shims/git reached by a link in a pane's bin runs its hooks from beside itself: until 2026-11-17 it gave git
+    `core.hooksPath=<bin>/git-hooks`, which does not exist, so the hooks of an agent's merge never ran."""
 
-    def test_a_commit_with_a_term_is_refused(self) -> None:
+    def test_an_agents_merge_gets_its_trailer_from_the_hooks_beside_the_shim(self) -> None:
+        session = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
         env = self.pane(SHIMS / "git", "git", GIT_AUTHOR_NAME="Moved Home", GIT_AUTHOR_EMAIL="moved-home@example.invalid",
                         GIT_COMMITTER_NAME="Moved Home", GIT_COMMITTER_EMAIL="moved-home@example.invalid",
-                        GIT_CONFIG_NOSYSTEM="1", **fixture_environment())
+                        GIT_CONFIG_NOSYSTEM="1", OMP_SESSION_ID=session)
         repo = self.root / "repo"
         repo.mkdir()
-        self.assertEqual(self.launch(["git", "init", "-q"], cwd=repo, env=env).returncode, 0)
-        # A remote, so the repository is no throwaway one (scripts/throwaway-repository.sh), whose commit runs without
-        # the leak-term hooks.
-        self.assertEqual(self.launch(["git", "remote", "add", "origin", "https://example.invalid/moved-home.git"], cwd=repo,
-                                     env=env).returncode, 0)
-        (repo / "clean.txt").write_text("clean\n", encoding="utf-8")
-        self.launch(["git", "add", "clean.txt"], cwd=repo, env=env)
-        clean = self.launch(["git", "commit", "-q", "-m", "a clean commit"], cwd=repo, env=env)
-        self.assertEqual(clean.returncode, 0, clean.stderr)
-        (repo / "leak.txt").write_text("zorbleplex\n", encoding="utf-8")
-        self.launch(["git", "add", "leak.txt"], cwd=repo, env=env)
-        leak = self.launch(["git", "commit", "-q", "-m", "a commit with a term"], cwd=repo, env=env)
-        self.assertNotEqual(leak.returncode, 0, leak.stderr)
-        self.assertIn('leak terms: leak.txt:1: "zorbleplex" (the global list), in: zorbleplex\n', leak.stderr)
-        log = self.launch(["git", "log", "--format=%s"], cwd=repo, env=env)
-        self.assertEqual(log.stdout, "a clean commit\n")
+        # A remote, so the repository is no throwaway one (scripts/throwaway-repository.sh), where
+        # scripts/omp-session-trailer adds no trailer.
+        for argv in (["git", "init", "-q", "-b", "main"], ["git", "remote", "add", "origin", "https://example.invalid/moved-home.git"],
+                     ["git", "commit", "-q", "--allow-empty", "-m", "first"], ["git", "switch", "-q", "-c", "side"],
+                     ["git", "commit", "-q", "--allow-empty", "-m", "side"], ["git", "switch", "-q", "main"],
+                     ["git", "merge", "-q", "--no-ff", "-m", "merge side", "side"]):
+            result = self.launch(argv, cwd=repo, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.launch(["git", "log", "-1", "--format=%B"], cwd=repo, env=env)
+        self.assertEqual(log.stdout, f"merge side\n\nOmp-Session: {session}\n\n", log.stderr)
 
 
 class GhInATestPane(MovedHome):

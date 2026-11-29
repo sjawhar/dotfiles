@@ -2,7 +2,7 @@
 
 ## Tests
 
-- Run a script's tests with pytest, never as `python3 scripts/tests/<file>`: a file with no `unittest.main()` then runs no test and can still exit 0, and no file run that way gets the test term list `conftest.py` gives.
+- Run a script's tests with pytest, never as `python3 scripts/tests/<file>`: a file with no `unittest.main()` then runs no test and can still exit 0.
 
 ## Adding or changing a script
 
