@@ -2901,7 +2901,7 @@ def scan_push(text: str, remote: str, url: str) -> list[Finding]:
 # bytes when the check passes.
 GH_STDIN_EXIT = 7
 GH_STDIN = "DOTFILES_LEAK_TERMS_GH_STDIN"
-# Every gh command that sends text, with its options as `gh <command> <subcommand> --help` lists them at gh 2.98.0, the
+# Every gh command that sends text, with its options as `gh <command> <subcommand> --help` lists them at gh 2.106.0, the
 # version mise.toml pins: (the options that take a value, the options that take none), a short and a long spelling
 # joined by `/`. shims/tests/test_gh_leak_terms.py compares the tables with the gh on PATH, so an upgrade that adds an
 # option fails that test until the table has it. `gh api` is ("api", ""). `issue transfer` is not here: GitHub moves
@@ -2911,18 +2911,18 @@ GH_STDIN = "DOTFILES_LEAK_TERMS_GH_STDIN"
 # to a public repository moves text that was public already.
 GH_TEXT_COMMANDS: dict[tuple[str, str], tuple[str, str]] = {
     ("pr", "create"): (
-        "-a/--assignee -B/--base -b/--body -F/--body-file -H/--head -l/--label -m/--milestone -p/--project "
+        "-a/--assignee --attach -B/--base -b/--body -F/--body-file -H/--head -l/--label -m/--milestone -p/--project "
         "--recover -r/--reviewer -T/--template -t/--title -R/--repo",
         "-d/--draft --dry-run -e/--editor -f/--fill --fill-first --fill-verbose --no-maintainer-edit -w/--web "
         "--help",
     ),
     ("pr", "edit"): (
-        "--add-assignee --add-label --add-project --add-reviewer -B/--base -b/--body -F/--body-file "
+        "--add-assignee --add-label --add-project --add-reviewer --attach -B/--base -b/--body -F/--body-file "
         "-m/--milestone --remove-assignee --remove-label --remove-project --remove-reviewer -t/--title -R/--repo",
         "--remove-milestone --help",
     ),
     ("pr", "comment"): (
-        "-b/--body -F/--body-file -R/--repo",
+        "--attach -b/--body -F/--body-file -R/--repo",
         "--create-if-none --delete-last --edit-last -e/--editor -w/--web --yes --help",
     ),
     ("pr", "review"): (
@@ -2946,18 +2946,18 @@ GH_TEXT_COMMANDS: dict[tuple[str, str], tuple[str, str]] = {
         "-d/--draft --help",
     ),
     ("issue", "create"): (
-        "-a/--assignee --blocked-by --blocking -b/--body -F/--body-file -l/--label -m/--milestone --parent "
+        "-a/--assignee --attach --blocked-by --blocking -b/--body -F/--body-file -l/--label -m/--milestone --parent "
         "-p/--project --recover -T/--template -t/--title --type -R/--repo",
         "-e/--editor -w/--web --help",
     ),
     ("issue", "edit"): (
-        "--add-assignee --add-blocked-by --add-blocking --add-label --add-project --add-sub-issue -b/--body "
+        "--add-assignee --add-blocked-by --add-blocking --add-label --add-project --add-sub-issue --attach -b/--body "
         "-F/--body-file -m/--milestone --parent --remove-assignee --remove-blocked-by --remove-blocking "
         "--remove-label --remove-project --remove-sub-issue -t/--title --type -R/--repo",
         "--remove-milestone --remove-parent --remove-type --help",
     ),
     ("issue", "comment"): (
-        "-b/--body -F/--body-file -R/--repo",
+        "--attach -b/--body -F/--body-file -R/--repo",
         "--create-if-none --delete-last --edit-last -e/--editor -w/--web --yes --help",
     ),
     ("issue", "close"): (
@@ -2969,7 +2969,7 @@ GH_TEXT_COMMANDS: dict[tuple[str, str], tuple[str, str]] = {
         "--help",
     ),
     ("issue", "develop"): (
-        "-b/--base --branch-repo -n/--name -R/--repo",
+        "-b/--base --branch-repo -n/--name --worktree -R/--repo",
         "-c/--checkout -l/--list --help",
     ),
     ("release", "create"): (
@@ -3090,7 +3090,8 @@ GH_COMMANDS = frozenset((
     "gpg-key", "help", "issue", "label", "licenses", "org", "pr", "preview", "project", "release", "repo", "rs",
     "ruleset", "run", "search", "secret", "skill", "skills", "ssh-key", "status", "variable", "version", "workflow",
 ))
-# The options whose value names a file whose text gh sends, `-` naming standard input.
+# The options whose value names a file whose text gh sends, `-` naming standard input. Not `--attach FILE#ALT`, an image
+# or a video gh uploads and links in the body with ALT: its value is read whole as text.
 GH_FILE_OPTIONS = frozenset(("--body-file", "--notes-file", "--from-file", "--recover", "--input"))
 # Options whose value gh keeps to itself: a jq filter, a Go template or a format for its own output, a cache time.
 GH_LOCAL_OPTIONS = frozenset((("api", "--jq"), ("api", "--template"), ("api", "--cache"), ("project", "--jq"),
