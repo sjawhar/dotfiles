@@ -7,9 +7,13 @@ Stdin tests cover the check's exit 4 (the call reads text from stdin): the shim 
 unlinked private file, hands it to the check again as PUBLIC_LEAK_CHECK_STDIN=/dev/fd/N, and gives gh
 the same bytes only when that second check passes."""
 
+import importlib.machinery
+import importlib.util
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +41,17 @@ printf '%s\\n' "$*" >> "$GH_LOG"
 [ -z "${GH_STDIN:-}" ] || cat > "$GH_STDIN"
 exit 0
 """
+
+
+def leak_terms_check():
+    """scripts/leak-terms-check as a module, for its tables of the gh commands whose text it reads."""
+    loader = importlib.machinery.SourceFileLoader("leak_terms_check_gate", str(DOTFILES / "scripts" / "leak-terms-check"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
 
 
 class Base(unittest.TestCase):
@@ -131,6 +146,38 @@ class Gate(Base):
         api = self.run_gate("api", "-X", "POST", "repos/o/r/issues/1/comments", "-f", "body=x")
         self.assertEqual(api.returncode, 1)
         self.assertEqual(self.stub_log.read_text(), "")
+
+    def test_without_a_check_each_call_whose_text_the_term_check_reads_is_refused(self):
+        # With no check, the gate refuses each command whose text scripts/leak-terms-check reads (GH_TEXT_COMMANDS),
+        # under each alias gh gives it (GH_GROUP_ALIASES, GH_SUBCOMMAND_ALIASES, which test_gh_leak_terms.py holds to
+        # gh's help), and lists no other, with options before its words or between them, as shims/gh finds them. A
+        # call whose text the term check does not read runs.
+        module = leak_terms_check()
+        spellings = []
+        for group, sub in module.GH_TEXT_COMMANDS:
+            if group == "api":
+                continue
+            first, *middle = group.split()
+            firsts = [first, *(alias for alias, name in module.GH_GROUP_ALIASES.items() if name == first)]
+            subs = [sub, *(alias for (where, alias), name in module.GH_SUBCOMMAND_ALIASES.items()
+                           if (where, name) == (group, sub))]
+            spellings += [[word, *middle, last] for word in firsts for last in subs]
+        for spelling in spellings:
+            for argv in ([*spelling, "1"], ["-R", "o/r", *spelling, "1"], [spelling[0], "-R", "o/r", *spelling[1:]]):
+                with self.subTest(argv=argv):
+                    result = self.run_gate(*argv)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("no public text check", result.stderr)
+        for argv in (["pr", "view", "9"], ["-R", "o/r", "pr", "view", "9"], ["pr", "-R", "o/r", "checkout", "1"],
+                     ["issue", "artifact", "list", "1"], ["repo", "deploy-key", "list"], ["codespace", "ports"],
+                     ["event", "subscription", "list"], ["cs", "delete", "-c", "x"]):
+            with self.subTest(argv=argv):
+                result = self.run_gate(*argv)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.stub_log.read_text(), "")
+        text = GATE.read_text(encoding="utf-8")
+        listed = re.findall(r"'([a-z][a-z-]*(?: [a-z][a-z-]*){1,2})'", text[text.index("_writes=0"):text.index("== api ]]")])
+        self.assertEqual(sorted(listed), sorted(" ".join(spelling) for spelling in spellings))
 
 
 class Shim(Base):

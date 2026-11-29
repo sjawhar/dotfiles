@@ -32,6 +32,7 @@ import tempfile
 import threading
 import sys
 import tomllib
+import unicodedata
 import urllib.parse
 from functools import lru_cache
 from dataclasses import dataclass, field, replace
@@ -2901,10 +2902,14 @@ def scan_push(text: str, remote: str, url: str) -> list[Finding]:
 # bytes when the check passes.
 GH_STDIN_EXIT = 7
 GH_STDIN = "DOTFILES_LEAK_TERMS_GH_STDIN"
-# Every gh command that sends text, with its options as `gh <command> <subcommand> --help` lists them at gh 2.106.0, the
-# version mise.toml pins: (the options that take a value, the options that take none), a short and a long spelling
-# joined by `/`. shims/tests/test_gh_leak_terms.py compares the tables with the gh on PATH, so an upgrade that adds an
-# option fails that test until the table has it. `gh api` is ("api", ""). `issue transfer` is not here: GitHub moves
+# Every gh command that sends text, and every command of three words that writes at all, with its options as `gh
+# <command> <subcommand> --help` lists them at gh 2.106.0, the version mise.toml pins: (the options that take a value,
+# the options that take none), a short and a long spelling joined by `/`. shims/tests/test_gh_leak_terms.py compares
+# the tables with the gh on PATH, so an upgrade that adds an option fails that test until the table has it. `gh api` is
+# ("api", ""), and a command of three words is keyed by its first two, as ("issue artifact", "create"). A write of
+# three words whose only text is its arguments, such as ("issue artifact", "delete"), is here too: that test fails on
+# each command of three words of the gh on PATH that is neither a write read here nor a read shims/gh lists, so one a
+# later gh adds fails it before its text can go out unread. `issue transfer` is not here: GitHub moves
 # an issue only within one owner and never from a private to a public repository ("You can only transfer issues between
 # repositories owned by the same user or organization account. A private repository issue cannot be transferred to a
 # public repository", docs.github.com, "Transferring an issue to another repository", read 2026-11-19), so a transfer
@@ -2972,6 +2977,18 @@ GH_TEXT_COMMANDS: dict[tuple[str, str], tuple[str, str]] = {
         "-b/--base --branch-repo -n/--name --worktree -R/--repo",
         "-c/--checkout -l/--list --help",
     ),
+    ("issue artifact", "create"): (
+        "--attach -b/--body -F/--body-file --name --type -R/--repo",
+        "--help",
+    ),
+    ("issue artifact", "edit"): (
+        "--attach -b/--body -F/--body-file --name --restore-version -R/--repo",
+        "--help",
+    ),
+    ("issue artifact", "delete"): (
+        "-R/--repo",
+        "--yes --help",
+    ),
     ("release", "create"): (
         "--discussion-category -n/--notes -F/--notes-file --notes-start-tag --target -t/--title -R/--repo",
         "-d/--draft --fail-on-no-commits --generate-notes --latest --notes-from-tag -p/--prerelease --verify-tag "
@@ -3026,6 +3043,22 @@ GH_TEXT_COMMANDS: dict[tuple[str, str], tuple[str, str]] = {
         "-R/--repo",
         "-y/--yes --help",
     ),
+    ("repo autolink", "create"): (
+        "-R/--repo",
+        "-n/--numeric --help",
+    ),
+    ("repo autolink", "delete"): (
+        "-R/--repo",
+        "--yes --help",
+    ),
+    ("repo deploy-key", "add"): (
+        "-t/--title -R/--repo",
+        "-w/--allow-write --help",
+    ),
+    ("repo deploy-key", "delete"): (
+        "-R/--repo",
+        "--help",
+    ),
     ("gist", "create"): (
         "-d/--desc -f/--filename",
         "-p/--public -w/--web --help",
@@ -3071,6 +3104,22 @@ GH_TEXT_COMMANDS: dict[tuple[str, str], tuple[str, str]] = {
         "-b/--base -a/--custom-agent -F/--from-file -R/--repo",
         "--follow --help",
     ),
+    ("codespace ports", "visibility"): (
+        "-c/--codespace -R/--repo --repo-owner",
+        "--help",
+    ),
+    ("event", "listen"): (
+        "--count --event -q/--jq --resource --subscription -t/--template --timeout",
+        "--follow --help",
+    ),
+    ("event subscription", "create"): (
+        "--event -q/--jq --json --resource -t/--template",
+        "--help",
+    ),
+    ("event subscription", "delete"): (
+        "",
+        "--help",
+    ),
     ("api", ""): (
         "--cache -F/--field -H/--header --hostname --input -q/--jq -X/--method -p/--preview -f/--raw-field "
         "-t/--template",
@@ -3079,23 +3128,33 @@ GH_TEXT_COMMANDS: dict[tuple[str, str], tuple[str, str]] = {
 }
 # gh's own aliases of those commands, and its top-level commands with theirs: a first word that is none of them can be
 # a gh alias of the user's (config.yml's `aliases`), which is read as the command it expands to.
-GH_GROUP_ALIASES = {"agent": "agent-task", "agent-tasks": "agent-task", "agents": "agent-task"}
+GH_GROUP_ALIASES = {"agent": "agent-task", "agent-tasks": "agent-task", "agents": "agent-task", "cs": "codespace"}
 GH_SUBCOMMAND_ALIASES = {
     ("gist", "new"): "create", ("issue", "new"): "create", ("pr", "new"): "create", ("release", "new"): "create",
-    ("repo", "new"): "create",
+    ("repo", "new"): "create", ("issue artifact", "new"): "create", ("repo autolink", "new"): "create",
 }
 GH_COMMANDS = frozenset((
     "agent", "agent-task", "agent-tasks", "agents", "alias", "api", "at", "attestation", "auth", "browse", "cache",
-    "codespace", "completion", "config", "copilot", "cs", "discussion", "ext", "extension", "extensions", "gist",
-    "gpg-key", "help", "issue", "label", "licenses", "org", "pr", "preview", "project", "release", "repo", "rs",
-    "ruleset", "run", "search", "secret", "skill", "skills", "ssh-key", "status", "variable", "version", "workflow",
+    "codespace", "completion", "config", "copilot", "cs", "discussion", "event", "ext", "extension", "extensions",
+    "gist", "gpg-key", "help", "issue", "label", "licenses", "org", "pr", "preview", "project", "release", "repo",
+    "rs", "ruleset", "run", "search", "secret", "skill", "skills", "ssh-key", "status", "variable", "version",
+    "workflow",
 ))
+# gh's commands of two words that hold commands of their own, as gh 2.106.0's help lists them: gh_command reads the
+# third word of a call under one, and an alias under one (`gh alias set 'repo license say' 'issue comment'`, which gh
+# takes under a command that runs nothing itself) as the command it expands to. shims/tests/test_gh_leak_terms.py
+# compares it with the gh on PATH.
+GH_COMMAND_GROUPS = frozenset(("codespace ports", "event subscription", "issue artifact", "repo autolink",
+                               "repo deploy-key", "repo gitignore", "repo license"))
 # The options whose value names a file whose text gh sends, `-` naming standard input. Not `--attach FILE#ALT`, an image
 # or a video gh uploads and links in the body with ALT: its value is read whole as text.
 GH_FILE_OPTIONS = frozenset(("--body-file", "--notes-file", "--from-file", "--recover", "--input"))
-# Options whose value gh keeps to itself: a jq filter, a Go template or a format for its own output, a cache time.
+# Options whose value gh keeps to itself: a jq filter, a Go template, the fields or the format of its own output, a
+# cache time.
 GH_LOCAL_OPTIONS = frozenset((("api", "--jq"), ("api", "--template"), ("api", "--cache"), ("project", "--jq"),
-                              ("project", "--template"), ("project", "--format")))
+                              ("project", "--template"), ("project", "--format"), ("event", "--jq"),
+                              ("event", "--template"), ("event subscription", "--jq"),
+                              ("event subscription", "--json"), ("event subscription", "--template")))
 # The texts that name a ref (a branch or a tag) or an identity (a login, an e-mail), by (group, subcommand, option's
 # long name or `argument N`), as `gh <command> --help` at gh 2.98.0 describes them: the `<branch>` and `<tag>`
 # arguments of the usages, the branch, tag and target options, the assignees, reviewers and merge author, and the owner
@@ -3127,14 +3186,18 @@ GH_NAME_TEXTS = frozenset((
 # the gh on PATH prints.
 GH_REPOSITORY_ARGUMENT = frozenset((("repo", "edit"), ("repo", "fork")))
 # The commands whose arguments the usage of gh 2.98.0 names by URL (`<url>`, `<urls>`, `<discussion-url>`,
-# `<comment-url>`, as in `gh pr comment [<number> | <url> | <branch>]` and `gh issue edit {<numbers> | <urls>}`): an
-# http or https URL argument of one names the repository the call goes to (gh_argument_repository). A URL in an
-# argument of any other command is text, such as the description `agent-task create` sends. A gist's URL names a gist,
-# which has no repository. shims/tests/test_gh_leak_terms.py compares it with the usage the gh on PATH prints.
+# `<comment-url>`, as in `gh pr comment [<number> | <url> | <branch>]` and `gh issue edit {<numbers> | <urls>}`), or that
+# of gh 2.106.0 (`<issue-url>`, `<artifact-url>`, as in `gh issue artifact edit {<issue> <artifact-number> |
+# <artifact-url>}`): an http or https URL argument of one names the repository the call goes to
+# (gh_argument_repository), but in `issue artifact create {<issue-number> | <issue-url>} [<file>[#<name>] | <url>]...`,
+# whose later arguments are the artifacts it makes, a URL among them a link, which is text. A URL in an argument of any
+# other command is text, such as the description `agent-task create` sends. A gist's URL names a gist, which has no
+# repository. shims/tests/test_gh_leak_terms.py compares it with the usage the gh on PATH prints.
 GH_URL_ARGUMENT = frozenset((
     ("pr", "edit"), ("pr", "comment"), ("pr", "review"), ("pr", "merge"), ("pr", "close"), ("pr", "reopen"),
     ("pr", "revert"), ("issue", "edit"), ("issue", "comment"), ("issue", "close"), ("issue", "reopen"),
     ("issue", "develop"), ("discussion", "edit"), ("discussion", "comment"), ("gist", "edit"), ("gist", "rename"),
+    ("issue artifact", "create"), ("issue artifact", "edit"), ("issue artifact", "delete"),
 ))
 # The placeholders gh 2.98.0 fills in a `gh api` endpoint and in each -F value but a file's (`@path`), each with where
 # gh takes its value from: `base`, the base repository (`{owner}` its owner, `{repo}` its name: the base placeholders),
@@ -3648,7 +3711,9 @@ def gh_unsplit(name: str, line: int, path: Path, error: ValueError, filled: bool
 def gh_command(arguments: Sequence[str], environment: Mapping[str, str],
                depth: int = 0) -> tuple[str, str, list[str]] | None:
     """(group, subcommand, the arguments the subcommand reads) of a gh call that can send text, after a gh alias; None
-    for any other call. GhAliasError for a call that may run an alias the check cannot read (gh_alias_command)."""
+    for any other call. Under a command of two words that holds commands (GH_COMMAND_GROUPS) the call is read by its
+    third word too, and its group is the first two (`issue artifact`). GhAliasError for a call that may run an alias the
+    check cannot read (gh_alias_command)."""
     found = gh_next_command(arguments)
     if found is None:
         return None
@@ -3658,16 +3723,19 @@ def gh_command(arguments: Sequence[str], environment: Mapping[str, str],
     group = GH_GROUP_ALIASES.get(first, first)
     if group == "api":
         return group, "", rest
-    found = gh_next_command(rest)
-    if found is None:
-        return None
-    word, rest = found
-    sub = GH_SUBCOMMAND_ALIASES.get((group, word), word)
-    if (group, sub) in GH_TEXT_COMMANDS:
-        return group, sub, rest
-    # An alias under a command (`gh alias set 'pr say' 'pr comment'`), which gh runs as what it expands to. Until
-    # 2026-11-17 only an alias of the first word was read, so `gh pr say 11 --body …` went out unchecked.
-    return gh_alias_command(f"{first} {word}", rest, environment, depth)
+    name = first
+    while (found := gh_next_command(rest)) is not None:
+        word, rest = found
+        sub = GH_SUBCOMMAND_ALIASES.get((group, word), word)
+        if (group, sub) in GH_TEXT_COMMANDS:
+            return group, sub, rest
+        name = f"{name} {word}"
+        if f"{group} {sub}" not in GH_COMMAND_GROUPS:
+            # An alias under a command (`gh alias set 'pr say' 'pr comment'`), which gh runs as what it expands to. Until
+            # 2026-11-17 only an alias of the first word was read, so `gh pr say 11 --body …` went out unchecked.
+            return gh_alias_command(name, rest, environment, depth)
+        group = f"{group} {sub}"
+    return None
 
 
 def gh_alias_command(name: str, rest: Sequence[str], environment: Mapping[str, str],
@@ -3792,6 +3860,32 @@ def gh_source_name(path: str) -> str:
     return os.path.basename(os.path.normpath(path))
 
 
+def gh_split_file_argument(value: str) -> tuple[str, str]:
+    """(the path, the text after its `#`) of VALUE, a `<file>#<text>` argument, as gh 2.106.0 splits one
+    (internal/attachments, SplitFileArg): all of VALUE when it names a file that exists, else its longest part before a
+    `#` that does, else its part before its last `#`."""
+    if os.path.exists(value):
+        return value, ""
+    index = value.rfind("#")
+    while index > 0:
+        if os.path.exists(value[:index]):
+            return value[:index], value[index + 1:]
+        index = value.rfind("#", 0, index)
+    index = value.rfind("#")
+    return (value[:index], value[index + 1:]) if index > 0 else (value, "")
+
+
+def gh_artifact_name(path: str) -> str:
+    """The name gh 2.106.0 gives an issue artifact it makes from the file PATH when the call gives it none
+    (pkg/cmd/issue/artifact/create, nameFromFile): the file's base name as written, without each character that is not
+    a letter, a number, a mark, a space, `.`, `-` or `_`, and then without what is not a letter or a number at either
+    end."""
+    kept = "".join(character for character in os.path.basename(path.rstrip("/") or path)
+                   if unicodedata.category(character)[0] in "LNM" or character in " .-_")
+    ends = [index for index, character in enumerate(kept) if unicodedata.category(character)[0] in "LN"]
+    return kept[ends[0]:ends[-1] + 1] if ends else ""
+
+
 # The hosts go-gh v2.13.0's auth package and gh 2.98.0's internal/ghinstance name apart: the local development host, the
 # domain of a tenancy (GHE.com) host, and garage.github.com, which ghinstance serves as it serves an Enterprise host.
 GH_LOCALHOST = "github.localhost"
@@ -3861,9 +3955,9 @@ def gh_argument_repository(group: str, sub: str, number: int, value: str) -> tup
     argument of a GH_REPOSITORY_ARGUMENT one, or as that repository argument in any other form gh reads
     (`[HOST/]OWNER/REPO`, a git URL). gh_reach reads that repository as a target, on that host. None for any other
     argument, a URL in one included, for each argument of a gist, which has no repository (the later arguments of `gist
-    rename` are the file names it sends), and for the endpoint of `gh api`, which gh_reach reads once gh has filled its
-    placeholders."""
-    if group in ("gist", "api"):
+    rename` are the file names it sends), for each artifact `issue artifact create` makes, a link's URL included, and
+    for the endpoint of `gh api`, which gh_reach reads once gh has filled its placeholders."""
+    if group in ("gist", "api") or ((group, sub) == ("issue artifact", "create") and number > 1):
         return None
     repository_argument = (group, sub) in GH_REPOSITORY_ARGUMENT and number == 1
     named = gh_url_repository(value) if repository_argument or (group, sub) in GH_URL_ARGUMENT else None
@@ -3886,6 +3980,15 @@ def gh_argument_texts(group: str, sub: str, number: int, value: str) -> list[GhT
         return texts
     if (group, sub) == ("gist", "edit") and number == 2:
         return [GhText(option, value, path=value)]
+    if (group, sub) == ("issue artifact", "create") and number >= 2 and \
+            not value.strip().lower().startswith(("http://", "https://")):
+        # A file, which gh makes a document of (a link, for a `.url` file), named by the text after a `#`, else after
+        # the file. A URL is a link, sent as written.
+        path, name = gh_split_file_argument(value)
+        return [GhText(option, path, path=path), GhText(f"{option} name", text=name or gh_artifact_name(path))]
+    if (group, sub) == ("repo deploy-key", "add"):
+        # The public key file gh sends, `-` naming standard input.
+        return [GhText(option, value, path=value)]
     if (group, sub) in (("release", "create"), ("release", "upload")) and number >= 2:
         # An asset: gh sends its file name and the label after a `#`. Its content is a build output, not text.
         path, _, label = value.partition("#")
@@ -3898,7 +4001,9 @@ def gh_texts(group: str, sub: str, read: Sequence[tuple[str | None, str | None]]
     (GH_LOCAL_OPTIONS), and for a file gh reads, what the file holds; a field's key and its value are two texts, as
     GitHub stores them. The repository the call goes to (`-R`, a URL, an endpoint) is text too: a term inside the own
     name of a public destination counts for nothing there (gh_own_name). A `repo create --source DIR` given no name
-    names the new repository after DIR (gh_source_name), which is read as `--source name`."""
+    names the new repository after DIR (gh_source_name), which is read as `--source name`, and an `issue artifact
+    create --body-file FILE` given no --name names its artifact after FILE (gh_artifact_name), read as `--body-file
+    name`."""
     long = gh_long_names(GH_TEXT_COMMANDS[(group, sub)])
     texts: list[GhText] = []
     number = 0
@@ -3916,6 +4021,8 @@ def gh_texts(group: str, sub: str, read: Sequence[tuple[str | None, str | None]]
             continue
         if name in GH_FILE_OPTIONS:
             texts.append(GhText(name, value, path=value, json_body=name == "--input"))
+            if (group, sub, name) == ("issue artifact", "create", "--body-file") and value != "-":
+                texts.append(GhText(f"{name} name", text=gh_artifact_name(value)))
         elif (group, sub, name) == ("gist", "edit", "--add"):
             texts += [GhText(name, value, path=value), GhText(f"{name} name", text=os.path.basename(value))]
         elif (group, sub, name) == ("pr", "create", "--template"):
