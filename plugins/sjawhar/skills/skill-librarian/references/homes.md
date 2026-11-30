@@ -2,9 +2,9 @@
 
 A preference of Sami's is not a company rule. A rule is company-wide only when a written Theorem policy, a Theorem person other than Sami, or Sami himself says it applies to all of Theorem.
 
-- One repository's design, taste or workflow: its AGENTS.md, `docs/` or a repo skill, by a PR under its rules (in the dotfiles, `scripts/dotfiles-publish`, which waits for the code owner on AGENTS.md and a skill's files, not on `docs/`).
-- A company-wide Theorem rule: the `working-at-theorem` skill in theorem-labs/verification-skills. Every PR bumps the version; tag after the merge.
-- Sami's rule or preference beyond one repository: `~/.dotfiles/.claude/CLAUDE.md`, after his yes. No Theorem name, repository, person, operations contact or Dispatch project there. Quote Sami in the commit message, and publish with `scripts/dotfiles-publish`, which waits for his review.
+- One repository's design, taste or workflow: its AGENTS.md, `docs/` or a repo skill, by a PR under its rules (in the dotfiles, `scripts/dotfiles-publish`, whose header says whose review it waits for).
+- A company-wide Theorem rule: the `working-at-theorem` skill in theorem-labs/verification-skills, published as that repository's README, "Developing a skill", says.
+- Sami's rule or preference beyond one repository: `~/.dotfiles/.claude/CLAUDE.md`, after his yes. No Theorem name, repository, person, operations contact or Dispatch project there. Quote Sami in the commit message, and publish with `scripts/dotfiles-publish`.
 - A fact about Sami's people, places or phrasing, or Theorem's people, places or tools: memory, with `retain`.
 - A tool fact: `~/.dotfiles/plugins/sjawhar/skills/using-<tool>/SKILL.md`, after his yes; create or extend it. When a theorem-labs/verification-skills skill covers the tool (`using-transcript-store` for `tq`), that skill is the fact's home instead. If a vendor skill for the tool exists, leave it unchanged and name it there.
 - A blocker a skill or document covers: no write. `envoy_send` the pointer; ledger `replied`.

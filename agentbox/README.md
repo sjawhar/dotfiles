@@ -13,10 +13,10 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   bind-mounted.
   Through the relayed bus, `systemctl --user` in a box acts on the host's units, while `journalctl`, `pgrep` and
   `/sys/fs/cgroup` answer about the box: a unit `systemctl --user` reports active can show no journal and no process
-  in the box. The bus relay (`scripts/agentbox-bus-relay`) refuses the two calls that hand the host's systemd a
-  pid, a scope's `StartTransientUnit` and `AttachProcessesToUnit`: a box pid names a different process on the host,
-  and Chromium's start-up scope request from a box moved a host omp out of its memory ceiling. They fail with
-  UnknownMethod `BoxPidsNotHostPids` (or `BoxPidsAreNotHostPids`); a box caps its own runs with `shims/systemd-run`.
+  in the box. The bus relay refuses the calls that hand the host's systemd a box pid
+  (`scripts/agentbox-bus-relay`'s docstring names them and the errors they get): a box pid names a different
+  process on the host, and Chromium's start-up scope request from a box moved a host omp out of its memory
+  ceiling. A box caps its own runs with `shims/systemd-run`.
 - Root in the box is an unprivileged user on the host, so `sudo apt-get install`, an inner Docker daemon and
   nested containers work without host privileges.
 - A box's `/proc` lists only the box's processes. A tool in a box that sweeps scratch by testing pids in its own
@@ -28,7 +28,7 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   `scripts/path-outlives-box <path>…` says whether a write there outlives the box.
 - A box ends when its container stops, not when the launcher's Docker client ends. When dockerd restarts (an
   upgrade, a crash) with `live-restore` on, the container runs on, and the launcher attaches to it again in the
-  same pane. When Docker does not answer for 5 minutes (`AGENTBOX_REATTACH_WAIT`), the launcher leaves the box
+  same pane. When Docker does not answer within `AGENTBOX_REATTACH_WAIT`, the launcher leaves the box
   running, removes nothing, and prints the commands that attach to it or stop it. A launcher keeps the code it
   started with: `agentbox adopt <box>` puts a box started by an older launcher under this one in its own pane,
   stopping nothing in the box.
@@ -43,12 +43,12 @@ before `install.sh`.) The commands that test a change to a box, and the rules fo
 
 | Requirement | Why | Set up by |
 | --- | --- | --- |
-| Ubuntu 24.04, x86-64, kernel 6.8 or later | Sysbox 0.7.1 supports it | the OS |
+| Ubuntu 24.04, x86-64, kernel 6.8 or later | the Sysbox `installers/sysbox.sh` pins supports it | the OS |
 | Host user with uid 1000 | the session in the box runs as uid 1000 (`ubuntu`), and bind mounts keep the host's owners, so another uid likely cannot write its mounted home paths (not tested) | the OS |
 | Passwordless `sudo` for `mount`/`umount` | each box's disk image is loop-mounted with `sudo -n mount -o loop`; without it, start boxes with `--disk 0` (no disk limit), and run `doctor` with `AGENTBOX_DISK=0` | your sudoers |
-| Tailscale, joined to your tailnet | boxes resolve names through `100.100.100.100` first (then `1.1.1.1`) | Tailscale's own install; `installers/tailscale.sh` works only on Sami's devbox |
+| Tailscale, joined to your tailnet | boxes resolve names through Tailscale's resolver first | Tailscale's own install; `installers/tailscale.sh` works only on Sami's devbox |
 | Docker Engine, and your user in the `docker` group | runs the boxes | `installers/docker.sh`; log in again after it adds you to the group |
-| Sysbox CE 0.7.1, registered as the Docker runtime `sysbox-runc` | every box runs under it | `installers/sysbox.sh` |
+| Sysbox CE at `installers/sysbox.sh`'s pin, registered as the Docker runtime `sysbox-runc` | every box runs under it | `installers/sysbox.sh` |
 | The dotfiles at `~/.dotfiles` (boxes always mount that path) | the launcher reads the image source, the mounts list and `agent-secrets/` from there | `git clone https://github.com/sjawhar/dotfiles ~/.dotfiles`, then `~/.dotfiles/install.sh` |
 | Repository checkouts under `~/src` (or `AGENTBOX_SRC`) | `agentbox new <repo>` reads the `origin` URL of `~/src/<repo>` and clones that remote; a checkout with no `origin` is refused | you |
 | A systemd user manager, with lingering on | the relays run as transient user units (`systemd-run --user`) | `loginctl enable-linger $USER` |
@@ -113,55 +113,25 @@ systemctl --user is-system-running
 ~/.dotfiles/scripts/agentbox doctor             # every check, host side and box side
 ```
 
-`agentbox doctor` checks the runtime, the image, `~/src`, the session bus, the box network, the relays and
-the secrets helper, then starts a throwaway box and checks it from inside. Run it on the host, not in a box.
+Run `agentbox doctor` on the host, not in a box.
 
 ## Build the image
 
-You need not build by hand: `agentbox new` builds the image the first time. The tag is a hash of
-`Dockerfile`, `entrypoint.sh`, `box-ssh-config`, and `agentbox_sandbox_skips.py`, so an edit makes a new image on
-the next launch. To build now, and list the running boxes that use an older image:
+You need not build by hand: `agentbox new` builds the image the first time. The tag is a hash of the image's
+source files (`image_tag` in `scripts/agentbox`), so an edit makes a new image on the next launch. To build now,
+and list the running boxes that use an older image:
 
 ```bash
 ~/.dotfiles/scripts/agentbox rebuild
 ```
 
-It runs `docker buildx build --builder default --load -t agentbox:<hash> ~/.dotfiles/agentbox`.
-
-The image includes `/usr/bin/mksquashfs` from `squashfs-tools`.
-Internal Docker readiness checks use the inner Unix socket without changing the selected user context.
-
-`scripts/docker-registry-auth-check REGISTRY configured` checks the effective credential route.
-Use `retrieve` instead to check native `get` or inline credentials. Neither mode logs in, writes Docker config,
-or prints credential values.
+`scripts/docker-registry-auth-check`'s docstring says how to check a registry's credential route.
 
 ## Start and manage boxes
 
-```bash
-# A session in a fresh box with a clone of ~/src/my-repo:
-~/.dotfiles/scripts/agentbox new my-repo -- omp
-
-# Work in an existing host directory instead of a clone (shared with the host, not removed at exit):
-~/.dotfiles/scripts/agentbox new --dir ~/src/some-scratch-tree -- omp
-
-# Change limits, set variables (a bare NAME passes your value):
-~/.dotfiles/scripts/agentbox new -e MY_VAR=1 --memory 32g --cpus 4 --disk 64g my-repo -- omp
-
-~/.dotfiles/scripts/agentbox ls                       # running boxes, then box trees with no box running
-~/.dotfiles/scripts/agentbox sh <box|session-id>      # a shell in a running box
-~/.dotfiles/scripts/agentbox grow <box|session-id> 256g # grow the home filesystem online, without restarting
-~/.dotfiles/scripts/agentbox restart <box|session-id> # ask the session to relaunch omp in place at a safe point;
-                                                      # add --now to relaunch at once
-~/.dotfiles/scripts/agentbox move --plan              # which host sessions could move into a box
-```
-
-`scripts/agentbox` with no argument prints its usage (exit 2); the usage stops part way, so read the comment block at the top of `scripts/agentbox`
-and `scripts/agentbox move --help` for the rest (`move <session-id>… | --all`, `move --to <machine>`, `doctor --here`).
-Memory defaults to one twentieth of host memory, with a 24 GiB minimum. CPU defaults to 8 cores.
-The sparse disk defaults to 128 GiB on sami-devbox and 32 GiB on other hosts.
-Creating an image requires at least 500 GiB free on its host filesystem. Sparse capacity reserves no space.
-`grow` runs on the host. It extends the image, refreshes its loop device, and resizes ext4.
-It accepts sizes up to 512 GiB and refuses to shrink a filesystem.
+`scripts/agentbox` with no argument prints its usage; its header and `scripts/agentbox move --help` say the rest.
+`scripts/agentbox` sets the defaults and caps of `--memory`, `--cpus`, `--pids` and `--disk`, each with its reason,
+and the free space a new box image needs. `grow` runs on the host.
 Under the CPU quota, wall time is not cost: work that wants more cores waits out the rest of each period.
 Before you call work in a box slow, read its CPU time and `/sys/fs/cgroup/cpu.stat` (`nr_throttled`, `throttled_usec`).
 Before you ask for more CPU, list your own processes, finished subagents' leftovers included (`ps` twice: supervisors respawn), and compare 30-second `cpu.stat` deltas; stop a runner before its children, and check that each one stopped.
@@ -169,23 +139,14 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
 
 ## What it assumes about the host
 
-- **Where boxes live.** `<boxes>` is `/mnt/nvme/<user>/agentbox/boxes` when `/mnt/nvme/<user>` exists, else
-  `~/boxes`. Each box's disk limit is a sparse ext4 image loop-mounted at `<boxes>/<box>`; it holds the clones,
-  the box's `$HOME` and its `/tmp`.
-- **Build caches.** Each box uses `/mnt/nvme/<user>/box-cache/<box>` on hosts with that disk.
-  Other hosts use `~/.cache/box-cache/<box>`. `AGENTBOX_CACHE_ROOT` changes the parent on the launcher.
+- **Where boxes live.** `scripts/agentbox`'s header says where `<boxes>` is. Each box's disk limit is a sparse ext4
+  image loop-mounted at `<boxes>/<box>`; it holds the clones, the box's `$HOME` and its `/tmp`.
+- **Build caches.** Each box has a build cache directory of its own, outside its disk image (`BOX_CACHE_ROOT` in
+  `scripts/agentbox` says where; `AGENTBOX_CACHE_ROOT` changes the parent on the launcher).
   The launcher creates and binds the directory read-write before starting the box,
   and removes it once docker confirms the box's container is gone.
-  `XDG_CACHE_HOME`, `GOCACHE`, `GOMODCACHE`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`,
-  and `PIP_CACHE_DIR` point there. Cargo's registry and git downloads use nested mounts from that directory.
-  Cargo binaries and configuration keep their usual home. Project-local `target/` directories stay in place.
-  The launcher does not set a shared `CARGO_TARGET_DIR`.
-- **Disk alerts.** The existing `disk-fill-watch` timer checks each running box's loop filesystem.
-  At 90% used, it alerts the box's session and the SRE, with the largest home directories and `/tmp`.
-  It alerts once per crossing and rearms below 85% used. Failed deliveries are retried on the next timer run.
-  Each reading includes allocated image bytes, box-cache bytes, and their total. Sparse capacity is not counted.
-  Custom `AGENTBOX_DISKS` or `AGENTBOX_CACHE_ROOT` values must also reach the watch to measure those directories.
-  `disk-fill-watch --dry-run --print-alert` prints alerts without sending them.
+  The language and package caches point there (`scripts/agentbox` lists them). Project-local `target/` directories
+  stay in place.
 - **Mounts.** A box gets `~/src`, `~/.dotfiles`, and the shared home paths in `mounts`, all at their own paths.
   Shared configuration and SSH state are writable. `/mnt/durable/<host-user>` is bound when present;
   other host paths (trees under `/mnt/nvme/<host-user>`) only through a named or inferred `--dir`. The box keeps its own home and `/tmp`.
@@ -195,7 +156,7 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   Own-host GitHub and Azure configuration is visible. App/machine defaults and existing login approvals stay unchanged.
 - **The user.** The session runs as `ubuntu` (uid 1000). To host daemons a box process is a subordinate uid,
   not yours, which is why the session bus, tmux and the metadata service reach the box through relays.
-- **Metadata service.** A relay on the box network's gateway (port 8169) reaches `169.254.169.254`. On a Google
+- **Metadata service.** A relay on the box network's gateway reaches `169.254.169.254`. On a Google
   Cloud VM (`scripts/on-google-vm`) it is `scripts/agentbox-gce-metadata-relay`, which rewrites the Host header,
   and the box gets `GCE_METADATA_HOST`, `GCE_METADATA_ROOT` and `GCE_METADATA_IP`, so gcloud and Google client
   libraries act as the VM's service account, or as the account `~/.config/agent-identity/account` names, whose

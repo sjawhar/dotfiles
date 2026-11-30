@@ -28,23 +28,16 @@ Measure whether a skill, an edit or one line changes what an agent does.
 4. **Batch the subagents.** Send all runs of all arms in one batch, in random order, so that they share the same conditions.
 5. **Give each subagent its arm:** "Follow this skill:" and the full text in its context, or no skill for the control.
 6. **Hide the arms from the scorer.** Name each output file by a random ID. Keep the ID-to-arm key away from the scorer.
-7. **Run the sandbox for a real brief.** The sandbox reaches only the model API, writes only its own directory, and finds HOME, /tmp and /run empty.
+7. **Run the sandbox for a real brief:** `~/.dotfiles/.secrets/dotfiles/skill-sandbox/run.sh`, in the private dotfiles clone. Its header says what a run can reach, and lists its options and the files a run leaves.
 8. **Do not use omp's `--tools read,grep,glob` in its place:** plugin and MCP tools, Envoy and Slack sends among them, stay callable through `write`.
-9. **Run each arm with the settings of its test** (below), in this command:
+9. **Run each arm with the settings of its test** (below): one non-interactive omp session per run, with no saved session and JSON output (`omp --help` gives the flags), under `timeout`.
 
-   ```bash
-   run=~/.dotfiles/.secrets/dotfiles/skill-sandbox/run.sh   # in the private dotfiles clone
-   $run runs/<id> [--box-skills] -- timeout <seconds> omp -p --no-session --mode json --thinking <level> --model <model> \
-     [--append-system-prompt "$(cat /path/to/arm/SKILL.md)"] "<raw task or prompt>"
-   ```
-
-   | Test | `timeout` | `--thinking` | `--box-skills` | `--append-system-prompt` |
+   | Test | Time limit (seconds) | Thinking level | The box's skill listing (`run.sh`) | Appended system prompt |
    | --- | --- | --- | --- | --- |
    | Body test, skill arm | 900 | medium | no | the arm's SKILL.md |
    | Body test, control | 900 | medium | no | none |
    | Description test | 300 | low | yes: the skill listing a real session on this box gets | none |
 
-   The transcript lands in `runs/<id>/stdout`, and the files the run wrote in `runs/<id>/home`. The script's header lists its options.
 10. **Interleave the arms.** Run sessions in parallel, with the arms interleaved, so that a change in model or load hits each arm.
 
 ## Running a description test
@@ -77,16 +70,16 @@ Pick the route by what the change changes:
 | Skill or instruction text, every change, beside any route below | Fix each step the draft gets wrong in your next matching task |
 | Skill or instruction text, to show that it changes behavior | Run the three arms of SKILL.md, "Step 3: Test it" |
 | Skill or instruction text, judged on the fleet's records | Compare the rate per 100 records of its failure type in `reflect`'s `counts.json`, before and after the change |
-| A gate or classifier that predicts Sami's decision | Re-run the stored cases with their `score.py` in the private `sjawhar/agent-eval-data`. `experiments/askgate/` and `experiments/forkgate/` take the run directory: `uv run python experiments/askgate/score.py runs/<run>`. `experiments/sami-proxy/eval/` takes two flags: `uv run python experiments/sami-proxy/eval/score.py --run-dir runs/<run> --cases experiments/sami-proxy/eval/cases.jsonl`. Report agreement with an interval, from a score that uses no LLM judge |
+| A gate or classifier that predicts Sami's decision | Re-run the stored cases with their `score.py` in the private `sjawhar/agent-eval-data` (`experiments/askgate/`, `experiments/forkgate/`, `experiments/sami-proxy/eval/`), as each `score.py`'s docstring gives its command. Report agreement with an interval, from a score that uses no LLM judge |
 | A prompt that fresh agents follow, each run scored from what its agent wrote | Use cybermonklabs/legion's runner in `packages/pi-legion/scripts/skill-scenarios/`, which compares two checkouts' versions of a skill. `rig.sh`'s header gives its commands and the number of runs |
 | A cut of a skill's text, to test whether it keeps what agents do with it | Use the runner that the README of `packages/pi-legion/scripts/skill-cuts/` gives, where that directory exists |
-| A prompt that neither runner covers | Build its runner in the repository whose prompt it tests, so that it gates that repository's pull requests. Give it `omp --mode rpc` with the production prompt, tools that record each Dispatch, Envoy and Legion call instead of making it, repeated trials, and a control run on the unchanged prompt |
+| A prompt that neither runner covers | Build its runner in the repository whose prompt it tests, so that it gates that repository's pull requests. Give it omp's RPC mode (`omp --help`) with the production prompt, tools that record each Dispatch, Envoy and Legion call instead of making it, repeated trials, and a control run on the unchanged prompt |
 
 - **Read either cybermonklabs/legion runner** with `gh api repos/cybermonklabs/legion/contents/<path>`.
 
-The readout (`skill://reflect/references/experiments.md`, which runs `experiments-readout.py`) compares sessions with a feature on against sessions with it off. It reads a past window in which the feature's committed gate was `random`. It cannot measure a feature that was `on` or `off` for every session of the window. For each outcome (the share of Sami's turns that correct the agent, the share of merged pull requests that the delivery dashboard marks as rework, spend per merged pull request) it gives the difference with a 95% interval.
+The readout (`skill://reflect/references/experiments.md`, which runs `experiments-readout.py`) compares sessions with a feature on against sessions with it off. That reference says which windows it can measure, and the script's docstring lists its outcomes.
 
 - **Find the window** with `git log -p` on `gates.json`.
 - **Report the readout's interval, never "no effect":** a week of traffic detects only large effects.
 
-- **Reproduce an archived `agent-evals` comparison** from `sjawhar/agent-eval-data`, which holds the runs, the cases and the comparison code: `uv run --project <clone> agent-evals compare --run-dir <run>`.
+- **Reproduce an archived `agent-evals` comparison** from `sjawhar/agent-eval-data`, which holds the runs, the cases and the comparison code: `uv run --project <clone> agent-evals compare`, whose `--help` gives its arguments.

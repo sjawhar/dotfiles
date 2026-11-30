@@ -2,11 +2,11 @@
 
 ## Add one
 
-- `scripts/agent-workspace new <repo> <name>` makes a workspace of `~/src/<repo>` under the machine's workspaces root; in an agent box it uses one of the box's `--dir` directories and refuses when there is none. `agent-workspace rm <repo> <name>` forgets it and deletes the directory. `--help` has the options.
-- By hand, put `<path>` where the script would: `<root>/<repo>/<name>`. Outside an agent box (the container `scripts/agentbox` runs one agent session in), `<root>` is `/mnt/nvme/<user>/worktrees` on a machine with that disk, else `~/.worktrees`. In a box, use a `worktrees` directory under one of the host directories that `AGENTBOX_DIRS` lists: the box's `$HOME`, its `/tmp` and every other path on the box's own disk die with the box.
+- `agent-workspace new` makes a workspace of a repository under the machine's workspaces root, and `agent-workspace rm` forgets it and deletes the directory. `agent-workspace --help` has the arguments.
+- By hand, put `<path>` where the script would (`agent-workspace`'s header says where). In an agent box (the container `scripts/agentbox` runs one agent session in) that is a host directory: the box's `$HOME`, its `/tmp` and every other path on the box's own disk die with the box.
 - Pass the store: without `-R` the add uses whatever store the current directory resolves to. `jj -R ~/src/<repo> workspace add <path> --name <name>`. Then check that the files are there (`ls <path>`), and that the new `<path>/.jj/repo` and `<path>/.git` pointers both point into that store.
 - Keep the default colocated add; jj then prints `Created Git worktree for the new workspace.` An add colocates only when the workspace you run it in is colocated, with a valid `.git`.
-- `.jjconfig.toml` makes the LFS filter required, so in a repository with LFS files a `--no-colocate` add, or any add that does not colocate, aborts halfway (`Failed to call the lfs filter`) and leaves a 0-byte file; `git` run in that workspace exits 128.
+- In a repository with LFS files, a `--no-colocate` add, or any add that does not colocate, aborts halfway (`Failed to call the lfs filter`) and leaves a 0-byte file; `git` run in that workspace exits 128.
 - The unblock, `--config git.filter.drivers.lfs.required=false --config fsmonitor.backend=none` on every jj command with absolute paths, exits 0 but leaves LFS files as pointer text that tools read without an error. Prefer the colocated add.
 - To see which file sets each setting: `jj config list --include-defaults -T 'source ++ "|" ++ name ++ "\n"'`.
 - Do not make a workspace only for a read-only review, and do not clone a shared checkout: the clone keeps the store as its remote and can push stray refs into it.

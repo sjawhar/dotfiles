@@ -17,10 +17,9 @@ Every agent on this machine shares one Docker daemon, its cache, and depot's rem
 
   ```bash
   export DOCKER_CONFIG=$(mktemp -d)   # later docker calls in this shell use it
-  secrets <KEY> -- sh -c 'printf %s "$<KEY>" | docker login <registry> -u x --password-stdin'
   ```
 
-  `secrets list` names the keys.
+  Then run `docker login <registry> -u x --password-stdin` under `secrets`, as `secrets --help` shows, with the registry token on its stdin, never on the command line.
 
 - On `denied` or a scope error, repeat that login with a token whose scope covers the image. If the shared credentials themselves stopped working, send the user the command and its output; do not edit the file.
 

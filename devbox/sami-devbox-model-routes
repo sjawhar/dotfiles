@@ -1,36 +1,32 @@
 #!/usr/bin/env bash
-# sami-devbox-model-routes: (sami-devbox only) declare GPT-6.1 Sol through the model gateway for
-# omp's cross-family agents, and keep the implementation roles on config.yml's Codex-then-Claude.
+# sami-devbox-model-routes: (sami-devbox only) route omp's cross-family agents and the review and oracle roles to
+# GPT-6.1 Sol through the model gateway, and keep the implementation roles on config.yml's Codex-then-Claude.
 # Run by devbox/sami-devbox-provision at step install, after install.sh's models.yml build and
 # once mise has installed yq; safe to run again (dispatch://INFRA-993).
 #
 # sami-devbox has held Sami's ChatGPT (Codex) login since 2026-11-11 00:53Z, so the implementation
 # roles run on the Codex subscription and fall to Claude on the gateway only when Codex refuses
 # (measured 00:53Z: a fresh deep subagent served by openai-codex/gpt-5.6-terra). Without that
-# login a Codex turn goes straight to Claude. The gateway's openai/ group (dispatch://INFRA-481,
-# agent-infra #1476) serves GPT-6.1 Sol to the dev-box@ ID token (team box), per token. Sami's
-# decision of 2026-11-11 (dispatch://INFRA-2212/ask/7aea7dfe-7b75-48a3-ae31-f2573aaeea2c): the
-# implementation roles use Codex then Claude, never the per-token OpenAI API; only the cross-family
-# agents stay on Sol. From 2026-11-03 20:55Z to then this script put slow and deep on gateway Sol at
-# xhigh too, and that route cost $13,112 of OpenAI on 11-06..11-08. This script:
-#   1. in omp/models.local.yml, declares GPT-6.1 Sol and its Flex tier twice on the same
-#      route: as the provider `model-gateway-openai` (OpenAI Responses at <gateway>/v1),
-#      sami-rocqperf's ids, and as `model-gateway/openai/gpt-6.1-sol[-flex]`, ids a session
-#      started before 2026-11-07 knew and omp/config.yml still names as chain keys. It removes
-#      every other `openai/` model from `model-gateway`, so nothing here reaches Terra, Astra or Luna;
-#   2. in omp/config.local.yml, points the cross-family astra, astra-api and gpt-api agents at
-#      `model-gateway-openai/openai/gpt-6.1-sol`, on the provider name the review and oracle roles
-#      resolve to (they take its Flex id, `model-gateway-openai/openai/gpt-6.1-sol-flex`).
-#      Not `model-gateway/openai/...`: that walk goes to Codex Sol, whose chain names
-#      `model-gateway-openai/openai/gpt-6.1-sol`, so one request reached the same gateway route
-#      twice. Every omp on this box started after ~/.omp/agent/models.yml declared
-#      `model-gateway-openai` (2026-11-07 01:55Z), so a live session that re-reads config.local.yml
-#      at a subagent spawn resolves the id. It removes any slow or deep role and any sami-proxy
-#      override, so those take config.yml's Codex models and their Claude fallback; leaves review and
-#      oracle to omp/config.yml; and removes the fallback chains that sent openai-codex/<id> and
-#      openai/<id> to gateway models;
+# login a Codex turn goes straight to Claude. The gateway serves GPT-6.1 Sol to the dev-box@ ID
+# token (team box), per token. Sami's decision of 2026-11-11
+# (dispatch://INFRA-2212/ask/7aea7dfe-7b75-48a3-ae31-f2573aaeea2c): the implementation roles use
+# Codex then Claude, never the per-token OpenAI API; only the cross-family agents stay on Sol. From
+# 2026-11-03 20:55Z to then this script put slow and deep on gateway Sol at xhigh too, and that
+# route cost $13,112 of OpenAI on 11-06..11-08.
+#
+# The gateway is reached only through omp's built-in provider ids (dispatch://INFRA-5923): the `openai`
+# entry of omp/models.local.yml holds the gateway's /v1 and the box's per-call token, and omp's catalog
+# rows of `openai` go there. This script:
+#   1. in omp/models.local.yml, makes sure that `openai` entry declares the gateway's two Flex tiers of
+#      GPT-6.1 Sol, `gpt-6.1-sol-flex` and `gpt-6.1-sol-flex-only`, which omp's catalog lacks, each with
+#      its own baseUrl and api so the entry's baseUrl still applies to every catalog row;
+#   2. in omp/config.local.yml, points the review and oracle roles at the Flex tier then the standard
+#      tier (`openai/gpt-6.1-sol-flex`, `openai/gpt-6.1-sol`), and the cross-family sol, astra,
+#      astra-api and gpt-api agents at `openai/gpt-6.1-sol`. These selectors live in that machine-local
+#      file, never in omp/config.yml, so a machine without the gateway never resolves them to a
+#      per-token OpenAI key. It removes any slow or deep role and any sami-proxy override, so those
+#      take config.yml's Codex models and their Claude fallback;
 #   3. rebuilds ~/.omp/agent/models.yml with scripts/omp-models-build, so a new omp reads it.
-# sami-rocqperf's overlays are not touched.
 set -euo pipefail
 
 [[ "$(hostname -s)" == sami-devbox ]] || { echo "sami-devbox-model-routes: sami-devbox only" >&2; exit 1; }
@@ -39,59 +35,41 @@ models="$DOTFILES_DIR/omp/models.local.yml"
 config="$DOTFILES_DIR/omp/config.local.yml"
 for f in "$models" "$config"; do [[ -f "$f" ]] || { echo "sami-devbox-model-routes: no $f" >&2; exit 1; }; done
 
-url="$(yq -r '.providers["model-gateway"].baseUrl // ""' "$models")"
-[[ -n "$url" ]] || { echo "sami-devbox-model-routes: no model-gateway baseUrl in $models" >&2; exit 1; }
-key="$(yq -r '.providers["model-gateway"].apiKey // ""' "$models")"
-[[ "$key" == '!'* ]] || { echo "sami-devbox-model-routes: model-gateway's apiKey in $models is not a !command" >&2; exit 1; }
+url="$(yq -r '.providers.openai.baseUrl // ""' "$models")"
+[[ -n "$url" ]] || { echo "sami-devbox-model-routes: no openai baseUrl in $models" >&2; exit 1; }
+key="$(yq -r '.providers.openai.apiKey // ""' "$models")"
+[[ "$key" == '!'* ]] || { echo "sami-devbox-model-routes: openai's apiKey in $models is not a !command" >&2; exit 1; }
 
 SOL=openai/gpt-6.1-sol
-# @review and @oracle lead on the Flex tier (omp/config.yml, 2026-11-04), so this box must
-# declare it as well, or those chains fall through to the standard ids below it.
 FLEX=openai/gpt-6.1-sol-flex
-ROUTE="model-gateway-openai/$SOL"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cp -p "$models" "$tmp/models.yml"
 cp -p "$config" "$tmp/config.yml"
 
-ID="$SOL" FLEXID="$FLEX" URL="$url/v1" KEY="$key" yq -i '
-    .providers["model-gateway"].models |= map(select((.id | test("^openai/") | not)
-        or .id == strenv(ID) or .id == strenv(FLEXID))) |
-    (select([.providers["model-gateway"].models[] | select(.id == strenv(ID))] | length == 0)
-        | .providers["model-gateway"].models) += [{
-            "id": strenv(ID), "name": strenv(ID), "api": "openai-responses", "baseUrl": strenv(URL),
-            "reasoning": true, "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]},
-            "input": ["text", "image"], "contextWindow": 1050000, "maxTokens": 128000}] |
-    (select([.providers["model-gateway"].models[] | select(.id == strenv(FLEXID))] | length == 0)
-        | .providers["model-gateway"].models) += [{
-            "id": strenv(FLEXID), "name": strenv(FLEXID), "api": "openai-responses", "baseUrl": strenv(URL),
-            "reasoning": true, "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]},
-            "input": ["text", "image"], "contextWindow": 1050000, "maxTokens": 128000}] |
-    (select(.providers["model-gateway-openai"] == null) | .providers["model-gateway-openai"]) = {
-        "baseUrl": strenv(URL), "apiKey": strenv(KEY), "api": "openai-responses",
-        "models": [{
-            "id": strenv(ID), "name": "gpt-6.1-sol", "reasoning": true, "input": ["text", "image"],
-            "contextWindow": 1050000, "maxTokens": 128000,
-            "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
-            "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]}},
-        {
-            "id": strenv(FLEXID), "name": "gpt-6.1-sol-flex", "reasoning": true, "input": ["text", "image"],
-            "contextWindow": 1050000, "maxTokens": 128000,
-            "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
-            "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]}}]}
-' "$tmp/models.yml"
+# Each Flex model is added only when the entry lacks it; a declared one is left as it is. `cost` is the
+# standard rate on purpose (omp/models.local.yml says why).
+for id in gpt-6.1-sol-flex gpt-6.1-sol-flex-only; do
+    ID="$id" URL="$url" yq -i '
+        (select([.providers.openai.models[]? | select(.id == strenv(ID))] | length == 0)
+            | .providers.openai.models) += [{
+                "id": strenv(ID), "name": strenv(ID), "api": "openai-responses", "baseUrl": strenv(URL),
+                "reasoning": true, "input": ["text", "image"], "contextWindow": 1050000, "maxTokens": 128000,
+                "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
+                "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]}}]
+    ' "$tmp/models.yml"
+done
 
-ROUTE="$ROUTE" yq -i '
+SOL="$SOL" FLEX="$FLEX" yq -i '
     del(.modelRoles.slow) | del(.modelRoles.deep) |
-    del(.modelRoles.review) | del(.modelRoles.oracle) |
     del(.task.agentModelOverrides["sami-proxy"]) |
-    .task.agentModelOverrides.astra = strenv(ROUTE) + ":xhigh" |
-    .task.agentModelOverrides["astra-api"] = strenv(ROUTE) + ":xhigh" |
-    .task.agentModelOverrides["gpt-api"] = strenv(ROUTE) + ":xhigh" |
-    .retry.fallbackChains |= ((. // {}) | with_entries(select(
-        ((.key | test("^openai(-codex)?/")) and (.value | length > 0) and
-         ([.value[] | select(test("^model-gateway/openai/") | not)] | length == 0)) | not)))
+    .modelRoles.review = [strenv(FLEX) + ":xhigh", strenv(SOL) + ":xhigh"] |
+    .modelRoles.oracle = [strenv(FLEX) + ":high", strenv(SOL) + ":high"] |
+    .task.agentModelOverrides.sol = strenv(SOL) + ":xhigh" |
+    .task.agentModelOverrides.astra = strenv(SOL) + ":xhigh" |
+    .task.agentModelOverrides["astra-api"] = strenv(SOL) + ":xhigh" |
+    .task.agentModelOverrides["gpt-api"] = strenv(SOL) + ":xhigh"
 ' "$tmp/config.yml"
 
 # Install by mv, keeping each file's mode; only a changed file moves.
@@ -101,5 +79,5 @@ cmp -s "$tmp/config.yml" "$config" || mv "$tmp/config.yml" "$config"
 "$DOTFILES_DIR/scripts/omp-models-build"
 
 out="${OMP_AGENT_DIR:-$HOME/.omp/agent}/models.yml"
-echo "sami-devbox-model-routes: model-gateway-openai: $(yq -r '[.providers["model-gateway-openai"].models[].id] | join(" ")' "$out"); model-gateway openai/: $(yq -r '[.providers["model-gateway"].models[].id | select(test("^openai/"))] | join(" ")' "$out") at $url/v1"
-yq -r '"slow=" + (.modelRoles.slow // "config.yml") + " deep=" + (.modelRoles.deep // "config.yml") + " astra=" + .task.agentModelOverrides.astra + " sami-proxy=" + (.task.agentModelOverrides["sami-proxy"] // "config.yml")' "$config"
+echo "sami-devbox-model-routes: openai: $(yq -r '[.providers.openai.models[].id] | join(" ")' "$out") at $url"
+yq -r '"review=" + (.modelRoles.review | join(",")) + " oracle=" + (.modelRoles.oracle | join(",")) + " sol=" + .task.agentModelOverrides.sol + " astra=" + .task.agentModelOverrides.astra + " slow=" + (.modelRoles.slow // "config.yml") + " deep=" + (.modelRoles.deep // "config.yml") + " sami-proxy=" + (.task.agentModelOverrides["sami-proxy"] // "config.yml")' "$config"

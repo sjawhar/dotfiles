@@ -30,7 +30,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 
 ## Tests and lint
 
-- Python, installers included, from the repository root: `PYTHONPATH=. uvx pytest scripts/tests shims/tests` (some tests import `scripts.tests`). One file: `uvx pytest scripts/tests/test_ensure_link.py`. CI runs only part of `scripts/tests` and none of `shims/tests`, and no CI result holds a merge.
+- Python, installers included, from the repository root: `PYTHONPATH=. uvx pytest scripts/tests shims/tests` (some tests import `scripts.tests`). One file: `uvx pytest scripts/tests/test_ensure_link.py`. `.github/workflows/` says what CI runs and whether a result holds a merge.
 - Lint with the pinned `shellcheck <file>` and `basedpyright <file>`.
 
 ## Environment Facts
@@ -39,7 +39,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 - Envoy tools exist only in Sami's own sessions: do not tell anyone else to use them.
 - On the devbox the Dispatch token in a session's `envoy.json` is the shared token deployed for agent sessions, not Sami's personal credential: a session may read it there. Never commit it.
 - systemd user lingering must stay enabled (`loginctl enable-linger <user>`): without it the user's services die with the last login session. Cleanup of "lingering processes" is unrelated; do not disable linger.
-- To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost:12802` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box, or in an agent box, reach his laptop's `localhost`.
+- To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box, or in an agent box, reach his laptop's `localhost`.
 - A dev box reaches the laptop's YubiKey through forward's pcsc channel (`forward doctor` shows it). On the laptop, polkit refuses PC/SC to SSH-session processes and permits systemd `--user` ones: test with `systemd-run --user`, never a raw SSH shell.
 
 ## Commit signing and identity

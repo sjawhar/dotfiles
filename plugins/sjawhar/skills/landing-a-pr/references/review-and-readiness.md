@@ -50,7 +50,7 @@ gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<node
 - GitHub rejects APPROVE and REQUEST_CHANGES from a shared App identity on its own PR. Post a COMMENT review or issue comment with the head-bound verdict first, in the verdict-line format `pr-gate` parses. When the base branch requires an approving review, explain the COMMENT state in that comment: a COMMENT never changes `reviewDecision`, so that rule still needs an approval from another identity (`repo-merge-rules.md`).
 - A REST reply can create an empty COMMENTED review; check its reply link before you call it malformed.
 - A malformed verdict can hold a real defect: act on it, but do not cite it, and ask the reviewer to fix the form, with a link to the original. A valid approval in the wrong format needs one new comment in the format `pr-gate` parses, then a gate rerun. `pr-gate` reads the sha from the verdict line, not the first hex string.
-- A rejection stands until a positive verdict supersedes it; APPROVE, MERGE and LGTM are positive for all. The oracle's `Verdict: DOES NOT BLOCK at <sha>` only retracts its own BLOCKS at that sha. No verdict closes an open finding without its disposition.
+- A rejection stands until a positive verdict supersedes it, as `pr-gate`'s source decides. No verdict closes an open finding without its disposition.
 
 ## Public text
 

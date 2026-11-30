@@ -216,14 +216,13 @@ step_secrets() {
     fi
     remote 'ls -l ~/.config/sops/age/keys.txt ~/.config/legion/envoy.json ~/.ssh/jj-signing ~/.dotfiles/secrets.env ~/.dotfiles/omp/models.local.yml && du -sh ~/.dotfiles/.secrets'
     # This machine's copy of sami-rocqperf's overlay names that machine's credential, so rewrite
-    # the gateway providers to mint this box's own identity token per call: dev-sjawhar@ is a
+    # the gateway entries to mint this box's own identity token per call: dev-sjawhar@ is a
     # gateway account of team `box` with no pins (agent-infra model-gateway/vm/ossv_box_accounts.py),
     # so a Google VM needs no key and no impersonation (dispatch://INFRA-993/comment/be112388).
-    # The built-in `anthropic` provider is left alone on purpose: this machine does hold a direct
-    # Anthropic login (verified 2026-11-03), and every Claude chain ends on `anthropic/...`, so
-    # giving it the gateway's baseUrl would send the whole chain through the gateway and leave a
-    # down gateway with no Claude at all (omp/models.yml). installers/omp.sh merges the overlay at
-    # step tools; yq is not here before that.
+    # Those entries are omp's built-in `anthropic`, `openai` and `google`, each at the gateway's
+    # address (dispatch://INFRA-5923): this box's direct Anthropic login fails since 2026-11-24, and
+    # every Claude chain here reaches Claude through the gateway. installers/omp.sh merges the
+    # overlay at step tools; yq is not here before that.
     remote 'set -e
         f=~/.dotfiles/omp/models.local.yml
         sed -i -E "s|^( +)(apiKey: \"!cat /run/user/[0-9]+/ossv-box/gateway-(key\|token)\"\|apiKeyFile: /run/user/[0-9]+/ossv-box/gateway-key)\$|\1apiKey: \"!/home/sami/.dotfiles/scripts/gateway-token\"|" "$f"

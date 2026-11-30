@@ -13,6 +13,7 @@ Results:
   FAILED EVENT_ID_OR_DASH: WHY  (exit 4)
   UNCONFIRMED EVENT_ID_OR_DASH  (exit 5)
   REFUSED: WHY                  (exit 3)
+  a usage error, on stderr      (exit 2)
 
 Only SENT counts as sent.
 """

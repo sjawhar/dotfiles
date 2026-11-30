@@ -12,7 +12,7 @@ Read the current queue decision record first. Nothing here creates holds, merge 
 
 ## Answers and owner identity
 
-- Read a Dispatch answer from its ask and replies, not a GitHub substitute: `dispatch read --ref <the ask's Dispatch URI>`. If the answer was on GitHub, read that thread.
+- Read a Dispatch answer from its ask and replies, not a GitHub substitute: `dispatch read` on the ask's Dispatch URI. If the answer was on GitHub, read that thread.
 - Find the originating owner from the linked PR and current role record. If it has not acted, relay the pending decision once, with source and exact scope. Owners ask their own questions.
 - Find a recipient from the PR's `Omp-Session:` commit trailer and the ownership record, never a remembered prefix: `gh api --paginate repos/O/R/pulls/N/commits --jq '.[].commit.message'`.
 
@@ -27,7 +27,7 @@ Read the current queue decision record first. Nothing here creates holds, merge 
 
 ## Shared-store safeguards for every rewrite
 
-- Before you recommend a rewrite in a shared store, check that the owner follows `using-jj`'s "Protect the shared store" and its `references/shared-store-details.md`: it checks descendants, bookmarks and workspace ownership, gets the agreement of each owner whose commits the rewrite moves, mutates only change IDs it names, and repairs a mistake forward. You never clean up their revisions.
+- Before you recommend a rewrite in a shared store, check that the owner follows `using-jj`'s "Protect the shared store" and its `references/shared-store-details.md`. You never clean up their revisions.
 - Tip-only selection can drop a required unmerged parent; replaying a squash-merged parent is the opposite mistake. Preserve a required unmerged parent, or select the owned unmerged range explicitly, from the actual graph.
 
 ## Native GitHub Stacks

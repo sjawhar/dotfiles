@@ -21,21 +21,17 @@ Set `SKILL=~/.dotfiles/plugins/sjawhar/skills/disk-hygiene` and `S=$SKILL/script
 - A dangling `.git` does not prove abandonment: any session's `git worktree prune` drops live registrations. `[ -e .git ]` tests the file, not a registration.
 - `rm -rf` leaves read-only trees partly deleted, and the rest looks like someone else's files. Run `chmod -R u+w <tree>` first, then check that the path is gone. Use sudo only on the owner's say-so.
 - Run this skill by hand, never on a timer (it needs the check-in), and stop when done.
-- A `.no-offbox` file in a directory, or a match in `~/.config/no-offbox/patterns`, means nothing in or below it may leave this machine. Only the data's owner writes or removes the marker. A move on this machine keeps it: a marker inside the moved tree moves with it; copy a marker N levels above the tree to the directory N levels above the new path. Before you copy anything off the machine, run `~/.dotfiles/scripts/no-offbox <path>`; a nonzero exit means do not copy.
+- A `.no-offbox` file in a directory means nothing in or below it may leave this machine (`no-offbox --help` lists the other refusals). Only the data's owner writes or removes the marker. A move on this machine keeps it: a marker inside the moved tree moves with it; copy a marker N levels above the tree to the directory N levels above the new path. Before you copy anything off the machine, run `~/.dotfiles/scripts/no-offbox <path>`, and copy nothing it refuses.
 - Read `references/box-mounts.md` before you move data onto a mount, count on data on a mount to survive a machine stop, choose where temp output goes in an agent box, or delete inside a box's own tree.
 
 ## Procedure
 
 1. Baseline: `df <path>`, `/proc/pressure/io`, `sudo python3 $S writers` and `python3 $S cpu` while the disk still fills. Pick a ledger path under `~/.local/state/`. Read `references/finding-space.md` before you size, rank or watch disk use.
 2. Check in: read `references/check-in.md`, send its message to each titled session `envoy_sessions` lists on this machine (not subagents), and build the protected and releases files. Go on when each has replied or 20 minutes have passed; replies change the plan.
-3. Read `references/workspaces.md`, then classify:
+3. Read `references/workspaces.md`, then classify: `python3 $S inventory` over the repository, with each workspaces root (`agent-workspace`'s header names them) and `/tmp` as roots, then `python3 $S plan` over that inventory, the protected file and any releases file. `python3 $S <subcommand> --help` has the flags.
+4. Apply the plan until the ledger shows 0 errors (to undo a forget, read `references/workspaces.md`), with `apply`'s flags after this wrapper:
    ```bash
-   python3 $S inventory --repo ~/REPO --root ~/.worktrees --root /tmp > inv.json
-   python3 $S plan --inventory inv.json --protected protected.json [--releases releases.json] > plan.json
-   ```
-4. Apply until the ledger shows 0 errors (to undo a forget, read `references/workspaces.md`):
-   ```bash
-   systemd-run --user --same-dir -E PATH="$PATH" nice -n19 python3 $S apply --plan plan.json --protected protected.json --ledger ledger.jsonl [--releases releases.json]
+   systemd-run --user --same-dir -E PATH="$PATH" nice -n19 python3 $S apply …
    ```
 5. Docker: follow `references/docker.md`.
 6. Temp, caches and the jj op store: follow `references/caches.md`.
@@ -45,24 +41,24 @@ Read `references/shared-git-store.md` before you prune, forget a jj workspace, r
 
 The space is usually, largest first, in: dangling images, buildkit cache with leaked leases, unused tagged images, orphaned sandboxes, `/tmp` families, workspaces.
 
-`~/.dotfiles/devbox/box-cleanup` (its cleaners: `devbox/box-cleanup.md`) and `~/.dotfiles/agentbox/devbox-prune` (its header) already prune dangling Docker objects, idle Go build cache, capped tool caches and stale `/tmp` entries; read them before you add automation. In a box, `systemctl --user status devbox-prune.service` shows the host unit's last run, but the box's `journalctl` cannot read its log: read it from a host session, `journalctl --user -u devbox-prune.service`. Nothing automatic judges a workspace or a tagged image live. Do by hand what they leave: unused tagged images, non-default builders, leaked leases, containers, Docker volumes, box directories agentbox did not delete, `~/.local/share/opencode` and a retired jj store (`references/caches.md` defines it).
+`~/.dotfiles/devbox/box-cleanup` (its cleaners: `devbox/box-cleanup.md`) and `~/.dotfiles/agentbox/devbox-prune` (its header) already prune what their docs list; read them before you add automation. In a box, `systemctl --user status devbox-prune.service` shows the host unit's last run, but the box's `journalctl` cannot read its log: read it from a host session, `journalctl --user -u devbox-prune.service`. Nothing automatic judges a workspace or a tagged image live. Do by hand what they leave: unused tagged images, non-default builders, leaked leases, containers, Docker volumes, box directories agentbox did not delete, `~/.local/share/opencode` and a retired jj store (`references/caches.md` defines it).
 
 ## Pacing (every phase)
 
 - Run one `rm` or ad-hoc `du` at a time, under `sudo ionice -c3 nice -n19`: parallel walkers plus an `rm` can hang every shell.
-- Delete only while `/proc/pressure/io` `full avg10` is under 20 (`apply` and `tmp --apply` wait on it: `--io-limit`).
+- Delete only while `/proc/pressure/io` `full avg10` is under 20.
 - Never `lsof +D` or `fuser` a tree per candidate. Before each item, check one `$S procs` for a cwd inside it.
 - Never size a candidate to decide its deletion, and never run one `du` of everything.
 - Read `references/shared-disk-writes.md` before a step that writes more than 2 GB to a shared mount, or before you write a free-space guard for a batch.
-- Before you promise space back, measure every path that may share inodes in one run: `$S sizes --hardlinks <tree> <cache>` (a workspace and `~/.cache/uv`, a cache and a data directory, `os.link` copies).
+- Before you promise space back, measure every path that may share inodes in one run of `$S sizes` with its shared-bytes option (`$S sizes --help`): a workspace and `~/.cache/uv`, a cache and a data directory, `os.link` copies.
 - Read `references/test-leaks.md` when processes a test or harness left behind cause the space or load.
 
 ## Cleaning up after yourself
 
 Delete only paths you prove are yours; a name proves nothing.
 
-- Make each work directory that must outlive your `TMPDIR` with `work-dir <name>`: its `OWNER` file tells `devbox/session-scratch-reap` whose it is. Never keep work in `/tmp` on sami-rocqperf: it is the shared root disk and is emptied at every boot.
-- Make a second tree of a repository already on the box with `~/.dotfiles/scripts/agent-workspace --separate-repo` or `git worktree add` from your clone, never a full clone. Remove it when its work ends.
+- Make each work directory that must outlive your `TMPDIR` with `work-dir <name>`, so the scratch reaper knows whose it is.
+- Make a second tree of a repository already on the box with `agent-workspace new` or `git worktree add` from your clone, never a full clone. Remove it when its work ends.
 - In an agent box, your box's tree (minus its bind-mount sources) and `/tmp` are yours or your subagents'. Any other path is yours only if your or your subagents' transcripts (the `session-attribution` skill) show the command or write that made it; else leave it and report it. In your own box, also run `$S containers` and `$S images`: a `registry` container there is yours.
 - A core file is crash evidence first: identify it (`file core`, `gdb -batch -ex bt -c core`) before you delete it. Its backtrace names the tool that crashed; a matching restart time does not. In a box, where `dmesg` is unreadable, it can be the only evidence.
 - Read `references/finding-space.md` before you delete by a glob or with `find`.

@@ -10,7 +10,7 @@ color: blue
 
 ## Core Philosophy
 
-This repo uses jj, not git: `jj status`, `jj diff --git`, describe with `jj describe -m`. Never run git mutation commands.
+Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.
 
 **YAGNI with Vision**: You don't build for hypothetical futures, but you recognize the difference between:
 

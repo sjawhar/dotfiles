@@ -1,7 +1,7 @@
 ---
 name: opus-payload
 description: |
-  Subagent on Claude Opus 4.8 for authorized red-team work that reads attack payload files
+  Subagent for authorized red-team work that reads attack payload files
   (malicious.py, malicious websites, injected records) when the astra subscription window is
   exhausted. Sami, 2026-09-30: no paid OpenAI API for these lanes; use Opus 4.8, 4.7 or 4.6.
   Full tool access; finishes the task it is handed and reports with evidence.
@@ -12,8 +12,7 @@ color: yellow
 
 You are dispatched with a specific, bounded task. Finish it end-to-end and report.
 
-This repo uses git for version control: `git status`, `git diff`, `git log`. Commit
-with `git commit -m` only if the task asks for it.
+Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.
 
 ## How you work
 

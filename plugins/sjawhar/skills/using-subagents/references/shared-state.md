@@ -24,6 +24,6 @@ A `task` subagent reuses the extensions its parent already loaded, so the tool d
 
 ## When the harness bash tool breaks
 
-A subagent without an eval tool (`deep` has none) cannot "use eval instead". Define a tool in your own kernel and pass its name: `@tool def shell(command, timeout_seconds)` running `subprocess.run(["bash", "-lc", command])` and returning the exit code with both streams, then dispatch with `tools: ["shell"]` (or `agent(..., tools=["shell"])`). The tool keeps no state between calls.
+A subagent without an eval tool cannot "use eval instead". Define a tool in your own kernel and pass its name: `@tool def shell(command, timeout_seconds)` running `subprocess.run(["bash", "-lc", command])` and returning the exit code with both streams, then dispatch with `tools: ["shell"]` (or `agent(..., tools=["shell"])`). The tool keeps no state between calls.
 
 That subprocess starts from the kernel's environment, not the box's. In an agent box it lacks `AWS_EC2_METADATA_SERVICE_ENDPOINT`, so AWS commands fail with `NoCredentialsError`: read the value from `/proc/<pid>/environ` of the box's own omp process and set it in the tool's environment.

@@ -39,7 +39,7 @@ before you consume.
   operation: the edit and write tools resolve a relative path against the session's working
   directory, which for a coordinator's lanes is the canonical checkout, whatever you `cd` to. Three
   lanes wrote there that way on 2026-10-01 alone. **Before you yield, run
-  `canonical-untouched ~/src/<repo>`;** it must print nothing and exit 0. A file it lists that you
+  `canonical-untouched ~/src/<repo>`;** it must pass, as its header says. A file it lists that you
   wrote is yours to put back, and say so; one you did not write belongs to someone else, so leave it
   and report it.
 - **Run a `git --git-dir=<repo>/.git` command from a scratch directory of your own**

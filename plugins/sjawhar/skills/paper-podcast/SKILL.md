@@ -10,7 +10,7 @@ Turn papers into a faithful, critical, long-form two-host MP3.
 - You read, ground, extract and write. Scripts only fetch, search and render: a script that summarizes a paper invents numbers.
 - `out/ground-truth.json` is the real product. The user also quizzes themselves from it with a voice AI, so record every claim, number and limitation the script speaks, each claim with its `source`. The audio states no claim that is not in it.
 - Deliver locally. Do not write to the user's Google Drive or any cloud account; upload only when the user asks, and ask where first.
-- Set `SKILL` to the absolute path of this skill's directory, given when the skill loaded; a relative path breaks when the session's directory differs. Output goes to `./out` by default. Each script in `$SKILL/scripts/` takes `--help`.
+- Set `SKILL` to the absolute path of this skill's directory, given when the skill loaded; a relative path breaks when the session's directory differs. Each script in `$SKILL/scripts/` takes `--help`.
 
 ## Phase 0: resolve the source
 
@@ -20,13 +20,9 @@ Turn papers into a faithful, critical, long-form two-host MP3.
 
 ## Phase 1: fetch candidates
 
-```bash
-uv run "$SKILL/scripts/fetch_papers.py" --out ./out --since 7 --max 40 --query '<feed query>'
-# or --ids 2501.00001,2501.00002, or --pdf-list papers.txt
-```
+Run `$SKILL/scripts/fetch_papers.py` with `uv run` on the feed's query, IDs or PDF list, as its docstring says; the docstring also says what it writes where.
 
-- It writes `out/manifest.json`, `out/pdfs/<id>.pdf` and full text in `out/text/<id>.txt`.
-- Pass the feed's Since as `--since` and its Max as `--max`, as given. With no Max, keep the default `--max 40`: fetch wide, because Phase 2 curates.
+- Pass the feed's Since and Max as given. With no Max, keep the script's default: fetch wide, because Phase 2 curates.
 - Match abstracts, not only titles: widen every `ti:` term to `(ti:TERM OR abs:TERM)`, also in a user's query. AND a term other fields also use with one only this field uses: `... AND (abs:ANCHOR ...)`.
 
 ## Phase 2: the user picks the lineup
@@ -69,14 +65,8 @@ Write `out/ground-truth.json` in this shape, one object per paper. Keep the keys
 
 This phase is required for every kept paper, before Phase 5: Alex's challenges come from `grounding`.
 
-1. `uv run "$SKILL/scripts/alphaxiv.py" --ids <ids> --similar 6`. Similar papers show baselines and competing work; comments hold replications and critiques. For papers only days old, comments are usually empty and the AI overview can 404: rely on similar papers.
-2. For each baseline the paper claims to beat, and each prior, competing or follow-up work it compares against, fetch its reception and its own numbers:
-   ```bash
-   uv run "$SKILL/scripts/litground.py" --ids <baseline ids>       # citations, influential citations, TLDRs
-   uv run "$SKILL/scripts/litground.py" --reception <baseline id>  # when its --ids record has no tldr, or influential_citations is null or 0
-   uv run "$SKILL/scripts/arxiv_search.py" --ids <baseline ids>    # abstracts, exact numbers
-   ```
-   `litground.py`'s docstring covers why it reads the older works, its API key and its fallback.
+1. Run `$SKILL/scripts/alphaxiv.py` on the kept ids (its docstring gives the command). Similar papers show baselines and competing work; comments hold replications and critiques. For papers only days old, comments are usually empty and the AI overview can 404: rely on similar papers.
+2. For each baseline the paper claims to beat, and each prior, competing or follow-up work it compares against, fetch its reception and its own numbers, each script as its docstring says: `litground.py` for citations, influential citations and TLDRs, and its reception lookup when that record has no TLDR or no influential citations; `arxiv_search.py` for abstracts and exact numbers. `litground.py`'s docstring covers why it reads the older works, its API key and its fallback.
 3. Dispatch `scout` subagents in parallel, one per paper, for replications, critiques and competing results steps 1-2 missed. `scout` is omp's bundled read-only agent: call the `task` tool with `agent: "scout"`.
 4. Record in `grounding` whether each related work corroborates, contests or contextualizes the framing. Look for a weakened or compute-capped baseline, a favorable metric, or a competitor with similar results.
 
@@ -85,7 +75,7 @@ This phase is required for every kept paper, before Phase 5: Alex's challenges c
 
 ## Phase 5: write the script
 
-Write `out/script.txt`: one `Speaker: text` turn per line, exactly two labels matching `--voices` (default `Alex`, `Jordan`).
+Write `out/script.txt`: one `Speaker: text` turn per line, exactly two labels: the hosts `Alex` and `Jordan` below, or the labels of the feed's Voices.
 
 - Length: roughly 1,200-1,800 spoken words (8-12 minutes) per paper, about 7,000-9,000 for five papers, at about 150 spoken words a minute. Count words per paper before render: under 1,200 means a part below is missing.
 - Alex is a calm, precise skeptic who tests claims against `grounding` and asks for the real delta ("Y's own paper reports Z under setting W, so the gap is narrower"). Jordan explains each mechanism and setup, and gives results mostly in qualitative terms. Not two co-equal experts: the listener needs one host who asks and one who explains.
@@ -96,11 +86,7 @@ Write `out/script.txt`: one `Speaker: text` turn per line, exactly two labels ma
 
 ## Phase 6: render
 
-```bash
-PYTHONUNBUFFERED=1 uv run "$SKILL/scripts/tts.py" --script ./out/script.txt --out ./out/episode.mp3 --voices "Alex=Kore,Jordan=Puck"
-```
-
-`tts.py`'s docstring covers auth and billing. A long episode takes several minutes: run it in the background, keep working, and check its progress in the `chunk i/n` line it prints per TTS call (`PYTHONUNBUFFERED=1` makes each line appear when printed, not at the end).
+Render `out/script.txt` to `out/episode.mp3` with `$SKILL/scripts/tts.py`, passing the feed's Voices when it has them, as its docstring says, under `PYTHONUNBUFFERED=1`, which makes each line appear when printed, not at the end. `tts.py`'s docstring covers auth and billing. A long episode takes several minutes: run it in the background, keep working, and check its progress in the line it prints per TTS call.
 
 ## Phase 7: deliver locally
 

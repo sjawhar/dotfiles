@@ -25,4 +25,4 @@ With no Actor for the site, call a general tool directly: `apify--web-fetch` for
 
 The `apify` MCP server supplies these tools; its config above gets `APIFY_TOKEN` from `secrets`.
 
-In omp (oh-my-pi, the agent harness; its sessions have `xd://` tool devices), write JSON arguments to `xd://mcp__apify_<tool>`. To get `<tool>`, remove an `apify--` prefix and change dashes to underscores: `search-actors` is `xd://mcp__apify_search_actors`, and `apify--web-fetch` is `xd://mcp__apify_web_fetch`. Read that path first for the argument schema.
+In omp (oh-my-pi, the agent harness; its sessions have `xd://` tool devices), write JSON arguments to the tool's `xd://mcp__apify_…` path, which the session's list of MCP tool routes names. Read that path first for the argument schema.

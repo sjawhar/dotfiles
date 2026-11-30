@@ -11,10 +11,13 @@ a Tailscale sidecar managed in `~/agent-c/default/meta/infra` (see
 
 The project has two stacks, one per place it is applied from:
 
-| Stack | Applied from | Machines | `envoy:natsUrl` |
-|---|---|---|---|
-| `prod` | the devbox | the devbox (local socket) | `nats://envoy-nats:4222`, over the host's Tailscale |
-| `laptop` | the laptop | the laptop (local socket) | `nats://nats.internal.trajectorylabs.com:4222`, through the laptop's route into the VPC (`laptop/trajectory-route@.service`), so it works on either tailnet |
+| Stack | Applied from |
+|---|---|
+| `prod` | the devbox |
+| `laptop` | the laptop |
+
+Each stack's machines and `envoy:natsUrl` are in its `Pulumi.<stack>.yaml`, and
+`index.ts` says why the two URLs differ.
 
 Each stack's machine with no `sshHost` uses the Docker socket of the machine
 running Pulumi, so apply a stack only from its own machine.
@@ -29,7 +32,6 @@ GitHub/Slack webhook
                                                   envoy-listener ──────┘
                                                   ▼
                                            local OpenCode sessions
-                                           on 127.0.0.1:9020
 ```
 
 Agent-to-agent messages, GitHub events, and Slack events all flow through the
@@ -77,9 +79,8 @@ Legion's `envoy-infra` plugin (`packages/envoy/infra` in sjawhar/legion; its
 README documents the inputs). The plugin creates the host's image pull, its
 `envoy-listener` container and the opt-in watchdog as children of that
 listener. `adopt` in `index.ts` names the root-level resources this program
-created before it used the plugin (`listener-<name>`, `envoy-image-<name>`,
-`watchdog-<name>`), so each listener takes over their state instead of
-recreating them.
+created before it used the plugin, so each listener takes over their state
+instead of recreating them.
 
 `Pulumi.yaml`'s `packages.envoy-infra` pins the plugin to one of Legion's
 releases: its version, and the release URL Pulumi downloads it from.
@@ -138,9 +139,9 @@ oryx's `agent` account holds no Trajectory AWS profile or sign-in (HOME-216), so
 ## Secrets
 
 Pulumi encrypts secrets in `Pulumi.prod.yaml` using a passphrase it reads from
-`PULUMI_CONFIG_PASSPHRASE`. The passphrase is an agent-tier key in secretsd on
-the devbox and the laptop, so run every Pulumi command through
-`secrets PULUMI_CONFIG_PASSPHRASE -- pulumi …`; it needs no YubiKey touch.
+`PULUMI_CONFIG_PASSPHRASE`. The passphrase is in secretsd (`secrets.env`
+holds it), so run every Pulumi command through
+`secrets PULUMI_CONFIG_PASSPHRASE -- pulumi …`.
 
 | Config key | Purpose |
 |---|---|
@@ -155,12 +156,7 @@ pulumi config set --secret envoy:githubWebhookSecret "<value>" --stack prod
 
 ## Stack Configuration
 
-| Key | Description |
-|---|---|
-| `envoy:registry` | Container image registry (e.g. `ghcr.io/sjawhar/legion`) |
-| `envoy:imageTag` | Envoy image tag to deploy |
-| `envoy:natsUrl` | The NATS URL each of the stack's listeners dials |
-| `envoy:machines` | Array of machine definitions |
+`index.ts` reads each stack key, and `Pulumi.<stack>.yaml` sets it.
 
 ### Machine fields
 
@@ -203,16 +199,14 @@ The container and the image are children of the machine's
 ## Watchdog (opt-in)
 
 With `ENVOY_DEPLOY_WATCHDOG=1`, `index.ts` gives each machine that has an
-`sshHost` a `command-<name>` provider and the listener's `watchdog` input, which
+`sshHost` the listener's `watchdog` input, which
 installs a systemd timer on the host that re-creates the `envoy-listener`
 container if it's removed. Container `restart: unless-stopped` already covers
 process crashes; the watchdog only matters if something explicitly removes the
 container.
 
-The plugin installs it over SSH as root at the bare address of `sshHost` (its
-user is dropped), with the keys of the SSH agent at `SSH_AUTH_SOCK` on the
-deploy machine, which isn't always available in the deploy environment; the
-plugin's README ("The watchdog") has the details. Turning it on creates a
+The plugin installs it over SSH as root (`index.ts` says with which address and
+keys); the plugin's README ("The watchdog") has the details. Turning it on creates a
 `command` provider and a watchdog resource for each remote host:
 
 ```bash
@@ -227,9 +221,3 @@ pulumi up --stack prod             # Deploy
 pulumi refresh --stack prod        # Reconcile state with reality
 pulumi destroy --stack prod        # Tear down listeners (does not touch Fargate)
 ```
-
-## TypeScript notes
-
-`tsconfig.json` uses `module: commonjs` and `moduleResolution: node` because
-Pulumi uses ts-node, not Bun. `ignoreDeprecations: "6.0"` suppresses a
-TypeScript 5.x deprecation warning that's required for ts-node compatibility.

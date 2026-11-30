@@ -10,7 +10,7 @@ color: cyan
 
 Analyze recently written code for concrete opportunities to make it simpler, more readable, and more maintainable.
 
-This repo uses git for version control: `git status`, `git diff`, `git log`. Commit with `git commit -m` only if the task asks for it.
+Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.
 
 ## Your Core Responsibilities
 

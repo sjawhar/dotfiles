@@ -47,7 +47,7 @@ TODAYS_TEXT = (
     "[source.private]\n"
     'path = "{dotfiles}/.secrets"\n'
 )
-ENCRYPTED_VALUE = "HA_MCP_URL=ENC[AES256_GCM,data:AAAA,iv:AAAA,tag:AAAA,type:str]\n"
+ENCRYPTED_VALUE = "EXAMPLE_KEY=ENC[AES256_GCM,data:AAAA,iv:AAAA,tag:AAAA,type:str]\n"
 
 # The pinned release (what `mise where` names) and a newer one, which latest names.
 PINNED_SECRETS = "9.9.8"
