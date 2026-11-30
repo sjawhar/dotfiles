@@ -165,6 +165,7 @@ LIVE_SUB = "sami-said"  # the subscription's name on its socket
 LIVE_FRAME_MAX = 64 << 20  # a larger frame from the server is a fault, not an event
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455's handshake constant
 DISPATCH_MARGIN = timedelta(minutes=10)
+ISSUES_LIMIT = 250  # the largest limit of GET /api/v2/issues, as production's GET /api/v2 names it (2026-11-30)
 TYPED_BEFORE = timedelta(minutes=30)  # rule 9: how long before a message an agent's send-keys call can be
 TYPED_AFTER = timedelta(seconds=30)  # ... and after it, for clock and write skew
 OWN_TYPED_AFTER = timedelta(seconds=1)  # a session's own call: history.db stores whole seconds, and no forward is that fast
@@ -993,16 +994,34 @@ def api_get(cfg: DispatchConfig, path: str, query: dict | None = None):
         return json.loads(resp.read())
 
 
+def api_list(cfg: DispatchConfig, path: str, query: dict, limit: int) -> list[dict]:
+    """Every row of the Dispatch list at PATH: pages of LIMIT rows from offset 0, read until the rows held reach the
+    newest page's `total` or a page is shorter than LIMIT. A row can move from one page to the next while they are
+    read, so a row is kept once, by its `key`. An answer that is not a page of `items` and `total` fails the read."""
+    rows: dict[str, dict] = {}
+    offset = 0
+    while True:
+        page = api_get(cfg, path, {**query, "limit": limit, "offset": offset})
+        items = page.get("items") if isinstance(page, dict) else None
+        if not isinstance(items, list) or not isinstance(page.get("total"), int):
+            raise RuntimeError(f"GET {path} (offset {offset}) answered no list page of items and total")
+        for row in items:
+            rows.setdefault(row["key"], row)
+        offset += len(items)
+        if len(items) < limit or len(rows) >= page["total"]:
+            return list(rows.values())
+
+
 def message_author(cfg: DispatchConfig, mid: str | None, sid: str) -> str | None:
     """Who wrote a Dispatch message: for a turn whose message.created event is before the scanned
     stretch of the log (a delivery replayed hours later, after a resume)."""
     if not mid:
         return None
     try:
-        found = api_get(cfg, f"/api/v1/messages/{urllib.parse.quote(mid)}", {"session": sid})
+        found = api_get(cfg, f"/api/v2/messages/{urllib.parse.quote(mid)}", {"session": sid})
     except (OSError, urllib.error.URLError, ValueError):
         return None
-    author = ((found.get("message") or {}).get("author") or {}).get("id") if isinstance(found, dict) else None
+    author = (found.get("author") or {}).get("id") if isinstance(found, dict) else None
     return str(author) if author else None
 
 
@@ -1250,13 +1269,14 @@ def stream_events(cfg: DispatchConfig, after: int, head: int | None = None):
 
 
 def recent_event(cfg: DispatchConfig, now: datetime) -> dict | None:
-    """An event near the head of the log: the newest event of the most recently updated issue."""
+    """An event near the head of the log: the newest event of the most recently updated issue. The issues list is
+    sorted by status and rank, not by time, so that issue is found over every page of it."""
     for lookback in (timedelta(hours=2), timedelta(days=3), timedelta(days=60)):
-        found = api_get(cfg, "/api/v1/issues", {"updated_since": iso(now - lookback)})
-        issues = found.get("issues", []) if isinstance(found, dict) else found
+        issues = api_list(cfg, "/api/v2/issues", {"updated_from": iso(now - lookback)}, ISSUES_LIMIT)
         if issues:
             newest = max(issues, key=lambda i: i.get("updated_at") or "")
-            events = api_get(cfg, f"/api/v1/issues/{urllib.parse.quote(newest['key'])}/events", {"order": "desc", "limit": 1})
+            found = api_get(cfg, f"/api/v2/issues/{urllib.parse.quote(newest['key'])}/events", {"sort": "-seq", "limit": 1})
+            events = found.get("items") if isinstance(found, dict) else None
             if events:
                 return events[0]
     return None

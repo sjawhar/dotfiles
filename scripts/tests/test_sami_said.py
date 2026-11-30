@@ -5,8 +5,11 @@ into the user role. Fixtures are an omp agent directory shaped as omp writes it:
 entries with a top-level ISO timestamp), the terminal's prompt history (history.db, the `history`
 table omp creates), a subagent file below a session, and a shake log. Entry shapes are copied from
 real sessions of 2026-10-27/28; ids and texts are invented. --dispatch runs against a local fake of
-Dispatch's routes: /api/v1/issues, /api/v1/issues/<key>/events and the event feed on the GET
-/ws/live socket, served by a small WebSocket server of the fake's own.
+Dispatch's routes: GET /api/v2/issues (three pages, by limit and offset), /api/v2/issues/<key>/events,
+/api/v2/messages/<id> and the event feed on the GET /ws/live socket, served by a small WebSocket
+server of the fake's own. The fake runs dispatch_v2_routes.check on each /api/v2 call, records it,
+and answers what production refuses as production does: an undeclared query key with 400
+QUERY_KEY_UNKNOWN (dispatch_v2/query-key-unknown.json), a route it does not serve with 404.
 """
 
 from __future__ import annotations
@@ -19,13 +22,20 @@ import os
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dispatch_v2_routes  # noqa: E402 - found through the path above
 
 SCRIPT = Path(__file__).parents[1] / "sami-said"
 UTC = timezone.utc
@@ -534,10 +544,100 @@ class KeptBetweenRuns(unittest.TestCase):
 
 
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# The default and the largest `limit` of each list route the fake serves, as production's GET /api/v2 names them
+# (2026-11-30).
+BOUNDS = {"/api/v2/issues": (50, 250), "/api/v2/issues/{key}/events": (200, 200)}
+# Each route the fake serves: its handler, and the query keys it serves. A key the route declares and the fake does
+# not serve is refused, so the fake never answers a filter it ignored.
+SERVED = {
+    "/api/v2/issues": ("serve_issues", {"updated_from", "limit", "offset"}),
+    "/api/v2/issues/{key}/events": ("serve_events", {"sort", "limit", "offset"}),
+    "/api/v2/messages/{id}": ("serve_message", {"session"}),
+}
+NEWEST = "LINUX-1157"  # the most recently updated issue: its newest event is the head of the log
+DECOY = "LINUX-2000"  # the most recently updated issue on the first page of the issues list
+
+
+@dataclass
+class Call:
+    """One request of the fake's /api routes: its path and query, the route template of routes.json that serves it
+    (None where none does), and the status the fake answered."""
+
+    path: str
+    query: dict[str, str]
+    route: str | None
+    status: int
+    method: str = "GET"
+
+    @property
+    def signature(self) -> tuple:
+        return self.method, self.route, frozenset(self.query)
+
+
+class Refused(Exception):
+    """An error answer of the fake: its status and its body, in production's shape (code and error)."""
+
+    def __init__(self, status: int, body: dict):
+        super().__init__(body["error"])
+        self.status, self.body = status, body
+
+
+def key_unknown(route: dict, key: str) -> dict:
+    """Production's answer to a query key that ROUTE does not declare (dispatch_v2/query-key-unknown.json)."""
+    return {"code": "QUERY_KEY_UNKNOWN",
+            "error": f'this route does not declare the query key "{key}"; it declares {", ".join(route["query"])}',
+            "key": key, "declared": route["query"]}
+
+
+def page(route: str, rows: list, query: dict) -> dict:
+    """One page of ROWS at the query's limit and offset, in production's envelope. A limit above the route's largest
+    is refused."""
+    default, largest = BOUNDS[route]
+    try:
+        limit, offset = int(query.get("limit", default)), int(query.get("offset", 0))
+    except ValueError as e:
+        raise Refused(400, {"code": "QUERY_INVALID", "error": f"fake: limit and offset are integers ({e})"}) from e
+    if not 1 <= limit <= largest or offset < 0:
+        raise Refused(400, {"code": "QUERY_INVALID",
+                            "error": f"fake: limit {limit} is outside 1 to {largest}, or offset {offset} is below 0"})
+    return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
+
+
+def params_of(route: str, path: str) -> dict[str, str]:
+    return {t[1:-1]: urllib.parse.unquote(s) for t, s in zip(route.split("/"), path.split("/"), strict=True)
+            if t.startswith("{")}
+
+
+def when(value: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as e:
+        raise Refused(400, {"code": "QUERY_INVALID", "error": f"fake: {value!r} is not a time"}) from e
+
+
+def issue_rows(now: datetime) -> list[dict]:
+    """The issues list as v2 sorts it, by status and rank and not by time: three pages at the route's largest limit,
+    NEWEST on the last of them and DECOY the newest of the first. Every row was updated in the last hour, so each
+    lookback of sami-said finds them all. A row holds what sami-said reads (dispatch_v2/sami-said.json)."""
+    largest = BOUNDS["/api/v2/issues"][1]
+    rows = [{"key": f"LINUX-{2000 + n}", "updated_at": stamp(now - timedelta(minutes=50, seconds=n))}
+            for n in range(2 * largest + 20)]
+    rows.insert(2 * largest + 10, {"key": NEWEST, "updated_at": stamp(now - timedelta(minutes=1))})
+    return rows
+
+
+def message_item(mid: str, t: datetime, author: str, body: str) -> dict:
+    """GET /api/v2/messages/<id> as production answers it: the message's fields at the top level
+    (chief-dashboard/tests/data/dispatch_v2/message.json)."""
+    return {"id": mid, "issue_key": None, "author": {"kind": "user", "id": author}, "body": body,
+            "created_at": stamp(t), "replies": []}
 
 
 class FakeDispatch(http.server.BaseHTTPRequestHandler):
     events: list[dict] = []
+    issues: list[dict] = []  # GET /api/v2/issues, in the list's order
+    messages: dict[str, tuple[str, dict]] = {}  # GET /api/v2/messages/<id>: the session it was sent to, and the item
+    calls: list[Call] = []  # every request of the /api routes
     seen: list[str] = []
     subscribes: list[dict] = []  # every frame a live socket read first, a subscribe
     pongs: list[bytes] = []  # every pong's payload
@@ -562,14 +662,61 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
         self.seen.append(self.headers.get("Authorization", ""))
-        if url.path == "/api/v1/issues":
-            self.reply([] if self.mode == "no-head" else [{"key": "LINUX-1157", "updated_at": "2026-10-28T02:59:00Z"}])
-        elif url.path == "/api/v1/issues/LINUX-1157/events":
-            self.reply([max(self.events, key=lambda e: e["id"])])
-        elif url.path == "/ws/live" and self.mode != "missing":
-            self.upgrade()
-        else:
-            self.send_error(404)
+        if url.path == "/ws/live":
+            if self.mode == "missing":
+                self.send_error(404)
+            else:
+                self.upgrade()
+            return
+        query = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
+        route = None
+        try:
+            route = self.route_of(url.path, query)
+            name, served = SERVED.get(route, (None, set()))
+            if name is None:
+                raise Refused(404, {"code": "NOT_FOUND", "error": f"fake: it serves no GET {route}"})
+            if extra := sorted(set(query) - served):
+                raise Refused(400, {"code": "QUERY_KEY_UNKNOWN", "error": f"fake: it does not serve the query key "
+                                                                          f"{', '.join(extra)} of GET {route}"})
+            status, body = 200, getattr(self, name)(params_of(route, url.path), query)
+        except Refused as r:
+            status, body = r.status, r.body
+        self.calls.append(Call(url.path, query, route, status))
+        self.reply(body, status)
+
+    def route_of(self, path: str, query: dict) -> str:
+        """The route template of routes.json that serves this call (dispatch_v2_routes.check). Where check refuses the
+        call, production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
+        try:
+            return dispatch_v2_routes.check("GET", self.path)["path"]
+        except AssertionError as e:
+            try:
+                route = dispatch_v2_routes.check("GET", path)
+            except AssertionError:
+                raise Refused(404, {"code": "NOT_FOUND", "error": str(e)}) from e
+            raise Refused(400, key_unknown(route, min(set(query) - set(route["query"])))) from e
+
+    def serve_issues(self, params: dict, query: dict) -> dict:
+        start = when(query["updated_from"]) if "updated_from" in query else None
+        found = [] if self.mode == "no-head" else [i for i in self.issues
+                                                   if start is None or when(i["updated_at"]) >= start]
+        return page("/api/v2/issues", found, query)
+
+    def serve_events(self, params: dict, query: dict) -> dict:
+        order = query.get("sort", "seq")
+        if order not in ("seq", "-seq"):
+            raise Refused(400, {"code": "QUERY_INVALID",
+                                "error": f"fake: it sorts events by seq or -seq, not {order!r}"})
+        found = sorted((e for e in self.events if e["issue_key"] == params["key"]), key=lambda e: e["seq"],
+                       reverse=order == "-seq")
+        return page("/api/v2/issues/{key}/events", found, query)
+
+    def serve_message(self, params: dict, query: dict) -> dict:
+        session, item = self.messages.get(params["id"], (None, None))
+        if item is None or query.get("session") != session:
+            raise Refused(404, {"code": "NOT_FOUND",
+                                "error": f"fake: no message {params['id']} sent to session {query.get('session')}"})
+        return item
 
     def upgrade(self):
         key = self.headers.get("Sec-WebSocket-Key", "")
@@ -669,9 +816,9 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
                         self.send_frame({"type": "heartbeat"})
         self.drain()
 
-    def reply(self, body):
+    def reply(self, body, status: int = 200):
         data = json.dumps(body).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -688,6 +835,7 @@ def start_dispatch(base: Path) -> tuple[http.server.ThreadingHTTPServer, dict]:
     older = [event(i, at(-300 + i), "artifact.version", {"name": "spec.md"}) for i in range(1, 200)]
     FakeDispatch.mode = None
     FakeDispatch.seen, FakeDispatch.subscribes, FakeDispatch.pongs, FakeDispatch.faults = [], [], [], []
+    FakeDispatch.issues, FakeDispatch.messages, FakeDispatch.calls = issue_rows(datetime.now(UTC)), {}, []
     FakeDispatch.events = older + [
         event(300, at(-65), "comment.created", {"id": "c-early", "body": "before the window"}),
         event(301, at(5), "message.created", {"id": "407cb29c-fcc3-406e-8fd8-ecc6d9076ba4", "body": "I'm getting super excited.",
@@ -723,6 +871,13 @@ DISPATCH_ROWS = [
     ("DISPATCH message", "/rename gateway"),
     ("DISPATCH approval", "Ship it"),
 ]
+INVENTORY = [r for r in dispatch_v2_routes.calls() if r["program"] == "sami-said"]
+RECORDED: dict[str, list[Call]] = {}  # the calls of each scenario of DispatchFeedFaults, for its inventory test
+
+
+def signature(row: dict) -> tuple:
+    """A row of calls.json as a recorded call's signature: its method, its route template, its query keys."""
+    return row["method"], row["path"], frozenset(row["query"])
 
 
 class DispatchOption(unittest.TestCase):
@@ -772,11 +927,9 @@ class DispatchOption(unittest.TestCase):
         self.assertIn(b"mid-message", FakeDispatch.pongs)  # a ping between two frames of one message
 
 
-class DispatchFeedFaults(unittest.TestCase):
-    """The event feed as it can fail, first seen on the SSE log it replaced on 2026-10-28 15:55Z,
-    when a --dispatch run printed no Dispatch rows and exited 0: a subscription that goes without
-    an event or ends partway is resumed from its last event, and one that never delivers fails the
-    run loudly, as does a Dispatch that refuses the socket or the subscription."""
+class DispatchRun(unittest.TestCase):
+    """--dispatch runs over one Store against one fake Dispatch, each with the events, the messages and the live
+    socket's mode that the fake serves for that run."""
 
     @classmethod
     def setUpClass(cls):
@@ -792,13 +945,16 @@ class DispatchFeedFaults(unittest.TestCase):
         cls.server.shutdown()
         cls.tmp.cleanup()
 
-    def run_with(self, mode: str | None, events: list[dict] | None = None) -> tuple[subprocess.CompletedProcess, list[dict]]:
-        FakeDispatch.mode, FakeDispatch.subscribes, kept = mode, [], FakeDispatch.events
+    def run_with(self, mode: str | None, events: list[dict] | None = None,
+                 messages: dict[str, tuple[str, dict]] | None = None) -> tuple[subprocess.CompletedProcess, list[dict]]:
+        kept = FakeDispatch.events
+        FakeDispatch.mode, FakeDispatch.subscribes, FakeDispatch.calls = mode, [], []
         FakeDispatch.events = events or kept
+        FakeDispatch.messages = messages or {}
         try:
             done = run(self.root, "--json", "--dispatch", env=self.env)
         finally:
-            FakeDispatch.events = kept
+            FakeDispatch.events, FakeDispatch.messages = kept, {}
         return done, [json.loads(line) for line in done.stdout.splitlines()]
 
     def dispatch_rows(self, found: list[dict]) -> list[tuple[str, str]]:
@@ -807,6 +963,13 @@ class DispatchFeedFaults(unittest.TestCase):
     def resumes(self) -> list[str]:
         """The `since` of every subscribe, in order: the read's first, then each resume."""
         return [s["resume"]["since"] for s in FakeDispatch.subscribes]
+
+
+class DispatchFeedFaults(DispatchRun):
+    """The event feed as it can fail, first seen on the SSE log it replaced on 2026-10-28 15:55Z,
+    when a --dispatch run printed no Dispatch rows and exited 0: a subscription that goes without
+    an event or ends partway is resumed from its last event, and one that never delivers fails the
+    run loudly, as does a Dispatch that refuses the socket or the subscription."""
 
     def test_a_subscription_silent_partway_is_resumed(self):
         done, found = self.run_with("pause")
@@ -887,6 +1050,104 @@ class DispatchFeedFaults(unittest.TestCase):
         self.assertEqual(self.dispatch_rows(found), [])
         self.assertIn("Dispatch refused the events subscription on its live socket: INVALID_FRAME", done.stderr)
         self.assertTrue(done.stderr.rstrip().endswith("exit status 1"), done.stderr)
+
+
+SAMI_MESSAGE = "407cb29c-fcc3-406e-8fd8-ecc6d9076ba4"  # the Store's dispatch-turn that Sami wrote
+OTHER_MESSAGE = "99999999-0000-4000-8000-000000000000"  # the Store's dispatch-turn that someone else wrote
+DECOY_EVENT = 150  # an event of DECOY, older than the head
+
+
+class DispatchCalls(DispatchRun):
+    """The REST calls of --dispatch, each a call of production's /api/v2 (dispatch://INFRA-4077, route map rows SS1 to
+    SS3): the issues list, read whole for its most recently updated issue; that issue's newest event, where the feed's
+    read aims; and the author of a message whose message.created event the read did not reach."""
+
+    def decoy_events(self) -> list[dict]:
+        """The fake's events, with DECOY_EVENT an event of DECOY."""
+        return [dict(e, issue_key=DECOY) if e["id"] == DECOY_EVENT else e for e in FakeDispatch.events]
+
+    def read_anchor(self) -> tuple[subprocess.CompletedProcess, list[dict]]:
+        """A read whose issues list has NEWEST on its last page and, on its first, DECOY with an older event."""
+        done, found = self.run_with(None, self.decoy_events())
+        RECORDED["the anchor"] = FakeDispatch.calls
+        return done, found
+
+    def read_message_authors(self) -> tuple[subprocess.CompletedProcess, list[dict]]:
+        """A read whose feed holds neither message.created event of the Store's two dispatch-turns, so sami-said asks
+        Dispatch who wrote each message."""
+        events = [e for e in FakeDispatch.events if e["id"] not in (301, 302)]
+        messages = {SAMI_MESSAGE: (LEAD, message_item(SAMI_MESSAGE, at(5), "sami@theorem.dev",
+                                                      "I'm getting super excited.")),
+                    OTHER_MESSAGE: (LEAD, message_item(OTHER_MESSAGE, at(6), "tewaro@theorem.dev",
+                                                       "Someone else's Dispatch message."))}
+        done, found = self.run_with(None, events, messages)
+        RECORDED["the message author"] = FakeDispatch.calls
+        return done, found
+
+    def test_the_anchor_is_the_newest_issue_over_every_page(self):
+        # v2 sorts the issues list by status and rank, not by time. A read of the first page alone takes DECOY for
+        # the most recently updated issue and aims at DECOY_EVENT, so its first subscribe resumes from 0.
+        done, found = self.read_anchor()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        limit = BOUNDS["/api/v2/issues"][1]
+        keys = [i["key"] for i in FakeDispatch.issues]
+        # Three pages at that limit, NEWEST on the last of them and DECOY on the first.
+        self.assertEqual(((len(keys) - 1) // limit, keys.index(NEWEST) // limit, keys.index(DECOY) // limit), (2, 2, 0))
+        pages = [c for c in RECORDED["the anchor"] if c.route == "/api/v2/issues"]
+        # Every page, at the route's largest limit (plan decision 2), in the first lookback.
+        self.assertEqual([(c.query.get("limit"), c.query.get("offset"), c.status) for c in pages],
+                         [(str(limit), str(n * limit), 200) for n in range(3)])
+        events = [(c.path, c.query, c.status) for c in RECORDED["the anchor"]
+                  if c.route == "/api/v2/issues/{key}/events"]
+        self.assertEqual(events, [(f"/api/v2/issues/{NEWEST}/events", {"sort": "-seq", "limit": "1"}, 200)])
+        self.assertEqual(self.resumes(), [str(310 - 200)])  # NEWEST's newest event less sami-said's replay tail
+        self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
+
+    def test_message_author_reads_the_top_level_author(self):
+        done, found = self.read_message_authors()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        asked = sorted((c.path, c.query, c.status) for c in RECORDED["the message author"]
+                       if c.route == "/api/v2/messages/{id}")
+        self.assertEqual(asked, [(f"/api/v2/messages/{SAMI_MESSAGE}", {"session": LEAD}, 200),
+                                 (f"/api/v2/messages/{OTHER_MESSAGE}", {"session": LEAD}, 200)])
+        self.assertNotIn("did not name the author", done.stderr)
+        turns = [(r["text"], r["author"]) for r in found if r["source"] == "dispatch-turn"]
+        self.assertEqual(turns, [("I'm getting super excited.", "sami@theorem.dev")])  # the other author's is left out
+
+    def test_every_sami_said_call_was_recorded(self):
+        """Each sami-said row of calls.json was called and served in a read of this class, matched by its method, the
+        route template that check names and its exact set of query keys, and no call of those reads is outside the
+        rows. A read whose test did not run (a run with -k) is made here first, so a run that called nothing cannot
+        pass."""
+        self.assertTrue(INVENTORY, f"{dispatch_v2_routes.CALLS} holds no sami-said row")
+        for name, read in (("the anchor", self.read_anchor), ("the message author", self.read_message_authors)):
+            if name not in RECORDED:
+                read()
+        made = [c for calls in RECORDED.values() for c in calls]
+        served = {c.signature for c in made if c.status == 200}
+        self.assertEqual([r["id"] for r in INVENTORY if signature(r) not in served], [])
+        rows = {signature(r) for r in INVENTORY}
+        self.assertEqual([c for c in made if c.signature not in rows], [])
+
+    def test_the_fake_answers_what_production_refuses_as_production_does(self):
+        """The fake's own control: a query key its route does not declare gets production's 400 answer, and a path
+        production does not serve gets 404."""
+        def get(path: str) -> tuple[int, dict]:
+            req = urllib.request.Request(f"http://127.0.0.1:{self.server.server_port}{path}",
+                                         headers={"Authorization": "Bearer test-token"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        FakeDispatch.calls = []  # a list of this test's own, not the last read's
+        production = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
+        self.assertEqual(get("/api/v2/issues?updated_since=2026-11-30T00:00:00Z"), (400, production))
+        status, body = get(f"/api/v2/issues/{NEWEST}/events?order=desc&limit=1")
+        self.assertEqual((status, body["code"], body["key"]), (400, "QUERY_KEY_UNKNOWN", "order"))
+        self.assertEqual(get(f"/api/v2/issues/{NEWEST}/artifacts/spec-md/text")[0], 404)
+        self.assertEqual([(c.route, c.status) for c in FakeDispatch.calls], [(None, 400), (None, 400), (None, 404)])
 
 
 if __name__ == "__main__":
