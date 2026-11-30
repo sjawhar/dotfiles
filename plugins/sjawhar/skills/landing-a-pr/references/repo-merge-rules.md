@@ -1,10 +1,19 @@
 # Repository merge rules
 
-Read before you change an enabled auto-merge, merge in a repository named below, or merge a PR that adds or changes a database migration.
+Read before you change an enabled auto-merge, merge in `trajectory-labs-pbc/agent-c`, `cybermonklabs/legion`, `theorem-labs/*` or a repo another person maintains, when GitHub refuses an admin action or an approval, for a PR on a Legion branch (`legion/<KEY>`), and for a PR that adds or changes a database migration.
+
+## Before enabling auto-merge
+
+- Before you enable auto-merge, tell every session that can push to the branch, including a subagent that handed you the PR, to stop pushing, amending or editing the body.
+
 
 ## Changing an enabled auto-merge
 
-To change the sha or message auto-merge uses, disable it (`gh pr merge <N> --disable-auto`), enable it again, and check that `enabledAt` (`gh pr view <N> --json autoMergeRequest`) changed: a second `--auto` exits 0 and changes nothing. A refused `--match-head-commit` means someone else pushed; settle who owns the branch before you retry.
+Only the owning session changes the sha or message used by auto-merge for a PR that a session opened outside a daemon workflow. Disable it (`gh pr merge <N> --disable-auto`), dequeue if queued, then freshly confirm both states with the query in "Reviewed-head auto-merge" in SKILL.md. Enable it again only when the current head qualifies under that block. Check that `enabledAt` (`gh pr view <N> --json autoMergeRequest`) changed: a second `--auto` exits 0 and changes nothing. A refused `--match-head-commit` means someone else pushed: disable auto-merge at once, dequeue if queued, then rerun that query, require null `autoMergeRequest`, false `isInMergeQueue` and no query error, and settle who owns the branch before retrying. Daemon-owned PRs follow their role's procedure.
+
+## A PR on a Legion branch
+
+Legion, the daemon that runs Dispatch issues labelled `legion` through phase sessions, merges the PRs it produces (branch `legion/<KEY>`): its merger session merges the head it read. The session that asked Legion for the issue watches and does not merge.
 
 ## Whether your token can merge here
 
@@ -33,6 +42,9 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 - Legion merges the work it produces.
 - GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
+- Read and meet GitHub's effective review rules for the PR. Read its review decision and the commits its reviews name. Fetch the target branch's `CODEOWNERS` from GitHub for the changed paths. Do not infer that there are no code owners from a missing or stale local file.
+- When the rules do not require `legion-verdict`, require at least one approval at this head from a login other than the author's, and meet any higher required count. When they require `legion-verdict`, require its success at this head and any separately required approvals there. For required code-owner approvals, match the approvers to `CODEOWNERS` for the changed paths and confirm their approvals name this exact head. Neither `reviewDecision: APPROVED` nor approval from a GitHub App reviewer proves that the required code owners approved this head.
+- If the effective review rules, review decision, reviews, a review's commit ID or applicable `CODEOWNERS` cannot be read from GitHub, do not enable auto-merge or merge by hand. For a PR a session opened outside Legion's daemon, its owner or publishing delegate disables any existing auto-merge request, dequeues if queued, then freshly confirms null `autoMergeRequest`, false `isInMergeQueue` and no query error with the query in "Reviewed-head auto-merge". Daemon-owned PRs follow their role's procedure. Report each item you could not read as `UNKNOWN`. Report a required approval that GitHub shows is absent at this head as waiting for that review.
 - A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer: ask the PR's issue's Legion reviewer or a running Legion reviewer on cybermonklabs/legion, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
 - Nothing on a dev box posts as the Legion review App.
 
@@ -51,7 +63,7 @@ Their own required checks and reviews.
 
 ## Database migrations
 
-Merge a PR that adds or changes a database migration by hand (`gh pr merge <N> --squash --match-head-commit <sha>`), not with auto-merge, until the repo has a merge-time migration check: two auto-merged migration PRs can leave main with two migration heads.
+Merge a PR that adds or changes a database migration by hand (`gh pr merge <N> --squash --match-head-commit <sha>`), not with auto-merge, until the repo has a merge-time migration check: two auto-merged migration PRs can leave main with two migration heads. A merge queue whose merge group runs the migration check is such a check.
 
 1. Check that main has one migration head and the PR builds on it, then merge at once.
 2. If main's head moved, merge main into the branch, run `alembic merge heads`, push, and merge by hand when green.

@@ -1,5 +1,10 @@
 # Shared-store safety
 
+## Shared history
+
+All workspaces of a repository share one commit store and one operation log, so an undo or a rewrite you run changes what every other session sees. A read-like command's snapshot changes that history too. A repository is shared when `jj workspace list` prints more than one workspace, or when another session works in your checkout (`jj-agent-status` lists them).
+
+
 ## Before a rewrite
 
 1. Run this as its own command and read the IDs it prints:

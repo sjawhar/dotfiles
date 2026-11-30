@@ -17,10 +17,16 @@ Read before you resolve a conflict, integrate a base, change a stack, or push af
 4. Find the intended merge base from the graph, not by a blind pick in a criss-cross. Read `jj diff --git --from <merge-base> --to <head>` with concrete revisions, merge-resolution content included; a patch-id list misses that content.
 5. Record what each side gave, what you kept, and the delta. Run the affected behavior at the new head, including earlier fixes a diff selector no longer picks.
 6. Check that the old head is still an ancestor: `jj log -r '<published-head> & ::<candidate-head>'`; empty means lost. Read `jj git push --dry-run --bookmark <name>` in its own call, and stop on sideways, backwards or deletion.
-7. Push only that bookmark, and run `jj new` in the same `&&` chain. Check that `jj log -r '<name>@origin'` names the intended commit.
-8. Request a verdict at the new sha over the real delta and all open findings. Ancestry permits a delta review; it does not certify behavior.
+7. Before every push to an open PR that a session opened outside a daemon workflow, as its owner or publishing delegate, disable auto-merge in that push's turn, dequeue if queued, then freshly confirm the expected head, auto-merge off and no queue entry, as "Reviewed-head auto-merge" in SKILL.md says. Failed or unread state stops the push. Daemon-owned PRs follow their role's procedure.
+8. Push only that bookmark, and run `jj new` in the same `&&` chain. Check that `jj log -r '<name>@origin'` names the intended commit.
+9. Request a verdict at the new sha over the real delta and all open findings. Ancestry permits a delta review; it does not certify behavior. Do not enable auto-merge on the new head before its own qualifying review.
 
 Chain dependent mutations with `&&`. Run the check that decides whether you may push in its own tool call, and read its output before the push; do not gate a push on a paged pipeline's status.
+
+## After every push
+
+A push ends readiness. Rerun the step 4 proof at the new head for each surface that reaches a file changed since the last proved head (`jj diff --name-only --from <proved-head> --to <new-head>`), merge resolutions and base interactions included, update `## Verification`, and rerun the proof of each earlier fix the new diff no longer touches. Rerun it also when a base merge or a change to a deployed surface can change its result; never on a schedule.
+
 
 ## Verdicts and comparisons
 
