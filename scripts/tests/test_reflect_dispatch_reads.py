@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""The reflect skill's extract-dispatch-human.py reads Dispatch's /api/v2 (dispatch://INFRA-4077, route map rows E1 to
+E4): every project, every issue of each project, and every event of each issue updated at or after --since, each list
+read whole.
+
+Technique: load the script as a module by path, as test_reflect_dispatch_settings.py does, and run its main() with a
+fake urllib.request.urlopen. The fake answers in the shapes of production's answers (chief-dashboard/tests/data/
+dispatch_v2: lists.json for the projects and issues lists, events-bet-3.json for an issue's events), one page at a
+time: it honours limit, offset and after, and refuses a limit above the route's largest. It runs
+dispatch_v2_routes.check on each call, so a call production does not serve gets 404 and an undeclared query key gets
+production's 400 QUERY_KEY_UNKNOWN, and it records each call. The projects fill two pages at the script's limit, one
+project's issues two pages and one issue's events two pages, so a script that reads one page of a list reads too
+little. main() reads an environment that names the fake and nothing else, so the caller's DISPATCH_URL and token are
+never read."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import email.message
+import importlib.util
+import io
+import itertools
+import json
+import os
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dispatch_v2_routes  # noqa: E402 - found through the path above
+
+DOTFILES = Path(__file__).resolve().parents[2]
+SCRIPT = DOTFILES / "plugins" / "sjawhar" / "skills" / "reflect" / "scripts" / "extract-dispatch-human.py"
+SHAPES = DOTFILES / "chief-dashboard" / "tests" / "data" / "dispatch_v2"
+
+spec = importlib.util.spec_from_file_location("extract_dispatch_human_reads", SCRIPT)
+assert spec is not None and spec.loader is not None
+reflect = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(reflect)
+
+PROGRAM = "extract-dispatch-human"
+SERVER = "https://dispatch.test"
+TOKEN = "dsp_test_token"
+SINCE = "2026-11-20T00:00:00Z"
+SAMI = {"kind": "user", "id": "sami@theorem.dev"}
+OTHER = {"kind": "user", "id": "tewaro@theorem.dev"}
+PROJECTS, ISSUES, EVENTS = "/api/v2/projects", "/api/v2/issues", "/api/v2/issues/{key}/events"
+# The default and the largest `limit` of each list route, as production's GET /api/v2 names them (2026-11-30).
+BOUNDS = {PROJECTS: (50, 200), ISSUES: (50, 250), EVENTS: (200, 200)}
+# Each route the fake serves, with the query keys it serves. A key the route declares and the fake does not serve is
+# refused, so the fake never answers a filter it ignored.
+SERVED = {PROJECTS: {"limit", "offset"}, ISSUES: {"project", "limit", "offset"}, EVENTS: {"after", "limit"}}
+
+LISTS = json.loads((SHAPES / "lists.json").read_text())
+EVENT = json.loads((SHAPES / "events-bet-3.json").read_text())["items"][0]  # a session's child.status event
+BUSY = "AHXV6"  # a project of lists.json, on the first page of projects, whose issues fill two pages
+LAST = "ZLAST"  # the project alone on the second page of projects
+_ids = itertools.count(1)
+
+
+def project_rows() -> list[dict]:
+    """Two pages at the largest limit: the projects lists.json holds, filler, and LAST alone on the second page."""
+    rows = copy.deepcopy(LISTS["projects"]["items"])
+    rows += [{"key": f"FILL{n}", "name": f"Filler project {n}"} for n in range(BOUNDS[PROJECTS][1] - len(rows))]
+    return rows + [{"key": LAST, "name": "The project on the second page"}]
+
+
+def issue(key: str, updated_at: str) -> dict:
+    return {**copy.deepcopy(LISTS["issues"]["items"][0]), "key": key, "updated_at": updated_at}
+
+
+# BUSY's issues fill a page and part of the next; one updated since SINCE is on each page. LAST has one issue.
+UPDATED = {3: "2026-11-25T12:00:00.123456Z", 255: "2026-11-27T01:02:03.4Z"}
+ISSUE_ROWS = {
+    BUSY: [issue(f"{BUSY}-{n}", UPDATED.get(n, "2026-11-01T00:00:00.5Z")) for n in range(1, 261)],
+    LAST: [issue(f"{LAST}-1", "2026-11-26T00:00:00Z")],
+}
+
+
+def event(key: str, seq: int, created_at: str, kind: str = "child.status", actor: dict | None = None,
+          payload: dict | None = None) -> dict:
+    return {**copy.deepcopy(EVENT), "id": next(_ids), "issue_key": key, "project": key.rsplit("-", 1)[0], "seq": seq,
+            "type": kind, "actor": actor or copy.deepcopy(EVENT["actor"]), "created_at": created_at,
+            "payload": payload if payload is not None else copy.deepcopy(EVENT["payload"])}
+
+
+# The events the script keeps, in created_at order, and the events of Sami's issues it leaves out.
+KEPT = [
+    event(f"{BUSY}-3", 50, "2026-11-21T10:00:00.5Z", "ask.answered", SAMI,
+          {"question": "Where does state live?", "answer": {"selected": ["Postgres", "git"], "text": "both"}}),
+    event(f"{BUSY}-3", 210, "2026-11-22T09:00:00Z", "comment.created", SAMI,
+          {"body": "Why is this on the second page?", "ask_question": "Is every page read?"}),
+    event(f"{BUSY}-255", 199, "2026-11-23T08:00:00Z", "message.created", SAMI, {"body": "An issue of 200 events."}),
+    event(f"{LAST}-1", 2, "2026-11-24T07:00:00Z", "comment.edited", SAMI,
+          {"body": "On the second page of projects.", "anchor": {"quote": "a quoted line"}}),
+]
+LEFT_OUT = [
+    event(f"{BUSY}-3", 10, "2026-11-10T00:00:00Z", "comment.created", SAMI, {"body": "before --since"}),
+    event(f"{BUSY}-3", 100, "2026-11-21T00:00:00Z", "comment.created", OTHER, {"body": "not Sami's"}),
+    event(f"{BUSY}-3", 120, "2026-11-21T01:00:00Z", "artifact.approved", SAMI, {"reason": "not a type it keeps"}),
+]
+# How many events each issue updated since SINCE has: BUSY-3 two pages, BUSY-255 exactly one full page, LAST-1 three.
+EVENT_COUNTS = {f"{BUSY}-3": 230, f"{BUSY}-255": 200, f"{LAST}-1": 3}
+TEXT = ("--- D1 2026-11-21T10:00 AHXV6-3 ask.answered\n"
+        "ASK: Where does state live?\nPICKED: Postgres, git\nTEXT: both\n\n"
+        "--- D2 2026-11-22T09:00 AHXV6-3 comment.created\n"
+        "ON ASK: Is every page read?\nWhy is this on the second page?\n\n"
+        "--- D3 2026-11-23T08:00 AHXV6-255 message.created\n"
+        "An issue of 200 events.\n\n"
+        "--- D4 2026-11-24T07:00 ZLAST-1 comment.edited\n"
+        "ON QUOTE: a quoted line\nOn the second page of projects.\n\n")
+
+
+def event_rows() -> dict[str, list[dict]]:
+    named = {(e["issue_key"], e["seq"]): e for e in KEPT + LEFT_OUT}
+    return {key: [named.get((key, seq)) or event(key, seq, "2026-11-20T12:00:00Z") for seq in range(1, n + 1)]
+            for key, n in EVENT_COUNTS.items()}
+
+
+@dataclass
+class Call:
+    method: str
+    path: str
+    query: dict[str, str]
+    route: str | None  # the route template of routes.json that serves it; None where none does
+    status: int
+
+    @property
+    def signature(self) -> tuple:
+        return self.method, self.route, frozenset(self.query)
+
+
+class Refused(Exception):
+    """An error answer of the fake: its status and its body, in production's shape (code and error)."""
+
+    def __init__(self, status: int, body: dict):
+        super().__init__(body["error"])
+        self.status, self.body = status, body
+
+
+def page(route: str, rows: list, query: dict) -> dict:
+    default, largest = BOUNDS[route]
+    try:
+        limit, offset = int(query.get("limit", default)), int(query.get("offset", 0))
+    except ValueError as e:
+        raise Refused(400, {"code": "QUERY_INVALID", "error": f"fake: limit and offset are integers ({e})"}) from e
+    if not 1 <= limit <= largest or offset < 0:
+        raise Refused(400, {"code": "QUERY_INVALID",
+                            "error": f"fake: limit {limit} is outside 1 to {largest}, or offset {offset} is below 0"})
+    return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
+
+
+class FakeDispatch:
+    """urllib.request.urlopen for the fixture's Dispatch: it serves SERVED and records every request."""
+
+    def __init__(self) -> None:
+        self.projects, self.issues, self.events = project_rows(), copy.deepcopy(ISSUE_ROWS), event_rows()
+        self.calls: list[Call] = []
+
+    def urlopen(self, request, data=None, timeout=None, **_):
+        url, method = request.full_url, request.get_method()
+        parts = urllib.parse.urlsplit(url)
+        query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+        route = None
+        try:
+            if f"{parts.scheme}://{parts.netloc}" != SERVER or request.get_header("Authorization") != f"Bearer {TOKEN}":
+                raise Refused(401, {"code": "UNAUTHORIZED", "error": f"fake: {url} is not {SERVER} with its bearer"})
+            route = self.route_of(method, url, parts.path, query)
+            if route not in SERVED:
+                raise Refused(404, {"code": "NOT_FOUND", "error": f"fake: it serves no {method} {route}"})
+            if extra := sorted(set(query) - SERVED[route]):
+                raise Refused(400, {"code": "QUERY_KEY_UNKNOWN",
+                                    "error": f"fake: it does not serve the query key {', '.join(extra)} of {route}"})
+            status, body = 200, self.answer(route, parts.path, query)
+        except Refused as r:
+            status, body = r.status, r.body
+        self.calls.append(Call(method, parts.path, query, route, status))
+        data = json.dumps(body).encode()
+        if status != 200:
+            raise urllib.error.HTTPError(url, status, "refused by the fake", email.message.Message(), io.BytesIO(data))
+        return io.BytesIO(data)
+
+    @staticmethod
+    def route_of(method: str, url: str, path: str, query: dict) -> str:
+        """The route template of routes.json that serves the call (dispatch_v2_routes.check). Where check refuses it,
+        production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
+        try:
+            return dispatch_v2_routes.check(method, url)["path"]
+        except AssertionError as e:
+            try:
+                route = dispatch_v2_routes.check(method, path)
+            except AssertionError:
+                raise Refused(404, {"code": "NOT_FOUND", "error": str(e)}) from e
+            key = min(set(query) - set(route["query"]))
+            raise Refused(400, {"code": "QUERY_KEY_UNKNOWN", "key": key, "declared": route["query"],
+                                "error": f'this route does not declare the query key "{key}"; it declares '
+                                         f'{", ".join(route["query"])}'}) from e
+
+    def answer(self, route: str, path: str, query: dict) -> dict:
+        if route == PROJECTS:
+            return page(route, self.projects, query)
+        if route == ISSUES:
+            rows = self.issues.get(query["project"], []) if "project" in query else sum(self.issues.values(), [])
+            return page(route, rows, query)
+        try:
+            after = int(query.get("after", 0))
+        except ValueError as e:
+            raise Refused(400, {"code": "QUERY_INVALID", "error": f"fake: after is an integer ({e})"}) from e
+        key = urllib.parse.unquote(path.split("/")[4])
+        return page(route, [e for e in self.events.get(key, []) if e["seq"] > after], query)
+
+
+@dataclass
+class Run:
+    fake: FakeDispatch
+    raised: BaseException | None  # what main() raised: asserted after the calls, so a wrong call is named first
+    printed: str
+    rows: list[dict] | None  # the --out file's rows; None when main() wrote none
+    text: str | None  # the --text file; None when main() wrote none
+
+
+RECORDED: dict[str, list[Call]] = {}  # the calls of each read of this module, for the inventory test
+
+
+def signature(row: dict) -> tuple:
+    """A row of calls.json as a recorded call's signature: its method, its route template, its query keys."""
+    return row["method"], row["path"], frozenset(row["query"])
+
+
+def run_main(name: str = "main", fake: FakeDispatch | None = None) -> Run:
+    """main() with --since, --out and --text in a temporary directory, against FAKE (a new FakeDispatch by default);
+    its calls are recorded as the read NAME."""
+    fake, printed, raised = fake or FakeDispatch(), io.StringIO(), None
+    with tempfile.TemporaryDirectory() as tmp:
+        out, text = Path(tmp) / "human.jsonl", Path(tmp) / "human.txt"
+        argv = [str(SCRIPT), "--since", SINCE, "--out", str(out), "--text", str(text)]
+        env = {"HOME": tmp, "DISPATCH_URL": SERVER, "DISPATCH_TOKEN": TOKEN}
+        with mock.patch.object(reflect.urllib.request, "urlopen", fake.urlopen), \
+                mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(printed):
+            try:
+                reflect.main()
+            except (Exception, SystemExit) as e:
+                raised = e
+        rows = [json.loads(line) for line in out.read_text().splitlines()] if out.exists() else None
+        written = text.read_text() if text.exists() else None
+    RECORDED[name] = fake.calls
+    return Run(fake, raised, printed.getvalue(), rows, written)
+
+
+class ReadsOnV2(unittest.TestCase):
+    def test_it_reads_every_project_issue_and_event_on_v2(self) -> None:
+        run = run_main()
+        calls = [(c.path, c.query, c.status) for c in run.fake.calls]
+        # The projects in two pages at the route's largest limit, then each project's issues in the projects' order,
+        # BUSY's in two pages: all before any event is read.
+        lists = [(PROJECTS, {"limit": "200", "offset": "0"}, 200), (PROJECTS, {"limit": "200", "offset": "200"}, 200)]
+        for project in project_rows():
+            lists += [(ISSUES, {"project": project["key"], "limit": "250", "offset": str(offset)}, 200)
+                      for offset in ((0, 250) if project["key"] == BUSY else (0,))]
+        self.assertEqual(calls[:len(lists)], lists)
+        # Then the events of each issue updated since SINCE, the issues read in parallel and each one's pages in
+        # order. BUSY-255's one full page holds all of its total, so no page after it is read.
+        events: dict[str, list] = {}
+        for path, query, status in calls[len(lists):]:
+            events.setdefault(path, []).append((query, status))
+        self.assertEqual(events, {
+            f"/api/v2/issues/{BUSY}-3/events": [({"limit": "200", "after": "0"}, 200),
+                                                ({"limit": "200", "after": "200"}, 200)],
+            f"/api/v2/issues/{BUSY}-255/events": [({"limit": "200", "after": "0"}, 200)],
+            f"/api/v2/issues/{LAST}-1/events": [({"limit": "200", "after": "0"}, 200)],
+        })
+        self.assertIsNone(run.raised)
+        self.assertEqual(run.rows, KEPT)
+        self.assertEqual(run.text, TEXT)
+        self.assertEqual(run.printed, f"3 issues updated since {SINCE}; 433 events; 4 kept\n")
+
+    def test_every_extract_call_was_recorded(self) -> None:
+        """Each extract-dispatch-human row of calls.json was called and served by a read of this module, matched by
+        its method, the route template that check names and its exact set of query keys, and no call of those reads
+        matches no row. The read is made here first when its test did not run (a run with -k), so a run that called
+        nothing cannot pass."""
+        rows = [r for r in dispatch_v2_routes.calls() if r["program"] == PROGRAM]
+        self.assertTrue(rows, f"{dispatch_v2_routes.CALLS} holds no {PROGRAM} row")
+        if "main" not in RECORDED:
+            run_main()
+        made = [c for calls in RECORDED.values() for c in calls]
+        served = {c.signature for c in made if c.status == 200}
+        self.assertEqual([r["id"] for r in rows if signature(r) not in served], [])
+        self.assertEqual([c for c in made if c.signature not in {signature(r) for r in rows}], [])
+
+    def test_the_fake_refuses_what_production_refuses(self) -> None:
+        """The fake's own control: production's 400 for a query key its route does not declare, 400 for a limit above
+        the route's largest, and 404 for a path production does not serve."""
+        fake = FakeDispatch()
+
+        def get(path: str) -> tuple[int, dict]:
+            req = urllib.request.Request(f"{SERVER}{path}", headers={"Authorization": f"Bearer {TOKEN}"})
+            try:
+                return 200, json.loads(fake.urlopen(req).read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        production = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
+        self.assertEqual(get("/api/v2/issues?updated_since=2026-11-30T00:00:00Z"), (400, production))
+        self.assertEqual(get("/api/v2/projects?limit=201")[0], 400)
+        self.assertEqual(get(f"/api/v2/issues/{BUSY}-3/artifacts/spec-md/text")[0], 404)
+        self.assertEqual([(c.route, c.status) for c in fake.calls], [(None, 400), (PROJECTS, 400), (None, 404)])
+
+
+if __name__ == "__main__":
+    unittest.main()

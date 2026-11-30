@@ -39,6 +39,10 @@ from pathlib import Path
 from typing import Any
 
 KEEP = {"comment.created", "ask.answered", "message.created", "comment.edited", "ask.created"}
+# The largest `limit` of each list the script reads, as production's GET /api/v2 names it (2026-11-30).
+PROJECTS_LIMIT = 200
+ISSUES_LIMIT = 250
+EVENTS_LIMIT = 200
 # The API root and bearer token, resolved once by main() through dispatch_settings().
 BASE_URL = ""
 TOKEN = ""
@@ -262,7 +266,7 @@ def dispatch_settings(env: dict[str, str]) -> tuple[str, str]:
             raise ValueError(f"{path}: dispatch.token must be a non-empty bearer token")
     else:
         raise ValueError(f"no Dispatch token: set DISPATCH_TOKEN or DISPATCH_TOKEN_FILE, or dispatch.token in {path}")
-    return url.rstrip("/") + "/api/v1", token
+    return url.rstrip("/") + "/api/v2", token
 
 
 def get(path: str):
@@ -271,32 +275,42 @@ def get(path: str):
         return json.loads(resp.read())
 
 
+def list_rows(path: str, query: dict[str, str], limit: int) -> list[dict]:
+    """Every row of the Dispatch list at PATH: pages of LIMIT rows from offset 0, read until the rows held reach the
+    newest page's `total` or a page is shorter than LIMIT. A row can move from one page to the next while they are
+    read, so a row is kept once, by its `key`."""
+    rows: dict[str, dict] = {}
+    offset = 0
+    while True:
+        page = get(f"{path}?{urllib.parse.urlencode({**query, 'limit': limit, 'offset': offset})}")
+        for row in page["items"]:
+            rows.setdefault(row["key"], row)
+        offset += len(page["items"])
+        if len(page["items"]) < limit or len(rows) >= page["total"]:
+            return list(rows.values())
+
+
 def projects() -> list[str]:
-    data = get("/projects")
-    items = data.get("projects", data) if isinstance(data, dict) else data
-    return [p["key"] for p in items]
+    return [p["key"] for p in list_rows("/projects", {}, PROJECTS_LIMIT)]
 
 
 def issues(project: str, since: str) -> list[str]:
-    keys, offset = [], 0
-    while True:
-        page = get(f"/issues?project={project}&limit=250&offset={offset}")
-        rows = page["issues"]
-        keys += [r["key"] for r in rows if (r.get("updated_at") or "") >= since]
-        offset += len(rows)
-        if not rows or offset >= page.get("total", 0):
-            return keys
+    rows = list_rows("/issues", {"project": project}, ISSUES_LIMIT)
+    return [r["key"] for r in rows if (r.get("updated_at") or "") >= since]
 
 
 def events(key: str) -> list[dict]:
-    out, cursor = [], None
+    """Every event of the issue, oldest first: pages of EVENTS_LIMIT events after a seq, from 0 and then the last
+    event's, read until a page is short or holds all of its own `total`, which counts the events after its `after`."""
+    out, cursor = [], 0
     while True:
-        q = "limit=200" + ("" if cursor is None else f"&after={cursor}")
+        q = f"limit={EVENTS_LIMIT}&after={cursor}"
         page = get(f"/issues/{key}/events?{q}")
-        out += page
-        if len(page) < 200:
+        items = page["items"]
+        out += items
+        if len(items) < EVENTS_LIMIT or len(items) >= page["total"]:
             return out
-        cursor = page[-1]["seq"]
+        cursor = items[-1]["seq"]
 
 
 def render(e: dict) -> str:
