@@ -48,15 +48,25 @@ DEFAULT_SERVER_URL = "http://localhost:8766"
 COMMAND_TIMEOUT_S = 10
 # Whitespace or a control character, which an Authorization header cannot carry.
 UNSENDABLE = re.compile(r"[\s\x00-\x1f\x7f]")
+# Each natsUrls entry must contain a character that JavaScript trim() does not remove.
+NONBLANK = re.compile(r"[^\u0009-\u000d \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
 # envoy-client's schema for each section: every key it knows and the kind of value it takes.
 SECTIONS = {
     "dispatch": {"enabled": "boolean", "serverUrl": "http", "token": "string"},
-    "envoy": {"enabled": "boolean", "url": "http", "natsUrls": "strings", "token": "string", "natsSeed": "string"},
+    "envoy": {
+        "enabled": "boolean",
+        "url": "http",
+        "natsUrls": "nonblank_strings",
+        "token": "string",
+        "natsSeed": "string",
+        "natsAuth": "string",
+        "inbound": "string",
+    },
 }
 KIND_PROBLEMS = {
     "boolean": "expected a boolean",
     "string": "expected a string",
-    "strings": "expected an array of strings",
+    "nonblank_strings": "expected an array of strings, none of them empty",
     "http": "must be an http or https URL",
 }
 
@@ -105,8 +115,10 @@ def fits(value: object, kind: str) -> bool:
         return isinstance(value, bool)
     if kind == "string":
         return isinstance(value, str)
-    if kind == "strings":
-        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    if kind == "nonblank_strings":
+        return isinstance(value, list) and all(
+            isinstance(item, str) and NONBLANK.search(item) is not None for item in value
+        )
     return http_url(value)
 
 

@@ -235,6 +235,30 @@ class DispatchSettings(unittest.TestCase):
                 message = self.refused(f"{self.neutral}: {reason}", DISPATCH_URL=SERVER, DISPATCH_TOKEN="t")
                 self.assertNotIn(secret, message)
 
+    def test_natsAuth_and_inbound_take_any_string(self) -> None:
+        for key, value in (
+            ("natsAuth", "broker"), ("natsAuth", "none"), ("natsAuth", "brokr"),
+            ("inbound", "listener"), ("inbound", "nats"), ("inbound", ""),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assertIsNone(reflect.file_problem({"envoy": {key: value}}))
+
+    def test_natsAuth_and_inbound_refuse_another_type(self) -> None:
+        for key, value in (("natsAuth", 1), ("natsAuth", True), ("natsAuth", None), ("inbound", 1)):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(reflect.file_problem({"envoy": {key: value}}), f"envoy.{key}: expected a string")
+
+    def test_a_blank_natsUrls_entry_is_refused(self) -> None:
+        for urls in ([""], ["nats://a:4222", "  "], ["\t\n\u00a0\ufeff"]):
+            with self.subTest(urls=urls):
+                self.assertEqual(
+                    reflect.file_problem({"envoy": {"natsUrls": urls}}),
+                    "envoy.natsUrls: expected an array of strings, none of them empty",
+                )
+        for urls in (["nats://a:4222"], [], [" nats://a:4222 "]):
+            with self.subTest(urls=urls):
+                self.assertIsNone(reflect.file_problem({"envoy": {"natsUrls": urls}}))
+
     def test_values_a_header_cannot_carry_are_refused(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="file token")
         message = self.refused(f"{self.neutral}: dispatch.token holds whitespace or a control character")

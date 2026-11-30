@@ -290,6 +290,42 @@ class Listener(EnvoyCase):
                 self.assertIn("invalid JSON" if reason == "two values" else reason, result.stderr)
                 self.assertNotIn(secret, result.stdout + result.stderr)
 
+    def test_natsAuth_and_inbound_take_any_string(self) -> None:
+        for key, value in (
+            ("natsAuth", "broker"), ("natsAuth", "none"), ("natsAuth", "brokr"),
+            ("inbound", "listener"), ("inbound", "nats"), ("inbound", ""),
+        ):
+            with self.subTest(key=key, value=value):
+                self.write(self.neutral, {"envoy": {"enabled": True, "url": "http://listener.test", key: value}})
+                self.curl_log.unlink(missing_ok=True)
+                result = self.ps()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.called_urls(), ["http://listener.test/v1/sessions"])
+
+    def test_natsAuth_and_inbound_refuse_another_type(self) -> None:
+        for key, value in (("natsAuth", 1), ("natsAuth", True), ("natsAuth", None), ("inbound", 1)):
+            with self.subTest(key=key, value=value):
+                self.write(self.neutral, {"envoy": {"enabled": True, "url": "http://listener.test", key: value}})
+                result = self.ps()
+                self.assert_refused(result, f"{self.neutral}: ")
+                self.assertEqual(result.stderr, f"envoy: {self.neutral}: envoy.{key}: expected a string\n")
+
+    def test_a_blank_natsUrls_entry_is_refused(self) -> None:
+        section = {"enabled": True, "url": "http://listener.test"}
+        for urls in ([""], ["nats://a:4222", "  "], ["\t\n\u00a0\ufeff"]):
+            with self.subTest(urls=urls):
+                self.write(self.neutral, {"envoy": {**section, "natsUrls": urls}})
+                self.assert_refused(
+                    self.ps(), f"{self.neutral}: envoy.natsUrls: expected an array of strings, none of them empty"
+                )
+        for urls in (["nats://a:4222"], [], [" nats://a:4222 "]):
+            with self.subTest(urls=urls):
+                self.write(self.neutral, {"envoy": {**section, "natsUrls": urls}})
+                self.curl_log.unlink(missing_ok=True)
+                result = self.ps()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.called_urls(), ["http://listener.test/v1/sessions"])
+
     def test_ENVOY_URL_must_be_http(self) -> None:
         result = self.ps(ENVOY_URL="listener.test:9020")
         self.assert_refused(result, "ENVOY_URL must be an http or https URL")

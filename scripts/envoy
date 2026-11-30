@@ -148,16 +148,20 @@ envoy_config_path() {
 # token kind (none, command, literal, or unsendable: whitespace or a control
 # character inside) and the token itself, last and raw. "invalid" for anything
 # that is not exactly one JSON value.
+# Each natsUrls entry must contain a character that JavaScript trim() does not remove.
 # shellcheck disable=SC2016  # jq's own $variables
 ENVOY_FILE_JQ='
 def fits($kind):
   if $kind == "boolean" then type == "boolean"
   elif $kind == "string" then type == "string"
-  elif $kind == "strings" then type == "array" and all(.[]; type == "string")
+  elif $kind == "nonblank_strings" then
+    type == "array" and all(.[]; type == "string" and
+      test("[^\u0009-\u000d \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"))
   else type == "string" and test("^https?://[^/?#]"; "i") end;
 def says($kind):
   {boolean: "expected a boolean", string: "expected a string",
-   strings: "expected an array of strings", http: "must be an http or https URL"}[$kind];
+   nonblank_strings: "expected an array of strings, none of them empty",
+   http: "must be an http or https URL"}[$kind];
 def section($name; $shape):
   if has($name) | not then empty
   elif (.[$name] | type) != "object" then "\($name): expected an object"
@@ -173,7 +177,8 @@ def problem:
   elif has("natsUrls") then "the top-level natsUrls is not read; move it to envoy.natsUrls"
   elif has("$schema") and (.["$schema"] | type) != "string" then "$schema: expected a string"
   else section("dispatch"; {enabled: "boolean", serverUrl: "http", token: "string"}),
-       section("envoy"; {enabled: "boolean", url: "http", natsUrls: "strings", token: "string", natsSeed: "string"})
+       section("envoy"; {enabled: "boolean", url: "http", natsUrls: "nonblank_strings", token: "string",
+                         natsSeed: "string", natsAuth: "string", inbound: "string"})
   end;
 if length != 1 then "invalid" else .[0]
   | [problem] as $problems
