@@ -2635,8 +2635,10 @@ mount_args() {
 # agent-secrets-helper.service and mirror Legion's machineIdentity (packages/cipher-client/src/environment.ts).
 # A host session gets its route through agent-secrets-helper, never here. A session started
 # before this change keeps the environment it started with.
-# A file route can use only the same-path binds in mount_args in every mode: the dotfiles,
-# the home allow-list (read-only under --no-host-writes), and the --dir binds (BOX_MOUNTS).
+# A file route can use the dotfiles and --dir binds (BOX_MOUNTS), which stay writable in
+# every mode. Device logins lock and replace their files, so only writable allow-list binds
+# qualify: rw entries in normal mode and none under --no-host-writes. Token files only need
+# to be read, so either kind of allow-list entry works in every mode.
 # Do not count $SRC, $DURABLE_DIR or the grading-farm paths: --no-host-writes replaces $SRC
 # and drops the durable disk inside mount_args's $(...) subshell, not in this launcher.
 box_broker_route() {
@@ -2647,20 +2649,20 @@ box_broker_route() {
         AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT AGENT_SECRETS_DEVICE_LOGIN_FILE
     ) values=()
     # Expand the six names in the clean shell, not this launcher.
-    local reader
-    IFS= read -r -d '' reader <<'ROUTE_READER' || true
+    # shellcheck disable=SC2016
+    mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
+        LC_ALL=C.UTF-8 bash -c '
         . "$1" >/dev/null 2>&1 || exit 0
         shift
+        # Match JavaScript trim(); keep this set in sync with check_envoy_nats.
+        printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
         for name; do
             value=${!name-}
+            value=${value#"${value%%[!"$whitespace"]*}"}
+            value=${value%"${value##*[!"$whitespace"]}"}
             [[ "$value" != *[[:cntrl:]]* ]] || exit 0
-            value=${value#"${value%%[![:space:]]*}"}
-            value=${value%"${value##*[![:space:]]}"}
             printf "%s\0" "$value"
-        done
-ROUTE_READER
-    mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
-        bash -c "$reader" _ "$file" "${names[@]}" 2>/dev/null)
+        done' _ "$file" "${names[@]}" 2>/dev/null)
     [[ ${#values[@]} == "${#names[@]}" ]] || return 0
 
     local identity="${values[0]}" audience="${values[1]}" token_file="${values[2]}"
@@ -2695,7 +2697,10 @@ ROUTE_READER
         while IFS= read -r p; do
             [[ -n "$p" ]] || continue
             route_roots+=("$HOME/$p")
-        done < <({ mounts_of rw; mounts_of ro; } 2>/dev/null)
+        done < <({
+            if [[ "$identity" != device-login ]] || ! $NO_HOST_WRITES; then mounts_of rw; fi
+            if [[ "$identity" != device-login ]]; then mounts_of ro; fi
+        } 2>/dev/null)
         for p in "${route_roots[@]}"; do
             if move_within "$route_file" "${p%/}"; then
                 bound=true
@@ -10956,18 +10961,12 @@ check_envoy_nats() {
     local route_vars=()
     if [[ -n "${NATS_AUTH:-}" ]]; then
         auth_source=NATS_AUTH
-        case "${NATS_AUTH:-}" in
-            broker) auth=broker ;;
-            none) auth=none ;;
-            *) auth=other ;;
-        esac
+        case "$NATS_AUTH" in broker|none) auth="$NATS_AUTH" ;; *) auth=other ;; esac
     else
         auth_source="envoy.natsAuth in $ej"
         auth="$(jq -r "
-            .envoy | if type != \"object\" then \"\"
-            elif has(\"natsAuth\") | not then \"\"
-            elif .natsAuth == \"broker\" then \"broker\"
-            elif .natsAuth == \"none\" then \"none\"
+            .envoy | if has(\"natsAuth\") | not then \"\"
+            elif .natsAuth == \"broker\" or .natsAuth == \"none\" then .natsAuth
             else \"other\" end
         " "$ej" 2>/dev/null)"
     fi
@@ -10977,26 +10976,28 @@ check_envoy_nats() {
     fi
 
     s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
-    if [[ -n "$s" ]]; then
-        if [[ "$auth" == broker ]]; then
-            fail "$auth_source is broker, and envoy.natsSeed in $ej names an nkey seed: set one of the two (box sessions take no inbound messages)"
-        else
-            case "$s" in
-                "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing";;
-                *) ok "natsSeed set in $ej";;
-            esac
-        fi
+    if [[ -n "$s" && "$auth" == broker ]]; then
+        fail "$auth_source is broker, and envoy.natsSeed in $ej names an nkey seed: set one of the two (box sessions take no inbound messages)"
         return 0
     fi
+    case "$s" in
+        "") ;;
+        "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing"
+              return 0 ;;
+        *) ok "natsSeed set in $ej"
+           return 0 ;;
+    esac
     if [[ "$auth" != broker ]]; then
         echo "note box: $ej names no natsSeed (envoy connects without a credential)"
         return 0
     fi
 
     # Match the plugin trim() in any box locale, including non-breaking spaces and BOM.
+    # Keep this set in sync with the env.local reader in box_broker_route.
     local LC_ALL=C.UTF-8 whitespace
     printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-    if [[ "${AGENT_SECRETS_URL:-}" != *[!"$whitespace"]* ]]; then
+    blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
+    if blank "${AGENT_SECRETS_URL:-}"; then
         gap="AGENT_SECRETS_URL names no secrets broker to trade it at"
     else
         kind="${AGENT_SECRETS_MACHINE_IDENTITY:-}"
@@ -11009,14 +11010,14 @@ check_envoy_nats() {
             pool) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT) ;;
             github-actions) route_vars=(ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN AGENT_SECRETS_MACHINE_AUDIENCE) ;;
             device-login)
-                if [[ "${AGENT_SECRETS_DEVICE_LOGIN_FILE:-}" != *[!"$whitespace"]* && "${HOME:-}" != *[!"$whitespace"]* ]]; then
+                if blank "${AGENT_SECRETS_DEVICE_LOGIN_FILE:-}" && blank "${HOME:-}"; then
                     gap="AGENT_SECRETS_DEVICE_LOGIN_FILE names no file and HOME names no home directory, so this machine has nowhere to keep its device login"
                 fi
                 ;;
             *) gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine can prove; it takes kubernetes, metadata, pool, github-actions or device-login" ;;
         esac
         for var in "${route_vars[@]}"; do
-            if [[ "${!var:-}" != *[!"$whitespace"]* ]]; then
+            if blank "${!var:-}"; then
                 gap="$var is required by AGENT_SECRETS_MACHINE_IDENTITY=$kind"
                 break
             fi

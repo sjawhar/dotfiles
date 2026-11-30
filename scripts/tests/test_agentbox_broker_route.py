@@ -58,9 +58,9 @@ class BoxLaunch:
         write_stub(dotfiles / "scripts", "on-google-vm", 'exit "$STUB_GOOGLE_VM_STATUS"')
         (dotfiles / "scripts/agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts/agentbox-docker-snapshot")
         (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
-        mounts = dotfiles / "agentbox/mounts"
-        mounts.parent.mkdir()
-        _ = mounts.write_text("rw .config/legion\n", encoding="utf-8")
+        self.mounts: Path = dotfiles / "agentbox/mounts"
+        self.mounts.parent.mkdir()
+        _ = self.mounts.write_text("rw .config/legion\n", encoding="utf-8")
         self.run_args: Path = self.root / "run-args"
         self.env: dict[str, str] = {
             "HOME": str(home),
@@ -119,6 +119,16 @@ class AgentboxBrokerRoute(unittest.TestCase):
             "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm",
         ])
 
+    def test_metadata_route_trims_crlf_and_javascript_whitespace(self) -> None:
+        self.launch.write_config(
+            "AGENT_SECRETS_MACHINE_IDENTITY=metadata\r\n"
+            + "AGENT_SECRETS_MACHINE_AUDIENCE='\u00a0agent-secrets-vm\ufeff'\r\n"
+        )
+        self.assertCountEqual(self.launch.route(), [
+            "AGENT_SECRETS_MACHINE_IDENTITY=metadata",
+            "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm",
+        ])
+
     def test_box_route_case_2_absent_or_url_only_config(self) -> None:
         with self.subTest(config="absent"):
             self.assertEqual(self.launch.route(), [])
@@ -141,6 +151,29 @@ class AgentboxBrokerRoute(unittest.TestCase):
                 self.launch.write_config("\n".join(config) + "\n")
                 expected = [*pool, f"AGENT_SECRETS_MACHINE_TOKEN_FILE={token_file}"] if bound else []
                 self.assertCountEqual(self.launch.route(), expected)
+
+    def test_default_device_login_under_a_writable_bind_gives_a_route(self) -> None:
+        (self.launch.legion / "device-login.json").touch()
+        self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
+        self.assertEqual(self.launch.route(), ["AGENT_SECRETS_MACHINE_IDENTITY=device-login"])
+
+    def test_default_device_login_with_no_host_writes_gives_no_route(self) -> None:
+        (self.launch.legion / "device-login.json").touch()
+        self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
+        self.launch.env["AGENTBOX_NO_HOST_WRITES"] = "1"
+        self.assertEqual(self.launch.route(), [])
+
+    def test_device_login_under_a_read_only_allow_list_entry_gives_no_route(self) -> None:
+        with self.launch.mounts.open("a", encoding="utf-8") as mounts:
+            _ = mounts.write("ro .config/agent-session\n")
+        device_file = self.launch.legion.parent / "agent-session/device-login.json"
+        device_file.parent.mkdir()
+        device_file.touch()
+        self.launch.write_config(
+            "AGENT_SECRETS_MACHINE_IDENTITY=device-login\n"
+            + f'AGENT_SECRETS_DEVICE_LOGIN_FILE="{device_file}"\n'
+        )
+        self.assertEqual(self.launch.route(), [])
 
     def test_metadata_on_a_non_google_host_gives_no_route(self) -> None:
         self.launch.write_config(

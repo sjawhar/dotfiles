@@ -227,7 +227,7 @@ class TheRelayServesTheTarget(RelayCase):
 
     def test_box_route_case_5_metadata_identity_uses_the_target(self) -> None:
         audience = "agent-secrets-vm"
-        status, _, body = self.relay.get(ACCOUNTS + f"default/identity?audience={audience}&format=full", FLAVOR)
+        status, _, body = self.relay.get(ACCOUNTS + f"default/identity?audience={audience}&format=full")
         self.assertEqual(status, 200, body)
         self.assertEqual(self.iam.calls, [
             ("generateIdToken", TARGET, f"Bearer {STUB_BEARER}", {"audience": audience, "includeEmail": True}),
@@ -516,7 +516,7 @@ class TheSwitchIsOffWithoutTheAccountFile(RelayCase):
 
     def test_box_route_case_4_metadata_identity_passes_through(self) -> None:
         path = ACCOUNTS + "default/identity?audience=agent-secrets-vm&format=full"
-        status, _, body = self.relay.get(path, FLAVOR)
+        status, _, body = self.relay.get(path)
         self.assertEqual((status, body), (200, metadata_id_token("agent-secrets-vm")))
         self.assertIn(path, self.metadata.requests)
         self.assertEqual(self.iam.calls, [])

@@ -28,8 +28,7 @@ def run_check(file: Path, envoy: dict[str, str], **route: str) -> str:
         f'source "{AGENTBOX}"\n'
         'ok() { echo "ok   $*"; }; fail() { echo "FAIL $*"; }\n'
         'eval "$ENVOY_NATS_CHECK"\n'
-        'file="$1"\n'
-        'check_envoy_nats "$file"\n'
+        'check_envoy_nats "$1"\n'
     )
     result = subprocess.run(
         ["bash", "-c", script, "bash", str(file)],
