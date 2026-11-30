@@ -2630,6 +2630,83 @@ mount_args() {
     printf '%s\n' "${a[@]}"
 }
 
+# box_broker_route GOOGLE: the host's machine identity as `-e` and `NAME=VALUE` lines, so
+# the Envoy plugin in a box can ask the broker for a token. Read the same env.local as
+# agent-secrets-helper.service and mirror Legion's machineIdentity (packages/cipher-client/src/environment.ts).
+# A host session gets its route through agent-secrets-helper, never here. A session started
+# before this change keeps the environment it started with.
+# A file route can use only the same-path binds in mount_args in every mode: the dotfiles,
+# the home allow-list (read-only under --no-host-writes), and the --dir binds (BOX_MOUNTS).
+# Do not count $SRC, $DURABLE_DIR or the grading-farm paths: --no-host-writes replaces $SRC
+# and drops the durable disk inside mount_args's $(...) subshell, not in this launcher.
+box_broker_route() {
+    local google="$1" file="$HOME/.config/agent-secrets/env.local"
+    [[ -f "$file" ]] || return 0
+    local names=(
+        AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_MACHINE_TOKEN_FILE
+        AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT AGENT_SECRETS_DEVICE_LOGIN_FILE
+    ) values=()
+    # Expand the six names in the clean shell, not this launcher.
+    local reader
+    IFS= read -r -d '' reader <<'ROUTE_READER' || true
+        . "$1" >/dev/null 2>&1 || exit 0
+        shift
+        for name; do
+            value=${!name-}
+            [[ "$value" != *[[:cntrl:]]* ]] || exit 0
+            value=${value#"${value%%[![:space:]]*}"}
+            value=${value%"${value##*[![:space:]]}"}
+            printf "%s\0" "$value"
+        done
+ROUTE_READER
+    mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
+        bash -c "$reader" _ "$file" "${names[@]}" 2>/dev/null)
+    [[ ${#values[@]} == "${#names[@]}" ]] || return 0
+
+    local identity="${values[0]}" audience="${values[1]}" token_file="${values[2]}"
+    local pool_audience="${values[3]}" pool_account="${values[4]}" device_file="${values[5]}"
+    local route_file="" route_args=(-e "AGENT_SECRETS_MACHINE_IDENTITY=$identity")
+    case "$identity" in
+        metadata)
+            [[ "$google" == true && -n "$audience" ]] || return 0
+            route_args+=(-e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience")
+            ;;
+        kubernetes)
+            [[ -n "$token_file" ]] || return 0
+            route_file="$token_file"
+            route_args+=(-e "AGENT_SECRETS_MACHINE_TOKEN_FILE=$token_file")
+            ;;
+        pool)
+            [[ -n "$audience" && -n "$token_file" && -n "$pool_audience" && -n "$pool_account" ]] || return 0
+            route_file="$token_file"
+            route_args+=(-e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience" -e "AGENT_SECRETS_MACHINE_TOKEN_FILE=$token_file")
+            route_args+=(-e "AGENT_SECRETS_POOL_AUDIENCE=$pool_audience" -e "AGENT_SECRETS_POOL_ACCOUNT=$pool_account")
+            ;;
+        device-login)
+            route_file="${device_file:-$HOME/.config/legion/device-login.json}"
+            [[ -z "$device_file" ]] || route_args+=(-e "AGENT_SECRETS_DEVICE_LOGIN_FILE=$device_file")
+            ;;
+        *) return 0 ;;
+    esac
+    if [[ -n "$route_file" ]]; then
+        [[ "$route_file" == /* && "$route_file/" != */./* && "$route_file/" != */../* ]] || return 0
+        local p bound=false
+        local -a route_roots=("$DOTFILES_DIR" "$HOME/.dotfiles" ${BOX_MOUNTS[@]+"${BOX_MOUNTS[@]}"})
+        while IFS= read -r p; do
+            [[ -n "$p" ]] || continue
+            route_roots+=("$HOME/$p")
+        done < <({ mounts_of rw; mounts_of ro; } 2>/dev/null)
+        for p in "${route_roots[@]}"; do
+            if move_within "$route_file" "${p%/}"; then
+                bound=true
+                break
+            fi
+        done
+        $bound || return 0
+    fi
+    printf '%s\n' "${route_args[@]}"
+}
+
 session_env() {
     local box="$1" e=()
     e+=(-e "XDG_RUNTIME_DIR=/run/user/$UID_")
@@ -2721,7 +2798,9 @@ session_env() {
     # GCE_METADATA_ROOT, and GCE_METADATA_IP for its probe (compute_engine/_metadata.py), Go
     # GCE_METADATA_HOST, which alone also makes it decide it is on GCE. On another machine none is
     # set, so no client takes the AWS or Azure metadata service for Google's.
-    if "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null; then
+    local google=false
+    "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null && google=true
+    if $google; then
         e+=(-e "GCE_METADATA_HOST=$NETWORK_GATEWAY:$IMDS_PORT" -e "GCE_METADATA_ROOT=$NETWORK_GATEWAY:$IMDS_PORT")
         e+=(-e "GCE_METADATA_IP=$NETWORK_GATEWAY:$IMDS_PORT")
     fi
@@ -2758,6 +2837,7 @@ session_env() {
     # The box's broker identity: its key dir (mount_args) and the broker. The launcher enrolls
     # the key once the box is up (enroll_box). No helper socket: a box is not a host session.
     e+=(-e "AGENT_SECRETS_URL=$AGENT_SECRETS_URL" -e "AGENT_SECRETS_KEY_DIR=/run/user/$UID_/agent-secrets")
+    mapfile -t -O "${#e[@]}" e < <(box_broker_route "$google")
     if curl -fsS -m 1 "http://127.0.0.1:${EMBED_PORT}/health" >/dev/null 2>&1; then
         e+=(-e "MNEMOPI_EMBEDDING_API_URL=http://$EMBED_NAME/v1")
     fi
