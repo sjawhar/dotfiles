@@ -44,10 +44,12 @@ each URL below is read with `curl -fsS -H @"$S/auth" "<URL>"`:
   for each operation's `in: query` parameter names.
 - chief-dashboard/tests/data/dispatch_v2/lists.json, the projects, agents and issues lists (an envelope with `total`
   above `limit`): "$U/api/v2/projects?limit=2", "$U/api/v2/agents?limit=2", "$U/api/v2/issues?project=BET&limit=2".
-- issue-bet-3.json and issue-bet-75-reach.json in that directory, the issue item plain and with include=reach:
-  "$U/api/v2/issues/BET-3", "$U/api/v2/issues/BET-75?include=reach".
-- The events envelope for chief-dashboard/tests/data/dispatch_check/bet-3.json, which keeps its recorded events:
-  "$U/api/v2/issues/BET-3/events?after=0&limit=2".
+- issue-bet-3.json, issue-bet-75-reach.json and issue-infra-49-reach.json in that directory, the issue item plain and
+  with include=reach (on 2026-11-30 BET-75 had no route holder and INFRA-49 had one): "$U/api/v2/issues/BET-3",
+  "$U/api/v2/issues/BET-75?include=reach", "$U/api/v2/issues/INFRA-49?include=reach".
+- events-bet-3.json in that directory, the events envelope over the seq window that
+  chief-dashboard/tests/data/dispatch_check/bet-3.json records (it keeps its recorded events, seq 105 to 114):
+  "$U/api/v2/issues/BET-3/events?after=104&limit=2".
 - versions-bet-83-explainer.json, versions-bet-74-plan.json and version-bet-74-plan.json:
   "$U/api/v2/artifacts/<id>/versions?limit=200", with each id from "$U/api/v2/issues/BET-83" and
   "$U/api/v2/issues/BET-74"; "$U/api/v2/artifacts/<plan id of BET-74>/versions/<n>" for the first version that holds

@@ -1,0 +1,18 @@
+{
+  "key": "BET-75",
+  "number": 75,
+  "title": "Intermediate-spec tasks on xv6: agents write function specs and data-structure invariants",
+  "status": "in_progress",
+  "priority": 0,
+  "assignee": "sami@theorem.dev",
+  "claim": null,
+  "external_links": [],
+  "reach": {
+    "route_status": "no_holder",
+    "route_holder": null,
+    "route_status_reason": null,
+    "holder_state": null,
+    "last_seen": null,
+    "takeable_at": null
+  }
+}
