@@ -10,6 +10,12 @@ To change the sha or message auto-merge uses, disable it (`gh pr merge <N> --dis
 
 Do not decide from `gh api repos/<owner>/<repo> -q .permissions`: it reports a user's permissions and reads all false for an App installation token, whatever the installation grants. Decide by the operation: a merge your identity already made in that repository, or a dry run.
 
+## Admin actions
+
+Read GitHub settings with `GITHUB_READ_REASON='<issue>: <settings to read>' github-read <owner> <api-path>`. For example, `GITHUB_READ_REASON='INFRA-1234: the Actions access level of theorem-labs/agent-infra' github-read theorem-labs repos/theorem-labs/agent-infra/actions/permissions/access`. It uses the broker's read-only `GITHUB_ADMIN_READ` App profile, not a person's token.
+
+Use an admin token from the credential broker only for an admin write needed by work Sami asked for, not for a settings read.
+
 ## Approvals
 
 - Where a code owner owns the files changed, the approval is that person's: ask them through Dispatch, with the pull request, its head and the review verdict it got.

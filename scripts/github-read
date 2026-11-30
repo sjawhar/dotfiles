@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Read one GitHub settings endpoint through the broker's read-only App profile.
+set -euo pipefail
+
+usage="usage: GITHUB_READ_REASON='<issue>: <read>' github-read <owner> <api-path>"
+case "${1:-}" in
+  -h|--help) echo "$usage"; exit 0 ;;
+esac
+[ $# -eq 2 ] || { echo "$usage" >&2; exit 2; }
+case "$1" in
+  ''|-*) echo "$usage" >&2; exit 2 ;;
+esac
+case "$2" in
+  ''|-*) echo "$usage" >&2; exit 2 ;;
+esac
+[ -n "${GITHUB_READ_REASON:-}" ] || {
+  echo "github-read: set GITHUB_READ_REASON to the issue key and the settings to read" >&2
+  exit 2
+}
+
+# shellcheck source=/dev/null
+. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
+# The inner shell reads the token; no credential enters a command's arguments.
+# -q ignores curlrc, which could otherwise change the method or add requests.
+# shellcheck disable=SC2016
+exec agent-secrets GITHUB_ADMIN_READ --reason "$GITHUB_READ_REASON" --target "$1" -- sh -c '
+  printf "Authorization: Bearer %s\n" "${GITHUB_ADMIN_READ:?the broker released no token}" |
+    curl -q -fsS --globoff --request GET -H @- "https://api.github.com/$1"
+' github-read "${2#/}"
