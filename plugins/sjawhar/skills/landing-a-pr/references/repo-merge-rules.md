@@ -15,6 +15,7 @@ Do not decide from `gh api repos/<owner>/<repo> -q .permissions`: it reports a u
 - Where a code owner owns the files changed, the approval is that person's: ask them through Dispatch, with the pull request, its head and the review verdict it got.
 - You may approve a pull request your own session wrote when the work had cross-family review under `sdd` and Sami authorized the work.
 - An approval counts only at the head it names: a push after approval needs a new review and approval at the new head.
+- Where your own identity cannot give an approval a repository asks for, ask the INFRA Legion controller (the Envoy role `legion-infra-controller`) which running Legion reviewer reads that repository, and send that reviewer the pull request and its head. Ask for no review issue. Where a comment is enough, post a comment.
 
 ## A check over a shared budget or a total
 
