@@ -80,6 +80,7 @@ COMMENT = fixture("comment.json")
 MESSAGE = fixture("message.json")
 REFERENCES = fixture("references.json")
 THREAD = fixture("messages-infra-460.json")
+POSTED = fixture("post-message.json")  # the 201 answer of the standup POST, from the local stack
 ROOT = THREAD["items"][1]["id"]  # the standup room's root message, the one with replies
 
 ISSUE_ITEM = list(ISSUE)  # the members of the issue item, in production's order
@@ -607,7 +608,7 @@ class FakeDispatch:
                                               f"actor, not {body!r:.200}")
         mid = uid("posted", len(self.w.posted))
         self.w.posted.append({"issue": p["key"], "id": mid, **body})
-        return 201, {"id": mid}  # the members standup.py reads, until W2 captures post-message.json
+        return 201, clone(POSTED, id=mid)  # the captured answer, with this message's id
 
     def artifact(self, p, q, body):
         art = lookup(self.w.artifacts, p["id"], "artifact")

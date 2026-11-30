@@ -9,14 +9,23 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
+import urllib.parse
 from datetime import timedelta
 from html.parser import HTMLParser
+from pathlib import Path
 
 import pytest
 
 from chief_dashboard import render, server, standup
+from chief_dashboard.sources import Dispatch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
+import dispatch_v2_routes  # noqa: E402 - found through the path above
+
+V2_DATA = Path(__file__).parent / "data" / "dispatch_v2"
 
 LEAD = "11111111-1111-4111-8111-111111111111"
 OTHER_LEAD = "22222222-2222-4222-8222-222222222222"
@@ -29,30 +38,42 @@ def msg(mid: str, at: str, body: str, session: str | None = None, title: str = "
     return {"id": mid, "created_at": at, "body": body, "author": author}
 
 
+def root(message: dict, *replies: dict) -> dict:
+    """A thread as GET /api/v2/issues/{key}/messages lists it: the root message's members, its replies beside them."""
+    return {**message, "replies": list(replies)}
+
+
 def threads() -> list[dict]:
     """The room as Dispatch serves it: the root message and its replies."""
-    return [{
-        "message": msg("m0", "2026-10-26T13:00:00Z", "# The standup room is open", CHIEF, "👔 CHIEF: chief of staff"),
-        "replies": [
-            msg("m1", "2026-10-26T13:31:00Z", "Yesterday we landed the grader fix. Today: the dataset.",
-                LEAD, "VERIFY: OSS Verify lead"),
-            msg("m2", "2026-10-26T13:32:00Z", "We can take the dataset work.", OTHER_LEAD, "LINUX: Verified Linux"),
-            msg("m3", "2026-10-26T13:33:00Z", f"{standup.SAMI_MARK}\n\nDo the dataset first.", CHIEF,
-                "👔 CHIEF: chief of staff"),
-            msg("m4", "2026-10-26T13:34:00Z", "Noted, thank you.", login="sami@theorem.dev"),
-        ],
-    }]
+    return [root(
+        msg("m0", "2026-10-26T13:00:00Z", "# The standup room is open", CHIEF, "👔 CHIEF: chief of staff"),
+        msg("m1", "2026-10-26T13:31:00Z", "Yesterday we landed the grader fix. Today: the dataset.",
+            LEAD, "VERIFY: OSS Verify lead"),
+        msg("m2", "2026-10-26T13:32:00Z", "We can take the dataset work.", OTHER_LEAD, "LINUX: Verified Linux"),
+        msg("m3", "2026-10-26T13:33:00Z", f"{standup.SAMI_MARK}\n\nDo the dataset first.", CHIEF,
+            "👔 CHIEF: chief of staff"),
+        msg("m4", "2026-10-26T13:34:00Z", "Noted, thank you.", login="sami@theorem.dev"),
+    )]
 
 
-class FakeDispatch:
+class FakeDispatch(Dispatch):
+    """Serves the room's message list, GET /api/v2/issues/{key}/messages, a page of it per limit and offset."""
+
     def __init__(self, data=None) -> None:
+        self.server = "https://dispatch.test"
         self.data = data if data is not None else threads()
         self.reads = 0
+        self.paths: list[str] = []
 
     def get(self, path: str):
-        assert path.endswith("/messages"), path
+        dispatch_v2_routes.check("GET", path)
+        url = urllib.parse.urlparse(path)
+        assert url.path.endswith("/messages"), path
+        self.paths.append(path)
         self.reads += 1
-        return self.data
+        q = dict(urllib.parse.parse_qsl(url.query))
+        limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
+        return {"items": self.data[offset:offset + limit], "total": len(self.data), "limit": limit, "offset": offset}
 
 
 class FakeSpeech:
@@ -111,6 +132,20 @@ def test_a_reader_who_opens_the_page_late_sees_every_line_said_before(room, tmp_
     for text in ("Yesterday we landed the grader fix", "We can take the dataset work", "Do the dataset first."):
         assert text in html
     assert [ln.id for ln in fresh.all_lines()] == ["m0", "m1", "m2", "m3", "m4"]
+
+
+def test_a_v2_thread_shows_its_root_line_and_replies():
+    """GET /api/v2/issues/{key}/messages lists each root with its own members at the top level and its replies beside
+    them (tests/data/dispatch_v2/messages-infra-460.json, the room's issue): the room shows each root's line and each
+    reply's, oldest first."""
+    recorded = json.loads((V2_DATA / "messages-infra-460.json").read_text())
+    plain, room_root = recorded["items"]
+    api = FakeDispatch(recorded["items"])
+    lines = standup.read_thread(api, "INFRA-460")
+    assert api.paths == ["/api/v2/issues/INFRA-460/messages?limit=200&offset=0"]
+    assert [ln.id for ln in lines] == [plain["id"], room_root["id"], *(r["id"] for r in room_root["replies"])]
+    assert [ln.text for ln in lines] == [m["body"].strip() for m in [plain, room_root, *room_root["replies"]]]
+    assert lines[1].text.startswith("# The standup room is open")
 
 
 def test_samis_line_reaches_every_lead_as_his_own_words_and_is_written_to_the_thread(room, monkeypatch, tmp_path):
@@ -273,10 +308,10 @@ def test_a_fenced_block_renders_as_one_block_and_ends_with_its_message(room):
             "`not code`</code></pre>") in got
     assert around(t, "then") == ("p",) and around(t, "done") == ("p", "strong")
     # A block its writer never closed runs to the end of that message, and no further.
-    room._dispatch = FakeDispatch([{
-        "message": msg("f1", "2026-11-01T17:00:00Z", "Logs:\n```\nline one\nline two", LEAD, "VERIFY: lead"),
-        "replies": [msg("f2", "2026-11-01T17:01:00Z", "Next speaker, in plain words.", OTHER_LEAD, "LINUX: lead")],
-    }])
+    room._dispatch = FakeDispatch([root(
+        msg("f1", "2026-11-01T17:00:00Z", "Logs:\n```\nline one\nline two", LEAD, "VERIFY: lead"),
+        msg("f2", "2026-11-01T17:01:00Z", "Next speaker, in plain words.", OTHER_LEAD, "LINUX: lead"),
+    )])
     room.refresh()
     page = tree(standup.transcript(room))
     assert around(page, "line one") == ("div", "article", "div", "pre", "code")
@@ -291,10 +326,10 @@ def test_an_unbalanced_backtick_does_not_leak(room):
     one_line = standup.rich("```make test``` and after")  # a fence written on one line is inline code
     assert one_line == "<p><code>make test</code> and after</p>"
     # A line with an odd number of backticks leaves the next speaker's line as it is.
-    room._dispatch = FakeDispatch([{
-        "message": msg("b1", "2026-11-01T17:00:00Z", "a ` and `x` and ` again `", LEAD, "VERIFY: lead"),
-        "replies": [msg("b2", "2026-11-01T17:01:00Z", "Next speaker, in plain words.", OTHER_LEAD, "LINUX: lead")],
-    }])
+    room._dispatch = FakeDispatch([root(
+        msg("b1", "2026-11-01T17:00:00Z", "a ` and `x` and ` again `", LEAD, "VERIFY: lead"),
+        msg("b2", "2026-11-01T17:01:00Z", "Next speaker, in plain words.", OTHER_LEAD, "LINUX: lead"),
+    )])
     room.refresh()
     page = tree(standup.transcript(room))
     assert around(page, "Next speaker") == ("div", "article", "div", "p")
@@ -386,11 +421,10 @@ It doesn't wait for the production deploy. GATE posts here by 18:00Z, with a dat
 
 
 def test_the_legion_controllers_1715_line_does_not_turn_the_rest_of_the_room_into_code(room):
-    room._dispatch = FakeDispatch([{
-        "message": msg("c1", "2026-11-01T17:15:57Z", CONTROLLER_1715, LEAD, "Legion controller · INFRA: controller"),
-        "replies": [msg("c2", "2026-11-01T17:16:30Z", "GATE here: on it, dates by 18:00Z.", OTHER_LEAD,
-                        "⛩️ GATE: gateway")],
-    }])
+    room._dispatch = FakeDispatch([root(
+        msg("c1", "2026-11-01T17:15:57Z", CONTROLLER_1715, LEAD, "Legion controller · INFRA: controller"),
+        msg("c2", "2026-11-01T17:16:30Z", "GATE here: on it, dates by 18:00Z.", OTHER_LEAD, "⛩️ GATE: gateway"),
+    )])
     room.refresh()
     page = tree(standup.transcript(room))  # every element the line opens is closed inside it
     url = "https://ossv-model-gateway.tail12ec1c.ts.net/anthropic"
@@ -410,7 +444,7 @@ def test_the_room_file_is_written_only_when_something_was_said(room):
 
 def test_a_dispatch_that_cannot_be_read_keeps_the_room_and_says_so(room):
     room.refresh()
-    class Broken:
+    class Broken(FakeDispatch):
         def get(self, path):
             raise OSError("no route to Dispatch")
     room._dispatch = Broken()

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from chief_dashboard import dispatch_check as dc
 from chief_dashboard import redrive
-from test_dispatch_check import DEAD, LIVE, NOW, SAMI, FakeDispatch, ev, found, issue, no_prs, session
+from test_dispatch_check import DEAD, LIVE, NOW, SAMI, FakeDispatch, ev, found, issue, no_prs, open_ask, session
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
 from non_utf8_name import process_named  # noqa: E402 - found through the path above
@@ -46,7 +46,7 @@ def answered(key: str = "BET-1", ask_id: str = "q1", hours: float = 60, author=N
     events that came after his answer."""
     events = [ev("ask.answered", SAMI, hours, id=ask_id, question="Do we ship the gate?",
                  author=author, answer={"selected": ["Approve"], "text": "Ship it"}), *extra]
-    nodes = {ask_id: {"ask": {"id": ask_id, "author": author}, "replies": []}}
+    nodes = {ask_id: {"id": ask_id, "author": author}}
     return FakeDispatch([issue(key, status="backlog", events=events, **kw)], nodes=nodes, live=live)
 
 
@@ -253,7 +253,7 @@ def test_a_paused_session_keeps_its_row_and_the_registry_alone_never_decides(tmp
     """2026-10-29: a paused lane was restarted because a check could not tell 'paused' from 'wedged'. A session the
     agent registry does not list is looked up in this box's panes and its pane is read for the pause screen."""
     sent = Sent()
-    api = answered(author=session(DEAD, "PAUSED: a lane"))  # DEAD is simply absent from /api/v1/agents
+    api = answered(author=session(DEAD, "PAUSED: a lane"))  # DEAD is simply absent from GET /api/v2/agents
     d = driver(tmp_path, sent, panes={DEAD: "%20"}, screen="\n  P A U S E D  \n  press enter to resume\n")
     lines = run(api, d)
 
@@ -336,10 +336,9 @@ def test_a_leads_own_run_drives_only_its_own_rows(tmp_path):
 
 def test_an_open_ask_waiting_on_an_agent_is_driven_too(tmp_path):
     sent = Sent()
-    ask = {"id": "q5", "waiting_on": "agent", "age_seconds": 7200, "question": "Which gate?",
-           "ref": "/issues/BET-1/asks/q5", "owner": {"issue": {"key": "BET-1"}}}
+    ask = open_ask("q5", "BET-1", 2, "Which gate?")
     api = FakeDispatch([issue("BET-1", status="backlog")], asks=[ask],
-                       nodes={"q5": {"ask": {"id": "q5", "author": session(LIVE, "PIPE")}, "replies": []}})
+                       nodes={"q5": {"id": "q5", "author": session(LIVE, "PIPE")}})
     lines = run(api, driver(tmp_path, sent))
     assert [s["to"] for s in sent] == [LIVE]
     assert "This has waited 2h 0m for an agent" in sent[0]["message"]

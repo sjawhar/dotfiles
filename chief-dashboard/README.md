@@ -59,12 +59,13 @@ selection, and the height he dragged a note box to. It never reloads itself: a n
 stops the updates and shows a `New version: reload` link in the pill at the bottom right, and only a click on it
 reloads.
 
-- Stream issues: `GET /api/v1/issues?label=stream&open=true`, then each one's `scoreboard.json`, every version.
+- Stream issues: `GET /api/v2/issues?label=stream&open=true`, then each one's `scoreboard.json`, every version
+  (`GET /api/v2/artifacts/{id}/versions`). Each list is read whole, page by page, at the route's largest `limit`.
 - Overrides: `streams.json` above (`STREAMS_REGISTRY` sets its path).
-- Open asks of every Dispatch project (`GET /api/v1/asks/open?project=`): counted per stream (on the stream issue
-  or its `scope_issues`) when the ask waits on a person and its issue is assigned to sami@theorem.dev or has no
-  assignee in INFRA, BET, LINUX or OSSV. They are not listed: that is his Dispatch Inbox.
-- Live sessions (`GET /api/v1/agents`) for the last Dispatch activity of the session each stream names.
+- Open asks of every Dispatch project (`GET /api/v2/asks?state=open&project=`): counted per stream (on the stream
+  issue or its `scope_issues`) when the ask waits on a person and its issue is assigned to sami@theorem.dev or has
+  no assignee in INFRA, BET, LINUX or OSSV. They are not listed: that is his Dispatch Inbox.
+- Live sessions (`GET /api/v2/agents`) for the last Dispatch activity of the session each stream names.
 - Live agent sessions on this machine (`chief_dashboard/sessions.py`), measured on every read, never declared by a
   session: every top-level `omp` process (argv[0] `omp` or an oh-my-pi command line, no `omp` ancestor, not an
   `__omp_worker_*` helper), from `/proc`, `tmux list-panes -a` and `docker ps`. A session counts in its pane's

@@ -9,7 +9,7 @@ open `stream` issues and each one's latest scoreboard.json (for its lead), the p
 the open asks of the project and of each extra issue's project, then for each open issue of the project and each extra
 issue the issue and its last 200 events, the parents of those issues, each claimed open issue's plan, and the audit
 table. For each of Sami's comments and ask answers that nothing on its own issue followed, it also reads the comment or
-ask (its replies, whether it is resolved) and what cites it from any issue (GET /api/v1/references, the `Referenced by`
+ask (its replies, whether it is resolved) and what cites it from any issue (GET /api/v2/references, the `Referenced by`
 of `dispatch read`). GitHub GraphQL, with the GitHub App token `gh-app-token agent --owner ORG` mints, gives the pull
 requests of ORG that name each issue in triage or in_progress, plus the pull requests linked on the issue. Prints:
 
@@ -115,7 +115,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .redrive import ACK_MINUTES, NOT_LEADS, STATE_DIR, Driver, Ledger, Wait
-from .sources import Dispatch, SourceError
+from .sources import V2, Dispatch, SourceError, read_pages, sort_asks
 
 SAMI = "sami@theorem.dev"
 QUIET = dt.timedelta(hours=24)
@@ -211,7 +211,7 @@ def _spec_sets_status(api: Dispatch, issue: dict) -> bool:
     spec = spec_artifact(issue)
     if spec is None:
         return False
-    return bool(SPEC_SETS_STATUS.search(_get(api, f"artifacts/{spec['id']}/text")["markdown"]))
+    return bool(SPEC_SETS_STATUS.search(_text(api, spec["id"])))
 
 
 def plan_artifact(issue: dict) -> dict | None:
@@ -222,19 +222,40 @@ def plan_artifact(issue: dict) -> dict | None:
 
 
 def _get(api: Dispatch, path: str, **query):
+    """GET /api/v2/PATH with QUERY, tried twice."""
     q = f"?{urllib.parse.urlencode(query)}" if query else ""
     err: Exception | None = None
     for _ in (1, 2):
         try:
-            return api.get(f"/api/v1/{path}{q}")
+            return api.get(f"{V2}/{path}{q}")
         except SourceError as e:
             err = e
     raise SourceError(str(err)[:300])
 
 
+def _pages(api: Dispatch, path: str, **query) -> list[tuple[dict, dict]]:
+    """Every row of the v2 list at PATH, each with the page that held it (`sources.read_pages`)."""
+    return read_pages(lambda p, q: _get(api, p, **q), path, query)
+
+
+def _list(api: Dispatch, path: str, **query) -> list[dict]:
+    return [row for row, _ in _pages(api, path, **query)]
+
+
+def _text(api: Dispatch, artifact_id: str) -> str:
+    """A document's markdown. A file has none: reading one is a SourceError, as the earlier API's NOT_DOCUMENT was."""
+    got = _get(api, f"artifacts/{artifact_id}", include="text")
+    if not isinstance(got, dict) or not isinstance(got.get("markdown"), str):
+        raise SourceError(f"artifact {artifact_id} is not a document: GET {V2}/artifacts/{artifact_id}?include=text "
+                          "answered no markdown")
+    return got["markdown"]
+
+
 def _read_issue(api: Dispatch, key: str) -> dict:
     issue = _get(api, f"issues/{key}")
-    issue["events"] = _get(api, f"issues/{key}/events", after=max(0, issue["last_seq"] - EVENTS), limit=EVENTS)
+    # The last EVENTS events, one page by design.
+    issue["events"] = _get(api, f"issues/{key}/events", after=max(0, issue["last_seq"] - EVENTS),
+                           limit=EVENTS)["items"]
     return issue
 
 
@@ -269,7 +290,7 @@ def _plan_of(api: Dispatch, issue: dict) -> tuple[str | None, bool]:
     plan = plan_artifact(issue)
     if plan is None:
         return None, False
-    text = _get(api, f"artifacts/{plan['id']}/text")["markdown"]
+    text = _text(api, plan["id"])
     return plan["slug"], bool(PLAN_DATE.search(text)) or is_work_graph(text)
 
 
@@ -278,7 +299,7 @@ def _audit_text(api: Dispatch, audit: tuple[str, str]) -> str:
     art = next((a for a in _get(api, f"issues/{key}")["artifacts"] if a["slug"] == slug), None)
     if art is None:
         raise SourceError(f"no document {slug} on {key}")
-    return _get(api, f"artifacts/{art['id']}/text")["markdown"]
+    return _text(api, art["id"])
 
 
 def audit_rows(doc: str) -> list[dict]:
@@ -303,10 +324,10 @@ def read_streams(api: Dispatch) -> dict[str, dict]:
 
     def board(key: str) -> tuple[dict | None, dict | None]:
         art = next((a for a in _get(api, f"issues/{key}").get("artifacts", []) if a["slug"] == SCOREBOARD_SLUG), None)
-        if not art or not art.get("versions"):
+        if not art or not art.get("latest_version"):
             return None, None
         try:
-            data = api.file_version(key, SCOREBOARD_SLUG, max(v["number"] for v in art["versions"]))
+            data = api.file_version(art["id"], art["latest_version"])
         except SourceError:
             return None, None
         if not isinstance(data, dict):
@@ -399,28 +420,30 @@ def _follow_ups(api: Dispatch, kind: str, key: str, node_id: str) -> tuple[list[
     each session reply, and each citation of it from a session's comment, message or ask or from a document or issue;
     with the node's own author, which is the session the re-drive sends an unexecuted ask back to."""
     out: list[tuple[str, str]] = []
-    node = _get(api, f"{kind}s/{node_id}")
-    if kind == "comment" and node["comment"].get("resolved_at"):
-        out.append((node["comment"]["resolved_at"], "resolved"))
-    for r in node.get("replies") or []:
+    node = _get(api, f"{kind}s/{node_id}", **({"include": "thread"} if kind == "ask" else {}))
+    if kind == "comment" and node.get("resolved_at"):
+        out.append((node["resolved_at"], "resolved"))
+    # A comment's replies are its own member; an ask's come only with include=thread, under `thread`.
+    replies = (node.get("thread") or {}).get("replies") if kind == "ask" else node.get("replies")
+    for r in replies or []:
         if (r.get("author") or {}).get("kind") == "session":
             out.append((r["created_at"], f"session reply {r.get('id', '')}"))
-    edges = _get(api, "references", to=f"dispatch://{key}/{kind}/{node_id}")["edges"]
+    edges = _list(api, "references", to=f"dispatch://{key}/{kind}/{node_id}")
     for e in edges:
         if e.get("direction", "in") != "in":
             continue
         n = e["node"]
         if n["kind"] in ("comment", "message", "ask"):
-            author = (_get(api, f"{n['kind']}s/{n['id']}").get(n["kind"]) or {}).get("author") or {}
+            author = (_get(api, f"{n['kind']}s/{n['id']}") or {}).get("author") or {}
             if author.get("kind") != "session":
                 continue
         out.append((e["created_at"], f"cited by {n.get('ref') or n['id']}"))
-    return out, (node.get(kind) or {}).get("author")
+    return out, node.get("author")
 
 
 def _ask_author(api: Dispatch, ask_id: str) -> dict | None:
     """The session that opened an ask, for an open ask whose follow-ups were not read."""
-    return ((_get(api, f"asks/{ask_id}") or {}).get("ask") or {}).get("author")
+    return (_get(api, f"asks/{ask_id}") or {}).get("author")
 
 
 def read(api: Dispatch, scope: Scope, github: PrReader, project_keys: list[str], streams: dict[str, dict],
@@ -429,9 +452,9 @@ def read(api: Dispatch, scope: Scope, github: PrReader, project_keys: list[str],
     key_re = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(project_keys))) + r")-\d+\b")
     ask_projects = sorted({scope.project} | {k.rsplit("-", 1)[0] for k in scope.issues})
     with cf.ThreadPoolExecutor(24) as pool:
-        f_list = pool.submit(_get, api, "issues", project=scope.project)
-        f_live = pool.submit(_get, api, "agents")
-        f_asks = [pool.submit(_get, api, "asks/open", project=p) for p in ask_projects]
+        f_list = pool.submit(_list, api, "issues", project=scope.project)
+        f_live = pool.submit(_list, api, "agents")
+        f_asks = [pool.submit(_pages, api, "asks", state="open", project=p) for p in ask_projects]
         f_audit = pool.submit(_audit_text, api, scope.audit) if scope.audit else None
         issues = {i["key"]: i for i in f_list.result()}
         open_keys = [k for k, v in issues.items() if v["status"] not in ("done", "icebox")]
@@ -453,7 +476,12 @@ def read(api: Dispatch, scope: Scope, github: PrReader, project_keys: list[str],
         claimed = [k for k in open_keys if reads[k]["claim"]]
         plans = dict(zip(claimed, pool.map(lambda k: _plan_of(api, reads[k]), claimed), strict=True))
         live = {a["session_id"]: a["title"] for a in f_live.result()}
-        asks = [a for f in f_asks for a in f.result()["asks"]]
+        # Each open ask with the `as_of` of the page that held it (its wait is as_of - created_at), in the order of
+        # the earlier API version: each project's asks on their own, by their issue's resolved priority, from the
+        # issues read above, and the projects in turn.
+        resolved = {k: v.get("resolved_priority") for k, v in (issues | others | reads).items()}
+        asks = [a for f in f_asks
+                for a in sort_asks([{**row, "as_of": page.get("as_of")} for row, page in f.result()], resolved)]
         open_ask_ids = {a["id"] for a in asks}
         # What followed Sami's comments and answers outside their issue's events, read only for those still unfollowed.
         todo = [(kind, key, node_id) for key, r in reads.items()
@@ -781,14 +809,14 @@ def evaluate(data: dict, scope: Scope, now: dt.datetime) -> tuple[dict[str, list
     open_ask_ids = {a["id"] for a in data["asks"]}
     waits: list[Wait] = []
     for a in data["asks"]:
-        k = ((a.get("owner") or {}).get("issue") or {}).get("key", "")
+        k = a.get("issue_key") or ""  # an ask on a project document has no issue, and no project's run covers it
         if a["waiting_on"] == "agent" and in_scope(k):
-            waited = age(dt.datetime.now(dt.UTC) - dt.timedelta(seconds=a["age_seconds"]), dt.datetime.now(dt.UTC))
+            waited = age(ts(a["created_at"]), ts(a["as_of"]))  # as the earlier API's age_seconds was
             question = " ".join(a["question"].split())
             waits.append(Wait(k, "ask", a["id"], waited=waited, author=data["ask_authors"].get(a["id"]),
                               question=question,
                               text=f"{k} ask waiting on an agent for {waited}: "
-                                   f"{question[:180]} ({server}{a['ref']})"))
+                                   f"{question[:180]} ({server}/issues/{k}/asks/{a['id']})"))
     for key, r in reads.items():
         waits += waiting_on_us(key, r["events"], open_ask_ids, data["remote"], data["ask_authors"], server, now)
     out["WAITING-ON-US"] = [(w.key, w.text) for w in waits]

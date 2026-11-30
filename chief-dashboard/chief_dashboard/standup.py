@@ -40,7 +40,7 @@ from pathlib import Path
 
 from . import markdown, model, render
 from .paths import chief_state
-from .sources import ENVOY_CONFIG, Dispatch, SourceError, envoy_send, envoy_sessions
+from .sources import ENVOY_CONFIG, V2, Dispatch, SourceError, envoy_send, envoy_sessions
 
 log = logging.getLogger(__name__)
 
@@ -146,10 +146,9 @@ def to_line(msg: dict) -> Line | None:
 
 def read_thread(d: Dispatch, issue: str = ISSUE) -> list[Line]:
     """Every line said on the issue, oldest first: each thread's root and its replies."""
-    threads = d.get(f"/api/v1/issues/{urllib.parse.quote(issue)}/messages")
     lines: list[Line] = []
-    for t in threads if isinstance(threads, list) else []:
-        for msg in [t.get("message"), *(t.get("replies") or [])]:
+    for root in d.list(f"{V2}/issues/{urllib.parse.quote(issue)}/messages"):
+        for msg in [root, *(root.get("replies") or [])]:
             if isinstance(msg, dict) and (ln := to_line(msg)):
                 lines.append(ln)
     lines.sort(key=lambda ln: (ln.at, ln.id))
@@ -420,7 +419,7 @@ class Room:
         server = cfg["serverUrl"].rstrip("/")
         payload = {"body": body, "in_reply_to": ROOT, "actor": {"kind": "session", "id": CHIEF_SESSION}}
         req = urllib.request.Request(
-            f"{server}/api/v1/issues/{urllib.parse.quote(ISSUE)}/messages",
+            f"{server}{V2}/issues/{urllib.parse.quote(ISSUE)}/messages",
             data=json.dumps(payload).encode(), method="POST",
             headers={"Authorization": f"Bearer {cfg['token']}", "Content-Type": "application/json"},
         )
@@ -432,7 +431,7 @@ class Room:
                               f"{exc.read()[:300].decode(errors='replace')}") from exc
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             raise SourceError(f"Dispatch could not be reached: {exc}") from exc
-        return got.get("message") or got if isinstance(got, dict) else {}
+        return got if isinstance(got, dict) else {}  # the message itself: its `id` names it
 
     def _subscribed(self) -> set[str]:
         """The sessions that already receive this room's lines from Dispatch, by their own subscription.

@@ -30,10 +30,9 @@ import datetime as dt
 import re
 import statistics
 import sys
-import urllib.parse
 from collections.abc import Callable
 
-from .dispatch_check import GitHub, _get, due_of, names_key, plan_artifact, ts
+from .dispatch_check import GitHub, _get, _list, due_of, names_key, plan_artifact, ts
 from .sources import Dispatch, SourceError
 
 FINISHED = ("needs_review", "testing", "done")
@@ -47,12 +46,13 @@ PrSource = Callable[[dt.datetime, dt.datetime], list[dict]]
 
 
 def events(api: Dispatch, key: str) -> list[dict]:
-    """Every event of the issue, oldest first, PAGE at a time."""
+    """Every event of the issue, oldest first, PAGE at a time, each page after the last event held. A page's `total`
+    counts the events after its `after`, so the read ends on a short page or on one that holds all of its total."""
     out: list[dict] = []
     while True:
         page = _get(api, f"issues/{key}/events", after=out[-1]["seq"] if out else 0, limit=PAGE)
-        out += page
-        if len(page) < PAGE:
+        out += page["items"]
+        if len(page["items"]) < PAGE or len(page["items"]) >= page["total"]:
             return out
 
 
@@ -76,9 +76,9 @@ def plan_date(api: Dispatch, issue: dict) -> dict | None:
     plan = plan_artifact(issue)
     if plan is None:
         return None
-    for v in sorted(plan.get("versions") or [], key=lambda v: v["number"]):
+    for v in sorted(_list(api, f"artifacts/{plan['id']}/versions"), key=lambda v: v["number"]):
         set_at = ts(v["created_at"])
-        text = _get(api, f"issues/{issue['key']}/artifacts/{urllib.parse.quote(plan['slug'])}/versions/{v['number']}")
+        text = _get(api, f"artifacts/{plan['id']}/versions/{v['number']}")
         due = due_of(text.get("markdown") or "", set_at)
         if due is not None:
             return {"slug": plan["slug"], "set": set_at, "due": due}
@@ -88,7 +88,7 @@ def plan_date(api: Dispatch, issue: dict) -> dict | None:
 def read_project(api: Dispatch, project: str, since: dt.datetime, now: dt.datetime) -> dict:
     """{keys, issues}: every key of the project, and each issue that finished in [SINCE, NOW] with its span, labels
     and plan date."""
-    listed = _get(api, "issues", project=project)
+    listed = _list(api, "issues", project=project)
     recent = [i["key"] for i in listed if ts(i["updated_at"]) >= since]
 
     def one(key: str) -> dict | None:
