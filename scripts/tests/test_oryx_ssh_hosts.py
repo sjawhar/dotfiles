@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import pwd
+import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -62,12 +65,51 @@ class OryxSshHosts(unittest.TestCase):
         values = self.ssh_g("oryx")
         self.assertEqual(values["hostname"], ["oryx.thecybermonk.com"])
         self.assertEqual(values["user"], ["agent"])
-        self.assertEqual(values["proxycommand"], ["cloudflared access ssh --hostname %h"])
         self.assertEqual(values["hostkeyalias"], ["oryx.tail12ec1c.ts.net"])
         self.assertEqual(values["forwardagent"], ["yes"])
         self.assertEqual(values["controlmaster"], ["auto"])
         self.assertEqual(len(values["controlpath"]), 1)
         self.assertTrue(values["controlpath"][0].endswith("/.ssh/sockets/agent@oryx.thecybermonk.com-22"))
+
+    def test_oryx_signin_shows_its_url_and_opens_in_brave(self) -> None:
+        # cloudflared opens the Access sign-in with the first xdg-open on its
+        # PATH. Host oryx's ProxyCommand runs here with a cloudflared that does
+        # only that and a brave-browser that records its HOME and the URL it
+        # gets, in a new session with no terminal, so the URL goes to standard
+        # error. HOME is a temporary directory: Brave must still start with the
+        # account's home, where its signed-in profile is.
+        url = "https://oryx.thecybermonk.com/cdn-cgi/access/cli?token=test"
+        (self.home / ".dotfiles").symlink_to(DOTFILES)
+        fakes = Path(self.temp_dir.name) / "fakes"
+        fakes.mkdir()
+        opened = Path(self.temp_dir.name) / "opened"
+        scripts = {
+            "cloudflared": f"exec xdg-open {shlex.quote(url)}",
+            "brave-browser": f'printf "%s %s\\n" "$HOME" "$*" > {shlex.quote(str(opened))}.tmp'
+            + f" && mv {shlex.quote(str(opened))}.tmp {shlex.quote(str(opened))}",
+        }
+        for name, body in scripts.items():
+            _ = (fakes / name).write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+            (fakes / name).chmod(0o755)
+        command = self.ssh_g("oryx")["proxycommand"][0].replace("%h", "oryx.thecybermonk.com")
+
+        result = subprocess.run(
+            ["/bin/bash", "-c", f"exec {command}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env={"HOME": str(self.home), "PATH": f"{fakes}:/usr/bin:/bin", "WAYLAND_DISPLAY": "wayland-test"},
+            start_new_session=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"\n{url}\n", result.stderr)
+        deadline = time.monotonic() + 10
+        while not opened.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        account_home = pwd.getpwuid(os.getuid()).pw_dir
+        self.assertEqual(opened.read_text(encoding="utf-8"), f"{account_home} {url}\n")
 
     def test_oryx_hosts_offer_1password_then_the_yubikey_key(self) -> None:
         for host in ("oryx", "oryx-ssm"):
