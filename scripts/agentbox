@@ -10865,6 +10865,91 @@ check_durable() {
 }
 '
 
+# The box side of the Envoy NATS credential check, as natsCredential and brokerRouteConfigured
+# read it in cybermonklabs/legion packages/envoy-client/src/{envoy-settings,broker-credential}.ts,
+# with machineIdentity in packages/cipher-client/src/environment.ts. Check the route settings,
+# not a token trade. The single quotes are the point: everything expands inside the box.
+# shellcheck disable=SC2016
+ENVOY_NATS_CHECK='
+check_envoy_nats() {
+    local ej="$1" auth auth_source s n kind gap="" var
+    local route_vars=()
+    if [[ -n "${NATS_AUTH:-}" ]]; then
+        auth_source=NATS_AUTH
+        case "${NATS_AUTH:-}" in
+            broker) auth=broker ;;
+            none) auth=none ;;
+            *) auth=other ;;
+        esac
+    else
+        auth_source="envoy.natsAuth in $ej"
+        auth="$(jq -r "
+            .envoy | if type != \"object\" then \"\"
+            elif has(\"natsAuth\") | not then \"\"
+            elif .natsAuth == \"broker\" then \"broker\"
+            elif .natsAuth == \"none\" then \"none\"
+            else \"other\" end
+        " "$ej" 2>/dev/null)"
+    fi
+    if [[ "$auth" == other ]]; then
+        fail "$auth_source is neither broker nor none: box sessions take no inbound messages"
+        return 0
+    fi
+
+    s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
+    if [[ -n "$s" ]]; then
+        if [[ "$auth" == broker ]]; then
+            fail "$auth_source is broker, and envoy.natsSeed in $ej names an nkey seed: set one of the two (box sessions take no inbound messages)"
+        else
+            case "$s" in
+                "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing";;
+                *) ok "natsSeed set in $ej";;
+            esac
+        fi
+        return 0
+    fi
+    if [[ "$auth" != broker ]]; then
+        echo "note box: $ej names no natsSeed (envoy connects without a credential)"
+        return 0
+    fi
+
+    # Match the plugin trim() in any box locale, including non-breaking spaces and BOM.
+    local LC_ALL=C.UTF-8 whitespace
+    printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+    if [[ "${AGENT_SECRETS_URL:-}" != *[!"$whitespace"]* ]]; then
+        gap="AGENT_SECRETS_URL names no secrets broker to trade it at"
+    else
+        kind="${AGENT_SECRETS_MACHINE_IDENTITY:-}"
+        kind="${kind#"${kind%%[!"$whitespace"]*}"}"
+        kind="${kind%"${kind##*[!"$whitespace"]}"}"
+        case "$kind" in
+            "") gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine proves" ;;
+            kubernetes) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE) ;;
+            metadata) route_vars=(AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+            pool) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT) ;;
+            github-actions) route_vars=(ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+            device-login)
+                if [[ "${AGENT_SECRETS_DEVICE_LOGIN_FILE:-}" != *[!"$whitespace"]* && "${HOME:-}" != *[!"$whitespace"]* ]]; then
+                    gap="AGENT_SECRETS_DEVICE_LOGIN_FILE names no file and HOME names no home directory, so this machine has nowhere to keep its device login"
+                fi
+                ;;
+            *) gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine can prove; it takes kubernetes, metadata, pool, github-actions or device-login" ;;
+        esac
+        for var in "${route_vars[@]}"; do
+            if [[ "${!var:-}" != *[!"$whitespace"]* ]]; then
+                gap="$var is required by AGENT_SECRETS_MACHINE_IDENTITY=$kind"
+                break
+            fi
+        done
+    fi
+    if [[ -n "$gap" ]]; then
+        fail "$auth_source is broker, but $gap: box sessions take no inbound messages"
+    else
+        ok "box sessions present their broker token to the Envoy hub ($auth_source is broker; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
+    fi
+}
+'
+
 # A probe's name for a person, and the command that shows the same answer on the host.
 probe_label() {
     case "$1" in
@@ -10983,7 +11068,8 @@ probe_run secrets dockerhub aws google gcloud gke
 # Envoy and Dispatch as a box session reads them: the envoy.json `envoy config-path` names (for a
 # session without a profile of its own, the neutral file of the host, agentbox/mounts), the switch
 # of each section, the listener through `envoy` itself (the URL in the file or the default, through
-# the entrypoint relay, with the bearer in the file), the NATS by name, the seed command.
+# the entrypoint relay, with the bearer in the file), the NATS by name, and the NATS credential
+# as the plugin reads it.
 if ! ej="$("$DOTFILES_DIR/scripts/envoy" config-path 2>&1)"; then
     fail "$ej: box sessions have no Dispatch or Envoy"
 elif [ ! -r "$ej" ]; then
@@ -10999,12 +11085,7 @@ else
             out="$(ENVOY_MAX_TIME=3 "$DOTFILES_DIR/scripts/envoy" ps --json 2>&1)" && ok "envoy api answers ($(jq length <<<"$out") sessions)" || fail "envoy api: $(head -1 <<<"$out")"
             nu="$(jq -r ".envoy.natsUrls[0] // empty" "$ej" 2>/dev/null)"; hp="${nu#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"; case "$hp" in *:*) ;; *) hp="$hp:4222";; esac
             timeout 5 python3 -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "${hp%:*}" "${hp##*:}" 2>/dev/null && ok "envoy nats reachable ($hp)" || fail "envoy nats ${nu:-unset in $ej} unreachable"
-            s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
-            case "$s" in
-                "") echo "note box: $ej names no natsSeed (envoy connects without a credential)";;
-                "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing";;
-                *) ok "natsSeed set in $ej";;
-            esac
+            check_envoy_nats "$ej"
             ;;
         false) echo "note box: $ej turns Envoy off";;
         *) echo "note box: $ej has no envoy section with enabled true: box sessions have no Envoy";;
@@ -11139,7 +11220,7 @@ cmd_doctor() {
             # The host's durable figures of this moment, not of the launch above.
             local durable_env=()
             [[ -z "$DURABLE_DIR" ]] || durable_env=(-e "AGENTBOX_DURABLE_FS=$(durable_fs)")
-            box_out="$(docker exec --user ubuntu -w "$ws" ${durable_env[@]+"${durable_env[@]}"} "$box" bash -c "$PROBE_FUNCS$DURABLE_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
+            box_out="$(docker exec --user ubuntu -w "$ws" ${durable_env[@]+"${durable_env[@]}"} "$box" bash -c "$PROBE_FUNCS$DURABLE_CHECK$ENVOY_NATS_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
         else
             fail "host: doctor box did not reach sleep-running state"
         fi
@@ -11167,7 +11248,7 @@ cmd_doctor() {
 cmd_doctor_here() {
     [[ -n "${AGENTBOX_BOX:-}" ]] || die "doctor --here runs INSIDE a box; on the host run 'agentbox doctor'"
     local out fails name line
-    out="$(bash -c "$PROBE_FUNCS$DURABLE_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
+    out="$(bash -c "$PROBE_FUNCS$DURABLE_CHECK$ENVOY_NATS_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
     grep -vE '^@' <<<"$out"
     # Inside a box there is no host answer to compare with, so a credential the machine itself
     # may not hold is reported and never counted: `agentbox doctor` on the host is what tells a
