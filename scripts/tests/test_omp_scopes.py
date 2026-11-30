@@ -7,7 +7,9 @@ machine's $XDG_CONFIG_HOME/omp/context. No file, or a word that is neither, is U
 every context-scoped entry. A `host:` entry loads only on that short hostname, in every context. The
 shim builds the profile's mcp.json from omp/mcp.json without the servers excluded here, and names a
 settings overlay right after the dotfiles overlays whose skills.ignoredSkills is omp/config.yml's
-list, the machine's local overlay's, and every skill excluded here."""
+list, the machine's local overlay's, and every skill excluded here, and whose
+skills.customDirectories is every directory those overlays and the profile's own config.yml list,
+then each skill pool of skills-sources.json."""
 
 from __future__ import annotations
 
@@ -61,6 +63,9 @@ LOADS: dict[str, tuple[set[str], list[str], list[str]]] = {
     "theorem": ({"everywhere", "here", "work"}, ["elsewhere", "home"], ["elsewhere-skill", "home-skill"]),
     UNKNOWN: ({"everywhere", "here", "work", "home"}, ["elsewhere"], ["elsewhere-skill"]),
 }
+# The test's skills-sources.json: a pool under the dotfiles root, one elsewhere, one turned off.
+POOL_SOURCES = {"sources": [{"root": "plugins/a"}, {"root": "../elsewhere", "ompSkillsDir": "~/elsewhere/skills"},
+                            {"root": "vendor/off", "omp": False}]}
 
 
 def yaml_json(path: Path) -> object:
@@ -93,6 +98,10 @@ class OmpScopes(unittest.TestCase):
         (self.dot / "scopes.yml").write_text(MANIFEST, encoding="utf-8")
         self.caller = self.root / "caller.yml"
         self.caller.write_text("{}\n", encoding="utf-8")
+        pools = self.scratch.dotfiles / "skills-sources.json"
+        pools.unlink()
+        pools.write_text(json.dumps(POOL_SOURCES) + "\n", encoding="utf-8")
+        self.pools = [str(self.scratch.dotfiles / "plugins" / "a" / "skills"), "~/elsewhere/skills"]
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -130,11 +139,12 @@ class OmpScopes(unittest.TestCase):
         return overlay
 
     def ignored(self, overlay: Path) -> list[str]:
-        """The overlay's skills.ignoredSkills; it sets nothing else, so it overrides nothing else."""
+        """The overlay's skills.ignoredSkills; beside it the overlay sets only skills.customDirectories,
+        so it overrides nothing else."""
         data = yaml_json(overlay)
         assert isinstance(data, dict)
         self.assertEqual(list(data), ["skills"])
-        self.assertEqual(list(data["skills"]), ["ignoredSkills"])
+        self.assertLessEqual(set(data["skills"]), {"ignoredSkills", "customDirectories"})
         return data["skills"]["ignoredSkills"]
 
     def mcp(self, profile: str | None) -> dict[str, object]:
@@ -231,6 +241,26 @@ class OmpScopes(unittest.TestCase):
                 overlay = self.generated(profile, self.omp(*args), local)
                 self.assertEqual(self.ignored(overlay), CONFIG_IGNORED + ["elsewhere-skill", "work-*"])
                 local.unlink()
+
+    def test_the_overlay_lists_every_skill_directory(self) -> None:
+        """A later overlay's list replaces an earlier one's, so the overlay carries the directories of
+        the local overlay, omp/config.yml and the profile's own config.yml (oryx's names
+        ~/src/dojo/skills), then the pools. omp reads them at every skill discovery; it dropped the
+        pools an extension fed it the first time a session named a skill it lacked (HOME-380)."""
+        self.context_file("personal\n")
+        (self.dot / "config.yml").unlink()
+        (self.dot / "config.yml").write_text(
+            "skills:\n  customDirectories:\n    - ~/config-dir\n    - ~/shared-dir\n", encoding="utf-8")
+        local = self.dot / "config.local.yml"
+        local.write_text("skills:\n  customDirectories:\n    - ~/local-dir\n    - ~/shared-dir\n", encoding="utf-8")
+        (self.agent(None) / "config.yml").write_text("skills:\n  customDirectories:\n    - ~/profile-dir\n",
+                                                     encoding="utf-8")
+        data = yaml_json(self.generated(None, self.omp(), local))
+        assert isinstance(data, dict)
+        directories = data["skills"]["customDirectories"]
+        self.assertEqual(len(directories), len(set(directories)), directories)
+        self.assertEqual(set(directories),
+                         {"~/local-dir", "~/shared-dir", "~/config-dir", "~/profile-dir", *self.pools})
 
     def test_a_nested_launch_names_one_overlay(self) -> None:
         """A session's PI_CONFIG_FILES reaches every omp it starts. The child drops the overlay its

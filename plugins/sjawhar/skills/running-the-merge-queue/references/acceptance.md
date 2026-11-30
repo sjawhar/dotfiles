@@ -4,7 +4,7 @@ Read for any change to what executes: infrastructure, task data, agent or harnes
 
 ## Evidence rules
 
-- The proof is `opening-a-pr`'s step 4 (its `proof.md`): the owner runs it on a production-like surface, with the markers `RAN`, `BLOCKED`, `WAIVED-BY-SAMI`. The queue adds:
+- The proof is `opening-a-pr`'s step 4 (its `proof.md`). The queue adds:
 - The owner also owns the later production check. It comes after the proof, never in its place. CI, unit tests, an internal helper or testing after merge do not replace the proof.
 - A build, unit suite, import or low-level probe is groundwork, not the scenario. A green pipeline does not prove that it scheduled the changed path.
 - Each required scenario row records the behavior or contract, the consuming component with its revision or config, the environment, the entry point and exact command, run ID, outcome, duration and evidence link. A row that claims two commits have the same tree names both SHAs and the tree hash.

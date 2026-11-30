@@ -516,14 +516,14 @@ PY
     else
         fail "slack MCP: live Slack credentials: $got (all live credentials: $live)"
     fi
-    # anthropic/ goes through model-gateway with the dev-box@ token (omp/models.local.yml, written
-    # by sami-devbox-provision's secrets step): a real turn from inside the box.
+    # anthropic/ and google/ go through the model gateway with this box's per-call token (omp/models.local.yml's
+    # built-in entries, dispatch://INFRA-5923): a real turn from inside the box.
     got="$(timeout 200 omp -p "say ok" --model anthropic/claude-opus-4-8 2>&1 | tail -1)"
-    [[ "${got,,}" == *ok* ]] && ok "anthropic/claude-opus-4-8 through model-gateway answers: $got" || fail "anthropic/claude-opus-4-8: $got"
-    # The slow role (omp/config.yml's Codex route) and the cross-family agents' model, the gateway's
-    # Sol that devbox/sami-devbox-model-routes gives astra, astra-api and gpt-api, each answer a real
-    # turn. A fail prints "Use /login" or an HTTP 4xx.
-    for model in @slow model-gateway-openai/openai/gpt-6.1-sol:xhigh; do
+    [[ "${got,,}" == *ok* ]] && ok "anthropic/claude-opus-4-8 through the model gateway answers: $got" || fail "anthropic/claude-opus-4-8: $got"
+    # The slow role (omp/config.yml's Codex route), the gateway's Sol that omp/config.local.yml gives the
+    # review and oracle roles and the cross-family agents (devbox/sami-devbox-model-routes), and the gateway's
+    # Gemini each answer a real turn. A fail prints "Use /login" or an HTTP 4xx.
+    for model in @slow openai/gpt-6.1-sol:xhigh google/gemini-4-neon; do
         got="$(timeout 200 omp -p "say ok" --model "$model" 2>&1 | tail -1)"
         [[ "${got,,}" == *ok* ]] && ok "$model answers a real turn: $got" || fail "$model: $got"
     done
@@ -554,9 +554,9 @@ gateway_check() {
     # This box's own account, which the gateway's list serves as team `box` with no pins
     # (shared/boxaccounts' dev-box@ entry); the metadata relay serves its token with no mint here.
     [[ "$email" == "$ACCOUNT" && "$aud" == model-gateway-gce ]] && ok "model gateway: minted an ID token for $email, audience $aud" || fail "model gateway: minted token: want $ACCOUNT for model-gateway-gce, got ${email:-none} for ${aud:-none}"
-    # The gateway sessions use: the model-gateway provider's baseUrl in omp/models.local.yml.
-    url="$(awk '/^  model-gateway:/ { p = 1; next } p && /baseUrl:/ { print $2; exit } /^  [^ ]/ { p = 0 }' "$DOTFILES_DIR/omp/models.local.yml" 2>/dev/null)"
-    [[ -n "$url" ]] || { fail "model gateway: no model-gateway baseUrl in $DOTFILES_DIR/omp/models.local.yml"; return; }
+    # The gateway sessions use: the built-in anthropic provider's baseUrl in omp/models.local.yml.
+    url="$(yq -r '.providers.anthropic.baseUrl // ""' "$DOTFILES_DIR/omp/models.local.yml" 2>/dev/null)"
+    [[ -n "$url" ]] || { fail "model gateway: no anthropic baseUrl in $DOTFILES_DIR/omp/models.local.yml"; return; }
     code="$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$url/v1/models" 2>&1)"
     [[ "$code" == 200 ]] && ok "model gateway: $url/v1/models with a freshly minted token: 200" || fail "model gateway: $url/v1/models with a freshly minted token answered $code"
     # And a token it cannot verify is refused, so the 200 above was the token's doing.
@@ -1431,29 +1431,29 @@ host() {
     dispatch_cli_check "on the host"
     local missing
     mise_check
-    # Both gateway providers sign in with a token minted per call, and no file path is left in the
-    # built models.yml (dispatch://INFRA-993/comment/be112388). The built-in `anthropic` provider
-    # is deliberately NOT given the gateway's baseUrl: every Claude chain ends on `anthropic/...`,
-    # so routing it through the gateway too would leave a down gateway with no Claude at all
-    # (omp/models.yml, the `anthropic` provider's comment; the assertion that demanded the opposite
-    # stood here until 2026-11-05 and had been failing since the direct route was restored).
+    # The gateway's built-in entries sign in with a token minted per call, and no file path is left in
+    # the built models.yml (dispatch://INFRA-993/comment/be112388). Only built-in provider ids reach the
+    # gateway (dispatch://INFRA-5923): `anthropic`, `openai` and `google` each hold its baseUrl and the
+    # key command, and no custom provider id is declared.
     local want="!$DOTFILES_DIR/scripts/gateway-token"
-    missing="$(WANT="$want" yq '.providers["model-gateway"].apiKey == strenv(WANT) and .providers["model-gateway-openai"].apiKey == strenv(WANT)' "$HOME/.omp/agent/models.yml" 2>&1)"
-    [[ "$missing" == true ]] && ok "omp models.yml: both gateway providers mint their token per call ($want)" || fail "omp models.yml: a gateway provider does not use $want: $missing"
+    missing="$(WANT="$want" yq '[.providers.anthropic.apiKey, .providers.openai.apiKey, .providers.google.apiKey] | all_c(. == strenv(WANT))' "$HOME/.omp/agent/models.yml" 2>&1)"
+    [[ "$missing" == true ]] && ok "omp models.yml: anthropic, openai and google mint their gateway token per call ($want)" || fail "omp models.yml: a gateway entry does not use $want: $missing"
+    missing="$(yq -r '[.providers | keys | .[] | select(. != "anthropic" and . != "openai" and . != "google")] | join(" ")' "$HOME/.omp/agent/models.yml" 2>&1)"
+    [[ -z "$missing" ]] && ok "omp models.yml: only built-in provider ids" || fail "omp models.yml: custom provider ids declared: $missing"
     missing="$(yq -r '[.providers[] | (.apiKey // "")] | map(select(test("/ossv-box/|/verified-grader/"))) | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 0 ]] && ok "omp models.yml: no provider reads a cached gateway credential file" || fail "omp models.yml: $missing provider(s) still read a cached gateway credential file"
-    # The cross-family agents go to the gateway's Sol (devbox/sami-devbox-model-routes): astra,
-    # astra-api and gpt-api name model-gateway-openai/openai/gpt-6.1-sol, and the slow and deep roles
-    # and the sami-proxy agent are left to omp/config.yml.
-    local routes_got routes_want="model-gateway-openai/openai/gpt-6.1-sol:xhigh model-gateway-openai/openai/gpt-6.1-sol:xhigh model-gateway-openai/openai/gpt-6.1-sol:xhigh unset unset unset"
-    routes_got="$(yq -r '[.task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .modelRoles.slow, .modelRoles.deep, .task.agentModelOverrides["sami-proxy"]] | map(. // "unset") | join(" ")' "$DOTFILES_DIR/omp/config.local.yml" 2>&1)"
+    # The cross-family agents and the review and oracle roles go to the gateway's Sol
+    # (devbox/sami-devbox-model-routes), and the slow and deep roles and the sami-proxy agent are left
+    # to omp/config.yml.
+    local routes_got routes_want="openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol-flex:xhigh openai/gpt-6.1-sol-flex:high unset unset unset"
+    routes_got="$(yq -r '[.task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .modelRoles.review[0], .modelRoles.oracle[0], .modelRoles.slow, .modelRoles.deep, .task.agentModelOverrides["sami-proxy"]] | map(. // "unset") | join(" ")' "$DOTFILES_DIR/omp/config.local.yml" 2>&1)"
     if [[ "$routes_got" == "$routes_want" ]]; then
-        ok "omp config.local.yml: astra, astra-api and gpt-api use model-gateway-openai's Sol; slow, deep and sami-proxy take config.yml"
+        ok "omp config.local.yml: sol, astra, astra-api, gpt-api, review and oracle use the gateway's Sol; slow, deep and sami-proxy take config.yml"
     else
-        fail "omp config.local.yml: astra, astra-api, gpt-api, slow, deep, sami-proxy want: $routes_want; got: $routes_got"
+        fail "omp config.local.yml: sol, astra, astra-api, gpt-api, review, oracle, slow, deep, sami-proxy want: $routes_want; got: $routes_got"
     fi
-    missing="$(yq '[.providers["model-gateway"].models[].id | select(test("^openai/"))] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
-    [[ "$missing" =~ ^[0-9]+$ && "$missing" -ge 2 ]] && ok "omp models.yml: model-gateway declares $missing openai/ models" || fail "omp models.yml: model-gateway's openai/ models: want 2 or more, got: $missing"
+    missing="$(yq '[.providers.openai.models[].id | select(test("^gpt-6.1-sol-flex"))] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
+    [[ "$missing" == 2 ]] && ok "omp models.yml: openai declares the gateway's two Flex tiers" || fail "omp models.yml: openai's Flex models: want 2, got: $missing"
     # The login-file walk runs with --mark-ready (the marker says no person's login is on any disk) and
     # alone with --logins. Its last measured run took 4,926 s (2026-11-23 04:12-05:34Z, at a load of 82
     # to 131 on 288 CPUs), which made every default run take hours (dispatch://INFRA-5287).

@@ -39,7 +39,7 @@ before you consume.
   operation: the edit and write tools resolve a relative path against the session's working
   directory, which for a coordinator's lanes is the canonical checkout, whatever you `cd` to. Three
   lanes wrote there that way on 2026-10-01 alone. **Before you yield, run
-  `canonical-untouched ~/src/<repo>`;** it must print nothing and exit 0. A file it lists that you
+  `canonical-untouched ~/src/<repo>`;** it must pass, as its header says. A file it lists that you
   wrote is yours to put back, and say so; one you did not write belongs to someone else, so leave it
   and report it.
 - **Run a `git --git-dir=<repo>/.git` command from a scratch directory of your own**
@@ -96,8 +96,7 @@ the most when missed.
 - **Reply to a review thread through the REST reply route, `gh api
   repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies -f body=…`, which the `gh` shim
   judges by its repository.** gh fills in `{owner}` and `{repo}`; write the number and the comment
-  id yourself. A raw GraphQL reply (`addPullRequestReviewThreadReply`) is read as public, so the
-  shim refuses it when its body holds a listed leak term, even on a private repository.
+  id yourself.
 - **A GraphQL mutation such as `resolveReviewThread` names no repository, so the `gh` shim cannot
   tell which GitHub App installation to use and may pick one that cannot see the pull request: the
   call fails `NOT_FOUND` while a query on the same thread works.** Run it with

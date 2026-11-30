@@ -9,7 +9,7 @@ interruptMode: never
 ---
 # The GitHub API budget is shared
 
-Every agent session reaches GitHub through one App installation per organization. Its REST budget (15,000 calls an hour on theorem-labs, 11,650 on sjawhar) is shared by every session on every machine, and a script that spends it stops every lane's `gh` until the hour resets. On 2026-11-03 three CI sweeps of `actions/runs/<id>/jobs` over about 10,000 runs spent the whole theorem-labs hour by 07:58Z.
+Every agent session reaches GitHub through one App installation per organization. Its REST budget is shared by every session on every machine, and a script that spends it stops every lane's `gh` until the hour resets. On 2026-11-03 three CI sweeps of `actions/runs/<id>/jobs` over about 10,000 runs spent the whole theorem-labs hour by 07:58Z.
 
 Before a script makes more than about 500 calls:
 

@@ -1,7 +1,6 @@
 # shellcheck shell=bash disable=SC2034 # the variables this sets are for the script that sources it
 # throwaway-repository.sh: the one test of a throwaway repository, sourced by scripts/omp-session-trailer, which
-# leaves the Omp-Session trailer off a commit in one, and by shims/git, whose `git commit` runs without the leak-term
-# hooks in one. One copy, so the two cannot drift.
+# leaves the Omp-Session trailer off a commit in one.
 #
 # A throwaway repository is one a test makes, with mkdtemp or a clone of another it made. Its common directory,
 # resolved through symlinks, lies under a temporary root by whole path components (/tmpfoo is not under /tmp): $TMPDIR,
@@ -10,11 +9,10 @@
 # file:// URL of one, that resolves to a path under a temporary root: a test fixture's clone of its own bare
 # `origin.git` is one (dispatch://INFRA-4003). A remote with a network URL, a remote helper's (`<transport>::<address>`,
 # remote.<name>.vcs), a relative path (the name of a remote with no URL), or a path that does not exist makes it no
-# throwaway one. So its commits reach only another repository under a temporary root but by a push to a URL, and
-# shims/git scans every push to a public or unreadable GitHub repository. A new repository under ~/src is not one, and
-# nor is a /tmp worktree of a repository with a GitHub remote: its common directory and its remotes are that
-# repository's. A repository this cannot read is not one. shims/git's prune_is_safe asks another question (where no
-# other session can register a worktree), with roots of its own and no remote test.
+# throwaway one. So its commits reach only another repository under a temporary root but by a push to a URL. A new
+# repository under ~/src is not one, and nor is a /tmp worktree of a repository with a GitHub remote: its common
+# directory and its remotes are that repository's. A repository this cannot read is not one. shims/git's prune_is_safe
+# asks another question (where no other session can register a worktree), with roots of its own and no remote test.
 #
 # throwaway_repository GIT [GIT_OPTION…] succeeds when the repository `GIT [GIT_OPTION…]` works in is a throwaway one.
 # It sets throwaway to why: `yes`; `remote` (a remote is not a local path under a temporary root); `remote-unread` (git

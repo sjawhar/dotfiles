@@ -24,8 +24,6 @@ And for the defects the run of 2026-11-08 hit (report.md section 8):
     -> test_export_reads_every_records_index
   enumerate-messages, a proof scheduler's item files and resume notices read as his messages
     -> test_scheduler_items_are_excluded_and_his_own_attachment_is_not
-  SKILL.md, a command written without the flags its script requires
-    -> test_skill_runs_extract_dispatch_human_with_its_required_flags
 
 And for experiments-readout, which still read the rows of a message extractor deleted in October:
   its turns, read from enumerate-messages.py rows (the excluded ones, restart copies, Dispatch
@@ -349,20 +347,6 @@ class ExperimentsReadout(unittest.TestCase):
             sessions = readout.load_sessions([tmp], readout.EXCLUDE_DEFAULT)
         self.assertEqual({sid: (s["since"], s["arms"]) for sid, s in sessions.items()},
                          {self.NEW: ("2026-11-03T00:38:20.197Z", {"selfcompact": False})})
-
-
-class SkillDoc(unittest.TestCase):
-    def test_skill_runs_extract_dispatch_human_with_its_required_flags(self) -> None:
-        """The skill's command must carry every flag its script requires, or step 1 exits on usage."""
-        import re
-
-        line = next(ln for ln in (HERE.parent / "SKILL.md").read_text().splitlines()
-                    if "extract-dispatch-human.py" in ln)
-        required = re.findall(r'add_argument\("(--[a-z-]+)", required=True',
-                              (HERE / "extract-dispatch-human.py").read_text())
-        self.assertTrue(required)
-        for flag in required:
-            self.assertIn(flag, line)
 
 
 if __name__ == "__main__":

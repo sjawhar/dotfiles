@@ -328,11 +328,11 @@ class Machines(unittest.TestCase):
 
 
 class SystemPython(unittest.TestCase):
-    """The tools step's check that /usr/bin/python3 is Python 3.11 or later, which shims/jj and
-    scripts/leak-terms-check need for tomllib; `--python-check PYTHON` runs it alone on PYTHON."""
+    """The tools step's check that /usr/bin/python3 is Python 3.11 or later, which shims/jj needs for tomllib;
+    `--python-check PYTHON` runs it alone on PYTHON."""
 
-    WHY = ("dotfiles needs Python 3.11 or later there: shims/git, shims/jj and scripts/leak-terms-check run it by "
-           "that path, and shims/jj and scripts/leak-terms-check import tomllib, which Python has from 3.11")
+    WHY = ("dotfiles needs Python 3.11 or later there: shims/git and shims/jj run it by that path, and shims/jj "
+           "imports tomllib, which Python has from 3.11")
 
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp())

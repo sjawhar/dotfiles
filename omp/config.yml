@@ -29,28 +29,25 @@ modelRoles:
   # openai/gpt-5.6-terra, about $560-1,065/day in telemetry (which sees about
   # half the key's bill; agent_spend.spend_daily, 11-01 to 11-03), moved with
   # Astra (dispatch://INFRA-165, Sami's Sol preference dispatch://BET-545).
-  # A role may list models; the first one the machine declares is used. Both
-  # machines declare `model-gateway-openai/openai/...`, the first entry of each
-  # list below. The `model-gateway/openai/...` entries are there only for a
-  # session that knows no `model-gateway-openai` id; the agent files that list
-  # both names (omp/agents/oracle.md, sol.md, astra-api.md, gpt-api.md) do the
-  # same. Their chains below end on Codex Sol and name no Anthropic model, so a
-  # gate with nothing reachable refuses.
+  # A role may list models; the first one the machine declares is used. The
+  # gateway's GPT-6.1 Sol (`openai/gpt-6.1-sol-flex`, then `openai/gpt-6.1-sol`)
+  # is named only in the machine-local omp/config.local.yml of a machine whose
+  # built-in `openai` provider points at the gateway (sami-devbox), so a machine
+  # without the gateway never resolves these roles to a per-token OpenAI key
+  # (dispatch://INFRA-5923). Here they name GPT-6.1 Sol on the Codex
+  # subscription. Their chains below and in that file end on Codex Sol and name
+  # no Anthropic model, so a gate with nothing reachable refuses.
   #
-  # 2026-11-04: both roles lead on the gateway's Flex tier
-  # (`openai/gpt-6.1-sol-flex`, the cheaper queued tier of the same model),
-  # approved by the INFRA lead on agentvm's measurement of 40 review-sized
-  # calls: p50 6.9 s, p95 30.2 s, max 48.6 s, 0 failures. `-flex` (not
-  # `-flex-only`) promotes itself to standard on a real 429, a server-fault
-  # 5xx or a timeout with no answer, and the standard ids follow it here, so a
-  # machine that does not declare Flex falls through to standard rather than
-  # failing. Undo = revert this commit; the triggers are fallback share over
+  # 2026-11-04: on the gateway machine both roles lead on the gateway's Flex
+  # tier (`openai/gpt-6.1-sol-flex`, the cheaper queued tier of the same
+  # model), approved by the INFRA lead on agentvm's measurement of 40
+  # review-sized calls: p50 6.9 s, p95 30.2 s, max 48.6 s, 0 failures. `-flex`
+  # (not `-flex-only`) promotes itself to standard on a real 429, a
+  # server-fault 5xx or a timeout with no answer, and the standard id follows
+  # it in that machine's list. The triggers to undo it are fallback share over
   # 10%, p95 over 90 s, or any handler timeout.
   review:
-    - model-gateway-openai/openai/gpt-6.1-sol-flex:xhigh
-    - model-gateway/openai/gpt-6.1-sol-flex:xhigh
-    - model-gateway-openai/openai/gpt-6.1-sol:xhigh
-    - model-gateway/openai/gpt-6.1-sol:xhigh
+    - openai-codex/gpt-6.1-sol:xhigh
   # The Legion plugin's agents name these two roles: oracle for oracle and
   # plan-gap-analyst, deep for deep-worker. Unmapped, those agents fail with
   # "No model selected". Same models as omp/agents/oracle.md and deep.md (@slow).
@@ -63,10 +60,7 @@ modelRoles:
   # descriptions say, and which a caller who needs a cross-family read answers
   # by dispatching sol by name.
   oracle:
-    - model-gateway-openai/openai/gpt-6.1-sol-flex:high
-    - model-gateway/openai/gpt-6.1-sol-flex:high
-    - model-gateway-openai/openai/gpt-6.1-sol:high
-    - model-gateway/openai/gpt-6.1-sol:high
+    - openai-codex/gpt-6.1-sol:high
   deep: openai-codex/gpt-5.6-terra:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
   # pi-envoy's AskGate asks this role (else `default`) before each Dispatch write.
@@ -180,85 +174,50 @@ retry:
     # 2026-11-03 (INFRA cost cut, dispatch://INFRA-165): per-token
     # openai/gpt-6-astra cost about $19.8k/day once the Codex window was spent
     # (11-02 ~21:00Z), since it was the astra chain's first link. Both astra
-    # keys now go to GPT-6.1 Sol through Theorem's model gateway (Sami's
-    # preference, dispatch://BET-545), then Codex Sol, and never to a per-token
-    # `openai/` model. Codex Astra stays the `astra` agent's own model: a
-    # subscription, not per-token, used whenever its window is open. Both
-    # machines declare the gateway's Sol as `model-gateway-openai/openai/gpt-6.1-sol`;
-    # sami-devbox also declares the same route as `model-gateway/openai/gpt-6.1-sol`
-    # (devbox/sami-devbox-model-routes: one URL, one `scripts/gateway-token`
-    # key), an id older sessions there still know; its agent overrides name
-    # `model-gateway-openai/openai/gpt-6.1-sol`. So a chain names the gateway once,
-    # and no chain walks from one of those ids to the other: on sami-devbox that
-    # hop sends the same request to the same route again (two cyber_policy
-    # refusals of one Sol review on 2026-11-21 were sent again exactly that way).
+    # keys now go to GPT-6.1 Sol and never to a per-token `openai/` model: on a
+    # machine whose built-in `openai` provider points at Theorem's model
+    # gateway, its omp/config.local.yml sends them to the gateway's Sol first
+    # (Sami's preference, dispatch://BET-545); here they go to Codex Sol. Codex
+    # Astra stays the `astra` agent's own model: a subscription, not per-token,
+    # used whenever its window is open.
     openai-codex/gpt-6-astra:high:
       - anthropic/claude-opus-5-5:xhigh
     openai-codex/gpt-6-astra:
-      - model-gateway-openai/openai/gpt-6.1-sol
       - openai-codex/gpt-6.1-sol
     openai/*: []
     openai/gpt-6-astra:
-      - model-gateway-openai/openai/gpt-6.1-sol
       - openai-codex/gpt-6.1-sol
     openai/gpt-5.6-terra:
-      - model-gateway-openai/openai/gpt-6.1-sol
       - openai-codex/gpt-6.1-sol
     # The `sol` agent (agents/sol.md), the default cross-family subagent since
-    # Sami's preference of 2026-11-02 (dispatch://BET-545). Its model is
-    # GPT-6.1 Sol through Theorem's model gateway, a provider only this box's
-    # omp/models.local.yml declares; its one fallback is GPT-6.1 Sol on the
-    # Codex subscription, and the two keys name each other as the astra pair
-    # does. `model-gateway-openai/*: []` keeps any other model on that provider
-    # off the Anthropic `default` chain, and the codex key keeps Codex Sol off
-    # `openai-codex/*` below, which ends on Claude. No per-token `openai/` link:
-    # the gateway bills OpenAI under team `box`'s budget instead -- which is
-    # still PER TOKEN, not flat-rate (measured 2026-11-04, see the note at the
-    # top of this file). Reaching OpenAI through the gateway changes who is
-    # billed, not how. Measured
-    # 2026-11-03 03:42-03:45Z from scratch sessions: the gateway served
-    # `openai/gpt-6.1-sol` through a bash tool call; with the gateway
-    # unreachable, and on a machine without the provider, the spawn fell to
-    # Codex Sol and refused (`usage_limit_reached`) instead of answering.
-    # The Flex tier the @review and @oracle chains lead on. Named explicitly so
-    # `model-gateway-openai/*: []` below does not leave a Flex call without a
-    # fallback: the standard tier under the same provider name, then Codex Sol.
-    # HDO maxed out with an auto-regulating back-off (Sami, 2026-11-05 08:50Z; chain shape from GATE 14:44Z).
-    # The chain head is the BARE id on purpose: `claude-opus-5-5` hits the gateway's dedicated Opus 5.5 group
-    # with its own HDO/HDO V2 session pin, where `anthropic/claude-opus-5-5` hits the anthropic/* wildcard --
-    # same model, different group, different pinning. Both Fables are served on HDO V2 only and every HDO
-    # team allows anthropic/*. Gateway-qualified on purpose: `anthropic/claude-fable-5-1` is the GATEWAY's
-    # own model id (omp models model-gateway lists it), so a bare two-segment entry would resolve to the
-    # DIRECT anthropic provider, which does not serve Fable at all. All three verified with real
-    # completions at 14:45Z before this landed: 200, 200, 200.
-    model-gateway/claude-opus-5-5:
-      - model-gateway/anthropic/claude-fable-5-1
-      - model-gateway/anthropic/claude-fable-5
-    model-gateway-openai/openai/gpt-6.1-sol-flex:
-      - model-gateway-openai/openai/gpt-6.1-sol
-      - openai-codex/gpt-6.1-sol
-    model-gateway/openai/gpt-6.1-sol-flex:
-      - model-gateway/openai/gpt-6.1-sol
-      - openai-codex/gpt-6.1-sol
-    model-gateway-openai/openai/gpt-6.1-sol:
-      - openai-codex/gpt-6.1-sol
-    # This provider serves only OpenAI ids, so anything else on it refuses
-    # instead of answering from Claude.
-    model-gateway-openai/*: []
-    model-gateway/openai/gpt-6.1-sol:
-      - openai-codex/gpt-6.1-sol
+    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.1 Sol:
+    # through Theorem's model gateway where a machine has it (that machine's
+    # omp/config.local.yml names `openai/gpt-6.1-sol` and the keys that send it
+    # and Codex Sol to each other), else on the Codex subscription. No per-token
+    # `openai/` link: the gateway bills OpenAI under team `box`'s budget instead
+    # -- which is still PER TOKEN, not flat-rate (measured 2026-11-04, see the
+    # note at the top of this file). Reaching OpenAI through the gateway changes
+    # who is billed, not how. Measured 2026-11-03 03:42-03:45Z from scratch
+    # sessions: the gateway served `openai/gpt-6.1-sol` through a bash tool
+    # call; with the gateway unreachable, and on a machine without it, the spawn
+    # fell to Codex Sol and refused (`usage_limit_reached`) instead of answering.
+    # The empty key below keeps Codex Sol off `openai-codex/*`, which ends on
+    # Claude, so a machine without the gateway refuses there as well.
+    #
     # 2026-11-06 23:4xZ: the old OSS-named provider aliases and their mirror chains are
     # GONE, with those aliases in each machine's models.local.yml, in one cutover (Sami,
     # INFRA-481: the gateway is Theorem's, not OSS Verify's, and is not to carry that name).
+    # 2026-11-29: the custom ids `model-gateway` and `model-gateway-openai` went the same way
+    # (dispatch://INFRA-5923): the gateway is reached under omp's built-in provider ids, and
+    # sami-devbox's omp/config.local.yml keeps one migration key per retired selector.
     #
-    # They existed because the 14:55Z rename on 11-05 moved every chain key here to
+    # The aliases existed because the 14:55Z rename on 11-05 moved every chain key here to
     # model-gateway* while the aliases still served live arms: a session on an alias matched NO
     # key and NO guard, resolved `default` -- which is Claude -- and 64 turns of #18131 round 7
     # were written by Anthropic under a Sol verdict. The lesson is kept as the rule below, not
     # as a second set of names: NO chain key may resolve to `default`, and the cutover check is
     # that every id named by an agent or a chain resolves to a declared provider.
-    openai-codex/gpt-6.1-sol:
-      - model-gateway-openai/openai/gpt-6.1-sol
+    openai-codex/gpt-6.1-sol: []
     # openai-codex/gpt-5.5 was retired from the catalog; the resolver already
     # matched it to gpt-5.6-terra, which has its own chain below.
     openai-codex/gpt-5.6-sol:
@@ -391,7 +350,7 @@ task:
 # the threshold. AGENTC-1288, Sami, 2026-09-30.
 compaction:
   methodOrder: [shake, remote, snapcompact, handoff, soft]
-  # Keep gateway Sol prompts under OpenAI's 272,000-token long-context line.
+  # Keep GPT-6.1 Sol prompts under OpenAI's 272,000-token long-context line.
   # Past it, OpenAI bills the WHOLE request at 2x input and cache rates and 1.5x
   # output. Measured by the cost lead from OpenAI's own report: of $12,978 of Sol
   # spend on the gateway project to ~09Z on 2026-11-04, $8,663 — 67% — was requests
@@ -411,11 +370,11 @@ compaction:
   # the effort suffixes (`:xhigh`, `:high`) the review and oracle roles pin.
   # A per-agent task.agentCompactionThresholdOverrides entry still outranks these.
   modelThresholds:
-    model-gateway-openai/openai/gpt-6.1-sol*: "f250000"
-    model-gateway/openai/gpt-6.1-sol*: "f250000"
-    # The 2026-11-05 14:54Z provider rename moved these keys to model-gateway*; the old
-    # OSS-named duplicates were deleted on 2026-11-07 with the provider aliases themselves
-    # (INFRA-481), once every machine's config.local.yml routed roles at model-gateway* ids.
+    openai/gpt-6.1-sol*: "f250000"
+    # The 2026-11-05 14:54Z provider rename moved these keys to model-gateway*, and on
+    # 2026-11-29 they moved to the built-in `openai` id (dispatch://INFRA-5923). The prefix
+    # covers the Flex tiers. sami-devbox's omp/config.local.yml keeps the retired ids' keys
+    # while a running omp can still serve them.
 advisor:
   enabled: true
 # omp's own interceptor stays on in this shared file: a session that predates the experiments

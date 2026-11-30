@@ -14,9 +14,9 @@
 #
 # The one other exception is a throwaway repository, one a test makes with mkdtemp or
 # clones from another it made: its common directory under a temporary root, and no remote
-# but local paths under one, by the one test in scripts/throwaway-repository.sh, which the
-# commit of shims/git shares. Such a commit can never reach a remote but by a push, and a
-# test that asserts its own commit message exactly failed in every agent session
+# but local paths under one, by the one test in scripts/throwaway-repository.sh. Such a
+# commit can never reach a remote but by a push, and a test that asserts its own commit
+# message exactly failed in every agent session
 # (oh-my-pi's pi-vcs read_objects_logs_and_refs; librarian ledger L1123). A new repository
 # under ~/src keeps its trailer from its first commit, and a /tmp worktree of a repository
 # with a GitHub remote keeps it. Anything this cannot read keeps the trailer: attribution

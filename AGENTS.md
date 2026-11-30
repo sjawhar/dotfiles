@@ -27,11 +27,10 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 - `vendor/` holds third-party clones the installers make: never edit them there.
 - Upgrade a pinned tool without asking, then say what changed and how to roll it back. Ask Sami first when running sessions must restart for it (bun, node, omp).
 - Two places build an agent session's environment: `scripts/agent-session`, which every host launcher execs, and `session_env()` in `scripts/agentbox`, for a box. A change every session needs goes in both: a launcher without it makes its sessions act as Sami on GitHub or Google Cloud, lose Envoy messaging, or commit as the wrong author.
-- This repository is public. It keeps the terms that must not reach a public place only in the encrypted `leak-terms.sops.yaml`: change it only with `sops edit leak-terms.sops.yaml`, and never put a term in a file, an argument or the environment.
 
 ## Tests and lint
 
-- Python, installers included, from the repository root: `PYTHONPATH=. uvx pytest scripts/tests shims/tests` (some tests import `scripts.tests`). One file: `uvx pytest scripts/tests/test_ensure_link.py`. CI runs only part of `scripts/tests` and none of `shims/tests`, and no CI result holds a merge.
+- Python, installers included, from the repository root: `PYTHONPATH=. uvx pytest scripts/tests shims/tests` (some tests import `scripts.tests`). One file: `uvx pytest scripts/tests/test_ensure_link.py`. `.github/workflows/` says what CI runs and whether a result holds a merge.
 - Lint with the pinned `shellcheck <file>` and `basedpyright <file>`.
 
 ## Environment Facts
@@ -40,7 +39,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 - Envoy tools exist only in Sami's own sessions: do not tell anyone else to use them.
 - On the devbox the Dispatch token in a session's `envoy.json` is the shared token deployed for agent sessions, not Sami's personal credential: a session may read it there. Never commit it.
 - systemd user lingering must stay enabled (`loginctl enable-linger <user>`): without it the user's services die with the last login session. Cleanup of "lingering processes" is unrelated; do not disable linger.
-- To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost:12802` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box, or in an agent box, reach his laptop's `localhost`.
+- To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box, or in an agent box, reach his laptop's `localhost`.
 - A dev box reaches the laptop's YubiKey through forward's pcsc channel (`forward doctor` shows it). On the laptop, polkit refuses PC/SC to SSH-session processes and permits systemd `--user` ones: test with `systemd-run --user`, never a raw SSH shell.
 
 ## Commit signing and identity

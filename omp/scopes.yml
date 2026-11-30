@@ -18,12 +18,10 @@ mcp:
   retell: {context: personal}
 skills:
   chat-hub: {host: oryx}
-  home-assistant: {context: personal}
   skiplagged: {context: personal}
   story-development: {context: personal}
   disk-hygiene: {context: theorem}
   making-explainer-videos: {context: theorem}
   outside-message: {context: theorem}
   skill-librarian: {context: theorem}
-  using-gcloud: {context: theorem}
   writing-a-standup-recap: {context: theorem}

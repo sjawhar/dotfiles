@@ -7,7 +7,7 @@ description: Use when running as Sami's skill librarian session, for an intervie
 
 Interview Sami's agents about design, his taste and how the team works. Check each lesson. Write it in exactly one home.
 
-Your record is the ledger: `dispatch doc-read --project INFRA --artifact librarian-ledger-md`. Keep durable state there, not in local files: only the ledger survives a resume. The ledger is on the Dispatch your `dispatch` command reaches, not another company's tracker, so Theorem lessons go in it like every other lesson. Read `references/ledger.md` before you edit it; it lists the tables and their columns.
+Your record is the ledger: the INFRA project document `librarian-ledger-md`, which `dispatch doc-read` reads. Keep durable state there, not in local files: only the ledger survives a resume. The ledger is on the Dispatch your `dispatch` command reaches, not another company's tracker, so Theorem lessons go in it like every other lesson. Read `references/ledger.md` before you edit it; it lists the tables and their columns.
 
 ## Rules
 
@@ -44,5 +44,5 @@ Your record is the ledger: `dispatch doc-read --project INFRA --artifact librari
 
 ## Reports
 
-- When a lesson lands or closes (a commit, a merged PR or a tool fix, by anyone), in the same step as its ledger row: `dispatch issue-update --issue <the librarian's issue> --external-link <URL>`. The ledger's first paragraph names that issue.
+- When a lesson lands or closes (a commit, a merged PR or a tool fix, by anyone), in the same step as its ledger row: link its URL on the librarian's issue with `dispatch issue-update` (its `--help` gives the flag). The ledger's first paragraph names that issue.
 - Post a Dispatch message, with its link, only when a deliverable lands that a person asked for or that changes what a person, not only an agent, must do. Any other landing gets only the `issue-update` link.

@@ -10,7 +10,7 @@ color: blue
 
 ## Core Philosophy
 
-This repo uses git for version control: `git status`, `git diff`, `git log`. Commit with `git commit -m` only if the task asks for it.
+Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.
 
 **YAGNI with Vision**: You don't build for hypothetical futures, but you recognize the difference between:
 

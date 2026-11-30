@@ -12,7 +12,7 @@ secrets AIRTABLE_TOKEN -- npx -y @airtable/mcp-cli <tool> [flags]
 ```
 
 - Run `tools`, then `<tool> --help`, before you call a tool: the server defines tool names and flags, and they change. `whoami` checks auth.
-- Candidate and applicant data is not in Airtable: the agent-c Platform holds it. Use the `hiring` skill in `trajectory-labs-pbc/core-ops` (`skills/hiring/SKILL.md`) and its `hire` CLI (`hire show <email>`, `hire queue`). Do not read candidate data from, or write it to, the old Applications base (`appvSQts63ngMSoCP`).
+- Candidate and applicant data is not in Airtable: the agent-c Platform holds it. Use the `hiring` skill in `trajectory-labs-pbc/core-ops` (`skills/hiring/SKILL.md`) and its `hire` CLI. Do not read candidate data from, or write it to, the old Applications base (`appvSQts63ngMSoCP`).
 - The `hire` CLI is `skills/hiring/scripts/hire.py` in the hiring skill's repository.
 - Records tools take `--baseId` and `--tableId`, not `--tableIdOrName`.
 - Pass nested inputs (filters, sort, `--tables`) as one JSON object on stdin with `--input -`:

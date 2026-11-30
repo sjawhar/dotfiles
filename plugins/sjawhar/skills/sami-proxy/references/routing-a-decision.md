@@ -9,5 +9,5 @@ Read when the decision goes to someone other than Sami, or your work holds on a 
 - Resolve who holds an issue's route or a role before you route a decision there: a filing is not an owner, a role
   that exists only in prose reaches no human, and you never claim a vacant role yourself. When you audit owners,
   list all open work, not only the priority items.
-- Before a send to a session id, check that `envoy_sessions` still lists the session. A publish to an unclaimed role
-  fails with HTTP 404, but a dead session takes a send silently.
+- Before a send to a session id, check that `envoy_sessions` still lists the session. The `envoy` skill says what a send to
+  a stopped session or a publish to a role no live session holds does.

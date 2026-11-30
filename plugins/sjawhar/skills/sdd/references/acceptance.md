@@ -9,10 +9,10 @@
 
 ## Running it
 
-- For a slice that changes what runs, run its affected end-to-end scenarios before merge, under the pre-merge scenario rule in `opening-a-pr` (`skill://opening-a-pr/references/proof.md`, "End-to-end scenarios", which also says which scenarios a change affects). Record the source, dependency and image revisions per scenario, then mark it with one of the markers (`RAN`, `BLOCKED`, `WAIVED-BY-SAMI`) that section defines. Its "Merge-ready" section says what to do when a surface cannot be reached or a blocker remains.
+- For a slice that changes what runs, run its affected end-to-end scenarios before merge, under the pre-merge scenario rule in `opening-a-pr` (`skill://opening-a-pr/references/proof.md`, "End-to-end scenarios", which also says which scenarios a change affects). Record the source, dependency and image revisions per scenario, then mark it with one of the markers that section defines. Its "Merge-ready" section says what to do when a surface cannot be reached or a blocker remains.
 - Exercise every human entry point the plan's `## Contract change census` lists through the real client and the new check. Each entry not run is `BLOCKED`.
 - Iterate on the repo's fastest loop and keep its slowest surface for the final proof. The repo's testing skill defines what counts as production-like.
 
 ## A slice with a browser page
 
-Before handing over, the implementer runs ce-dogfood (read `~/.dotfiles/vendor/compound-engineering/skills/ce-dogfood/SKILL.md`) on its branch, with the real data the user sees and the user as the persona. It fixes clipped text, empty states and dead clicks. Its report goes on the slice's issue, and each decision it leaves for a person becomes a decision block in the spec.
+Before handing over, the implementer runs ce-dogfood (read `skill://ce-dogfood`) on its branch, with the real data the user sees and the user as the persona. It fixes clipped text, empty states and dead clicks. Its report goes on the slice's issue, and each decision it leaves for a person becomes a decision block in the spec.

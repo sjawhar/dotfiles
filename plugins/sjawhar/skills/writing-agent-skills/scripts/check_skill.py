@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["markdown-it-py>=3", "pyyaml>=6"]
 # ///
-"""Size, description, name and link checks for agent skills (writing-agent-skills: "Limits").
+"""Size, description, name and link checks for agent skills.
 
 It prints a FAIL line and exits 1 when a skill breaks any of these:
 - SKILL.md's frontmatter is not valid YAML, or is not a mapping.

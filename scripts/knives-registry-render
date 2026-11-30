@@ -11,7 +11,7 @@
 # is rendered again once it is there, and the other way round, and a pull that changes this
 # script renders again although knives/repos.toml did not change.
 # The two automatic callers, dotfiles-follow and dotfiles-sync, run it only for ~/.dotfiles: the
-# copy is what scripts/leak-terms-check reads, so a timer's or a sync's run in another checkout
+# copy is what every knives on the machine reads, so a timer's or a sync's run in another checkout
 # must not put that checkout's registry there. installers/knives.sh renders from the checkout a
 # person runs it in.
 set -euo pipefail

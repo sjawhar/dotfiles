@@ -21,7 +21,7 @@ Leave out what the viewer already knows: their priorities and targets, which str
 ## Words
 
 - Each term is plain English, or defined in one plain sentence where it first appears. A label from inside the work (a lane code, a run name, an internal tool) comes after that sentence, or not at all.
-- Check a rule or requirement attributed to the viewer against their own words at the source and quote it; do not restate it more strictly. The sources are the session transcript, Slack, and Dispatch, the issue tracker that holds each stream's issues, asks and comments (`dispatch search --query '<words>'`, then `dispatch read`).
+- Check a rule or requirement attributed to the viewer against their own words at the source and quote it; do not restate it more strictly. The sources are the session transcript, Slack, and Dispatch, the issue tracker that holds each stream's issues, asks and comments (`dispatch search`, then `dispatch read`).
 
 ## Form
 
@@ -31,7 +31,7 @@ Leave out what the viewer already knows: their priorities and targets, which str
 
 ## Tools
 
-- Animation: [Revideo](https://re.video) (TypeScript scenes rendered to MP4 by headless Chrome and ffmpeg). Copy an earlier explainer's Revideo project into your own directory and change the copy: its `<subject>.src/README.md` names the project and its rebuild command. Pick one that has what you need (charts drawn from data, diagrams that build node by node, terminal clips timed to the narration, voice timing); the Verified Linux explainer's project has all four. Run `dispatch search --query 'Verified Linux explainer Revideo project'` to find the host and directory that keep it.
+- Animation: [Revideo](https://re.video) (TypeScript scenes rendered to MP4 by headless Chrome and ffmpeg). Copy an earlier explainer's Revideo project into your own directory and change the copy: its `<subject>.src/README.md` names the project and its rebuild command. Pick one that has what you need (charts drawn from data, diagrams that build node by node, terminal clips timed to the narration, voice timing); the Verified Linux explainer's project has all four. A `dispatch search` for `Verified Linux explainer Revideo project` finds the host and directory that keep it.
 - Screen recordings: browser pages with the `browser` tool's recording, or Playwright; terminals with asciinema and `agg`. Record the real system, cut hard to the action, and keep each clip's wall-clock and file duration for the review.
 - Render on a cloud VM you create for it, not on a shared box; delete the VM when the video ships.
 - Voice: `eleven_v4` has no speed setting. Put the tag `[very fast, rapid-fire delivery]` before each line, which gives Max about 183 words a minute, then speed the audio with ffmpeg `atempo` to about 210. Measure each line's words a minute from the audio. `.strip()` the API key (`secrets ELEVENLABS_API_KEY -- ...`), and do not print request headers.
@@ -40,9 +40,9 @@ Leave out what the viewer already knows: their priorities and targets, which str
 
 1. Write the script: per section, the facts with their sources, then the narration.
 2. A fresh agent red-teams the script against this skill: claims without evidence; steps skipped or terms unexplained; anything the viewer already knows; drift from what was asked; rules the viewer never set. Fix every finding.
-3. Run the product-demos skill's narration checks on the fixed script: lint to 0 hard violations, then the teach-back.
-4. Build the video under the product-demos skill's "Production rules" (pad the audio, not the video).
-5. Review the finished MP4 as the product-demos skill's "Review before it ships" section says, with every check it lists: its strategy and vision reviewers run in parallel. The strategy reviewer asks whether the video teaches the thing, what can be cut, and what the narration claims that the screen does not show. The vision reviewer samples a frame every 2 to 3 seconds, reads the screen, and flags error text, text cut off at the frame's edge, every frame that holds still for more than 3 seconds, and every empty frame (one that shows only a background, with no text, chart, diagram or recording). Fix every CUT, then re-review each boundary the fix moved.
+3. Run the product-demos skill's narration checks on the fixed script.
+4. Build the video under the product-demos skill's "Production rules".
+5. Review the finished MP4 as the product-demos skill's "Review before it ships" section says, with every check it lists. Its vision reviewer also flags every frame that holds still for more than 3 seconds, and every empty frame (one that shows only a background, with no text, chart, diagram or recording). Fix every CUT.
 6. Deliver:
    - Upload the video to the stream's Dispatch issue as an artifact named `explainer-<subject>.mp4` (`<subject>` in lowercase letters, digits and dashes), and its script as `explainer-<subject>-script.md` with front matter `title: <the title the viewer sees>`. The streams dashboard (`chief-dashboard/`) plays the latest version of every such artifact on a stream issue under that title.
    - One video per subject: a correction is a new version of the same artifact, not a second name.

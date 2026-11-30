@@ -36,7 +36,7 @@ env -i HOME="$HOME" USER="$USER" PATH="$PATH" \
   <command>
 ```
 
-- omp exports variables a CI runner does not have, such as `SECRETSD_SESSION_TOKEN_FILE`. `env -u <VARIABLE> <command>` reproduces a failure that one of them hides.
+- omp exports variables a CI runner does not have. `env -u <VARIABLE> <command>` reproduces a failure that one of them hides.
 - Anything that touches AWS or Bedrock: add `AWS_EC2_METADATA_DISABLED=true`, or the devbox instance role signs the calls.
 - After red CI, run the whole suite this way with `--no-fail-fast` before you push a fix.
 
