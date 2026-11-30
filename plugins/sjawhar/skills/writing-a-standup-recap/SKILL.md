@@ -20,7 +20,7 @@ be right without his edits. You are the editor: subagents draft and review, and 
    GitHub search has one rate limit for the whole machine, so every drafter reads that file instead of searching.
 3. Start one fresh drafter per stream, in parallel, from the stream table: the table of Sami's work streams, each
    with its lead and its stream issue, that the chief of staff keeps. The chief of staff is the agent that sets the
-   order of his streams and checks in with each lead daily; `dispatch search --query '"Stream issue" "Main numbers"'`
+   order of his streams and checks in with each lead daily; a `dispatch search` for `"Stream issue" "Main numbers"`
    finds the table. Read `references/drafter-brief.md` when you write their brief. Keep your own list of expected
    streams with each lead and draft path, so a missing draft does not pass as a stream that delivered nothing.
 4. Write version 1 in the shape of `references/page.md`, then build the page and its charts.
@@ -33,9 +33,9 @@ be right without his edits. You are the editor: subagents draft and review, and 
 7. Rebuild, screenshot the page whole, and read every chart as an image. A corrected markdown file does not change
    a served chart.
 8. Deliver where Sami reads: a reply in the standup room, the Dispatch message thread of his morning meeting with
-   the chief of staff and the Legion controllers. Find its opening message with
-   `dispatch search --query 'department-heads standup room'`, then reply with
-   `dispatch message --issue <KEY> --in-reply-to <message id>`. The reply holds the link and at most three lines on
+   the chief of staff and the Legion controllers. Find its opening message with a `dispatch search` for
+   `department-heads standup room`, then post the reply with `dispatch message` as a reply to that message (its
+   `--help` gives the flags). The reply holds the link and at most three lines on
    how it was checked and what was left out. An artifact on an issue is not delivered.
 
 If Sami asked where his own attention went, read `references/attention.md` and give it to one analyst. That result

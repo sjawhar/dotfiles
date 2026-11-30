@@ -1,6 +1,6 @@
 # sami-devbox: provision and drill (dispatch://INFRA-993, cutover step 2)
 
-sami-devbox is the Google Cloud VM (us-west4-a, `c4-highmem-288-lssd`) that replaces sami-rocqperf
+sami-devbox is the Google Cloud VM that replaces sami-rocqperf
 and sami-leanperf. agent-infra declares it (`bootstrap/samidevbox.go`) and its outside responder
 (`monitoring/responder.go`); these files make it a machine a session can move to, and prove it.
 Step 2 runs with no session on the machine. It never copies session data (step 3) and never
@@ -8,11 +8,11 @@ moves a session (step 5).
 
 | File | Runs where | What |
 | --- | --- | --- |
-| `devbox/gce-disks`, `gce-disks.service`, `gce-disks-ready.conf` | sami-devbox, root, every boot | local-SSD RAID 0 at `/mnt/scratch` with a 256 GiB swap file; state disk at `/mnt/nvme`; cold disk at `/mnt/durable`; `/home`, `/theorem`, `/theorem-ext4` and `/theorem-xfs` bound from `/mnt/nvme/<name>`; Docker, containerd and Sysbox data on the state disk; `/tmp` and `/var/tmp` bound from the scratch at boot only ("The boot disk holds the OS only"). Ordered before `user@1000`, ssh, Docker. |
-| `devbox/gce-host.sh` | sami-devbox, sudo, once | packages, the disk units, journald's cap (`devbox/journald-cap.conf`), rsyslog's size-bounded rotation with logrotate run hourly (`devbox/logrotate-rsyslog`, `devbox/logrotate-hourly.conf`), the per-user pipe buffer soft limit at 262144 pages (`devbox/sysctl-pipes.conf`, as `/etc/sysctl.d/90-pipe-user-pages.conf`), Docker (`installers/docker.sh`: docker-ce and docker-ce-cli pinned at 29.9.3, dockerd's live-restore on, conntrack's TCP TIME_WAIT at 15 s from `devbox/sysctl-conntrack.conf`), Sysbox (`installers/sysbox.sh`), Tailscale (`installers/tailscale.sh`), linger, sysstat |
-| `devbox/sami-devbox-provision` | sami-rocqperf, or sami-devbox itself for every step but vm and host (there it runs each step locally, with no SSH, copies no secret file and skips speed) | the whole provisioning run, step by step (its header lists the steps) |
-| `devbox/sami-devbox-model-routes` | sami-devbox, by `sami-devbox-provision` step install | declares the gateway's two Flex tiers of GPT-6.1 Sol under the built-in `openai` entry; points the review and oracle roles at `openai/gpt-6.1-sol-flex` then `openai/gpt-6.1-sol`, and the cross-family sol, astra, astra-api and gpt-api agents at `openai/gpt-6.1-sol`; leaves slow, deep and sami-proxy to `omp/config.yml`'s Codex models (its header says why); edits only its own `omp/models.local.yml` and `omp/config.local.yml` |
-| `devbox/sami-devbox-check` | sami-devbox | A2, and the disks half of A5; `--mark-ready` writes `/mnt/nvme/sami/cutover/target-ready`, which `agentbox move --to sami-devbox` requires; the login-file walk (about 80 min) runs only with `--mark-ready` or alone with `--logins`, and a default run says it skipped it |
+| `devbox/gce-disks`, `gce-disks.service`, `gce-disks-ready.conf` | sami-devbox, root, every boot | the disks and their binds (`devbox/gce-disks`' header; "The boot disk holds the OS only" below) |
+| `devbox/gce-host.sh` | sami-devbox, sudo, once | the root layer (its header lists each part) |
+| `devbox/sami-devbox-provision` | sami-rocqperf, or sami-devbox itself (its header says which steps) | the whole provisioning run, step by step (its header lists the steps) |
+| `devbox/sami-devbox-model-routes` | sami-devbox, by `sami-devbox-provision` step install | omp's model routes for the cross-family agents (its header says which, and why) |
+| `devbox/sami-devbox-check` | sami-devbox | A2, and the disks half of A5 (its header lists its modes) |
 | `devbox/sami-devbox-drill` | sami-rocqperf | A5 and A6: `restart`, then `silence` |
 
 ## Before the run
@@ -36,56 +36,34 @@ moves a session (step 5).
 ~/.dotfiles/devbox/sami-devbox-drill silence
 ```
 
-`--from STEP` resumes the provisioning run at a step; every step can run again. Two steps need a
-person:
+Two steps need a person, `host` and `broker`; the provisioning script's header says what each asks
+of them.
 
-- `host`: Sami signs in at the login URL `tailscale up` prints.
-
-- `broker`: `agent-secrets-login` prints a code that Sami types at Dispatch's
-  `/credentials/machine` page. Until then the machine has no GitHub App token, so the first
-  `install.sh` pass (step `tools`) stops at `installers/omp.sh`, whose private marketplaces clone
-  through that token. The `install` step runs `install.sh` again after the login.
-
-The drill's `silence` suspends the CronJob itself: dev-sjawhar@ may get and patch
-`cronjobs/box-monitor` in namespace `box-monitor` and nothing else there (agent-infra
-cluster-grants, theorem-labs/agent-infra#1418). Check it with the plain form,
+The drill's `silence` suspends the CronJob itself (its header says what it proves and how):
+dev-sjawhar@ may get and patch `cronjobs/box-monitor` in namespace `box-monitor` and nothing else
+there (agent-infra cluster-grants, theorem-labs/agent-infra#1418). Check it with the plain form,
 `kubectl auth can-i patch cronjobs/box-monitor -n box-monitor`; the `cronjobs.batch/<name>` form
-answers yes for any name. The drill puts a Datadog downtime on the monitor first, so its alert
-does not post to `#fleet-alerts`, and resumes the CronJob after 35 minutes. Run it as
-`sami-devbox-drill silence --handle @slack-Theorem-fleet-alerts`: the notification proof is a
-twin monitor whose title starts with `DRILL`, which posts there for real. A pass needs the
-twin's Alert, its Datadog event (status error, `_dd.has_notification` true), and its post in
-the channel. Before agent-infra #1464 a silent responder showed No Data, not Alert, and paged
-nobody (the drills of 2026-11-02 17:37Z and 19:16Z). The drill runs as the box's account, so it
-stops working once the box's clients act as dev-box@theorem-agent-infra
+answers yes for any name. Run it as
+`sami-devbox-drill silence --handle @slack-Theorem-fleet-alerts`. The drill runs as the box's
+account, so it stops working once the box's clients act as dev-box@theorem-agent-infra
 (`installers/agent-identity.sh`), which holds no patch on `cronjobs/box-monitor`.
 
 ## The account its clients act as
 
 The VM runs as `dev-sjawhar@theorem-agent-infra` until its account changes, which Google allows
-only while the VM is stopped. The metadata relay (`scripts/agentbox-gce-metadata-relay`) lets every
-client act as `dev-box@theorem-agent-infra` before that, with no stop: while
-`~/.config/agent-identity/account` names `dev-box@`, the relay answers every token, identity-token
-and email request as `dev-box@`, minted through IAM Credentials on the VM's own token. Without
-that file the relay passes everything through, so nothing changes until the switch.
+only while the VM is stopped. The metadata relay lets every client act as
+`dev-box@theorem-agent-infra` before that, with no stop (`installers/agent-identity.sh`'s header
+says how).
 
 - The switch: `bash ~/.dotfiles/installers/agent-identity.sh dev-box@theorem-agent-infra.iam.gserviceaccount.com`.
-  It writes the file, runs the host's relay (`devbox/agent-identity-relay.service`, 127.0.0.1:8170),
-  restarts the box relay `agentbox-imds`, points the host's units, shells (`.bashrc`) and tmux at the
-  host's relay, and runs `installers/gcloud-box.sh` and `installers/gcloud-boxid.sh` again, so the
-  configuration `box` names `dev-box@`. Each running unit, shell and session keeps its old
-  environment until it restarts.
+  Its header says what it changes and when it refuses. Each running unit, shell and session keeps
+  its old environment until it restarts.
 - The revert: the same command with `dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com`.
-- The switch refuses, and changes nothing, while the relay cannot mint `dev-box@`'s token: until
-  `dev-sjawhar@` holds Token Creator on `dev-box@`, its message names IAM Credentials' refusal. A run
-  that fails later puts the previous switch back.
-- Before the switch, `sami-devbox-check` fails every line that names the box's account, and `infra-applier closed`.
 
 ## The secret files (step 2's copy)
 
-`sami-devbox-provision`'s `SECRET_FILES` lists them, each with why. From sami-rocqperf they go
-over Tailscale SSH, never into a repository; run on sami-devbox itself, step secrets copies
-nothing, since they are already there. No person's login is among them: the Google, Azure and
+`sami-devbox-provision`'s `SECRET_FILES` lists them, each with why, and its header says how step
+secrets copies them. No person's login is among them: the Google, Azure and
 GitHub sign-ins of the spec's exclusion list stay on sami-rocqperf, and so does `~/.config/gcloud`
 as a whole (its `credentials.db` holds Sami's refresh token).
 
@@ -103,83 +81,25 @@ refuses on any other change; it also refuses when main changes such a file
 
 The public-text leak check that `shims/gh` requires comes from a tag `leak-check-vN` of
 theorem-labs/agent-infra's `leak-check/`, installed as that tag's `leak-check/INSTALL.md` says.
-`devbox/leak-check-tag.env` names the tag, its commit and the sha256 of the four files this machine
-holds. The `leakcheck` step reads them with `git show` from the agent-infra clone of the machine it
-runs on (`$AGENT_INFRA`, default `~/src/agent-infra`), checks their sha256, requires that the
-shared path already holds them, installs them in
-`~/.local/share/public-leak-check` here, points this machine's pointer at it, and appends its
-TAKEN, INSTALLED and RELEASED lines to the live install record; `agentbox/mounts` gives boxes that
-directory. `sami-devbox-check` compares the four files with the sha256 in
-`devbox/leak-check-tag.env` on every run and FAILs when they differ; then run
+`devbox/leak-check-tag.env` names the tag, and the provision's `leakcheck` step installs it
+(`devbox/sami-devbox-provision`). When `sami-devbox-check` FAILs on those files, run
 `sami-devbox-provision --only leakcheck`. To install a new tag, change `devbox/leak-check-tag.env`
 as its header says, then run that step.
 
-## A2: each check, its command, what passes
+## A2
 
-Host half (`sami-devbox-check`, on sami-devbox as sami):
-
-| Check | Command | Passes when |
-| --- | --- | --- |
-| host | `hostname -s`, `id -u` | `sami-devbox`, `1000` |
-| tailnet | `tailscale status --self --json` | HostName `sami-devbox`, no tags, owner `sami@theorem.dev` |
-| metadata account | `service-accounts/default/email` from `$GCE_METADATA_HOST`, the host's relay (`installers/agent-identity.sh`) | `dev-box@theorem-agent-infra.iam.gserviceaccount.com`; before the switch the relay passes the VM's own account through, and this line fails |
-| attached account | the same path from `169.254.169.254` itself | a note: `dev-sjawhar@` until the VM's account changes at a stop |
-| infra-applier closed | the box's token, on curl's stdin, to `testIamPermissions` on `infra-applier@theorem-agent-infra` for `iam.serviceAccounts.getAccessToken` (the box half runs these four lines too) | no permission in the answer, and no error |
-| no envoy secrets | `kubectl --context gke_theorem-agent-infra_us-west1_dispatch -n envoy auth can-i get secrets` | `no` |
-| no envoy exec | `kubectl … -n envoy auth can-i create pods/exec` | `no` |
-| sessions | `theorem-session list --all` (installed by `installers/theorem-session.sh`; a bare `list` shows only the caller's own agents) | exit 0 |
-| no credential file | `~/.config/gcloud/box_credential_config.json`, `$GOOGLE_APPLICATION_CREDENTIALS` | neither exists |
-| disks | `findmnt`, `stat`, `/proc/swaps` | `/mnt/nvme` = `google-state` xfs, `/mnt/durable` = `google-cold` xfs, `/home`, `/theorem`, `/theorem-ext4`, `/theorem-xfs` = `/mnt/nvme/<name>`, `/mnt/scratch` on `/dev/md*`, swap `/mnt/scratch/swapfile`; `/tmp`, `/var/tmp` = `/mnt/scratch/tmp`, `/mnt/scratch/var-tmp` (a WAIT until the next planned reset) |
-| nofile | `systemctl show tailscaled ssh -p LimitNOFILESoft -p ExecMainStartTimestamp`; `stat` of each `60-nofile.conf` | both units `65536`, and each started after its drop-in (tailscaled: a WAIT until it restarts, at the next planned reset). Not `/proc/<tailscaled>/limits`: Go raises its own soft limit to the hard one and gives its children the one it started with |
-| root disk (`--root` runs only this) | `df /`; `sudo timeout 120 du -x /` | `/` uses at most 40 GiB; no directory on it outside `/usr`, `/var/lib/apt`, `/var/cache/apt`, `/boot`, `/snap`, `/var/lib/snapd`, `/opt`, `/var/log` holds over 1 GiB of its own; `/var/log` at most 4 GiB: journald's 2 GiB, rsyslog's rotated copy (under about 1 GiB, `devbox/logrotate-rsyslog`) and sysstat |
-| no login files | one walk of each of `/`, `/mnt/nvme`, `/mnt/durable`, `/mnt/scratch` (`sudo find -xdev`, the four at once, each walk's time a note) for these names, `credentials.db` under a `gcloud` directory and `azureProfile.json`, which does not enter `node_modules`, `_opam`, `.lake`, `_build`, `site-packages`, Go's module and build caches, `.git/objects`, or Docker's, containerd's and Sysbox's data directories (`LOGIN_PRUNE` says why); each file judged by what it holds (`LOGIN_JUDGE_PY`) | no `application_default_credentials.json` or `box_credential_config.json` with a `refresh_token` or `private_key`, no `credentialed_accounts.db`, no `.config/gh/hosts.yml` with a GitHub token, no `credentials.db` row of type `authorized_user`, no `legacy_credentials` unless every file in it is a keyless `external_account` `adc.json` or a `.boto` that only names one, and no file that could not be read. A keyless `external_account` (moves carry sessions' own gcloud directories holding dev-sjawhar@'s) and a file with no credential at all (Go tests leave thousands) are notes. The spec's A2 names the files by name alone; dispatch://INFRA-993 and dispatch://INFRA-5287 record the change |
-| no Azure login | every `azureProfile.json` (from the walk above; it and the two rows above run only with `--mark-ready`, or alone with `--logins`) | no subscription whose user type is `user` |
-| mise pins | `mise ls --missing` (`sami-devbox-check --pins` adds the box half's `knives --version` line; `dotfiles-follow` runs it after each fast-forward) | nothing missing |
-| openai routes | `yq` of `~/.dotfiles/omp/config.local.yml` (`task.agentModelOverrides.sol`, `.astra`, `["astra-api"]`, `["gpt-api"]`, `modelRoles.review[0]`, `.oracle[0]`, `modelRoles.slow`, `.deep`, `task.agentModelOverrides["sami-proxy"]`) and of `~/.omp/agent/models.yml` | sol, astra, astra-api and gpt-api each name `openai/gpt-6.1-sol:xhigh`, review and oracle lead on `openai/gpt-6.1-sol-flex`, and slow, deep and sami-proxy are unset (they take `omp/config.yml`'s Codex models); `openai` declares the two Flex tiers, and `models.yml` declares only `anthropic`, `openai` and `google` |
-| GitHub, plain shell | `git ls-remote https://github.com/theorem-labs/{machcsl-riscv,oss-verify-proofs-internal} HEAD` with no agent marker and no routing include, as `agentbox move --to` runs over ssh | a sha for each (the App's token, through `installers/gh-app-host.sh`) |
-| N6 clone on the state disk | `stat -c %d` of `~/src/oss-verify-proofs-internal` and `/mnt/nvme` | one device |
-| N6 farm, host | the box half's N6 lines below, run on the host | as below |
-
-Box half (`agentbox new --dir /mnt/nvme/sami/cutover --dir /mnt/nvme/sami/boxid -- sami-devbox-check --in-box`):
-
-| Check | Command | Passes when |
-| --- | --- | --- |
-| metadata account | as on the host, from the box relay | dev-box@ |
-| Google Cloud | `gcloud auth list --filter=status:ACTIVE`; tokeninfo of `gcloud auth print-access-token` | both name dev-box@ |
-| build pool | `kubectl --context gke_theorem-agent-infra_us-west1_dispatch -n builds auth can-i create jobs` | `yes` |
-| grade pool | `kubectl --context gke_theorem-agent-infra_us-west1-b_grade-us-west1 -n grade auth can-i create jobs` | `no`: a Legion pod submits grade Jobs as `grade-submit@` (the move census of INFRA-1433, row U15) |
-| boxid paths | `CLOUDSDK_CONFIG=/mnt/nvme/sami/boxid/gcloud-box gcloud auth print-access-token` to tokeninfo; `kubectl --kubeconfig /mnt/nvme/sami/boxid/infra-kubeconfig -n builds auth can-i create jobs` (`installers/gcloud-boxid.sh`; the paths sami-rocqperf's scripts name) | dev-box@; `yes` |
-| secrets broker | `$AGENT_SECRETS_KEY_DIR/enrollment`; `https://secrets.tail12ec1c.ts.net/healthz` | an enrollment id; 200 |
-| secrets, agent tier | `secrets CERAMIC_API_KEY -- …` | a non-empty value |
-| Envoy | `envoy ps --json`; tcp `envoy-hub.tail12ec1c.ts.net:4222` | answers; connects |
-| Dispatch | `dispatch read --issue INFRA-993` | `Title: sami-devbox…` |
-| MLflow | `http://mlflow.tail12ec1c.ts.net/health` | `OK` |
-| model gateway | the `email` of `scripts/gateway-token`'s output; `/v1/models` with it | dev-box@; 200 |
-| openai through the gateway | `omp -p "say ok" --model @slow`, `--model openai/gpt-6.1-sol:xhigh` (the cross-family agents' route) and `--model google/gemini-4-neon` | each answers `ok` (a fail prints `Use /login` or an HTTP 4xx) |
-| Azure | `az-reader account show` (an Azure read, as the Azure `legion-reader`; agent-azure no longer signs in from this box, census row D10) | user type `servicePrincipal` |
-| GitHub | the same two `git ls-remote` with the box's routing include | a sha for each |
-| N6 repository | `git -C ~/src/oss-verify-proofs-internal rev-parse --is-shallow-repository`, `config remote.origin.promisor`, `extensions.partialclone`; `git archive HEAD \| tar -t \| head -100` | `false`, unset, unset; 100 entries |
-| N6 signers | for each of `build-io-signer@` and `ossv-runs-signer@`: `gcloud auth print-access-token --impersonate-service-account=<sa>`; `gcloud iam service-accounts sign-blob --iam-account=<sa>` | `build-io-signer@`: a token and a signature, through dev-box@'s Token Creator on that one account (the exception of census row U23). `ossv-runs-signer@`: both refused (`PERMISSION_DENIED`), since the farm's pods sign its URLs (U05). A failure that is not a refusal fails the line |
-| N6 buckets | `gcloud storage cat -r 0-63` of one object under the newest `out/ossv/` prefix of `gs://theorem-build-io`; `gcloud storage ls gs://theorem-ossv-runs/out/ossv/` | bytes from the first; the second refused (403), since the farm's pods write it (U05) |
-| N6 farm namespace | `kubectl --context gke_theorem-agent-infra_us-west1_dispatch -n builds-ossv auth can-i create jobs` | `no`: the farm's pods submit (U05) |
-| N6 release asset | `gh release download --repo theorem-labs/oss-verify-proofs-internal <newest published tag> -p <its smallest asset>` through `shims/gh` as an agent call | the asset's size |
-| N6 disk-gate | `disk-gate status`; `disk-gate reserve 1 <name>`, `status`, `release <name>` | a floor of at least 2.25% of `/mnt/nvme` (369 GiB of 16,383); granted, listed, released |
-| N6 box paths (box only) | `findmnt --target` of `/mnt/nvme/sami/ossv-n6` and `~/.cache/ossv-n6-runs` | each a bind from the host (`scripts/agentbox`, `agentbox/mounts`) |
-| host sshd (box only) | `ssh -o BatchMode=yes sami-devbox true` | exit 0: the key `installers/agentbox-host-ssh.sh` makes (`~/.ssh/sami-devbox`, accepted only from the agentbox network) and `~/.ssh/known_hosts.sami-devbox`. A WAIT while `agentbox/mounts` does not name `.ssh/sami-devbox`, `.ssh/sami-devbox.pub` and `.ssh/known_hosts.sami-devbox` |
+`devbox/sami-devbox-check`'s header says what A2 asks and lists the script's modes; each line it
+prints says what was expected and what was read.
 
 ## A5 and A6 (the drill)
 
-| Check | How | Passes when |
-| --- | --- | --- |
-| A5 | a marker on `/home`, `/mnt/nvme`, `/mnt/durable` and `/mnt/scratch`; `gcloud compute instances stop`; the responder starts the VM | the three markers are unchanged, the scratch one is gone, `/mnt/scratch` is on the RAID, the swap file is on, `gce-disks.service` is active and `user@1000` started after it |
-| A6, start | seconds from TERMINATED to the next status | at most 600 |
-| A6, silence | the CronJob suspended 35 minutes | the monitor `Box-monitor silent for sami-devbox` goes to Alert, and back to OK after the resume |
+`devbox/sami-devbox-drill`'s header says what each subcommand checks and what passes.
 
 ## The boot disk holds the OS only
 
-The 500 GiB boot disk holds the OS and nothing that grows with work (spec "Shape and disks";
-sami-rocqperf's root filled up). `devbox/gce-disks` makes each bind below at every boot, before
-`user@1000`, ssh and Docker start. A2's "root disk" line (`sami-devbox-check --root`) FAILs when
+The boot disk holds the OS and nothing that grows with work (spec "Shape and disks";
+sami-rocqperf's root filled up). `devbox/gce-disks` makes each bind below at every boot. A2's
+"root disk" line (`sami-devbox-check --root`) FAILs when
 something grows on `/` again.
 
 | Path | Bound from | In effect |
@@ -189,11 +109,8 @@ something grows on `/` again.
 | `/theorem`, `/theorem-ext4`, `/theorem-xfs` | `/mnt/nvme/<name>` | since 2026-11-03 17:21Z |
 | `/tmp`, `/var/tmp` | `/mnt/scratch/tmp`, `/mnt/scratch/var-tmp` (mode 1777) | from the next planned reset |
 
-journald stays in `/var/log/journal`, at most 2 GiB, and keeps 50 GiB of `/` free
-(`devbox/journald-cap.conf`, installed by `devbox/gce-host.sh`). rsyslog's text copy of the same
-records rotates daily, and at logrotate's hourly run once a file is over 200 MiB, with 20
-compressed rotations kept (`devbox/logrotate-rsyslog`, `devbox/logrotate-hourly.conf`): under
-1 GiB, about a week at the volume of 2026-11-22.
+`devbox/journald-cap.conf` and `devbox/logrotate-rsyslog`, which `devbox/gce-host.sh` installs,
+bound what journald and rsyslog keep on `/`.
 
 ### The lane paths
 
@@ -216,7 +133,7 @@ copy holds data too, and the machine is then not ready.
 `multi-user.target`, and never over a live `/tmp`: that would hide every file, socket and lock
 the running sessions hold there. So the bind takes effect at the next planned reset, one where
 every resident session is at a safe point and synced, as on the morning of 2026-11-03. Until then
-disk-fill-watch's 50 GiB floor on `/` covers them, A2 shows a WAIT line for each, and a
+A2 shows a WAIT line for each, and a
 `systemctl restart gce-disks` (gce-host.sh runs one) leaves them as they are and says so.
 
 At that boot:
@@ -224,13 +141,8 @@ At that boot:
 - `systemd-tmpfiles-setup` empties the boot disk's `/tmp`, as at every boot now. What a session
   keeps in `/tmp` is lost at a reset with or without the bind: before the reset, copy what must
   stay to `/mnt/nvme/<user>/`.
-- `gce-disks` empties `/mnt/scratch/tmp`, the same cleanup for the new `/tmp`, and removes earlier
-  boots' `systemd-private-*` directories from `/mnt/scratch/var-tmp`. It moves each entry of the
-  boot disk's `/var/tmp` that the scratch one does not have (except `systemd-private-*`), so
-  `/var/tmp` keeps its files across the reset as before. Then it binds both and runs
-  `systemd-tmpfiles --create --boot` for them (the X11 directories).
-- The units that started before `gce-disks` (systemd-resolved, chrony) keep their PrivateTmp
-  directories on the boot disk until the next boot.
+- `gce-disks` prepares the scratch copies and binds both (the comment above `bind_tmp` in
+  `devbox/gce-disks` says how); `/var/tmp` keeps its files across the reset as before.
 - A stop of the VM empties both, with the rest of `/mnt/scratch`.
 
 ## Next planned reset
@@ -259,8 +171,8 @@ What takes effect only at the next planned reset, and what to do after it:
 
 ## Starting a session
 
-Every session on sami-devbox runs in an agent box (spec R2). `scripts/agent-new` boxes by default
-on a Google VM; run each line on sami-devbox, or after `ssh sami@sami-devbox` from another machine:
+Every session on sami-devbox runs in an agent box (spec R2). Run each line on sami-devbox, or after
+`ssh sami@sami-devbox` from another machine:
 
 ```sh
 agent-new --repo <repo> --name <N> @<brief>   # start: worktree ~/src/<repo>-<N>, a box, tmux window agents:<N>
@@ -268,9 +180,7 @@ tmux capture-pane -p -t agents:<N>; agentbox ls; envoy ps | grep '<repo>-<N>'   
 tmux kill-window -t agents:<N>; agent-workspace rm ~/src/<repo>-<N>   # stop: the box closes, its knives claims go; then the tree
 ```
 
-The brief must be where the box sees it (`~/src`, `/mnt/durable/sami`) or in a directory of its own,
-which the box gets as a `--dir`. The worktree is a host directory, so it keeps its work after the box
-closes; `agent-workspace rm` refuses a tree with unpushed work.
+The worktree is a host directory, so it keeps its work after the box closes.
 
 ## The grading farm (retired)
 
@@ -338,17 +248,10 @@ that the copy reads (`nvme0n2` = `/mnt/durable`, an Azure P50 capped near 7,500 
 So the copy runs only inside two units with cgroup `io.max`: `devbox-copy-up-rocqperf`
 (`/mnt/durable`: 500 read IOPS, 25 MB/s) and `devbox-copy-up-rocqperf-nvme` (`/mnt/nvme/sami`
 and `/home/sami`: md127 10,000 IOPS; nvme0n1 1,000 IOPS, 50 MB/s). A later job reuses those units
-(start it with the same name and caps); no new unit. `monitor.sh` samples every minute:
-
-- a disk floor (rocqperf `/` 18 GiB, `/mnt/nvme` 84 GB; sami-devbox `/` 50 GiB, `/mnt/nvme`
-  400 GiB, `/mnt/scratch` 500 GiB, `/mnt/durable` 200 GiB) freezes the `/mnt/nvme` and home
-  unit; a sami-devbox floor also freezes the `/mnt/durable` unit;
-- `nvme0n2` await over 20 ms or `%util` over 80 for 2 samples freezes the `/mnt/durable` unit
-  (thaw after 2 samples under): on 2026-11-03 03:40Z a lane's cache there held the disk at 100%;
-- the read wait of the disks in `nv_devs` (md127's members for `/mnt/nvme/sami`, `nvme0n1` for
-  home) over 20 ms for 2 samples freezes the other unit (thaw after 2 samples under);
-- io some avg60 over 95 for 5 minutes stops the `/mnt/durable` unit, over 50 the other;
-- `HOLD` in the copy directory (any text, a reason) pauses every new shard.
+(start it with the same name and caps); no new unit. `monitor.sh`'s header and its floors
+(`LOCAL_FLOORS`, `DEVBOX_FLOORS`) say what freezes each unit, and `HOLD` in the copy directory
+(any text, a reason) pauses every new shard. On 2026-11-03 03:40Z a lane's cache held
+`/mnt/durable`'s disk at 100%.
 
 ### The /mnt/durable route: the Azure snapshot
 
@@ -356,9 +259,8 @@ Reading `/mnt/durable` through its live disk held lanes' I/O for hours. The firs
 an incremental snapshot instead (the INFRA lead's, with a 72-hour read SAS in a 0600 file; never
 on a command line, in the environment or a log). On sami-devbox:
 
-1. `snapshot-ranges.py` lists the page blob's valid ranges (8 GiB windows, `NextMarker` followed,
-   a 5xx window split smaller); `snapshot-download.sh` fetches only those, 64 ranged GETs at
-   once, each to a temporary file checked for its exact length **before** it is written into the
+1. `snapshot-ranges.py` lists the page blob's valid ranges; `snapshot-download.sh` fetches only
+   those, each to a temporary file checked for its exact length **before** it is written into the
    sparse image on `/mnt/scratch`. The first run piped curl into dd and read only dd's status: a
    short GET left zeros (40 MiB inside a checksummed file), and the whole image was fetched again.
 2. Check before the SAS is revoked: mount, then `sha256sum -c` a manifest that lives on the disk.
@@ -422,9 +324,9 @@ holding ~15 M inodes; 16G of slab is ~13 M XFS inodes, so `MemoryHigh` does not 
 the reclaim before stop ran only for `pull-unit.sh stop`).
 
 - **Any job that writes or chowns many files** (rsync, tar, cp, `chown -R`, `apply-owners.py`)
-  runs as `cgroup-guard.sh run -- CMD`, once at the top of its cgroup. The guard keeps the
-  cgroup's slab under 1 GiB (~800k inodes) while CMD runs and drains it to under 256 MiB when CMD
-  ends, by itself or on INT/TERM. `snapshot-copy.sh copy` and `pull-unit.sh start` do this. A
+  runs as `cgroup-guard.sh run -- CMD`, once at the top of its cgroup; its header says how far the
+  guard keeps the cgroup's slab down while CMD runs and when CMD ends, by itself or on INT/TERM.
+  `snapshot-copy.sh copy` and `pull-unit.sh start` do this. A
   mass write in an ssh session's scope dies with the session: run it inside a guarded unit.
 - **The puller**: one persistent unit, `devbox-copy-pull`, runs both pull loops; start it with
   `pull-unit.sh start`. **Never stop it except with `pull-unit.sh stop`**, which drains the

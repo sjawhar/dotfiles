@@ -30,7 +30,7 @@ The ownership and descendant checks in SKILL.md, section 3, apply to every rewri
 
 ## Without a terminal
 
-- Always pass `-m` to `split`, and `-m` or `-u` to `squash`. Paths alone still open an editor. The local `jj-editor` refuses to start without a TTY: that is a fail-safe, not a reason to leave out `-m`.
+- Always pass `-m` to `split`, and `-m` or `-u` to `squash`. Paths alone still open an editor.
 - Use `jj diff --git`. The default word-level diff runs old and new text together without color and is unreadable.
 
 ## Revsets
@@ -78,7 +78,7 @@ JJ_USER="Your Name" JJ_EMAIL="you@example.com" jj new -m "message"   # one comma
 
 ## Local helpers
 
-- `jj-agent-status [--deep] [--json]`: where you are, other agents' work and the changes that need attention, in one view. Run it at session start and for triage. Without it: `jj status`, `jj log`, `jj workspace list`.
-- `jj agent-log [-r <revset>]`: `jj log --no-graph -T agent_log` (an alias in `.jjconfig.toml`), one JSON object per commit; `bookmarks` gives each local bookmark with `synced`. Without it: `jj log --no-graph`. Show the user `jj log` or `jj log -T builtin_log_compact`, not this JSON.
+- `jj-agent-status`: where you are, other agents' work and the changes that need attention, in one view. Run it at session start and for triage. Without it: `jj status`, `jj log`, `jj workspace list`.
+- `jj agent-log [-r <revset>]`: one JSON object per commit. Without it: `jj log --no-graph`. Show the user `jj log` or `jj log -T builtin_log_compact`, not this JSON.
 - `jj tug` moves the closest bookmark below `@` up to `@`. Without it: `jj bookmark move <name> --to @`.
 - `JJ_CONFIG= jj ...` ignores this machine's config, for a test repository. `XDG_CONFIG_HOME` does not hide `~/.jjconfig.toml`.

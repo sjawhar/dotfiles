@@ -38,7 +38,7 @@ and no charts, as a message rather than a page.
 
 ## Building and serving
 
-1. Build with `uv run --with markdown python <skill dir>/scripts/build_page.py recap.md`.
+1. Build with `scripts/build_page.py` (its docstring has the command).
 2. Pick a free port from `tailscale serve status`, then serve the site directory on the tailnet:
    `sudo tailscale serve --bg --https=<port> <site dir>`.
 3. Before you send the link, open the page with `browser.open` and take a full-page screenshot

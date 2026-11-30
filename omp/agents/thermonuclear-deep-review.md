@@ -1,14 +1,12 @@
 ---
 name: thermonuclear-deep-review
-description: Diff-scoped security and correctness audit for bugs, breakages, developer-experience regressions, and feature-gate leaks. Its frontmatter names the @review role (GPT-6.1 Sol), but until OpenAI approves Theorem's organization for Daybreak Red, omp/config.yml's agentModelOverrides runs it on anthropic/claude-opus-5-5 (dispatch://INFRA-3682/ask/69b3e36a-c5b4-411b-8e34-d79109f5cfb4), so its verdict is same-family as the Claude fleet and a refusal says nothing about model family.
+description: Diff-scoped security and correctness audit for bugs, breakages, developer-experience regressions, and feature-gate leaks. It runs on an Anthropic model, so its verdict is same-family as the Claude fleet; `omp/config.yml`'s `task.agentModelOverrides` entry outranks its frontmatter `model:`.
 model: ["@review"]
 ---
 
 # Thermonuclear Deep Review
 
 Review only the supplied diff and changed-file context. Return findings with file and line evidence.
-
-If a skill disagrees with the code, a command's output or its `--help`, follow those and say which line of the skill is wrong.
 
 ## Process
 

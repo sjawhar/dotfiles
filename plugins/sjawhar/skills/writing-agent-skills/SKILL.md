@@ -75,7 +75,7 @@ Read its section "Measuring a harness change" when the change is to the harness 
 
 ## Step 5: Check the skill
 
-1. **Run the check:** `uv run --script ~/.dotfiles/plugins/sjawhar/skills/writing-agent-skills/scripts/check_skill.py <skill dir>...`. Its `--help` lists each check.
+1. **Run the check:** `scripts/check_skill.py` on each skill directory. Its `--help` gives the command and lists each check, with each limit and whether it fails or warns.
 2. **Fix every FAIL and each warning.**
 
 ## Step 6: Rewrite an existing skill
@@ -84,15 +84,12 @@ Read its section "Measuring a harness change" when the change is to the harness 
 
 ## Limits
 
-| Part | Limit | `check_skill.py` |
-| --- | --- | --- |
-| `description` start | "Use when" | Fails it |
-| `description` length | At most 300 characters | Fails it |
-| `description` content | When to load the skill, never its steps: an agent that reads them there follows them and skips the body | |
-| `SKILL.md` and each markdown file outside `assets/` and `templates/` | At most 8,000 bytes, the whole file counted; no line limit | Fails it |
-| Rules in `SKILL.md` (a list item, or a sentence of a paragraph) | At most 40. Over it, split the skill, move blocks into references, or delete rules (step 4): a model obeys fewer of its rules as their number grows | Warns |
+| Part | Rule |
+| --- | --- |
+| `description` content | When to load the skill, never its steps: an agent that reads them there follows them and skips the body |
+| Rules in `SKILL.md` over the limit | Split the skill, move blocks into references, or delete rules (step 4): a model obeys fewer of its rules as their number grows |
 
-- **Put the trigger words first, with the case where the agent thinks it can do without the skill** ("also when the diff is pasted inline"): omp shows the model a hint of about 12 words made from the description, or its first 99 characters until that hint exists.
+- **Put the trigger words first, with the case where the agent thinks it can do without the skill** ("also when the diff is pasted inline"): omp shows the model only a short hint made from the description.
 - **Keep in SKILL.md only the routing and the rules the model would not follow by default.**
 - **Put required steps and stop rules first:** a harness that cuts a long file keeps only its start.
 
@@ -101,6 +98,6 @@ Read its section "Measuring a harness change" when the change is to the harness 
 | A block that only some tasks need | Move it into `references/<topic>.md`, one level deep. Name it at the step that needs it, with its condition |
 | A reference that every task reads | Merge it into SKILL.md when the merged file stays within the limits |
 | A reference that nothing names | Delete it |
-| A file the skill tells an agent to copy whole into another place (a brief, a form) | Put it under `assets/`, the Agent Skills specification's place for templates, when it would go over a limit: the limits do not hold a template. `check_skill.py` reads `templates/` the same way. Only those two directories make a file a template |
+| A file the skill tells an agent to copy whole into another place (a brief, a form) | Put it under `assets/`, the Agent Skills specification's place for templates, when it would go over a limit: the limits do not hold a template |
 
 - **Before you rename, move or delete a skill, one of its paths or a frontmatter field such as `mcp:`, fix each code, prompt or skill that names it, in the same change:** `git grep -n <name>` finds them.

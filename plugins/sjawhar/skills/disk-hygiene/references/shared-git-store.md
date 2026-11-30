@@ -4,7 +4,7 @@ Read this before you forget a jj workspace, remove a git worktree, repair a work
 
 ## Your own entry
 
-- Never run a repo-wide `git worktree prune`: from a box, every other box's worktree looks missing, so it deletes their entries. `~/.dotfiles/shims/git` refuses a bare prune in an agent session.
+- Never run a repo-wide `git worktree prune`: from a box, every other box's worktree looks missing, so it deletes their entries.
 - Drop only your own entry: `jj --ignore-working-copy --config fsmonitor.backend=none workspace forget NAME`, or `git worktree remove <path>`.
 - Remove a worktree with `git worktree remove`, never by deleting its directory. `shims/git` locks every worktree it adds, and the lock outlives the directory, so a deleted directory leaves a locked entry that nothing cleans.
 - Before `jj workspace forget X`, run `cat X/.git` and check that no other live worktree's `.git` names the same admin dir. If one does, the forget breaks that sibling's git (`fatal: not a git repository`) while its jj keeps working.

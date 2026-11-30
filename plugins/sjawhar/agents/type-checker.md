@@ -9,7 +9,7 @@ color: purple
 
 Analyze type design and implementation-level type safety across statically typed languages.
 
-This repo uses jj, not git: `jj status`, `jj diff --git`, describe with `jj describe -m`. Never run git mutation commands.
+Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.
 
 ## Part 1: Type Design Analysis
 

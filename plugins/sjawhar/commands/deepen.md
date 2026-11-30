@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Deepen a Plan
 
-Read `~/.dotfiles/vendor/compound-engineering/skills/ce-plan/references/deepening-workflow.md`
+Read the `ce-plan` skill's `references/deepening-workflow.md`
 and run ONLY that deepening pass against the plan document the user names. The document stays
 in its own format: no CE artifact conversion, no readiness frontmatter, no other ce-plan phase.
 One pass, then report which sections scored, which were deepened, and which findings were

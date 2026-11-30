@@ -52,16 +52,13 @@ gate, and silent action where his approval was necessary.
 
 Apply each gate to every question a verdict lets through, in the words the caller would send.
 
-1. Prior answer, first. The caller runs `dispatch search --query '<nouns from the question>'`, reads the issue tree
-   around the work (titles, statuses, the owning issue's events), and gives the hits to the proxy, which has only
-   read, glob and grep (`skill://dispatch-first`).
+1. Prior answer, first. The caller searches Dispatch and reads the issue tree around the work as
+   `skill://dispatch-first` says, and gives the hits to the proxy, which cannot run `dispatch` itself.
 2. Authority. Routine cleanup, sequencing, naming, a choice between equivalent options, and a fix the asker can
    make are not Sami's call. When the grounds show the caller can decide, the verdict is DECIDE with
    `Sami's call: no`, not a pass-through with a weaker recommendation.
-3. Wording. The draft follows "Rules for the text" and "Questions" of `skill://dispatch-writing-specs`: genuine
-   options with tradeoffs and one recommendation, every identifier expanded, nothing he cannot see ("the message
-   above"), no unmeasured number ("about a day of work"), and each premise and each option's precondition measured
-   or marked unverified with the measurement it lacks. For a clarification, give an answer, not a glossary or an
+3. Wording. The draft follows "Rules for the text" and "Questions" of `skill://dispatch-writing-specs` and the
+   `Ask to send` rules of the `sami-proxy` agent (below). For a clarification, give an answer, not a glossary or an
    unrequested edit. If the draft fails, return the fixed question.
 4. Coined phrases. List each term the draft uses as a name: every backticked term, hyphenated compound and noun
    phrase of two or more words that labels a thing. Count the files in `~/.dotfiles` and the asker's repository

@@ -12,7 +12,7 @@ Never signal or stop a process: no kill, pkill, killall, docker kill, docker sto
 not even in a reproduction. Other sessions share this machine and this user. To check a claim
 about signals, read the code or the man page.
 
-Tools: `omp-session-render` (`index`, `show`, `grep`; `--help` explains each). `stats` lists the
+Tools: `omp-session-render` (`--help` explains each of its commands). `stats` lists the
 session's subagent transcript files; render them the same way.
 
 Find lessons of three kinds, kept apart:
