@@ -1438,7 +1438,8 @@ host() {
     local want="!$DOTFILES_DIR/scripts/gateway-token"
     missing="$(WANT="$want" yq '[.providers.anthropic.apiKey, .providers.openai.apiKey, .providers.google.apiKey] | all_c(. == strenv(WANT))' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == true ]] && ok "omp models.yml: anthropic, openai and google mint their gateway token per call ($want)" || fail "omp models.yml: a gateway entry does not use $want: $missing"
-    missing="$(yq -r '[.providers | keys | .[] | select(. != "anthropic" and . != "openai" and . != "google")] | join(" ")' "$HOME/.omp/agent/models.yml" 2>&1)"
+    # `google-vertex` is omp's built-in id for Vertex AI, which this box calls directly for Gemini 3.1 Pro and Argon.
+    missing="$(yq -r '[.providers | keys | .[] | select(. != "anthropic" and . != "openai" and . != "google" and . != "google-vertex")] | join(" ")' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ -z "$missing" ]] && ok "omp models.yml: only built-in provider ids" || fail "omp models.yml: custom provider ids declared: $missing"
     missing="$(yq -r '[.providers[] | (.apiKey // "")] | map(select(test("/ossv-box/|/verified-grader/"))) | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 0 ]] && ok "omp models.yml: no provider reads a cached gateway credential file" || fail "omp models.yml: $missing provider(s) still read a cached gateway credential file"
