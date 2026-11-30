@@ -1,6 +1,6 @@
 {
-  "commit": "90ad50882409448363e47ad2dabbdcff7c44044c",
-  "read_at": "2026-11-30T13:13:09Z",
+  "commit": "36267ca7f326fe9dc622d65c27a76e24c028df27",
+  "read_at": "2026-11-30T15:43:09Z",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents", "query": ["limit", "offset", "session"]},
