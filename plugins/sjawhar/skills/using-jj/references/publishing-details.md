@@ -10,13 +10,13 @@
 
 ## Check what you pushed
 
-- Compare `jj log -r '<name>@origin' --no-graph -T commit_id` with the ID you recorded, not with whatever `@-` names later: `jj rebase -r @-` reparents `@`, so `@-` changes. `Revision ... doesn't exist` means nothing was pushed.
+- After a push that adds or moves a bookmark, compare `jj log -r '<name>@origin' --no-graph -T commit_id` with the ID you recorded, not with whatever `@-` names later: `jj rebase -r @-` reparents `@`, so `@-` changes. There, `Revision ... doesn't exist` means nothing was pushed. A deletion is checked as "Delete one remote bookmark" says.
 - `<name>@origin` is the remote as of your last fetch or push. Before a decision or a report that rests on the remote's state, fetch or read `git ls-remote origin <name>`; only the read-back right after your own push may use it unfetched.
 - A newer base after a fetch does not call for a rebase unless the repository's docs require branches to be current.
 
 ## Delete one remote bookmark
 
-- `jj bookmark delete <name>`, then `jj git push --bookmark <name>`.
+- `jj bookmark delete <name>`, then `jj git push --bookmark <name> --dry-run`: go on only if it shows `delete from <the remote's commit>` for that one bookmark, then push without `--dry-run`. Check the result with `git ls-remote origin <name>`, which prints nothing once the bookmark is gone.
 - `jj abandon` of a bookmarked commit deletes the bookmark too, so the next `-b <name>` push is `[delete from <sha>]`, and GitHub closes the PR. Read the dry-run's direction before every push that follows an abandon.
 - Never use `jj git push --deleted`: it pushes every pending deletion in the repository, and GitHub closes each PR whose branch goes.
 

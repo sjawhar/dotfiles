@@ -1,6 +1,6 @@
 # Watchers and the babysitter's brief
 
-Read before you brief `ce-babysit-pr`, start a watcher, diagnose a silent one, or watch the deploy run after the merge. Delivery after the merge is `post-merge`'s; "The deploy run" adds what it leaves out.
+Read before you brief `ce-babysit-pr` or any delegate that can publish a head, start a watcher, diagnose a silent one, or watch the deploy run after the merge. Delivery after the merge is `post-merge`'s; `deploy-run.md` adds what it leaves out.
 
 ## The babysitter's brief
 
@@ -12,23 +12,45 @@ Give `ce-babysit-pr` these instructions before its first tick:
 4. Skip your checkout step; edit the PR title, body and `## Verification` directly. Your sub-skills do not approve gated runs or merge.
 5. `MERGEABLE`, `CLEAN`, no open review items and settled checks do not make the PR ready. Proof and a review of the current head decide.
 6. Keep your dedup, stale-sha cancellation, trajectory triggers, settle window and backstop, so one event does not start two fix rounds. The trajectory triggers are your own `references/tick.md` thresholds over `pr-snapshot`'s `trajectory` facts.
+7. Follow "The publishing delegate's brief" below, and give it to each sub-skill that can push.
+
+## The publishing delegate's brief
+
+For a PR that a session opened outside a daemon workflow, give its publishing delegates this text, the whole eight-item "Reviewed-head auto-merge" block of SKILL.md, the PR, its owner, its current full head and the effective review rule. Daemon-owned PRs follow their role's procedure.
+
+```text
+Before every push to the open PR by you or a delegate, disable auto-merge in that push's turn, dequeue if queued, then freshly confirm the expected head, auto-merge off and no queue entry.
+This includes ce-resolve-pr-feedback, ce-debug, host update-branch and managed-stack propagation.
+Pass this restriction to further delegates.
+Delegates may disable auto-merge and dequeue for this sequence, but never enable auto-merge or merge.
+If the remote head differs from the head you were given or last pushed, disable auto-merge at once, dequeue if queued, then freshly confirm both states. Only the owner enables it again, and only in the turn it receives or reads the last result needed to qualify this head under the supplied block.
+If you cannot complete the sequence, retain the unpushed fix and report pending publication.
+ce-debug returns fixed-not-pushed, not fixed-and-pushed.
+ce-resolve-pr-feedback reports the fix as pending publication, not as done.
+The watcher is the running owner, able to disable auto-merge and dequeue, plus a background job (the change detector below) that alerts it when the published head changes. The Envoy subscriptions below are not that job.
+Subscribe to both `notifications.github.OWNER.REPO.pr.NUMBER` and `notifications.github.OWNER.REPO.pr.NUMBER.>`.
+The exact topic receives head/queue events; the descendant topic receives reviews and checks.
+Run the background change detector too; launch a potentially long-lived job with `timeout: 0`.
+Read its first result and handle its exit. On an alert, freshly read the PR. If the head moved, disable auto-merge at once, dequeue if queued, then freshly confirm.
+When ce-babysit-pr reports readiness or exhausts its budget, the owner keeps watching. Do not dequeue a reviewed PR merely for that report or exit.
+Continue watching for published-head changes until MERGED or CLOSED. Do not reset ce-babysit-pr's fixed budget to do so.
+Before the owner stops or hands the PR to another owner, it disables auto-merge, dequeues if queued, then freshly confirms both states.
+After a crash, context compaction or unexpected job exit, first reread each owned PR's head, auto-merge and queue state.
+Keep its auto-merge request and queue position only if the head still qualifies unchanged, the owner can disable/dequeue, and both owner and job ran without a gap.
+Otherwise disable auto-merge at once, dequeue if queued, then freshly confirm both states.
+Only the owner enables auto-merge again, and only after the current head qualifies and its owner and job run.
+Record evidence that owner and job ran, and every actual or unknown gap. Any unreviewed queue entry or merge during a gap still fails.
+The owner does not enable auto-merge without a working watcher or authority to disable and dequeue.
+```
+
+- Item 1 of the babysitter's brief and the branch-ownership rules still hold: this brief grants no rebase, force-push or branch-update authority.
+- Disabling and dequeueing are not merging.
 
 ## The watcher
 
-- One watcher per PR across all sessions; watching three PRs is one loop over three. Do other work while it runs, as a background job whose output or exit reaches you as an Envoy message or a tool follow-up.
-- Do not run a bare `gh run watch` or `gh pr checks --watch`: they poll every 3 and 10 seconds, and every agent on the organisation shares one App installation's REST budget. Pass `--interval 120` or longer, or run one `gh pr checks` without `--watch` every 120 seconds or more. On a rate-limit error, back off; do not retry sooner.
-- Read its first poll. Silence fits a missing command, a broken parser, an expired token and no event alike. Before you act on its exit, read the run's own status.
-- List the real job names before you write a filter. Match the full nested name, not a substring such as "deploy", and record the exact job and conclusion you wait for.
-- A review someone acknowledged but has not posted keeps the PR not ready, green CI included. Events wake you; a fresh snapshot says what is true.
-- Call `gh` fresh for each observation so the token refreshes; do not capture one token for a long loop. Check run-list limits and event filters before you conclude every run for a sha finished.
-- A long watch stream can stop cleanly. When it underpins proof, reconcile its object IDs with independent reads or driver actions, and resume from the last resource version where supported.
-- Count and kill a watcher by its parent. A wrapped watch (`knives gh -- pr checks … --watch`) is a wrapper and a `gh` child. Kill the wrapper by pid, then confirm the child is gone.
-- After a two-call `gh` operation (`pr ready --undo` then `pr ready`, a label added then removed, auto-merge disabled then enabled), one half can land while the other fails. Read the field you meant to change (`gh pr view <N> --json isDraft,labels,reviewDecision,autoMergeRequest`), not the last error.
+Before you start or fix a watcher, read and follow `watch-observation.md`.
 
-## The deploy run
+## After the merge
 
-`post-merge` finds the deploy run that carries the merge by ancestry, pins it, and diagnoses its failure. Also:
+After the merge, before watching its deploy run, read and follow `deploy-run.md`.
 
-- If the pinned run is cancelled, superseded or gone, re-resolve it and check ancestry again. When a queue coalesces or replaces runs, account for every candidate run.
-- Diagnose a failed run at the named job and step, folded outcomes included.
-- Cite evidence from an intermediate (pre-squash) commit by its sha and PR number.

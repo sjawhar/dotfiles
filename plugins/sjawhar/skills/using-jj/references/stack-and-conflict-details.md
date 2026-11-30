@@ -1,5 +1,9 @@
 # Stacks, conflicts and divergence
 
+## Every rebase
+
+- A rebase that succeeds can record conflicts, and a refusal is not success: read `jj log` after every rebase.
+
 ## Publishing from a stack other sessions share
 
 - Publish your line with `jj duplicate <commit> -o main@origin` and open the PR from the duplicate. It has no descendants in the stack, so later rewrites of the originals never move the PR head.
@@ -7,7 +11,7 @@
 
 ## Conflict chains
 
-- When a rebase across a moved trunk re-conflicts each commit on the same hunks, squash your branch to one commit, then rebase and resolve once; keep a series of commits only where `squash-stack` says (step 4 of "Collapse the stack").
+- When a rebase across a moved trunk re-conflicts each commit on the same hunks, squash your branch to one commit, then rebase and resolve once; keep a series of commits only where `squash-stack` says (step 5 of "Collapse the stack").
 - The members of an octopus merge share one fork point: rebase each from it, not from the member's own base.
 - Do not restructure a shared stack (duplicate instead) or a fork branch whose release pin follows the change ID.
 
