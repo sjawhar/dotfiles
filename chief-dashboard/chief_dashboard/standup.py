@@ -147,7 +147,7 @@ def to_line(msg: dict) -> Line | None:
 def read_thread(d: Dispatch, issue: str = ISSUE) -> list[Line]:
     """Every line said on the issue, oldest first: each thread's root and its replies."""
     lines: list[Line] = []
-    for root in d.list(f"{V2}/issues/{urllib.parse.quote(issue)}/messages"):
+    for root in d.rows(f"{V2}/issues/{urllib.parse.quote(issue)}/messages"):
         for msg in [root, *(root.get("replies") or [])]:
             if isinstance(msg, dict) and (ln := to_line(msg)):
                 lines.append(ln)

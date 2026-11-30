@@ -30,12 +30,12 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_v2_routes  # noqa: E402 - found through the path above
+from dispatch_v2_routes import BOUNDS, Call, Refused, inventory_gaps, key_unknown, page, params_of  # noqa: E402
 
 SCRIPT = Path(__file__).parents[1] / "sami-said"
 UTC = timezone.utc
@@ -544,9 +544,8 @@ class KeptBetweenRuns(unittest.TestCase):
 
 
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-# The default and the largest `limit` of each list route the fake serves, as production's GET /api/v2 names them
-# (2026-11-30).
-BOUNDS = {"/api/v2/issues": (50, 250), "/api/v2/issues/{key}/events": (200, 200)}
+# Production's issues page and newest event for sami-said's calls (dispatch_v2/sami-said.json).
+SAMI_SAID = json.loads((dispatch_v2_routes.DATA / "sami-said.json").read_text())
 # Each route the fake serves: its handler, and the query keys it serves. A key the route declares and the fake does
 # not serve is refused, so the fake never answers a filter it ignored.
 SERVED = {
@@ -558,56 +557,6 @@ NEWEST = "LINUX-1157"  # the most recently updated issue: its newest event is th
 DECOY = "LINUX-2000"  # the most recently updated issue on the first page of the issues list
 
 
-@dataclass
-class Call:
-    """One request of the fake's /api routes: its path and query, the route template of routes.json that serves it
-    (None where none does), and the status the fake answered."""
-
-    path: str
-    query: dict[str, str]
-    route: str | None
-    status: int
-    method: str = "GET"
-
-    @property
-    def signature(self) -> tuple:
-        return self.method, self.route, frozenset(self.query)
-
-
-class Refused(Exception):
-    """An error answer of the fake: its status and its body, in production's shape (code and error)."""
-
-    def __init__(self, status: int, body: dict):
-        super().__init__(body["error"])
-        self.status, self.body = status, body
-
-
-def key_unknown(route: dict, key: str) -> dict:
-    """Production's answer to a query key that ROUTE does not declare (dispatch_v2/query-key-unknown.json)."""
-    return {"code": "QUERY_KEY_UNKNOWN",
-            "error": f'this route does not declare the query key "{key}"; it declares {", ".join(route["query"])}',
-            "key": key, "declared": route["query"]}
-
-
-def page(route: str, rows: list, query: dict) -> dict:
-    """One page of ROWS at the query's limit and offset, in production's envelope. A limit above the route's largest
-    is refused."""
-    default, largest = BOUNDS[route]
-    try:
-        limit, offset = int(query.get("limit", default)), int(query.get("offset", 0))
-    except ValueError as e:
-        raise Refused(400, {"code": "QUERY_INVALID", "error": f"fake: limit and offset are integers ({e})"}) from e
-    if not 1 <= limit <= largest or offset < 0:
-        raise Refused(400, {"code": "QUERY_INVALID",
-                            "error": f"fake: limit {limit} is outside 1 to {largest}, or offset {offset} is below 0"})
-    return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
-
-
-def params_of(route: str, path: str) -> dict[str, str]:
-    return {t[1:-1]: urllib.parse.unquote(s) for t, s in zip(route.split("/"), path.split("/"), strict=True)
-            if t.startswith("{")}
-
-
 def when(value: str) -> datetime:
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -617,12 +566,14 @@ def when(value: str) -> datetime:
 
 def issue_rows(now: datetime) -> list[dict]:
     """The issues list as v2 sorts it, by status and rank and not by time: three pages at the route's largest limit,
-    NEWEST on the last of them and DECOY the newest of the first. Every row was updated in the last hour, so each
-    lookback of sami-said finds them all. A row holds what sami-said reads (dispatch_v2/sami-said.json)."""
+    NEWEST on the last of them and DECOY the newest of the first. Every row was updated in the last ten minutes, so the
+    first lookback of sami-said finds them all. Each row is the captured row of dispatch_v2/sami-said.json with its own
+    key and time."""
     largest = BOUNDS["/api/v2/issues"][1]
-    rows = [{"key": f"LINUX-{2000 + n}", "updated_at": stamp(now - timedelta(minutes=50, seconds=n))}
+    captured = SAMI_SAID["issues"]["items"][0]
+    rows = [{**captured, "key": f"LINUX-{2000 + n}", "updated_at": stamp(now - timedelta(minutes=2, milliseconds=n))}
             for n in range(2 * largest + 20)]
-    rows.insert(2 * largest + 10, {"key": NEWEST, "updated_at": stamp(now - timedelta(minutes=1))})
+    rows.insert(2 * largest + 10, {**captured, "key": NEWEST, "updated_at": stamp(now - timedelta(minutes=1))})
     return rows
 
 
@@ -671,7 +622,7 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
         query = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
         route = None
         try:
-            route = self.route_of(url.path, query)
+            route = self.route_of()
             name, served = SERVED.get(route, (None, set()))
             if name is None:
                 raise Refused(404, {"code": "NOT_FOUND", "error": f"fake: it serves no GET {route}"})
@@ -681,20 +632,18 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
             status, body = 200, getattr(self, name)(params_of(route, url.path), query)
         except Refused as r:
             status, body = r.status, r.body
-        self.calls.append(Call(url.path, query, route, status))
+        self.calls.append(Call("GET", url.path, query, route, status))
         self.reply(body, status)
 
-    def route_of(self, path: str, query: dict) -> str:
+    def route_of(self) -> str:
         """The route template of routes.json that serves this call (dispatch_v2_routes.check). Where check refuses the
         call, production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
         try:
             return dispatch_v2_routes.check("GET", self.path)["path"]
+        except dispatch_v2_routes.QueryKeyUnknown as e:
+            raise Refused(400, key_unknown(e.route, e.keys[0])) from e
         except AssertionError as e:
-            try:
-                route = dispatch_v2_routes.check("GET", path)
-            except AssertionError:
-                raise Refused(404, {"code": "NOT_FOUND", "error": str(e)}) from e
-            raise Refused(400, key_unknown(route, min(set(query) - set(route["query"])))) from e
+            raise Refused(404, {"code": "NOT_FOUND", "error": str(e)}) from e
 
     def serve_issues(self, params: dict, query: dict) -> dict:
         start = when(query["updated_from"]) if "updated_from" in query else None
@@ -873,11 +822,6 @@ DISPATCH_ROWS = [
 ]
 INVENTORY = [r for r in dispatch_v2_routes.calls() if r["program"] == "sami-said"]
 RECORDED: dict[str, list[Call]] = {}  # the calls of each scenario of DispatchFeedFaults, for its inventory test
-
-
-def signature(row: dict) -> tuple:
-    """A row of calls.json as a recorded call's signature: its method, its route template, its query keys."""
-    return row["method"], row["path"], frozenset(row["query"])
 
 
 class DispatchOption(unittest.TestCase):
@@ -1123,11 +1067,9 @@ class DispatchCalls(DispatchRun):
         for name, read in (("the anchor", self.read_anchor), ("the message author", self.read_message_authors)):
             if name not in RECORDED:
                 read()
-        made = [c for calls in RECORDED.values() for c in calls]
-        served = {c.signature for c in made if c.status == 200}
-        self.assertEqual([r["id"] for r in INVENTORY if signature(r) not in served], [])
-        rows = {signature(r) for r in INVENTORY}
-        self.assertEqual([c for c in made if c.signature not in rows], [])
+        missing, outside = inventory_gaps(INVENTORY, RECORDED)
+        self.assertEqual(missing, [])
+        self.assertEqual(outside, [])
 
     def test_the_fake_answers_what_production_refuses_as_production_does(self):
         """The fake's own control: a query key its route does not declare gets production's 400 answer, and a path

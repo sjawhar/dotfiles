@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_dispatch_check import page
 
 from chief_dashboard import model, render
 from chief_dashboard.prs import PrCache
@@ -471,8 +472,7 @@ class FakeDispatch(Dispatch):
         else:  # issues/{key}/artifacts?slug=&include=text
             md = self.texts.get((parts[1], q["slug"]))
             rows = [] if md is None else [{"slug": q["slug"], "kind": "doc", "markdown": md}]
-        limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
-        return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
+        return page(rows, q)
 
 
 def artifact(aid: str, slug: str, name: str, kind: str, versions: int) -> dict:
@@ -538,6 +538,30 @@ def test_explainers_read_sha256_from_the_versions_list(tmp_path):
     assert "is not the recorded" in rows[0]["error"] and fresh.path(newest["sha256"]) is None
 
 
+def test_an_explainers_newest_version_is_read_again_only_when_its_latest_version_moves(tmp_path):
+    """The store holds each explainer's newest version row against its artifact row's latest_version: a second read of
+    the issue's explainers with the same row reads no versions list, and a read after a new version reads it again."""
+    import hashlib
+
+    from chief_dashboard import videos
+
+    data = THROWAWAY.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    rows = [{"number": 1, "created_at": h(5), "size": len(data), "sha256": sha}]
+    api = FakeDispatch(files={"/api/v2/artifacts/mp4/versions/1": data}, versions={"mp4": rows})
+    store = videos.VideoStore(tmp_path)
+    art = artifact("mp4", "explainer-mp4", "explainer.mp4", "file", 1)
+    newest = "/api/v2/artifacts/mp4/versions?sort=-number&limit=1"
+    errors: list[str] = []
+    first = store.explainers(api, "BET-83", [art], errors)
+    again = store.explainers(api, "BET-83", [art], errors)
+    assert api.paths == [newest] and again == first and first[0]["uploaded"] == h(5)
+    rows.append({"number": 2, "created_at": h(1), "size": len(data), "sha256": sha})
+    moved = store.explainers(api, "BET-83", [{**art, "latest_version": 2, "version_count": 2}], errors)
+    assert api.paths == [newest, newest] and moved[0]["uploaded"] == h(1)
+    assert errors == []
+
+
 class NoGitHub(PrCache):
     def get(self, refs, errors):
         return {"read_at": None, "states": {}}
@@ -552,6 +576,13 @@ class AskDispatch(Dispatch):
         self.recorded, self.project = recorded, project
         self.issues = {i["key"]: i for i in recorded["issues"]}
 
+    def project_rows(self) -> list[dict]:
+        return [{"key": self.project, "name": self.project}]
+
+    def asks_of(self, project: str) -> dict:
+        """The open asks of PROJECT, as their fixture holds them: `items` and `as_of`."""
+        return self.recorded
+
     def get(self, path):
         dispatch_v2_routes.check("GET", path)
         url = urllib.parse.urlparse(path)
@@ -559,17 +590,29 @@ class AskDispatch(Dispatch):
         parts = url.path.removeprefix("/api/v2/").split("/")
         extra = {}
         if parts == ["projects"]:
-            rows = [{"key": self.project, "name": self.project}]
+            rows = self.project_rows()
         elif parts == ["asks"]:
-            rows, extra = self.recorded["items"], {"as_of": self.recorded["as_of"]}
+            asks = self.asks_of(q["project"])
+            rows, extra = asks["items"], {"as_of": asks["as_of"]}
         elif parts in (["issues"], ["agents"]):
             rows = []
         elif parts[1] in self.issues:
             return {**self.issues[parts[1]], "artifacts": []}
         else:  # a parent of an ask's issue: the fixture holds only the asks' own issues
             raise SourceError(f"GET {path}: HTTP 404")
-        limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
-        return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset, **extra}
+        return page(rows, q, **extra)
+
+
+def collect_with(api: Dispatch, tmp_path: Path, monkeypatch) -> dict:
+    """`collect.collect` against API, with no stream overrides, no session of this machine and no GitHub."""
+    from chief_dashboard import collect, sessions, videos
+
+    monkeypatch.setattr(collect, "REGISTRY", tmp_path / "streams.json")
+    monkeypatch.setattr(collect, "PILOT_STATE", tmp_path)
+    monkeypatch.setattr(sessions, "read", lambda errors: None)
+    monkeypatch.setattr(sessions, "read_envoy", lambda errors: None)
+    return collect.collect(collect.VersionCache(), api=api, videos=videos.VideoStore(tmp_path / "videos"),
+                           prs=NoGitHub())
 
 
 def test_the_page_lists_asks_in_v1_order(tmp_path, monkeypatch):
@@ -577,15 +620,8 @@ def test_the_page_lists_asks_in_v1_order(tmp_path, monkeypatch):
     keeps the earlier order, by the resolved priority of the ask's issue (unset last), then created_at, then id.
     asks-infra.json holds INFRA's open asks, whose own priorities run from 0 to 3 and unset, their issues, and the id
     order the earlier API gave the same asks, read in the same minute."""
-    from chief_dashboard import collect, sessions, videos
-
     recorded = json.loads((V2_DATA / "asks-infra.json").read_text())
-    monkeypatch.setattr(collect, "REGISTRY", tmp_path / "streams.json")
-    monkeypatch.setattr(collect, "PILOT_STATE", tmp_path)
-    monkeypatch.setattr(sessions, "read", lambda errors: None)
-    monkeypatch.setattr(sessions, "read_envoy", lambda errors: None)
-    snap = collect.collect(collect.VersionCache(), api=AskDispatch(recorded, "INFRA"),
-                           videos=videos.VideoStore(tmp_path / "videos"), prs=NoGitHub())
+    snap = collect_with(AskDispatch(recorded, "INFRA"), tmp_path, monkeypatch)
     # Only the parents of the asks' issues, which the fixture does not hold, could not be read.
     held = {i["key"] for i in recorded["issues"]}
     assert snap["errors"] and all(e.split()[1] not in held for e in snap["errors"])
@@ -600,38 +636,24 @@ class ProjectsAskDispatch(AskDispatch):
     turn, and the asks list answers the project the call names."""
 
     def __init__(self, recorded: dict[str, dict]):
-        super().__init__({"items": [a for r in recorded.values() for a in r["items"]],
-                          "issues": [i for r in recorded.values() for i in r["issues"]], "as_of": None}, "")
+        super().__init__({"issues": [i for r in recorded.values() for i in r["issues"]]}, "")
         self.by_project = recorded
 
-    def get(self, path):
-        url = urllib.parse.urlparse(path)
-        q = dict(urllib.parse.parse_qsl(url.query))
-        parts = url.path.removeprefix("/api/v2/").split("/")
-        if parts not in (["projects"], ["asks"]):
-            return super().get(path)
-        dispatch_v2_routes.check("GET", path)
-        if parts == ["projects"]:
-            rows, extra = [{"key": p, "name": p} for p in self.by_project], {}
-        else:
-            rows, extra = self.by_project[q["project"]]["items"], {"as_of": self.by_project[q["project"]]["as_of"]}
-        limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
-        return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset, **extra}
+    def project_rows(self) -> list[dict]:
+        return [{"key": p, "name": p} for p in self.by_project]
+
+    def asks_of(self, project: str) -> dict:
+        return self.by_project[project]
 
 
 def test_the_page_keeps_the_asks_of_each_project_together(tmp_path, monkeypatch):
     """The earlier API listed each project's open asks on its own, and the page read the projects in turn: INFRA's
     asks in their order, then OSSV's. OSSV holds asks of resolved priority 1, above INFRA's last ones (2, 3 and
     unset), so one sort over both projects puts an OSSV ask among INFRA's."""
-    from chief_dashboard import collect, sessions, videos
+    from chief_dashboard import collect
 
     recorded = {p: json.loads((V2_DATA / f"asks-{p.lower()}.json").read_text()) for p in ("INFRA", "OSSV")}
-    monkeypatch.setattr(collect, "REGISTRY", tmp_path / "streams.json")
-    monkeypatch.setattr(collect, "PILOT_STATE", tmp_path)
-    monkeypatch.setattr(sessions, "read", lambda errors: None)
-    monkeypatch.setattr(sessions, "read_envoy", lambda errors: None)
-    snap = collect.collect(collect.VersionCache(), api=ProjectsAskDispatch(recorded),
-                           videos=videos.VideoStore(tmp_path / "videos"), prs=NoGitHub())
+    snap = collect_with(ProjectsAskDispatch(recorded), tmp_path, monkeypatch)
     ids = [a["id"] for a in snap["asks"]]
     assert ids == recorded["INFRA"]["v1_order"] + recorded["OSSV"]["v1_order"]
     resolved = {i["key"]: i["resolved_priority"] for r in recorded.values() for i in r["issues"]}

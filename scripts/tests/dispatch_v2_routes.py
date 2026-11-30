@@ -13,9 +13,15 @@ check(method, url, body=None) returns the route of routes.json that serves a cal
 {param} segment of a route matches any segment but an empty one, and where two routes match, the one with a literal
 segment at the first segment where they differ wins, as in Go's ServeMux, which serves Dispatch. So a call of
 /api/v2/asks/open is a call of `GET /api/v2/asks/{id}`. check raises AssertionError, which names the call (its body
-too, when given), when no route has the method and path, and when the call sends a query key that the route does not
-declare: Dispatch refuses such a key with 400 QUERY_KEY_UNKNOWN. Query keys are compared by name. routes.json holds
-no request body schema, so check does not judge a body.
+too, when given), when no route has the method and path, and QueryKeyUnknown, an AssertionError that also holds the
+route and the undeclared keys, when the call sends a query key that the route does not declare: Dispatch refuses such
+a key with 400 QUERY_KEY_UNKNOWN. Query keys are compared by name. routes.json holds no request body schema, so check
+does not judge a body.
+
+It also holds what the fakes of the moved programs' tests share: BOUNDS, the default and the largest `limit` of each
+list route they read; Call, a request a fake records; Refused, a fake's error answer; page, one page of a list in
+production's envelope; key_unknown, production's QUERY_KEY_UNKNOWN answer; params_of; signature, a row of calls.json
+as a recorded call's signature; and inventory_gaps, which their inventory tests assert empty.
 
 As a program it has two commands. No test runs either against a network.
 
@@ -83,6 +89,7 @@ import subprocess
 import sys
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent / "dispatch_v2"
@@ -125,8 +132,18 @@ def _route(table: list[dict], method: str, path: str) -> dict | None:
     return best[1] if best else None
 
 
+class QueryKeyUnknown(AssertionError):
+    """check's refusal of a call that sends a query key its route does not declare: the route (a row of routes.json)
+    and the undeclared keys, sorted."""
+
+    def __init__(self, message: str, route: dict, keys: list[str]) -> None:
+        super().__init__(message)
+        self.route, self.keys = route, keys
+
+
 def check(method: str, url: str, body=None) -> dict:
-    """The route of routes.json that serves this call; AssertionError, naming the call, where none does."""
+    """The route of routes.json that serves this call; AssertionError, naming the call, where none does
+    (QueryKeyUnknown where the route does not declare a query key the call sends)."""
     table = routes()
     parts = urllib.parse.urlsplit(url)
     call = f"{method} {url}" + ("" if body is None else f" with body {body!r:.300}")
@@ -136,9 +153,90 @@ def check(method: str, url: str, body=None) -> dict:
                              "method and path")
     keys = {k for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
     if unknown := sorted(keys - set(route["query"])):
-        raise AssertionError(f"{call}: {route['method']} {route['path']} declares no query key {', '.join(unknown)} "
-                             f"(it declares {', '.join(route['query']) or 'none'})")
+        raise QueryKeyUnknown(f"{call}: {route['method']} {route['path']} declares no query key {', '.join(unknown)} "
+                              f"(it declares {', '.join(route['query']) or 'none'})", route, unknown)
     return route
+
+
+# --- what the fakes of the moved programs' tests share ---
+
+# The default and the largest `limit` of each list route the moved programs read, as production's GET /api/v2 names
+# them (2026-11-30).
+BOUNDS = {
+    "/api/v2/projects": (50, 200),
+    "/api/v2/agents": (50, 200),
+    "/api/v2/issues": (50, 250),
+    "/api/v2/asks": (50, 200),
+    "/api/v2/references": (50, 200),
+    "/api/v2/artifacts/{id}/versions": (50, 200),
+    "/api/v2/issues/{key}/events": (200, 200),
+    "/api/v2/issues/{key}/messages": (50, 200),
+}
+
+
+@dataclass
+class Call:
+    """One request of a fake's /api routes: its method, path and query, the route template of routes.json that serves
+    it (None where none does), and the status the fake answered."""
+
+    method: str
+    path: str
+    query: dict[str, str]
+    route: str | None
+    status: int
+
+    @property
+    def signature(self) -> tuple:
+        return self.method, self.route, frozenset(self.query)
+
+
+class Refused(Exception):
+    """An error answer of a fake: its status and its body, in production's shape (code and error)."""
+
+    def __init__(self, status: int, body: dict):
+        super().__init__(body["error"])
+        self.status, self.body = status, body
+
+
+def signature(row: dict) -> tuple:
+    """A row of calls.json as a recorded call's signature: its method, its route template, its query keys."""
+    return row["method"], row["path"], frozenset(row["query"])
+
+
+def params_of(route: str, path: str) -> dict[str, str]:
+    """The value in PATH of each {param} segment of the route template ROUTE."""
+    return {t[1:-1]: urllib.parse.unquote(s) for t, s in zip(route.split("/"), path.split("/"), strict=True)
+            if t.startswith("{")}
+
+
+def key_unknown(route: dict, key: str) -> dict:
+    """Production's answer to a query key that ROUTE does not declare (dispatch_v2/query-key-unknown.json)."""
+    return {"code": "QUERY_KEY_UNKNOWN",
+            "error": f'this route does not declare the query key "{key}"; it declares {", ".join(route["query"])}',
+            "key": key, "declared": route["query"]}
+
+
+def page(route: str, rows: list, query: dict) -> dict:
+    """One page of ROWS at the query's limit and offset, in production's envelope. A limit above the route's largest
+    (BOUNDS) is refused."""
+    default, largest = BOUNDS[route]
+    try:
+        limit, offset = int(query.get("limit", default)), int(query.get("offset", 0))
+    except ValueError as e:
+        raise Refused(400, {"code": "QUERY_INVALID", "error": f"fake: limit and offset are integers ({e})"}) from e
+    if not 1 <= limit <= largest or offset < 0:
+        raise Refused(400, {"code": "QUERY_INVALID",
+                            "error": f"fake: limit {limit} is outside 1 to {largest}, or offset {offset} is below 0"})
+    return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
+
+
+def inventory_gaps(rows: list[dict], recorded: dict[str, list[Call]]) -> tuple[list[str], list[Call]]:
+    """The ids of the calls.json ROWS that no call of RECORDED served (200) matches by its signature, and the calls of
+    RECORDED that match no row."""
+    made = [c for calls in recorded.values() for c in calls]
+    served = {c.signature for c in made if c.status == 200}
+    known = {signature(r) for r in rows}
+    return [r["id"] for r in rows if signature(r) not in served], [c for c in made if c.signature not in known]
 
 
 def document_routes(document: dict) -> list[dict]:

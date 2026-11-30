@@ -395,6 +395,15 @@ def recorded_v2(name: str):
     return json.loads((V2_DATA / name).read_text())
 
 
+def fixture_issues(rows: list[dict]) -> list[dict]:
+    """The issues of an ask fixture's issue ROWS, and their parents, which the fixtures do not hold: those are read for
+    the streams, not for the order."""
+    held = {i["key"] for i in rows}
+    issues = [{**issue(i["key"], status=i["status"], parent=i["parent"], assignee=i["assignee"]), "title": i["title"],
+               "priority": i["priority"], "resolved_priority": i["resolved_priority"]} for i in rows]
+    return issues + [issue(p, status="done") for p in sorted({i["parent"] for i in rows if i["parent"]} - held)]
+
+
 @pytest.mark.parametrize("name", ["asks-infra.json", "asks-ossv.json"])
 def test_open_asks_sort_as_v1_did(name):
     """GET /api/v2/asks orders by the ask's own priority; the earlier API ordered by its issue's resolved priority
@@ -404,12 +413,7 @@ def test_open_asks_sort_as_v1_did(name):
     sort by the ask's own priority fails on it."""
     recorded = recorded_v2(name)
     project = recorded["items"][0]["issue_key"].rsplit("-", 1)[0]
-    held = {i["key"] for i in recorded["issues"]}
-    issues = [{**issue(i["key"], status=i["status"], parent=i["parent"], assignee=i["assignee"]), "title": i["title"],
-               "priority": i["priority"], "resolved_priority": i["resolved_priority"]} for i in recorded["issues"]]
-    # The asks' issues' parents, which the fixture does not hold: read for the streams, not for the order.
-    issues += [issue(p, status="done") for p in sorted({i["parent"] for i in recorded["issues"] if i["parent"]} - held)]
-    api = FakeDispatch(issues, asks=recorded["items"], as_of=recorded["as_of"])
+    api = FakeDispatch(fixture_issues(recorded["issues"]), asks=recorded["items"], as_of=recorded["as_of"])
     data = dc.read(api, dc.Scope(project), no_prs, [project], {}, NOW)
     assert [a["id"] for a in recorded["items"]] != recorded["v1_order"]  # the list's own order is not it
     assert [a["id"] for a in data["asks"]] == recorded["v1_order"]
@@ -422,11 +426,7 @@ def test_the_asks_of_each_project_stay_together():
     reads only the OSSV issue it covers, so OSSV's other asks sort as unset; the run prints none of them."""
     infra, ossv = recorded_v2("asks-infra.json"), recorded_v2("asks-ossv.json")
     rows = infra["issues"] + ossv["issues"]
-    held = {i["key"] for i in rows}
-    issues = [{**issue(i["key"], status=i["status"], parent=i["parent"], assignee=i["assignee"]), "title": i["title"],
-               "priority": i["priority"], "resolved_priority": i["resolved_priority"]} for i in rows]
-    issues += [issue(p, status="done") for p in sorted({i["parent"] for i in rows if i["parent"]} - held)]
-    api = FakeDispatch(issues, asks=infra["items"] + ossv["items"], as_of=infra["as_of"])
+    api = FakeDispatch(fixture_issues(rows), asks=infra["items"] + ossv["items"], as_of=infra["as_of"])
     data = dc.read(api, dc.Scope("INFRA", issues=[ossv["items"][0]["issue_key"]]), no_prs, ["INFRA", "OSSV"], {}, NOW)
     ids = [a["id"] for a in data["asks"]]
     assert ids[:len(infra["v1_order"])] == infra["v1_order"]

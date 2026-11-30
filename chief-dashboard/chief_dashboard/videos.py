@@ -112,6 +112,7 @@ class VideoStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._durations: dict[str, float | None] = {}
         self._titles: dict[tuple[str, str, int], str | None] = {}
+        self._newest: dict[str, tuple[int, dict]] = {}
 
     def path(self, sha: str) -> Path | None:
         """The stored file for a sha256, or None (also for anything that is not a sha256)."""
@@ -139,6 +140,17 @@ class VideoStore:
             return got, self.duration(got)
         finally:
             Path(tmp).unlink(missing_ok=True)
+
+    def newest(self, api: Dispatch, key: str, art: dict) -> dict:
+        """The newest version row of the artifact ART of issue KEY ({number, created_at, size, sha256}), held against
+        the row's latest_version and read again only when it moves."""
+        held = self._newest.get(art["id"])
+        if held is None or held[0] != art["latest_version"]:
+            v = api.newest_version(art["id"])
+            if v is None:
+                raise SourceError(f"{key} {art['slug']}: its versions list is empty")
+            held = self._newest[art["id"]] = (art["latest_version"], v)
+        return held[1]
 
     def duration(self, sha: str) -> float | None:
         if sha not in self._durations:
@@ -178,10 +190,7 @@ class VideoStore:
                 continue
             row = {"stem": m.group(1).lower(), "name": a["name"], "uploaded": None, "size": None}
             try:
-                newest = api.versions(a["id"], newest=True)
-                if not newest:
-                    raise SourceError(f"{key} {a['slug']}: its versions list is empty")
-                v = newest[0]
+                v = self.newest(api, key, a)
                 row.update(uploaded=v.get("created_at"), size=v.get("size"))
                 row["sha"], row["seconds"] = self.fetch(api, key, a, v["number"], v.get("sha256"))
             except (SourceError, OSError) as e:

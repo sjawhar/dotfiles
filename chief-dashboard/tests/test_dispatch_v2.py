@@ -39,14 +39,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_dashboard import NoGitHub
 
 from chief_dashboard import collect, lead_times, sessions, sources, standup, videos
 from chief_dashboard import dispatch_check as dc
 from chief_dashboard.plan import pacific_day
-from chief_dashboard.prs import PrCache
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
 import dispatch_v2_routes  # noqa: E402 - found through the path above
+from dispatch_v2_routes import params_of, signature  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "data" / "dispatch_v2"
 PROGRAM = "chief-dashboard"
@@ -89,17 +90,7 @@ ARTIFACT_ITEM = [k for k in ARTIFACT_TEXT if k != "markdown"]  # the members of 
 
 # Each list route's (default limit, maximum limit), as production's GET /api/v2 names them (plan.md v12, "First"). The
 # plan records no maximum for an issue's artifacts list, so the fake sets none there.
-BOUNDS = {
-    "/api/v2/projects": (50, 200),
-    "/api/v2/agents": (50, 200),
-    "/api/v2/issues": (50, 250),
-    "/api/v2/asks": (50, 200),
-    "/api/v2/references": (50, 200),
-    "/api/v2/artifacts/{id}/versions": (50, 200),
-    "/api/v2/issues/{key}/events": (200, 200),
-    "/api/v2/issues/{key}/messages": (50, 200),
-    "/api/v2/issues/{key}/artifacts": (20, None),
-}
+BOUNDS = {**dispatch_v2_routes.BOUNDS, "/api/v2/issues/{key}/artifacts": (20, None)}
 CLOSED = ("done", "icebox")
 
 
@@ -407,10 +398,6 @@ class Call:
         return self.method, self.route, self.query
 
 
-def signature(row: dict) -> tuple:
-    return row["method"], row["path"], frozenset(row["query"])
-
-
 class Answer(Exception):
     """An error answer, in production's shape (scripts/tests/dispatch_v2/query-key-unknown.json: code and error)."""
 
@@ -442,11 +429,6 @@ def lookup(mapping: dict, key, what: str):
     if key not in mapping:
         raise Answer(404, "NOT_FOUND", f"fake: no {what} {key}")
     return mapping[key]
-
-
-def params_of(template: str, path: str) -> dict[str, str]:
-    return {t[1:-1]: urllib.parse.unquote(s) for t, s in zip(template.split("/"), path.split("/"), strict=True)
-            if t.startswith("{")}
 
 
 class Response(io.BytesIO):
@@ -518,9 +500,11 @@ class FakeDispatch:
                                 {"code": "NOT_FOUND", "error": error})
         try:
             route = dispatch_v2_routes.check(method, url, body)
+        except dispatch_v2_routes.QueryKeyUnknown as e:
+            return self._answer(Call(**seen, route=None, status=400, error=str(e)),
+                                {"code": "QUERY_KEY_UNKNOWN", "error": str(e)})
         except AssertionError as e:
-            status, code = (400, "QUERY_KEY_UNKNOWN") if "declares no query key" in str(e) else (404, "NOT_FOUND")
-            return self._answer(Call(**seen, route=None, status=status, error=str(e)), {"code": code, "error": str(e)})
+            return self._answer(Call(**seen, route=None, status=404, error=str(e)), {"code": "NOT_FOUND", "error": str(e)})
         template = route["path"]
         name, keys = SERVED.get((method, template), (None, set()))
         try:
@@ -706,17 +690,14 @@ class FrozenClock(datetime):
         return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
 
 
-class NoGitHub(PrCache):
-    def get(self, refs, errors):
-        return {"read_at": None, "states": {}}
-
-
 class Silent:
     def mp3(self, voice, text):
         return b"ID3"
 
 
-def run_page(tmp_path: Path, monkeypatch) -> Run:
+def install_page(tmp_path: Path, monkeypatch) -> FakeDispatch:
+    """`install`, with the page's own inputs fixed: its clock and owner, no stream overrides, no session of this
+    machine, and the standup room."""
     fake = install(tmp_path, monkeypatch)
     (tmp_path / "pilot").mkdir()
     monkeypatch.setattr(collect, "datetime", FrozenClock)
@@ -727,6 +708,11 @@ def run_page(tmp_path: Path, monkeypatch) -> Run:
     monkeypatch.setattr(sessions, "read_envoy", lambda errors: None)
     monkeypatch.setattr(standup, "ISSUE", STANDUP_ISSUE)
     monkeypatch.setattr(standup, "ROOT", ROOT)
+    return fake
+
+
+def run_page(tmp_path: Path, monkeypatch) -> Run:
+    fake = install_page(tmp_path, monkeypatch)
     run = Run(fake)
     run.attempt("snap", lambda: collect.collect(collect.VersionCache(), videos=videos.VideoStore(tmp_path / "videos"),
                                                 prs=NoGitHub()))
@@ -848,7 +834,7 @@ def test_the_fake_answers_only_v2_and_refuses_what_production_refuses(tmp_path, 
     """The control of the tests below: a call outside /api/v2, an undeclared query key and a route production does not
     serve each get an error answer and are recorded as refused."""
     fake = install(tmp_path, monkeypatch)
-    cases = [(f"{SERVER}/api/v{1}/projects", 404, "not an /api/v2 route"),  # the earlier version's path
+    cases = [(f"{SERVER}/api/projects", 404, "not an /api/v2 route"),  # a path outside /api/v2
              (f"{SERVER}/api/v2/issues?updated_since=2026-11-30T00:00:00Z", 400, "declares no query key updated_since"),
              (f"{SERVER}/api/v2/artifacts/A/text", 404, "no route of routes.json")]
     for url, status, why in cases:
@@ -910,6 +896,31 @@ def test_the_page_reads_every_call_on_v2(tmp_path, monkeypatch):
     assert [(c.route, c.body) for c in posts] == [("/api/v2/issues/{key}/messages", ("actor", "body", "in_reply_to"))]
     assert [(p["issue"], p["in_reply_to"], p["id"]) for p in w.posted] == [
         (STANDUP_ISSUE, ROOT, run.got["posted"]["id"])]
+
+
+def test_a_refresh_reads_a_versions_list_again_only_when_its_mark_moves(tmp_path, monkeypatch):
+    """The page's VersionCache holds the scoreboard's versions list against its artifact row's (latest_version,
+    version_count): a second refresh with the same row reads no page of that list, and a refresh after a new version
+    reads the whole list again."""
+    fake = install_page(tmp_path, monkeypatch)
+    cache, store = collect.VersionCache(), videos.VideoStore(tmp_path / "videos")
+    art = fake.w.artifacts[fake.w.ids["scoreboard"]]
+    listed = f"{V2}/artifacts/{fake.w.ids['scoreboard']}/versions"
+
+    def refresh() -> list[Call]:
+        """The calls of one refresh that read a page of the scoreboard's versions list."""
+        before = len(fake.calls)
+        snap = collect.collect(cache, videos=store, prs=NoGitHub())
+        assert snap["errors"] == []
+        return [c for c in fake.calls[before:] if c.path == listed]
+
+    assert len(refresh()) == 3  # three pages at the route's maximum
+    assert refresh() == []
+    n = art["row"]["latest_version"] + 1
+    art["versions"].append(clone(art["versions"][-1], number=n, created_at=iso(NOW)))
+    art["content"][n] = art["content"][n - 1]
+    art["row"].update(latest_version=n, version_count=n)
+    assert len(refresh()) == 3
 
 
 def expected_dispatch_check(w: World) -> list[str]:

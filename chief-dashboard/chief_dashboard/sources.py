@@ -112,7 +112,7 @@ class Dispatch:
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise SourceError(f"GET {req.full_url}: {e}") from e
 
-    def list(self, path: str, **query) -> list[dict]:
+    def rows(self, path: str, **query) -> list[dict]:
         """Every row of the v2 list at PATH, filtered by QUERY (`read_pages`)."""
         return [row for row, _ in read_pages(self._page, path, query)]
 
@@ -120,23 +120,26 @@ class Dispatch:
         return self.get(f"{path}?{urllib.parse.urlencode(query)}")
 
     def projects(self) -> list[dict]:
-        return self.list(f"{V2}/projects")
+        return self.rows(f"{V2}/projects")
 
     def issue(self, key: str, include: tuple[str, ...] = ()) -> dict:
         """The issue item; INCLUDE names the members the default answer leaves out (`reach`)."""
-        query = f"?{urllib.parse.urlencode({'include': ','.join(include)})}" if include else ""
-        return self.get(f"{V2}/issues/{urllib.parse.quote(key)}{query}")
+        path = f"{V2}/issues/{urllib.parse.quote(key)}"
+        return self._page(path, {"include": ",".join(include)}) if include else self.get(path)
 
     def stream_issues(self) -> list[dict]:
         """Every open issue labelled `stream`, in any project."""
-        return self.list(f"{V2}/issues", label="stream", open="true")
+        return self.rows(f"{V2}/issues", label="stream", open="true")
 
-    def versions(self, artifact_id: str, newest: bool = False) -> list[dict]:
-        """The artifact's versions, oldest first ({number, created_at, size, sha256}); with NEWEST, only the newest."""
-        path = f"{V2}/artifacts/{urllib.parse.quote(artifact_id)}/versions"
-        if newest:
-            return self.get(f"{path}?{urllib.parse.urlencode({'sort': '-number', 'limit': 1})}")["items"]
-        return self.list(path)
+    def versions(self, artifact_id: str) -> list[dict]:
+        """The artifact's versions, oldest first ({number, created_at, size, sha256})."""
+        return self.rows(f"{V2}/artifacts/{urllib.parse.quote(artifact_id)}/versions")
+
+    def newest_version(self, artifact_id: str) -> dict | None:
+        """The artifact's newest version ({number, created_at, size, sha256}), or None when it has none."""
+        items = self._page(f"{V2}/artifacts/{urllib.parse.quote(artifact_id)}/versions",
+                           {"sort": "-number", "limit": 1})["items"]
+        return items[0] if items else None
 
     def file_version(self, artifact_id: str, number: int):
         """One version of an uploaded file, parsed as JSON."""
@@ -144,10 +147,10 @@ class Dispatch:
 
     def open_asks(self, project: str) -> list[dict]:
         """The project's open asks, in the list's own order: `sort_asks` puts them in the order the page shows."""
-        return self.list(f"{V2}/asks", state="open", project=project)
+        return self.rows(f"{V2}/asks", state="open", project=project)
 
     def agents(self) -> list[dict]:
-        return self.list(f"{V2}/agents")
+        return self.rows(f"{V2}/agents")
 
 
 def envoy_send(session_id: str, message: str, idempotency_key: str, timeout: float = 20,

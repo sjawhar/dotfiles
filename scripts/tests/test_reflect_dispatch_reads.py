@@ -35,6 +35,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_v2_routes  # noqa: E402 - found through the path above
+from dispatch_v2_routes import BOUNDS, Call, Refused, inventory_gaps, key_unknown, page  # noqa: E402
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "plugins" / "sjawhar" / "skills" / "reflect" / "scripts" / "extract-dispatch-human.py"
@@ -52,8 +53,6 @@ SINCE = "2026-11-20T00:00:00Z"
 SAMI = {"kind": "user", "id": "sami@theorem.dev"}
 OTHER = {"kind": "user", "id": "tewaro@theorem.dev"}
 PROJECTS, ISSUES, EVENTS = "/api/v2/projects", "/api/v2/issues", "/api/v2/issues/{key}/events"
-# The default and the largest `limit` of each list route, as production's GET /api/v2 names them (2026-11-30).
-BOUNDS = {PROJECTS: (50, 200), ISSUES: (50, 250), EVENTS: (200, 200)}
 # Each route the fake serves, with the query keys it serves. A key the route declares and the fake does not serve is
 # refused, so the fake never answers a filter it ignored.
 SERVED = {PROJECTS: {"limit", "offset"}, ISSUES: {"project", "limit", "offset"}, EVENTS: {"after", "limit"}}
@@ -124,39 +123,6 @@ def event_rows() -> dict[str, list[dict]]:
             for key, n in EVENT_COUNTS.items()}
 
 
-@dataclass
-class Call:
-    method: str
-    path: str
-    query: dict[str, str]
-    route: str | None  # the route template of routes.json that serves it; None where none does
-    status: int
-
-    @property
-    def signature(self) -> tuple:
-        return self.method, self.route, frozenset(self.query)
-
-
-class Refused(Exception):
-    """An error answer of the fake: its status and its body, in production's shape (code and error)."""
-
-    def __init__(self, status: int, body: dict):
-        super().__init__(body["error"])
-        self.status, self.body = status, body
-
-
-def page(route: str, rows: list, query: dict) -> dict:
-    default, largest = BOUNDS[route]
-    try:
-        limit, offset = int(query.get("limit", default)), int(query.get("offset", 0))
-    except ValueError as e:
-        raise Refused(400, {"code": "QUERY_INVALID", "error": f"fake: limit and offset are integers ({e})"}) from e
-    if not 1 <= limit <= largest or offset < 0:
-        raise Refused(400, {"code": "QUERY_INVALID",
-                            "error": f"fake: limit {limit} is outside 1 to {largest}, or offset {offset} is below 0"})
-    return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
-
-
 class FakeDispatch:
     """urllib.request.urlopen for the fixture's Dispatch: it serves SERVED and records every request."""
 
@@ -172,7 +138,7 @@ class FakeDispatch:
         try:
             if f"{parts.scheme}://{parts.netloc}" != SERVER or request.get_header("Authorization") != f"Bearer {TOKEN}":
                 raise Refused(401, {"code": "UNAUTHORIZED", "error": f"fake: {url} is not {SERVER} with its bearer"})
-            route = self.route_of(method, url, parts.path, query)
+            route = self.route_of(method, url)
             if route not in SERVED:
                 raise Refused(404, {"code": "NOT_FOUND", "error": f"fake: it serves no {method} {route}"})
             if extra := sorted(set(query) - SERVED[route]):
@@ -188,20 +154,15 @@ class FakeDispatch:
         return io.BytesIO(data)
 
     @staticmethod
-    def route_of(method: str, url: str, path: str, query: dict) -> str:
+    def route_of(method: str, url: str) -> str:
         """The route template of routes.json that serves the call (dispatch_v2_routes.check). Where check refuses it,
         production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
         try:
             return dispatch_v2_routes.check(method, url)["path"]
+        except dispatch_v2_routes.QueryKeyUnknown as e:
+            raise Refused(400, key_unknown(e.route, e.keys[0])) from e
         except AssertionError as e:
-            try:
-                route = dispatch_v2_routes.check(method, path)
-            except AssertionError:
-                raise Refused(404, {"code": "NOT_FOUND", "error": str(e)}) from e
-            key = min(set(query) - set(route["query"]))
-            raise Refused(400, {"code": "QUERY_KEY_UNKNOWN", "key": key, "declared": route["query"],
-                                "error": f'this route does not declare the query key "{key}"; it declares '
-                                         f'{", ".join(route["query"])}'}) from e
+            raise Refused(404, {"code": "NOT_FOUND", "error": str(e)}) from e
 
     def answer(self, route: str, path: str, query: dict) -> dict:
         if route == PROJECTS:
@@ -227,11 +188,6 @@ class Run:
 
 
 RECORDED: dict[str, list[Call]] = {}  # the calls of each read of this module, for the inventory test
-
-
-def signature(row: dict) -> tuple:
-    """A row of calls.json as a recorded call's signature: its method, its route template, its query keys."""
-    return row["method"], row["path"], frozenset(row["query"])
 
 
 def run_main(name: str = "main", fake: FakeDispatch | None = None) -> Run:
@@ -291,10 +247,9 @@ class ReadsOnV2(unittest.TestCase):
         self.assertTrue(rows, f"{dispatch_v2_routes.CALLS} holds no {PROGRAM} row")
         if "main" not in RECORDED:
             run_main()
-        made = [c for calls in RECORDED.values() for c in calls]
-        served = {c.signature for c in made if c.status == 200}
-        self.assertEqual([r["id"] for r in rows if signature(r) not in served], [])
-        self.assertEqual([c for c in made if c.signature not in {signature(r) for r in rows}], [])
+        missing, outside = inventory_gaps(rows, RECORDED)
+        self.assertEqual(missing, [])
+        self.assertEqual(outside, [])
 
     def test_the_fake_refuses_what_production_refuses(self) -> None:
         """The fake's own control: production's 400 for a query key its route does not declare, 400 for a limit above

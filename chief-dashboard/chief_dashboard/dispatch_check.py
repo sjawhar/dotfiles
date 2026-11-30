@@ -420,11 +420,15 @@ def _follow_ups(api: Dispatch, kind: str, key: str, node_id: str) -> tuple[list[
     each session reply, and each citation of it from a session's comment, message or ask or from a document or issue;
     with the node's own author, which is the session the re-drive sends an unexecuted ask back to."""
     out: list[tuple[str, str]] = []
-    node = _get(api, f"{kind}s/{node_id}", **({"include": "thread"} if kind == "ask" else {}))
+    # A comment's replies are its own member; an ask's come only with include=thread, under `thread`.
+    if kind == "ask":
+        node = _get(api, f"asks/{node_id}", include="thread")
+        replies = (node.get("thread") or {}).get("replies")
+    else:
+        node = _get(api, f"{kind}s/{node_id}")
+        replies = node.get("replies")
     if kind == "comment" and node.get("resolved_at"):
         out.append((node["resolved_at"], "resolved"))
-    # A comment's replies are its own member; an ask's come only with include=thread, under `thread`.
-    replies = (node.get("thread") or {}).get("replies") if kind == "ask" else node.get("replies")
     for r in replies or []:
         if (r.get("author") or {}).get("kind") == "session":
             out.append((r["created_at"], f"session reply {r.get('id', '')}"))
@@ -467,9 +471,10 @@ def read(api: Dispatch, scope: Scope, github: PrReader, project_keys: list[str],
         others = dict(zip(audit_keys, pool.map(lambda k: _get(api, f"issues/{k}"), audit_keys), strict=True))
         if scope.audit and scope.audit[0] not in issues | reads | others:
             others[scope.audit[0]] = _get(api, f"issues/{scope.audit[0]}")
+        known = issues | others | reads
         # Each issue's parents, up to the root, for the stream it belongs to.
         meta = {k: {"parent": v.get("parent"), "labels": v.get("labels") or [], "claim": v.get("claim")}
-                for k, v in (issues | others | reads).items()}
+                for k, v in known.items()}
         while missing := sorted({m["parent"] for m in meta.values() if m["parent"] and m["parent"] not in meta}):
             for k, v in zip(missing, pool.map(lambda k: _get(api, f"issues/{k}"), missing), strict=True):
                 meta[k] = {"parent": v.get("parent"), "labels": v.get("labels") or [], "claim": v.get("claim")}
@@ -479,7 +484,7 @@ def read(api: Dispatch, scope: Scope, github: PrReader, project_keys: list[str],
         # Each open ask with the `as_of` of the page that held it (its wait is as_of - created_at), in the order of
         # the earlier API version: each project's asks on their own, by their issue's resolved priority, from the
         # issues read above, and the projects in turn.
-        resolved = {k: v.get("resolved_priority") for k, v in (issues | others | reads).items()}
+        resolved = {k: v.get("resolved_priority") for k, v in known.items()}
         asks = [a for f in f_asks
                 for a in sort_asks([{**row, "as_of": page.get("as_of")} for row, page in f.result()], resolved)]
         open_ask_ids = {a["id"] for a in asks}
@@ -811,7 +816,7 @@ def evaluate(data: dict, scope: Scope, now: dt.datetime) -> tuple[dict[str, list
     for a in data["asks"]:
         k = a.get("issue_key") or ""  # an ask on a project document has no issue, and no project's run covers it
         if a["waiting_on"] == "agent" and in_scope(k):
-            waited = age(ts(a["created_at"]), ts(a["as_of"]))  # as the earlier API's age_seconds was
+            waited = age(ts(a["created_at"]), ts(a["as_of"]))
             question = " ".join(a["question"].split())
             waits.append(Wait(k, "ask", a["id"], waited=waited, author=data["ask_authors"].get(a["id"]),
                               question=question,

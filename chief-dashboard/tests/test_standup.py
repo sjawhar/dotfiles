@@ -18,6 +18,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+from test_dispatch_check import page
 
 from chief_dashboard import render, server, standup
 from chief_dashboard.sources import Dispatch
@@ -72,8 +73,7 @@ class FakeDispatch(Dispatch):
         self.paths.append(path)
         self.reads += 1
         q = dict(urllib.parse.parse_qsl(url.query))
-        limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
-        return {"items": self.data[offset:offset + limit], "total": len(self.data), "limit": limit, "offset": offset}
+        return page(self.data, q)
 
 
 class FakeSpeech:

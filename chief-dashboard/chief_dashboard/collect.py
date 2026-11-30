@@ -42,15 +42,26 @@ def _is_samis(issue: dict) -> bool:
 
 
 class VersionCache:
-    """Scoreboard versions are immutable, so each (artifact, version) is downloaded once."""
+    """Scoreboard versions are immutable, so each (artifact, version) is downloaded once. An artifact's versions list
+    changes only by a new version, which moves its row's (latest_version, version_count), so the list is held against
+    that mark and read again only when it moves."""
 
     def __init__(self) -> None:
         self._data: dict[tuple[str, int], object] = {}
+        self._versions: dict[str, tuple[tuple, list[dict]]] = {}
 
     def get(self, api: Dispatch, artifact_id: str, number: int):
         if (artifact_id, number) not in self._data:
             self._data[(artifact_id, number)] = api.file_version(artifact_id, number)
         return self._data[(artifact_id, number)]
+
+    def versions(self, api: Dispatch, art: dict) -> list[dict]:
+        """The versions of the artifact row ART (`Dispatch.versions`), read again only when its mark moves."""
+        mark = (art.get("latest_version"), art.get("version_count"))
+        held = self._versions.get(art["id"])
+        if held is None or held[0] != mark:
+            held = self._versions[art["id"]] = (mark, api.versions(art["id"]))
+        return held[1]
 
 
 def _now() -> str:
@@ -82,7 +93,7 @@ def scoreboard(api: Dispatch, cache: VersionCache, key: str) -> dict:
     out = {"issue_title": issue.get("title"), "versions": [], "artifacts": issue.get("artifacts", [])}
     if art is None:
         return out
-    versions = sorted(api.versions(art["id"]), key=lambda v: v["number"])
+    versions = sorted(cache.versions(api, art), key=lambda v: v["number"])
     keep = {v["number"] for v in {(v.get("created_at") or "")[:10]: v for v in versions}.values()}
     if versions:
         keep.add(versions[-1]["number"])

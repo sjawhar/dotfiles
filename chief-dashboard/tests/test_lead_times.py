@@ -12,6 +12,8 @@ import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from test_dispatch_check import page
+
 from chief_dashboard import dispatch_check as dc
 from chief_dashboard import lead_times as lt
 from chief_dashboard.sources import Dispatch, SourceError
@@ -51,11 +53,6 @@ def built(key: str, created: str, evs: list[dict], labels=(), plan: dict | None 
 
 def recorded() -> dict:
     return {**RECORDED["issue"], "events": RECORDED["events"], "plan": RECORDED["plan_versions"]}
-
-
-def page(rows: list, q: dict) -> dict:
-    limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
-    return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
 
 
 class FakeDispatch(Dispatch):
