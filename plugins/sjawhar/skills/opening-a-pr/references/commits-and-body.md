@@ -26,7 +26,7 @@ This section is for our own repositories. An upstream PR body follows "The upstr
 - Follow the repository's PR template. Put each required field and fact once, under the existing headings. Omit empty optional sections.
 - Where the repository's own instructions require pre-PR checklists, follow them, and add the checklist evidence and affirmation line.
 - Write short paragraphs for a technical reader who missed the work: about 150 to 250 words, shorter for a change of one concern (SKILL.md step 8). Add detail only for a material risk: one that could change whether or how a reviewer approves, such as a behavior change existing users see, a step that cannot be rolled back, or a security, cost or performance change. Never pad or bury fields to meet a word target.
-- No file, function or class names, and no term a reader outside this repository would have to look up: name the actor and what it does instead.
+- In the explanatory prose, no file, function or class names, and no term a reader outside this repository would have to look up: name the actor and what it does instead. The `path:line` citations below are the exception.
 - Open with the actor or task, its failure, and why it matters. Then the changed behavior, and only the mechanism the causal claim needs.
 - `## Verification`: who drove each scenario, what they saw, and the link, with the markers from [proof.md](proof.md). When blocked, which scenario cannot run and why. Tests, lint and CI are support, not verification.
 - On behavior-preserving work, list what you intended to keep unchanged and what you actually ran under separate headings, so a reviewer cannot read an intention as an observation.
@@ -34,7 +34,7 @@ This section is for our own repositories. An upstream PR body follows "The upstr
 - Each claim about a suite, gate or library cites the `path:line` of the executing source you read, not a comment or another PR.
 - Never invent a report, baseline, measurement, screenshot, run or risk.
 - Show material risks, migration order, rollout and test coverage. Leave out internal gate checklists, except the checklist evidence and affirmation line that the repository's checklists ask for (above), and any caveat that is not a material risk. Link docs only to make intent clear.
-- Name each downstream surface of a producer change, as the census rule in SKILL.md says.
+- Name each downstream surface of a producer change, as [contract-census.md](contract-census.md) says.
 - A unify or dedupe PR shows a net loss of source lines in the unified files, or says why not.
 - A review verdict links the review comment posted at the current head SHA by a GitHub App, whose author login ends in `[bot]`, not by a human account: the repository's review App where it has one (`landing-a-pr`'s `repo-merge-rules.md`), else the App identity your `gh` posts as.
 - A repository someone else maintains: say what changes on their production, the benefit you measured on their setup (the figure and the command that produced it), and the rollback. Put `## Verification` and any census on the issue that already tracks this work, such as its Dispatch issue (open no new issue for them), and link it from the body in one line.

@@ -2,6 +2,11 @@
 
 Read before you certify end-to-end evidence, refresh `## Verification`, or make a scope or behavior claim (coverage, a guard's safety, no regression, "cannot happen").
 
+## Required proof
+
+Every change to what runs (application, infrastructure, tasks, agents, harnesses, and skills or docs that agents or users execute) needs `opening-a-pr`'s step 4 proof at the current head. Unit tests, a preview and green CI are not that proof: they do not run the changed path as users do. Only prose that nothing executes has no scenario.
+
+
 ## Proof rows
 
 What a change must prove, and the fields each `## Verification` row records, are in `opening-a-pr`'s step 4 reference (`opening-a-pr/references/proof.md`). Add to each row: the full tested sha with the base, version and configuration it ran with; the assertion that decides the scenario, not a job name; the exact command or driver; and each blind spot or blocked or skipped part, with its exact cause.
