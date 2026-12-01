@@ -249,3 +249,126 @@ def test_broker_beside_a_seed_in_the_environment_is_refused(tmp_path: Path) -> N
         assert variable in failure[0], out
         assert "present their broker token" not in out
         assert "test-seed-marker" not in out
+
+
+def test_invalid_file_inbound_is_not_printed(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    for inbound in ("brokr", ""):
+        assert run_check(file, {"inbound": inbound}) == (
+            f"FAIL envoy.inbound in {file} is neither nats nor listener: box sessions take no inbound messages\n"
+        )
+
+
+def test_invalid_env_inbound_is_not_printed(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    assert run_check(file, {"inbound": "nats"}, ENVOY_INBOUND="brokr") == (
+        "FAIL ENVOY_INBOUND is neither nats nor listener: box sessions take no inbound messages\n"
+    )
+
+
+def test_empty_env_inbound_uses_file_inbound(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, {"inbound": "listener"}, ENVOY_INBOUND="", **METADATA_ROUTE)
+    assert f"envoy.inbound in {file} is listener" in out, out
+
+
+def test_file_listener_conflicts_with_file_nats_servers(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, {**FILE_BROKER_AUTH, "inbound": "listener"}, **METADATA_ROUTE)
+    assert out == (
+        f"FAIL envoy.inbound in {file} is listener, and envoy.natsUrls in {file} names NATS servers: "
+        "set one of the two: box sessions take no inbound messages\n"
+    )
+
+
+def test_env_listener_conflicts_with_env_nats_servers(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(
+        file, {**FILE_BROKER_AUTH, "inbound": "nats"},
+        ENVOY_INBOUND="listener", ENVOY_NATS_URL=" ,\ufeffnats://other\u00a0,,", **METADATA_ROUTE,
+    )
+    assert out == (
+        "FAIL ENVOY_INBOUND is listener, and ENVOY_NATS_URL names NATS servers: "
+        "set one of the two: box sessions take no inbound messages\n"
+    )
+
+
+def test_listener_ignores_blank_env_nats_servers(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(
+        file, {"inbound": "listener", "natsUrls": []}, ENVOY_NATS_URL=" ,\u00a0,\n\ufeff, ", **METADATA_ROUTE,
+    )
+    assert out.startswith("ok   box sessions take inbound messages through the listener relay"), out
+
+
+def test_listener_with_metadata_route_skips_nats_credentials(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, {"inbound": "listener", "natsAuth": "broker", "natsSeed": ""}, **METADATA_ROUTE)
+    assert out == (
+        "ok   box sessions take inbound messages through the listener relay with their broker token "
+        f"(envoy.inbound in {file} is listener; AGENT_SECRETS_MACHINE_IDENTITY=metadata)\n"
+    )
+
+
+def test_listener_without_machine_identity_reports_gap(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, {"inbound": "listener"}, AGENT_SECRETS_URL=BROKER_URL)
+    assert out == (
+        f"FAIL envoy.inbound in {file} is listener, but AGENT_SECRETS_MACHINE_IDENTITY names no identity "
+        "this machine proves: box sessions take no inbound messages\n"
+    )
+
+
+def test_listener_rejects_bearer_without_printing_value(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    for config, env in (
+        ({"inbound": "listener"}, {"ENVOY_TOKEN": "test-token-marker"}),
+        ({"inbound": "listener"}, {"ENVOY_TOKEN_FILE": "/test/token-marker"}),
+        ({"inbound": "listener", "token": ""}, {}),
+    ):
+        out = run_check(file, config, **env, **METADATA_ROUTE)
+        assert out == (
+            f"FAIL envoy.inbound in {file} is listener, but the listener's credential is a bearer "
+            "(ENVOY_TOKEN, ENVOY_TOKEN_FILE or envoy.token), and the relay socket admits only the session's "
+            "broker token: box sessions take no inbound messages\n"
+        )
+
+
+def test_listener_rejects_plain_http_off_machine(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    envoy = {"inbound": "listener", "url": "http://hub.example:9020"}
+    assert run_check(file, envoy, **METADATA_ROUTE) == (
+        f"FAIL envoy.inbound in {file} is listener, but the listener's address is plain http to hub.example, "
+        "which is not this machine, so the session's token would cross the network unencrypted; "
+        "use an https address: box sessions have no Envoy\n"
+    )
+
+
+def test_listener_off_machine_http_reports_nats_conflict_first(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(
+        file, {"inbound": "listener", "url": "https://hub.example"},
+        ENVOY_URL="HTTP://user:pass@Hub.Example:9020", ENVOY_NATS_URL="nats://host", **METADATA_ROUTE,
+    )
+    assert out == (
+        f"FAIL envoy.inbound in {file} is listener, and ENVOY_NATS_URL names NATS servers: set one of the two. "
+        "And the listener's address is plain http to hub.example, which is not this machine, "
+        "so the session's token would cross the network unencrypted; use an https address: "
+        "box sessions have no Envoy\n"
+    )
+
+
+def test_listener_accepts_plain_http_on_loopback(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    for url in ("http://127.0.0.1:9020", "HTTP://LOCALHOST:9020", "http://[::1]:9020"):
+        out = run_check(file, {"inbound": "listener", "url": url}, **METADATA_ROUTE)
+        assert out.startswith("ok   box sessions take inbound messages through the listener relay"), out
+
+
+def test_nats_inbound_keeps_broker_credential_check(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, {"inbound": "nats", "natsAuth": "broker"}, **METADATA_ROUTE)
+    assert out == (
+        "ok   box sessions present their broker token to the Envoy hub "
+        f"(envoy.natsAuth in {file} is broker; AGENT_SECRETS_MACHINE_IDENTITY=metadata)\n"
+    )

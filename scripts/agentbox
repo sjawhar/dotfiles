@@ -10903,22 +10903,140 @@ check_durable() {
 }
 '
 
-# The box side of the Envoy NATS credential check, as natsCredential and brokerRouteConfigured
-# read it in cybermonklabs/legion packages/envoy-client/src/{envoy-settings,broker-credential}.ts,
-# with machineIdentity in packages/cipher-client/src/environment.ts. Check seed sources
-# and server overrides in plugin order. Check the route settings, not a token trade.
+# The box side of the Envoy inbound check: follow the inbound choice in envoySettings and
+# the rules in listenerInbound and natsCredential (packages/envoy-client/src/envoy-settings.ts
+# in cybermonklabs/legion). Check the broker route settings, not a token trade, as
+# brokerRouteConfigured and machineIdentity do in broker-credential.ts and cipher-client.
 # The single quotes are the point: everything expands inside the box.
 # shellcheck disable=SC2016
 ENVOY_NATS_CHECK='
 check_envoy_nats() {
-    local ej="$1" auth auth_source seed_source="" seed s n kind gap="" var
-    local route_vars=()
+    local ej="$1" auth auth_source seed_source="" seed s n kind gap
 
     # Match the plugin trim() in any box locale, including non-breaking spaces and BOM.
     # Keep this set in sync with the env.local reader in box_broker_route.
     local LC_ALL=C.UTF-8 whitespace
     printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
     blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
+
+    broker_route_gap() {
+        local var route_vars=()
+        kind="" gap=""
+        if blank "${AGENT_SECRETS_URL:-}"; then
+            gap="AGENT_SECRETS_URL names no secrets broker to trade it at"
+            return 0
+        fi
+        kind="${AGENT_SECRETS_MACHINE_IDENTITY:-}"
+        kind="${kind#"${kind%%[!"$whitespace"]*}"}"
+        kind="${kind%"${kind##*[!"$whitespace"]}"}"
+        case "$kind" in
+            "") gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine proves" ;;
+            kubernetes) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE) ;;
+            metadata) route_vars=(AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+            pool) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT) ;;
+            github-actions) route_vars=(ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+            device-login)
+                if blank "${AGENT_SECRETS_DEVICE_LOGIN_FILE:-}" && blank "${HOME:-}"; then
+                    gap="AGENT_SECRETS_DEVICE_LOGIN_FILE names no file and HOME names no home directory, so this machine has nowhere to keep its device login"
+                fi
+                ;;
+            *) gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine can prove; it takes kubernetes, metadata, pool, github-actions or device-login" ;;
+        esac
+        for var in "${route_vars[@]}"; do
+            if blank "${!var:-}"; then
+                gap="$var is required by AGENT_SECRETS_MACHINE_IDENTITY=$kind"
+                break
+            fi
+        done
+    }
+
+    local inbound inbound_source
+    if [[ -n "${ENVOY_INBOUND:-}" ]]; then
+        inbound_source=ENVOY_INBOUND
+        case "$ENVOY_INBOUND" in nats|listener) inbound="$ENVOY_INBOUND" ;; *) inbound=other ;; esac
+    else
+        inbound_source="envoy.inbound in $ej"
+        inbound="$(jq -r "
+            .envoy | if has(\"inbound\") | not then \"\"
+            elif .inbound == \"nats\" or .inbound == \"listener\" then .inbound
+            else \"other\" end
+        " "$ej" 2>/dev/null)"
+    fi
+    if [[ "$inbound" == other ]]; then
+        fail "$inbound_source is neither nats nor listener: box sessions take no inbound messages"
+        return 0
+    fi
+    if [[ "$inbound" == listener ]]; then
+        local nats_urls="${ENVOY_NATS_URL:-}" nats_setting="" conflict="" host plain_http bearer
+        # A comma-separated list has a nonempty trimmed entry if removing the
+        # commas leaves any character outside the plugin trim set.
+        if ! blank "${nats_urls//,/}"; then
+            nats_setting=ENVOY_NATS_URL
+        elif jq -e ".envoy.natsUrls | type == \"array\" and length > 0" "$ej" >/dev/null 2>&1; then
+            nats_setting="envoy.natsUrls in $ej"
+        fi
+        if [[ -n "$nats_setting" ]]; then
+            conflict="$inbound_source is listener, and $nats_setting names NATS servers: set one of the two"
+        fi
+
+        # Read the URL in Python so only the host, never userinfo, reaches the shell.
+        host="$(python3 - "$ej" 2>/dev/null <<"PY"
+import json
+import os
+import re
+import sys
+from ipaddress import IPv6Address
+from urllib.parse import urlsplit
+
+url = os.environ.get("ENVOY_URL")
+if not url:
+    with open(sys.argv[1], encoding="utf-8") as config:
+        url = json.load(config)["envoy"].get("url")
+    if url is None:
+        url = "http://127.0.0.1:9020"
+
+# The plugin URL parser treats backslashes as slashes for HTTP URLs.
+url = url.strip("".join(map(chr, range(33)))).translate({9: None, 10: None, 13: None})
+scheme, _, rest = url.partition(":")
+if scheme.lower() != "http":
+    sys.exit(0)
+try:
+    host = urlsplit("http://" + rest.replace("\\", "/").lstrip("/")).hostname
+    if host and ":" in host:
+        host = f"[{IPv6Address(host).compressed}]"
+except ValueError:
+    sys.exit(0)
+if host and not re.fullmatch(r"localhost|127(?:\.[0-9]{1,3}){3}|\[::1\]", host):
+    print(host)
+PY
+)"
+        if [[ -n "$host" ]]; then
+            printf -v plain_http "the listener\047s address is plain http to %s, which is not this machine, so the session\047s token would cross the network unencrypted; use an https address" "$host"
+            if [[ -n "$conflict" ]]; then
+                fail "$conflict. And $plain_http: box sessions have no Envoy"
+            else
+                fail "$inbound_source is listener, but $plain_http: box sessions have no Envoy"
+            fi
+            return 0
+        fi
+        if [[ -n "$conflict" ]]; then
+            fail "$conflict: box sessions take no inbound messages"
+            return 0
+        fi
+        if [[ -n "${ENVOY_TOKEN_FILE:-}" || -n "${ENVOY_TOKEN:-}" ]] ||
+            jq -e ".envoy | has(\"token\")" "$ej" >/dev/null 2>&1; then
+            printf -v bearer "%b" "the listener\047s credential is a bearer (ENVOY_TOKEN, ENVOY_TOKEN_FILE or envoy.token), and the relay socket admits only the session\047s broker token"
+            fail "$inbound_source is listener, but $bearer: box sessions take no inbound messages"
+            return 0
+        fi
+        broker_route_gap
+        if [[ -n "$gap" ]]; then
+            fail "$inbound_source is listener, but $gap: box sessions take no inbound messages"
+        else
+            ok "box sessions take inbound messages through the listener relay with their broker token ($inbound_source is listener; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
+        fi
+        return 0
+    fi
 
     check_nats_servers() {
         local remedy="$1"
@@ -11029,32 +11147,7 @@ PY
         return 0
     fi
 
-    if blank "${AGENT_SECRETS_URL:-}"; then
-        gap="AGENT_SECRETS_URL names no secrets broker to trade it at"
-    else
-        kind="${AGENT_SECRETS_MACHINE_IDENTITY:-}"
-        kind="${kind#"${kind%%[!"$whitespace"]*}"}"
-        kind="${kind%"${kind##*[!"$whitespace"]}"}"
-        case "$kind" in
-            "") gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine proves" ;;
-            kubernetes) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE) ;;
-            metadata) route_vars=(AGENT_SECRETS_MACHINE_AUDIENCE) ;;
-            pool) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT) ;;
-            github-actions) route_vars=(ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN AGENT_SECRETS_MACHINE_AUDIENCE) ;;
-            device-login)
-                if blank "${AGENT_SECRETS_DEVICE_LOGIN_FILE:-}" && blank "${HOME:-}"; then
-                    gap="AGENT_SECRETS_DEVICE_LOGIN_FILE names no file and HOME names no home directory, so this machine has nowhere to keep its device login"
-                fi
-                ;;
-            *) gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine can prove; it takes kubernetes, metadata, pool, github-actions or device-login" ;;
-        esac
-        for var in "${route_vars[@]}"; do
-            if blank "${!var:-}"; then
-                gap="$var is required by AGENT_SECRETS_MACHINE_IDENTITY=$kind"
-                break
-            fi
-        done
-    fi
+    broker_route_gap
     if [[ -n "$gap" ]]; then
         fail "$auth_source is broker, but $gap: box sessions take no inbound messages"
     else
