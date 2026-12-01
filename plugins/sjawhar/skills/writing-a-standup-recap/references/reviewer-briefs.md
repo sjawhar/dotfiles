@@ -28,7 +28,7 @@ detail nobody outside the work needs, and anything that reads like the agents' o
 title states the point, the axis is honest, the point is obvious. Check that the brief and the sections agree.
 
 ## Fact check
-Use a reviewer from another model family, which does not share the drafter's blind spots. For a part that carries
+Prefer a reviewer from another model family, which does not share the drafter's blind spots. For a part that carries
 HDO material, use a fresh Claude reviewer instead: HDO material never goes to another model family. HDO material
 is a transcript of a model run on Theorem's HDO accounts at Anthropic, a `-hdo` repository (one whose name ends in
 `-hdo`), or a result from either. OSS Verify work (the OSSV Dispatch project, the sessions that work on its issues,
