@@ -121,3 +121,28 @@ def test_an_invalid_NATS_AUTH_is_not_printed(tmp_path: Path) -> None:
     out = run_check(tmp_path / "envoy.json", {"natsAuth": "broker"}, NATS_AUTH="invalid-auth-marker", **METADATA_ROUTE)
     assert "FAIL NATS_AUTH is neither broker nor none" in out
     assert "invalid-auth-marker" not in out
+
+
+# The plugin's natsCredential takes a seed from NATS_NKEY_SEED_FILE or NATS_NKEY_SEED before the
+# file's envoy.natsSeed, and an envoy.natsSeed that is present but "" is still a seed
+# (section.natsSeed !== undefined): beside broker each is refused, naming both settings
+# (cybermonklabs/legion 3f98b94d, packages/envoy-client/src/envoy-settings.ts, natsSeed and
+# natsCredential). The doctor must not report the broker token for either.
+def test_broker_beside_an_empty_natsSeed_is_refused(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, {"natsAuth": "broker", "natsSeed": ""}, **METADATA_ROUTE)
+    assert f"FAIL envoy.natsAuth in {file} is broker, and envoy.natsSeed in {file}" in out, out
+    assert "present their broker token" not in out
+
+
+def test_broker_beside_a_seed_in_the_environment_is_refused(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    seed_file = tmp_path / "seed"
+    _ = seed_file.write_text("test-seed-marker\n", encoding="utf-8")
+    for variable, value in (("NATS_NKEY_SEED", "test-seed-marker"), ("NATS_NKEY_SEED_FILE", str(seed_file))):
+        out = run_check(file, {"natsAuth": "broker"}, **{variable: value}, **METADATA_ROUTE)
+        failure = [line for line in out.splitlines() if line.startswith("FAIL ")]
+        assert len(failure) == 1 and f"envoy.natsAuth in {file} is broker" in failure[0], out
+        assert variable in failure[0], out
+        assert "present their broker token" not in out
+        assert "test-seed-marker" not in out
