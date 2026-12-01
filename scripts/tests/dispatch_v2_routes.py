@@ -26,8 +26,10 @@ It also holds what the fakes of the moved programs' tests share: BOUNDS, the def
 list route they read; Call, a request a fake records; Refused, a fake's error answer; page, one page of a list in
 production's envelope; key_unknown, production's QUERY_KEY_UNKNOWN answer; params_of; signature, a row of calls.json
 as a recorded call's signature, and signatures, each signature a call of the row can have (its `at_cut` keys too);
-inventory_gaps, which their inventory tests assert empty; and cut_routes, routes.json with each `at_cut` key declared
-on its row's route, the table of a fake whose lists answer at a cut.
+inventory_gaps, which their inventory tests assert empty; cut_routes, routes.json with each `at_cut` key declared on
+its row's route, the table of a fake whose lists answer at a cut; and what a later page at that cut answers:
+captured_absent, the `Dispatch-As-Of-Absent` header production sent, absent_header, a header of that form for other
+members, and left_out, a page's rows without what such a header names.
 
 As a program it has two commands. No test runs either against a network.
 
@@ -83,6 +85,10 @@ each URL below is read with `curl -fsS -H @"$S/auth" "<URL>"`:
   jq '{node: (.node | {kind, id, ref})} + {items: [.items[] | {kind, direction, node: (.node | {kind, id, ref})}
   + (if has("block") then {block: (.block | if . then {kind, id, ref} else null end)} else {} end)
   + {created_at, source_seq}], total, limit, offset}'
+- as-of-headers-v1-issues.txt in that directory, the `Dispatch-As-Of` and `Dispatch-As-Of-Absent` headers of
+  production's answer to a page of an issue list read at a cut (2026-12-01): a capture of the earlier API version's
+  issue list, as no /api/v2 list answered at a cut. Its pointers name `/issues/*`, that version's list member, where
+  /api/v2 names `/items/*`. The command names a route of that version, so only the plan holds it.
 - messages-infra-460.json: "$U/api/v2/issues/INFRA-460/messages?limit=2".
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):
   "$U/api/v2/issues?updated_since=2026-11-30T00:00:00Z".
@@ -111,6 +117,7 @@ from pathlib import Path
 DATA = Path(__file__).resolve().parent / "dispatch_v2"
 ROUTES = DATA / "routes.json"
 CALLS = DATA / "calls.json"
+SHAPES = Path(__file__).resolve().parents[2] / "chief-dashboard" / "tests" / "data" / "dispatch_v2"
 DOCUMENT = "packages/contracts/schemas/dispatch-openapi-v2.json"
 TEST_ROUTES = "/api/v2/_test/"
 OPERATIONS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
@@ -273,6 +280,37 @@ def cut_routes() -> dict:
             route = _route(table["routes"], row["method"], row["path"])
             route["query"] = sorted({*route["query"], *row["at_cut"]})
     return table
+
+
+@functools.cache
+def captured_absent() -> str:
+    """The Dispatch-As-Of-Absent header of production's answer to a page of an issue list at a cut
+    (as-of-headers-v1-issues.txt), into the /api/v2 envelope: comma-joined RFC 6901 pointers with `*` in the row's
+    place, `/items/*` where the earlier version has `/issues/*`. It names the members production leaves out most often,
+    an issue's components."""
+    headers = dict(line.split(": ", 1) for line in (SHAPES / "as-of-headers-v1-issues.txt").read_text().splitlines())
+    return headers["Dispatch-As-Of-Absent"].replace("/issues/*", "/items/*")
+
+
+def absent_header(*members: str) -> str:
+    """A Dispatch-As-Of-Absent header of captured_absent's form that names MEMBERS, members of every row:
+    `/items/*/<member>`, each escaped as RFC 6901 escapes a segment."""
+    return ",".join("/items/*/" + m.replace("~", "~0").replace("/", "~1") for m in members)
+
+
+def left_out(items: list[dict], header: str) -> list[dict]:
+    """ITEMS, the rows of a page, as the page at a cut answers them: a copy without each member that a pointer of
+    HEADER, a Dispatch-As-Of-Absent header, names (`/items/<row>/<member>/...`, <row> a row's index or `*`)."""
+    out = copy.deepcopy(items)
+    for pointer in header.split(","):
+        _, envelope, row, *path = [s.replace("~1", "/").replace("~0", "~") for s in pointer.split("/")]
+        assert envelope == "items" and path, f"{pointer}: no pointer to a member of a row"
+        for parent in out if row == "*" else [out[int(row)]]:
+            for member in path[:-1]:
+                parent = parent.get(member) if isinstance(parent, dict) else None
+            if isinstance(parent, dict):
+                parent.pop(path[-1], None)
+    return out
 
 
 def document_routes(document: dict) -> list[dict]:

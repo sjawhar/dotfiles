@@ -44,7 +44,7 @@ from pathlib import Path
 import pytest
 from test_dashboard import NoGitHub
 
-from chief_dashboard import collect, lead_times, sessions, sources, standup, videos
+from chief_dashboard import collect, lead_times, model, sessions, sources, standup, v2_model, videos
 from chief_dashboard import dispatch_check as dc
 from chief_dashboard.plan import pacific_day
 
@@ -1039,17 +1039,22 @@ def later_pages_off_the_cut(fake: CutDispatch) -> list[str]:
     return out
 
 
+def declare_cuts(monkeypatch) -> None:
+    """`as_of` declared on each route of CUT_ROUTES (`dispatch_v2_routes.cut_routes`), and served there by the fake."""
+    table = dispatch_v2_routes.cut_routes()
+    monkeypatch.setattr(dispatch_v2_routes, "routes", lambda: table)
+    for route in CUT_ROUTES:
+        name, keys = SERVED[route]
+        monkeypatch.setitem(SERVED, route, (name, keys | {"as_of"}))
+
+
 def test_every_list_read_by_offset_sends_the_cut(tmp_path, monkeypatch):
     """Each program's run again (the page, dispatch-check, lead-times) against CutDispatch, with `as_of` declared on
     each route of CUT_ROUTES (`dispatch_v2_routes.cut_routes`; the fake serves it there too): each `at_cut` row of the
     program is recorded with a first page and a later page, each later page of a list on those routes sends its read's
     instant, and each read of `sources.read_pages` passes the `uses` of its row. A whole-list read by offset that does
     not go through the reader fails it."""
-    table = dispatch_v2_routes.cut_routes()
-    monkeypatch.setattr(dispatch_v2_routes, "routes", lambda: table)
-    for route in CUT_ROUTES:
-        name, keys = SERVED[route]
-        monkeypatch.setitem(SERVED, route, (name, keys | {"as_of"}))
+    declare_cuts(monkeypatch)
     reads: list[tuple[str, dict, object]] = []
     original = sources.read_pages
 
@@ -1081,3 +1086,91 @@ def test_every_list_read_by_offset_sends_the_cut(tmp_path, monkeypatch):
             if len(found) != 1 or uses is None or set(uses) != set(found[0]["uses"]):
                 unlike.append(f"{full} with {sorted(query)}: uses {uses}, rows {[(r['id'], r['uses']) for r in found]}")
         assert unlike == [], f"reads of the {part} whose `uses` is not their row's: {unlike}"
+
+
+class LeftOutDispatch(CutDispatch):
+    """CutDispatch whose later page sent with `as_of` is answered at that cut: each row without every member that the
+    `uses` of its call's row of calls.json, one of ROWS, leaves out, each named in Dispatch-As-Of-Absent in
+    production's form (`/items/*/<member>`, dispatch_v2_routes.absent_header). LEFT records, by row id, the members it
+    left out of a row of each row's later pages."""
+
+    def __init__(self, world: World, rows: list[dict]) -> None:
+        super().__init__(world)
+        self.rows = rows
+        self.left: dict[str, set[str]] = {}
+
+    def _answer(self, call: Call, payload):
+        if (call.method, call.route) not in CUT_ROUTES or "as_of" not in query_of(call) or call.status != 200:
+            return super()._answer(call, payload)
+        (row,) = [r for r in self.rows if call.signature in signatures(r)]
+        unused = sorted({m for item in payload["items"] for m in item} - set(row["uses"]))
+        with self.lock:
+            self.left.setdefault(row["id"], set()).update(unused)
+        if not unused:
+            return super()._answer(call, payload)
+        header = dispatch_v2_routes.absent_header(*unused)
+        answer = super()._answer(call, {**payload, "items": dispatch_v2_routes.left_out(payload["items"], header)})
+        answer.headers["Dispatch-As-Of-Absent"] = header
+        return answer
+
+
+def lead_on_the_last_page(w: World) -> World:
+    """W with the stream's lead (LEAD) moved from the first page of the agents list to its last, so the page shows a
+    member of a session row that a later page holds."""
+    w.agents.append(w.agents.pop(0))
+    return w
+
+
+def run_lead_times_main(tmp_path: Path, monkeypatch, make: type[FakeDispatch] = FakeDispatch) -> Run:
+    """lead-times' command over every stream's project: its status, its output and its errors."""
+    fake = install(tmp_path, monkeypatch, make)
+    run = Run(fake)
+    out, err = io.StringIO(), io.StringIO()
+
+    def main() -> int:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return lead_times.main(["--all-streams"], api=sources.Dispatch(), prs=lambda since, now: [], now=NOW)
+
+    run.attempt("code", main)
+    run.got["out"], run.got["err"] = out.getvalue().splitlines(), err.getvalue()
+    return run
+
+
+def shown(part: str, run: Run) -> dict[str, object]:
+    """What the program shows, by name: the page's errors, its two models of its snapshot and the standup room's lines;
+    dispatch-check's and lead-times' status, output and errors."""
+    if part == "page":
+        snap = run.got["snap"]
+        return {"errors": snap["errors"], "model.build": model.build(snap, NOW, NOW - timedelta(days=1), "yesterday"),
+                "v2_model.build": v2_model.build(snap, NOW), "standup.read_thread": run.got["lines"]}
+    return {"status": run.got["code"], "stdout": run.got["out"], "stderr": run.got["err"]}
+
+
+def test_a_cut_that_leaves_out_every_unused_member_changes_no_output(tmp_path, monkeypatch):
+    """Each set of calls.json's `uses` holds every member its program reads. Each program runs twice over one world, in
+    which each list read at one cut holds, on a later page, a row the program's output reads: against FakeDispatch,
+    whole; and against LeftOutDispatch, whose first page of each list on a route of CUT_ROUTES names an instant and
+    whose later pages at that instant leave out every member outside their row's `uses`. The program reads each list
+    once, at the cut, and shows the same: a member it reads that its set leaves out changes its output or raises."""
+    declare_cuts(monkeypatch)
+    runs = {"page": run_page, "dispatch-check": run_dispatch_check, "lead-times": run_lead_times_main}
+    for part, scenario in runs.items():
+        rows = [r for r in rows_of(part) if r.get("at_cut")]
+        (tmp_path / part / "whole").mkdir(parents=True)
+        (tmp_path / part / "cut").mkdir()
+        whole = scenario(tmp_path / part / "whole", monkeypatch, lambda w: FakeDispatch(lead_on_the_last_page(w)))
+        cut = scenario(tmp_path / part / "cut", monkeypatch,
+                       lambda w, rows=rows: LeftOutDispatch(lead_on_the_last_page(w), rows))
+        assert [repr(e) for e in whole.raised + cut.raised] == [], f"the {part} raised"
+        fake = cut.fake
+        assert sorted(fake.left) == sorted(r["id"] for r in rows), f"the {part}'s lists with a later page at the cut"
+        assert any(fake.left.values()), f"the cut left out no member of a row the {part} read"
+        firsts: dict[tuple, int] = {}
+        for c in fake.calls:
+            if (c.method, c.route) in CUT_ROUTES and query_of(c).get("offset", "0") == "0":
+                firsts[read_of(c)] = firsts.get(read_of(c), 0) + 1
+        again = sorted(f"{path} {sorted(query)}: {n} first pages" for (path, query), n in firsts.items() if n != 1)
+        assert again == [], f"lists the {part} read again: {again}"
+        got, want = shown(part, cut), shown(part, whole)
+        differ = {name: got[name] for name in want if got[name] != want[name]}
+        assert list(differ) == [], f"the {part} at the cut, which left out {fake.left}, shows {str(differ)[:3000]}"

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """scripts/tests/dispatch_v2_routes.py: each call of dispatch_v2/calls.json is a route of dispatch_v2/routes.json, the
 calls of an edit that changes only the API version in each path are refused, a read at one cut sends `as_of` only where
-the table declares it, the agents rows send `after` only where the table declares it, and `missing` names each call
-that an OpenAPI document does not serve and what it declares of the reads at one cut. No test reads a network: each
-document is built from routes.json."""
+the table declares it, the agents rows send `after` only where the table declares it, each read at one cut uses the
+members its reader keeps a row by, and `missing` names each call that an OpenAPI document does not serve and what it
+declares of the reads at one cut. No test reads a network: each document is built from routes.json."""
 
 from __future__ import annotations
 
@@ -39,6 +39,18 @@ CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant a first page's Dispatch-A
 AGENTS = ("GET", dispatch_v2_routes.AGENTS)
 # Each agents read, by its row id: the page's (S6) and dispatch-check's (D2).
 AGENTS_READS = ("S6", "D2")
+# The members by which the reader of each list read at one cut keeps a row once, by the list's route: an issue's or a
+# project's `key`, an ask's or a message's `id`, an agent's `session_id`, a version's `number`, and a reference's edge
+# (chief-dashboard's `sources._identity`; `api_list` and `list_rows` key the issues and projects lists by `key`).
+READ_KEYS = {
+    "/api/v2/projects": {"key"},
+    "/api/v2/issues": {"key"},
+    "/api/v2/asks": {"id"},
+    "/api/v2/issues/{key}/messages": {"id"},
+    "/api/v2/agents": {"session_id"},
+    "/api/v2/artifacts/{id}/versions": {"number"},
+    "/api/v2/references": {"block", "direction", "kind", "node", "source_seq"},
+}
 
 
 def filled(row: dict) -> str:
@@ -141,6 +153,21 @@ class RouteTable(unittest.TestCase):
             if route_of(route) == AGENTS:
                 route["query"] = sorted({*route["query"], "after"})
         self.assertEqual([p.split(":", 1)[0] for p in out_of_step(captured)], list(AGENTS_READS))
+
+    def test_each_cut_row_uses_its_readers_key(self) -> None:
+        """Each `at_cut` row's `uses` holds the members its reader keeps a row by (READ_KEYS), so a later page at the
+        cut that leaves one of them out sends the read back to the present instead of merging two rows."""
+        def lacking(rows: list[dict]) -> list[str]:
+            return [f"{r['id']} lacks {sorted(READ_KEYS[r['path']] - set(r['uses']))}" for r in rows
+                    if not READ_KEYS[r["path"]] <= set(r["uses"])]
+
+        rows = [r for r in dispatch_v2_routes.calls() if r.get("at_cut")]
+        self.assertEqual({r["path"] for r in rows}, set(READ_KEYS))
+        self.assertEqual(lacking(rows), [])
+        # The control: a row whose `uses` loses a member of its key is named.
+        s1, d12 = (next(r for r in rows if r["id"] == i) for i in ("S1", "D12"))
+        self.assertEqual(lacking([{**s1, "uses": ["name"]}, {**d12, "uses": [m for m in d12["uses"] if m != "kind"]}]),
+                         ["S1 lacks ['key']", "D12 lacks ['kind']"])
 
     def test_missing_names_each_call_a_document_does_not_serve(self) -> None:
         table = dispatch_v2_routes.routes()["routes"]

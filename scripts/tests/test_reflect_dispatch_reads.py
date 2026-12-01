@@ -40,8 +40,11 @@ from dispatch_v2_routes import (  # noqa: E402
     BOUNDS,
     Call,
     Refused,
+    absent_header,
+    captured_absent,
     inventory_gaps,
     key_unknown,
+    left_out,
     page,
     signature,
     signatures,
@@ -153,9 +156,9 @@ class FakeDispatch:
     dispatch_v2_routes.cut_routes, which declares `as_of` there. BUSY's issues list can change while it is read: MOVES
     holds the reads (the first is 1) during which, once their first page is served, its last row and the first row of
     the next page swap places; DROPS the reads during which, then, the row at DROPPED_AT leaves the list; a later page
-    sent with `as_of` leaves ABSENT out of each of its rows and names it in Dispatch-As-Of-Absent, one JSON pointer per
-    row (/items/<n>/<member>), or, with REFUSE, is HTTP 400 with that code in production's error envelope; READS counts
-    its reads, by their pages at offset 0."""
+    sent with `as_of` leaves out of its rows what ABSENT, a Dispatch-As-Of-Absent header in production's form
+    (dispatch_v2_routes.captured_absent), names, and sends that header, or, with REFUSE, is HTTP 400 with that code in
+    production's error envelope; READS counts its reads, by their pages at offset 0."""
 
     DROPPED_AT = 1  # on the first page
 
@@ -219,9 +222,8 @@ class FakeDispatch:
         if at_cut and self.refuse:
             raise Refused(400, {**REFUSAL, "code": self.refuse})
         if at_cut and self.absent:
-            got["items"] = [{k: v for k, v in r.items() if k != self.absent} for r in got["items"]]
-            pointers = (f"/items/{n}/{self.absent}" for n in range(len(got["items"])))
-            self.named["Dispatch-As-Of-Absent"] = ",".join(pointers)
+            got["items"] = left_out(got["items"], self.absent)
+            self.named["Dispatch-As-Of-Absent"] = self.absent
         if got["offset"] == 0:
             self.reads += 1
             if self.reads in self.moves:  # ROWS is BUSY's own list
@@ -335,14 +337,38 @@ class ReadsOnV2(unittest.TestCase):
 CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
 EVERY = range(1, 100)  # the read numbers of a list that changes on every read
 E3 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E3")  # the issues list issues() reads, and its uses
+E2 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E2")  # the projects list projects() reads, and its uses
+
+
+class LeftOutDispatch(FakeDispatch):
+    """FakeDispatch whose later page of the projects list or of an issues list, sent with `as_of`, is answered at that
+    cut: each row without every member outside the `uses` of its list's row of calls.json (E2, E3), each named in
+    Dispatch-As-Of-Absent in production's form (`/items/*/<member>`). LEFT holds the members it left out."""
+
+    USES = {PROJECTS: E2["uses"], ISSUES: E3["uses"]}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.left: set[str] = set()
+
+    def answer(self, route: str, path: str, query: dict) -> dict:
+        got = super().answer(route, path, query)
+        if route not in self.USES or got["offset"] == 0 or "as_of" not in query:
+            return got
+        if unused := sorted({m for r in got["items"] for m in r} - set(self.USES[route])):
+            header = absent_header(*unused)
+            got["items"] = left_out(got["items"], header)
+            self.named["Dispatch-As-Of-Absent"] = header
+            self.left.update(unused)
+        return got
 
 
 class WholeLists(unittest.TestCase):
     """list_rows reads a whole list at one cut (dispatch://INFRA-4077/spec, R1; check c-dotfiles-whole-lists), here
     BUSY's issues in three pages at the route's largest limit, as issues() reads them (E3), against a fake that can
     change the list during a read (MOVES, DROPS), name an instant in Dispatch-As-Of (CUT), and answer a later page at
-    that cut without a member (ABSENT) or with a refusal (REFUSE). issues() passes list_rows the members it uses, which
-    calls.json names as E3's `uses`."""
+    that cut without the members a Dispatch-As-Of-Absent header in production's form names (ABSENT) or with a refusal
+    (REFUSE). issues() passes list_rows the members it uses, which calls.json names as E3's `uses`."""
 
     def fake(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,
              absent: str | None = None, refuse: str | None = None) -> FakeDispatch:
@@ -411,7 +437,8 @@ class WholeLists(unittest.TestCase):
         self.assertIn(used, E3["uses"])
         for fault, status in (("absent", 200), ("AS_OF_NOT_SERVED", 400), ("INVALID_AS_OF", 400)):
             with self.subTest(fault=fault):
-                absent, refuse = (used, None) if fault == "absent" else (None, fault)
+                # /items/*/updated_at, in production's form
+                absent, refuse = (absent_header(used), None) if fault == "absent" else (None, fault)
                 fake = self.fake(cut=CUT, absent=absent, refuse=refuse)
                 rows = copy.deepcopy(fake.issues[BUSY])
                 self.assertEqual(sorted(self.read(fake), key=lambda r: r["key"]), sorted(rows, key=lambda r: r["key"]))
@@ -421,18 +448,22 @@ class WholeLists(unittest.TestCase):
                 self.assertEqual(pages, [(None, 200), (CUT, status), (None, 200), (None, 200), (None, 200)])
 
     def test_list_rows_a_cut_that_leaves_out_only_unused_members_is_kept(self) -> None:
-        unused = "title"  # a member of an issue row that issues() does not use
-        self.assertNotIn(unused, E3["uses"])
-        fake = self.fake(cut=CUT, absent=unused)
-        keys = sorted(r["key"] for r in fake.issues[BUSY])
+        absent = captured_absent()  # production's: /items/*/components/ids,/items/*/components/unknown
+        self.assertEqual(absent, "/items/*/components/ids,/items/*/components/unknown")
+        self.assertNotIn("components", E3["uses"])
+        fake = self.fake(cut=CUT, absent=absent)
+        for r in fake.issues[BUSY]:
+            r["components"] = {"ids": [f"component-{r['key']}"], "unknown": []}
+        rows = copy.deepcopy(fake.issues[BUSY])
         got = self.read(fake)
-        self.assertEqual(sorted(r["key"] for r in got), keys)
         self.assertEqual(fake.reads, 1)
         pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
         self.assertEqual(pages, [(None, 200), (CUT, 200), (CUT, 200)])
-        # The later pages' rows, kept at the cut, lack only the member issues() does not use.
-        self.assertEqual(sum(unused not in r for r in got), len(got) - BOUNDS[ISSUES][1])
-        self.assertEqual([r["key"] for r in got if not set(E3["uses"]) <= set(r)], [])
+        # Every row once, in the list's order; the later pages' rows, kept at the cut, lack only the components'
+        # members, which issues() does not use.
+        limit = BOUNDS[ISSUES][1]
+        self.assertEqual(got[:limit], rows[:limit])
+        self.assertEqual(got[limit:], [{**r, "components": {}} for r in rows[limit:]])
 
     def test_every_list_read_by_offset_sends_the_cut(self) -> None:
         """ReadsOnV2's run of main() again, against a fake whose projects and issues lists name an instant on each first
@@ -462,6 +493,29 @@ class WholeLists(unittest.TestCase):
         want = {r["path"].removeprefix("/api/v2"): r["uses"] for r in rows}
         self.assertEqual({path for path, _ in passed}, set(want))
         self.assertEqual([(path, uses) for path, uses in passed if uses is None or sorted(uses) != want[path]], [])
+
+    def test_a_cut_that_leaves_out_every_unused_member_changes_no_output(self) -> None:
+        """E2's and E3's `uses` hold every member the script reads. main() runs twice over ReadsOnV2's fixture (LAST
+        alone on the second page of projects, BUSY-255 on the second page of BUSY's issues, each with events the script
+        keeps): against the whole lists, and against LeftOutDispatch, which names an instant on each first page (CUT)
+        and leaves out of each later page at it every member outside its list's `uses`. The script reads each list
+        once, at the cut, and writes and prints the same: a member it reads that its set leaves out changes what it
+        writes or fails its run."""
+        whole, fake, table = run_main("whole rows"), LeftOutDispatch(), dispatch_v2_routes.cut_routes()
+        fake.cut = CUT
+        with mock.patch.object(dispatch_v2_routes, "routes", lambda: table):
+            cut = run_main("at a cut without the unused members", fake)
+        self.assertEqual((whole.raised, cut.raised), (None, None))
+        # What the cut left out: a project's name, and each member of an issue row but its key and time.
+        self.assertEqual(sorted(fake.left), ["assignee", "claim", "labels", "name", "parent", "resolved_priority",
+                                             "status", "title"])
+        lists = [c for c in fake.calls if c.route in (PROJECTS, ISSUES)]
+        firsts = [(c.path, c.query.get("project")) for c in lists if c.query.get("offset") == "0"]
+        self.assertEqual(len(firsts), len(set(firsts)), "a list read again")
+        later = {(c.path, c.query.get("project"), c.query.get("as_of"), c.status) for c in lists
+                 if c.query.get("offset") != "0"}
+        self.assertEqual(later, {(PROJECTS, None, CUT, 200), (ISSUES, BUSY, CUT, 200)})
+        self.assertEqual((cut.rows, cut.text, cut.printed), (whole.rows, whole.text, whole.printed))
 
 
 if __name__ == "__main__":

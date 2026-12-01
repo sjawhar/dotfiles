@@ -43,8 +43,11 @@ from dispatch_v2_routes import (  # noqa: E402
     BOUNDS,
     Call,
     Refused,
+    absent_header,
+    captured_absent,
     inventory_gaps,
     key_unknown,
+    left_out,
     page,
     params_of,
     signature,
@@ -627,10 +630,10 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
     # names none and takes no `as_of`, as production at 36267ca7); a test that sets it runs check against
     # dispatch_v2_routes.cut_routes, which declares `as_of` there. MOVES: the reads (the first is 1) during which, once
     # their first page is served, its last row and the first row of the next page swap places. DROPS: the reads during
-    # which, then, the row at DROPPED_AT leaves the list. A later page sent with `as_of` leaves ABSENT out of each of
-    # its rows and names it in Dispatch-As-Of-Absent, one JSON pointer per row (/items/<n>/<member>), or, with REFUSE,
-    # is HTTP 400 with that code in production's error envelope. READS: the reads so far, counted by their pages at
-    # offset 0.
+    # which, then, the row at DROPPED_AT leaves the list. A later page sent with `as_of` leaves out of its rows what
+    # ABSENT, a Dispatch-As-Of-Absent header in production's form (dispatch_v2_routes.captured_absent), names, and sends
+    # that header, or, with REFUSE, is HTTP 400 with that code in production's error envelope. READS: the reads so far,
+    # counted by their pages at offset 0.
     cut: str | None = None
     moves: Container[int] = ()
     drops: Container[int] = ()
@@ -687,9 +690,8 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
         if at_cut and self.refuse:
             raise Refused(400, {**REFUSAL, "code": self.refuse})
         if at_cut and self.absent:
-            answer["items"] = [{k: v for k, v in i.items() if k != self.absent} for i in answer["items"]]
-            self.named["Dispatch-As-Of-Absent"] = ",".join(f"/items/{n}/{self.absent}"
-                                                           for n in range(len(answer["items"])))
+            answer["items"] = left_out(answer["items"], self.absent)
+            self.named["Dispatch-As-Of-Absent"] = self.absent
         if answer["offset"] == 0:
             FakeDispatch.reads += 1
             if self.cut:
@@ -1155,14 +1157,17 @@ LOADER.exec_module(SAID)
 CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
 EVERY = range(1, 100)  # the read numbers of a list that changes on every read
 SS1 = next(r for r in INVENTORY if r["id"] == "SS1")  # the issues list recent_event reads, and the members it uses
+# A row of production's issues list (chief-dashboard/tests/data/dispatch_v2/lists.json).
+ISSUE_ROW = json.loads((dispatch_v2_routes.SHAPES / "lists.json").read_text())["issues"]["items"][0]
 
 
 class DispatchWholeList(DispatchRun):
     """api_list reads a whole list at one cut (dispatch://INFRA-4077/spec, R1; check c-dotfiles-whole-lists), here
     the fake's issues list as recent_event reads it (SS1): three pages at the route's largest limit, which can change
     during a read (MOVES, DROPS), name an instant in the Dispatch-As-Of header of each read's first page (CUT), and
-    answer a later page at that cut without a member (ABSENT) or with a refusal (REFUSE). recent_event passes api_list
-    the members it uses, which calls.json names as SS1's `uses`."""
+    answer a later page at that cut without the members a Dispatch-As-Of-Absent header in production's form names
+    (ABSENT) or with a refusal (REFUSE). recent_event passes api_list the members it uses, which calls.json names as
+    SS1's `uses`."""
 
     def read(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,
              absent: str | None = None, refuse: str | None = None,
@@ -1244,7 +1249,8 @@ class DispatchWholeList(DispatchRun):
         self.assertIn(used, SS1["uses"])
         for fault in ("absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF"):
             with self.subTest(fault=fault):
-                absent, refuse = (used, None) if fault == "absent" else (None, fault)
+                # /items/*/updated_at, in production's form
+                absent, refuse = (absent_header(used), None) if fault == "absent" else (None, fault)
                 got, keys, _ = self.read(cut=CUT, absent=absent, refuse=refuse)
                 self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
                 self.assertEqual([r["key"] for r in got if not set(SS1["uses"]) <= set(r)], [])
@@ -1255,16 +1261,19 @@ class DispatchWholeList(DispatchRun):
                                          (None, 200)])
 
     def test_api_list_a_cut_that_leaves_out_only_unused_members_is_kept(self):
-        unused = "title"  # a member of an issue row that recent_event does not use
-        self.assertNotIn(unused, SS1["uses"])
-        issues = [{**i, unused: f"Issue {i['key']}"} for i in issue_rows(datetime.now(UTC))]
-        got, keys, _ = self.read(cut=CUT, absent=unused, issues=issues)
-        self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
+        absent = captured_absent()  # production's: /items/*/components/ids,/items/*/components/unknown
+        self.assertEqual(absent, "/items/*/components/ids,/items/*/components/unknown")
+        self.assertNotIn("components", SS1["uses"])
+        issues = [{**i, "components": {"ids": [f"component-{i['key']}"], "unknown": []}}
+                  for i in issue_rows(datetime.now(UTC))]
+        got, keys, _ = self.read(cut=CUT, absent=absent, issues=issues)
+        self.assertEqual([r["key"] for r in got], keys)  # every row once, in the list's order
         self.assertEqual(FakeDispatch.reads, 1)
         self.assertEqual([q.get("as_of") for q in self.pages()], [None, CUT, CUT])
-        # The later pages' rows, kept at the cut, lack only the member recent_event does not use.
-        self.assertEqual(sum(unused not in r for r in got), len(got) - BOUNDS["/api/v2/issues"][1])
-        self.assertEqual([r["key"] for r in got if not set(SS1["uses"]) <= set(r)], [])
+        # The later pages' rows, kept at the cut, lack only the components' members, which recent_event does not use.
+        limit = BOUNDS["/api/v2/issues"][1]
+        self.assertEqual(got[:limit], issues[:limit])
+        self.assertEqual(got[limit:], [{**i, "components": {}} for i in issues[limit:]])
 
     def test_every_list_read_by_offset_sends_the_cut(self):
         """sami-said's run again (as DispatchCalls runs it, which reads each list sami-said reads by offset) against the
@@ -1292,6 +1301,31 @@ class DispatchWholeList(DispatchRun):
         _, _, uses = self.read(cut=CUT)
         self.assertIsNotNone(uses, "recent_event passes api_list no `uses`")
         self.assertEqual(sorted(uses), SS1["uses"])
+
+    def test_a_cut_that_leaves_out_every_unused_member_changes_no_output(self):
+        """SS1's `uses` holds every member sami-said reads. --dispatch runs twice over DispatchCalls's anchor read
+        (NEWEST, whose newest event is the head of the log, on the last page of the issues list; DECOY, whose event is
+        older, on the first), its rows production's issue row (lists.json) with their own keys and times: against the
+        whole list, and against the fake with an instant on each first page (CUT) whose later pages at it leave out
+        every member outside SS1's `uses`, each named in Dispatch-As-Of-Absent. sami-said reads the list once, at the
+        cut, and prints the same: a member it reads that SS1 leaves out changes what it prints or fails its run."""
+        issues = [{**ISSUE_ROW, **i} for i in issue_rows(datetime.now(UTC))]
+        unused = sorted(set(ISSUE_ROW) - set(SS1["uses"]))
+        self.assertTrue(unused)
+        events = [dict(e, issue_key=DECOY) if e["id"] == DECOY_EVENT else e for e in FakeDispatch.events]
+        whole, _ = self.run_with(None, events, issues=issues)
+        table = dispatch_v2_routes.cut_routes()
+        FakeDispatch.cut, FakeDispatch.absent, FakeDispatch.reads = CUT, absent_header(*unused), 0
+        try:
+            with mock.patch.object(dispatch_v2_routes, "routes", lambda: table):
+                cut, _ = self.run_with(None, events, issues=issues)
+        finally:
+            FakeDispatch.cut, FakeDispatch.absent = None, None
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertEqual(FakeDispatch.reads, 1)  # one read of the list, at the cut
+        pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
+        self.assertEqual(pages, [(None, 200), (CUT, 200), (CUT, 200)])
+        self.assertEqual((cut.returncode, cut.stdout), (whole.returncode, whole.stdout), cut.stderr)
 
 
 if __name__ == "__main__":

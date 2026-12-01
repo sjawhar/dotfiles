@@ -3,8 +3,9 @@
 `sources.read_pages` is read through `Dispatch.rows` and through dispatch-check's `_list`, with a fake
 urllib.request.urlopen for one list that can change during a read: a row moves forward across a page boundary, or a
 row the reader passed leaves the list. Its first answer of a read can name an instant in `Dispatch-As-Of`, and its
-later answers at that cut can leave out a member, which `Dispatch-As-Of-Absent` names by JSON pointers, or refuse the
-`as_of` (HTTP 400 AS_OF_NOT_SERVED or INVALID_AS_OF). The members a reader's caller uses are the `uses` of its row of
+later answers at that cut can leave out members, which `Dispatch-As-Of-Absent` names by JSON pointers in production's
+form (scripts/tests/dispatch_v2_routes.captured_absent: `*` in the row's place), or refuse the `as_of` (HTTP 400
+AS_OF_NOT_SERVED or INVALID_AS_OF). The members a reader's caller uses are the `uses` of its row of
 scripts/tests/dispatch_v2/calls.json. Each test reads through the transport that f3c7cdae also uses and reads no name
 that f3c7cdae lacks, so there its tests of the moved rows fail on an assertion."""
 
@@ -23,7 +24,7 @@ from collections.abc import Container
 from pathlib import Path
 
 import pytest
-from test_dispatch_v2 import NOW, SAMI, SERVER, TOKEN, FakeDispatch, Response, build, iso
+from test_dispatch_v2 import LISTS, NOW, SAMI, SERVER, TOKEN, FakeDispatch, Response, build, dispatch_v2_routes, iso
 
 from chief_dashboard import dispatch_check as dc
 from chief_dashboard import sources
@@ -36,41 +37,53 @@ LIMIT = sources.LIST_LIMIT
 N = 2 * LIMIT + 5  # three pages at the route's largest limit
 KEYS = [f"P{i:03}" for i in range(N)]
 DROPPED = KEYS[1]  # the row that leaves, from the first page
-MEMBERS = {"key", "name", "created_at"}  # the members of a project row of the fake
-USED, UNUSED = "name", "created_at"  # a member the callers of the projects list use, and one they do not
+ISSUES = "/api/v2/issues"
+ISSUE_LIMIT = sources.MAX_LIMIT["issues"]
 CUT = "2026-12-01T05:06:07.123456+00:00"  # a `+` that the query must carry as a `+`
 BLOCKS = json.loads((Path(__file__).parent / "data" / "dispatch_v2" / "references-blocks.json").read_text())
 TARGET = BLOCKS["node"]["ref"]  # dispatch://INFRA-4077/spec
 EVERY = range(1, 100)  # the read numbers of a list that changes on every read
 
 # Each reader of a whole list: how it reads the list at a path under /api/v2, the start of its failure for the projects
-# list, and its row of calls.json for that list.
+# list, and its issue list: that list's row of calls.json, the query of its read, and a member its caller uses.
 READERS = {
-    "Dispatch.rows": (lambda api, path, **kw: api.rows(f"{sources.V2}/{path}", **kw), "GET /api/v2/projects: ", "S1"),
-    "dispatch_check._list": (lambda api, path, **kw: dc._list(api, path, **kw), "GET projects: ", "D15-S1"),
+    "Dispatch.rows": (lambda api, path, **kw: api.rows(f"{sources.V2}/{path}", **kw), "GET /api/v2/projects: ",
+                      ("S3", {"label": "stream", "open": "true"}, "title")),
+    "dispatch_check._list": (lambda api, path, **kw: dc._list(api, path, **kw), "GET projects: ",
+                             ("D1", {"project": "BET"}, "status")),
 }
 
 
-def read(reader: str, api: sources.Dispatch, **kw) -> list[dict]:
-    """The projects list, read whole by READER."""
-    return READERS[reader][0](api, "projects", **kw)
+def read(reader: str, api: sources.Dispatch, path: str = "projects", **kw) -> list[dict]:
+    """The list at PATH under /api/v2 (the projects list by default), read whole by READER."""
+    return READERS[reader][0](api, path, **kw)
+
+
+def issue_rows() -> list[dict]:
+    """An issue list of three pages at its route's largest limit: lists.json's issue row, each with a key of its own and
+    an issue's components, which production leaves out at a cut most often (`captured_absent`)."""
+    return [{**LISTS["issues"]["items"][0], "key": f"BET-{n}", "components": {"ids": [f"component-{n}"], "unknown": []}}
+            for n in range(1, 2 * ISSUE_LIMIT + 6)]
 
 
 class MovingList:
-    """urllib.request.urlopen for the projects list of N rows, read by limit and offset. Once the first page of a read
-    is served, on each read whose number (the first is 1) is in MOVES, the last row of that page and the first row of
-    the next swap places: the next page holds again a row the reader has, and the row it displaced is on no page the
-    read reads. On each read in DROPS, DROPPED leaves the list then: the rows after it move up one, and the later
-    pages' `total` is one less. CUT, when set, is the `Dispatch-As-Of` header of the first answer of each read. A later
-    page sent with `as_of` leaves ABSENT out of each of its rows and names it in `Dispatch-As-Of-Absent`, one JSON
-    pointer per row (`/items/<n>/<member>`), or, with REFUSE, is HTTP 400 with that code in production's error
-    envelope. It records the query of each request."""
+    """urllib.request.urlopen for the list at PATH of ROWS (by default the projects list of N rows), read by limit and
+    offset. Once the first page of a read is served, on each read whose number (the first is 1) is in MOVES, the last
+    row of that page and the first row of the next swap places: the next page holds again a row the reader has, and
+    the row it displaced is on no page the read reads. On each read in DROPS, DROPPED leaves the list then: the rows
+    after it move up one, and the later pages' `total` is one less. CUT, when set, is the `Dispatch-As-Of` header of
+    the first answer of each read. A later page sent with `as_of` leaves out of its rows what ABSENT, a
+    `Dispatch-As-Of-Absent` header in production's form, names, and sends that header, or, with REFUSE, is HTTP 400
+    with that code in production's error envelope. It records the query of each request."""
 
     def __init__(self, moves: Container[int] = (1,), drops: Container[int] = (), cut: str | None = None,
-                 absent: str | None = None, refuse: str | None = None) -> None:
-        self.rows = [{"key": key, "name": f"project {key}", "created_at": f"2026-11-{1 + n % 28:02}T00:00:00Z"}
-                     for n, key in enumerate(KEYS)]
+                 absent: str | None = None, refuse: str | None = None, path: str = PATH,
+                 rows: list[dict] | None = None) -> None:
+        self.rows = rows if rows is not None else [
+            {"key": key, "name": f"project {key}", "created_at": f"2026-11-{1 + n % 28:02}T00:00:00Z"}
+            for n, key in enumerate(KEYS)]
         self.moves, self.drops, self.cut, self.absent, self.refuse = moves, drops, cut, absent, refuse
+        self.path = path
         self.queries: list[dict] = []
 
     @property
@@ -79,7 +92,7 @@ class MovingList:
 
     def urlopen(self, request, data=None, timeout=None, **_):
         parts = urllib.parse.urlsplit(request.full_url)
-        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == SERVER + PATH, request.full_url
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == SERVER + self.path, request.full_url
         assert request.get_header("Authorization") == f"Bearer {TOKEN}"
         query = dict(urllib.parse.parse_qsl(parts.query))
         self.queries.append(query)
@@ -91,16 +104,16 @@ class MovingList:
         items = self.rows[offset:offset + limit]
         absent = self.absent if at_cut else None
         if absent:
-            items = [{k: v for k, v in r.items() if k != absent} for r in items]
+            items = dispatch_v2_routes.left_out(items, absent)
         body = {"items": items, "total": len(self.rows), "limit": limit, "offset": offset}
         answer = Response(request.full_url, 200, json.dumps(body).encode(), "application/json")
         if absent:
-            answer.headers["Dispatch-As-Of-Absent"] = ",".join(f"/items/{n}/{absent}" for n in range(len(items)))
+            answer.headers["Dispatch-As-Of-Absent"] = absent
         if offset == 0:
             if self.cut:
                 answer.headers["Dispatch-As-Of"] = self.cut
             if self.reads in self.moves:
-                self.rows[LIMIT - 1], self.rows[LIMIT] = self.rows[LIMIT], self.rows[LIMIT - 1]
+                self.rows[limit - 1], self.rows[limit] = self.rows[limit], self.rows[limit - 1]
             if self.reads in self.drops:
                 self.rows = [r for r in self.rows if r["key"] != DROPPED]
         return answer
@@ -249,13 +262,14 @@ def test_read_pages_a_row_that_leaves_before_the_readers_place_is_read_again(rea
 @pytest.mark.parametrize("fault", ["absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF"])
 @pytest.mark.parametrize("reader", READERS)
 def test_read_pages_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_at_the_present(reader, fault, install):
-    uses = CALLS[READERS[reader][2]]["uses"]
-    assert USED in uses
-    fake = MovingList(moves=(), cut=CUT, absent=USED if fault == "absent" else None,
-                      refuse=None if fault == "absent" else fault)
-    got = read(reader, install(fake), uses=uses)
-    assert sorted(row["key"] for row in got) == KEYS
-    assert all(set(row) == MEMBERS for row in got)
+    row, query, used = READERS[reader][2]
+    uses = CALLS[row]["uses"]
+    assert used in uses
+    absent = dispatch_v2_routes.absent_header(used)  # /items/*/status on D1, in production's form
+    fake = MovingList(moves=(), cut=CUT, absent=absent if fault == "absent" else None,
+                      refuse=None if fault == "absent" else fault, path=ISSUES, rows=issue_rows())
+    got = read(reader, install(fake), "issues", uses=uses, **query)
+    assert got == fake.rows  # every row once, in offset order, with every member
     assert fake.reads == 2
     second = max(n for n, q in enumerate(fake.queries) if q["offset"] == "0")
     assert "as_of" not in fake.queries[0]
@@ -265,15 +279,17 @@ def test_read_pages_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_a
 
 @pytest.mark.parametrize("reader", READERS)
 def test_read_pages_a_cut_that_leaves_out_only_unused_members_is_kept(reader, install):
-    uses = CALLS[READERS[reader][2]]["uses"]
-    assert UNUSED not in uses
-    fake = MovingList(moves=(), cut=CUT, absent=UNUSED)
-    got = read(reader, install(fake), uses=uses)
-    assert sorted(row["key"] for row in got) == KEYS
+    row, query, _ = READERS[reader][2]
+    uses = CALLS[row]["uses"]
+    absent = dispatch_v2_routes.captured_absent()  # production's: /items/*/components/ids,/items/*/components/unknown
+    assert absent == "/items/*/components/ids,/items/*/components/unknown" and "components" not in uses
+    fake = MovingList(moves=(), cut=CUT, absent=absent, path=ISSUES, rows=issue_rows())
+    got = read(reader, install(fake), "issues", uses=uses, **query)
     assert fake.reads == 1
     assert [q.get("as_of") for q in fake.queries] == [None, CUT, CUT]
-    # The later pages' rows, kept at the cut, lack only the member the caller does not use.
-    assert [sorted(row) for row in got[LIMIT:]] == [sorted(MEMBERS - {UNUSED})] * (N - LIMIT)
+    # Every row once, in offset order; the later pages' rows, kept at the cut, lack only the components' members.
+    assert got[:ISSUE_LIMIT] == fake.rows[:ISSUE_LIMIT]
+    assert got[ISSUE_LIMIT:] == [{**r, "components": {}} for r in fake.rows[ISSUE_LIMIT:]]
 
 
 def test_read_pages_reads_the_later_pages_at_once_and_keeps_them_in_offset_order(install):

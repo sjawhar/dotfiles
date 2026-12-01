@@ -30,19 +30,14 @@ CUT_REFUSED = frozenset({"AS_OF_NOT_SERVED", "INVALID_AS_OF"})
 # calls.json names them beside the read's rows (`uses`): a page at a cut that leaves out only other members is kept
 # (`read_pages`). The projects: collect.py and dispatch-check (S1, D15-S1). The stream issues: collect.py,
 # dispatch-check's streams and lead-times (S3, D15-S3, L5). A versions list: collect.py's scoreboard (S7). The open asks
-# and the live sessions (S5, S6): the page keeps each row whole in its snapshot, which server.py hashes and saves, so
-# they use every member that dispatch-openapi-v2.json at 36267ca7 names on the row.
+# (S5): collect.py's order of them and the issues it reads for them, and model.py's asks waiting on Sami. The live
+# sessions (S6): collect.py's key, and the session title and activity model.py and plan_issues.py show. The page keeps
+# these rows in its snapshot, so a row kept from a page at a cut lacks only members that nothing reads.
 PROJECT_USES = ("key", "name")
 STREAM_ISSUE_USES = ("assignee", "claim", "key", "project", "title")
 VERSION_USES = ("created_at", "number")
-ASK_USES = ("anchor", "anchor_artifact", "anchor_block", "anchor_block_error", "answer", "approval",
-            "approval_artifact", "artifact_id", "asked_of", "asked_of_at", "asked_of_by", "author", "block_artifact",
-            "block_id", "created_at", "document", "edited_at", "id", "issue", "issue_key", "kind", "last_reply", "mark",
-            "multiple", "opened_event_id", "options", "priority", "question", "question_block_id", "question_tree",
-            "ref", "referenced_by_count", "resolution", "revision", "state", "thread", "urgency", "waiting_on",
-            "waiting_on_person")
-AGENT_USES = ("capabilities", "dir", "host", "last_activity", "last_seen", "machine_id", "open_asks", "roles",
-              "session_id", "state", "title", "tmux_place")
+ASK_USES = ("created_at", "id", "issue_key", "question", "waiting_on")
+AGENT_USES = ("last_activity", "session_id", "title")
 
 
 class SourceError(RuntimeError):
@@ -77,16 +72,16 @@ def _identity(row: dict):
 
 def _leaves_out_used(absent: str | None, uses: Collection[str] | None) -> bool:
     """Whether a page's `Dispatch-As-Of-Absent` header ABSENT names a member the caller uses. It holds JSON pointers
-    into the answer, comma-separated (dispatch://INFRA-6278's R7): one under /items/<n>/ names the row member of its
-    next segment, which counts where USES holds it; any other pointer (/total), and every pointer where USES is None,
-    counts as used."""
+    into the answer, comma-separated, in which a segment `*` stands for every member of an array
+    (dispatch://INFRA-6278's R7): one under /items/<row>/, where <row> is `*` or a row's index, names the row member of
+    its next segment (unescaped), which counts where USES holds it; any other value (/total, a pointer with no member
+    after the row), and every pointer where USES is None, counts as used."""
     if not absent:
         return False
     for pointer in absent.split(","):
         parts = pointer.strip().split("/")
-        if uses is None or len(parts) < 4 or parts[:2] != ["", "items"] or not parts[2].isdigit():
-            return True
-        if parts[3].replace("~1", "/").replace("~0", "~") in uses:
+        row = len(parts) >= 4 and parts[:2] == ["", "items"] and (parts[2] == "*" or parts[2].isdigit()) and parts[3]
+        if uses is None or not row or parts[3].replace("~1", "/").replace("~0", "~") in uses:
             return True
     return False
 

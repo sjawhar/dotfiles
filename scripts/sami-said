@@ -1007,16 +1007,16 @@ def api_answer(cfg: DispatchConfig, path: str, query: dict | None = None):
 
 def leaves_out_used(absent: str | None, uses: tuple[str, ...] | None) -> bool:
     """Whether a page's `Dispatch-As-Of-Absent` header ABSENT names a member the caller uses. It holds JSON pointers
-    into the answer, comma-separated (dispatch://INFRA-6278's R7): one under /items/<n>/ names the row member of its
-    next segment, which counts where USES holds it; any other pointer (/total), and every pointer where USES is None,
-    counts as used."""
+    into the answer, comma-separated, in which a segment `*` stands for every member of an array
+    (dispatch://INFRA-6278's R7): one under /items/<row>/, where <row> is `*` or a row's index, names the row member of
+    its next segment (unescaped), which counts where USES holds it; any other value (/total, a pointer with no member
+    after the row), and every pointer where USES is None, counts as used."""
     if not absent:
         return False
     for pointer in absent.split(","):
         parts = pointer.strip().split("/")
-        if uses is None or len(parts) < 4 or parts[:2] != ["", "items"] or not parts[2].isdigit():
-            return True
-        if parts[3].replace("~1", "/").replace("~0", "~") in uses:
+        row = len(parts) >= 4 and parts[:2] == ["", "items"] and (parts[2] == "*" or parts[2].isdigit()) and parts[3]
+        if uses is None or not row or parts[3].replace("~1", "/").replace("~0", "~") in uses:
             return True
     return False
 
