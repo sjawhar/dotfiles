@@ -199,7 +199,7 @@ workspaces = "/theorem/knives-ws/lean4"
 [repos.quint]
 upstream = "https://github.com/quint-co/quint.git"
 origin = "https://github.com/sjawhar/quint.git"
-base = "v0.35.0"
+base = "main"
 
 [repos.rocq]
 upstream = "https://github.com/rocq-prover/rocq.git"
