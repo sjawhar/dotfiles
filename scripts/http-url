@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# http-url: read URLs as the Envoy session plugin reads them, with Bun's own WHATWG `new URL`
+# (the plugin runs in Bun), so scripts/envoy, the reflect skill's extract-dispatch-human.py and
+# `agentbox doctor` cannot read a URL differently from it or from each other.
+#
+# stdin: a JSON array of {"value": <any JSON value>, "trim": <boolean>}. trim true is a file
+# value (zod 4.3.6's z.url: JavaScript trim(), then new URL); trim false is a variable
+# (envoy-client's httpUrl: new URL as given).
+# stdout: one line, a JSON array of the same length: null where the value is not a string, new URL
+# throws, or the protocol is not http: or https:; else {value (trimmed when trim), protocol,
+# hostname, origin}. Only `value` can hold userinfo: callers print `origin` or `hostname`.
+# Values come on stdin, never in an argv. Without bun on PATH it refuses, naming bun (exit 69).
+# Start Bun in / with dotenv loading off so it cannot read the caller's bunfig.toml or .env.
+if ! command -v bun >/dev/null 2>&1; then
+    printf '%s\n' "http-url: bun is not on PATH; http-url reads URLs only with Bun's own new URL, as the Envoy session plugin does" >&2
+    exit 69
+fi
+
+cd / || exit 1
+exec bun --no-env-file -e '
+function invalidInput() {
+    console.error("http-url: expected a JSON array of objects with value and boolean trim fields");
+    process.exit(2);
+}
+
+let requests;
+try {
+    requests = await Bun.stdin.json();
+} catch {
+    invalidInput();
+}
+if (!Array.isArray(requests) || !requests.every(request =>
+    request !== null && typeof request === "object" &&
+    Object.hasOwn(request, "value") && typeof request.trim === "boolean"
+)) {
+    invalidInput();
+}
+
+const results = requests.map(({value, trim}) => {
+    if (typeof value !== "string") return null;
+    if (trim) value = value.trim();
+    let url;
+    try {
+        url = new URL(value);
+    } catch {
+        return null;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return {value, protocol: url.protocol.slice(0, -1), hostname: url.hostname, origin: url.origin};
+});
+console.log(JSON.stringify(results));
+'

@@ -2630,6 +2630,41 @@ mount_args() {
     printf '%s\n' "${a[@]}"
 }
 
+# box_broker_route GOOGLE: read the machine identity and audience from ~/.config/agent-secrets/env.local.
+# Print them as `-e` and `NAME=VALUE` lines only with the metadata relay and a complete metadata route.
+# A host session gets its route through agent-secrets-helper, never here.
+# A box with no key finds its own machine identity through the relay. On a host that is not a Google VM,
+# it can find it through the external-account credential named by GOOGLE_APPLICATION_CREDENTIALS
+# (DetectMachineIdentity, packages/envoy/internal/cipherclient/detect.go, legion-envoy-v34.12.0).
+# A route of another kind could change or remove that identity.
+# The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, the box's own key.
+box_broker_route() {
+    local google="$1" file="$HOME/.config/agent-secrets/env.local"
+    [[ "$google" == true && -f "$file" ]] || return 0
+    local names=(AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE) values=()
+    # Expand the two names in the clean shell, not this launcher.
+    # shellcheck disable=SC2016
+    mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
+        LC_ALL=C.UTF-8 bash -c '
+        . "$1" >/dev/null 2>&1 || exit 0
+        shift
+        # Match JavaScript trim(); keep this set in sync with check_envoy_inbound.
+        printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+        for name; do
+            value=${!name-}
+            value=${value#"${value%%[!"$whitespace"]*}"}
+            value=${value%"${value##*[!"$whitespace"]}"}
+            [[ "$value" != *[[:cntrl:]]* ]] || exit 0
+            printf "%s\0" "$value"
+        done' _ "$file" "${names[@]}" 2>/dev/null)
+    [[ ${#values[@]} == "${#names[@]}" ]] || return 0
+
+    local identity="${values[0]}" audience="${values[1]}"
+    [[ "$identity" == metadata && -n "$audience" ]] || return 0
+    printf '%s\n' -e "AGENT_SECRETS_MACHINE_IDENTITY=$identity" \
+        -e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience"
+}
+
 session_env() {
     local box="$1" e=()
     e+=(-e "XDG_RUNTIME_DIR=/run/user/$UID_")
@@ -2721,7 +2756,9 @@ session_env() {
     # GCE_METADATA_ROOT, and GCE_METADATA_IP for its probe (compute_engine/_metadata.py), Go
     # GCE_METADATA_HOST, which alone also makes it decide it is on GCE. On another machine none is
     # set, so no client takes the AWS or Azure metadata service for Google's.
-    if "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null; then
+    local google=false
+    "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null && google=true
+    if $google; then
         e+=(-e "GCE_METADATA_HOST=$NETWORK_GATEWAY:$IMDS_PORT" -e "GCE_METADATA_ROOT=$NETWORK_GATEWAY:$IMDS_PORT")
         e+=(-e "GCE_METADATA_IP=$NETWORK_GATEWAY:$IMDS_PORT")
     fi
@@ -2758,6 +2795,7 @@ session_env() {
     # The box's broker identity: its key dir (mount_args) and the broker. The launcher enrolls
     # the key once the box is up (enroll_box). No helper socket: a box is not a host session.
     e+=(-e "AGENT_SECRETS_URL=$AGENT_SECRETS_URL" -e "AGENT_SECRETS_KEY_DIR=/run/user/$UID_/agent-secrets")
+    mapfile -t -O "${#e[@]}" e < <(box_broker_route "$google")
     if curl -fsS -m 1 "http://127.0.0.1:${EMBED_PORT}/health" >/dev/null 2>&1; then
         e+=(-e "MNEMOPI_EMBEDDING_API_URL=http://$EMBED_NAME/v1")
     fi
@@ -10865,6 +10903,348 @@ check_durable() {
 }
 '
 
+# check_envoy_inbound follows the plugin order in packages/envoy-client/src/envoy-settings.ts
+# (cybermonklabs/legion). It checks broker route settings, not a token trade, as
+# brokerRouteConfigured and machineIdentity do. Everything expands inside the box.
+# shellcheck disable=SC2016
+ENVOY_NATS_CHECK='
+# Use whitespace and LC_ALL from check_envoy_inbound.
+blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
+
+# Set choice and choice_source in the caller. Only jq sees the raw file value.
+read_choice() {
+    local var="$1" key="$2" first="$3" second="$4" file="$5"
+    if [[ -n "${!var:-}" ]]; then
+        choice_source="$var"
+        case "${!var}" in "$first"|"$second") choice="${!var}" ;; *) choice=other ;; esac
+    else
+        choice_source="envoy.$key in $file"
+        choice="$(jq -r --arg key "$key" --arg first "$first" --arg second "$second" "
+            .envoy | if has(\$key) | not then \"\"
+            elif .[\$key] == \$first or .[\$key] == \$second then .[\$key]
+            else \"other\" end
+        " "$file" 2>/dev/null)"
+    fi
+}
+
+# Set kind, gap and gap_throws in the caller.
+broker_route_gap() {
+    local var route_vars=()
+    kind="" gap="" gap_throws=false
+    if blank "${AGENT_SECRETS_URL:-}"; then
+        gap="AGENT_SECRETS_URL names no secrets broker to trade it at"
+        return 0
+    fi
+    kind="${AGENT_SECRETS_MACHINE_IDENTITY:-}"
+    kind="${kind#"${kind%%[!"$whitespace"]*}"}"
+    kind="${kind%"${kind##*[!"$whitespace"]}"}"
+    case "$kind" in
+        "") gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine proves" ;;
+        kubernetes) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE) ;;
+        metadata) route_vars=(AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+        pool) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT) ;;
+        github-actions) route_vars=(ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+        device-login)
+            if blank "${AGENT_SECRETS_DEVICE_LOGIN_FILE:-}" && blank "${HOME:-}"; then
+                gap="AGENT_SECRETS_DEVICE_LOGIN_FILE names no file and HOME names no home directory, so this machine has nowhere to keep its device login"
+                gap_throws=true
+            fi
+            ;;
+        *)
+            gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine can prove; it takes kubernetes, metadata, pool, github-actions or device-login"
+            gap_throws=true
+            ;;
+    esac
+    for var in "${route_vars[@]}"; do
+        if blank "${!var:-}"; then
+            gap="$var is required by AGENT_SECRETS_MACHINE_IDENTITY=$kind"
+            gap_throws=true
+            break
+        fi
+    done
+}
+
+# Set helper_output and error in the caller without mixing the two streams.
+run_envoy_helper() {
+    local stderr_file status=0
+    stderr_file="$(mktemp 2>/dev/null)" || { printf -v error "%b" "could not capture the helper\x27s errors: mktemp failed"; return 1; }
+    helper_output="$("$@" 2>"$stderr_file")" || status=$?
+    if (( status != 0 )); then
+        IFS= read -r error <"$stderr_file" || true
+    fi
+    rm -f -- "$stderr_file"
+    return "$status"
+}
+
+# Use the conflict, choice, bearer and route already read by check_envoy_inbound.
+check_envoy_listener() {
+    local bearer
+    if [[ -n "$conflict" ]]; then
+        fail "$conflict: box sessions take no inbound messages"
+    elif [[ "$bearer_set" == true ]]; then
+        printf -v bearer "%b" "the listener\047s credential is a bearer (ENVOY_TOKEN, ENVOY_TOKEN_FILE or envoy.token), and the relay socket admits only the session\047s broker token"
+        fail "$choice_source is listener, but $bearer: box sessions take no inbound messages"
+    elif [[ -n "$gap" ]]; then
+        fail "$choice_source is listener, but $gap: box sessions take no inbound messages"
+    else
+        ok "box sessions take inbound messages through the listener relay with their broker token ($choice_source is listener; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
+    fi
+}
+
+# Compare named (ENVOY_NATS_URL) and file_servers (envoy.natsUrls), the JSON-encoded
+# entries read by check_envoy_inbound.
+compare_nats_servers() {
+    local ej="$1" remedy="$2" mismatch
+    (( ${#named[@]} )) || return 0
+    if python3 -I - "${#named[@]}" 3< <(printf "%s\n" "${named[@]}" "${file_servers[@]}") 2>/dev/null <<"PY"
+import json
+import os
+import re
+import sys
+
+with os.fdopen(3, encoding="utf-8") as entries:
+    servers = [json.loads(entry) for entry in entries]
+named_count = int(sys.argv[1])
+
+# Mirror natsServerKey, including its fallback for a URL that does not match.
+pattern = re.compile(
+    r"([a-z][a-z0-9+.-]*)://([^@/]*@)?(\[[^\]]*\]|[^:/]*)(?::(\d+))?(/[^\r\n\u2028\u2029]*)?",
+    re.IGNORECASE | re.ASCII,
+)
+
+def server_key(url):
+    match = pattern.fullmatch(url)
+    if not match:
+        return url
+    scheme, userinfo, host, port, rest = match.groups("")
+    port = port or "4222"
+    rest = rest.rstrip("/")
+    return f"{scheme.lower()}://{userinfo}{host.lower()}:{port}{rest}"
+
+sys.exit({server_key(url) for url in servers[:named_count]} !=
+         {server_key(url) for url in servers[named_count:]})
+PY
+    then
+        return 0
+    fi
+    printf -v mismatch "ENVOY_NATS_URL names other servers than %s\047s envoy.natsUrls; set %s for them: box sessions take no inbound messages" "$ej" "$remedy"
+    fail "$mismatch"
+    return 1
+}
+
+check_envoy_nats() {
+    local ej="$1" choice choice_source seed_source="" seed helper_output error
+    read_choice NATS_AUTH natsAuth broker none "$ej"
+    local auth="$choice" auth_source="$choice_source"
+    if [[ "$auth" == other ]]; then
+        fail "$auth_source is neither broker nor none: box sessions take no inbound messages"
+        return 0
+    fi
+
+    if [[ "${NATS_NKEY_SEED_FILE+set}" ]]; then
+        if [[ -z "$NATS_NKEY_SEED_FILE" ]]; then
+            fail "NATS_NKEY_SEED_FILE is set but empty: box sessions take no inbound messages"
+            return 0
+        fi
+        # Bash cannot store NUL. Replace it with another control byte so we still reject it.
+        if [[ ! -f "$NATS_NKEY_SEED_FILE" ]] || ! seed="$(tr "\\000" "\\001" 2>/dev/null <"$NATS_NKEY_SEED_FILE")"; then
+            fail "NATS_NKEY_SEED_FILE names a file that could not be read: box sessions take no inbound messages"
+            return 0
+        fi
+        if blank "$seed"; then
+            fail "NATS_NKEY_SEED_FILE names a file that is empty: box sessions take no inbound messages"
+            return 0
+        fi
+        seed="${seed#"${seed%%[!"$whitespace"]*}"}"
+        seed="${seed%"${seed##*[!"$whitespace"]}"}"
+        if [[ "$seed" == *["$whitespace"]* || "$seed" == *[[:cntrl:]]* ]]; then
+            fail "NATS_NKEY_SEED_FILE names a file that holds whitespace or a control character: box sessions take no inbound messages"
+            return 0
+        fi
+        seed_source="the file NATS_NKEY_SEED_FILE names"
+    elif [[ "${NATS_NKEY_SEED+set}" ]]; then
+        if blank "$NATS_NKEY_SEED"; then
+            fail "NATS_NKEY_SEED is set but empty: box sessions take no inbound messages"
+            return 0
+        fi
+        seed_source=NATS_NKEY_SEED
+    elif jq -e ".envoy | has(\"natsSeed\")" "$ej" >/dev/null 2>&1; then
+        compare_nats_servers "$ej" NATS_NKEY_SEED_FILE || return 0
+        if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" seed-check "$ej"; then
+            fail "${error#envoy: }: box sessions take no inbound messages"
+            return 0
+        fi
+        case "$helper_output" in
+            literal|command|empty) ;;
+            *)
+                fail "envoy seed-check gave no verdict: box sessions take no inbound messages"
+                return 0
+                ;;
+        esac
+        seed_source="envoy.natsSeed in $ej"
+    fi
+
+    if [[ -n "$seed_source" ]]; then
+        if [[ "$auth" == broker ]]; then
+            fail "$auth_source is broker, and $seed_source names an nkey seed: set one of the two (box sessions take no inbound messages)"
+            return 0
+        elif [[ "$seed_source" != "envoy.natsSeed in $ej" ]]; then
+            ok "nkey seed set by $seed_source"
+            return 0
+        elif [[ "$helper_output" == command ]]; then
+            ok "natsSeed command prints a seed"
+            return 0
+        elif [[ "$helper_output" == literal ]]; then
+            ok "natsSeed set in $ej"
+            return 0
+        fi
+    fi
+    if [[ "$auth" != broker ]]; then
+        echo "note box: $ej names no natsSeed (envoy connects without a credential)"
+        return 0
+    fi
+
+    if [[ -n "$gap" ]]; then
+        fail "$auth_source is broker, but $gap: box sessions take no inbound messages"
+    else
+        if [[ "$auth_source" != NATS_AUTH ]]; then
+            compare_nats_servers "$ej" NATS_AUTH=broker || return 0
+        fi
+        ok "box sessions present their broker token to the Envoy hub ($auth_source is broker; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
+    fi
+}
+
+# SERVER is a JSON string.
+probe_nats() {
+    local server="$1" setting="$2" hp host
+    # Drop everything through the last @ before cutting the path: userinfo can contain /.
+    hp="$(jq -r "
+        sub(\"^[^:]*://\"; \"\") | split(\"@\")[-1]
+        | split(\"/\")[0] | split(\"?\")[0] | split(\"#\")[0]
+        | gsub(\"[[:cntrl:]]\"; \"\ufffd\")
+    " <<<"$server")"
+    if [[ "$hp" == \[*\] || "$hp" != *:* ]]; then hp="$hp:4222"; fi
+    host="${hp%:*}"; host="${host#[}"; host="${host%]}"
+    if timeout 5 python3 -I -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "$host" "${hp##*:}" 2>/dev/null; then
+        ok "envoy nats reachable ($hp)"
+    else
+        fail "envoy nats $hp (the first server of $setting) unreachable"
+    fi
+    return 0
+}
+
+check_envoy_inbound() {
+    local ej="$1" choice choice_source conflict="" plain_http bearer_set=false kind gap gap_throws
+    # Bash can then trim the same characters as JavaScript in any caller locale.
+    # Keep this set in sync with the env.local reader in box_broker_route.
+    local LC_ALL=C.UTF-8 whitespace
+    printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+    local error helper_output requests parsed="" protocol=http host=127.0.0.1
+    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" config-check "$ej"; then
+        fail "${error#envoy: }: box sessions have no Envoy"
+        return 0
+    fi
+    requests="$(jq -c "
+        (env.ENVOY_URL | if . == \"\" then null else . end) as \$named
+        | if \$named == null and .envoy.url == null then []
+          else [{value: \$named, trim: false}, {value: .envoy.url, trim: true}] end
+    " "$ej")"
+    if [[ "$requests" != "[]" ]]; then
+        if ! run_envoy_helper "$DOTFILES_DIR/scripts/http-url" <<<"$requests"; then
+            fail "$error: box sessions have no Envoy"
+            return 0
+        fi
+        parsed="$helper_output"
+        # A request batch has one entry for ENVOY_URL and one for envoy.url.
+        if ! jq -es "
+            length == 1 and (.[0] | type == \"array\" and length == 2 and
+                all(.[]; . == null or (type == \"object\" and
+                    (.protocol | type == \"string\") and (.hostname | type == \"string\"))))
+        " <<<"$parsed" >/dev/null 2>&1; then
+            fail "http-url gave no reading of ENVOY_URL and envoy.url: box sessions have no Envoy"
+            return 0
+        fi
+        if [[ -n "${ENVOY_URL:-}" ]] && jq -e ".[0] == null" <<<"$parsed" >/dev/null; then
+            fail "ENVOY_URL must be an http or https URL: box sessions have no Envoy"
+            return 0
+        fi
+    fi
+
+    read_choice ENVOY_INBOUND inbound nats listener "$ej"
+    local -a nats_entries=() named=() file_servers=()
+    local named_count nats_setting="" first_server
+    # Count the named entries first. JSON strings preserve even NULs inside a file entry.
+    mapfile -d "" -t nats_entries < <(jq -j --arg whitespace "$whitespace" "
+        def trim: gsub(\"^[\" + \$whitespace + \"]+|[\" + \$whitespace + \"]+\$\"; \"\");
+        [(env.ENVOY_NATS_URL // \"\") | split(\",\")[] | trim | select(length > 0)] as \$named
+        | (\$named | length | tostring), \"\u0000\",
+          ((\$named[], (.envoy.natsUrls[]? | trim)) | @json, \"\u0000\")
+    " "$ej")
+    named_count="${nats_entries[0]:-0}"
+    named=("${nats_entries[@]:1:named_count}")
+    file_servers=("${nats_entries[@]:1+named_count}")
+    if (( ${#named[@]} )); then
+        nats_setting=ENVOY_NATS_URL
+        first_server="${named[0]}"
+    elif (( ${#file_servers[@]} )); then
+        nats_setting="envoy.natsUrls in $ej"
+        first_server="${file_servers[0]}"
+    fi
+
+    if [[ "$choice" == listener ]]; then
+        if [[ -n "$nats_setting" ]]; then
+            conflict="$choice_source is listener, and $nats_setting names NATS servers: set one of the two"
+        fi
+        if [[ -n "$parsed" ]]; then
+            local -a listener=()
+            mapfile -t listener < <(jq -r ".[0] // .[1] | .protocol, .hostname" <<<"$parsed")
+            protocol="${listener[0]}" host="${listener[1]}"
+        fi
+        # Bun canonicalizes the hostname, including IPv4 shorthand and case.
+        if [[ "$protocol" == http && ! "$host" =~ ^(localhost|127(\.[0-9]{1,3}){3}|\[::1\])$ ]]; then
+            printf -v plain_http "the listener\047s address is plain http to %s, which is not this machine, so the session\047s token would cross the network unencrypted; use an https address" "$host"
+            if [[ -n "$conflict" ]]; then
+                fail "$conflict. And $plain_http: box sessions have no Envoy"
+            else
+                fail "$choice_source is listener, but $plain_http: box sessions have no Envoy"
+            fi
+            return 0
+        fi
+    fi
+    broker_route_gap
+    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" bearer-check "$ej"; then
+        fail "${error#envoy: }: box sessions have no Envoy"
+        return 0
+    fi
+    case "$helper_output" in
+        bearer) bearer_set=true ;;
+        none)
+            if [[ "$gap_throws" == true ]]; then
+                fail "$gap: box sessions have no Envoy"
+                return 0
+            fi
+            ;;
+        *)
+            fail "envoy bearer-check gave no verdict: box sessions have no Envoy"
+            return 0
+            ;;
+    esac
+    case "$choice" in
+        other) fail "$choice_source is neither nats nor listener: box sessions take no inbound messages" ;;
+        listener) check_envoy_listener ;;
+        *)
+            if [[ -z "$nats_setting" ]]; then
+                fail "Envoy has no NATS server (envoy.natsUrls, ENVOY_NATS_URL): box sessions take no inbound messages"
+                return 0
+            fi
+            probe_nats "$first_server" "$nats_setting"
+            check_envoy_nats "$ej"
+            ;;
+    esac
+}
+'
+
 # A probe's name for a person, and the command that shows the same answer on the host.
 probe_label() {
     case "$1" in
@@ -10920,7 +11300,7 @@ while read -r m p; do
             mounted "$HOME/$p" && ! writable "$HOME/$p" && ok "ro $p" || fail "ro $p: not a read-only mount (mounts entry newer than this box: relaunch to pick it up)";;
     esac
 done < <(cat "$DOTFILES_DIR/agentbox/mounts"; [ -r "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts" ] && cat "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts")
-r="$(python3 -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"DBUS_SESSION_BUS_ADDRESS\"].split(\"=\",1)[1]); s.sendall(b\"\\0AUTH EXTERNAL 31303030\\r\\n\"); print(s.recv(64).split()[0].decode())" 2>&1)"; [ "$r" = OK ] && ok "session bus (keyring) reachable through the relay" || fail "session bus: $r"
+r="$(python3 -I -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"DBUS_SESSION_BUS_ADDRESS\"].split(\"=\",1)[1]); s.sendall(b\"\\0AUTH EXTERNAL 31303030\\r\\n\"); print(s.recv(64).split()[0].decode())" 2>&1)"; [ "$r" = OK ] && ok "session bus (keyring) reachable through the relay" || fail "session bus: $r"
 # SSH state is shared with the host, without a key-name allow-list.
 [ -d "$HOME/.ssh" ] && ok ".ssh is shared host state" || fail ".ssh is missing"
 jq -e "type == \"object\"" "$HOME/.docker/config.json" >/dev/null 2>&1 && ok "Docker config loaded without filtering host logins" || fail "Docker config is missing or invalid"
@@ -10983,7 +11363,8 @@ probe_run secrets dockerhub aws google gcloud gke
 # Envoy and Dispatch as a box session reads them: the envoy.json `envoy config-path` names (for a
 # session without a profile of its own, the neutral file of the host, agentbox/mounts), the switch
 # of each section, the listener through `envoy` itself (the URL in the file or the default, through
-# the entrypoint relay, with the bearer in the file), the NATS by name, the seed command.
+# the entrypoint relay, with the bearer in the file), the NATS by name, and the NATS credential
+# as the plugin reads it.
 if ! ej="$("$DOTFILES_DIR/scripts/envoy" config-path 2>&1)"; then
     fail "$ej: box sessions have no Dispatch or Envoy"
 elif [ ! -r "$ej" ]; then
@@ -10997,14 +11378,7 @@ else
     case "$(jq -r ".envoy.enabled" "$ej" 2>/dev/null)" in
         true)
             out="$(ENVOY_MAX_TIME=3 "$DOTFILES_DIR/scripts/envoy" ps --json 2>&1)" && ok "envoy api answers ($(jq length <<<"$out") sessions)" || fail "envoy api: $(head -1 <<<"$out")"
-            nu="$(jq -r ".envoy.natsUrls[0] // empty" "$ej" 2>/dev/null)"; hp="${nu#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"; case "$hp" in *:*) ;; *) hp="$hp:4222";; esac
-            timeout 5 python3 -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "${hp%:*}" "${hp##*:}" 2>/dev/null && ok "envoy nats reachable ($hp)" || fail "envoy nats ${nu:-unset in $ej} unreachable"
-            s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
-            case "$s" in
-                "") echo "note box: $ej names no natsSeed (envoy connects without a credential)";;
-                "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing";;
-                *) ok "natsSeed set in $ej";;
-            esac
+            check_envoy_inbound "$ej"
             ;;
         false) echo "note box: $ej turns Envoy off";;
         *) echo "note box: $ej has no envoy section with enabled true: box sessions have no Envoy";;
@@ -11139,7 +11513,7 @@ cmd_doctor() {
             # The host's durable figures of this moment, not of the launch above.
             local durable_env=()
             [[ -z "$DURABLE_DIR" ]] || durable_env=(-e "AGENTBOX_DURABLE_FS=$(durable_fs)")
-            box_out="$(docker exec --user ubuntu -w "$ws" ${durable_env[@]+"${durable_env[@]}"} "$box" bash -c "$PROBE_FUNCS$DURABLE_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
+            box_out="$(docker exec --user ubuntu -w "$ws" ${durable_env[@]+"${durable_env[@]}"} "$box" bash -c "$PROBE_FUNCS$DURABLE_CHECK$ENVOY_NATS_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
         else
             fail "host: doctor box did not reach sleep-running state"
         fi
@@ -11167,7 +11541,7 @@ cmd_doctor() {
 cmd_doctor_here() {
     [[ -n "${AGENTBOX_BOX:-}" ]] || die "doctor --here runs INSIDE a box; on the host run 'agentbox doctor'"
     local out fails name line
-    out="$(bash -c "$PROBE_FUNCS$DURABLE_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
+    out="$(bash -c "$PROBE_FUNCS$DURABLE_CHECK$ENVOY_NATS_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
     grep -vE '^@' <<<"$out"
     # Inside a box there is no host answer to compare with, so a credential the machine itself
     # may not hold is reported and never counted: `agentbox doctor` on the host is what tells a
