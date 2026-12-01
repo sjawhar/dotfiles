@@ -2635,10 +2635,11 @@ mount_args() {
 # agent-secrets-helper.service and mirror Legion's machineIdentity (packages/cipher-client/src/environment.ts).
 # A host session gets its route through agent-secrets-helper, never here. A session started
 # before this change keeps the environment it started with.
-# When a box gets the metadata relay, pass neither kubernetes nor device-login because the box's
-# Go agent-secrets (legion-envoy-v34.12.0: machineSource in packages/envoy/cmd/cipher/chain.go and
-# MachineIdentity in packages/envoy/internal/cipherclient/environment.go) refuses both by name
-# instead of finding the relay's identity as it does with no setting.
+# When a box gets the metadata relay, pass only a metadata route. With no identity setting,
+# the box's Go agent-secrets finds its machine identity through the relay. A pool route would
+# select the pool account instead. Go agent-secrets refuses kubernetes and device-login by name
+# (legion-envoy-v34.12.0: machineSource in packages/envoy/cmd/cipher/chain.go and MachineIdentity
+# in packages/envoy/internal/cipherclient/environment.go).
 # A file route can use the dotfiles and --dir binds (BOX_MOUNTS), which stay writable in
 # every mode. Device logins lock and replace their files, so only writable allow-list binds
 # qualify: rw entries in normal mode and none under --no-host-writes. Token files only need
@@ -2672,13 +2673,13 @@ box_broker_route() {
     local identity="${values[0]}" audience="${values[1]}" token_file="${values[2]}"
     local pool_audience="${values[3]}" pool_account="${values[4]}" device_file="${values[5]}"
     local route_file="" route_args=(-e "AGENT_SECRETS_MACHINE_IDENTITY=$identity")
+    [[ "$google" != true || "$identity" == metadata ]] || return 0
     case "$identity" in
         metadata)
             [[ "$google" == true && -n "$audience" ]] || return 0
             route_args+=(-e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience")
             ;;
         kubernetes)
-            [[ "$google" != true ]] || return 0
             [[ -n "$token_file" ]] || return 0
             route_file="$token_file"
             route_args+=(-e "AGENT_SECRETS_MACHINE_TOKEN_FILE=$token_file")
@@ -2690,7 +2691,6 @@ box_broker_route() {
             route_args+=(-e "AGENT_SECRETS_POOL_AUDIENCE=$pool_audience" -e "AGENT_SECRETS_POOL_ACCOUNT=$pool_account")
             ;;
         device-login)
-            [[ "$google" != true ]] || return 0
             route_file="${device_file:-$HOME/.config/legion/device-login.json}"
             [[ -z "$device_file" ]] || route_args+=(-e "AGENT_SECRETS_DEVICE_LOGIN_FILE=$device_file")
             ;;

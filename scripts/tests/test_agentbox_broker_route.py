@@ -150,7 +150,7 @@ class AgentboxBrokerRoute(unittest.TestCase):
                 config = [*pool, f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"']
                 self.launch.write_config("\n".join(config) + "\n")
                 expected = [*pool, f"AGENT_SECRETS_MACHINE_TOKEN_FILE={token_file}"] if bound else []
-                self.assertCountEqual(self.launch.route(), expected)
+                self.assertCountEqual(self.launch.route(google=False), expected)
 
     def test_box_route_case_6_refused_kinds_on_a_google_host_give_no_route(self) -> None:
         (self.launch.legion / "device-login.json").touch()
@@ -159,6 +159,13 @@ class AgentboxBrokerRoute(unittest.TestCase):
         for identity, extra in (
             ("device-login", ""),
             ("kubernetes", f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'),
+            (
+                "pool",
+                "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-pool\n"
+                + "AGENT_SECRETS_POOL_AUDIENCE=pool-audience\n"
+                + "AGENT_SECRETS_POOL_ACCOUNT=pool-account\n"
+                + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n',
+            ),
         ):
             with self.subTest(identity=identity):
                 self.launch.write_config(f"AGENT_SECRETS_MACHINE_IDENTITY={identity}\n" + extra)
