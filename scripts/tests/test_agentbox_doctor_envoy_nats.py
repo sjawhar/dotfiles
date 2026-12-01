@@ -591,6 +591,16 @@ def test_refuses_unrecognized_envoy_key_before_checking_inbound(tmp_path: Path) 
     assert out == f"FAIL {file}: unrecognized envoy key(s): envoy.extra: box sessions have no Envoy\n"
 
 
+def test_a_refused_file_is_named_before_ENVOY_URL_and_the_listener_address(tmp_path: Path) -> None:
+    # envoySettings refuses the whole file (config.kind "failed") before it reads ENVOY_URL or a
+    # listener's address, so the doctor names the file's problem, not the later ones.
+    file = tmp_path / "envoy.json"
+    expected = f"FAIL {file}: unrecognized envoy key(s): envoy.extra: box sessions have no Envoy\n"
+    envoy = {"inbound": "listener", "url": "http://hub.example:9020", "extra": 1}
+    assert run_check(file, envoy, **METADATA_ROUTE) == expected
+    assert run_check(file, envoy, ENVOY_URL="http://127.0.0.256:9020", **METADATA_ROUTE) == expected
+
+
 def test_refuses_invalid_ENVOY_URL_for_listener_and_nats(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
     with nats_server() as server:
