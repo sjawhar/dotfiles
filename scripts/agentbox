@@ -2648,7 +2648,7 @@ box_broker_route() {
         LC_ALL=C.UTF-8 bash -c '
         . "$1" >/dev/null 2>&1 || exit 0
         shift
-        # Match JavaScript trim(); keep this set in sync with check_envoy_nats.
+        # Match JavaScript trim(); keep this set in sync with check_envoy_inbound.
         printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
         for name; do
             value=${!name-}
@@ -10903,16 +10903,11 @@ check_durable() {
 }
 '
 
-# The box-side Envoy check follows envoySettings, listenerInbound and natsCredential
-# (packages/envoy-client/src/envoy-settings.ts in cybermonklabs/legion). Check the broker
-# route settings, not a token trade, as brokerRouteConfigured and machineIdentity do in
-# broker-credential.ts and cipher-client. Everything expands inside the box.
+# check_envoy_inbound follows the plugin order in packages/envoy-client/src/envoy-settings.ts
+# (cybermonklabs/legion). It checks broker route settings, not a token trade, as
+# brokerRouteConfigured and machineIdentity do. Everything expands inside the box.
 # shellcheck disable=SC2016
 ENVOY_NATS_CHECK='
-# Match the plugin trim() in any box locale, including non-breaking spaces and BOM.
-# Keep this set in sync with the env.local reader in box_broker_route.
-LC_ALL=C.UTF-8
-printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
 
 # Set choice and choice_source in the caller. Only jq sees the raw file value.
@@ -10973,101 +10968,9 @@ has_bearer() {
         jq -e ".envoy | has(\"token\")" "$1" >/dev/null 2>&1
 }
 
-# Read the URL in Python so only the host, never userinfo, reaches the shell.
-listener_host() {
-    python3 - "$1" 2>/dev/null <<"PY"
-import json
-import os
-import re
-import sys
-import unicodedata
-from ipaddress import IPv4Address, IPv6Address
-from urllib.parse import unquote
-
-
-def ipv4_number(part):
-    if part.startswith("0x"):
-        digits, base, pattern = part[2:], 16, r"[0-9a-f]*"
-    elif part.startswith("0"):
-        digits, base, pattern = part[1:], 8, r"[0-7]*"
-    else:
-        digits, base, pattern = part, 10, r"[0-9]+"
-    return int(digits or "0", base) if re.fullmatch(pattern, digits) else None
-
-
-def domain_or_ipv4(host):
-    host = unicodedata.normalize("NFKC", unquote(host, errors="strict")).lower().replace("\u3002", ".")
-    if not host or re.search(r"[\x00-\x20\x7f#%/:<>?@\[\]\\^|]", host):
-        raise ValueError
-    parts = host.removesuffix(".").split(".")
-    last = ipv4_number(parts[-1])
-    # A decimal-looking last part forces IPv4 even if it is malformed octal.
-    if last is None and not re.fullmatch(r"[0-9]+", parts[-1]):
-        return host
-    if len(parts) > 4 or last is None or last >= 256 ** (5 - len(parts)):
-        raise ValueError
-    leading = [ipv4_number(part) for part in parts[:-1]]
-    if any(part is None or part > 255 for part in leading):
-        raise ValueError
-    address = sum(part << (8 * (3 - i)) for i, part in enumerate(leading)) + last
-    return str(IPv4Address(address))
-
-
-def http_host(url):
-    url = url.strip("".join(map(chr, range(33)))).translate({9: None, 10: None, 13: None})
-    scheme, _, rest = url.partition(":")
-    if scheme.lower() != "http":
-        return ""
-    # The WHATWG parser treats backslashes as slashes for HTTP URLs.
-    rest = rest.replace("\\", "/")
-    authority = re.split(r"[/#?]", rest.lstrip("/"), maxsplit=1)[0].rsplit("@", 1)[-1]
-    if authority.startswith("["):
-        literal, bracket, port = authority[1:].partition("]")
-        if not bracket or "%" in literal or (port and not port.startswith(":")):
-            raise ValueError
-        host = f"[{IPv6Address(literal).compressed}]"
-        port = port.removeprefix(":")
-    else:
-        name, _, port = authority.partition(":")
-        host = domain_or_ipv4(name)
-    if port and (not re.fullmatch(r"[0-9]+", port) or int(port.lstrip("0") or "0") > 65535):
-        raise ValueError
-    return host
-
-
-url = os.environ.get("ENVOY_URL")
-if not url:
-    with open(sys.argv[1], encoding="utf-8") as config:
-        url = json.load(config)["envoy"].get("url")
-    if url is None:
-        url = "http://127.0.0.1:9020"
-
-try:
-    host = http_host(url)
-except (AttributeError, ValueError):
-    sys.exit(0)
-if host and not re.fullmatch(r"localhost|127(?:\.[0-9]{1,3}){3}|\[::1\]", host):
-    print(host)
-PY
-}
-
-listener_nats_conflict() {
-    local ej="$1" source="$2" nats_urls="${ENVOY_NATS_URL:-}" nats_setting
-    # There is a nonblank trimmed entry if deleting the commas leaves a nonblank string.
-    if ! blank "${nats_urls//,/}"; then
-        nats_setting=ENVOY_NATS_URL
-    elif jq -e ".envoy.natsUrls | type == \"array\" and length > 0" "$ej" >/dev/null 2>&1; then
-        nats_setting="envoy.natsUrls in $ej"
-    else
-        return 0
-    fi
-    printf "%s is listener, and %s names NATS servers: set one of the two" "$source" "$nats_setting"
-}
-
-# Use the choice, bearer and route already read by check_envoy_inbound.
+# Use the conflict, choice, bearer and route already read by check_envoy_inbound.
 check_envoy_listener() {
-    local ej="$1" conflict bearer
-    conflict="$(listener_nats_conflict "$ej" "$choice_source")"
+    local bearer
     if [[ -n "$conflict" ]]; then
         fail "$conflict: box sessions take no inbound messages"
     elif [[ "$bearer_set" == true ]]; then
@@ -11080,18 +10983,18 @@ check_envoy_listener() {
     fi
 }
 
-check_nats_servers() {
+compare_nats_servers() {
     local ej="$1" remedy="$2" mismatch
-    if python3 - "$ej" "$whitespace" 2>/dev/null <<"PY"
+    (( ${#named[@]} )) || return 0
+    if python3 - "${#named[@]}" 3< <(printf "%s\n" "${named[@]}" "${file_servers[@]}") 2>/dev/null <<"PY"
 import json
 import os
 import re
 import sys
 
-path, whitespace = sys.argv[1:]
-named = [url for part in os.environ.get("ENVOY_NATS_URL", "").split(",") if (url := part.strip(whitespace))]
-if not named:
-    sys.exit(0)
+with os.fdopen(3, encoding="utf-8") as entries:
+    servers = [json.loads(entry) for entry in entries]
+named_count = int(sys.argv[1])
 
 # Mirror natsServerKey, including its fallback for a URL that does not match.
 pattern = re.compile(
@@ -11108,9 +11011,8 @@ def server_key(url):
     rest = rest.rstrip("/")
     return f"{scheme.lower()}://{userinfo}{host.lower()}:{port}{rest}"
 
-with open(path, encoding="utf-8") as config:
-    configured = json.load(config)["envoy"].get("natsUrls", [])
-sys.exit({server_key(url) for url in named} != {server_key(url.strip(whitespace)) for url in configured})
+sys.exit({server_key(url) for url in servers[:named_count]} !=
+         {server_key(url) for url in servers[named_count:]})
 PY
     then
         return 0
@@ -11121,7 +11023,7 @@ PY
 }
 
 check_envoy_nats() {
-    local ej="$1" choice choice_source seed_source="" seed s n kind gap gap_throws
+    local ej="$1" choice choice_source seed_source="" seed s n
     read_choice NATS_AUTH natsAuth broker none "$ej"
     local auth="$choice" auth_source="$choice_source"
     if [[ "$auth" == other ]]; then
@@ -11157,7 +11059,7 @@ check_envoy_nats() {
         fi
         seed_source=NATS_NKEY_SEED
     elif jq -e ".envoy | has(\"natsSeed\")" "$ej" >/dev/null 2>&1; then
-        check_nats_servers "$ej" NATS_NKEY_SEED_FILE || return 0
+        compare_nats_servers "$ej" NATS_NKEY_SEED_FILE || return 0
         seed_source="envoy.natsSeed in $ej"
     fi
 
@@ -11183,51 +11085,104 @@ check_envoy_nats() {
         return 0
     fi
 
-    broker_route_gap
+    # A bearer bypasses the route for the listener, but not for a NATS broker token.
+    if [[ "$bearer_set" == true ]]; then
+        broker_route_gap
+    fi
     if [[ -n "$gap" ]]; then
         fail "$auth_source is broker, but $gap: box sessions take no inbound messages"
     else
         if [[ "$auth_source" != NATS_AUTH ]]; then
-            check_nats_servers "$ej" NATS_AUTH=broker || return 0
+            compare_nats_servers "$ej" NATS_AUTH=broker || return 0
         fi
         ok "box sessions present their broker token to the Envoy hub ($auth_source is broker; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
     fi
 }
 
-check_envoy_nats_server() {
-    local ej="$1" urls="${ENVOY_NATS_URL:-}" server hp
-    # Split on commas only: newlines are whitespace at the edges of each entry.
-    while :; do
-        server="${urls%%,*}"
-        server="${server#"${server%%[!"$whitespace"]*}"}"
-        server="${server%"${server##*[!"$whitespace"]}"}"
-        [[ -n "$server" || "$urls" != *,* ]] && break
-        urls="${urls#*,}"
-    done
-    if [[ -z "$server" ]]; then
-        server="$(jq -r ".envoy.natsUrls[0] // empty" "$ej" 2>/dev/null)"
-    fi
-    if [[ -z "$server" ]]; then
-        fail "envoy nats unset in $ej unreachable"
-        return 1
-    fi
-    hp="${server#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"
-    case "$hp" in *:*) ;; *) hp="$hp:4222";; esac
-    if timeout 5 python3 -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "${hp%:*}" "${hp##*:}" 2>/dev/null; then
+probe_nats() {
+    local server="$1" setting="$2" hp host
+    # Drop everything through the last @ before cutting the path: userinfo can contain /.
+    hp="$(jq -r "
+        sub(\"^[^:]*://\"; \"\") | split(\"@\")[-1]
+        | split(\"/\")[0] | split(\"?\")[0] | split(\"#\")[0]
+        | gsub(\"[[:cntrl:]]\"; \"\ufffd\")
+    " <<<"$server")"
+    case "$hp" in
+        \[*\]) hp="$hp:4222" ;;
+        *:*) ;;
+        *) hp="$hp:4222" ;;
+    esac
+    host="${hp%:*}"; host="${host#[}"; host="${host%]}"
+    if timeout 5 python3 -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "$host" "${hp##*:}" 2>/dev/null; then
         ok "envoy nats reachable ($hp)"
     else
-        fail "envoy nats $server unreachable"
+        fail "envoy nats $hp (the first server of $setting) unreachable"
     fi
     return 0
 }
 
 check_envoy_inbound() {
-    local ej="$1" choice choice_source host conflict plain_http bearer_set=false kind gap gap_throws
+    local ej="$1" choice choice_source conflict="" plain_http bearer_set=false kind gap gap_throws
+    # Bash can then trim the same characters as JavaScript in any caller locale.
+    # Keep this set in sync with the env.local reader in box_broker_route.
+    local LC_ALL=C.UTF-8 whitespace
+    printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+    local error requests parsed="" protocol=http host=127.0.0.1 newline
+    printf -v newline "\n"
+    if ! error="$("$DOTFILES_DIR/scripts/envoy" config-check "$ej" 2>&1)"; then
+        error="${error%%"$newline"*}"
+        fail "${error#envoy: }: box sessions have no Envoy"
+        return 0
+    fi
+    requests="$(jq -c "
+        (env.ENVOY_URL | if . == \"\" then null else . end) as \$named
+        | if \$named == null and .envoy.url == null then []
+          else [{value: \$named, trim: false}, {value: .envoy.url, trim: true}] end
+    " "$ej")"
+    if [[ "$requests" != "[]" ]]; then
+        if ! parsed="$("$DOTFILES_DIR/scripts/http-url" <<<"$requests" 2>&1)"; then
+            fail "${parsed%%"$newline"*}: box sessions have no Envoy"
+            return 0
+        fi
+        if [[ -n "${ENVOY_URL:-}" ]] && jq -e ".[0] == null" <<<"$parsed" >/dev/null; then
+            fail "ENVOY_URL must be an http or https URL: box sessions have no Envoy"
+            return 0
+        fi
+    fi
+
     read_choice ENVOY_INBOUND inbound nats listener "$ej"
+    local -a nats_entries=() named=() file_servers=() servers=()
+    local named_count nats_setting=""
+    # Count the named entries first. JSON strings preserve even NULs inside a file entry.
+    mapfile -d "" -t nats_entries < <(jq -j --arg whitespace "$whitespace" "
+        def trim: gsub(\"^[\" + \$whitespace + \"]+|[\" + \$whitespace + \"]+\$\"; \"\");
+        [(env.ENVOY_NATS_URL // \"\") | split(\",\")[] | trim | select(length > 0)] as \$named
+        | (\$named | length | tostring), \"\u0000\",
+          ((\$named[], (.envoy.natsUrls[]? | trim)) | @json, \"\u0000\")
+    " "$ej")
+    named_count="${nats_entries[0]:-0}"
+    named=("${nats_entries[@]:1:named_count}")
+    file_servers=("${nats_entries[@]:1+named_count}")
+    if (( ${#named[@]} )); then
+        nats_setting=ENVOY_NATS_URL
+        servers=("${named[@]}")
+    elif (( ${#file_servers[@]} )); then
+        nats_setting="envoy.natsUrls in $ej"
+        servers=("${file_servers[@]}")
+    fi
+
     if [[ "$choice" == listener ]]; then
-        host="$(listener_host "$ej")"
-        if [[ -n "$host" ]]; then
-            conflict="$(listener_nats_conflict "$ej" "$choice_source")"
+        if [[ -n "$nats_setting" ]]; then
+            conflict="$choice_source is listener, and $nats_setting names NATS servers: set one of the two"
+        fi
+        if [[ -n "$parsed" ]]; then
+            local -a listener=()
+            mapfile -t listener < <(jq -r ".[0] // .[1] | .protocol, .hostname" <<<"$parsed")
+            protocol="${listener[0]}" host="${listener[1]}"
+        fi
+        # Bun canonicalizes the hostname, including IPv4 shorthand and case.
+        if [[ "$protocol" == http && ! "$host" =~ ^(localhost|127(\.[0-9]{1,3}){3}|\[::1\])$ ]]; then
             printf -v plain_http "the listener\047s address is plain http to %s, which is not this machine, so the session\047s token would cross the network unencrypted; use an https address" "$host"
             if [[ -n "$conflict" ]]; then
                 fail "$conflict. And $plain_http: box sessions have no Envoy"
@@ -11248,8 +11203,15 @@ check_envoy_inbound() {
     fi
     case "$choice" in
         other) fail "$choice_source is neither nats nor listener: box sessions take no inbound messages" ;;
-        listener) check_envoy_listener "$ej" ;;
-        *) if check_envoy_nats_server "$ej"; then check_envoy_nats "$ej"; fi ;;
+        listener) check_envoy_listener ;;
+        *)
+            if [[ -z "$nats_setting" ]]; then
+                fail "Envoy has no NATS server (envoy.natsUrls, ENVOY_NATS_URL): box sessions take no inbound messages"
+                return 0
+            fi
+            probe_nats "${servers[0]}" "$nats_setting"
+            check_envoy_nats "$ej"
+            ;;
     esac
 }
 '
