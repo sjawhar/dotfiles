@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -19,9 +20,10 @@ METADATA_ROUTE = {
     "AGENT_SECRETS_MACHINE_IDENTITY": "metadata",
     "AGENT_SECRETS_MACHINE_AUDIENCE": "agent-secrets-vm",
 }
+FILE_BROKER_AUTH: dict[str, object] = {"natsAuth": "broker", "natsUrls": ["nats://host:4222/"]}
 
 
-def run_check(file: Path, envoy: dict[str, str], **route: str) -> str:
+def run_check(file: Path, envoy: Mapping[str, object], **route: str) -> str:
     _ = file.write_text(json.dumps({"envoy": envoy}), encoding="utf-8")
     env = {"HOME": str(file.parent), "PATH": "/usr/bin:/bin", "DOTFILES_DIR": str(DOTFILES), **route}
     script = (
@@ -121,6 +123,108 @@ def test_an_invalid_NATS_AUTH_is_not_printed(tmp_path: Path) -> None:
     out = run_check(tmp_path / "envoy.json", {"natsAuth": "broker"}, NATS_AUTH="invalid-auth-marker", **METADATA_ROUTE)
     assert "FAIL NATS_AUTH is neither broker nor none" in out
     assert "invalid-auth-marker" not in out
+
+
+def test_env_seed_with_none_or_unset_auth_does_not_print_seed(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    for envoy in ({"natsAuth": "none"}, {}):
+        assert run_check(file, envoy, NATS_NKEY_SEED="test-seed-marker") == "ok   nkey seed set by NATS_NKEY_SEED\n"
+
+
+def test_env_seed_file_does_not_print_path_or_seed(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    seed_file = tmp_path / "private-seed-path"
+    _ = seed_file.write_text(" \ufefftest-seed-marker\u00a0\n", encoding="utf-8")
+    out = run_check(file, {"natsAuth": "none"}, NATS_NKEY_SEED_FILE=str(seed_file))
+    assert out == "ok   nkey seed set by the file NATS_NKEY_SEED_FILE names\n"
+
+
+def test_empty_env_seed_file_setting_fails_without_falling_back(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    assert run_check(file, {}, NATS_NKEY_SEED_FILE="") == (
+        "FAIL NATS_NKEY_SEED_FILE is set but empty: box sessions take no inbound messages\n"
+    )
+
+
+def test_missing_or_directory_env_seed_file_does_not_print_path(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    for seed_file in (tmp_path / "missing-seed-path", tmp_path):
+        assert run_check(file, {}, NATS_NKEY_SEED_FILE=str(seed_file)) == (
+            "FAIL NATS_NKEY_SEED_FILE names a file that could not be read: box sessions take no inbound messages\n"
+        )
+
+
+def test_empty_or_blank_env_seed_file_does_not_print_path(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    seed_file = tmp_path / "private-seed-path"
+    for value in ("", " \t\n\u00a0\ufeff"):
+        _ = seed_file.write_text(value, encoding="utf-8")
+        assert run_check(file, {}, NATS_NKEY_SEED_FILE=str(seed_file)) == (
+            "FAIL NATS_NKEY_SEED_FILE names a file that is empty: box sessions take no inbound messages\n"
+        )
+
+
+def test_env_seed_file_rejects_internal_whitespace_or_control_without_printing_it(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    seed_file = tmp_path / "private-seed-path"
+    for separator in (" ", "\u00a0", "\x00", "\x7f"):
+        _ = seed_file.write_text(f"test{separator}seed\n", encoding="utf-8")
+        assert run_check(file, {}, NATS_NKEY_SEED_FILE=str(seed_file)) == (
+            "FAIL NATS_NKEY_SEED_FILE names a file that holds whitespace or a control character: "
+            "box sessions take no inbound messages\n"
+        )
+
+
+def test_blank_env_seed_fails_with_none_or_unset_auth(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    for envoy in ({"natsAuth": "none"}, {}):
+        assert run_check(file, envoy, NATS_NKEY_SEED=" \t") == (
+            "FAIL NATS_NKEY_SEED is set but empty: box sessions take no inbound messages\n"
+        )
+
+
+def test_empty_env_seed_file_takes_precedence_over_env_seed(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    seed_file = tmp_path / "private-seed-path"
+    _ = seed_file.write_text("", encoding="utf-8")
+    assert run_check(file, {}, NATS_NKEY_SEED_FILE=str(seed_file), NATS_NKEY_SEED="test-seed-marker") == (
+        "FAIL NATS_NKEY_SEED_FILE names a file that is empty: box sessions take no inbound messages\n"
+    )
+
+
+def test_file_broker_auth_rejects_different_environment_servers(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    assert run_check(file, FILE_BROKER_AUTH, ENVOY_NATS_URL="nats://other", **METADATA_ROUTE) == (
+        f"FAIL ENVOY_NATS_URL names other servers than {file}'s envoy.natsUrls; "
+        "set NATS_AUTH=broker for them: box sessions take no inbound messages\n"
+    )
+
+
+def test_file_broker_auth_accepts_equivalent_environment_servers(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, FILE_BROKER_AUTH, ENVOY_NATS_URL=" ,\ufeffNATS://HOST\u00a0, nats://host:4222,,", **METADATA_ROUTE)
+    assert out == (
+        "ok   box sessions present their broker token to the Envoy hub "
+        f"(envoy.natsAuth in {file} is broker; AGENT_SECRETS_MACHINE_IDENTITY=metadata)\n"
+    )
+
+
+def test_env_broker_auth_accepts_different_environment_servers(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    out = run_check(file, FILE_BROKER_AUTH, NATS_AUTH="broker", ENVOY_NATS_URL="nats://other", **METADATA_ROUTE)
+    assert out == (
+        "ok   box sessions present their broker token to the Envoy hub "
+        "(NATS_AUTH is broker; AGENT_SECRETS_MACHINE_IDENTITY=metadata)\n"
+    )
+
+
+def test_file_seed_with_none_auth_rejects_different_environment_servers(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    for seed in ("", "test-seed-marker"):
+        assert run_check(file, {"natsAuth": "none", "natsSeed": seed}, ENVOY_NATS_URL="nats://other") == (
+            f"FAIL ENVOY_NATS_URL names other servers than {file}'s envoy.natsUrls; "
+            "set NATS_NKEY_SEED_FILE for them: box sessions take no inbound messages\n"
+        )
 
 
 # The plugin's natsCredential takes a seed from NATS_NKEY_SEED_FILE or NATS_NKEY_SEED before the

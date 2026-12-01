@@ -10952,13 +10952,60 @@ check_durable() {
 
 # The box side of the Envoy NATS credential check, as natsCredential and brokerRouteConfigured
 # read it in cybermonklabs/legion packages/envoy-client/src/{envoy-settings,broker-credential}.ts,
-# with machineIdentity in packages/cipher-client/src/environment.ts. Check the route settings,
-# not a token trade. The single quotes are the point: everything expands inside the box.
+# with machineIdentity in packages/cipher-client/src/environment.ts. Check seed sources
+# and server overrides in plugin order. Check the route settings, not a token trade.
+# The single quotes are the point: everything expands inside the box.
 # shellcheck disable=SC2016
 ENVOY_NATS_CHECK='
 check_envoy_nats() {
-    local ej="$1" auth auth_source s n kind gap="" var
+    local ej="$1" auth auth_source seed_source="" seed s n kind gap="" var
     local route_vars=()
+
+    # Match the plugin trim() in any box locale, including non-breaking spaces and BOM.
+    # Keep this set in sync with the env.local reader in box_broker_route.
+    local LC_ALL=C.UTF-8 whitespace
+    printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+    blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
+
+    check_nats_servers() {
+        local remedy="$1"
+        if python3 - "$ej" "$whitespace" 2>/dev/null <<"PY"
+import json
+import os
+import re
+import sys
+
+path, whitespace = sys.argv[1:]
+named = [url for part in os.environ.get("ENVOY_NATS_URL", "").split(",") if (url := part.strip(whitespace))]
+if not named:
+    sys.exit(0)
+
+# Mirror natsServerKey, including its fallback for a URL that does not match.
+pattern = re.compile(
+    r"([a-z][a-z0-9+.-]*)://([^@/]*@)?(\[[^\]]*\]|[^:/]*)(?::(\d+))?(/[^\r\n\u2028\u2029]*)?",
+    re.IGNORECASE | re.ASCII,
+)
+
+def server_key(url):
+    match = pattern.fullmatch(url)
+    if not match:
+        return url
+    scheme, userinfo, host, port, rest = match.groups("")
+    port = port or "4222"
+    rest = rest.rstrip("/")
+    return f"{scheme.lower()}://{userinfo}{host.lower()}:{port}{rest}"
+
+with open(path, encoding="utf-8") as config:
+    configured = json.load(config)["envoy"].get("natsUrls", [])
+sys.exit({server_key(url) for url in named} != {server_key(url.strip(whitespace)) for url in configured})
+PY
+        then
+            return 0
+        fi
+        fail "ENVOY_NATS_URL names other servers than $ej'"'"'s envoy.natsUrls; set $remedy for them: box sessions take no inbound messages"
+        return 1
+    }
+
     if [[ -n "${NATS_AUTH:-}" ]]; then
         auth_source=NATS_AUTH
         case "$NATS_AUTH" in broker|none) auth="$NATS_AUTH" ;; *) auth=other ;; esac
@@ -10975,28 +11022,60 @@ check_envoy_nats() {
         return 0
     fi
 
-    s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
-    if [[ -n "$s" && "$auth" == broker ]]; then
-        fail "$auth_source is broker, and envoy.natsSeed in $ej names an nkey seed: set one of the two (box sessions take no inbound messages)"
-        return 0
+    if [[ "${NATS_NKEY_SEED_FILE+set}" ]]; then
+        if [[ -z "$NATS_NKEY_SEED_FILE" ]]; then
+            fail "NATS_NKEY_SEED_FILE is set but empty: box sessions take no inbound messages"
+            return 0
+        fi
+        # Bash cannot store NUL. Replace it with another control byte so we still reject it.
+        if [[ ! -f "$NATS_NKEY_SEED_FILE" ]] || ! seed="$(tr "\\000" "\\001" 2>/dev/null <"$NATS_NKEY_SEED_FILE")"; then
+            fail "NATS_NKEY_SEED_FILE names a file that could not be read: box sessions take no inbound messages"
+            return 0
+        fi
+        if blank "$seed"; then
+            fail "NATS_NKEY_SEED_FILE names a file that is empty: box sessions take no inbound messages"
+            return 0
+        fi
+        seed="${seed#"${seed%%[!"$whitespace"]*}"}"
+        seed="${seed%"${seed##*[!"$whitespace"]}"}"
+        if [[ "$seed" == *["$whitespace"]* || "$seed" == *[[:cntrl:]]* ]]; then
+            fail "NATS_NKEY_SEED_FILE names a file that holds whitespace or a control character: box sessions take no inbound messages"
+            return 0
+        fi
+        seed_source="the file NATS_NKEY_SEED_FILE names"
+    elif [[ "${NATS_NKEY_SEED+set}" ]]; then
+        if blank "$NATS_NKEY_SEED"; then
+            fail "NATS_NKEY_SEED is set but empty: box sessions take no inbound messages"
+            return 0
+        fi
+        seed_source=NATS_NKEY_SEED
+    elif jq -e ".envoy | has(\"natsSeed\")" "$ej" >/dev/null 2>&1; then
+        check_nats_servers NATS_NKEY_SEED_FILE || return 0
+        seed_source="envoy.natsSeed in $ej"
     fi
-    case "$s" in
-        "") ;;
-        "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing"
-              return 0 ;;
-        *) ok "natsSeed set in $ej"
-           return 0 ;;
-    esac
+
+    if [[ -n "$seed_source" ]]; then
+        if [[ "$auth" == broker ]]; then
+            fail "$auth_source is broker, and $seed_source names an nkey seed: set one of the two (box sessions take no inbound messages)"
+            return 0
+        elif [[ "$seed_source" != "envoy.natsSeed in $ej" ]]; then
+            ok "nkey seed set by $seed_source"
+            return 0
+        fi
+        s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
+        case "$s" in
+            "") ;;
+            "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing"
+                  return 0 ;;
+            *) ok "natsSeed set in $ej"
+               return 0 ;;
+        esac
+    fi
     if [[ "$auth" != broker ]]; then
         echo "note box: $ej names no natsSeed (envoy connects without a credential)"
         return 0
     fi
 
-    # Match the plugin trim() in any box locale, including non-breaking spaces and BOM.
-    # Keep this set in sync with the env.local reader in box_broker_route.
-    local LC_ALL=C.UTF-8 whitespace
-    printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-    blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
     if blank "${AGENT_SECRETS_URL:-}"; then
         gap="AGENT_SECRETS_URL names no secrets broker to trade it at"
     else
@@ -11026,6 +11105,9 @@ check_envoy_nats() {
     if [[ -n "$gap" ]]; then
         fail "$auth_source is broker, but $gap: box sessions take no inbound messages"
     else
+        if [[ "$auth_source" != NATS_AUTH ]]; then
+            check_nats_servers NATS_AUTH=broker || return 0
+        fi
         ok "box sessions present their broker token to the Envoy hub ($auth_source is broker; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
     fi
 }
