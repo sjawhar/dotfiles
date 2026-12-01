@@ -11074,10 +11074,13 @@ check_envoy_nats() {
             fail "${error#envoy: }: box sessions take no inbound messages"
             return 0
         fi
-        if [[ "$helper_output" != seed && "$helper_output" != empty ]]; then
-            fail "envoy seed-check gave no verdict: box sessions take no inbound messages"
-            return 0
-        fi
+        case "$helper_output" in
+            literal|command|empty) ;;
+            *)
+                fail "envoy seed-check gave no verdict: box sessions take no inbound messages"
+                return 0
+                ;;
+        esac
         seed_source="envoy.natsSeed in $ej"
     fi
 
@@ -11088,12 +11091,11 @@ check_envoy_nats() {
         elif [[ "$seed_source" != "envoy.natsSeed in $ej" ]]; then
             ok "nkey seed set by $seed_source"
             return 0
-        elif [[ "$helper_output" == seed ]]; then
-            if jq -e ".envoy.natsSeed | startswith(\"!\")" "$ej" >/dev/null 2>&1; then
-                ok "natsSeed command prints a seed"
-            else
-                ok "natsSeed set in $ej"
-            fi
+        elif [[ "$helper_output" == command ]]; then
+            ok "natsSeed command prints a seed"
+            return 0
+        elif [[ "$helper_output" == literal ]]; then
+            ok "natsSeed set in $ej"
             return 0
         fi
     fi

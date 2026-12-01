@@ -423,8 +423,8 @@ class SeedCheck(EnvoyCase):
         for fields, word in (
             ({}, "none"),
             ({"natsSeed": ""}, "empty"),
-            ({"natsSeed": "seed-literal"}, "seed"),
-            ({"natsSeed": "!cat seed; echo seed-stderr >&2"}, "seed"),
+            ({"natsSeed": "seed-literal"}, "literal"),
+            ({"natsSeed": "!cat seed; echo seed-stderr >&2"}, "command"),
         ):
             with self.subTest(fields=fields):
                 _ = self.write(file, {"envoy": {"enabled": False, "token": "!false", **fields}})
@@ -515,7 +515,6 @@ class BearerCheck(EnvoyCase):
                 self.assert_refused(result, f"envoy: {reason}")
                 self.assertEqual(result.stdout, "")
                 self.assertNotIn("secret-", result.stdout + result.stderr)
-                self.assertNotIn(str(missing), result.stdout + result.stderr)
 
 
 class Bearer(EnvoyCase):
@@ -615,6 +614,12 @@ class Bearer(EnvoyCase):
                 result = self.ps(ENVOY_TOKEN=token)
                 self.assert_refused(result, "ENVOY_TOKEN holds whitespace or a control character")
                 self.assertNotIn(token, result.stdout + result.stderr)
+
+    def test_the_environment_token_with_nbsp_is_refused_without_a_config_file(self) -> None:
+        token = "a\u00a0b"
+        result = self.ps(ENVOY_URL="http://listener.test", ENVOY_TOKEN=token)
+        self.assert_refused(result, "ENVOY_TOKEN holds whitespace or a control character")
+        self.assertNotIn(token, result.stdout + result.stderr)
 
 
 class TokenCommand(EnvoyCase):

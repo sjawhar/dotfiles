@@ -21,8 +21,8 @@ http://localhost:8766). scripts/http-url reads URLs with Bun's own `new URL` and
 configured URL or DISPATCH_URL if bun is not on PATH, naming bun. The token is
 DISPATCH_TOKEN_FILE's trimmed contents, else DISPATCH_TOKEN, else dispatch.token, which goes
 only to the server written beside it: with DISPATCH_URL naming another origin, the script
-refuses. A dispatch.token starting with `!` is a command, run under /bin/sh -c for at most
-10 s, whose trimmed stdout is the token; neither of its streams is printed.
+refuses. A dispatch.token starting with `!` runs under /bin/sh -c in the configuration file's
+directory, for at most 10 s. Its trimmed stdout is the token; neither stream is printed.
 """
 from __future__ import annotations
 

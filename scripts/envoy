@@ -29,7 +29,7 @@
 #   envoy config-path — print the envoy.json envoy reads (below)
 #   envoy config-check FILE — check the schema of an envoy.json (missing is OK)
 #   envoy bearer-check FILE — print bearer or none for an envoy.json without sending a request
-#   envoy seed-check FILE — print none, empty or seed for envoy.natsSeed without sending a request
+#   envoy seed-check FILE — print none, empty, literal or command for envoy.natsSeed without sending a request
 #
 # `envoy send` identifies the sender. From an interactive shell the message is
 # stamped source=human. Inside an agent harness (the bash tool of an OMP or
@@ -156,7 +156,6 @@ envoy_config_path() {
 # output "invalid".
 # $urls comes from --slurpfile, so $urls[0] holds http-url's result for each
 # URL key, keyed by section.key.
-# Each natsUrls entry must contain a character that JavaScript trim() does not remove.
 # shellcheck disable=SC2016  # jq's own $variables
 ENVOY_FILE_JQ='
 def fits($kind; $url):
@@ -164,7 +163,7 @@ def fits($kind; $url):
   elif $kind == "string" then type == "string"
   elif $kind == "nonblank_strings" then
     type == "array" and all(.[]; type == "string" and
-      test("[^\u0009-\u000d \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"))
+      test("[^" + $whitespace + "]"))
   else $url != null end;
 def says($kind):
   {boolean: "expected a boolean", string: "expected a string",
@@ -200,7 +199,10 @@ if length != 1 then "invalid" else .[0]
     end
 end'
 
-# Build these sets once per resolution. Only the character operations use C.UTF-8.
+# Build the sets on first use. Only the character operations use C.UTF-8.
+js_whitespace=""
+controls=""
+
 init_js_characters() {
     local LC_ALL=C.UTF-8 escapes
     printf -v js_whitespace '%b' \
@@ -211,6 +213,7 @@ init_js_characters() {
 }
 
 trim_js_whitespace() {
+    [[ -n "$js_whitespace" ]] || init_js_characters
     local LC_ALL=C.UTF-8
     local -n text="$1"
     text="${text#"${text%%[!"$js_whitespace"]*}"}"
@@ -219,16 +222,15 @@ trim_js_whitespace() {
 
 # NUL is detected when reading the value, since Bash cannot store it.
 unsendable() {
+    [[ -n "$js_whitespace" ]] || init_js_characters
     local LC_ALL=C.UTF-8
     [[ "$1" == *["$js_whitespace$controls"]* ]]
 }
 
 has_nats_server() {
-    # Some comma-separated entry survives trim iff removing all commas and
-    # trimming leaves any character.
-    local entry="${1//,/}"
-    trim_js_whitespace entry
-    [[ -n "$entry" ]]
+    [[ -n "$js_whitespace" ]] || init_js_characters
+    local LC_ALL=C.UTF-8
+    [[ "$1" == *[!",$js_whitespace"]* ]]
 }
 # Run http-url beside this script (which may have been called through a symlink).
 # Capture stderr separately so a failure can report just its first line.
@@ -264,12 +266,14 @@ read_envoy_file() {
         parsed="$(parse_urls "$requests")" || exit 1
         urls="$(printf '%s' "$parsed" | jq -c '{"dispatch.serverUrl": .[0], "envoy.url": .[1], "ENVOY_URL": .[2]}')" || exit 1
     fi
+    [[ -n "$js_whitespace" ]] || init_js_characters
     {
         IFS= read -r state || true
         IFS= read -r enabled || true
         IFS= read -r kind || true
         if IFS= read -r -d '' raw_value; then value_has_nul=true; fi
-    } < <(printf '%s' "$data" | jq -j --arg key "$key" --slurpfile urls <(printf '%s' "$urls") "$ENVOY_FILE_JQ" 2>/dev/null || printf invalid)
+    } < <(printf '%s' "$data" | jq -j --arg key "$key" --arg whitespace "$js_whitespace" \
+        --slurpfile urls <(printf '%s' "$urls") "$ENVOY_FILE_JQ" 2>/dev/null || printf invalid)
     case "$state" in
         ok) ;;
         error) die "$file: $enabled" ;;
@@ -289,20 +293,9 @@ config_check() {
 # secret_file_value NAME PATH prints the trimmed contents of the file a
 # <NAME> pointer names, or refuses naming NAME, never the path or contents.
 secret_file_value() {
-    local name="$1" path="$2" value status=0
-    # cat reports read errors that Bash read cannot distinguish from EOF.
-    # The pipeline's last stage refuses NUL before command substitution can drop it.
-    {
-        value="$(cat | {
-            if IFS= read -r -d '' value; then exit 3; fi
-            printf '%s' "$value"
-        })"
-    } 2>/dev/null <"$path" || status=$?
-    case "$status" in
-        0) ;;
-        3) die "$name names a file that holds whitespace or a control character" ;;
-        *) die "$name names a file that could not be read" ;;
-    esac
+    local name="$1" path="$2" value
+    # Replace NUL with a control byte that Bash can store and unsendable rejects.
+    value="$(tr '\000' '\001' 2>/dev/null <"$path")" || die "$name names a file that could not be read"
     trim_js_whitespace value
     if unsendable "$value"; then
         die "$name names a file that holds whitespace or a control character"
@@ -361,19 +354,15 @@ seed_check() {
         echo 'Usage: envoy seed-check FILE' >&2
         return 2
     fi
-    local state enabled kind raw_value value_has_nul urls js_whitespace controls
+    local state enabled kind raw_value value_has_nul urls
     read_envoy_file "$1" "" natsSeed
-    if [ "$kind" = none ]; then
-        printf '%s\n' none
-    else
-        init_js_characters
+    if [ "$kind" != none ]; then
         resolve_file_value envoy.natsSeed "$1"
-        if [ -n "$raw_value" ]; then
-            printf '%s\n' seed
-        else
-            printf '%s\n' empty
+        if [ -z "$raw_value" ]; then
+            kind=empty
         fi
     fi
+    printf '%s\n' "$kind"
 }
 
 # The listener this shell's Envoy session uses (LISTENER_URL) and its bearer
@@ -385,14 +374,13 @@ LISTENER_TOKEN=""
 resolve_listener() {
     [ -z "$LISTENER_URL" ] || return 0
     local file="${1-}" named state enabled kind raw_value value_has_nul urls requests named_origin
-    local listener="$DEFAULT_ENVOY_URL" listener_origin js_whitespace controls
+    local listener="$DEFAULT_ENVOY_URL" listener_origin
     if [ "$#" -eq 0 ]; then
         file="$(envoy_config_path)" || exit 1
     fi
     named="${ENVOY_URL:-}"
     read_envoy_file "$file" "$named"
     [ "$enabled" != false ] || die "$file sets envoy.enabled to false: Envoy is off"
-    init_js_characters
     if [ "$enabled" != true ]; then
         # The file's values count only for an enabled section.
         kind=none
@@ -839,7 +827,7 @@ Commands:
   config-path                             print the envoy.json envoy reads
   config-check FILE                       check an envoy.json (missing is OK)
   bearer-check FILE                       print bearer or none without sending a request
-  seed-check FILE                         print none, empty or seed without sending a request
+  seed-check FILE                         print none, empty, literal or command without sending a request
   help, -h, --help                        print this usage
 
 send, notify and broadcast take the message either as --message-file <path>

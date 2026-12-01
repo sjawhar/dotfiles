@@ -349,20 +349,20 @@ def test_file_seed_command_uses_config_directory(tmp_path: Path) -> None:
         assert out == probe_pass(server) + "ok   natsSeed command prints a seed\n", out
         _ = seed_file.rename(cwd / seed_file.name)
         out = run_check(file, config, cwd=cwd)
-    probe, failure = out.splitlines()
-    assert probe == probe_pass(server).rstrip(), out
-    assert failure.startswith(f"FAIL {file}: envoy.natsSeed's command"), out
-    assert failure.endswith(": box sessions take no inbound messages"), out
-    assert seed not in out
+    assert_file_seed_failure(out, server, file, "envoy.natsSeed's command", seed)
 
 
-def assert_unusable_file_seed(tmp_path: Path, value: str, field: str, private_value: str) -> None:
+def assert_unusable_file_seed(tmp_path: Path, value: str, reason: str, private_value: str) -> None:
     file = tmp_path / "envoy.json"
     with nats_server() as server:
         out = run_check(file, {"natsAuth": "none", "natsSeed": value, "natsUrls": [server]})
+    assert_file_seed_failure(out, server, file, reason, private_value)
+
+
+def assert_file_seed_failure(out: str, server: str, file: Path, reason: str, private_value: str) -> None:
     probe, failure = out.splitlines()
     assert probe == probe_pass(server).rstrip(), out
-    assert failure.startswith(f"FAIL {file}: {field}"), out
+    assert failure.startswith(f"FAIL {file}: {reason}"), out
     assert failure.endswith(": box sessions take no inbound messages"), out
     assert private_value not in out
 
@@ -378,7 +378,7 @@ def test_file_seed_command_rejects_internal_whitespace(tmp_path: Path) -> None:
 
 def test_literal_file_seed_rejects_internal_nbsp(tmp_path: Path) -> None:
     seed = "test\u00a0seed-marker"
-    assert_unusable_file_seed(tmp_path, seed, "envoy.natsSeed ", "seed-marker")
+    assert_unusable_file_seed(tmp_path, seed, "envoy.natsSeed holds whitespace or a control character", "seed-marker")
 
 
 def test_literal_and_empty_file_seed_keep_their_diagnostics(tmp_path: Path) -> None:
