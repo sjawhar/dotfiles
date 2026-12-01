@@ -17,10 +17,12 @@ else ${XDG_CONFIG_HOME:-~/.config}/legion/envoy.json; each must be an absolute p
 variable counts as unset. A checkout's .envoy/envoy.json is not read. A file that sets
 dispatch.enabled to false, or that is not a valid envoy.json, is refused. DISPATCH_URL overrides
 the server, which is otherwise the enabled section's dispatch.serverUrl (default
-http://localhost:8766). The token is DISPATCH_TOKEN_FILE's trimmed contents, else DISPATCH_TOKEN,
-else dispatch.token, which goes only to the server written beside it: with DISPATCH_URL naming
-another origin, the script refuses. A dispatch.token starting with `!` is a command, run under
-/bin/sh -c for at most 10 s, whose trimmed stdout is the token; neither of its streams is printed.
+http://localhost:8766). scripts/http-url reads URLs with Bun's own `new URL` and refuses a
+configured URL or DISPATCH_URL if bun is not on PATH, naming bun. The token is
+DISPATCH_TOKEN_FILE's trimmed contents, else DISPATCH_TOKEN, else dispatch.token, which goes
+only to the server written beside it: with DISPATCH_URL naming another origin, the script
+refuses. A dispatch.token starting with `!` is a command, run under /bin/sh -c for at most
+10 s, whose trimmed stdout is the token; neither of its streams is printed.
 """
 from __future__ import annotations
 
@@ -167,7 +169,9 @@ def file_problem(data: Any, urls: dict[str, ParsedURL | None]) -> str | None:
 
 
 def dispatch_section(path: Path, env: dict[str, str]) -> tuple[dict[str, Any] | None, ParsedURL | None]:
-    """The file's dispatch section and parsed server URL, or (None, None) when absent."""
+    """The file's dispatch section ({} when it has none) and http-url's reading of
+    dispatch.serverUrl; (None, None) when there is no file; or ValueError naming the file
+    and what is wrong with it, never the file's text."""
     try:
         raw = path.read_text(encoding="utf-8")
     except (FileNotFoundError, NotADirectoryError):
@@ -182,10 +186,14 @@ def dispatch_section(path: Path, env: dict[str, str]) -> tuple[dict[str, Any] | 
     values: dict[str, object] = {}
     if isinstance(data, dict):
         sections = cast(dict[str, object], data)
-        for name, key in (("dispatch", "serverUrl"), ("envoy", "url")):
+        for name, shape in SECTIONS.items():
             section = sections.get(name)
-            if isinstance(section, dict) and key in section:
-                values[f"{name}.{key}"] = cast(dict[str, object], section)[key]
+            if not isinstance(section, dict):
+                continue
+            fields = cast(dict[str, object], section)
+            for key, kind in shape.items():
+                if kind == "http" and key in fields:
+                    values[f"{name}.{key}"] = fields[key]
     urls = parse_urls(values, trim=True, env=env)
     problem = file_problem(data, urls)
     if problem:

@@ -10908,6 +10908,7 @@ check_durable() {
 # brokerRouteConfigured and machineIdentity do. Everything expands inside the box.
 # shellcheck disable=SC2016
 ENVOY_NATS_CHECK='
+# Use whitespace and LC_ALL from check_envoy_inbound.
 blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
 
 # Set choice and choice_source in the caller. Only jq sees the raw file value.
@@ -10983,6 +10984,8 @@ check_envoy_listener() {
     fi
 }
 
+# Compare named (ENVOY_NATS_URL) and file_servers (envoy.natsUrls), the JSON-encoded
+# entries read by check_envoy_inbound.
 compare_nats_servers() {
     local ej="$1" remedy="$2" mismatch
     (( ${#named[@]} )) || return 0
@@ -11085,10 +11088,6 @@ check_envoy_nats() {
         return 0
     fi
 
-    # A bearer bypasses the route for the listener, but not for a NATS broker token.
-    if [[ "$bearer_set" == true ]]; then
-        broker_route_gap
-    fi
     if [[ -n "$gap" ]]; then
         fail "$auth_source is broker, but $gap: box sessions take no inbound messages"
     else
@@ -11099,6 +11098,7 @@ check_envoy_nats() {
     fi
 }
 
+# SERVER is a JSON string.
 probe_nats() {
     local server="$1" setting="$2" hp host
     # Drop everything through the last @ before cutting the path: userinfo can contain /.
@@ -11107,11 +11107,7 @@ probe_nats() {
         | split(\"/\")[0] | split(\"?\")[0] | split(\"#\")[0]
         | gsub(\"[[:cntrl:]]\"; \"\ufffd\")
     " <<<"$server")"
-    case "$hp" in
-        \[*\]) hp="$hp:4222" ;;
-        *:*) ;;
-        *) hp="$hp:4222" ;;
-    esac
+    if [[ "$hp" == \[*\] || "$hp" != *:* ]]; then hp="$hp:4222"; fi
     host="${hp%:*}"; host="${host#[}"; host="${host%]}"
     if timeout 5 python3 -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "$host" "${hp##*:}" 2>/dev/null; then
         ok "envoy nats reachable ($hp)"
@@ -11152,8 +11148,8 @@ check_envoy_inbound() {
     fi
 
     read_choice ENVOY_INBOUND inbound nats listener "$ej"
-    local -a nats_entries=() named=() file_servers=() servers=()
-    local named_count nats_setting=""
+    local -a nats_entries=() named=() file_servers=()
+    local named_count nats_setting="" first_server
     # Count the named entries first. JSON strings preserve even NULs inside a file entry.
     mapfile -d "" -t nats_entries < <(jq -j --arg whitespace "$whitespace" "
         def trim: gsub(\"^[\" + \$whitespace + \"]+|[\" + \$whitespace + \"]+\$\"; \"\");
@@ -11166,10 +11162,10 @@ check_envoy_inbound() {
     file_servers=("${nats_entries[@]:1+named_count}")
     if (( ${#named[@]} )); then
         nats_setting=ENVOY_NATS_URL
-        servers=("${named[@]}")
+        first_server="${named[0]}"
     elif (( ${#file_servers[@]} )); then
         nats_setting="envoy.natsUrls in $ej"
-        servers=("${file_servers[@]}")
+        first_server="${file_servers[0]}"
     fi
 
     if [[ "$choice" == listener ]]; then
@@ -11192,14 +11188,12 @@ check_envoy_inbound() {
             return 0
         fi
     fi
+    broker_route_gap
     if has_bearer "$ej"; then
         bearer_set=true
-    else
-        broker_route_gap
-        if [[ "$gap_throws" == true ]]; then
-            fail "$gap: box sessions have no Envoy"
-            return 0
-        fi
+    elif [[ "$gap_throws" == true ]]; then
+        fail "$gap: box sessions have no Envoy"
+        return 0
     fi
     case "$choice" in
         other) fail "$choice_source is neither nats nor listener: box sessions take no inbound messages" ;;
@@ -11209,7 +11203,7 @@ check_envoy_inbound() {
                 fail "Envoy has no NATS server (envoy.natsUrls, ENVOY_NATS_URL): box sessions take no inbound messages"
                 return 0
             fi
-            probe_nats "${servers[0]}" "$nats_setting"
+            probe_nats "$first_server" "$nats_setting"
             check_envoy_nats "$ej"
             ;;
     esac

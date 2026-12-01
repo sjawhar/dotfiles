@@ -20,6 +20,7 @@ listener would, so each test reads back the URL and the JSON body the script pos
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import stat
 import subprocess
@@ -51,6 +52,12 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
+def link_bun(directory: Path) -> None:
+    bun = shutil.which("bun")
+    assert bun is not None, "bun is required"
+    (directory / "bun").symlink_to(bun)
+
+
 class EnvoySend(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -58,6 +65,7 @@ class EnvoySend(unittest.TestCase):
         stub_dir = root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "curl", CURL_STUB)
+        link_bun(stub_dir)
         self.curl_log = root / "curl.argv"
         # Built from scratch, so no session marker of the session running the tests leaks in.
         self.env = {
@@ -212,12 +220,15 @@ class EnvoyStall(unittest.TestCase):
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
+        bin_dir = Path(self.temp_dir.name) / "bin"
+        bin_dir.mkdir()
+        link_bun(bin_dir)
         # The kernel completes the handshake from the backlog; nothing ever reads or replies.
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
         self.env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
             "HOME": self.temp_dir.name,
             "HOSTNAME": "example-host-test",
             "ENVOY_URL": f"http://127.0.0.1:{self.listener.getsockname()[1]}",

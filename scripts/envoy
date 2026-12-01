@@ -88,6 +88,8 @@
 # A checkout's .envoy/envoy.json is never read. ENVOY_URL overrides the file's
 # envoy.url (default http://127.0.0.1:9020), but a file that sets envoy.enabled
 # to false wins over it, and a file that is not a valid envoy.json is refused.
+# scripts/http-url reads URLs with Bun's own `new URL` and refuses a configured
+# URL if bun is not on PATH, naming bun.
 # Without an enabled envoy section, envoy refuses unless ENVOY_URL or
 # ENVOY_NATS_URL is set. The bearer is ENVOY_TOKEN_FILE's trimmed contents, else
 # ENVOY_TOKEN, else the enabled section's envoy.token, which goes only to the
@@ -144,9 +146,13 @@ envoy_config_path() {
     fi
 }
 
-# The first thing envoy-client's schema refuses in an envoy.json (both sections
-# strict, a top-level natsUrls refused), else the envoy section's switch and
-# token kind and value. The caller supplies the URL results from http-url.
+# Check envoy-client's schema for both sections. Reject top-level natsUrls.
+# Output: "ok", the envoy section's switch, the token kind (none, command,
+# literal, or unsendable if it holds whitespace or a control character), then
+# the token itself, last and raw. On a schema error, output "error" and the
+# first problem. If the input is not exactly one JSON value, output "invalid".
+# $urls comes from --slurpfile, so $urls[0] holds http-url's result for each
+# URL key, keyed by section.key.
 # Each natsUrls entry must contain a character that JavaScript trim() does not remove.
 # shellcheck disable=SC2016  # jq's own $variables
 ENVOY_FILE_JQ='
@@ -309,7 +315,7 @@ LISTENER_TOKEN=""
 resolve_listener() {
     [ -z "$LISTENER_URL" ] || return 0
     local file named state enabled kind token urls requests named_origin
-    local listener="$DEFAULT_ENVOY_URL" listener_origin="$DEFAULT_ENVOY_URL"
+    local listener="$DEFAULT_ENVOY_URL" listener_origin
     file="$(envoy_config_path)" || exit 1
     named="${ENVOY_URL:-}"
     read_envoy_file "$file" "$named"
@@ -322,10 +328,8 @@ resolve_listener() {
             die "$file has no enabled envoy section, and neither ENVOY_URL nor ENVOY_NATS_URL is set: Envoy is off"
         fi
     else
-        listener="$(printf '%s' "$urls" | jq -r '."envoy.url".value // empty')"
-        listener_origin="$(printf '%s' "$urls" | jq -r '."envoy.url".origin // empty')"
-        listener="${listener:-$DEFAULT_ENVOY_URL}"
-        listener_origin="${listener_origin:-$DEFAULT_ENVOY_URL}"
+        listener="$(printf '%s' "$urls" | jq -r --arg default "$DEFAULT_ENVOY_URL" '."envoy.url".value // $default')"
+        listener_origin="$(printf '%s' "$urls" | jq -r --arg default "$DEFAULT_ENVOY_URL" '."envoy.url".origin // $default')"
     fi
     if [ -n "$named" ]; then
         if [ "$urls" = '{}' ]; then
