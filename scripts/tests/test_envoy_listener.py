@@ -409,6 +409,62 @@ class ConfigCheck(EnvoyCase):
         self.assertEqual(result.stdout, "")
 
 
+class BearerCheck(EnvoyCase):
+    def test_reports_none_for_the_selected_file_without_a_token(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"enabled": False}})
+        file = self.write(self.root / "selected.json", {"envoy": {"enabled": True}})
+        result = self.envoy("bearer-check", file.name)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "none\n", ""))
+        self.assertFalse(self.curl_log.exists())
+
+    def test_reports_bearer_without_printing_it_or_sending(self) -> None:
+        file = self.root / "selected.json"
+        pointer = self.write(self.root / "token", "  secret-pointer \n")
+        for source, fields, extra in (
+            ("literal", {"token": "secret-literal"}, {}),
+            ("command", {"token": "!echo secret-command; echo secret-stderr >&2"}, {}),
+            ("variable", {}, {"ENVOY_TOKEN": "secret-variable"}),
+            ("pointer", {}, {"ENVOY_TOKEN_FILE": str(pointer)}),
+        ):
+            with self.subTest(source=source):
+                _ = self.write(file, {"envoy": {"enabled": True, **fields}})
+                result = self.envoy("bearer-check", file.name, cwd=file.parent, **extra)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "bearer\n", ""))
+                self.assertFalse(self.curl_log.exists())
+
+    def test_refuses_unusable_bearers_without_printing_them_or_sending(self) -> None:
+        file = self.root / "selected.json"
+        missing = self.root / "missing-token"
+        other_origin = {"ENVOY_URL": "http://other.test"}
+        wrong_origin = (
+            f"ENVOY_URL names http://other.test, but {file.name}'s envoy.token is for http://listener.test; "
+            "set ENVOY_TOKEN or ENVOY_TOKEN_FILE for it"
+        )
+        for token, extra, reason in (
+            (
+                "secret-literal",
+                {"ENVOY_TOKEN_FILE": str(missing)},
+                f"ENVOY_TOKEN_FILE names {missing}, which could not be read",
+            ),
+            (
+                "secret-literal",
+                {"ENVOY_TOKEN": "secret-with space"},
+                "ENVOY_TOKEN holds whitespace or a control character",
+            ),
+            ("secret-literal", other_origin, wrong_origin),
+            ("", {}, f"envoy.token in {file.name} must be a non-empty bearer token"),
+            ("", other_origin, wrong_origin),  # The origin is checked before the token.
+            ("!false", {}, f"{file.name}: envoy.token's command exited with status 1"),
+            ("!true", {}, f"{file.name}: envoy.token's command printed nothing"),
+        ):
+            with self.subTest(token=token, reason=reason):
+                _ = self.write(file, {"envoy": {"enabled": True, "url": "http://listener.test", "token": token}})
+                result = self.envoy("bearer-check", file.name, cwd=file.parent, **extra)
+                self.assert_refused(result, f"envoy: {reason}")
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("secret-", result.stderr)
+
+
 class Bearer(EnvoyCase):
     def test_the_file_token_is_sent_as_a_header_and_never_in_an_argv(self) -> None:
         self.write(self.neutral, {"envoy": {"enabled": True, "url": "http://listener.test", "token": "file-token-1"}})
@@ -416,6 +472,12 @@ class Bearer(EnvoyCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.bearers(), ["file-token-1"])
         self.assertNotIn("file-token-1", self.curl_log.read_text(encoding="utf-8"))
+
+    def test_ps_refuses_an_empty_file_token_without_sending(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"enabled": True, "token": ""}})
+        result = self.ps()
+        self.assert_refused(result, f"envoy.token in {self.neutral} must be a non-empty bearer token")
+        self.assertEqual(result.stdout, "")
 
     def test_the_file_token_goes_only_to_its_own_listener(self) -> None:
         self.write(self.neutral, {"envoy": {"enabled": True, "url": "http://listener.test", "token": "file-token-1"}})

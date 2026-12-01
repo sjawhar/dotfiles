@@ -17,7 +17,9 @@ BUN_MISSING = (
 
 
 class HttpUrl(unittest.TestCase):
-    def helper(self, source: str, *, with_bun: bool = True) -> subprocess.CompletedProcess[str]:
+    def helper(
+        self, source: str, *, with_bun: bool = True, cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as scratch:
             bin_dir = Path(scratch)
             bash = shutil.which("bash")
@@ -29,7 +31,7 @@ class HttpUrl(unittest.TestCase):
                 (bin_dir / "bun").symlink_to(bun)
             return subprocess.run(
                 [str(HELPER)], input=source, capture_output=True, text=True,
-                env={"PATH": str(bin_dir)}, timeout=10, check=False,
+                cwd=cwd, env={"PATH": str(bin_dir)}, timeout=10, check=False,
             )
 
     def test_whatwg_addresses_and_refusals(self) -> None:
@@ -42,6 +44,25 @@ class HttpUrl(unittest.TestCase):
             {"value": value, "protocol": "http", "hostname": "127.0.0.1", "origin": "http://127.0.0.1:9020"}
             for value in accepted
         ] + [None] * len(refused))
+
+    def test_does_not_load_bun_preload_or_dotenv_from_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cwd = Path(scratch)
+            _ = (cwd / "bunfig.toml").write_text('preload = ["./p.js"]\n', encoding="utf-8")
+            _ = (cwd / ".env").write_text("HTTP_URL_PRELOAD_MARKER=dotenv-value\n", encoding="utf-8")
+            _ = (cwd / "p.js").write_text(
+                'await Bun.write("preload-ran", "ran");\n'
+                + 'console.error("preload ran", process.env.HTTP_URL_PRELOAD_MARKER);\n'
+                + 'console.log = () => process.stdout.write("preload replaced the result\\n");\n',
+                encoding="utf-8",
+            )
+            url = "http://127.0.0.1:9020"
+            result = self.helper(json.dumps([{"value": url, "trim": False}]), cwd=cwd)
+            self.assertFalse((cwd / "preload-ran").exists(), "Bun ran the working directory's preload")
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(json.loads(result.stdout), [
+                {"value": url, "protocol": "http", "hostname": "127.0.0.1", "origin": url},
+            ])
 
     def test_only_value_retains_userinfo(self) -> None:
         url = "HTTP://User:Pass@Hub.Example:80/x"

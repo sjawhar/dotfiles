@@ -28,6 +28,7 @@
 #                          the default and drop the flag.
 #   envoy config-path — print the envoy.json envoy reads (below)
 #   envoy config-check FILE — check the schema of an envoy.json (missing is OK)
+#   envoy bearer-check FILE — print bearer or none for an envoy.json without sending a request
 #
 # `envoy send` identifies the sender. From an interactive shell the message is
 # stamped source=human. Inside an agent harness (the bash tool of an OMP or
@@ -310,13 +311,16 @@ command_value() {
 # The listener this shell's Envoy session uses (LISTENER_URL) and its bearer
 # (LISTENER_TOKEN, empty for none), resolved once per run as the header says.
 # Call it outside $(…), so every later call, and every subshell, sees the result.
+# Pass FILE to use it instead of the path from envoy_config_path.
 LISTENER_URL=""
 LISTENER_TOKEN=""
 resolve_listener() {
     [ -z "$LISTENER_URL" ] || return 0
-    local file named state enabled kind token urls requests named_origin
+    local file="${1-}" named state enabled kind token urls requests named_origin
     local listener="$DEFAULT_ENVOY_URL" listener_origin
-    file="$(envoy_config_path)" || exit 1
+    if [ "$#" -eq 0 ]; then
+        file="$(envoy_config_path)" || exit 1
+    fi
     named="${ENVOY_URL:-}"
     read_envoy_file "$file" "$named"
     [ "$enabled" != false ] || die "$file sets envoy.enabled to false: Envoy is off"
@@ -352,11 +356,25 @@ resolve_listener() {
         if [ -n "$named" ] && [ "$named_origin" != "$listener_origin" ]; then
             die "ENVOY_URL names $named_origin, but $file's envoy.token is for $listener_origin; set ENVOY_TOKEN or ENVOY_TOKEN_FILE for it"
         fi
+        [ -n "$token" ] || die "envoy.token in $file must be a non-empty bearer token"
         case "$kind" in
             literal) LISTENER_TOKEN="$token" ;;
             command) LISTENER_TOKEN="$(command_value envoy.token "$file" "${token#!}")" || exit 1 ;;
             *) die "$file: envoy.token holds whitespace or a control character" ;;
         esac
+    fi
+}
+
+bearer_check() {
+    if [ "$#" -ne 1 ]; then
+        echo 'Usage: envoy bearer-check FILE' >&2
+        return 2
+    fi
+    resolve_listener "$1"
+    if [ -n "$LISTENER_TOKEN" ]; then
+        printf '%s\n' bearer
+    else
+        printf '%s\n' none
     fi
 }
 
@@ -754,6 +772,7 @@ Commands:
                                           direct-send to every live titled session
   config-path                             print the envoy.json envoy reads
   config-check FILE                       check an envoy.json (missing is OK)
+  bearer-check FILE                       print bearer or none without sending a request
   help, -h, --help                        print this usage
 
 send, notify and broadcast take the message either as --message-file <path>
@@ -777,6 +796,7 @@ case "${1:-}" in
     broadcast)   shift; _envoy_broadcast "$@"; exit ;;
     config-path) envoy_config_path; exit ;;
     config-check) shift; config_check "$@"; exit ;;
+    bearer-check) shift; bearer_check "$@"; exit ;;
     help|-h|--help) usage; exit 0 ;;
     "")          usage >&2; exit 2 ;;
     *)           echo "envoy: unknown command: $1" >&2; usage >&2; exit 2 ;;
