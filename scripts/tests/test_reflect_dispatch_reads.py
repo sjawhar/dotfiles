@@ -36,7 +36,16 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_v2_routes  # noqa: E402 - found through the path above
-from dispatch_v2_routes import BOUNDS, Call, Refused, inventory_gaps, key_unknown, page  # noqa: E402
+from dispatch_v2_routes import (  # noqa: E402
+    BOUNDS,
+    Call,
+    Refused,
+    inventory_gaps,
+    key_unknown,
+    page,
+    signature,
+    signatures,
+)
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "plugins" / "sjawhar" / "skills" / "reflect" / "scripts" / "extract-dispatch-human.py"
@@ -60,6 +69,8 @@ SERVED = {PROJECTS: {"limit", "offset"}, ISSUES: {"project", "limit", "offset"},
 
 LISTS = json.loads((SHAPES / "lists.json").read_text())
 EVENT = json.loads((SHAPES / "events-bet-3.json").read_text())["items"][0]  # a session's child.status event
+# Production's error envelope of a 400 answer (dispatch_v2/query-key-unknown.json), whose `code` a fake's refusal sets.
+REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
 BUSY = "AHXV6"  # a project of lists.json, on the first page of projects, whose issues fill two pages
 LAST = "ZLAST"  # the project alone on the second page of projects
 _ids = itertools.count(1)
@@ -135,14 +146,16 @@ class Response(io.BytesIO):
 
 
 class FakeDispatch:
-    """urllib.request.urlopen for the fixture's Dispatch: it serves SERVED and records every request. A project's
-    issues list can change while it is read, and name a cut: CUT is the instant the first page of each read names in
-    its Dispatch-As-Of header, where the fake then takes `as_of` as a route that names a cut declares it (None: it
-    names none and takes no `as_of`, as production at 36267ca7); MOVES holds the reads (the first is 1) during which,
-    once their first page is served, its last row and the first row of the next page swap places; DROPS the reads
-    during which, then, the row at DROPPED_AT leaves the list; FAULT is how a later page sent with `as_of` is answered,
-    "absent" (its rows leave out `updated_at`, which Dispatch-As-Of-Absent names) or "refused" (HTTP 400
-    AS_OF_NOT_SERVED); READS counts the reads, by their pages at offset 0."""
+    """urllib.request.urlopen for the fixture's Dispatch: it serves SERVED and records every request. Its lists can name
+    a cut: CUT is the instant the first page of each read of the projects list and of a project's issues names in its
+    Dispatch-As-Of header, where the fake then takes `as_of` as a route that names a cut declares it (None: it names
+    none and takes no `as_of`, as production at 36267ca7); a test that sets it runs check against
+    dispatch_v2_routes.cut_routes, which declares `as_of` there. BUSY's issues list can change while it is read: MOVES
+    holds the reads (the first is 1) during which, once their first page is served, its last row and the first row of
+    the next page swap places; DROPS the reads during which, then, the row at DROPPED_AT leaves the list; a later page
+    sent with `as_of` leaves ABSENT out of each of its rows and names it in Dispatch-As-Of-Absent, one JSON pointer per
+    row (/items/<n>/<member>), or, with REFUSE, is HTTP 400 with that code in production's error envelope; READS counts
+    its reads, by their pages at offset 0."""
 
     DROPPED_AT = 1  # on the first page
 
@@ -152,7 +165,8 @@ class FakeDispatch:
         self.cut: str | None = None
         self.moves: Container[int] = ()
         self.drops: Container[int] = ()
-        self.fault: str | None = None
+        self.absent: str | None = None
+        self.refuse: str | None = None
         self.reads = 0
 
     def urlopen(self, request, data=None, timeout=None, **_):
@@ -163,9 +177,7 @@ class FakeDispatch:
         try:
             if f"{parts.scheme}://{parts.netloc}" != SERVER or request.get_header("Authorization") != f"Bearer {TOKEN}":
                 raise Refused(401, {"code": "UNAUTHORIZED", "error": f"fake: {url} is not {SERVER} with its bearer"})
-            checked = url if not self.cut else parts._replace(
-                query=urllib.parse.urlencode([(k, v) for k, v in query.items() if k != "as_of"])).geturl()
-            route = self.route_of(method, checked)
+            route = self.route_of(method, url)
             if route not in SERVED:
                 raise Refused(404, {"code": "NOT_FOUND", "error": f"fake: it serves no {method} {route}"})
             if extra := sorted(set(query) - SERVED[route] - ({"as_of"} if self.cut else set())):
@@ -192,27 +204,34 @@ class FakeDispatch:
             raise Refused(404, {"code": "NOT_FOUND", "error": str(e)}) from e
 
     def answer(self, route: str, path: str, query: dict) -> dict:
+        if route not in (PROJECTS, ISSUES):
+            return self.events_page(route, path, query)
         if route == PROJECTS:
-            return page(route, self.projects, query)
-        if route == ISSUES:
+            rows = self.projects
+        else:
             rows = self.issues.get(query["project"], []) if "project" in query else sum(self.issues.values(), [])
-            got = page(route, rows, query)
-            at_cut = got["offset"] > 0 and "as_of" in query
-            if at_cut and self.fault == "refused":
-                raise Refused(400, {"code": "AS_OF_NOT_SERVED", "error": "fake: this list answers no as_of"})
-            if at_cut and self.fault == "absent":
-                self.named["Dispatch-As-Of-Absent"] = "updated_at"
-                got["items"] = [{k: v for k, v in r.items() if k != "updated_at"} for r in got["items"]]
-            if got["offset"] == 0:
-                self.reads += 1
-                if self.cut:
-                    self.named["Dispatch-As-Of"] = self.cut
-                if self.reads in self.moves:  # ROWS is the project's own list
-                    n = got["limit"]
-                    rows[n - 1], rows[n] = rows[n], rows[n - 1]
-                if self.reads in self.drops:
-                    del rows[self.DROPPED_AT]
+        got = page(route, rows, query)
+        if got["offset"] == 0 and self.cut:
+            self.named["Dispatch-As-Of"] = self.cut
+        if route != ISSUES or query.get("project") != BUSY:
             return got
+        at_cut = got["offset"] > 0 and "as_of" in query
+        if at_cut and self.refuse:
+            raise Refused(400, {**REFUSAL, "code": self.refuse})
+        if at_cut and self.absent:
+            got["items"] = [{k: v for k, v in r.items() if k != self.absent} for r in got["items"]]
+            pointers = (f"/items/{n}/{self.absent}" for n in range(len(got["items"])))
+            self.named["Dispatch-As-Of-Absent"] = ",".join(pointers)
+        if got["offset"] == 0:
+            self.reads += 1
+            if self.reads in self.moves:  # ROWS is BUSY's own list
+                n = got["limit"]
+                rows[n - 1], rows[n] = rows[n], rows[n - 1]
+            if self.reads in self.drops:
+                del rows[self.DROPPED_AT]
+        return got
+
+    def events_page(self, route: str, path: str, query: dict) -> dict:
         try:
             after = int(query.get("after", 0))
         except ValueError as e:
@@ -315,26 +334,40 @@ class ReadsOnV2(unittest.TestCase):
 
 CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
 EVERY = range(1, 100)  # the read numbers of a list that changes on every read
+E3 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E3")  # the issues list issues() reads, and its uses
 
 
 class WholeLists(unittest.TestCase):
     """list_rows reads a whole list at one cut (dispatch://INFRA-4077/spec, R1; check c-dotfiles-whole-lists), here
-    BUSY's issues in three pages at the route's largest limit, against a fake that can change the list during a read
-    (MOVES, DROPS), name an instant in Dispatch-As-Of (CUT), and answer a later page at that cut without a member or
-    with a refusal (FAULT)."""
+    BUSY's issues in three pages at the route's largest limit, as issues() reads them (E3), against a fake that can
+    change the list during a read (MOVES, DROPS), name an instant in Dispatch-As-Of (CUT), and answer a later page at
+    that cut without a member (ABSENT) or with a refusal (REFUSE). issues() passes list_rows the members it uses, which
+    calls.json names as E3's `uses`."""
 
     def fake(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,
-             fault: str | None = None) -> FakeDispatch:
+             absent: str | None = None, refuse: str | None = None) -> FakeDispatch:
         fake = FakeDispatch()
         largest = BOUNDS[ISSUES][1]
         fake.issues[BUSY] += [issue(f"{BUSY}-{n}", "2026-11-01T00:00:00.5Z") for n in range(261, 2 * largest + 11)]
-        fake.moves, fake.drops, fake.cut, fake.fault = moves, drops, cut, fault
+        fake.moves, fake.drops, fake.cut, fake.absent, fake.refuse = moves, drops, cut, absent, refuse
         return fake
 
     def read(self, fake: FakeDispatch) -> list[dict]:
-        with mock.patch.object(reflect.urllib.request, "urlopen", fake.urlopen), \
-                mock.patch.object(reflect, "BASE_URL", f"{SERVER}/api/v2"), mock.patch.object(reflect, "TOKEN", TOKEN):
-            return reflect.list_rows("/issues", {"project": BUSY}, reflect.ISSUES_LIMIT)
+        """The rows list_rows returns issues() for BUSY's issues."""
+        lists, list_rows = [], reflect.list_rows
+
+        def recording(*args, **kwargs):
+            lists.append(list_rows(*args, **kwargs))
+            return lists[-1]
+
+        table = dispatch_v2_routes.cut_routes() if fake.cut else dispatch_v2_routes.routes()
+        with (mock.patch.object(reflect.urllib.request, "urlopen", fake.urlopen),
+              mock.patch.object(reflect, "BASE_URL", f"{SERVER}/api/v2"), mock.patch.object(reflect, "TOKEN", TOKEN),
+              mock.patch.object(reflect, "list_rows", recording),
+              mock.patch.object(dispatch_v2_routes, "routes", lambda: table)):
+            reflect.issues(BUSY, SINCE)
+        self.assertEqual(len(lists), 1)
+        return lists[0]
 
     def test_list_rows_a_row_moved_in_the_first_read_only_is_read_once_after_a_second_read(self) -> None:
         fake = self.fake(moves=(1,))
@@ -348,8 +381,12 @@ class WholeLists(unittest.TestCase):
         with self.assertRaises(RuntimeError) as e:
             self.read(fake)
         self.assertEqual(fake.reads, 3)
-        self.assertEqual(str(e.exception),
-                         f"GET /issues: none of 3 reads held each row once: total {total}, {total - 1} distinct keys")
+        failed = f"GET /issues: none of 3 reads held each row once: total {total}, {total - 1} distinct keys"
+        self.assertEqual(str(e.exception), failed)
+        # The script fails as a failed read of Dispatch fails: main() raises, and writes neither --out nor --text.
+        run = run_main("a list that moves on every read", self.fake(moves=EVERY))
+        self.assertIsInstance(run.raised, RuntimeError)
+        self.assertEqual((str(run.raised), run.fake.reads, run.rows, run.text), (failed, 3, None, None))
 
     def test_list_rows_the_cut_of_the_first_page_is_sent_on_every_later_page(self) -> None:
         for cut, sent in ((CUT, [None, CUT, CUT]), (None, [None, None, None])):
@@ -370,15 +407,61 @@ class WholeLists(unittest.TestCase):
         self.assertEqual(fake.reads, 2)
 
     def test_list_rows_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_at_the_present(self) -> None:
-        for fault, status in (("absent", 200), ("refused", 400)):
+        used = "updated_at"
+        self.assertIn(used, E3["uses"])
+        for fault, status in (("absent", 200), ("AS_OF_NOT_SERVED", 400), ("INVALID_AS_OF", 400)):
             with self.subTest(fault=fault):
-                fake = self.fake(cut=CUT, fault=fault)
+                absent, refuse = (used, None) if fault == "absent" else (None, fault)
+                fake = self.fake(cut=CUT, absent=absent, refuse=refuse)
                 rows = copy.deepcopy(fake.issues[BUSY])
                 self.assertEqual(sorted(self.read(fake), key=lambda r: r["key"]), sorted(rows, key=lambda r: r["key"]))
                 self.assertEqual(fake.reads, 2)
                 # The first read's second page, at the cut; then the whole list again at the present.
                 pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
                 self.assertEqual(pages, [(None, 200), (CUT, status), (None, 200), (None, 200), (None, 200)])
+
+    def test_list_rows_a_cut_that_leaves_out_only_unused_members_is_kept(self) -> None:
+        unused = "title"  # a member of an issue row that issues() does not use
+        self.assertNotIn(unused, E3["uses"])
+        fake = self.fake(cut=CUT, absent=unused)
+        keys = sorted(r["key"] for r in fake.issues[BUSY])
+        got = self.read(fake)
+        self.assertEqual(sorted(r["key"] for r in got), keys)
+        self.assertEqual(fake.reads, 1)
+        pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
+        self.assertEqual(pages, [(None, 200), (CUT, 200), (CUT, 200)])
+        # The later pages' rows, kept at the cut, lack only the member issues() does not use.
+        self.assertEqual(sum(unused not in r for r in got), len(got) - BOUNDS[ISSUES][1])
+        self.assertEqual([r["key"] for r in got if not set(E3["uses"]) <= set(r)], [])
+
+    def test_every_list_read_by_offset_sends_the_cut(self) -> None:
+        """ReadsOnV2's run of main() again, against a fake whose projects and issues lists name an instant on each first
+        page (CUT), with `as_of` declared on each route that a row of calls.json reads at one cut (cut_routes): each
+        `at_cut` row of the script, E2 and E3, is recorded with a first page and a later page, each later page sends
+        its read's instant, and each call of list_rows passes the `uses` of its row."""
+        rows = [r for r in dispatch_v2_routes.calls() if r["program"] == PROGRAM and r.get("at_cut")]
+        self.assertEqual([r["id"] for r in rows], ["E2", "E3"])
+        fake, table, passed, list_rows = FakeDispatch(), dispatch_v2_routes.cut_routes(), [], reflect.list_rows
+        fake.cut = CUT
+
+        def recording(path, query, limit, *rest, **kwargs):
+            passed.append((path, rest[0] if rest else kwargs.get("uses")))
+            return list_rows(path, query, limit, *rest, **kwargs)
+
+        with (mock.patch.object(dispatch_v2_routes, "routes", lambda: table),
+              mock.patch.object(reflect, "list_rows", recording)):
+            run = run_main("at a cut", fake)
+        self.assertIsNone(run.raised)
+        self.assertEqual(run.rows, KEPT)
+        for row in rows:
+            pages = [c for c in fake.calls if c.signature in signatures(row)]
+            self.assertEqual({c.signature for c in pages if c.query.get("offset") == "0"}, {signature(row)})
+            later = [(c.path, c.query.get("as_of"), c.status) for c in pages if c.query.get("offset") != "0"]
+            self.assertTrue(later, (row["id"], [c.query for c in pages]))
+            self.assertEqual(later, [(path, CUT, 200) for path, *_ in later])
+        want = {r["path"].removeprefix("/api/v2"): r["uses"] for r in rows}
+        self.assertEqual({path for path, _ in passed}, set(want))
+        self.assertEqual([(path, uses) for path, uses in passed if uses is None or sorted(uses) != want[path]], [])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,11 @@ its path template, and the names of its `in: query` parameters in packages/contr
 of cybermonklabs/legion at the commit that production's /healthz named. It names that commit and the time of the
 read. The document's /api/v2/_test/* operations are not in it. dispatch_v2/calls.json holds each /api/v2 call of the
 programs that moved (the route map of dispatch://INFRA-4077/artifact/plan-md): a row id, the program, the method, the
-route template as routes.json names it, and the query keys that the call sends.
+route template as routes.json names it, and the query keys that the call sends. A whole-list read by offset also holds
+`at_cut`: the keys that only a later page of a read at one cut adds to them (`as_of`, the instant the first page's
+`Dispatch-As-Of` header named), so a recorded call of the row sends its query keys plus any of its `at_cut` keys; and
+`uses`: the members of the list's rows that the call's caller uses, which the program passes its reader, so that a
+later page at the cut that leaves out only other members (`Dispatch-As-Of-Absent`) is kept.
 
 check(method, url, body=None) returns the route of routes.json that serves a call. `url` is absolute or a path. A
 {param} segment of a route matches any segment but an empty one, and where two routes match, the one with a literal
@@ -21,7 +25,9 @@ does not judge a body.
 It also holds what the fakes of the moved programs' tests share: BOUNDS, the default and the largest `limit` of each
 list route they read; Call, a request a fake records; Refused, a fake's error answer; page, one page of a list in
 production's envelope; key_unknown, production's QUERY_KEY_UNKNOWN answer; params_of; signature, a row of calls.json
-as a recorded call's signature; and inventory_gaps, which their inventory tests assert empty.
+as a recorded call's signature, and signatures, each signature a call of the row can have (its `at_cut` keys too);
+inventory_gaps, which their inventory tests assert empty; and cut_routes, routes.json with each `at_cut` key declared
+on its row's route, the table of a fake whose lists answer at a cut.
 
 As a program it has two commands. No test runs either against a network.
 
@@ -32,8 +38,11 @@ As a program it has two commands. No test runs either against a network.
       operation in the document.
   dispatch_v2_routes.py missing OPENAPI.json
       Prints each row of calls.json that the document does not serve (no operation for its method and path, or an
-      operation that does not declare one of its query keys) and exits 1 when it prints one; else it prints nothing
-      and exits 0.
+      operation that does not declare one of its query keys). Then, for each `at_cut` key of each row, `<id> <key>
+      declared` or `<id> <key> not declared` (on the 18 whole-list reads by offset, `<id> as_of ...`), and once
+      `agents after declared` or `agents after not declared`: whether GET /api/v2/agents declares `after`, which the
+      agents reads by session id need (plan W7d). These lines record what the document serves and do not change the
+      exit status: 1 when a row is not served, else 0.
 
 The fixtures of this move are answers of production, read with GET only. With $S a directory from `mktemp -d`, and
 the token kept out of every command's arguments (scripts/AGENTS.md):
@@ -86,8 +95,10 @@ each URL below is read with `curl -fsS -H @"$S/auth" "<URL>"`:
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import functools
+import itertools
 import json
 import os
 import subprocess
@@ -103,6 +114,7 @@ CALLS = DATA / "calls.json"
 DOCUMENT = "packages/contracts/schemas/dispatch-openapi-v2.json"
 TEST_ROUTES = "/api/v2/_test/"
 OPERATIONS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
+AGENTS = "/api/v2/agents"  # the list the agents reads (S6, D2) read by session id where its route declares `after`
 
 
 @functools.cache
@@ -113,7 +125,7 @@ def routes() -> dict:
 
 @functools.cache
 def calls() -> list[dict]:
-    """The rows of calls.json: [{id, program, method, path, query}]."""
+    """The rows of calls.json: [{id, program, method, path, query, at_cut (where a later page sends a cut)}]."""
     return json.loads(CALLS.read_text())["calls"]
 
 
@@ -208,6 +220,14 @@ def signature(row: dict) -> tuple:
     return row["method"], row["path"], frozenset(row["query"])
 
 
+def signatures(row: dict) -> set[tuple]:
+    """Each signature a recorded call of a row of calls.json can have: its query keys, plus any of its `at_cut` keys,
+    which a later page of a read at one cut adds."""
+    cut = row.get("at_cut", [])
+    return {(row["method"], row["path"], frozenset(row["query"]) | frozenset(extra))
+            for n in range(len(cut) + 1) for extra in itertools.combinations(cut, n)}
+
+
 def params_of(route: str, path: str) -> dict[str, str]:
     """The value in PATH of each {param} segment of the route template ROUTE."""
     return {t[1:-1]: urllib.parse.unquote(s) for t, s in zip(route.split("/"), path.split("/"), strict=True)
@@ -236,12 +256,23 @@ def page(route: str, rows: list, query: dict) -> dict:
 
 
 def inventory_gaps(rows: list[dict], recorded: dict[str, list[Call]]) -> tuple[list[str], list[Call]]:
-    """The ids of the calls.json ROWS that no call of RECORDED served (200) matches by its signature, and the calls of
-    RECORDED that match no row."""
+    """The ids of the calls.json ROWS that no call of RECORDED served (200) matches by one of its signatures
+    (`signatures`), and the calls of RECORDED that match no row."""
     made = [c for calls in recorded.values() for c in calls]
     served = {c.signature for c in made if c.status == 200}
-    known = {signature(r) for r in rows}
-    return [r["id"] for r in rows if signature(r) not in served], [c for c in made if c.signature not in known]
+    known = set().union(*map(signatures, rows))
+    return [r["id"] for r in rows if not signatures(r) & served], [c for c in made if c.signature not in known]
+
+
+def cut_routes() -> dict:
+    """routes.json with each `at_cut` key of calls.json declared on its row's route, as a route that answers a list at
+    one cut declares it: the table of a fake whose lists name a cut."""
+    table = copy.deepcopy(routes())
+    for row in calls():
+        if row.get("at_cut"):
+            route = _route(table["routes"], row["method"], row["path"])
+            route["query"] = sorted({*route["query"], *row["at_cut"]})
+    return table
 
 
 def document_routes(document: dict) -> list[dict]:
@@ -272,6 +303,20 @@ def missing(document: dict) -> list[str]:
             lines.append(f"{call}: no operation of the document has this method and path")
         elif unknown := sorted(set(row["query"]) - set(route["query"])):
             lines.append(f"{call}: {route['method']} {route['path']} declares no query key {', '.join(unknown)}")
+    return lines
+
+
+def declared_cuts(document: dict) -> list[str]:
+    """What `document` serves of the reads at one cut: for each `at_cut` key of each row of calls.json, `<id> <key>
+    declared` or `<id> <key> not declared`; then `agents after declared` or `agents after not declared`."""
+    served = document_routes(document)
+    lines = []
+    for row in calls():
+        route = _route(served, row["method"], row["path"])
+        lines += [f"{row['id']} {key} {'declared' if route and key in route['query'] else 'not declared'}"
+                  for key in row.get("at_cut", [])]
+    agents = _route(served, "GET", AGENTS)
+    lines.append(f"agents after {'declared' if agents and 'after' in agents['query'] else 'not declared'}")
     return lines
 
 
@@ -310,14 +355,16 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     read = commands.add_parser("capture", help="write routes.json from production (GET only)")
     read.add_argument("--commit", help="the cybermonklabs/legion commit of the document (default: /healthz's)")
-    find = commands.add_parser("missing", help="print each row of calls.json that the document does not serve")
+    find = commands.add_parser("missing", help="print each row of calls.json that the document does not serve, then "
+                               "whether it declares each key a read at one cut sends")
     find.add_argument("document", type=Path, help="an OpenAPI document (dispatch-openapi-v2.json)")
     args = parser.parse_args(argv)
     if args.command == "capture":
         capture(args.commit)
         return 0
-    lines = missing(json.loads(args.document.read_text()))
-    for line in lines:
+    document = json.loads(args.document.read_text())
+    lines = missing(document)
+    for line in lines + declared_cuts(document):
         print(line)
     return 1 if lines else 0
 

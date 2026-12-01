@@ -9,7 +9,7 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from email.message import Message
@@ -26,6 +26,23 @@ READS = 3  # the reads of a whole list, at most, when it changes during each (`r
 IN_FLIGHT = 4  # the later pages of a whole list read at the same time, at most (`read_pages`)
 # The codes of Dispatch's HTTP 400 answer to an `as_of` that a list cannot answer (dispatch://INFRA-6278's R7).
 CUT_REFUSED = frozenset({"AS_OF_NOT_SERVED", "INVALID_AS_OF"})
+# The members that the callers of each Dispatch list read below use from its rows, as scripts/tests/dispatch_v2/
+# calls.json names them beside the read's rows (`uses`): a page at a cut that leaves out only other members is kept
+# (`read_pages`). The projects: collect.py and dispatch-check (S1, D15-S1). The stream issues: collect.py,
+# dispatch-check's streams and lead-times (S3, D15-S3, L5). A versions list: collect.py's scoreboard (S7). The open asks
+# and the live sessions (S5, S6): the page keeps each row whole in its snapshot, which server.py hashes and saves, so
+# they use every member that dispatch-openapi-v2.json at 36267ca7 names on the row.
+PROJECT_USES = ("key", "name")
+STREAM_ISSUE_USES = ("assignee", "claim", "key", "project", "title")
+VERSION_USES = ("created_at", "number")
+ASK_USES = ("anchor", "anchor_artifact", "anchor_block", "anchor_block_error", "answer", "approval",
+            "approval_artifact", "artifact_id", "asked_of", "asked_of_at", "asked_of_by", "author", "block_artifact",
+            "block_id", "created_at", "document", "edited_at", "id", "issue", "issue_key", "kind", "last_reply", "mark",
+            "multiple", "opened_event_id", "options", "priority", "question", "question_block_id", "question_tree",
+            "ref", "referenced_by_count", "resolution", "revision", "state", "thread", "urgency", "waiting_on",
+            "waiting_on_person")
+AGENT_USES = ("capabilities", "dir", "host", "last_activity", "last_seen", "machine_id", "open_asks", "roles",
+              "session_id", "state", "title", "tmux_place")
 
 
 class SourceError(RuntimeError):
@@ -48,13 +65,30 @@ class Page(dict):
 
 
 def _identity(row: dict):
-    """What makes a list row the same row on two pages: a reference's node, source event and the block of the target
-    it references (none when it references the target itself: one node can reference several blocks of the target),
-    else the first of key, session_id, id, number and seq it carries."""
+    """What makes a list row the same row on two pages: a reference's node, source event, the block of the target it
+    references (none when it references the target itself: one node can reference several blocks of the target), and
+    its edge's kind and direction (two edges of one node and event that differ only in kind are two rows), else the
+    first of key, session_id, id, number and seq it carries."""
     if isinstance(row.get("node"), dict) and "source_seq" in row:
         return ("reference", row["node"].get("kind"), row["node"].get("id"), row["source_seq"],
-                (row.get("block") or {}).get("id"))
+                (row.get("block") or {}).get("id"), row.get("kind"), row.get("direction"))
     return next(((k, row[k]) for k in ("key", "session_id", "id", "number", "seq") if k in row), None)
+
+
+def _leaves_out_used(absent: str | None, uses: Collection[str] | None) -> bool:
+    """Whether a page's `Dispatch-As-Of-Absent` header ABSENT names a member the caller uses. It holds JSON pointers
+    into the answer, comma-separated (dispatch://INFRA-6278's R7): one under /items/<n>/ names the row member of its
+    next segment, which counts where USES holds it; any other pointer (/total), and every pointer where USES is None,
+    counts as used."""
+    if not absent:
+        return False
+    for pointer in absent.split(","):
+        parts = pointer.strip().split("/")
+        if uses is None or len(parts) < 4 or parts[:2] != ["", "items"] or not parts[2].isdigit():
+            return True
+        if parts[3].replace("~1", "/").replace("~0", "~") in uses:
+            return True
+    return False
 
 
 def _list_page(get_page: Callable[[str, dict], dict], path: str, query: dict) -> dict:
@@ -74,18 +108,21 @@ def _later_page(get_page: Callable[[str, dict], dict], path: str, query: dict) -
         raise
 
 
-def read_pages(get_page: Callable[[str, dict], dict], path: str, query: dict) -> list[tuple[dict, dict]]:
+def read_pages(get_page: Callable[[str, dict], dict], path: str, query: dict,
+               uses: Collection[str] | None = None) -> list[tuple[dict, dict]]:
     """Every row of the v2 list at PATH, in offset order, each with the page that held it (its envelope: `total`, and
-    `as_of` on the open-ask list). GET_PAGE(path, query) reads one page. A read of the list reads its first page at the
-    present, at the route's largest limit, then every later page up to the first page's `total` at the same time,
-    IN_FLIGHT at most. Where the first page names an instant in its `Dispatch-As-Of` header (a Page's `cut`), every
-    later page sends it as `as_of`, so the pages are of one cut; where it names none, no page sends `as_of`. A row is
-    kept once, by its identity (`_identity`). The list can change while it is read: when an identity repeats, the rows
-    kept differ in number from the last page's `total`, or a later page's `total` differs from the first page's, the
-    whole list is read again. When a later page names a member its cut leaves out (`Dispatch-As-Of-Absent`, a Page's
-    `absent`), or its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is read again at the present, with no
-    `as_of` on any page of that read or a later one. After READS reads in all, a SourceError names PATH, `total` and
-    the count of distinct keys. A page that cannot be read otherwise fails the whole list: its SourceError is raised."""
+    `as_of` on the open-ask list). GET_PAGE(path, query) reads one page. USES names the members the caller uses from the
+    rows (None: every member). A read of the list reads its first page at the present, at the route's largest limit,
+    then every later page up to the first page's `total` at the same time, IN_FLIGHT at most. Where the first page
+    names an instant in its `Dispatch-As-Of` header (a Page's `cut`), every later page sends it as `as_of`, so the pages
+    are of one cut; where it names none, no page sends `as_of`. A row is kept once, by its identity (`_identity`). The
+    list can change while it is read: when an identity repeats, the rows kept differ in number from the last page's
+    `total`, or a later page's `total` differs from the first page's, the whole list is read again. When a later page
+    names a member of USES that its cut leaves out (`Dispatch-As-Of-Absent`, a Page's `absent`; `_leaves_out_used`), or
+    its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is read again at the present, with no `as_of` on any
+    page of that read or a later one; a page that leaves out only other members is kept. After READS reads in all, a
+    SourceError names PATH, `total` and the count of distinct keys. A page that cannot be read otherwise fails the
+    whole list: its SourceError is raised."""
     limit = MAX_LIMIT.get(path.removeprefix(V2 + "/"), LIST_LIMIT)
     at_cut = True
     for _ in range(READS):
@@ -109,7 +146,7 @@ def read_pages(get_page: Callable[[str, dict], dict], path: str, query: dict) ->
                 seen.add(ident)
                 rows.append((row, page))
         total = next(p for p in reversed(pages) if p is not None)["total"]
-        if cut and any(p is None or getattr(p, "absent", None) for p in pages[1:]):
+        if cut and any(p is None or _leaves_out_used(getattr(p, "absent", None), uses) for p in pages[1:]):
             at_cut = False
         elif not repeated and len(rows) == total and all(p["total"] == first["total"] for p in pages):
             return rows
@@ -192,15 +229,15 @@ class Dispatch:
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise SourceError(f"GET {req.full_url}: {e}") from e
 
-    def rows(self, path: str, **query) -> list[dict]:
-        """Every row of the v2 list at PATH, filtered by QUERY (`read_pages`)."""
-        return [row for row, _ in read_pages(self._page, path, query)]
+    def rows(self, path: str, *, uses: Collection[str] | None = None, **query) -> list[dict]:
+        """Every row of the v2 list at PATH, filtered by QUERY, of which the caller uses USES (`read_pages`)."""
+        return [row for row, _ in read_pages(self._page, path, query, uses)]
 
     def _page(self, path: str, query: dict) -> dict:
         return self.get(f"{path}?{urllib.parse.urlencode(query)}")
 
     def projects(self) -> list[dict]:
-        return self.rows(f"{V2}/projects")
+        return self.rows(f"{V2}/projects", uses=PROJECT_USES)
 
     def issue(self, key: str, include: tuple[str, ...] = ()) -> dict:
         """The issue item; INCLUDE names the members the default answer leaves out (`reach`)."""
@@ -209,11 +246,11 @@ class Dispatch:
 
     def stream_issues(self) -> list[dict]:
         """Every open issue labelled `stream`, in any project."""
-        return self.rows(f"{V2}/issues", label="stream", open="true")
+        return self.rows(f"{V2}/issues", uses=STREAM_ISSUE_USES, label="stream", open="true")
 
     def versions(self, artifact_id: str) -> list[dict]:
         """The artifact's versions, oldest first ({number, created_at, size, sha256})."""
-        return self.rows(f"{V2}/artifacts/{urllib.parse.quote(artifact_id)}/versions")
+        return self.rows(f"{V2}/artifacts/{urllib.parse.quote(artifact_id)}/versions", uses=VERSION_USES)
 
     def newest_version(self, artifact_id: str) -> dict | None:
         """The artifact's newest version ({number, created_at, size, sha256}), or None when it has none."""
@@ -227,10 +264,10 @@ class Dispatch:
 
     def open_asks(self, project: str) -> list[dict]:
         """The project's open asks, in the list's own order: `sort_asks` puts them in the order the page shows."""
-        return self.rows(f"{V2}/asks", state="open", project=project)
+        return self.rows(f"{V2}/asks", uses=ASK_USES, state="open", project=project)
 
     def agents(self) -> list[dict]:
-        return self.rows(f"{V2}/agents")
+        return self.rows(f"{V2}/agents", uses=AGENT_USES)
 
 
 def envoy_send(session_id: str, message: str, idempotency_key: str, timeout: float = 20,

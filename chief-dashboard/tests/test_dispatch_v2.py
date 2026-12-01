@@ -14,10 +14,12 @@ QUERY_KEY_UNKNOWN), and it answers any path outside /api/v2 with HTTP 404. It re
 query keys and POST body keys.
 
 The inventory is the chief-dashboard rows of scripts/tests/dispatch_v2/calls.json. A recorded call matches a row when
-its method, the route template that check names and its exact set of query keys are equal. Each program's test asserts,
-in this order, that no call left /api/v2, that the fake served every call, that the program raised nothing, that each
-call is a row of the program's part of the route map and each row of that part was called, and then that what the
-program read is what all three pages hold. The last test fails on a row no test of this module called."""
+its method and the route template that check names are the row's, and its set of query keys is the row's query keys
+plus any of its `at_cut` keys (`dispatch_v2_routes.signatures`). Each program's test asserts, in this order, that no
+call left /api/v2, that the fake served every call, that the program raised nothing, that each call is a row of the
+program's part of the route map and each row of that part was called, and then that what the program read is what all
+three pages hold. The last tests fail on a row no test of this module called, and on a list read by offset whose later
+pages do not send the instant of its first page (CutDispatch)."""
 
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ import io
 import json
 import re
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,7 +50,7 @@ from chief_dashboard.plan import pacific_day
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
 import dispatch_v2_routes  # noqa: E402 - found through the path above
-from dispatch_v2_routes import params_of, signature  # noqa: E402
+from dispatch_v2_routes import params_of, signature, signatures  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "data" / "dispatch_v2"
 PROGRAM = "chief-dashboard"
@@ -674,8 +677,8 @@ class Run:
             self.raised.append(e)
 
 
-def install(tmp_path: Path, monkeypatch) -> FakeDispatch:
-    fake = FakeDispatch(build())
+def install(tmp_path: Path, monkeypatch, make: type[FakeDispatch] = FakeDispatch) -> FakeDispatch:
+    fake = make(build())
     monkeypatch.setattr(urllib.request, "urlopen", fake.urlopen)
     config = tmp_path / "envoy.json"
     config.write_text(json.dumps({"dispatch": {"enabled": True, "serverUrl": SERVER, "token": TOKEN}}))
@@ -695,10 +698,10 @@ class Silent:
         return b"ID3"
 
 
-def install_page(tmp_path: Path, monkeypatch) -> FakeDispatch:
+def install_page(tmp_path: Path, monkeypatch, make: type[FakeDispatch] = FakeDispatch) -> FakeDispatch:
     """`install`, with the page's own inputs fixed: its clock and owner, no stream overrides, no session of this
     machine, and the standup room."""
-    fake = install(tmp_path, monkeypatch)
+    fake = install(tmp_path, monkeypatch, make)
     (tmp_path / "pilot").mkdir()
     monkeypatch.setattr(collect, "datetime", FrozenClock)
     monkeypatch.setattr(collect, "OWNER", SAMI)
@@ -711,8 +714,8 @@ def install_page(tmp_path: Path, monkeypatch) -> FakeDispatch:
     return fake
 
 
-def run_page(tmp_path: Path, monkeypatch) -> Run:
-    fake = install_page(tmp_path, monkeypatch)
+def run_page(tmp_path: Path, monkeypatch, make: type[FakeDispatch] = FakeDispatch) -> Run:
+    fake = install_page(tmp_path, monkeypatch, make)
     run = Run(fake)
     run.attempt("snap", lambda: collect.collect(collect.VersionCache(), videos=videos.VideoStore(tmp_path / "videos"),
                                                 prs=NoGitHub()))
@@ -728,8 +731,8 @@ def run_page(tmp_path: Path, monkeypatch) -> Run:
     return run
 
 
-def run_dispatch_check(tmp_path: Path, monkeypatch) -> Run:
-    fake = install(tmp_path, monkeypatch)
+def run_dispatch_check(tmp_path: Path, monkeypatch, make: type[FakeDispatch] = FakeDispatch) -> Run:
+    fake = install(tmp_path, monkeypatch, make)
     monkeypatch.setattr(dc, "OPERATOR", SAMI)
     run = Run(fake)
     out, err = io.StringIO(), io.StringIO()
@@ -745,8 +748,8 @@ def run_dispatch_check(tmp_path: Path, monkeypatch) -> Run:
     return run
 
 
-def run_lead_times(tmp_path: Path, monkeypatch) -> Run:
-    fake = install(tmp_path, monkeypatch)
+def run_lead_times(tmp_path: Path, monkeypatch, make: type[FakeDispatch] = FakeDispatch) -> Run:
+    fake = install(tmp_path, monkeypatch, make)
     run = Run(fake)
     run.attempt("projects", lambda: lead_times.stream_projects(sources.Dispatch()))
     run.attempt("data", lambda: lead_times.read_project(sources.Dispatch(), "BET", NOW - timedelta(days=7), NOW))
@@ -772,11 +775,11 @@ def assert_on_v2(run: Run, part: str) -> None:
     if run.raised:
         raise run.raised[0]
     rows = rows_of(part)
-    known = {signature(r) for r in rows}
+    known = set().union(*map(signatures, rows))
     unknown = sorted({f"{c.method} {c.route} with {sorted(c.query)}" for c in calls if c.signature not in known})
     assert not unknown, f"calls that are no row {rows[0]['id']} to {rows[-1]['id']} of calls.json: {unknown}"
     made = {c.signature for c in calls}
-    missing = [r["id"] for r in rows if signature(r) not in made]
+    missing = [r["id"] for r in rows if not signatures(r) & made]
     assert not missing, f"rows of calls.json the {part} did not call: {missing}"
 
 
@@ -975,8 +978,8 @@ def test_lead_times_reads_every_call_on_v2(tmp_path, monkeypatch):
 
 
 def test_every_inventory_row_was_recorded(tmp_path, monkeypatch):
-    """Runs last: a chief-dashboard row of calls.json that no program called on /api/v2 fails it. A program whose test
-    did not run here (a run with -k) is run first, so a run that called nothing cannot pass."""
+    """Runs after the programs' tests: a chief-dashboard row of calls.json that no program called on /api/v2 fails it.
+    A program whose test did not run here (a run with -k) is run first, so a run that called nothing cannot pass."""
     assert INVENTORY, f"{dispatch_v2_routes.CALLS} holds no {PROGRAM} row"
     assert [r["id"] for r in INVENTORY if not any(r["id"].startswith(PARTS[p]) for p in PARTS)] == []
     for part, run in SCENARIOS.items():
@@ -984,5 +987,97 @@ def test_every_inventory_row_was_recorded(tmp_path, monkeypatch):
             (tmp_path / part).mkdir()
             run(tmp_path / part, monkeypatch)
     made = {c.signature for calls in RECORDED.values() for c in calls if c.on_v2 and 200 <= c.status < 300}
-    missing = [r["id"] for r in INVENTORY if signature(r) not in made]
+    missing = [r["id"] for r in INVENTORY if not signatures(r) & made]
     assert not missing, f"rows of calls.json that no program called on /api/v2: {missing}"
+
+
+# The routes of the lists that a row of calls.json reads at one cut (its `at_cut`).
+CUT_ROUTES = {(r["method"], r["path"]) for r in INVENTORY if r.get("at_cut")}
+
+
+def query_of(call: Call) -> dict[str, str]:
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(call.url).query, keep_blank_values=True))
+
+
+def read_of(call: Call) -> tuple[str, frozenset]:
+    """The list a call reads a page of: its path, and its query but for the page's own keys (limit, offset, as_of)."""
+    return call.path, frozenset((k, v) for k, v in query_of(call).items() if k not in ("limit", "offset", "as_of"))
+
+
+class CutDispatch(FakeDispatch):
+    """FakeDispatch whose lists answer at a cut, as a route that declares `as_of` does (dispatch://INFRA-4771's R6):
+    the first page of each read of a list on a route of CUT_ROUTES names an instant of its own in `Dispatch-As-Of`
+    (CUTS, by the id of its Call). A later page sent with `as_of` is answered as the present is: the world does not
+    change."""
+
+    def __init__(self, world: World) -> None:
+        super().__init__(world)
+        self.cuts: dict[int, str] = {}
+        self.lock = threading.Lock()
+
+    def _answer(self, call: Call, payload):
+        answer = super()._answer(call, payload)
+        query = query_of(call)
+        if (call.method, call.route) in CUT_ROUTES and query.get("offset", "0") == "0" and "as_of" not in query:
+            with self.lock:
+                instant = self.cuts[id(call)] = (NOW + timedelta(microseconds=len(self.cuts) + 1)).isoformat()
+            answer.headers["Dispatch-As-Of"] = instant
+        return answer
+
+
+def later_pages_off_the_cut(fake: CutDispatch) -> list[str]:
+    """Each later page of a list on a route of CUT_ROUTES that does not send, as `as_of`, the instant that the first
+    page of its read (the last first page of the same list before it) named."""
+    out = []
+    for n, call in enumerate(fake.calls):
+        if (call.method, call.route) not in CUT_ROUTES or query_of(call).get("offset", "0") == "0":
+            continue
+        first = next((c for c in reversed(fake.calls[:n]) if read_of(c) == read_of(call)
+                      and query_of(c).get("offset", "0") == "0"), None)
+        if first is None or query_of(call).get("as_of") != fake.cuts.get(id(first)):
+            out.append(f"{call.method} {call.url}")
+    return out
+
+
+def test_every_list_read_by_offset_sends_the_cut(tmp_path, monkeypatch):
+    """Each program's run again (the page, dispatch-check, lead-times) against CutDispatch, with `as_of` declared on
+    each route of CUT_ROUTES (`dispatch_v2_routes.cut_routes`; the fake serves it there too): each `at_cut` row of the
+    program is recorded with a first page and a later page, each later page of a list on those routes sends its read's
+    instant, and each read of `sources.read_pages` passes the `uses` of its row. A whole-list read by offset that does
+    not go through the reader fails it."""
+    table = dispatch_v2_routes.cut_routes()
+    monkeypatch.setattr(dispatch_v2_routes, "routes", lambda: table)
+    for route in CUT_ROUTES:
+        name, keys = SERVED[route]
+        monkeypatch.setitem(SERVED, route, (name, keys | {"as_of"}))
+    reads: list[tuple[str, dict, object]] = []
+    original = sources.read_pages
+
+    def recording(get_page, path, query, *rest, **kw):
+        reads.append((path, dict(query), rest[0] if rest else kw.get("uses")))
+        return original(get_page, path, query, *rest, **kw)
+
+    monkeypatch.setattr(sources, "read_pages", recording)
+    monkeypatch.setattr(dc, "read_pages", recording)
+    for part, scenario in SCENARIOS.items():
+        reads.clear()
+        (tmp_path / part).mkdir()
+        run = scenario(tmp_path / part, monkeypatch, CutDispatch)
+        assert_on_v2(run, part)
+        calls, rows = run.fake.calls, [r for r in rows_of(part) if r.get("at_cut")]
+        assert rows, f"the {part} reads no list at one cut"
+        short = [r["id"] for r in rows
+                 if not any(c.signature == signature(r) and query_of(c).get("offset") == "0" for c in calls)
+                 or not any(c.signature in signatures(r) - {signature(r)} for c in calls)]
+        assert short == [], f"rows the {part} read at one cut with no first page or no later page: {short}"
+        off = later_pages_off_the_cut(run.fake)
+        assert off == [], f"{len(off)} later pages of the {part} that do not send their read's instant: {off[:4]}"
+        unlike = []
+        for path, query, uses in reads:
+            full = path if path.startswith(V2) else f"{V2}/{path}"
+            page = urllib.parse.urlencode({**query, "limit": 1, "offset": 0})
+            route = dispatch_v2_routes.check("GET", f"{SERVER}{full}?{page}")["path"]
+            found = [r for r in rows if signature(r) == ("GET", route, frozenset(query) | {"limit", "offset"})]
+            if len(found) != 1 or uses is None or set(uses) != set(found[0]["uses"]):
+                unlike.append(f"{full} with {sorted(query)}: uses {uses}, rows {[(r['id'], r['uses']) for r in found]}")
+        assert unlike == [], f"reads of the {part} whose `uses` is not their row's: {unlike}"

@@ -63,7 +63,9 @@ reloads.
   (`GET /api/v2/artifacts/{id}/versions`). Each list is read whole at the route's largest `limit`, at one cut: the
   later pages send the first page's `Dispatch-As-Of` as `as_of` where it names one, and a list that changed during
   the read (a repeated row, a kept count or a `total` that moved) is read again, three reads at most
-  (`sources.read_pages`).
+  (`sources.read_pages`). A later page at the cut that leaves out a member its caller uses (`Dispatch-As-Of-Absent`),
+  or whose `as_of` is refused, sends the read back to the present; one that leaves out only other members is kept.
+  Each call names the members it uses beside its row of `scripts/tests/dispatch_v2/calls.json` (`uses`).
 - Overrides: `streams.json` above (`STREAMS_REGISTRY` sets its path).
 - Open asks of every Dispatch project (`GET /api/v2/asks?state=open&project=`): counted per stream (on the stream
   issue or its `scope_issues`) when the ask waits on a person and its issue is assigned to sami@theorem.dev or has

@@ -110,12 +110,21 @@ import subprocess
 import sys
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .redrive import ACK_MINUTES, NOT_LEADS, STATE_DIR, Driver, Ledger, Wait
 from .sources import V2, Dispatch, SourceError, read_pages, sort_asks
+
+# The members each list read of `read` uses from its rows, as scripts/tests/dispatch_v2/calls.json names them beside
+# its row (`uses`): a page at a cut that leaves out only other members is kept (`sources.read_pages`). The issues (D1)
+# feed `evaluate` and `meta`, the live sessions (D2) `live`, the open asks (D3) `evaluate`'s waits and `sort_asks`; a
+# node's references (D12) are `_follow_ups`'s, keyed by node, source_seq, block, kind and direction.
+ISSUE_USES = ("claim", "key", "labels", "parent", "resolved_priority", "status")
+AGENT_USES = ("session_id", "title")
+ASK_USES = ("created_at", "id", "issue_key", "question", "waiting_on")
+REFERENCE_USES = ("block", "created_at", "direction", "kind", "node", "source_seq")
 
 SAMI = "sami@theorem.dev"
 QUIET = dt.timedelta(hours=24)
@@ -233,13 +242,14 @@ def _get(api: Dispatch, path: str, **query):
     raise SourceError(str(err)[:300], err.status, err.code)
 
 
-def _pages(api: Dispatch, path: str, **query) -> list[tuple[dict, dict]]:
-    """Every row of the v2 list at PATH, each with the page that held it (`sources.read_pages`)."""
-    return read_pages(lambda p, q: _get(api, p, **q), path, query)
+def _pages(api: Dispatch, path: str, *, uses: Collection[str] | None = None, **query) -> list[tuple[dict, dict]]:
+    """Every row of the v2 list at PATH, each with the page that held it, of which the caller uses USES
+    (`sources.read_pages`)."""
+    return read_pages(lambda p, q: _get(api, p, **q), path, query, uses)
 
 
-def _list(api: Dispatch, path: str, **query) -> list[dict]:
-    return [row for row, _ in _pages(api, path, **query)]
+def _list(api: Dispatch, path: str, *, uses: Collection[str] | None = None, **query) -> list[dict]:
+    return [row for row, _ in _pages(api, path, uses=uses, **query)]
 
 
 def _text(api: Dispatch, artifact_id: str) -> str:
@@ -432,7 +442,7 @@ def _follow_ups(api: Dispatch, kind: str, key: str, node_id: str) -> tuple[list[
     for r in replies or []:
         if (r.get("author") or {}).get("kind") == "session":
             out.append((r["created_at"], f"session reply {r.get('id', '')}"))
-    edges = _list(api, "references", to=f"dispatch://{key}/{kind}/{node_id}")
+    edges = _list(api, "references", uses=REFERENCE_USES, to=f"dispatch://{key}/{kind}/{node_id}")
     for e in edges:
         if e.get("direction", "in") != "in":
             continue
@@ -456,9 +466,9 @@ def read(api: Dispatch, scope: Scope, github: PrReader, project_keys: list[str],
     key_re = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(project_keys))) + r")-\d+\b")
     ask_projects = sorted({scope.project} | {k.rsplit("-", 1)[0] for k in scope.issues})
     with cf.ThreadPoolExecutor(24) as pool:
-        f_list = pool.submit(_list, api, "issues", project=scope.project)
-        f_live = pool.submit(_list, api, "agents")
-        f_asks = [pool.submit(_pages, api, "asks", state="open", project=p) for p in ask_projects]
+        f_list = pool.submit(_list, api, "issues", uses=ISSUE_USES, project=scope.project)
+        f_live = pool.submit(_list, api, "agents", uses=AGENT_USES)
+        f_asks = [pool.submit(_pages, api, "asks", uses=ASK_USES, state="open", project=p) for p in ask_projects]
         f_audit = pool.submit(_audit_text, api, scope.audit) if scope.audit else None
         issues = {i["key"]: i for i in f_list.result()}
         open_keys = [k for k, v in issues.items() if v["status"] not in ("done", "icebox")]

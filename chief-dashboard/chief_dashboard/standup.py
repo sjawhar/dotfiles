@@ -59,6 +59,9 @@ QUIET_SECONDS = 30  # how often a quiet room is read, so an open page is no stan
 WATCHED_SECONDS = 120  # a room whose page was shown this recently is read at the meeting's pace
 MAX_LINE = 20000  # what Sami may type in one line; Dispatch's own message limit is 32000
 SPEAK_LIMIT = 4000  # the most text sent to the voice service for one line
+# The members `read_thread` uses from the room's messages list (ST1; scripts/tests/dispatch_v2/calls.json's `uses`):
+# `sources.read_pages` keeps a page at a cut that leaves out only other members.
+MESSAGE_USES = ("author", "body", "created_at", "id", "replies")
 # Sami's words are posted under the dashboard's Dispatch bearer, which Dispatch authors as a session. This first
 # line says whose words they are, to a lead reading the thread and to Sami reading it in Dispatch's web app.
 SAMI_MARK = "Sami Jawhar, in the standup room:"
@@ -147,7 +150,7 @@ def to_line(msg: dict) -> Line | None:
 def read_thread(d: Dispatch, issue: str = ISSUE) -> list[Line]:
     """Every line said on the issue, oldest first: each thread's root and its replies."""
     lines: list[Line] = []
-    for root in d.rows(f"{V2}/issues/{urllib.parse.quote(issue)}/messages"):
+    for root in d.rows(f"{V2}/issues/{urllib.parse.quote(issue)}/messages", uses=MESSAGE_USES):
         for msg in [root, *(root.get("replies") or [])]:
             if isinstance(msg, dict) and (ln := to_line(msg)):
                 lines.append(ln)

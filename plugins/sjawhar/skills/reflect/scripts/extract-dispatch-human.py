@@ -47,6 +47,10 @@ EVENTS_LIMIT = 200
 LIST_READS = 3  # the reads of a whole list, at most, when it changes during each (list_rows)
 # The codes of Dispatch's HTTP 400 answer to an `as_of` that a list cannot answer (dispatch://INFRA-6278's R7).
 CUT_REFUSED = ("AS_OF_NOT_SERVED", "INVALID_AS_OF")
+# The members projects() and issues() use from their lists' rows (E2, E3; scripts/tests/dispatch_v2/calls.json's
+# `uses`): list_rows keeps a page at a cut that leaves out only other members.
+PROJECT_USES = ("key",)
+ISSUE_USES = ("key", "updated_at")
 # The API root and bearer token, resolved once by main() through dispatch_settings().
 BASE_URL = ""
 TOKEN = ""
@@ -284,6 +288,22 @@ def answer(path: str):
         return json.loads(resp.read()), resp.headers
 
 
+def leaves_out_used(absent: str | None, uses: tuple[str, ...] | None) -> bool:
+    """Whether a page's `Dispatch-As-Of-Absent` header ABSENT names a member the caller uses. It holds JSON pointers
+    into the answer, comma-separated (dispatch://INFRA-6278's R7): one under /items/<n>/ names the row member of its
+    next segment, which counts where USES holds it; any other pointer (/total), and every pointer where USES is None,
+    counts as used."""
+    if not absent:
+        return False
+    for pointer in absent.split(","):
+        parts = pointer.strip().split("/")
+        if uses is None or len(parts) < 4 or parts[:2] != ["", "items"] or not parts[2].isdigit():
+            return True
+        if parts[3].replace("~1", "/").replace("~0", "~") in uses:
+            return True
+    return False
+
+
 def refused_cut(e: urllib.error.HTTPError) -> bool:
     """Whether E is Dispatch's HTTP 400 for an `as_of` that the list cannot answer (a code of CUT_REFUSED)."""
     if e.code != 400:
@@ -295,16 +315,17 @@ def refused_cut(e: urllib.error.HTTPError) -> bool:
     return isinstance(body, dict) and body.get("code") in CUT_REFUSED
 
 
-def list_rows(path: str, query: dict[str, str], limit: int) -> list[dict]:
-    """Every row of the Dispatch list at PATH, read at one cut. A read of the list reads its first page at the present;
-    where that answer names an instant in its `Dispatch-As-Of` header, every later page of the read sends it as
-    `as_of`, and where it names none, no page sends `as_of`. Pages of LIMIT rows are read from offset 0 until a page is
-    shorter than LIMIT or the offset reaches the newest page's `total`. A row is kept once, by its `key`. The list can
-    change while it is read: when a key repeats, the rows kept differ in number from the last page's `total`, or a
-    later page's `total` differs from the first page's, the whole list is read again. When a later page names a member
-    its cut leaves out (`Dispatch-As-Of-Absent`) or its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is
-    read again at the present, with no `as_of` on any page of that read or a later one. After LIST_READS reads in all,
-    a RuntimeError names PATH, `total` and the count of distinct keys."""
+def list_rows(path: str, query: dict[str, str], limit: int, uses: tuple[str, ...] | None = None) -> list[dict]:
+    """Every row of the Dispatch list at PATH, read at one cut, of which the caller uses USES (None: every member). A
+    read of the list reads its first page at the present; where that answer names an instant in its `Dispatch-As-Of`
+    header, every later page of the read sends it as `as_of`, and where it names none, no page sends `as_of`. Pages of
+    LIMIT rows are read from offset 0 until a page is shorter than LIMIT or the offset reaches the newest page's
+    `total`. A row is kept once, by its `key`. The list can change while it is read: when a key repeats, the rows kept
+    differ in number from the last page's `total`, or a later page's `total` differs from the first page's, the whole
+    list is read again. When a later page names a member of USES that its cut leaves out (`Dispatch-As-Of-Absent`,
+    leaves_out_used) or its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is read again at the present,
+    with no `as_of` on any page of that read or a later one; a page that leaves out only other members is kept. After
+    LIST_READS reads in all, a RuntimeError names PATH, `total` and the count of distinct keys."""
     at_cut = True
     for _ in range(LIST_READS):
         rows: dict[str, dict] = {}
@@ -323,7 +344,7 @@ def list_rows(path: str, query: dict[str, str], limit: int) -> list[dict]:
             if offset == 0:
                 first = page["total"]
                 cut = headers.get("Dispatch-As-Of") if at_cut else None
-            elif cut and headers.get("Dispatch-As-Of-Absent"):
+            elif cut and leaves_out_used(headers.get("Dispatch-As-Of-Absent"), uses):
                 at_cut, changed = False, True
                 break
             total = page["total"]
@@ -343,11 +364,11 @@ def list_rows(path: str, query: dict[str, str], limit: int) -> list[dict]:
 
 
 def projects() -> list[str]:
-    return [p["key"] for p in list_rows("/projects", {}, PROJECTS_LIMIT)]
+    return [p["key"] for p in list_rows("/projects", {}, PROJECTS_LIMIT, PROJECT_USES)]
 
 
 def issues(project: str, since: str) -> list[str]:
-    rows = list_rows("/issues", {"project": project}, ISSUES_LIMIT)
+    rows = list_rows("/issues", {"project": project}, ISSUES_LIMIT, ISSUE_USES)
     return [r["key"] for r in rows if (r.get("updated_at") or "") >= since]
 
 

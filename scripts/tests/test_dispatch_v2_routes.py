@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """scripts/tests/dispatch_v2_routes.py: each call of dispatch_v2/calls.json is a route of dispatch_v2/routes.json, the
-calls of an edit that changes only the API version in each path are refused, and `missing` names each call that an
-OpenAPI document does not serve. No test reads a network: the document of the last test is built from routes.json."""
+calls of an edit that changes only the API version in each path are refused, a read at one cut sends `as_of` only where
+the table declares it, the agents rows send `after` only where the table declares it, and `missing` names each call
+that an OpenAPI document does not serve and what it declares of the reads at one cut. No test reads a network: each
+document is built from routes.json."""
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import subprocess
@@ -13,6 +16,7 @@ import tempfile
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_v2_routes  # noqa: E402 - found through the path above
@@ -31,6 +35,10 @@ PREFIX_ONLY = [
     ("/api/v2/issues?updated_since=T", "GET /api/v2/issues declares no query key updated_since"),
     ("/api/v2/issues/K/events?order=desc&limit=1", "GET /api/v2/issues/{key}/events declares no query key order"),
 ]
+CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant a first page's Dispatch-As-Of can name, sent as `as_of`
+AGENTS = ("GET", dispatch_v2_routes.AGENTS)
+# Each agents read, by its row id: the page's (S6) and dispatch-check's (D2).
+AGENTS_READS = ("S6", "D2")
 
 
 def filled(row: dict) -> str:
@@ -81,6 +89,59 @@ class RouteTable(unittest.TestCase):
                 served.append(f"GET {url} is served by {route['method']} {route['path']}")
         self.assertEqual(served, [])
 
+    def test_the_cut_key_is_refused_where_the_table_does_not_declare_it(self) -> None:
+        """A later page of a read at one cut sends `as_of`. On routes.json at 36267ca7, which declares it on no route,
+        check refuses a call of S3 with it, as production answers 400 QUERY_KEY_UNKNOWN; on a copy of the table that
+        declares it on S3's route, and on cut_routes, the same call is served."""
+        table = dispatch_v2_routes.routes()
+        self.assertEqual(table["commit"][:8], "36267ca7")
+        row = next(r for r in dispatch_v2_routes.calls() if r["id"] == "S3")
+        self.assertEqual(row["at_cut"], ["as_of"])
+        url = f"{filled(row)}&{urllib.parse.urlencode({'as_of': CUT})}"
+        with self.assertRaises(dispatch_v2_routes.QueryKeyUnknown) as e:
+            dispatch_v2_routes.check("GET", url)
+        self.assertEqual((e.exception.route["path"], e.exception.keys), (row["path"], ["as_of"]))
+        self.assertIn(f"GET {url}: GET {row['path']} declares no query key as_of", str(e.exception))
+        declares = copy.deepcopy(table)
+        route = next(r for r in declares["routes"] if route_of(r) == route_of(row))
+        route["query"] = sorted([*route["query"], "as_of"])
+        cut = dispatch_v2_routes.cut_routes()
+        for name, served in (("the copy", declares), ("cut_routes", cut)):
+            with self.subTest(table=name), mock.patch.object(dispatch_v2_routes, "routes", lambda t=served: t):
+                self.assertEqual(dispatch_v2_routes.check("GET", url)["path"], row["path"])
+        # cut_routes adds `as_of` to the route of each row that holds it, and changes nothing else.
+        at_cut = {route_of(r) for r in dispatch_v2_routes.calls() if r.get("at_cut")}
+        want = [{**r, "query": sorted([*r["query"], "as_of"])} if route_of(r) in at_cut else r for r in table["routes"]]
+        self.assertEqual(cut["routes"], want)
+        self.assertEqual(len(at_cut), 7)  # projects, issues, asks, agents, versions, messages, references
+
+    def test_the_agents_rows_send_after_where_the_table_declares_it(self) -> None:
+        """The agents reads (S6, D2) read by session id, each later page with `after`, exactly where routes.json
+        declares `after` on GET /api/v2/agents (plan W7d): calls.json then holds a later-page row of each with `after`,
+        and else holds none. So a capture that adds `after` fails this test until the reads switch."""
+        def out_of_step(table: dict) -> list[str]:
+            (route,) = [r for r in table["routes"] if route_of(r) == AGENTS]
+            declared = "after" in route["query"]
+            problems = []
+            for read in AGENTS_READS:
+                rows = [r for r in dispatch_v2_routes.calls() if route_of(r) == AGENTS
+                        and (r["id"] == read or r["id"].startswith(f"{read}-"))]
+                self.assertTrue(rows, f"calls.json holds no row of {read} on {AGENTS}")
+                if declared != any("after" in r["query"] for r in rows):
+                    problems.append(f"{read}: routes.json {'declares' if declared else 'does not declare'} after on "
+                                    f"GET {AGENTS[1]}, and calls.json holds {'no' if declared else 'a'} later-page "
+                                    "row of it with after")
+            return problems
+
+        table = dispatch_v2_routes.routes()
+        self.assertEqual(out_of_step(table), [])
+        # The control: a capture that adds `after` to the agents route names both reads.
+        captured = copy.deepcopy(table)
+        for route in captured["routes"]:
+            if route_of(route) == AGENTS:
+                route["query"] = sorted({*route["query"], "after"})
+        self.assertEqual([p.split(":", 1)[0] for p in out_of_step(captured)], list(AGENTS_READS))
+
     def test_missing_names_each_call_a_document_does_not_serve(self) -> None:
         table = dispatch_v2_routes.routes()["routes"]
         rows = dispatch_v2_routes.calls()
@@ -100,18 +161,40 @@ class RouteTable(unittest.TestCase):
         # What `missing` must print: each row of the lost route, and each row of the other route that sends the key.
         want = {r["id"]: f"{r['method']} {r['path']}: no operation" for r in rows if route_of(r) == gone}
         want |= {r["id"]: f"declares no query key {key}" for r in rows if route_of(r) == cut and key in r["query"]}
+        # A third document serves every row and declares `as_of` on S3's route and `after` on the agents route, which
+        # routes.json at 36267ca7 declares on neither.
+        s3_route = route_of(next(r for r in rows if r["id"] == "S3"))
+        added = {s3_route: "as_of", AGENTS: "after"}
+        self.assertEqual([r for r in table if route_of(r) in added and added[route_of(r)] in r["query"]], [])
+        declares = [{**r, "query": sorted([*r["query"], added[route_of(r)]])} if route_of(r) in added else r
+                    for r in table]
+        # After those lines, whatever the document serves, `missing` prints whether it declares `as_of` on the route of
+        # each of the 18 reads by offset, then whether it declares `after` on the agents route, and they do not change
+        # its exit status.
+        by_offset = [r for r in rows if "offset" in r["query"]]
+        self.assertEqual(len(by_offset), 18)
+        self.assertEqual([r["id"] for r in rows if r.get("at_cut") == ["as_of"]], [r["id"] for r in by_offset])
+        self.assertEqual([r["id"] for r in rows if r.get("uses")], [r["id"] for r in by_offset])
+        undeclared = [f"{r['id']} as_of not declared" for r in by_offset] + ["agents after not declared"]
+        declared = [f"{r['id']} as_of {'declared' if route_of(r) == s3_route else 'not declared'}" for r in by_offset]
+        declared.append("agents after declared")
+        self.assertIn("S3 as_of declared", declared)
         with tempfile.TemporaryDirectory() as tmp:
             runs = []
-            for name, routes in (("whole", table), ("part", part)):
+            for name, routes in (("whole", table), ("part", part), ("declares", declares)):
                 path = Path(tmp, f"{name}.json")
                 path.write_text(json.dumps(document(routes)))
                 runs.append(subprocess.run([sys.executable, dispatch_v2_routes.__file__, "missing", str(path)],
                                            check=False, capture_output=True, text=True, timeout=60))
-        whole, partial = runs
-        self.assertEqual((whole.returncode, whole.stdout, whole.stderr), (0, "", ""))
+        whole, partial, cuts = runs
+        self.assertEqual((whole.returncode, whole.stdout, whole.stderr), (0, "\n".join(undeclared) + "\n", ""))
+        self.assertEqual((cuts.returncode, cuts.stdout, cuts.stderr), (0, "\n".join(declared) + "\n", ""))
         self.assertEqual((partial.returncode, partial.stderr), (1, ""))
-        printed = {line.split(" ", 1)[0]: line for line in partial.stdout.splitlines()}
-        self.assertEqual(len(printed), len(partial.stdout.splitlines()), partial.stdout)
+        lines = partial.stdout.splitlines()
+        named = lines[:len(lines) - len(undeclared)]
+        self.assertEqual(lines[len(named):], undeclared)
+        printed = {line.split(" ", 1)[0]: line for line in named}
+        self.assertEqual(len(printed), len(named), partial.stdout)
         self.assertEqual(sorted(printed), sorted(want))
         for row_id, line in printed.items():
             self.assertIn(want[row_id], line)

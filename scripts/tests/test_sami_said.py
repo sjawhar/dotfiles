@@ -35,10 +35,21 @@ import urllib.request
 from collections.abc import Container
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_v2_routes  # noqa: E402 - found through the path above
-from dispatch_v2_routes import BOUNDS, Call, Refused, inventory_gaps, key_unknown, page, params_of  # noqa: E402
+from dispatch_v2_routes import (  # noqa: E402
+    BOUNDS,
+    Call,
+    Refused,
+    inventory_gaps,
+    key_unknown,
+    page,
+    params_of,
+    signature,
+    signatures,
+)
 
 SCRIPT = Path(__file__).parents[1] / "sami-said"
 UTC = timezone.utc
@@ -549,6 +560,8 @@ class KeptBetweenRuns(unittest.TestCase):
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # Production's issues page and newest event for sami-said's calls (dispatch_v2/sami-said.json).
 SAMI_SAID = json.loads((dispatch_v2_routes.DATA / "sami-said.json").read_text())
+# Production's error envelope of a 400 answer (dispatch_v2/query-key-unknown.json), whose `code` a fake's refusal sets.
+REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
 # Each route the fake serves: its handler, and the query keys it serves. A key the route declares and the fake does
 # not serve is refused, so the fake never answers a filter it ignored.
 SERVED = {
@@ -611,15 +624,18 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
     PAUSE_S = 4.0
     # The issues list as a list that changes while it is read. CUT: the instant the first page of each read names in
     # its Dispatch-As-Of header, where the fake then takes `as_of` as a route that names a cut declares it (None: it
-    # names none and takes no `as_of`, as production at 36267ca7). MOVES: the reads (the first is 1) during which, once
+    # names none and takes no `as_of`, as production at 36267ca7); a test that sets it runs check against
+    # dispatch_v2_routes.cut_routes, which declares `as_of` there. MOVES: the reads (the first is 1) during which, once
     # their first page is served, its last row and the first row of the next page swap places. DROPS: the reads during
-    # which, then, the row at DROPPED_AT leaves the list. FAULT: how a later page sent with `as_of` is answered,
-    # "absent" (its rows leave out `updated_at`, which Dispatch-As-Of-Absent names) or "refused" (HTTP 400
-    # AS_OF_NOT_SERVED). READS: the reads so far, counted by their pages at offset 0.
+    # which, then, the row at DROPPED_AT leaves the list. A later page sent with `as_of` leaves ABSENT out of each of
+    # its rows and names it in Dispatch-As-Of-Absent, one JSON pointer per row (/items/<n>/<member>), or, with REFUSE,
+    # is HTTP 400 with that code in production's error envelope. READS: the reads so far, counted by their pages at
+    # offset 0.
     cut: str | None = None
     moves: Container[int] = ()
     drops: Container[int] = ()
-    fault: str | None = None
+    absent: str | None = None
+    refuse: str | None = None
     reads = 0
     DROPPED_AT = 1  # on the first page
 
@@ -653,12 +669,8 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
 
     def route_of(self) -> str:
         """The route template of routes.json that serves this call (dispatch_v2_routes.check). Where check refuses the
-        call, production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404. A fake
-        that names a cut (CUT) declares `as_of` too."""
+        call, production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
         url = urllib.parse.urlsplit(self.path)
-        if self.cut:
-            url = url._replace(query=urllib.parse.urlencode(
-                [(k, v) for k, v in urllib.parse.parse_qsl(url.query, keep_blank_values=True) if k != "as_of"]))
         try:
             return dispatch_v2_routes.check("GET", url.geturl())["path"]
         except dispatch_v2_routes.QueryKeyUnknown as e:
@@ -672,11 +684,12 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
                                                    if start is None or when(i["updated_at"]) >= start]
         answer = page("/api/v2/issues", found, query)
         at_cut = answer["offset"] > 0 and "as_of" in query
-        if at_cut and self.fault == "refused":
-            raise Refused(400, {"code": "AS_OF_NOT_SERVED", "error": "fake: this list answers no as_of"})
-        if at_cut and self.fault == "absent":
-            self.named["Dispatch-As-Of-Absent"] = "updated_at"
-            answer["items"] = [{"key": i["key"]} for i in answer["items"]]
+        if at_cut and self.refuse:
+            raise Refused(400, {**REFUSAL, "code": self.refuse})
+        if at_cut and self.absent:
+            answer["items"] = [{k: v for k, v in i.items() if k != self.absent} for i in answer["items"]]
+            self.named["Dispatch-As-Of-Absent"] = ",".join(f"/items/{n}/{self.absent}"
+                                                           for n in range(len(answer["items"])))
         if answer["offset"] == 0:
             FakeDispatch.reads += 1
             if self.cut:
@@ -822,8 +835,8 @@ def event(eid: int, t: datetime, kind: str, payload: dict, actor: str = "sami@th
 def start_dispatch(base: Path) -> tuple[http.server.ThreadingHTTPServer, dict]:
     """The fake Dispatch with its events, serving; and the environment that points sami-said at it."""
     older = [event(i, at(-300 + i), "artifact.version", {"name": "spec.md"}) for i in range(1, 200)]
-    FakeDispatch.mode, FakeDispatch.cut, FakeDispatch.fault, FakeDispatch.reads = None, None, None, 0
-    FakeDispatch.moves, FakeDispatch.drops = (), ()
+    FakeDispatch.mode, FakeDispatch.cut, FakeDispatch.reads = None, None, 0
+    FakeDispatch.moves, FakeDispatch.drops, FakeDispatch.absent, FakeDispatch.refuse = (), (), None, None
     FakeDispatch.seen, FakeDispatch.subscribes, FakeDispatch.pongs, FakeDispatch.faults = [], [], [], []
     FakeDispatch.issues, FakeDispatch.messages, FakeDispatch.calls = issue_rows(datetime.now(UTC)), {}, []
     FakeDispatch.events = older + [
@@ -1134,42 +1147,58 @@ class DispatchCalls(DispatchRun):
         self.assertEqual([(c.route, c.status) for c in FakeDispatch.calls], [(None, 400), (None, 400), (None, 404)])
 
 
-# sami-said loaded as a module, so a test calls api_list and reads the rows it returns. Its dataclasses need it in
-# sys.modules while it loads.
+# sami-said loaded as a module, so a test calls recent_event and reads the rows api_list returns it. Its dataclasses
+# need it in sys.modules while it loads.
 LOADER = importlib.machinery.SourceFileLoader("sami_said", str(SCRIPT))
 SAID = sys.modules[LOADER.name] = importlib.util.module_from_spec(importlib.util.spec_from_loader(LOADER.name, LOADER))
 LOADER.exec_module(SAID)
 CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
 EVERY = range(1, 100)  # the read numbers of a list that changes on every read
+SS1 = next(r for r in INVENTORY if r["id"] == "SS1")  # the issues list recent_event reads, and the members it uses
 
 
 class DispatchWholeList(DispatchRun):
     """api_list reads a whole list at one cut (dispatch://INFRA-4077/spec, R1; check c-dotfiles-whole-lists), here
-    the fake's issues list: three pages at the route's largest limit, which can change during a read (MOVES, DROPS),
-    name an instant in the Dispatch-As-Of header of each read's first page (CUT), and answer a later page at that cut
-    without a member or with a refusal (FAULT)."""
+    the fake's issues list as recent_event reads it (SS1): three pages at the route's largest limit, which can change
+    during a read (MOVES, DROPS), name an instant in the Dispatch-As-Of header of each read's first page (CUT), and
+    answer a later page at that cut without a member (ABSENT) or with a refusal (REFUSE). recent_event passes api_list
+    the members it uses, which calls.json names as SS1's `uses`."""
 
     def read(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,
-             fault: str | None = None) -> tuple[list[dict], list[str]]:
-        """The rows api_list returns for the issues list of the first lookback, and the keys that list holds."""
-        kept, FakeDispatch.issues = FakeDispatch.issues, issue_rows(datetime.now(UTC))
+             absent: str | None = None, refuse: str | None = None,
+             issues: list[dict] | None = None) -> tuple[list[dict], list[str], object]:
+        """The rows api_list returns recent_event for the issues list of its first lookback, the keys that list holds,
+        and the `uses` recent_event passes api_list. ISSUES: the list's rows (issue_rows by default)."""
+        kept, FakeDispatch.issues = FakeDispatch.issues, issues or issue_rows(datetime.now(UTC))
         keys = [i["key"] for i in FakeDispatch.issues]
-        FakeDispatch.moves, FakeDispatch.drops, FakeDispatch.cut, FakeDispatch.fault = moves, drops, cut, fault
+        FakeDispatch.moves, FakeDispatch.drops, FakeDispatch.cut = moves, drops, cut
+        FakeDispatch.absent, FakeDispatch.refuse = absent, refuse
         FakeDispatch.reads, FakeDispatch.calls = 0, []
         cfg = SAID.DispatchConfig(url=f"http://127.0.0.1:{self.server.server_port}", token="test-token")
-        window = {"updated_from": stamp(datetime.now(UTC) - timedelta(minutes=10))}
+        table = dispatch_v2_routes.cut_routes() if cut else dispatch_v2_routes.routes()
+        lists, api_list = [], SAID.api_list
+
+        def recording(*args, **kwargs):
+            rows = api_list(*args, **kwargs)
+            lists.append((rows, args[4] if len(args) > 4 else kwargs.get("uses")))
+            return rows
+
         try:
-            return SAID.api_list(cfg, "/api/v2/issues", window, SAID.ISSUES_LIMIT), keys
+            with mock.patch.object(SAID, "api_list", recording), \
+                    mock.patch.object(dispatch_v2_routes, "routes", lambda: table):
+                SAID.recent_event(cfg, datetime.now(UTC))
         finally:
             FakeDispatch.issues, FakeDispatch.moves, FakeDispatch.drops = kept, (), ()
-            FakeDispatch.cut, FakeDispatch.fault = None, None
+            FakeDispatch.cut, FakeDispatch.absent, FakeDispatch.refuse = None, None, None
+        self.assertEqual(len(lists), 1, "recent_event read the issues list of more than its first lookback")
+        return lists[0][0], keys, lists[0][1]
 
     def pages(self) -> list[dict]:
         """The query of each page of the issues list the last read asked for."""
         return [c.query for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
 
     def test_api_list_a_row_moved_in_the_first_read_only_is_read_once_after_a_second_read(self):
-        got, keys = self.read(moves=(1,))
+        got, keys, _ = self.read(moves=(1,))
         self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
         self.assertEqual(FakeDispatch.reads, 2)
 
@@ -1178,8 +1207,8 @@ class DispatchWholeList(DispatchRun):
             self.read(moves=EVERY)
         self.assertEqual(FakeDispatch.reads, 3)
         total = len(issue_rows(datetime.now(UTC)))
-        self.assertEqual(str(e.exception), f"GET /api/v2/issues: none of 3 reads held each row once: total {total}, "
-                                           f"{total - 1} distinct keys")
+        failed = f"GET /api/v2/issues: none of 3 reads held each row once: total {total}, {total - 1} distinct keys"
+        self.assertEqual(str(e.exception), failed)
         # The program's run fails as a failed read of Dispatch fails: no Dispatch row, --dispatch FAILED, status 1.
         FakeDispatch.moves, FakeDispatch.reads = EVERY, 0
         try:
@@ -1187,14 +1216,17 @@ class DispatchWholeList(DispatchRun):
         finally:
             FakeDispatch.moves = ()
         self.assertEqual((done.returncode, FakeDispatch.reads, self.dispatch_rows(found)), (1, 3, []), done.stderr)
-        self.assertIn(f"--dispatch FAILED, so no Dispatch rows are listed and dispatch-turn authors are unchecked: "
-                      f"{e.exception}", done.stderr)
+        lines = done.stderr.splitlines()
+        self.assertIn("sami-said: --dispatch FAILED, so no Dispatch rows are listed and dispatch-turn authors are "
+                      f"unchecked: {failed}", lines)
+        self.assertEqual(lines[-1], "sami-said: --dispatch FAILED: Dispatch was not read, so its rows are missing, not "
+                                    "absent; exit status 1")
 
     def test_api_list_the_cut_of_the_first_page_is_sent_on_every_later_page(self):
-        got, keys = self.read(cut=CUT)
+        got, keys, _ = self.read(cut=CUT)
         self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
         self.assertEqual([q.get("as_of") for q in self.pages()], [None, CUT, CUT])
-        got, keys = self.read()
+        got, keys, _ = self.read()
         self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
         self.assertEqual(len(self.pages()), 3)
         self.assertFalse([q for q in self.pages() if "as_of" in q])
@@ -1202,20 +1234,64 @@ class DispatchWholeList(DispatchRun):
     def test_api_list_a_row_that_leaves_before_the_readers_place_is_read_again(self):
         # No key repeats in the first read, and the rows it keeps (the dropped row, not the row that moved up onto the
         # first page) equal the last page's `total`: only that `total`, one less than the first page's, shows it.
-        got, keys = self.read(drops=(1,))
+        got, keys, _ = self.read(drops=(1,))
         del keys[FakeDispatch.DROPPED_AT]
         self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
         self.assertEqual(FakeDispatch.reads, 2)
 
     def test_api_list_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_at_the_present(self):
-        for fault in ("absent", "refused"):
+        used = "updated_at"
+        self.assertIn(used, SS1["uses"])
+        for fault in ("absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF"):
             with self.subTest(fault=fault):
-                got, keys = self.read(cut=CUT, fault=fault)
+                absent, refuse = (used, None) if fault == "absent" else (None, fault)
+                got, keys, _ = self.read(cut=CUT, absent=absent, refuse=refuse)
                 self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
-                self.assertEqual([sorted(r) for r in got if sorted(r) != ["key", "updated_at"]], [])
+                self.assertEqual([r["key"] for r in got if not set(SS1["uses"]) <= set(r)], [])
                 self.assertEqual(FakeDispatch.reads, 2)
                 # The first read's second page, at the cut; then the whole list again at the present.
-                self.assertEqual([q.get("as_of") for q in self.pages()], [None, CUT, None, None, None])
+                pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
+                self.assertEqual(pages, [(None, 200), (CUT, 400 if refuse else 200), (None, 200), (None, 200),
+                                         (None, 200)])
+
+    def test_api_list_a_cut_that_leaves_out_only_unused_members_is_kept(self):
+        unused = "title"  # a member of an issue row that recent_event does not use
+        self.assertNotIn(unused, SS1["uses"])
+        issues = [{**i, unused: f"Issue {i['key']}"} for i in issue_rows(datetime.now(UTC))]
+        got, keys, _ = self.read(cut=CUT, absent=unused, issues=issues)
+        self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
+        self.assertEqual(FakeDispatch.reads, 1)
+        self.assertEqual([q.get("as_of") for q in self.pages()], [None, CUT, CUT])
+        # The later pages' rows, kept at the cut, lack only the member recent_event does not use.
+        self.assertEqual(sum(unused not in r for r in got), len(got) - BOUNDS["/api/v2/issues"][1])
+        self.assertEqual([r["key"] for r in got if not set(SS1["uses"]) <= set(r)], [])
+
+    def test_every_list_read_by_offset_sends_the_cut(self):
+        """sami-said's run again (as DispatchCalls runs it, which reads each list sami-said reads by offset) against the
+        fake with an instant on each first page of its issues list (CUT) and `as_of` declared on each route that a row
+        of calls.json reads at one cut (cut_routes): each `at_cut` row of sami-said is recorded with a first page and a
+        later page, each later page sends its read's instant, and recent_event passes api_list the row's `uses`."""
+        rows = [r for r in INVENTORY if r.get("at_cut")]
+        self.assertEqual([r["id"] for r in rows], ["SS1"])
+        table = dispatch_v2_routes.cut_routes()
+        FakeDispatch.cut, FakeDispatch.reads = CUT, 0
+        try:
+            with mock.patch.object(dispatch_v2_routes, "routes", lambda: table):
+                done, found = self.run_with(None)
+        finally:
+            FakeDispatch.cut = None
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
+        self.assertEqual(FakeDispatch.reads, 1)  # one read of the list: CUT is the instant of each later page's read
+        for row in rows:
+            pages = [c for c in FakeDispatch.calls if c.signature in signatures(row)]
+            self.assertEqual([c.signature for c in pages if c.query.get("offset") == "0"], [signature(row)])
+            later = [(c.query.get("as_of"), c.status) for c in pages if c.query.get("offset") != "0"]
+            self.assertTrue(later, [c.query for c in pages])
+            self.assertEqual(later, [(CUT, 200)] * len(later))
+        _, _, uses = self.read(cut=CUT)
+        self.assertIsNotNone(uses, "recent_event passes api_list no `uses`")
+        self.assertEqual(sorted(uses), SS1["uses"])
 
 
 if __name__ == "__main__":
