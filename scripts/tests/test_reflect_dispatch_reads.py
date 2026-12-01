@@ -10,8 +10,8 @@ time: it honours limit, offset and after, and refuses a limit above the route's 
 dispatch_v2_routes.check on each call, so a call production does not serve gets 404 and an undeclared query key gets
 production's 400 QUERY_KEY_UNKNOWN, and it records each call. The projects fill two pages at the script's limit, one
 project's issues two pages and one issue's events two pages, so a script that reads one page of a list reads too
-little. main() reads an environment that names the fake and nothing else, so the caller's DISPATCH_URL and token are
-never read."""
+little. main() reads an environment that names the fake and nothing else but PATH, so the caller's DISPATCH_URL and
+token are never read; PATH stays because the script reads DISPATCH_URL with scripts/http-url, which needs bun."""
 
 from __future__ import annotations
 
@@ -262,7 +262,7 @@ def run_main(name: str = "main", fake: FakeDispatch | None = None) -> Run:
     with tempfile.TemporaryDirectory() as tmp:
         out, text = Path(tmp) / "human.jsonl", Path(tmp) / "human.txt"
         argv = [str(SCRIPT), "--since", SINCE, "--out", str(out), "--text", str(text)]
-        env = {"HOME": tmp, "DISPATCH_URL": SERVER, "DISPATCH_TOKEN": TOKEN}
+        env = {"HOME": tmp, "PATH": os.environ.get("PATH", ""), "DISPATCH_URL": SERVER, "DISPATCH_TOKEN": TOKEN}
         with mock.patch.object(reflect.urllib.request, "urlopen", fake.urlopen), \
                 mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(printed):
