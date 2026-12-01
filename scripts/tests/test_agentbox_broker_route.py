@@ -152,16 +152,51 @@ class AgentboxBrokerRoute(unittest.TestCase):
                 expected = [*pool, f"AGENT_SECRETS_MACHINE_TOKEN_FILE={token_file}"] if bound else []
                 self.assertCountEqual(self.launch.route(), expected)
 
+    def test_box_route_case_6_refused_kinds_on_a_google_host_give_no_route(self) -> None:
+        (self.launch.legion / "device-login.json").touch()
+        token_file = self.launch.legion / "token"
+        token_file.touch()
+        for identity, extra in (
+            ("device-login", ""),
+            ("kubernetes", f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'),
+        ):
+            with self.subTest(identity=identity):
+                self.launch.write_config(f"AGENT_SECRETS_MACHINE_IDENTITY={identity}\n" + extra)
+                values = self.launch.box_env(google=True)
+                self.assertTrue(any(value.startswith("GCE_METADATA_HOST=") for value in values), values)
+                self.assertEqual([
+                    value for value in values if value.partition("=")[0] == "AGENT_SECRETS_MACHINE_IDENTITY"
+                ], [])
+
+    def test_box_route_case_7_device_login_on_a_host_without_the_relay_gives_the_route(self) -> None:
+        with self.subTest(identity="device-login"):
+            (self.launch.legion / "device-login.json").touch()
+            self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
+            self.assertEqual(self.launch.route(google=False), ["AGENT_SECRETS_MACHINE_IDENTITY=device-login"])
+            values = self.launch.box_env(google=False)
+            self.assertNotIn("GCE_METADATA_HOST", {value.partition("=")[0] for value in values})
+        with self.subTest(identity="kubernetes"):
+            token_file = self.launch.legion / "token"
+            token_file.touch()
+            self.launch.write_config(
+                "AGENT_SECRETS_MACHINE_IDENTITY=kubernetes\n"
+                + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'
+            )
+            self.assertCountEqual(self.launch.route(google=False), [
+                "AGENT_SECRETS_MACHINE_IDENTITY=kubernetes",
+                f"AGENT_SECRETS_MACHINE_TOKEN_FILE={token_file}",
+            ])
+
     def test_default_device_login_under_a_writable_bind_gives_a_route(self) -> None:
         (self.launch.legion / "device-login.json").touch()
         self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
-        self.assertEqual(self.launch.route(), ["AGENT_SECRETS_MACHINE_IDENTITY=device-login"])
+        self.assertEqual(self.launch.route(google=False), ["AGENT_SECRETS_MACHINE_IDENTITY=device-login"])
 
     def test_default_device_login_with_no_host_writes_gives_no_route(self) -> None:
         (self.launch.legion / "device-login.json").touch()
         self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
         self.launch.env["AGENTBOX_NO_HOST_WRITES"] = "1"
-        self.assertEqual(self.launch.route(), [])
+        self.assertEqual(self.launch.route(google=False), [])
 
     def test_device_login_under_a_read_only_allow_list_entry_gives_no_route(self) -> None:
         with self.launch.mounts.open("a", encoding="utf-8") as mounts:
@@ -173,7 +208,7 @@ class AgentboxBrokerRoute(unittest.TestCase):
             "AGENT_SECRETS_MACHINE_IDENTITY=device-login\n"
             + f'AGENT_SECRETS_DEVICE_LOGIN_FILE="{device_file}"\n'
         )
-        self.assertEqual(self.launch.route(), [])
+        self.assertEqual(self.launch.route(google=False), [])
 
     def test_metadata_on_a_non_google_host_gives_no_route(self) -> None:
         self.launch.write_config(
@@ -197,7 +232,7 @@ class AgentboxBrokerRoute(unittest.TestCase):
             "AGENT_SECRETS_MACHINE_IDENTITY=kubernetes\n"
             + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'
         )
-        self.assertEqual(self.launch.route(), [])
+        self.assertEqual(self.launch.route(google=False), [])
 
     def test_an_embedded_newline_gives_no_route(self) -> None:
         self.launch.write_config(
