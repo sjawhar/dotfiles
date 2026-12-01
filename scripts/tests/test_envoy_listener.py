@@ -264,6 +264,13 @@ class Listener(EnvoyCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.called_urls(), ["http://127.0.0.1:9020/v1/sessions"])
 
+    def test_nats_url_needs_one_entry_after_javascript_trim(self) -> None:
+        result = self.ps(ENVOY_NATS_URL=", \t\u00a0,\n\ufeff,")
+        self.assert_refused(result, "neither ENVOY_URL nor ENVOY_NATS_URL is set")
+        result = self.ps(ENVOY_NATS_URL=", \u00a0nats://nats.test:4222\ufeff,,")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.called_urls(), ["http://127.0.0.1:9020/v1/sessions"])
+
     def test_a_missing_file_needs_a_variable(self) -> None:
         result = self.ps()
         self.assert_refused(
@@ -409,6 +416,51 @@ class ConfigCheck(EnvoyCase):
         self.assertEqual(result.stdout, "")
 
 
+class SeedCheck(EnvoyCase):
+    def test_classifies_only_the_seed_in_the_selected_file(self) -> None:
+        file = self.root / "selected" / "envoy.json"
+        _ = self.write(file.parent / "seed", "\u00a0seed-command\ufeff\n")
+        for fields, word in (
+            ({}, "none"),
+            ({"natsSeed": ""}, "empty"),
+            ({"natsSeed": "seed-literal"}, "seed"),
+            ({"natsSeed": "!cat seed; echo seed-stderr >&2"}, "seed"),
+        ):
+            with self.subTest(fields=fields):
+                _ = self.write(file, {"envoy": {"enabled": False, "token": "!false", **fields}})
+                result = self.envoy(
+                    "seed-check", str(file.relative_to(self.root)),
+                    NATS_NKEY_SEED="ignored seed", NATS_NKEY_SEED_FILE="ignored-pointer",
+                )
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"{word}\n", ""))
+                self.assertFalse(self.curl_log.exists())
+
+    def test_refuses_seed_values_without_printing_them(self) -> None:
+        file = self.root / "selected.json"
+        for seed, reason, hidden in (
+            ("!echo seed-stdout; echo seed-stderr >&2; exit 1", "envoy.natsSeed's command exited with status 1", "seed-"),
+            ("!printf 'a b'", "envoy.natsSeed's command printed more than one line, or whitespace inside its value", "a b"),
+            ("seed\u00a0literal", "envoy.natsSeed holds whitespace or a control character", "seed\u00a0literal"),
+            ("seed\0literal", "envoy.natsSeed holds whitespace or a control character", "seed"),
+        ):
+            with self.subTest(reason=reason):
+                _ = self.write(file, {"envoy": {"natsSeed": seed}})
+                result = self.envoy("seed-check", file.name)
+                self.assert_refused(result, f"envoy: {file.name}: {reason}")
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn(hidden, result.stdout + result.stderr)
+
+    def test_checks_the_schema_before_running_the_seed_command(self) -> None:
+        file = self.write(
+            self.root / "selected.json",
+            {"envoy": {"natsSeed": "!touch ran; echo seed-command"}, "dispatch": {"enabled": 1}},
+        )
+        result = self.envoy("seed-check", file.name)
+        self.assert_refused(result, f"envoy: {file.name}: dispatch.enabled: expected a boolean")
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((file.parent / "ran").exists())
+
+
 class BearerCheck(EnvoyCase):
     def test_reports_none_for_the_selected_file_without_a_token(self) -> None:
         _ = self.write(self.neutral, {"envoy": {"enabled": False}})
@@ -434,7 +486,7 @@ class BearerCheck(EnvoyCase):
 
     def test_refuses_unusable_bearers_without_printing_them_or_sending(self) -> None:
         file = self.root / "selected.json"
-        missing = self.root / "missing-token"
+        missing = self.root / "secret-path-marker"
         other_origin = {"ENVOY_URL": "http://other.test"}
         wrong_origin = (
             f"ENVOY_URL names http://other.test, but {file.name}'s envoy.token is for http://listener.test; "
@@ -444,7 +496,7 @@ class BearerCheck(EnvoyCase):
             (
                 "secret-literal",
                 {"ENVOY_TOKEN_FILE": str(missing)},
-                f"ENVOY_TOKEN_FILE names {missing}, which could not be read",
+                "ENVOY_TOKEN_FILE names a file that could not be read",
             ),
             (
                 "secret-literal",
@@ -462,7 +514,8 @@ class BearerCheck(EnvoyCase):
                 result = self.envoy("bearer-check", file.name, **extra)
                 self.assert_refused(result, f"envoy: {reason}")
                 self.assertEqual(result.stdout, "")
-                self.assertNotIn("secret-", result.stderr)
+                self.assertNotIn("secret-", result.stdout + result.stderr)
+                self.assertNotIn(str(missing), result.stdout + result.stderr)
 
 
 class Bearer(EnvoyCase):
@@ -519,20 +572,49 @@ class Bearer(EnvoyCase):
         self.write(self.neutral, {"envoy": {"enabled": True, "token": "file-token-1"}})
         empty = self.write(self.root / "empty", " \n")
         spaced = self.write(self.root / "spaced", "one two\n")
-        missing = self.root / "missing"
-        for path, reason in ((missing, "could not be read"), (empty, "is empty"), (spaced, "holds whitespace or a control character")):
+        missing = self.root / "secret-path-marker"
+        nul = self.write(self.root / "nul", "\0")
+        for path, reason in (
+            (missing, "could not be read"),
+            (empty, "is empty"),
+            (spaced, "holds whitespace or a control character"),
+            (nul, "holds whitespace or a control character"),
+        ):
             with self.subTest(reason):
                 result = self.ps(ENVOY_TOKEN_FILE=str(path))
-                self.assert_refused(result, f"ENVOY_TOKEN_FILE names {path}, which {reason}")
-                self.assertNotIn("one two", result.stderr)
+                self.assert_refused(result, f"ENVOY_TOKEN_FILE names a file that {reason}")
+                self.assertNotIn(str(path), result.stdout + result.stderr)
+                self.assertNotIn("one two", result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_pointer_contents_use_javascript_trim_and_sendability(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"enabled": True}})
+        token = "pointer\u00a0secret"
+        pointer = self.write(self.root / "token", token)
+        result = self.ps(ENVOY_TOKEN_FILE=str(pointer))
+        self.assert_refused(result, "ENVOY_TOKEN_FILE names a file that holds whitespace or a control character")
+        self.assertNotIn(token, result.stdout + result.stderr)
+
+        _ = self.write(pointer, "\u00a0\ufeffpointer-secret\ufeff\u00a0\n")
+        result = self.ps(ENVOY_TOKEN_FILE=str(pointer), LC_ALL="C")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.bearers(), ["pointer-secret"])
 
     def test_a_token_a_header_line_cannot_carry_is_refused(self) -> None:
-        self.write(self.neutral, {"envoy": {"enabled": True, "token": "file token"}})
-        result = self.ps()
-        self.assert_refused(result, f"{self.neutral}: envoy.token holds whitespace or a control character")
-        self.assertNotIn("file token", result.stderr)
-        result = self.ps(ENVOY_TOKEN="plain\ntoken")
-        self.assert_refused(result, "ENVOY_TOKEN holds whitespace or a control character")
+        for token in ("file token", "file\ufefftoken", "file\0token"):
+            with self.subTest(token=token):
+                _ = self.write(self.neutral, {"envoy": {"enabled": True, "token": token}})
+                result = self.ps()
+                self.assert_refused(result, f"{self.neutral}: envoy.token holds whitespace or a control character")
+                self.assertNotIn(token, result.stdout + result.stderr)
+
+    def test_the_environment_token_is_checked_without_trimming(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"enabled": True}})
+        for token in ("plain\ntoken", "a\u00a0b", "token\u00a0", "a\u0085b", "a\u009fb"):
+            with self.subTest(token=token):
+                result = self.ps(ENVOY_TOKEN=token)
+                self.assert_refused(result, "ENVOY_TOKEN holds whitespace or a control character")
+                self.assertNotIn(token, result.stdout + result.stderr)
 
 
 class TokenCommand(EnvoyCase):
@@ -540,11 +622,38 @@ class TokenCommand(EnvoyCase):
         self.write(self.neutral, {"envoy": {"enabled": True, "url": "http://listener.test", "token": token, **more}})
 
     def test_the_command_output_trimmed_is_the_token(self) -> None:
-        self.section("!printf '  command-token-1\\n'")
-        result = self.ps()
+        self.section("!test \"$LC_ALL\" = C && printf '\u00a0\ufeffcommand-token-1\ufeff\u00a0\\n'")
+        result = self.ps(LC_ALL="C")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.bearers(), ["command-token-1"])
         self.assertNotIn("command-token-1", result.stdout + result.stderr)
+
+    def test_commands_run_beside_the_file_not_in_the_callers_directory(self) -> None:
+        self.section("!cat tok")
+        _ = self.write(self.neutral.parent / "tok", "beside-file-token")
+        relative = str(self.neutral.relative_to(self.root))
+        result = self.envoy("bearer-check", relative)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "bearer\n", ""))
+        self.assertFalse(self.curl_log.exists())
+        result = self.ps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.bearers(), ["beside-file-token"])
+
+    def test_commands_cannot_read_a_token_only_in_the_callers_directory(self) -> None:
+        self.section("!cat tok")
+        _ = self.write(self.root / "tok", "caller-token")
+        result = self.ps()
+        self.assert_refused(result, f"{self.neutral}: envoy.token's command exited with status 1")
+        self.assertNotIn("caller-token", result.stdout + result.stderr)
+
+    def test_command_with_nonbreaking_space_inside_its_output_is_refused(self) -> None:
+        token = "a\u00a0b"
+        self.section(f"!printf '%s' '{token}'")
+        result = self.ps()
+        self.assert_refused(
+            result, f"{self.neutral}: envoy.token's command printed more than one line, or whitespace inside its value",
+        )
+        self.assertNotIn(token, result.stdout + result.stderr)
 
     def test_a_broadcast_runs_the_command_once_for_every_call(self) -> None:
         runs = self.root / "runs"

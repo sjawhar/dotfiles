@@ -173,21 +173,34 @@ class DispatchSettings(unittest.TestCase):
 
     def test_the_variables_name_the_token_ahead_of_the_file(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="file-token")
-        pointer = self.write(self.root / "token", "  pointed-token \n")
+        pointer = self.write(self.root / "token", " \ufeffpointed-token\ufeff \n")
         self.assertEqual(self.settings(DISPATCH_TOKEN="plain")[1], "plain")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE=str(pointer), DISPATCH_TOKEN="plain")[1], "pointed-token")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE="", DISPATCH_TOKEN="")[1], "file-token")
         # A token for another server comes from a variable.
         self.assertEqual(self.settings(DISPATCH_URL="https://other.example", DISPATCH_TOKEN="plain")[1], "plain")
 
+    def test_dispatch_token_with_javascript_whitespace_or_controls_is_refused(self) -> None:
+        _ = self.dispatch(enabled=True)
+        for token in ("dispatch\u00a0token", "dispatch\ufefftoken", "dispatch\u009ftoken"):
+            with self.subTest(token=token):
+                message = self.refused("DISPATCH_TOKEN holds whitespace or a control character", DISPATCH_TOKEN=token)
+                self.assertNotIn(token, message)
+
     def test_a_pointer_that_cannot_give_a_token_is_refused_never_bypassed(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="file-token")
-        missing, empty = self.root / "missing", self.write(self.root / "empty", "\n")
+        missing, empty = self.root / "secret-path-marker", self.write(self.root / "empty", "\n")
         spaced = self.write(self.root / "spaced", "one two")
-        self.refused(f"DISPATCH_TOKEN_FILE names {missing}, which could not be read", DISPATCH_TOKEN_FILE=str(missing))
-        self.refused(f"DISPATCH_TOKEN_FILE names {empty}, which is empty", DISPATCH_TOKEN_FILE=str(empty))
-        message = self.refused("which holds whitespace or a control character", DISPATCH_TOKEN_FILE=str(spaced))
-        self.assertNotIn("one two", message)
+        for path, reason in (
+            (missing, "could not be read"),
+            (empty, "is empty"),
+            (spaced, "holds whitespace or a control character"),
+        ):
+            with self.subTest(reason=reason):
+                message = self.refused(f"DISPATCH_TOKEN_FILE names a file that {reason}", DISPATCH_TOKEN_FILE=str(path))
+                self.assertNotIn(str(path), message)
+                self.assertNotIn("secret-path-marker", message)
+                self.assertNotIn("one two", message)
 
     def test_a_command_token_runs_and_only_when_used(self) -> None:
         marker = self.root / "ran"
@@ -198,6 +211,11 @@ class DispatchSettings(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(self.settings()[1], "command-token")
         self.assertTrue(marker.exists())
+
+    def test_a_command_token_runs_beside_the_config_file(self) -> None:
+        _ = self.dispatch(enabled=True, token="!cat dispatch-token")
+        _ = self.write(self.neutral.parent / "dispatch-token", "command-token")
+        self.assertEqual(self.settings()[1], "command-token")
 
     def test_a_command_that_gives_no_token_is_refused_never_showing_its_output(self) -> None:
         for command, reason in (

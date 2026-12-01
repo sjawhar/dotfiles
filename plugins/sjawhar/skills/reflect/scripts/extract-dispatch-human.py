@@ -47,10 +47,10 @@ TOKEN = ""
 # dispatch.token may run: envoy-client's DEFAULT_SERVER_URL and its command limit.
 DEFAULT_SERVER_URL = "http://localhost:8766"
 COMMAND_TIMEOUT_S = 10
-# Whitespace or a control character, which an Authorization header cannot carry.
-UNSENDABLE = re.compile(r"[\s\x00-\x1f\x7f]")
-# Each natsUrls entry must contain a character that JavaScript trim() does not remove.
-NONBLANK = re.compile(r"[^\u0009-\u000d \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
+# JavaScript trim() and sendable() in Legion's envoy-client.
+JS_WHITESPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+UNSENDABLE = re.compile(rf"[{re.escape(JS_WHITESPACE)}\x00-\x1f\x7f-\x9f]")
+NONBLANK = re.compile(f"[^{re.escape(JS_WHITESPACE)}]")
 # envoy-client's schema for each section: every key it knows and the kind of value it takes.
 SECTIONS = {
     "dispatch": {"enabled": "boolean", "serverUrl": "http", "token": "string"},
@@ -203,29 +203,28 @@ def dispatch_section(path: Path, env: dict[str, str]) -> tuple[dict[str, Any] | 
 
 
 def trimmed(value: str) -> str:
-    return value.strip(" \t\n\r\f\v")
+    return value.strip(JS_WHITESPACE)
 
 
 def secret_file_value(name: str, path: str) -> str:
-    """The trimmed contents of the file a <NAME> pointer names, or ValueError naming NAME and the
-    path, never the contents."""
+    """The trimmed contents of a secret file, or ValueError naming only the variable."""
     try:
         value = trimmed(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
-        raise ValueError(f"{name} names {path}, which could not be read") from None
+        raise ValueError(f"{name} names a file that could not be read") from None
     if not value:
-        raise ValueError(f"{name} names {path}, which is empty")
+        raise ValueError(f"{name} names a file that is empty")
     if UNSENDABLE.search(value):
-        raise ValueError(f"{name} names {path}, which holds whitespace or a control character")
+        raise ValueError(f"{name} names a file that holds whitespace or a control character")
     return value
 
 
 def command_value(command: str, field: str, path: Path, env: dict[str, str]) -> str:
-    """The value of a `!` field: COMMAND under /bin/sh -c in a session of its own, stdin from
-    /dev/null, stdout to a private file (so a background process holding it open cannot hold this
-    script up once the command exits), for at most COMMAND_TIMEOUT_S seconds, after which its whole
-    process group is killed. Its exit status decides; its trimmed stdout is the value. Neither
-    stream is ever shown: a failure names the field and the file only."""
+    """Run a `!` field under /bin/sh -c in the file's directory, in its own session.
+    Stdout goes to a private file, so a background process cannot hold the script up.
+    The process group is killed if the command exceeds COMMAND_TIMEOUT_S seconds.
+    The exit status decides whether to use the trimmed stdout. A failure names the
+    field and the file but does not show either stream."""
     with tempfile.TemporaryFile() as out:
         try:
             process = subprocess.Popen(
@@ -233,6 +232,7 @@ def command_value(command: str, field: str, path: Path, env: dict[str, str]) -> 
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.DEVNULL,
+                cwd=os.path.dirname(os.path.abspath(path)),
                 env=env,
                 start_new_session=True,
             )

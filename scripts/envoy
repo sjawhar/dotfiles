@@ -29,6 +29,7 @@
 #   envoy config-path — print the envoy.json envoy reads (below)
 #   envoy config-check FILE — check the schema of an envoy.json (missing is OK)
 #   envoy bearer-check FILE — print bearer or none for an envoy.json without sending a request
+#   envoy seed-check FILE — print none, empty or seed for envoy.natsSeed without sending a request
 #
 # `envoy send` identifies the sender. From an interactive shell the message is
 # stamped source=human. Inside an agent harness (the bash tool of an OMP or
@@ -95,9 +96,10 @@
 # ENVOY_NATS_URL is set. The bearer is ENVOY_TOKEN_FILE's trimmed contents, else
 # ENVOY_TOKEN, else the enabled section's envoy.token, which goes only to the
 # listener written beside it: with ENVOY_URL naming another origin, envoy
-# refuses. An envoy.token starting with `!` is a command, run under /bin/sh -c
-# for at most 10 s, whose trimmed stdout is the token; neither of its streams is
-# ever printed. The bearer reaches curl through a file descriptor, never an argv.
+# refuses. An envoy.token starting with `!` runs under /bin/sh -c in the
+# configuration file's directory, for at most 10 s. Its trimmed stdout is the
+# token; neither stream is printed. The bearer reaches curl through a file
+# descriptor, never an argv.
 set -euo pipefail
 
 # Seconds any call to the listener may take before it fails. The listener's own
@@ -148,10 +150,10 @@ envoy_config_path() {
 }
 
 # Check envoy-client's schema for both sections. Reject top-level natsUrls.
-# Output: "ok", the envoy section's switch, the token kind (none, command,
-# literal, or unsendable if it holds whitespace or a control character), then
-# the token itself, last and raw. On a schema error, output "error" and the
-# first problem. If the input is not exactly one JSON value, output "invalid".
+# Output: "ok", the envoy section's switch, the selected field's kind (none,
+# command, or literal), then its value, last and raw. On a schema error, output
+# "error" and the first problem. If the input is not exactly one JSON value,
+# output "invalid".
 # $urls comes from --slurpfile, so $urls[0] holds http-url's result for each
 # URL key, keyed by section.key.
 # Each natsUrls entry must contain a character that JavaScript trim() does not remove.
@@ -191,19 +193,43 @@ if length != 1 then "invalid" else .[0]
   | [problem] as $problems
   | if $problems != [] then "error\n\($problems[0])"
     else (.envoy // {}) as $e
-    | ($e.token // null) as $t
+    | ($e[$key] // null) as $v
     | "ok\n\(if $e | has("enabled") then $e.enabled else "unset" end)\n"
-      + (if $t == null then "none" elif ($t | startswith("!")) then "command"
-         elif ($t | test("[\\s[:cntrl:]]")) then "unsendable" else "literal" end)
-      + "\n\($t // "")"
+      + (if $v == null then "none" elif ($v | startswith("!")) then "command" else "literal" end)
+      + "\n\($v // "")"
     end
 end'
 
-# Whether a value holds whitespace or a control character, which an
-# Authorization header line cannot carry.
-unsendable() { [[ "$1" =~ [[:space:][:cntrl:]] ]]; }
-# Whether a file holds a NUL, which a shell variable silently drops.
-holds_nul() { [ "$(wc -c <"$1")" -ne "$(tr -d '\000' <"$1" | wc -c)" ]; }
+# Build these sets once per resolution. Only the character operations use C.UTF-8.
+init_js_characters() {
+    local LC_ALL=C.UTF-8 escapes
+    printf -v js_whitespace '%b' \
+        '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+    # List the controls explicitly: regex ranges depend on collation.
+    printf -v escapes '\\u%04x' {1..31} {127..159}
+    printf -v controls '%b' "$escapes"
+}
+
+trim_js_whitespace() {
+    local LC_ALL=C.UTF-8
+    local -n text="$1"
+    text="${text#"${text%%[!"$js_whitespace"]*}"}"
+    text="${text%"${text##*[!"$js_whitespace"]}"}"
+}
+
+# NUL is detected when reading the value, since Bash cannot store it.
+unsendable() {
+    local LC_ALL=C.UTF-8
+    [[ "$1" == *["$js_whitespace$controls"]* ]]
+}
+
+has_nats_server() {
+    # Some comma-separated entry survives trim iff removing all commas and
+    # trimming leaves any character.
+    local entry="${1//,/}"
+    trim_js_whitespace entry
+    [[ -n "$entry" ]]
+}
 # Run http-url beside this script (which may have been called through a symlink).
 # Capture stderr separately so a failure can report just its first line.
 parse_urls() {
@@ -214,12 +240,12 @@ parse_urls() {
     fi 3>&1
 }
 
-# Set the caller's file state, token fields, and URL results. Include ENVOY_URL
+# Set the caller's file state, selected field, and URL results. Include ENVOY_URL
 # in the batch if the file has URL keys. Otherwise resolve_listener checks it
 # later, after the file's schema and switch.
 read_envoy_file() {
-    local file="$1" named="${2:-}" data requests parsed
-    state=absent enabled=unset kind=none token="" urls='{}'
+    local file="$1" named="${2:-}" key="${3:-token}" data requests parsed
+    state=absent enabled=unset kind=none raw_value="" value_has_nul=false urls='{}'
     [ -e "$file" ] || return 0
     [ ! -d "$file" ] && [ -r "$file" ] || die "$file: could not be read"
     data="$(jq -cs . -- "$file" 2>/dev/null)" || die "$file: invalid JSON"
@@ -242,8 +268,8 @@ read_envoy_file() {
         IFS= read -r state || true
         IFS= read -r enabled || true
         IFS= read -r kind || true
-        IFS= read -r -d '' token || true
-    } < <(printf '%s' "$data" | jq -j --slurpfile urls <(printf '%s' "$urls") "$ENVOY_FILE_JQ" 2>/dev/null || printf invalid)
+        if IFS= read -r -d '' raw_value; then value_has_nul=true; fi
+    } < <(printf '%s' "$data" | jq -j --arg key "$key" --slurpfile urls <(printf '%s' "$urls") "$ENVOY_FILE_JQ" 2>/dev/null || printf invalid)
     case "$state" in
         ok) ;;
         error) die "$file: $enabled" ;;
@@ -256,40 +282,52 @@ config_check() {
         echo 'Usage: envoy config-check FILE' >&2
         return 2
     fi
-    local state enabled kind token urls
-    # These outputs are used only by resolve_listener.
+    local state enabled kind raw_value value_has_nul urls
     read_envoy_file "$1"
 }
 
 # secret_file_value NAME PATH prints the trimmed contents of the file a
-# <NAME> pointer names, or refuses naming NAME and PATH, never the contents.
+# <NAME> pointer names, or refuses naming NAME, never the path or contents.
 secret_file_value() {
-    local name="$1" path="$2" value
-    if [ -d "$path" ] || ! { value="$(<"$path")"; } 2>/dev/null; then
-        die "$name names $path, which could not be read"
+    local name="$1" path="$2" value status=0
+    # cat reports read errors that Bash read cannot distinguish from EOF.
+    # The pipeline's last stage refuses NUL before command substitution can drop it.
+    {
+        value="$(cat | {
+            if IFS= read -r -d '' value; then exit 3; fi
+            printf '%s' "$value"
+        })"
+    } 2>/dev/null <"$path" || status=$?
+    case "$status" in
+        0) ;;
+        3) die "$name names a file that holds whitespace or a control character" ;;
+        *) die "$name names a file that could not be read" ;;
+    esac
+    trim_js_whitespace value
+    if unsendable "$value"; then
+        die "$name names a file that holds whitespace or a control character"
     fi
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
-    [ -n "$value" ] || die "$name names $path, which is empty"
-    if unsendable "$value" || holds_nul "$path"; then
-        die "$name names $path, which holds whitespace or a control character"
-    fi
+    [ -n "$value" ] || die "$name names a file that is empty"
     printf '%s' "$value"
 }
 
 # command_value FIELD FILE COMMAND prints the value of FILE's `!` FIELD: COMMAND
-# under /bin/sh -c, stdin from /dev/null, for at most COMMAND_TIMEOUT_S seconds.
+# under /bin/sh -c in FILE's directory, with stdin from /dev/null.
 # timeout runs it in a process group of its own and signals the whole group at
-# the limit. Its stdout goes to a private file rather than a pipe, so a
+# COMMAND_TIMEOUT_S seconds. Stdout goes to a private file rather than a pipe, so a
 # background process that inherited it cannot hold envoy up once the command
 # has exited; its exit status decides, and its trimmed stdout is the value.
 # Neither stream is ever printed: a failure names FIELD and FILE only.
-command_value() {
-    local field="$1" file="$2" command="$3" out status=0 started=$SECONDS value
+command_value() (
+    local field="$1" file="$2" command="$3" out resolved status=0 started=$SECONDS value nul=false
+    # Normalize . and .. without following symlinks, like path.resolve(file).
+    IFS= read -r -d '' resolved < <(realpath -z -ms -- "$file" 2>/dev/null) ||
+        die "$file: $field's command could not start: could not resolve the file's directory"
     out="$(mktemp)" || die "$file: $field's command could not start: no temporary file"
-    # shellcheck disable=SC2064  # $out is fixed now; this runs in command_value's subshell
-    trap "rm -f '$out'" EXIT
-    timeout -k 2 "$COMMAND_TIMEOUT_S" /bin/sh -c "$command" </dev/null >"$out" 2>/dev/null || status=$?
+    trap 'rm -f -- "$out"' EXIT
+    (
+        cd -- "${resolved%/*}/" && exec timeout -k 2 "$COMMAND_TIMEOUT_S" /bin/sh -c "$command"
+    ) </dev/null >"$out" 2>/dev/null || status=$?
     if [ "$status" -ne 0 ]; then
         if (( SECONDS - started >= COMMAND_TIMEOUT_S )); then
             die "$file: $field's command did not finish within $COMMAND_TIMEOUT_S s"
@@ -298,14 +336,44 @@ command_value() {
         fi
         die "$file: $field's command exited with status $status"
     fi
-    value="$(<"$out")"
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
-    [ -n "$value" ] || die "$file: $field's command printed nothing"
-    if unsendable "$value" || holds_nul "$out"; then
+    if IFS= read -r -d '' value <"$out"; then nul=true; fi
+    trim_js_whitespace value
+    if [ "$nul" = true ] || unsendable "$value"; then
         die "$file: $field's command printed more than one line, or whitespace inside its value"
     fi
+    [ -n "$value" ] || die "$file: $field's command printed nothing"
     printf '%s' "$value"
+)
+
+# Resolve the caller's raw_value selected by read_envoy_file.
+resolve_file_value() {
+    local field="$1" file="$2"
+    if [ "$kind" = command ]; then
+        [ "$value_has_nul" = false ] || die "$file: $field's command could not start: embedded NUL"
+        raw_value="$(command_value "$field" "$file" "${raw_value#!}")" || exit 1
+    elif [ "$value_has_nul" = true ] || unsendable "$raw_value"; then
+        die "$file: $field holds whitespace or a control character"
+    fi
+}
+
+seed_check() {
+    if [ "$#" -ne 1 ]; then
+        echo 'Usage: envoy seed-check FILE' >&2
+        return 2
+    fi
+    local state enabled kind raw_value value_has_nul urls js_whitespace controls
+    read_envoy_file "$1" "" natsSeed
+    if [ "$kind" = none ]; then
+        printf '%s\n' none
+    else
+        init_js_characters
+        resolve_file_value envoy.natsSeed "$1"
+        if [ -n "$raw_value" ]; then
+            printf '%s\n' seed
+        else
+            printf '%s\n' empty
+        fi
+    fi
 }
 
 # The listener this shell's Envoy session uses (LISTENER_URL) and its bearer
@@ -316,18 +384,19 @@ LISTENER_URL=""
 LISTENER_TOKEN=""
 resolve_listener() {
     [ -z "$LISTENER_URL" ] || return 0
-    local file="${1-}" named state enabled kind token urls requests named_origin
-    local listener="$DEFAULT_ENVOY_URL" listener_origin
+    local file="${1-}" named state enabled kind raw_value value_has_nul urls requests named_origin
+    local listener="$DEFAULT_ENVOY_URL" listener_origin js_whitespace controls
     if [ "$#" -eq 0 ]; then
         file="$(envoy_config_path)" || exit 1
     fi
     named="${ENVOY_URL:-}"
     read_envoy_file "$file" "$named"
     [ "$enabled" != false ] || die "$file sets envoy.enabled to false: Envoy is off"
+    init_js_characters
     if [ "$enabled" != true ]; then
         # The file's values count only for an enabled section.
-        kind=none token=""
-        if [ -z "$named" ] && ! [[ "${ENVOY_NATS_URL:-}" =~ [^,[:space:]] ]]; then
+        kind=none
+        if [ -z "$named" ] && ! has_nats_server "${ENVOY_NATS_URL:-}"; then
             [ "$state" = absent ] && die "no envoy.json at $file, and neither ENVOY_URL nor ENVOY_NATS_URL is set: Envoy is off"
             die "$file has no enabled envoy section, and neither ENVOY_URL nor ENVOY_NATS_URL is set: Envoy is off"
         fi
@@ -356,12 +425,9 @@ resolve_listener() {
         if [ -n "$named" ] && [ "$named_origin" != "$listener_origin" ]; then
             die "ENVOY_URL names $named_origin, but $file's envoy.token is for $listener_origin; set ENVOY_TOKEN or ENVOY_TOKEN_FILE for it"
         fi
-        [ -n "$token" ] || die "envoy.token in $file must be a non-empty bearer token"
-        case "$kind" in
-            literal) LISTENER_TOKEN="$token" ;;
-            command) LISTENER_TOKEN="$(command_value envoy.token "$file" "${token#!}")" || exit 1 ;;
-            *) die "$file: envoy.token holds whitespace or a control character" ;;
-        esac
+        resolve_file_value envoy.token "$file"
+        LISTENER_TOKEN="$raw_value"
+        [ -n "$LISTENER_TOKEN" ] || die "envoy.token in $file must be a non-empty bearer token"
     fi
 }
 
@@ -773,6 +839,7 @@ Commands:
   config-path                             print the envoy.json envoy reads
   config-check FILE                       check an envoy.json (missing is OK)
   bearer-check FILE                       print bearer or none without sending a request
+  seed-check FILE                         print none, empty or seed without sending a request
   help, -h, --help                        print this usage
 
 send, notify and broadcast take the message either as --message-file <path>
@@ -797,6 +864,7 @@ case "${1:-}" in
     config-path) envoy_config_path; exit ;;
     config-check) shift; config_check "$@"; exit ;;
     bearer-check) shift; bearer_check "$@"; exit ;;
+    seed-check) shift; seed_check "$@"; exit ;;
     help|-h|--help) usage; exit 0 ;;
     "")          usage >&2; exit 2 ;;
     *)           echo "envoy: unknown command: $1" >&2; usage >&2; exit 2 ;;
