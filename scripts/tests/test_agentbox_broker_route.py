@@ -136,17 +136,15 @@ class AgentboxBrokerRoute(unittest.TestCase):
             self.launch.write_config("AGENT_SECRETS_URL=https://broker.example\n")
             self.assertEqual(self.launch.route(), [])
 
-    def test_box_route_case_3_a_route_naming_an_unbound_host_file_gives_no_route(self) -> None:
-        token_file = self.launch.root / "pool-token"
-        token_file.touch()
-        self.launch.write_config(
-            "AGENT_SECRETS_MACHINE_IDENTITY=pool\n"
-            + "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-pool\n"
-            + "AGENT_SECRETS_POOL_AUDIENCE=pool-audience\n"
-            + "AGENT_SECRETS_POOL_ACCOUNT=pool-account\n"
-            + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'
-        )
-        self.assertEqual(self.launch.route(google=True), [])
+    def test_box_route_case_3_metadata_without_an_audience_gives_no_route(self) -> None:
+        for audience, extra in (
+            ("absent", ""),
+            ("empty", "AGENT_SECRETS_MACHINE_AUDIENCE=\n"),
+            ("blank", 'AGENT_SECRETS_MACHINE_AUDIENCE="  "\n'),
+        ):
+            with self.subTest(audience=audience):
+                self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=metadata\n" + extra)
+                self.assertEqual(self.launch.route(google=True), [])
 
     def test_box_route_case_6_refused_kinds_on_a_google_host_give_no_route(self) -> None:
         (self.launch.legion / "device-login.json").touch()
