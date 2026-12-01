@@ -10964,9 +10964,16 @@ broker_route_gap() {
     done
 }
 
-has_bearer() {
-    [[ -n "${ENVOY_TOKEN_FILE:-}" || -n "${ENVOY_TOKEN:-}" ]] ||
-        jq -e ".envoy | has(\"token\")" "$1" >/dev/null 2>&1
+# Set helper_output and error in the caller without mixing the two streams.
+read_envoy_check() {
+    local stderr_file status=0
+    stderr_file="$(mktemp 2>/dev/null)" || { error="could not capture Envoy helper errors: mktemp failed"; return 1; }
+    helper_output="$("$@" 2>"$stderr_file")" || status=$?
+    if (( status != 0 )); then
+        IFS= read -r error <"$stderr_file" || true
+    fi
+    rm -f -- "$stderr_file"
+    return "$status"
 }
 
 # Use the conflict, choice, bearer and route already read by check_envoy_inbound.
@@ -10989,7 +10996,7 @@ check_envoy_listener() {
 compare_nats_servers() {
     local ej="$1" remedy="$2" mismatch
     (( ${#named[@]} )) || return 0
-    if python3 - "${#named[@]}" 3< <(printf "%s\n" "${named[@]}" "${file_servers[@]}") 2>/dev/null <<"PY"
+    if python3 -I - "${#named[@]}" 3< <(printf "%s\n" "${named[@]}" "${file_servers[@]}") 2>/dev/null <<"PY"
 import json
 import os
 import re
@@ -11109,7 +11116,7 @@ probe_nats() {
     " <<<"$server")"
     if [[ "$hp" == \[*\] || "$hp" != *:* ]]; then hp="$hp:4222"; fi
     host="${hp%:*}"; host="${host#[}"; host="${host%]}"
-    if timeout 5 python3 -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "$host" "${hp##*:}" 2>/dev/null; then
+    if timeout 5 python3 -I -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "$host" "${hp##*:}" 2>/dev/null; then
         ok "envoy nats reachable ($hp)"
     else
         fail "envoy nats $hp (the first server of $setting) unreachable"
@@ -11124,7 +11131,7 @@ check_envoy_inbound() {
     local LC_ALL=C.UTF-8 whitespace
     printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
-    local error requests parsed="" protocol=http host=127.0.0.1 newline
+    local error helper_output requests parsed="" protocol=http host=127.0.0.1 newline
     printf -v newline "\n"
     if ! error="$("$DOTFILES_DIR/scripts/envoy" config-check "$ej" 2>&1)"; then
         error="${error%%"$newline"*}"
@@ -11137,8 +11144,18 @@ check_envoy_inbound() {
           else [{value: \$named, trim: false}, {value: .envoy.url, trim: true}] end
     " "$ej")"
     if [[ "$requests" != "[]" ]]; then
-        if ! parsed="$("$DOTFILES_DIR/scripts/http-url" <<<"$requests" 2>&1)"; then
-            fail "${parsed%%"$newline"*}: box sessions have no Envoy"
+        if ! read_envoy_check "$DOTFILES_DIR/scripts/http-url" <<<"$requests"; then
+            fail "$error: box sessions have no Envoy"
+            return 0
+        fi
+        parsed="$helper_output"
+        # A request batch has one entry for ENVOY_URL and one for envoy.url.
+        if ! jq -es "
+            length == 1 and (.[0] | type == \"array\" and length == 2 and
+                all(.[]; . == null or (type == \"object\" and
+                    (.protocol | type == \"string\") and (.hostname | type == \"string\"))))
+        " <<<"$parsed" >/dev/null 2>&1; then
+            fail "http-url gave no reading of ENVOY_URL and envoy.url: box sessions have no Envoy"
             return 0
         fi
         if [[ -n "${ENVOY_URL:-}" ]] && jq -e ".[0] == null" <<<"$parsed" >/dev/null; then
@@ -11189,12 +11206,23 @@ check_envoy_inbound() {
         fi
     fi
     broker_route_gap
-    if has_bearer "$ej"; then
-        bearer_set=true
-    elif [[ "$gap_throws" == true ]]; then
-        fail "$gap: box sessions have no Envoy"
+    if ! read_envoy_check "$DOTFILES_DIR/scripts/envoy" bearer-check "$ej"; then
+        fail "${error#envoy: }: box sessions have no Envoy"
         return 0
     fi
+    case "$helper_output" in
+        bearer) bearer_set=true ;;
+        none)
+            if [[ "$gap_throws" == true ]]; then
+                fail "$gap: box sessions have no Envoy"
+                return 0
+            fi
+            ;;
+        *)
+            fail "envoy bearer-check gave no verdict: box sessions have no Envoy"
+            return 0
+            ;;
+    esac
     case "$choice" in
         other) fail "$choice_source is neither nats nor listener: box sessions take no inbound messages" ;;
         listener) check_envoy_listener ;;
@@ -11265,7 +11293,7 @@ while read -r m p; do
             mounted "$HOME/$p" && ! writable "$HOME/$p" && ok "ro $p" || fail "ro $p: not a read-only mount (mounts entry newer than this box: relaunch to pick it up)";;
     esac
 done < <(cat "$DOTFILES_DIR/agentbox/mounts"; [ -r "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts" ] && cat "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts")
-r="$(python3 -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"DBUS_SESSION_BUS_ADDRESS\"].split(\"=\",1)[1]); s.sendall(b\"\\0AUTH EXTERNAL 31303030\\r\\n\"); print(s.recv(64).split()[0].decode())" 2>&1)"; [ "$r" = OK ] && ok "session bus (keyring) reachable through the relay" || fail "session bus: $r"
+r="$(python3 -I -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"DBUS_SESSION_BUS_ADDRESS\"].split(\"=\",1)[1]); s.sendall(b\"\\0AUTH EXTERNAL 31303030\\r\\n\"); print(s.recv(64).split()[0].decode())" 2>&1)"; [ "$r" = OK ] && ok "session bus (keyring) reachable through the relay" || fail "session bus: $r"
 # SSH state is shared with the host, without a key-name allow-list.
 [ -d "$HOME/.ssh" ] && ok ".ssh is shared host state" || fail ".ssh is missing"
 jq -e "type == \"object\"" "$HOME/.docker/config.json" >/dev/null 2>&1 && ok "Docker config loaded without filtering host logins" || fail "Docker config is missing or invalid"

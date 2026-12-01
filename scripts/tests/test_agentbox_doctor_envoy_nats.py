@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import socket
 import subprocess
@@ -31,8 +32,11 @@ def probe_pass(server: str) -> str:
     return f"ok   envoy nats reachable ({server.removeprefix('nats://')})\n"
 
 
-def run_check(file: Path, envoy: Mapping[str, object], *, after_check: str = "", **route: str) -> str:
-    _ = file.write_text(json.dumps({"envoy": envoy}), encoding="utf-8")
+def run_check(
+    file: Path, envoy: Mapping[str, object], *, after_check: str = "", cwd: Path | str | None = None,
+    dotfiles_dir: Path | str = DOTFILES, **route: str,
+) -> str:
+    _ = file.write_text(json.dumps({"envoy": {"enabled": True, **envoy}}), encoding="utf-8")
     path = "/usr/bin:/bin"
     if "PATH" not in route:
         bun = shutil.which("bun")
@@ -43,7 +47,7 @@ def run_check(file: Path, envoy: Mapping[str, object], *, after_check: str = "",
         if not link.is_symlink():
             link.symlink_to(bun)
         path = f"{bin_dir}:{path}"
-    env = {"HOME": str(file.parent), "PATH": path, "DOTFILES_DIR": str(DOTFILES), **route}
+    env = {"HOME": str(file.parent), "PATH": path, "DOTFILES_DIR": str(dotfiles_dir), **route}
     script = (
         f'source "{AGENTBOX}"\n'
         + 'ok() { echo "ok   $*"; }; fail() { echo "FAIL $*"; }\n'
@@ -53,7 +57,7 @@ def run_check(file: Path, envoy: Mapping[str, object], *, after_check: str = "",
     )
     result = subprocess.run(
         ["bash", "-c", script, "bash", str(file)],
-        env=env, capture_output=True, text=True, check=False, timeout=30,
+        env=env, cwd=cwd, capture_output=True, text=True, check=False, timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout + result.stderr
@@ -288,6 +292,28 @@ def test_file_broker_auth_accepts_equivalent_environment_servers(tmp_path: Path)
     )
 
 
+def test_nats_python_ignores_modules_in_working_directory(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    cwd = tmp_path / "workspace"
+    cwd.mkdir()
+    markers = [cwd / f"imported-{module}" for module in ("json", "socket")]
+    for module, marker in zip(("json", "socket"), markers, strict=True):
+        _ = (cwd / f"{module}.py").write_text(f"with open({marker.name!r}, 'w'): pass\n", encoding="utf-8")
+
+    with nats_server() as server:
+        envoy = {"natsAuth": "broker", "natsUrls": [server]}
+        route = {**METADATA_ROUTE, "ENVOY_NATS_URL": server}
+        baseline = run_check(file, envoy, cwd=tmp_path, **route)
+        out = run_check(file, envoy, cwd=cwd, **route)
+    imported = [marker.name for marker in markers if marker.exists()]
+    assert not imported, imported
+    assert out == baseline == (
+        probe_pass(server)
+        + "ok   box sessions present their broker token to the Envoy hub "
+        + f"(envoy.natsAuth in {file} is broker; AGENT_SECRETS_MACHINE_IDENTITY=metadata)\n"
+    )
+
+
 def test_env_broker_auth_accepts_different_environment_servers(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
     with nats_server() as server:
@@ -412,17 +438,65 @@ def test_listener_without_machine_identity_reports_gap(tmp_path: Path) -> None:
 
 def test_listener_rejects_bearer_without_printing_value(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
+    token = "test-token-marker"
+    token_file = tmp_path / "token"
+    _ = token_file.write_text(token + "\n", encoding="utf-8")
     for config, env in (
-        ({"inbound": "listener"}, {"ENVOY_TOKEN": "test-token-marker"}),
-        ({"inbound": "listener"}, {"ENVOY_TOKEN_FILE": "/test/token-marker"}),
-        ({"inbound": "listener", "token": ""}, {}),
+        ({"inbound": "listener"}, {"ENVOY_TOKEN": token}),
+        ({"inbound": "listener"}, {"ENVOY_TOKEN_FILE": str(token_file)}),
+        ({"inbound": "listener", "token": token}, {}),
     ):
         out = run_check(file, config, **env, **METADATA_ROUTE)
+        assert token not in out
         assert out == (
             f"FAIL envoy.inbound in {file} is listener, but the listener's credential is a bearer "
             "(ENVOY_TOKEN, ENVOY_TOKEN_FILE or envoy.token), and the relay socket admits only the session's "
             "broker token: box sessions take no inbound messages\n"
         )
+
+
+def assert_unusable_bearer_stops_envoy(
+    tmp_path: Path, config: Mapping[str, object], *private_values: str, **env: str,
+) -> None:
+    file = tmp_path / "envoy.json"
+    with nats_server() as server:
+        outputs = [
+            run_check(file, {**inbound, **config}, **env, **METADATA_ROUTE)
+            for inbound in ({"natsAuth": "broker", "natsUrls": [server]}, {"inbound": "listener"})
+        ]
+    for out in outputs:
+        line, = out.splitlines()
+        assert line.startswith("FAIL ") and not line.startswith("FAIL envoy: "), out
+        assert line.endswith(": box sessions have no Envoy"), out
+        assert all(value not in out for value in private_values)
+
+
+def test_missing_bearer_file_stops_envoy(tmp_path: Path) -> None:
+    assert_unusable_bearer_stops_envoy(tmp_path, {}, ENVOY_TOKEN_FILE=str(tmp_path / "missing-token"))
+
+
+def test_bearer_with_whitespace_stops_envoy(tmp_path: Path) -> None:
+    assert_unusable_bearer_stops_envoy(tmp_path, {}, "token-marker", ENVOY_TOKEN="invalid token-marker")
+
+
+def test_file_bearer_for_another_origin_stops_envoy(tmp_path: Path) -> None:
+    token = "file-token-marker"
+    assert_unusable_bearer_stops_envoy(
+        tmp_path, {"url": "http://127.0.0.1:9020", "token": token}, token, ENVOY_URL="http://127.0.0.2:9020",
+    )
+
+
+def test_empty_file_bearer_stops_envoy(tmp_path: Path) -> None:
+    assert_unusable_bearer_stops_envoy(tmp_path, {"token": ""})
+
+
+def test_failed_bearer_command_stops_envoy_without_printing_output(tmp_path: Path) -> None:
+    assert_unusable_bearer_stops_envoy(tmp_path, {"token": "!false"}, "!false")
+    assert_unusable_bearer_stops_envoy(
+        tmp_path,
+        {"token": "!echo command-stdout-marker; echo command-stderr-marker >&2; false"},
+        "command-stdout-marker", "command-stderr-marker",
+    )
 
 
 def test_listener_rejects_plain_http_off_machine(tmp_path: Path) -> None:
@@ -544,6 +618,62 @@ def test_listener_file_url_fails_without_bun(tmp_path: Path) -> None:
     line, = out.splitlines()
     assert line.startswith("FAIL http-url: bun is not on PATH"), out
     assert line.endswith(": box sessions have no Envoy"), out
+
+
+def run_listener_with_http_url_stub(tmp_path: Path, body: str) -> str:
+    dotfiles = tmp_path / "dotfiles"
+    scripts = dotfiles / "scripts"
+    scripts.mkdir(parents=True)
+    (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets", target_is_directory=True)
+    (scripts / "envoy").symlink_to(DOTFILES / "scripts" / "envoy")
+    helper = scripts / "http-url"
+    _ = helper.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    helper.chmod(0o700)
+    return run_check(
+        tmp_path / "envoy.json", {"inbound": "listener", "url": "http://hub.example:9020"},
+        dotfiles_dir=dotfiles, **METADATA_ROUTE,
+    )
+
+
+def test_http_url_stderr_does_not_hide_plain_http_listener(tmp_path: Path) -> None:
+    real_helper = shlex.quote(str(DOTFILES / "scripts" / "http-url"))
+    out = run_listener_with_http_url_stub(
+        tmp_path, f"{real_helper} || exit $?\nprintf '%s\\n' 'helper warning' >&2\n",
+    )
+    line, = out.splitlines()
+    assert line.startswith("FAIL ") and "plain http to hub.example" in line, out
+    assert line.endswith(": box sessions have no Envoy"), out
+
+
+def assert_http_url_rejects_reply(tmp_path: Path, reply: str) -> None:
+    out = run_listener_with_http_url_stub(tmp_path, f"printf '%s\\n' {shlex.quote(reply)}\n")
+    assert out == "FAIL http-url gave no reading of ENVOY_URL and envoy.url: box sessions have no Envoy\n"
+
+
+def test_http_url_rejects_invalid_json(tmp_path: Path) -> None:
+    assert_http_url_rejects_reply(tmp_path, "not json")
+
+
+def test_http_url_rejects_wrong_length(tmp_path: Path) -> None:
+    assert_http_url_rejects_reply(tmp_path, "[]")
+
+
+def test_http_url_rejects_other_invalid_shapes(tmp_path: Path) -> None:
+    for i, reply in enumerate((
+        "[null, false]", '[null, {"protocol": "http"}]',
+        '[null, {"protocol": 1, "hostname": "hub.example"}]', "[null, null]\n[null, null]",
+    )):
+        assert_http_url_rejects_reply(tmp_path / str(i), reply)
+
+
+def test_http_url_failure_reports_only_first_stderr_line(tmp_path: Path) -> None:
+    out = run_listener_with_http_url_stub(
+        tmp_path,
+        "printf '%s\\n' 'not the verdict'\n"
+        + "printf '%s\\n' 'http-url was unable to read URLs' 'detail' >&2\n"
+        + "exit 1\n",
+    )
+    assert out == "FAIL http-url was unable to read URLs: box sessions have no Envoy\n"
 
 
 def test_check_preserves_caller_LC_ALL(tmp_path: Path) -> None:
