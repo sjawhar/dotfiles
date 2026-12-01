@@ -20,6 +20,7 @@ running the tests leaks in.
 from __future__ import annotations
 
 import json
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -62,6 +63,9 @@ class EnvoyCase(unittest.TestCase):
         stub_dir = self.root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "curl", CURL_STUB)
+        bun = shutil.which("bun")
+        assert bun is not None, "bun is required"
+        (stub_dir / "bun").symlink_to(bun)
         self.home = self.root / "home"
         self.home.mkdir()
         self.neutral = self.home / ".config" / "legion" / "envoy.json"
@@ -329,6 +333,80 @@ class Listener(EnvoyCase):
     def test_ENVOY_URL_must_be_http(self) -> None:
         result = self.ps(ENVOY_URL="listener.test:9020")
         self.assert_refused(result, "ENVOY_URL must be an http or https URL")
+
+    def test_http_kind_refuses_what_the_plugin_refuses(self) -> None:
+        for url in ("http://127.0.0.1:65536", "http://127.0.0.256:9020", "http://[::1]x:9020"):
+            for section, key in (("envoy", "url"), ("dispatch", "serverUrl")):
+                with self.subTest(url=url, section=section):
+                    config: dict[str, dict[str, object]] = {"envoy": {"enabled": True}, "dispatch": {}}
+                    config[section][key] = url
+                    _ = self.write(self.neutral, config)
+                    self.assert_refused(self.ps(), f"{section}.{key}: must be an http or https URL")
+
+    def test_http_kind_takes_what_the_plugin_takes(self) -> None:
+        for url in ("http://127.1:9020", "http://[::1]:9020"):
+            for section, key in (("envoy", "url"), ("dispatch", "serverUrl")):
+                with self.subTest(url=url, section=section):
+                    self.curl_log.unlink(missing_ok=True)
+                    config: dict[str, dict[str, object]] = {"envoy": {"enabled": True}, "dispatch": {}}
+                    config[section][key] = f"\u00a0{url}/\ufeff"
+                    _ = self.write(self.neutral, config)
+                    result = self.ps()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = url if section == "envoy" else "http://127.0.0.1:9020"
+                    self.assertEqual(self.called_urls(), [f"{expected}/v1/sessions"])
+
+    def test_ENVOY_URL_refuses_an_invalid_port(self) -> None:
+        self.assert_refused(self.ps(ENVOY_URL="http://127.0.0.1:65536"), "ENVOY_URL must be an http or https URL")
+
+    def path_without_bun(self) -> str:
+        no_bun = self.root / "no-bun"
+        no_bun.mkdir()
+        for name in ("bash", "cat", "jq", "readlink"):
+            command = shutil.which(name)
+            assert command is not None, f"{name} is required"
+            (no_bun / name).symlink_to(command)
+        (no_bun / "curl").symlink_to(self.root / "bin" / "curl")
+        return str(no_bun)
+
+    def test_bun_missing_refuses_a_file_url(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"enabled": True, "url": "http://listener.test"}})
+        self.assert_refused(
+            self.ps(PATH=self.path_without_bun()),
+            "http-url: bun is not on PATH; http-url reads URLs only with Bun's own new URL, as the Envoy session plugin does",
+        )
+
+    def test_bun_is_not_needed_without_urls(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"enabled": True}})
+        result = self.ps(PATH=self.path_without_bun())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.called_urls(), ["http://127.0.0.1:9020/v1/sessions"])
+
+
+class ConfigCheck(EnvoyCase):
+    def test_config_check_checks_only_the_file_schema(self) -> None:
+        marker = self.root / "token-command-ran"
+        for config in (None, {"envoy": {"enabled": False, "url": "http://127.1:9020", "token": f"!touch {marker}"}}):
+            with self.subTest(config=config):
+                if config is not None:
+                    _ = self.write(self.neutral, config)
+                result = self.envoy("config-check", str(self.neutral), ENVOY_URL="not-a-url")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertFalse(self.curl_log.exists())
+                self.assertFalse(marker.exists())
+
+    def test_config_check_refuses_an_invalid_url(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"url": "http://127.0.0.256:9020"}})
+        result = self.envoy("config-check", str(self.neutral))
+        self.assert_refused(result, f"{self.neutral}: envoy.url: must be an http or https URL")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, f"envoy: {self.neutral}: envoy.url: must be an http or https URL\n")
+
+    def test_config_check_refuses_an_unrecognized_key_first(self) -> None:
+        _ = self.write(self.neutral, {"envoy": {"extra": 1, "url": "http://127.0.0.256:9020"}})
+        result = self.envoy("config-check", str(self.neutral))
+        self.assert_refused(result, f"{self.neutral}: unrecognized envoy key(s): envoy.extra")
+        self.assertEqual(result.stdout, "")
 
 
 class Bearer(EnvoyCase):

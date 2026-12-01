@@ -27,6 +27,7 @@
 #                          release is installed everywhere, make untitled rows
 #                          the default and drop the flag.
 #   envoy config-path — print the envoy.json envoy reads (below)
+#   envoy config-check FILE — check the schema of an envoy.json (missing is OK)
 #
 # `envoy send` identifies the sender. From an interactive shell the message is
 # stamped source=human. Inside an agent harness (the bash tool of an OMP or
@@ -144,20 +145,18 @@ envoy_config_path() {
 }
 
 # The first thing envoy-client's schema refuses in an envoy.json (both sections
-# strict, a top-level natsUrls refused), else the envoy section's switch, url,
-# token kind (none, command, literal, or unsendable: whitespace or a control
-# character inside) and the token itself, last and raw. "invalid" for anything
-# that is not exactly one JSON value.
+# strict, a top-level natsUrls refused), else the envoy section's switch and
+# token kind and value. The caller supplies the URL results from http-url.
 # Each natsUrls entry must contain a character that JavaScript trim() does not remove.
 # shellcheck disable=SC2016  # jq's own $variables
 ENVOY_FILE_JQ='
-def fits($kind):
+def fits($kind; $url):
   if $kind == "boolean" then type == "boolean"
   elif $kind == "string" then type == "string"
   elif $kind == "nonblank_strings" then
     type == "array" and all(.[]; type == "string" and
       test("[^\u0009-\u000d \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"))
-  else type == "string" and test("^https?://[^/?#]"; "i") end;
+  else $url != null end;
 def says($kind):
   {boolean: "expected a boolean", string: "expected a string",
    nonblank_strings: "expected an array of strings, none of them empty",
@@ -169,7 +168,8 @@ def section($name; $shape):
   | [$s | keys[] | select(in($shape) | not)] as $extra
   | if $extra != [] then "unrecognized \($name) key(s): \($extra | map("\($name).\(.)") | join(", "))"
     else $shape | to_entries[] | select(.key as $k | $s | has($k))
-      | select(.value as $kind | $s[.key] | fits($kind) | not) | "\($name).\(.key): \(says(.value))"
+      | select(.key as $k | .value as $kind | $s[$k] | fits($kind; $urls[0][$name + "." + $k]) | not)
+      | "\($name).\(.key): \(says(.value))"
     end
   end;
 def problem:
@@ -185,7 +185,7 @@ if length != 1 then "invalid" else .[0]
   | if $problems != [] then "error\n\($problems[0])"
     else (.envoy // {}) as $e
     | ($e.token // null) as $t
-    | "ok\n\(if $e | has("enabled") then $e.enabled else "unset" end)\n\($e.url // "")\n"
+    | "ok\n\(if $e | has("enabled") then $e.enabled else "unset" end)\n"
       + (if $t == null then "none" elif ($t | startswith("!")) then "command"
          elif ($t | test("[\\s[:cntrl:]]")) then "unsendable" else "literal" end)
       + "\n\($t // "")"
@@ -197,22 +197,61 @@ end'
 unsendable() { [[ "$1" =~ [[:space:][:cntrl:]] ]]; }
 # Whether a file holds a NUL, which a shell variable silently drops.
 holds_nul() { [ "$(wc -c <"$1")" -ne "$(tr -d '\000' <"$1" | wc -c)" ]; }
-# Whether a URL is http(s) with a host.
-http_url() { [[ "${1,,}" =~ ^https?://[^/?#]+ ]]; }
+# Run http-url beside this script (which may have been called through a symlink).
+# Capture stderr separately so a failure can report just its first line.
+parse_urls() {
+    local here errors
+    here="$(readlink -f -- "${BASH_SOURCE[0]}")" || return 1
+    if ! errors="$(printf '%s\n' "$1" | "${here%/*}/http-url" 2>&1 >&3)"; then
+        die "${errors%%$'\n'*}"
+    fi 3>&1
+}
 
-# url_origin URL prints URL's scheme://host[:port], lowercased, without user
-# info or the scheme's default port: the origin envoy-client pairs a file's
-# token with (`new URL(url).origin`).
-url_origin() {
-    local url="${1,,}" authority
-    authority="${url#*://}"
-    authority="${authority%%[/?#]*}"
-    authority="${authority##*@}"
-    case "${url%%://*}:$authority" in
-        http:*:80) authority="${authority%:80}" ;;
-        https:*:443) authority="${authority%:443}" ;;
+# Set the caller's file state, token fields, and URL results. Include ENVOY_URL
+# in the batch if the file has URL keys. Otherwise resolve_listener checks it
+# later, after the file's schema and switch.
+read_envoy_file() {
+    local file="$1" named="${2:-}" data requests parsed
+    state=absent enabled=unset kind=none token="" urls='{}'
+    [ -e "$file" ] || return 0
+    [ ! -d "$file" ] && [ -r "$file" ] || die "$file: could not be read"
+    data="$(jq -cs . -- "$file" 2>/dev/null)" || die "$file: invalid JSON"
+    # shellcheck disable=SC2016  # jq's own $variables
+    requests="$(printf '%s' "$data" | jq -c --rawfile named <(printf '%s' "$named") '
+        def has_url($section; $key):
+          type == "object" and (.[$section] | type == "object" and has($key));
+        if length == 1 and (.[0] | has_url("dispatch"; "serverUrl") or has_url("envoy"; "url"))
+        then .[0] | [
+          {value: (if has_url("dispatch"; "serverUrl") then .dispatch.serverUrl else null end), trim: true},
+          {value: (if has_url("envoy"; "url") then .envoy.url else null end), trim: true},
+          {value: (if $named == "" then null else $named end), trim: false}
+        ] else [] end
+    ')" || exit 1
+    if [ "$requests" != '[]' ]; then
+        parsed="$(parse_urls "$requests")" || exit 1
+        urls="$(printf '%s' "$parsed" | jq -c '{"dispatch.serverUrl": .[0], "envoy.url": .[1], "ENVOY_URL": .[2]}')" || exit 1
+    fi
+    {
+        IFS= read -r state || true
+        IFS= read -r enabled || true
+        IFS= read -r kind || true
+        IFS= read -r -d '' token || true
+    } < <(printf '%s' "$data" | jq -j --slurpfile urls <(printf '%s' "$urls") "$ENVOY_FILE_JQ" 2>/dev/null || printf invalid)
+    case "$state" in
+        ok) ;;
+        error) die "$file: $enabled" ;;
+        *) die "$file: invalid JSON" ;;
     esac
-    printf '%s://%s' "${url%%://*}" "$authority"
+}
+
+config_check() {
+    if [ "$#" -ne 1 ]; then
+        echo 'Usage: envoy config-check FILE' >&2
+        return 2
+    fi
+    local state enabled kind token urls
+    # These outputs are used only by resolve_listener.
+    read_envoy_file "$1"
 }
 
 # secret_file_value NAME PATH prints the trimmed contents of the file a
@@ -269,39 +308,32 @@ LISTENER_URL=""
 LISTENER_TOKEN=""
 resolve_listener() {
     [ -z "$LISTENER_URL" ] || return 0
-    local file named state enabled="unset" url="" kind=none token="" listener
+    local file named state enabled kind token urls requests named_origin
+    local listener="$DEFAULT_ENVOY_URL" listener_origin="$DEFAULT_ENVOY_URL"
     file="$(envoy_config_path)" || exit 1
     named="${ENVOY_URL:-}"
-    if [ ! -e "$file" ]; then
-        state=absent
-    elif [ -d "$file" ] || [ ! -r "$file" ]; then
-        die "$file: could not be read"
-    else
-        {
-            IFS= read -r state || true
-            IFS= read -r enabled || true
-            IFS= read -r url || true
-            IFS= read -r kind || true
-            IFS= read -r -d '' token || true
-        } < <(jq -s -j "$ENVOY_FILE_JQ" "$file" 2>/dev/null || printf invalid)
-        case "$state" in
-            ok) ;;
-            error) die "$file: $enabled" ;;
-            *) die "$file: invalid JSON" ;;
-        esac
-    fi
+    read_envoy_file "$file" "$named"
     [ "$enabled" != false ] || die "$file sets envoy.enabled to false: Envoy is off"
     if [ "$enabled" != true ]; then
         # The file's values count only for an enabled section.
-        url="" kind=none token=""
+        kind=none token=""
         if [ -z "$named" ] && ! [[ "${ENVOY_NATS_URL:-}" =~ [^,[:space:]] ]]; then
             [ "$state" = absent ] && die "no envoy.json at $file, and neither ENVOY_URL nor ENVOY_NATS_URL is set: Envoy is off"
             die "$file has no enabled envoy section, and neither ENVOY_URL nor ENVOY_NATS_URL is set: Envoy is off"
         fi
+    else
+        listener="$(printf '%s' "$urls" | jq -r '."envoy.url".value // empty')"
+        listener_origin="$(printf '%s' "$urls" | jq -r '."envoy.url".origin // empty')"
+        listener="${listener:-$DEFAULT_ENVOY_URL}"
+        listener_origin="${listener_origin:-$DEFAULT_ENVOY_URL}"
     fi
-    listener="${url:-$DEFAULT_ENVOY_URL}"
     if [ -n "$named" ]; then
-        http_url "$named" || die "ENVOY_URL must be an http or https URL"
+        if [ "$urls" = '{}' ]; then
+            requests="$(printf '%s' "$named" | jq -Rc -s '[{value: ., trim: false}]')" || exit 1
+            urls="$(parse_urls "$requests" | jq -c '{ENVOY_URL: .[0]}')" || exit 1
+        fi
+        named_origin="$(printf '%s' "$urls" | jq -r '.ENVOY_URL.origin // empty')"
+        [ -n "$named_origin" ] || die "ENVOY_URL must be an http or https URL"
         LISTENER_URL="$named"
     else
         LISTENER_URL="$listener"
@@ -313,8 +345,8 @@ resolve_listener() {
         unsendable "$ENVOY_TOKEN" && die "ENVOY_TOKEN holds whitespace or a control character"
         LISTENER_TOKEN="$ENVOY_TOKEN"
     elif [ "$kind" != none ]; then
-        if [ -n "$named" ] && [ "$(url_origin "$named")" != "$(url_origin "$listener")" ]; then
-            die "ENVOY_URL names $(url_origin "$named"), but $file's envoy.token is for $(url_origin "$listener"); set ENVOY_TOKEN or ENVOY_TOKEN_FILE for it"
+        if [ -n "$named" ] && [ "$named_origin" != "$listener_origin" ]; then
+            die "ENVOY_URL names $named_origin, but $file's envoy.token is for $listener_origin; set ENVOY_TOKEN or ENVOY_TOKEN_FILE for it"
         fi
         case "$kind" in
             literal) LISTENER_TOKEN="$token" ;;
@@ -717,6 +749,7 @@ Commands:
   broadcast [--all-machines|--machine <id>] [--untitled] [--dir <substr>] [--dry-run] <msg>
                                           direct-send to every live titled session
   config-path                             print the envoy.json envoy reads
+  config-check FILE                       check an envoy.json (missing is OK)
   help, -h, --help                        print this usage
 
 send, notify and broadcast take the message either as --message-file <path>
@@ -739,6 +772,7 @@ case "${1:-}" in
     notify)      shift; _envoy_notify "$@"; exit ;;
     broadcast)   shift; _envoy_broadcast "$@"; exit ;;
     config-path) envoy_config_path; exit ;;
+    config-check) shift; config_check "$@"; exit ;;
     help|-h|--help) usage; exit 0 ;;
     "")          usage >&2; exit 2 ;;
     *)           echo "envoy: unknown command: $1" >&2; usage >&2; exit 2 ;;

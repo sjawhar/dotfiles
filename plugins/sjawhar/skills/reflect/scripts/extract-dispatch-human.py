@@ -32,11 +32,10 @@ import signal
 import subprocess
 import sys
 import tempfile
-import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, cast
 
 KEEP = {"comment.created", "ask.answered", "message.created", "comment.edited", "ask.created"}
 # The API root and bearer token, resolved once by main() through dispatch_settings().
@@ -103,14 +102,35 @@ def envoy_config_path(env: dict[str, str]) -> Path:
     return Path(variable(env, "HOME") or Path.home()) / ".config" / "legion" / "envoy.json"
 
 
-def http_url(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    parts = urllib.parse.urlsplit(value)
-    return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
+class ParsedURL(TypedDict):
+    value: str
+    origin: str
 
 
-def fits(value: object, kind: str) -> bool:
+def parse_urls(values: dict[str, object], *, trim: bool, env: dict[str, str]) -> dict[str, ParsedURL | None]:
+    if not values:
+        return {}
+    helper = Path(__file__).resolve().parents[5] / "scripts" / "http-url"
+    if not helper.exists():
+        helper = Path(variable(env, "HOME") or Path.home()) / ".dotfiles" / "scripts" / "http-url"
+    try:
+        result = subprocess.run(
+            [str(helper)],
+            input=json.dumps([{"value": value, "trim": trim} for value in values.values()]),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+    except OSError as error:
+        raise ValueError(f"http-url: {error.strerror}") from None
+    if result.returncode:
+        raise ValueError(result.stderr.partition("\n")[0] or "http-url: could not read URLs")
+    parsed = cast(list[ParsedURL | None], json.loads(result.stdout))
+    return dict(zip(values, parsed, strict=True))
+
+
+def fits(value: object, kind: str, url: ParsedURL | None) -> bool:
     if kind == "boolean":
         return isinstance(value, bool)
     if kind == "string":
@@ -119,11 +139,12 @@ def fits(value: object, kind: str) -> bool:
         return isinstance(value, list) and all(
             isinstance(item, str) and NONBLANK.search(item) is not None for item in value
         )
-    return http_url(value)
+    return url is not None
 
 
-def file_problem(data: Any) -> str | None:
-    """The first thing envoy-client's schema refuses in a parsed envoy.json, or None."""
+def file_problem(data: Any, urls: dict[str, ParsedURL | None]) -> str | None:
+    """The first thing envoy-client's schema refuses in a parsed envoy.json, or None. `urls` holds
+    http-url's reading of each URL key the file has (`dispatch.serverUrl`, `envoy.url`)."""
     if not isinstance(data, dict):
         return "expected a JSON object"
     if "natsUrls" in data:
@@ -140,18 +161,17 @@ def file_problem(data: Any) -> str | None:
         if extra:
             return f"unrecognized {name} key(s): {', '.join(f'{name}.{key}' for key in extra)}"
         for key, kind in shape.items():
-            if key in section and not fits(section[key], kind):
+            if key in section and not fits(section[key], kind, urls.get(f"{name}.{key}")):
                 return f"{name}.{key}: {KIND_PROBLEMS[kind]}"
     return None
 
 
-def dispatch_section(path: Path) -> dict[str, Any] | None:
-    """The file's dispatch section ({} when it has none), None when there is no file, or
-    ValueError naming the file and what is wrong with it, never the file's text."""
+def dispatch_section(path: Path, env: dict[str, str]) -> tuple[dict[str, Any] | None, ParsedURL | None]:
+    """The file's dispatch section and parsed server URL, or (None, None) when absent."""
     try:
         raw = path.read_text(encoding="utf-8")
     except (FileNotFoundError, NotADirectoryError):
-        return None
+        return None, None
     except (OSError, UnicodeDecodeError) as error:
         reason = error.strerror if isinstance(error, OSError) else "not UTF-8"
         raise ValueError(f"{path}: could not be read ({reason})") from None
@@ -159,21 +179,19 @@ def dispatch_section(path: Path) -> dict[str, Any] | None:
         data = json.loads(raw)
     except json.JSONDecodeError as error:
         raise ValueError(f"{path}: invalid JSON (line {error.lineno} column {error.colno})") from None
-    problem = file_problem(data)
+    values: dict[str, object] = {}
+    if isinstance(data, dict):
+        sections = cast(dict[str, object], data)
+        for name, key in (("dispatch", "serverUrl"), ("envoy", "url")):
+            section = sections.get(name)
+            if isinstance(section, dict) and key in section:
+                values[f"{name}.{key}"] = cast(dict[str, object], section)[key]
+    urls = parse_urls(values, trim=True, env=env)
+    problem = file_problem(data, urls)
     if problem:
         raise ValueError(f"{path}: {problem}")
-    return data.get("dispatch", {})
-
-
-def origin(url: str) -> str:
-    """scheme://host[:port] of an http(s) URL, lowercased, without user info or the scheme's
-    default port: the origin envoy-client pairs a file's token with (`new URL(url).origin`)."""
-    parts = urllib.parse.urlsplit(url)
-    scheme, host, port = parts.scheme.lower(), parts.hostname or "", parts.port
-    if ":" in host:
-        host = f"[{host}]"
-    default = {"http": 80, "https": 443}.get(scheme)
-    return f"{scheme}://{host}" + ("" if port in (None, default) else f":{port}")
+    dispatch = cast(dict[str, Any], data.get("dispatch", {}))
+    return dispatch, urls.get("dispatch.serverUrl")
 
 
 def trimmed(value: str) -> str:
@@ -236,17 +254,19 @@ def command_value(command: str, field: str, path: Path, env: dict[str, str]) -> 
 def dispatch_settings(env: dict[str, str]) -> tuple[str, str]:
     """The API root and bearer token, or ValueError naming what is missing or refused."""
     path = envoy_config_path(env)
-    section = dispatch_section(path)
+    section, server = dispatch_section(path, env)
     named_url = variable(env, "DISPATCH_URL")
     own = section or {}
+    named: ParsedURL | None = None
     if own.get("enabled") is False:
         raise ValueError(f"{path} sets dispatch.enabled to false: Dispatch is off")
     if named_url:
-        if not http_url(named_url):
+        named = parse_urls({"DISPATCH_URL": named_url}, trim=False, env=env)["DISPATCH_URL"]
+        if named is None:
             raise ValueError("DISPATCH_URL must be an http or https URL")
-        url = named_url
+        url = named["value"]
     elif own.get("enabled") is True:
-        url = own.get("serverUrl") or DEFAULT_SERVER_URL
+        url = server["value"] if server is not None else DEFAULT_SERVER_URL
     elif section is None:
         raise ValueError(f"no envoy.json at {path}, and DISPATCH_URL is not set: Dispatch is off")
     else:
@@ -259,10 +279,10 @@ def dispatch_settings(env: dict[str, str]) -> tuple[str, str]:
             raise ValueError("DISPATCH_TOKEN holds whitespace or a control character")
         token = plain
     elif "token" in own:
-        server = own.get("serverUrl") or DEFAULT_SERVER_URL
-        if named_url and origin(named_url) != origin(server):
+        server_origin = server["origin"] if server is not None else DEFAULT_SERVER_URL
+        if named is not None and named["origin"] != server_origin:
             raise ValueError(
-                f"DISPATCH_URL names {origin(named_url)}, but {path}'s dispatch.token is for {origin(server)}; "
+                f"DISPATCH_URL names {named['origin']}, but {path}'s dispatch.token is for {server_origin}; "
                 "set DISPATCH_TOKEN or DISPATCH_TOKEN_FILE for it"
             )
         token = own["token"]
