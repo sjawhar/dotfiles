@@ -69,6 +69,11 @@ each URL below is read with `curl -fsS -H @"$S/auth" "<URL>"`:
 - ask-thread.json, comment.json and message.json: "$U/api/v2/asks/<BET-3 recorded ask id>?include=thread",
   "$U/api/v2/comments/<a comment id of bet-3.json>", "$U/api/v2/messages/<a message id of messages-infra-460.json>".
 - references.json: "$U/api/v2/references?to=<the BET-3 recorded reference>&limit=2".
+- references-blocks.json, the references to a document where one node references several of its blocks, so a row's
+  `block` is part of its identity: "$U/api/v2/references?to=dispatch://INFRA-4077/spec&limit=200", trimmed with
+  jq '{node: (.node | {kind, id, ref})} + {items: [.items[] | {kind, direction, node: (.node | {kind, id, ref})}
+  + (if has("block") then {block: (.block | if . then {kind, id, ref} else null end)} else {} end)
+  + {created_at, source_seq}], total, limit, offset}'
 - messages-infra-460.json: "$U/api/v2/issues/INFRA-460/messages?limit=2".
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):
   "$U/api/v2/issues?updated_since=2026-11-30T00:00:00Z".

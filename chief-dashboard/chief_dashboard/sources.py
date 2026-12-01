@@ -10,7 +10,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from email.message import Message
+from functools import partial
 from pathlib import Path
 
 ENVOY_CONFIG = Path(os.environ.get("ENVOY_CONFIG_FILE", Path.home() / ".config" / "legion" / "envoy.json"))
@@ -19,43 +22,98 @@ V2 = "/api/v2"
 # list, 200 for every other list the dashboard reads.
 MAX_LIMIT = {"issues": 250}
 LIST_LIMIT = 200
+READS = 3  # the reads of a whole list, at most, when it changes during each (`read_pages`)
+IN_FLIGHT = 4  # the later pages of a whole list read at the same time, at most (`read_pages`)
+# The codes of Dispatch's HTTP 400 answer to an `as_of` that a list cannot answer (dispatch://INFRA-6278's R7).
+CUT_REFUSED = frozenset({"AS_OF_NOT_SERVED", "INVALID_AS_OF"})
 
 
 class SourceError(RuntimeError):
-    pass
+    """A failed read of an outside service. STATUS and CODE: the HTTP status and the `code` of the JSON body of an
+    answer that refused the request, else None."""
+
+    def __init__(self, message: str, status: int | None = None, code: str | None = None) -> None:
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+class Page(dict):
+    """A JSON object Dispatch answered, with `cut`: the instant its `Dispatch-As-Of` header named, or None; and `absent`:
+    the members its `Dispatch-As-Of-Absent` header named, which the answer at that cut leaves out, or None. The open-ask
+    list's `as_of` member is another thing, and stays a member."""
+
+    def __init__(self, members: dict, cut: str | None = None, absent: str | None = None) -> None:
+        super().__init__(members)
+        self.cut, self.absent = cut, absent
 
 
 def _identity(row: dict):
-    """What makes a list row the same row on two pages: a reference's node and source event, else the first of key,
-    session_id, id, number and seq it carries."""
+    """What makes a list row the same row on two pages: a reference's node, source event and the block of the target
+    it references (none when it references the target itself: one node can reference several blocks of the target),
+    else the first of key, session_id, id, number and seq it carries."""
     if isinstance(row.get("node"), dict) and "source_seq" in row:
-        return "reference", row["node"].get("kind"), row["node"].get("id"), row["source_seq"]
+        return ("reference", row["node"].get("kind"), row["node"].get("id"), row["source_seq"],
+                (row.get("block") or {}).get("id"))
     return next(((k, row[k]) for k in ("key", "session_id", "id", "number", "seq") if k in row), None)
 
 
+def _list_page(get_page: Callable[[str, dict], dict], path: str, query: dict) -> dict:
+    page = get_page(path, query)
+    if not isinstance(page, dict) or not isinstance(page.get("items"), list) or not isinstance(page.get("total"), int):
+        raise SourceError(f"GET {path} (offset {query['offset']}): not a list page of items and total")
+    return page
+
+
+def _later_page(get_page: Callable[[str, dict], dict], path: str, query: dict) -> dict | None:
+    """A later page of a whole-list read, or None when Dispatch refused the cut it sends (`as_of`, CUT_REFUSED)."""
+    try:
+        return _list_page(get_page, path, query)
+    except SourceError as e:
+        if "as_of" in query and e.status == 400 and e.code in CUT_REFUSED:
+            return None
+        raise
+
+
 def read_pages(get_page: Callable[[str, dict], dict], path: str, query: dict) -> list[tuple[dict, dict]]:
-    """Every row of the v2 list at PATH, each with the page that held it (its envelope: `total`, and `as_of` on the
-    open-ask list). GET_PAGE(path, query) reads one page. Pages are read at the route's largest limit from offset 0
-    until the rows held reach the newest page's `total` or a page is shorter than its limit. A row can move from one
-    page to the next while they are read, so a row is kept once, by its identity (`_identity`). A page that cannot be
-    read fails the whole list: its SourceError is raised."""
+    """Every row of the v2 list at PATH, in offset order, each with the page that held it (its envelope: `total`, and
+    `as_of` on the open-ask list). GET_PAGE(path, query) reads one page. A read of the list reads its first page at the
+    present, at the route's largest limit, then every later page up to the first page's `total` at the same time,
+    IN_FLIGHT at most. Where the first page names an instant in its `Dispatch-As-Of` header (a Page's `cut`), every
+    later page sends it as `as_of`, so the pages are of one cut; where it names none, no page sends `as_of`. A row is
+    kept once, by its identity (`_identity`). The list can change while it is read: when an identity repeats, the rows
+    kept differ in number from the last page's `total`, or a later page's `total` differs from the first page's, the
+    whole list is read again. When a later page names a member its cut leaves out (`Dispatch-As-Of-Absent`, a Page's
+    `absent`), or its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is read again at the present, with no
+    `as_of` on any page of that read or a later one. After READS reads in all, a SourceError names PATH, `total` and
+    the count of distinct keys. A page that cannot be read otherwise fails the whole list: its SourceError is raised."""
     limit = MAX_LIMIT.get(path.removeprefix(V2 + "/"), LIST_LIMIT)
-    rows: list[tuple[dict, dict]] = []
-    seen: set = set()
-    offset = 0
-    while True:
-        page = get_page(path, {**query, "limit": limit, "offset": offset})
-        items = page.get("items") if isinstance(page, dict) else None
-        if not isinstance(items, list) or not isinstance(page.get("total"), int):
-            raise SourceError(f"GET {path} (offset {offset}): not a list page of items and total")
-        for row in items:
-            ident = _identity(row) if isinstance(row, dict) else None
-            if ident is None or ident not in seen:
+    at_cut = True
+    for _ in range(READS):
+        first = _list_page(get_page, path, {**query, "limit": limit, "offset": 0})
+        cut = getattr(first, "cut", None) if at_cut else None
+        later = {**query, "limit": limit, **({"as_of": cut} if cut else {})}
+        pages: list[dict | None] = [first]
+        if len(first["items"]) >= limit and first["total"] > limit:
+            with ThreadPoolExecutor(IN_FLIGHT) as pool:
+                pages += pool.map(partial(_later_page, get_page, path),
+                                  [{**later, "offset": offset} for offset in range(limit, first["total"], limit)])
+        rows: list[tuple[dict, dict]] = []
+        seen: set = set()
+        repeated = False
+        for page in pages:
+            for row in page["items"] if page is not None else ():
+                ident = _identity(row) if isinstance(row, dict) else None
+                if ident is not None and ident in seen:
+                    repeated = True
+                    continue
                 seen.add(ident)
                 rows.append((row, page))
-        offset += len(items)
-        if len(items) < limit or len(rows) >= page["total"]:
+        total = next(p for p in reversed(pages) if p is not None)["total"]
+        if cut and any(p is None or getattr(p, "absent", None) for p in pages[1:]):
+            at_cut = False
+        elif not repeated and len(rows) == total and all(p["total"] == first["total"] for p in pages):
             return rows
+    raise SourceError(f"GET {path}: none of {READS} reads held each row once: total {total}, {len(rows)} distinct keys")
 
 
 def _when(s) -> datetime:
@@ -81,14 +139,30 @@ def _config() -> dict:
 
 
 def _open(req: urllib.request.Request, timeout: float) -> bytes:
+    return _read(req, timeout)[0]
+
+
+def _read(req: urllib.request.Request, timeout: float) -> tuple[bytes, Message]:
+    """The body and the headers of the answer to REQ; a request that fails is a SourceError, with the status and the
+    body's `code` of an answer that refused it."""
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read()
+            return r.read(), r.headers
     except urllib.error.HTTPError as e:
-        body = e.read()[:300].decode(errors="replace")
-        raise SourceError(f"{req.get_method()} {req.full_url}: HTTP {e.code}: {body}") from e
+        raw = e.read()
+        body = raw[:300].decode(errors="replace")
+        raise SourceError(f"{req.get_method()} {req.full_url}: HTTP {e.code}: {body}", e.code, _code(raw)) from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise SourceError(f"{req.get_method()} {req.full_url}: {e}") from e
+
+
+def _code(body: bytes) -> str | None:
+    """The `code` member of an error answer's JSON body, or None."""
+    try:
+        got = json.loads(body)
+    except ValueError:
+        return None
+    return got.get("code") if isinstance(got, dict) else None
 
 
 class Dispatch:
@@ -99,8 +173,14 @@ class Dispatch:
         self.timeout = timeout
 
     def get(self, path: str):
+        """The JSON answer at PATH; an object comes as a Page, whose `cut` and `absent` are its `Dispatch-As-Of` and
+        `Dispatch-As-Of-Absent` headers, or None."""
         req = urllib.request.Request(f"{self.server}{path}", headers={"Authorization": f"Bearer {self._token}"})
-        return json.loads(_open(req, self.timeout))
+        body, headers = _read(req, self.timeout)
+        got = json.loads(body)
+        if not isinstance(got, dict):
+            return got
+        return Page(got, headers.get("Dispatch-As-Of"), headers.get("Dispatch-As-Of-Absent"))
 
     def open(self, path: str, timeout: float = 600):
         """The raw response, to stream a large file; the caller closes it (use it as a context manager)."""

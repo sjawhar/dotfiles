@@ -166,6 +166,9 @@ LIVE_FRAME_MAX = 64 << 20  # a larger frame from the server is a fault, not an e
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455's handshake constant
 DISPATCH_MARGIN = timedelta(minutes=10)
 ISSUES_LIMIT = 250  # the largest limit of GET /api/v2/issues, as production's GET /api/v2 names it (2026-11-30)
+LIST_READS = 3  # the reads of a whole list, at most, when it changes during each (api_list)
+# The codes of Dispatch's HTTP 400 answer to an `as_of` that a list cannot answer (dispatch://INFRA-6278's R7).
+CUT_REFUSED = ("AS_OF_NOT_SERVED", "INVALID_AS_OF")
 TYPED_BEFORE = timedelta(minutes=30)  # rule 9: how long before a message an agent's send-keys call can be
 TYPED_AFTER = timedelta(seconds=30)  # ... and after it, for clock and write skew
 OWN_TYPED_AFTER = timedelta(seconds=1)  # a session's own call: history.db stores whole seconds, and no forward is that fast
@@ -988,28 +991,77 @@ def dispatch_config() -> DispatchConfig:
 
 
 def api_get(cfg: DispatchConfig, path: str, query: dict | None = None):
+    return api_answer(cfg, path, query)[0]
+
+
+def api_answer(cfg: DispatchConfig, path: str, query: dict | None = None):
+    """The JSON answer to GET PATH with QUERY, and its headers."""
     url = cfg.url + path + ("?" + urllib.parse.urlencode(query) if query else "")
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {cfg.token}", "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+        return json.loads(resp.read()), resp.headers
+
+
+def refused_cut(e: urllib.error.HTTPError) -> bool:
+    """Whether E is Dispatch's HTTP 400 for an `as_of` that the list cannot answer (a code of CUT_REFUSED)."""
+    if e.code != 400:
+        return False
+    try:
+        body = json.loads(e.read())
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("code") in CUT_REFUSED
 
 
 def api_list(cfg: DispatchConfig, path: str, query: dict, limit: int) -> list[dict]:
-    """Every row of the Dispatch list at PATH: pages of LIMIT rows from offset 0, read until the rows held reach the
-    newest page's `total` or a page is shorter than LIMIT. A row can move from one page to the next while they are
-    read, so a row is kept once, by its `key`. An answer that is not a page of `items` and `total` fails the read."""
-    rows: dict[str, dict] = {}
-    offset = 0
-    while True:
-        page = api_get(cfg, path, {**query, "limit": limit, "offset": offset})
-        items = page.get("items") if isinstance(page, dict) else None
-        if not isinstance(items, list) or not isinstance(page.get("total"), int):
-            raise RuntimeError(f"GET {path} (offset {offset}) answered no list page of items and total")
-        for row in items:
-            rows.setdefault(row["key"], row)
-        offset += len(items)
-        if len(items) < limit or len(rows) >= page["total"]:
+    """Every row of the Dispatch list at PATH, read at one cut. A read of the list reads its first page at the present;
+    where that answer names an instant in its `Dispatch-As-Of` header, every later page of the read sends it as
+    `as_of`, and where it names none, no page sends `as_of`. Pages of LIMIT rows are read from offset 0 until a page is
+    shorter than LIMIT or the offset reaches the newest page's `total`. A row is kept once, by its `key`. The list can
+    change while it is read: when a key repeats, the rows kept differ in number from the last page's `total`, or a
+    later page's `total` differs from the first page's, the whole list is read again. When a later page names a member
+    its cut leaves out (`Dispatch-As-Of-Absent`) or its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is
+    read again at the present, with no `as_of` on any page of that read or a later one. After LIST_READS reads in all,
+    a RuntimeError names PATH, `total` and the count of distinct keys. An answer that is not a page of `items` and
+    `total` fails the read."""
+    at_cut = True
+    for _ in range(LIST_READS):
+        rows: dict[str, dict] = {}
+        changed, cut, offset = False, None, 0
+        while True:
+            page_query = {**query, "limit": limit, "offset": offset}
+            if cut:
+                page_query["as_of"] = cut
+            try:
+                page, headers = api_answer(cfg, path, page_query)
+            except urllib.error.HTTPError as e:
+                if not (cut and refused_cut(e)):
+                    raise
+                at_cut, changed = False, True
+                break
+            items = page.get("items") if isinstance(page, dict) else None
+            if not isinstance(items, list) or not isinstance(page.get("total"), int):
+                raise RuntimeError(f"GET {path} (offset {offset}) answered no list page of items and total")
+            if offset == 0:
+                first = page["total"]
+                cut = headers.get("Dispatch-As-Of") if at_cut else None
+            elif cut and headers.get("Dispatch-As-Of-Absent"):
+                at_cut, changed = False, True
+                break
+            total = page["total"]
+            changed = changed or total != first
+            for row in items:
+                if row["key"] in rows:
+                    changed = True
+                else:
+                    rows[row["key"]] = row
+            offset += len(items)
+            if len(items) < limit or offset >= total:
+                break
+        if not changed and len(rows) == total:
             return list(rows.values())
+    raise RuntimeError(f"GET {path}: none of {LIST_READS} reads held each row once: total {total}, "
+                       f"{len(rows)} distinct keys")
 
 
 def message_author(cfg: DispatchConfig, mid: str | None, sid: str) -> str | None:

@@ -222,15 +222,15 @@ def plan_artifact(issue: dict) -> dict | None:
 
 
 def _get(api: Dispatch, path: str, **query):
-    """GET /api/v2/PATH with QUERY, tried twice."""
+    """GET /api/v2/PATH with QUERY, tried twice. The SourceError of the second try keeps its status and code."""
     q = f"?{urllib.parse.urlencode(query)}" if query else ""
-    err: Exception | None = None
+    err: SourceError | None = None
     for _ in (1, 2):
         try:
             return api.get(f"{V2}/{path}{q}")
         except SourceError as e:
             err = e
-    raise SourceError(str(err)[:300])
+    raise SourceError(str(err)[:300], err.status, err.code)
 
 
 def _pages(api: Dispatch, path: str, **query) -> list[tuple[dict, dict]]:

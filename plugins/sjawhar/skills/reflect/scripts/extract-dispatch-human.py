@@ -32,6 +32,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +44,9 @@ KEEP = {"comment.created", "ask.answered", "message.created", "comment.edited", 
 PROJECTS_LIMIT = 200
 ISSUES_LIMIT = 250
 EVENTS_LIMIT = 200
+LIST_READS = 3  # the reads of a whole list, at most, when it changes during each (list_rows)
+# The codes of Dispatch's HTTP 400 answer to an `as_of` that a list cannot answer (dispatch://INFRA-6278's R7).
+CUT_REFUSED = ("AS_OF_NOT_SERVED", "INVALID_AS_OF")
 # The API root and bearer token, resolved once by main() through dispatch_settings().
 BASE_URL = ""
 TOKEN = ""
@@ -270,24 +274,72 @@ def dispatch_settings(env: dict[str, str]) -> tuple[str, str]:
 
 
 def get(path: str):
+    return answer(path)[0]
+
+
+def answer(path: str):
+    """The JSON answer to GET PATH, and its headers."""
     req = urllib.request.Request(f"{BASE_URL}{path}", headers={"Authorization": f"Bearer {TOKEN}"})
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read())
+        return json.loads(resp.read()), resp.headers
+
+
+def refused_cut(e: urllib.error.HTTPError) -> bool:
+    """Whether E is Dispatch's HTTP 400 for an `as_of` that the list cannot answer (a code of CUT_REFUSED)."""
+    if e.code != 400:
+        return False
+    try:
+        body = json.loads(e.read())
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("code") in CUT_REFUSED
 
 
 def list_rows(path: str, query: dict[str, str], limit: int) -> list[dict]:
-    """Every row of the Dispatch list at PATH: pages of LIMIT rows from offset 0, read until the rows held reach the
-    newest page's `total` or a page is shorter than LIMIT. A row can move from one page to the next while they are
-    read, so a row is kept once, by its `key`."""
-    rows: dict[str, dict] = {}
-    offset = 0
-    while True:
-        page = get(f"{path}?{urllib.parse.urlencode({**query, 'limit': limit, 'offset': offset})}")
-        for row in page["items"]:
-            rows.setdefault(row["key"], row)
-        offset += len(page["items"])
-        if len(page["items"]) < limit or len(rows) >= page["total"]:
+    """Every row of the Dispatch list at PATH, read at one cut. A read of the list reads its first page at the present;
+    where that answer names an instant in its `Dispatch-As-Of` header, every later page of the read sends it as
+    `as_of`, and where it names none, no page sends `as_of`. Pages of LIMIT rows are read from offset 0 until a page is
+    shorter than LIMIT or the offset reaches the newest page's `total`. A row is kept once, by its `key`. The list can
+    change while it is read: when a key repeats, the rows kept differ in number from the last page's `total`, or a
+    later page's `total` differs from the first page's, the whole list is read again. When a later page names a member
+    its cut leaves out (`Dispatch-As-Of-Absent`) or its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is
+    read again at the present, with no `as_of` on any page of that read or a later one. After LIST_READS reads in all,
+    a RuntimeError names PATH, `total` and the count of distinct keys."""
+    at_cut = True
+    for _ in range(LIST_READS):
+        rows: dict[str, dict] = {}
+        changed, cut, offset = False, None, 0
+        while True:
+            page_query = {**query, "limit": limit, "offset": offset}
+            if cut:
+                page_query["as_of"] = cut
+            try:
+                page, headers = answer(f"{path}?{urllib.parse.urlencode(page_query)}")
+            except urllib.error.HTTPError as e:
+                if not (cut and refused_cut(e)):
+                    raise
+                at_cut, changed = False, True
+                break
+            if offset == 0:
+                first = page["total"]
+                cut = headers.get("Dispatch-As-Of") if at_cut else None
+            elif cut and headers.get("Dispatch-As-Of-Absent"):
+                at_cut, changed = False, True
+                break
+            total = page["total"]
+            changed = changed or total != first
+            for row in page["items"]:
+                if row["key"] in rows:
+                    changed = True
+                else:
+                    rows[row["key"]] = row
+            offset += len(page["items"])
+            if len(page["items"]) < limit or offset >= total:
+                break
+        if not changed and len(rows) == total:
             return list(rows.values())
+    raise RuntimeError(f"GET {path}: none of {LIST_READS} reads held each row once: total {total}, "
+                       f"{len(rows)} distinct keys")
 
 
 def projects() -> list[str]:

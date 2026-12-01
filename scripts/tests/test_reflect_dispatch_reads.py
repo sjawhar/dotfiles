@@ -29,6 +29,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Container
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
@@ -123,25 +124,51 @@ def event_rows() -> dict[str, list[dict]]:
             for key, n in EVENT_COUNTS.items()}
 
 
+class Response(io.BytesIO):
+    """What urlopen returns: the body, with its headers."""
+
+    def __init__(self, data: bytes, headers: dict[str, str]) -> None:
+        super().__init__(data)
+        self.headers = email.message.Message()
+        for name, value in headers.items():
+            self.headers[name] = value
+
+
 class FakeDispatch:
-    """urllib.request.urlopen for the fixture's Dispatch: it serves SERVED and records every request."""
+    """urllib.request.urlopen for the fixture's Dispatch: it serves SERVED and records every request. A project's
+    issues list can change while it is read, and name a cut: CUT is the instant the first page of each read names in
+    its Dispatch-As-Of header, where the fake then takes `as_of` as a route that names a cut declares it (None: it
+    names none and takes no `as_of`, as production at 36267ca7); MOVES holds the reads (the first is 1) during which,
+    once their first page is served, its last row and the first row of the next page swap places; DROPS the reads
+    during which, then, the row at DROPPED_AT leaves the list; FAULT is how a later page sent with `as_of` is answered,
+    "absent" (its rows leave out `updated_at`, which Dispatch-As-Of-Absent names) or "refused" (HTTP 400
+    AS_OF_NOT_SERVED); READS counts the reads, by their pages at offset 0."""
+
+    DROPPED_AT = 1  # on the first page
 
     def __init__(self) -> None:
         self.projects, self.issues, self.events = project_rows(), copy.deepcopy(ISSUE_ROWS), event_rows()
         self.calls: list[Call] = []
+        self.cut: str | None = None
+        self.moves: Container[int] = ()
+        self.drops: Container[int] = ()
+        self.fault: str | None = None
+        self.reads = 0
 
     def urlopen(self, request, data=None, timeout=None, **_):
         url, method = request.full_url, request.get_method()
         parts = urllib.parse.urlsplit(url)
         query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
-        route = None
+        route, self.named = None, {}
         try:
             if f"{parts.scheme}://{parts.netloc}" != SERVER or request.get_header("Authorization") != f"Bearer {TOKEN}":
                 raise Refused(401, {"code": "UNAUTHORIZED", "error": f"fake: {url} is not {SERVER} with its bearer"})
-            route = self.route_of(method, url)
+            checked = url if not self.cut else parts._replace(
+                query=urllib.parse.urlencode([(k, v) for k, v in query.items() if k != "as_of"])).geturl()
+            route = self.route_of(method, checked)
             if route not in SERVED:
                 raise Refused(404, {"code": "NOT_FOUND", "error": f"fake: it serves no {method} {route}"})
-            if extra := sorted(set(query) - SERVED[route]):
+            if extra := sorted(set(query) - SERVED[route] - ({"as_of"} if self.cut else set())):
                 raise Refused(400, {"code": "QUERY_KEY_UNKNOWN",
                                     "error": f"fake: it does not serve the query key {', '.join(extra)} of {route}"})
             status, body = 200, self.answer(route, parts.path, query)
@@ -151,7 +178,7 @@ class FakeDispatch:
         data = json.dumps(body).encode()
         if status != 200:
             raise urllib.error.HTTPError(url, status, "refused by the fake", email.message.Message(), io.BytesIO(data))
-        return io.BytesIO(data)
+        return Response(data, self.named)
 
     @staticmethod
     def route_of(method: str, url: str) -> str:
@@ -169,7 +196,23 @@ class FakeDispatch:
             return page(route, self.projects, query)
         if route == ISSUES:
             rows = self.issues.get(query["project"], []) if "project" in query else sum(self.issues.values(), [])
-            return page(route, rows, query)
+            got = page(route, rows, query)
+            at_cut = got["offset"] > 0 and "as_of" in query
+            if at_cut and self.fault == "refused":
+                raise Refused(400, {"code": "AS_OF_NOT_SERVED", "error": "fake: this list answers no as_of"})
+            if at_cut and self.fault == "absent":
+                self.named["Dispatch-As-Of-Absent"] = "updated_at"
+                got["items"] = [{k: v for k, v in r.items() if k != "updated_at"} for r in got["items"]]
+            if got["offset"] == 0:
+                self.reads += 1
+                if self.cut:
+                    self.named["Dispatch-As-Of"] = self.cut
+                if self.reads in self.moves:  # ROWS is the project's own list
+                    n = got["limit"]
+                    rows[n - 1], rows[n] = rows[n], rows[n - 1]
+                if self.reads in self.drops:
+                    del rows[self.DROPPED_AT]
+            return got
         try:
             after = int(query.get("after", 0))
         except ValueError as e:
@@ -268,6 +311,74 @@ class ReadsOnV2(unittest.TestCase):
         self.assertEqual(get("/api/v2/projects?limit=201")[0], 400)
         self.assertEqual(get(f"/api/v2/issues/{BUSY}-3/artifacts/spec-md/text")[0], 404)
         self.assertEqual([(c.route, c.status) for c in fake.calls], [(None, 400), (PROJECTS, 400), (None, 404)])
+
+
+CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
+EVERY = range(1, 100)  # the read numbers of a list that changes on every read
+
+
+class WholeLists(unittest.TestCase):
+    """list_rows reads a whole list at one cut (dispatch://INFRA-4077/spec, R1; check c-dotfiles-whole-lists), here
+    BUSY's issues in three pages at the route's largest limit, against a fake that can change the list during a read
+    (MOVES, DROPS), name an instant in Dispatch-As-Of (CUT), and answer a later page at that cut without a member or
+    with a refusal (FAULT)."""
+
+    def fake(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,
+             fault: str | None = None) -> FakeDispatch:
+        fake = FakeDispatch()
+        largest = BOUNDS[ISSUES][1]
+        fake.issues[BUSY] += [issue(f"{BUSY}-{n}", "2026-11-01T00:00:00.5Z") for n in range(261, 2 * largest + 11)]
+        fake.moves, fake.drops, fake.cut, fake.fault = moves, drops, cut, fault
+        return fake
+
+    def read(self, fake: FakeDispatch) -> list[dict]:
+        with mock.patch.object(reflect.urllib.request, "urlopen", fake.urlopen), \
+                mock.patch.object(reflect, "BASE_URL", f"{SERVER}/api/v2"), mock.patch.object(reflect, "TOKEN", TOKEN):
+            return reflect.list_rows("/issues", {"project": BUSY}, reflect.ISSUES_LIMIT)
+
+    def test_list_rows_a_row_moved_in_the_first_read_only_is_read_once_after_a_second_read(self) -> None:
+        fake = self.fake(moves=(1,))
+        keys = sorted(r["key"] for r in fake.issues[BUSY])
+        self.assertEqual(sorted(r["key"] for r in self.read(fake)), keys)
+        self.assertEqual(fake.reads, 2)
+
+    def test_list_rows_a_row_moved_on_every_read_fails_after_three_reads(self) -> None:
+        fake = self.fake(moves=EVERY)
+        total = len(fake.issues[BUSY])
+        with self.assertRaises(RuntimeError) as e:
+            self.read(fake)
+        self.assertEqual(fake.reads, 3)
+        self.assertEqual(str(e.exception),
+                         f"GET /issues: none of 3 reads held each row once: total {total}, {total - 1} distinct keys")
+
+    def test_list_rows_the_cut_of_the_first_page_is_sent_on_every_later_page(self) -> None:
+        for cut, sent in ((CUT, [None, CUT, CUT]), (None, [None, None, None])):
+            fake = self.fake(cut=cut)
+            keys = sorted(r["key"] for r in fake.issues[BUSY])
+            self.assertEqual(sorted(r["key"] for r in self.read(fake)), keys)
+            pages = [c.query for c in fake.calls if c.route == ISSUES]
+            self.assertEqual([q.get("as_of") for q in pages], sent)
+            self.assertEqual([c.status for c in fake.calls], [200, 200, 200])
+
+    def test_list_rows_a_row_that_leaves_before_the_readers_place_is_read_again(self) -> None:
+        # No key repeats in the first read, and the rows it keeps (the dropped row, not the row that moved up onto the
+        # first page) equal the last page's `total`: only that `total`, one less than the first page's, shows it.
+        fake = self.fake(drops=(1,))
+        keys = [r["key"] for r in fake.issues[BUSY]]
+        del keys[fake.DROPPED_AT]
+        self.assertEqual(sorted(r["key"] for r in self.read(fake)), sorted(keys))
+        self.assertEqual(fake.reads, 2)
+
+    def test_list_rows_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_at_the_present(self) -> None:
+        for fault, status in (("absent", 200), ("refused", 400)):
+            with self.subTest(fault=fault):
+                fake = self.fake(cut=CUT, fault=fault)
+                rows = copy.deepcopy(fake.issues[BUSY])
+                self.assertEqual(sorted(self.read(fake), key=lambda r: r["key"]), sorted(rows, key=lambda r: r["key"]))
+                self.assertEqual(fake.reads, 2)
+                # The first read's second page, at the cut; then the whole list again at the present.
+                pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
+                self.assertEqual(pages, [(None, 200), (CUT, status), (None, 200), (None, 200), (None, 200)])
 
 
 if __name__ == "__main__":
