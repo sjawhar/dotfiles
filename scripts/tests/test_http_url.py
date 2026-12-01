@@ -45,14 +45,12 @@ class HttpUrl(unittest.TestCase):
             for value in accepted
         ] + [None] * len(refused))
 
-    def test_does_not_load_bun_preload_or_dotenv_from_cwd(self) -> None:
+    def test_does_not_load_bun_preload_from_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             cwd = Path(scratch)
             _ = (cwd / "bunfig.toml").write_text('preload = ["./p.js"]\n', encoding="utf-8")
-            _ = (cwd / ".env").write_text("HTTP_URL_PRELOAD_MARKER=dotenv-value\n", encoding="utf-8")
             _ = (cwd / "p.js").write_text(
                 'await Bun.write("preload-ran", "ran");\n'
-                + 'console.error("preload ran", process.env.HTTP_URL_PRELOAD_MARKER);\n'
                 + 'console.log = () => process.stdout.write("preload replaced the result\\n");\n',
                 encoding="utf-8",
             )

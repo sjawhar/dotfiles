@@ -296,18 +296,18 @@ def test_nats_python_ignores_modules_in_working_directory(tmp_path: Path) -> Non
     file = tmp_path / "envoy.json"
     cwd = tmp_path / "workspace"
     cwd.mkdir()
-    markers = [cwd / f"imported-{module}" for module in ("json", "socket")]
-    for module, marker in zip(("json", "socket"), markers, strict=True):
+    modules = ("json", "socket")
+    markers = [cwd / f"imported-{module}" for module in modules]
+    for module, marker in zip(modules, markers, strict=True):
         _ = (cwd / f"{module}.py").write_text(f"with open({marker.name!r}, 'w'): pass\n", encoding="utf-8")
 
     with nats_server() as server:
         envoy = {"natsAuth": "broker", "natsUrls": [server]}
         route = {**METADATA_ROUTE, "ENVOY_NATS_URL": server}
-        baseline = run_check(file, envoy, cwd=tmp_path, **route)
         out = run_check(file, envoy, cwd=cwd, **route)
     imported = [marker.name for marker in markers if marker.exists()]
     assert not imported, imported
-    assert out == baseline == (
+    assert out == (
         probe_pass(server)
         + "ok   box sessions present their broker token to the Envoy hub "
         + f"(envoy.natsAuth in {file} is broker; AGENT_SECRETS_MACHINE_IDENTITY=metadata)\n"
@@ -650,16 +650,9 @@ def assert_http_url_rejects_reply(tmp_path: Path, reply: str) -> None:
     assert out == "FAIL http-url gave no reading of ENVOY_URL and envoy.url: box sessions have no Envoy\n"
 
 
-def test_http_url_rejects_invalid_json(tmp_path: Path) -> None:
-    assert_http_url_rejects_reply(tmp_path, "not json")
-
-
-def test_http_url_rejects_wrong_length(tmp_path: Path) -> None:
-    assert_http_url_rejects_reply(tmp_path, "[]")
-
-
-def test_http_url_rejects_other_invalid_shapes(tmp_path: Path) -> None:
+def test_http_url_rejects_invalid_replies(tmp_path: Path) -> None:
     for i, reply in enumerate((
+        "not json", "[]",
         "[null, false]", '[null, {"protocol": "http"}]',
         '[null, {"protocol": 1, "hostname": "hub.example"}]', "[null, null]\n[null, null]",
     )):

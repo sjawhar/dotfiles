@@ -10965,9 +10965,9 @@ broker_route_gap() {
 }
 
 # Set helper_output and error in the caller without mixing the two streams.
-read_envoy_check() {
+run_envoy_helper() {
     local stderr_file status=0
-    stderr_file="$(mktemp 2>/dev/null)" || { error="could not capture Envoy helper errors: mktemp failed"; return 1; }
+    stderr_file="$(mktemp 2>/dev/null)" || { printf -v error "%b" "could not capture the helper\x27s errors: mktemp failed"; return 1; }
     helper_output="$("$@" 2>"$stderr_file")" || status=$?
     if (( status != 0 )); then
         IFS= read -r error <"$stderr_file" || true
@@ -11131,10 +11131,8 @@ check_envoy_inbound() {
     local LC_ALL=C.UTF-8 whitespace
     printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
-    local error helper_output requests parsed="" protocol=http host=127.0.0.1 newline
-    printf -v newline "\n"
-    if ! error="$("$DOTFILES_DIR/scripts/envoy" config-check "$ej" 2>&1)"; then
-        error="${error%%"$newline"*}"
+    local error helper_output requests parsed="" protocol=http host=127.0.0.1
+    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" config-check "$ej"; then
         fail "${error#envoy: }: box sessions have no Envoy"
         return 0
     fi
@@ -11144,7 +11142,7 @@ check_envoy_inbound() {
           else [{value: \$named, trim: false}, {value: .envoy.url, trim: true}] end
     " "$ej")"
     if [[ "$requests" != "[]" ]]; then
-        if ! read_envoy_check "$DOTFILES_DIR/scripts/http-url" <<<"$requests"; then
+        if ! run_envoy_helper "$DOTFILES_DIR/scripts/http-url" <<<"$requests"; then
             fail "$error: box sessions have no Envoy"
             return 0
         fi
@@ -11206,7 +11204,7 @@ check_envoy_inbound() {
         fi
     fi
     broker_route_gap
-    if ! read_envoy_check "$DOTFILES_DIR/scripts/envoy" bearer-check "$ej"; then
+    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" bearer-check "$ej"; then
         fail "${error#envoy: }: box sessions have no Envoy"
         return 0
     fi

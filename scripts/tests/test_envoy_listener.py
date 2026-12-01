@@ -90,7 +90,7 @@ class EnvoyCase(unittest.TestCase):
         path.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
         return path
 
-    def envoy(self, *args: str, cwd: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
+    def envoy(self, *args: str, cwd: str | Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(ENVOY), *args],
             capture_output=True,
@@ -428,7 +428,7 @@ class BearerCheck(EnvoyCase):
         ):
             with self.subTest(source=source):
                 _ = self.write(file, {"envoy": {"enabled": True, **fields}})
-                result = self.envoy("bearer-check", file.name, cwd=file.parent, **extra)
+                result = self.envoy("bearer-check", file.name, **extra)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "bearer\n", ""))
                 self.assertFalse(self.curl_log.exists())
 
@@ -459,7 +459,7 @@ class BearerCheck(EnvoyCase):
         ):
             with self.subTest(token=token, reason=reason):
                 _ = self.write(file, {"envoy": {"enabled": True, "url": "http://listener.test", "token": token}})
-                result = self.envoy("bearer-check", file.name, cwd=file.parent, **extra)
+                result = self.envoy("bearer-check", file.name, **extra)
                 self.assert_refused(result, f"envoy: {reason}")
                 self.assertEqual(result.stdout, "")
                 self.assertNotIn("secret-", result.stderr)
