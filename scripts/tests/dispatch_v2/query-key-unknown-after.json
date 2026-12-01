@@ -1,0 +1,10 @@
+{
+  "code": "QUERY_KEY_UNKNOWN",
+  "error": "this route does not declare the query key \"after\"; it declares limit, offset, session",
+  "key": "after",
+  "declared": [
+    "limit",
+    "offset",
+    "session"
+  ]
+}

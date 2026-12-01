@@ -92,6 +92,11 @@ each URL below is read with `curl -fsS -H @"$S/auth" "<URL>"`:
 - messages-infra-460.json: "$U/api/v2/issues/INFRA-460/messages?limit=2".
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):
   "$U/api/v2/issues?updated_since=2026-11-30T00:00:00Z".
+- query-key-unknown-as-of.json and query-key-unknown-after.json, the same refusal naming `as_of` on a later page of
+  an issue list and `after` on the agents list, as a pod of a release that does not declare the key answers it during
+  a rolling release (read with -sS on 2026-12-01, production /healthz 36267ca7):
+  "$U/api/v2/issues?project=INFRA&limit=2&offset=2&as_of=<an RFC 3339 time a few minutes before the run>",
+  "$U/api/v2/agents?limit=2&offset=0&after=<a session id>".
 - post-message.json, the 201 answer of the standup POST: not production, which takes no write from this move, but the
   local Dispatch stack of the same-result harness: POST /api/v2/issues/<KEY>/messages with the standup body.
 - scripts/tests/dispatch_v2/sami-said.json: "$U/api/v2/issues?updated_from=<T>&limit=2",
@@ -250,16 +255,13 @@ def key_unknown(route: dict, key: str) -> dict:
 
 def cut_refusal(code: str) -> dict:
     """Dispatch's 400 answer with CODE to a later page's `as_of`, after which a whole-list reader reads the list again
-    at the present, in production's error envelope (dispatch_v2/query-key-unknown.json, the issues list's refusal of
-    `updated_since`): AS_OF_NOT_SERVED or INVALID_AS_OF (dispatch://INFRA-6278's R7), that code in the captured
-    envelope; QUERY_KEY_UNKNOWN, the captured answer naming `as_of` in its `key` and `error`, as a pod of the release
-    before, which does not declare `as_of`, answers it during a rolling release."""
-    captured = json.loads((DATA / "query-key-unknown.json").read_text())
-    if code != captured["code"]:
-        return {**captured, "code": code}
-    named = f'"{captured["key"]}"'
-    assert named in captured["error"], captured["error"]
-    return {**captured, "key": "as_of", "error": captured["error"].replace(named, '"as_of"')}
+    at the present: QUERY_KEY_UNKNOWN, production's answer naming `as_of` in its `key`
+    (dispatch_v2/query-key-unknown-as-of.json), as a pod of a release that does not declare `as_of` answers it during a
+    rolling release; AS_OF_NOT_SERVED or INVALID_AS_OF (dispatch://INFRA-6278's R7), a body of `code` and `error`
+    only, as production's error body is."""
+    if code == "QUERY_KEY_UNKNOWN":
+        return json.loads((DATA / "query-key-unknown-as-of.json").read_text())
+    return {"code": code, "error": f"fake: this list cannot answer the as_of it was sent ({code})"}
 
 
 def page(route: str, rows: list, query: dict) -> dict:
