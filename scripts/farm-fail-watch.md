@@ -32,9 +32,12 @@ and the kernel's `oom_kill` counter was **0**. The kill was disk.
 ## What it does
 
 1. **Collect the evidence**, each part optional and each missing part named in the message:
-   - the pod (`kubectl -n <ns> get pod <pod> -o json`): the job container's terminated
-     reason and exit code, and that container's own memory limit and ephemeral-storage
-     request. A killed pod is often already gone.
+   - the pod (`kubectl --context <worker> -n <ns> get pod <pod> -o json`, on each build worker
+     of the MultiKueue manager in turn): the job container's terminated reason and exit code,
+     and that container's own memory limit and ephemeral-storage request. A killed pod is
+     often already gone. A worker holds no such pod only when kubectl answers `NotFound`. For
+     a worker that kubectl cannot read (a refused token, a missing context, a timeout), the
+     message names the worker and kubectl's error, and says the pod may still run there.
    - `result.json` (else `usage.json`) under `<bucket>/out/ossv/<run>/`: the memory and disk
      peaks, `oom_kill`, and the failed pods. This is the only place the peaks survive the pod.
    - `job.json` under `<bucket>/in/ossv/<run>/`: unit, kind, the sizes asked for, `size.mode`

@@ -196,6 +196,11 @@ base = "releases/v4.36.0"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "/theorem/knives-ws/lean4"
 
+[repos.quint]
+upstream = "https://github.com/quint-co/quint.git"
+origin = "https://github.com/sjawhar/quint.git"
+base = "main"
+
 [repos.rocq]
 upstream = "https://github.com/rocq-prover/rocq.git"
 # Work branches live on Sami's personal fork, so an upstream pull request's head is never

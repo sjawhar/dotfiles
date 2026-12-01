@@ -13,7 +13,8 @@
 #      journald's cap on the boot disk (devbox/journald-cap.conf), and rsyslog's rotation there,
 #      with logrotate run hourly (devbox/logrotate-rsyslog, devbox/logrotate-hourly.conf); root's perf
 #      build-id cache on the state disk (devbox/perfconfig); the open-file limit of tailscaled's and
-#      sshd's sessions (devbox/nofile.conf); the per-user pipe buffer soft limit (devbox/sysctl-pipes.conf);
+#      sshd's sessions (devbox/nofile.conf); the per-user pipe buffer soft limit (devbox/sysctl-pipes.conf)
+#      and the per-user inotify watch limit (devbox/sysctl-inotify.conf);
 #   3. Docker (installers/docker.sh, for the user): docker-ce and docker-ce-cli pinned at one
 #      version, dockerd's live-restore on, and conntrack's TCP TIME_WAIT at 15 s
 #      (devbox/sysctl-conntrack.conf); then Sysbox (installers/sysbox.sh), which registers itself
@@ -202,6 +203,11 @@ systemctl show tailscaled.service ssh.service -p Id -p LimitNOFILESoft
 # differs; systemd-sysctl applies it at each boot.
 ensure_sysctl_conf "$DEVBOX_DIR/sysctl-pipes.conf" /etc/sysctl.d/90-pipe-user-pages.conf \
     fs.pipe-user-pages-soft
+
+# The per-user inotify watch limit: 8388608, not the kernel's 1048576 (the file says why). The same
+# helper writes and applies it only when the file or the kernel differs.
+ensure_sysctl_conf "$DEVBOX_DIR/sysctl-inotify.conf" /etc/sysctl.d/90-inotify-watches.conf \
+    fs.inotify.max_user_watches
 
 # --- 3. Docker, then Sysbox -----------------------------------------------------------------------
 # docker-ce and docker-ce-cli at exactly this version, with dockerd's live-restore on

@@ -61,18 +61,19 @@ done < "$3"'''
 
 
 def gce_host_call() -> str:
-    """gce-host.sh's one command that calls ensure_sysctl_conf, as bash parses it. bash prints the
-    script's body as a function with four spaces before each top-level command and more before a
-    command inside an if, a loop or a function; it parses the script and runs none of it."""
+    """gce-host.sh's one command that installs devbox/sysctl-pipes.conf with ensure_sysctl_conf, as
+    bash parses it. bash prints the script's body as a function with four spaces before each
+    top-level command and more before a command inside an if, a loop or a function; it parses the
+    script and runs none of it. gce-host.sh calls the helper once per sysctl file."""
     parsed = subprocess.run(
         [real_tool("bash"), "-c", 'eval "gce_host() {\n$(<"$1")\n}" && declare -f gce_host', "_", str(GCE_HOST)],
         capture_output=True,
         text=True,
         check=True,
     ).stdout.splitlines()
-    calls = [line for line in parsed if line.lstrip().startswith("ensure_sysctl_conf ")]
+    calls = [line for line in parsed if line.lstrip().startswith("ensure_sysctl_conf ") and "/sysctl-pipes.conf" in line]
     if len(calls) != 1 or not calls[0].startswith("    ensure_sysctl_conf "):
-        raise AssertionError(f"{GCE_HOST} must call ensure_sysctl_conf once, at its top level: {calls}")
+        raise AssertionError(f"{GCE_HOST} must call ensure_sysctl_conf for sysctl-pipes.conf once, at its top level: {calls}")
     return calls[0].strip().removesuffix(";")
 
 

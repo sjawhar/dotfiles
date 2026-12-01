@@ -17,7 +17,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -41,7 +45,12 @@ class DispatchSettings(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir()
         self.neutral = self.home / ".config" / "legion" / "envoy.json"
-        self.env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        bun = shutil.which("bun")
+        assert bun is not None, "bun is required"
+        (bin_dir / "bun").symlink_to(bun)
+        self.env = {"HOME": str(self.home), "PATH": f"{bin_dir}:/usr/bin:/bin"}
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -164,21 +173,34 @@ class DispatchSettings(unittest.TestCase):
 
     def test_the_variables_name_the_token_ahead_of_the_file(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="file-token")
-        pointer = self.write(self.root / "token", "  pointed-token \n")
+        pointer = self.write(self.root / "token", " \ufeffpointed-token\ufeff \n")
         self.assertEqual(self.settings(DISPATCH_TOKEN="plain")[1], "plain")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE=str(pointer), DISPATCH_TOKEN="plain")[1], "pointed-token")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE="", DISPATCH_TOKEN="")[1], "file-token")
         # A token for another server comes from a variable.
         self.assertEqual(self.settings(DISPATCH_URL="https://other.example", DISPATCH_TOKEN="plain")[1], "plain")
 
+    def test_dispatch_token_with_javascript_whitespace_or_controls_is_refused(self) -> None:
+        _ = self.dispatch(enabled=True)
+        for token in ("dispatch\u00a0token", "dispatch\ufefftoken", "dispatch\u009ftoken"):
+            with self.subTest(token=token):
+                message = self.refused("DISPATCH_TOKEN holds whitespace or a control character", DISPATCH_TOKEN=token)
+                self.assertNotIn(token, message)
+
     def test_a_pointer_that_cannot_give_a_token_is_refused_never_bypassed(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="file-token")
-        missing, empty = self.root / "missing", self.write(self.root / "empty", "\n")
+        missing, empty = self.root / "secret-path-marker", self.write(self.root / "empty", "\n")
         spaced = self.write(self.root / "spaced", "one two")
-        self.refused(f"DISPATCH_TOKEN_FILE names {missing}, which could not be read", DISPATCH_TOKEN_FILE=str(missing))
-        self.refused(f"DISPATCH_TOKEN_FILE names {empty}, which is empty", DISPATCH_TOKEN_FILE=str(empty))
-        message = self.refused("which holds whitespace or a control character", DISPATCH_TOKEN_FILE=str(spaced))
-        self.assertNotIn("one two", message)
+        for path, reason in (
+            (missing, "could not be read"),
+            (empty, "is empty"),
+            (spaced, "holds whitespace or a control character"),
+        ):
+            with self.subTest(reason=reason):
+                message = self.refused(f"DISPATCH_TOKEN_FILE names a file that {reason}", DISPATCH_TOKEN_FILE=str(path))
+                self.assertNotIn(str(path), message)
+                self.assertNotIn("secret-path-marker", message)
+                self.assertNotIn("one two", message)
 
     def test_a_command_token_runs_and_only_when_used(self) -> None:
         marker = self.root / "ran"
@@ -189,6 +211,11 @@ class DispatchSettings(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(self.settings()[1], "command-token")
         self.assertTrue(marker.exists())
+
+    def test_a_command_token_runs_beside_the_config_file(self) -> None:
+        _ = self.dispatch(enabled=True, token="!cat dispatch-token")
+        _ = self.write(self.neutral.parent / "dispatch-token", "command-token")
+        self.assertEqual(self.settings()[1], "command-token")
 
     def test_a_command_that_gives_no_token_is_refused_never_showing_its_output(self) -> None:
         for command, reason in (
@@ -235,12 +262,111 @@ class DispatchSettings(unittest.TestCase):
                 message = self.refused(f"{self.neutral}: {reason}", DISPATCH_URL=SERVER, DISPATCH_TOKEN="t")
                 self.assertNotIn(secret, message)
 
+    def test_natsAuth_and_inbound_take_any_string(self) -> None:
+        for key, value in (
+            ("natsAuth", "broker"), ("natsAuth", "none"), ("natsAuth", "brokr"),
+            ("inbound", "listener"), ("inbound", "nats"), ("inbound", ""),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assertIsNone(reflect.file_problem({"envoy": {key: value}}, {}))
+
+    def test_natsAuth_and_inbound_refuse_another_type(self) -> None:
+        for key, value in (("natsAuth", 1), ("natsAuth", True), ("natsAuth", None), ("inbound", 1)):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(reflect.file_problem({"envoy": {key: value}}, {}), f"envoy.{key}: expected a string")
+
+    def test_a_blank_natsUrls_entry_is_refused(self) -> None:
+        for urls in ([""], ["nats://a:4222", "  "], ["\t\n\u00a0\ufeff"]):
+            with self.subTest(urls=urls):
+                self.assertEqual(
+                    reflect.file_problem({"envoy": {"natsUrls": urls}}, {}),
+                    "envoy.natsUrls: expected an array of strings, none of them empty",
+                )
+        for urls in (["nats://a:4222"], [], [" nats://a:4222 "]):
+            with self.subTest(urls=urls):
+                self.assertIsNone(reflect.file_problem({"envoy": {"natsUrls": urls}}, {}))
+
     def test_values_a_header_cannot_carry_are_refused(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="file token")
         message = self.refused(f"{self.neutral}: dispatch.token holds whitespace or a control character")
         self.assertNotIn("file token", message)
         self.refused("DISPATCH_TOKEN holds whitespace or a control character", DISPATCH_TOKEN="a\nb")
         self.refused("DISPATCH_URL must be an http or https URL", DISPATCH_URL="localhost:8766", DISPATCH_TOKEN="t")
+
+    def run_script(self, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--since", "2026-01-01",
+             "--out", str(self.root / "events.jsonl"), "--text", str(self.root / "events.txt")],
+            env={**self.env, **extra},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    def test_http_kind_refuses_what_the_plugin_refuses(self) -> None:
+        for url in ("http://127.0.0.1:65536", "http://127.0.0.256:9020", "http://[::1]x:9020"):
+            for section, key in (("dispatch", "serverUrl"), ("envoy", "url")):
+                with self.subTest(url=url, section=section):
+                    config: dict[str, dict[str, object]] = {"envoy": {}, "dispatch": {"enabled": True}}
+                    config[section][key] = url
+                    _ = self.write(self.neutral, config)
+                    result = self.run_script()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"{section}.{key}: must be an http or https URL", result.stderr)
+
+    def test_http_kind_takes_what_the_plugin_takes(self) -> None:
+        # Intercept network I/O in the child after it constructs its request.
+        _ = self.write(
+            self.root / "sitecustomize.py",
+            textwrap.dedent("""\
+                from io import BytesIO
+                from pathlib import Path
+                import os
+                import urllib.request
+
+                class Answer(BytesIO):
+                    headers = {}
+
+                def urlopen(request, **kwargs):
+                    Path(os.environ['REQUEST_LOG']).write_text(request.full_url)
+                    return Answer(b'{"items": [], "total": 0}')
+
+                urllib.request.urlopen = urlopen
+                """),
+        )
+        request_log = self.root / "request"
+        for url in ("http://127.1:9020", "http://[::1]:9020"):
+            for section, key in (("dispatch", "serverUrl"), ("envoy", "url")):
+                with self.subTest(url=url, section=section):
+                    config: dict[str, dict[str, object]] = {"envoy": {}, "dispatch": {"enabled": True, "token": "t"}}
+                    config[section][key] = f"\u00a0{url}/\ufeff"
+                    _ = self.write(self.neutral, config)
+                    request_log.unlink(missing_ok=True)
+                    result = self.run_script(PYTHONPATH=str(self.root), REQUEST_LOG=str(request_log))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = url if section == "dispatch" else "http://localhost:8766"
+                    self.assertEqual(request_log.read_text(encoding="utf-8"),
+                                     f"{expected}/api/v2/projects?limit=200&offset=0")
+
+    def test_DISPATCH_URL_refuses_an_invalid_port(self) -> None:
+        result = self.run_script(DISPATCH_URL="http://127.0.0.1:65536", DISPATCH_TOKEN="t")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("DISPATCH_URL must be an http or https URL", result.stderr)
+
+    def test_bun_missing_refuses_a_file_url(self) -> None:
+        _ = self.dispatch(enabled=True, serverUrl="http://127.1:9020", token="t")
+        no_bun = self.root / "no-bun"
+        no_bun.mkdir()
+        bash = shutil.which("bash")
+        assert bash is not None, "bash is required"
+        (no_bun / "bash").symlink_to(bash)
+        result = self.run_script(PATH=str(no_bun))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "http-url: bun is not on PATH; http-url reads URLs only with Bun's own new URL, as the Envoy session plugin does",
+            result.stderr,
+        )
 
 
 if __name__ == "__main__":
