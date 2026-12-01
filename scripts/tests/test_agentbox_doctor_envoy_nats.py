@@ -336,6 +336,63 @@ def test_file_seed_with_none_auth_rejects_different_environment_servers(tmp_path
             )
 
 
+def test_file_seed_command_uses_config_directory(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    seed = "test-seed-marker"
+    seed_file = tmp_path / "seed-file"
+    _ = seed_file.write_text(seed + "\n", encoding="utf-8")
+    with nats_server() as server:
+        config = {"natsAuth": "none", "natsSeed": "!cat seed-file", "natsUrls": [server]}
+        out = run_check(file, config, cwd=cwd)
+        assert out == probe_pass(server) + "ok   natsSeed command prints a seed\n", out
+        _ = seed_file.rename(cwd / seed_file.name)
+        out = run_check(file, config, cwd=cwd)
+    probe, failure = out.splitlines()
+    assert probe == probe_pass(server).rstrip(), out
+    assert failure.startswith(f"FAIL {file}: envoy.natsSeed's command"), out
+    assert failure.endswith(": box sessions take no inbound messages"), out
+    assert seed not in out
+
+
+def assert_unusable_file_seed(tmp_path: Path, value: str, field: str, private_value: str) -> None:
+    file = tmp_path / "envoy.json"
+    with nats_server() as server:
+        out = run_check(file, {"natsAuth": "none", "natsSeed": value, "natsUrls": [server]})
+    probe, failure = out.splitlines()
+    assert probe == probe_pass(server).rstrip(), out
+    assert failure.startswith(f"FAIL {file}: {field}"), out
+    assert failure.endswith(": box sessions take no inbound messages"), out
+    assert private_value not in out
+
+
+def test_file_seed_command_rejects_nonzero_exit(tmp_path: Path) -> None:
+    seed = "test-seed-marker"
+    assert_unusable_file_seed(tmp_path, f"!echo {seed}; exit 1", "envoy.natsSeed's command", seed)
+
+
+def test_file_seed_command_rejects_internal_whitespace(tmp_path: Path) -> None:
+    assert_unusable_file_seed(tmp_path, "!echo a b", "envoy.natsSeed's command", "a b")
+
+
+def test_literal_file_seed_rejects_internal_nbsp(tmp_path: Path) -> None:
+    seed = "test\u00a0seed-marker"
+    assert_unusable_file_seed(tmp_path, seed, "envoy.natsSeed ", "seed-marker")
+
+
+def test_literal_and_empty_file_seed_keep_their_diagnostics(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    with nats_server() as server:
+        config = {"natsAuth": "none", "natsUrls": [server]}
+        assert run_check(file, {**config, "natsSeed": "test-seed-marker"}) == (
+            probe_pass(server) + f"ok   natsSeed set in {file}\n"
+        )
+        assert run_check(file, {**config, "natsSeed": ""}) == (
+            probe_pass(server) + f"note box: {file} names no natsSeed (envoy connects without a credential)\n"
+        )
+
+
 # The plugin's natsCredential takes a seed from NATS_NKEY_SEED_FILE or NATS_NKEY_SEED before the
 # file's envoy.natsSeed, and an envoy.natsSeed that is present but "" is still a seed
 # (section.natsSeed !== undefined): beside broker each is refused, naming both settings
@@ -456,7 +513,7 @@ def test_listener_rejects_bearer_without_printing_value(tmp_path: Path) -> None:
 
 
 def assert_unusable_bearer_stops_envoy(
-    tmp_path: Path, config: Mapping[str, object], *private_values: str, **env: str,
+    tmp_path: Path, config: Mapping[str, object], *private_values: str, reason: str | None = None, **env: str,
 ) -> None:
     file = tmp_path / "envoy.json"
     with nats_server() as server:
@@ -469,14 +526,24 @@ def assert_unusable_bearer_stops_envoy(
         assert line.startswith("FAIL ") and not line.startswith("FAIL envoy: "), out
         assert line.endswith(": box sessions have no Envoy"), out
         assert all(value not in out for value in private_values)
+        if reason is not None:
+            assert line == f"FAIL {reason}: box sessions have no Envoy", out
 
 
 def test_missing_bearer_file_stops_envoy(tmp_path: Path) -> None:
-    assert_unusable_bearer_stops_envoy(tmp_path, {}, ENVOY_TOKEN_FILE=str(tmp_path / "missing-token"))
+    marker = "missing-token-path-marker"
+    assert_unusable_bearer_stops_envoy(
+        tmp_path, {}, marker, reason="ENVOY_TOKEN_FILE names a file that could not be read",
+        ENVOY_TOKEN_FILE=str(tmp_path / marker),
+    )
 
 
 def test_bearer_with_whitespace_stops_envoy(tmp_path: Path) -> None:
     assert_unusable_bearer_stops_envoy(tmp_path, {}, "token-marker", ENVOY_TOKEN="invalid token-marker")
+
+
+def test_bearer_with_internal_nbsp_stops_envoy(tmp_path: Path) -> None:
+    assert_unusable_bearer_stops_envoy(tmp_path, {}, "token-marker", ENVOY_TOKEN="invalid\u00a0token-marker")
 
 
 def test_file_bearer_for_another_origin_stops_envoy(tmp_path: Path) -> None:
@@ -497,6 +564,31 @@ def test_failed_bearer_command_stops_envoy_without_printing_output(tmp_path: Pat
         {"token": "!echo command-stdout-marker; echo command-stderr-marker >&2; false"},
         "command-stdout-marker", "command-stderr-marker",
     )
+
+
+def test_bearer_command_uses_config_directory(tmp_path: Path) -> None:
+    file = tmp_path / "envoy.json"
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    token = "file-token-marker"
+    token_file = tmp_path / "tok"
+    _ = token_file.write_text(token + "\n", encoding="utf-8")
+    with nats_server() as server:
+        config = {"natsAuth": "broker", "natsUrls": [server]}
+        literal = run_check(file, {**config, "token": token}, cwd=cwd, **METADATA_ROUTE)
+        assert literal == (
+            probe_pass(server)
+            + "ok   box sessions present their broker token to the Envoy hub "
+            + f"(envoy.natsAuth in {file} is broker; AGENT_SECRETS_MACHINE_IDENTITY=metadata)\n"
+        )
+        command = {**config, "token": "!cat tok"}
+        assert run_check(file, command, cwd=cwd, **METADATA_ROUTE) == literal
+        _ = token_file.rename(cwd / token_file.name)
+        out = run_check(file, command, cwd=cwd, **METADATA_ROUTE)
+    line, = out.splitlines()
+    assert line.startswith(f"FAIL {file}: envoy.token's command"), out
+    assert line.endswith(": box sessions have no Envoy"), out
+    assert token not in out
 
 
 def test_listener_rejects_plain_http_off_machine(tmp_path: Path) -> None:

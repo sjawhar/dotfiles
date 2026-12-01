@@ -11033,7 +11033,7 @@ PY
 }
 
 check_envoy_nats() {
-    local ej="$1" choice choice_source seed_source="" seed s n
+    local ej="$1" choice choice_source seed_source="" seed helper_output error
     read_choice NATS_AUTH natsAuth broker none "$ej"
     local auth="$choice" auth_source="$choice_source"
     if [[ "$auth" == other ]]; then
@@ -11070,6 +11070,14 @@ check_envoy_nats() {
         seed_source=NATS_NKEY_SEED
     elif jq -e ".envoy | has(\"natsSeed\")" "$ej" >/dev/null 2>&1; then
         compare_nats_servers "$ej" NATS_NKEY_SEED_FILE || return 0
+        if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" seed-check "$ej"; then
+            fail "${error#envoy: }: box sessions take no inbound messages"
+            return 0
+        fi
+        if [[ "$helper_output" != seed && "$helper_output" != empty ]]; then
+            fail "envoy seed-check gave no verdict: box sessions take no inbound messages"
+            return 0
+        fi
         seed_source="envoy.natsSeed in $ej"
     fi
 
@@ -11080,15 +11088,14 @@ check_envoy_nats() {
         elif [[ "$seed_source" != "envoy.natsSeed in $ej" ]]; then
             ok "nkey seed set by $seed_source"
             return 0
+        elif [[ "$helper_output" == seed ]]; then
+            if jq -e ".envoy.natsSeed | startswith(\"!\")" "$ej" >/dev/null 2>&1; then
+                ok "natsSeed command prints a seed"
+            else
+                ok "natsSeed set in $ej"
+            fi
+            return 0
         fi
-        s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
-        case "$s" in
-            "") ;;
-            "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing"
-                  return 0 ;;
-            *) ok "natsSeed set in $ej"
-               return 0 ;;
-        esac
     fi
     if [[ "$auth" != broker ]]; then
         echo "note box: $ej names no natsSeed (envoy connects without a credential)"
