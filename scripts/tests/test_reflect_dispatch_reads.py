@@ -42,6 +42,7 @@ from dispatch_v2_routes import (  # noqa: E402
     Refused,
     absent_header,
     captured_absent,
+    cut_refusal,
     inventory_gaps,
     key_unknown,
     left_out,
@@ -72,7 +73,7 @@ SERVED = {PROJECTS: {"limit", "offset"}, ISSUES: {"project", "limit", "offset"},
 
 LISTS = json.loads((SHAPES / "lists.json").read_text())
 EVENT = json.loads((SHAPES / "events-bet-3.json").read_text())["items"][0]  # a session's child.status event
-# Production's error envelope of a 400 answer (dispatch_v2/query-key-unknown.json), whose `code` a fake's refusal sets.
+# Production's 400 answer to an undeclared query key (dispatch_v2/query-key-unknown.json): it names `updated_since`.
 REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
 BUSY = "AHXV6"  # a project of lists.json, on the first page of projects, whose issues fill two pages
 LAST = "ZLAST"  # the project alone on the second page of projects
@@ -157,8 +158,8 @@ class FakeDispatch:
     holds the reads (the first is 1) during which, once their first page is served, its last row and the first row of
     the next page swap places; DROPS the reads during which, then, the row at DROPPED_AT leaves the list; a later page
     sent with `as_of` leaves out of its rows what ABSENT, a Dispatch-As-Of-Absent header in production's form
-    (dispatch_v2_routes.captured_absent), names, and sends that header, or, with REFUSE, is HTTP 400 with that code in
-    production's error envelope; READS counts its reads, by their pages at offset 0."""
+    (dispatch_v2_routes.captured_absent), names, and sends that header, or, with REFUSE, is HTTP 400 with that body
+    (production's error envelope); READS counts its reads, by their pages at offset 0."""
 
     DROPPED_AT = 1  # on the first page
 
@@ -169,7 +170,7 @@ class FakeDispatch:
         self.moves: Container[int] = ()
         self.drops: Container[int] = ()
         self.absent: str | None = None
-        self.refuse: str | None = None
+        self.refuse: dict | None = None
         self.reads = 0
 
     def urlopen(self, request, data=None, timeout=None, **_):
@@ -220,7 +221,7 @@ class FakeDispatch:
             return got
         at_cut = got["offset"] > 0 and "as_of" in query
         if at_cut and self.refuse:
-            raise Refused(400, {**REFUSAL, "code": self.refuse})
+            raise Refused(400, self.refuse)
         if at_cut and self.absent:
             got["items"] = left_out(got["items"], self.absent)
             self.named["Dispatch-As-Of-Absent"] = self.absent
@@ -371,7 +372,7 @@ class WholeLists(unittest.TestCase):
     (REFUSE). issues() passes list_rows the members it uses, which calls.json names as E3's `uses`."""
 
     def fake(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,
-             absent: str | None = None, refuse: str | None = None) -> FakeDispatch:
+             absent: str | None = None, refuse: dict | None = None) -> FakeDispatch:
         fake = FakeDispatch()
         largest = BOUNDS[ISSUES][1]
         fake.issues[BUSY] += [issue(f"{BUSY}-{n}", "2026-11-01T00:00:00.5Z") for n in range(261, 2 * largest + 11)]
@@ -435,10 +436,12 @@ class WholeLists(unittest.TestCase):
     def test_list_rows_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_at_the_present(self) -> None:
         used = "updated_at"
         self.assertIn(used, E3["uses"])
-        for fault, status in (("absent", 200), ("AS_OF_NOT_SERVED", 400), ("INVALID_AS_OF", 400)):
+        for fault, status in (("absent", 200), ("AS_OF_NOT_SERVED", 400), ("INVALID_AS_OF", 400),
+                              ("QUERY_KEY_UNKNOWN", 400)):
             with self.subTest(fault=fault):
-                # /items/*/updated_at, in production's form
-                absent, refuse = (absent_header(used), None) if fault == "absent" else (None, fault)
+                # /items/*/updated_at, in production's form; QUERY_KEY_UNKNOWN names `as_of`, as a pod of the release
+                # before, which does not declare it, refuses it.
+                absent, refuse = (absent_header(used), None) if fault == "absent" else (None, cut_refusal(fault))
                 fake = self.fake(cut=CUT, absent=absent, refuse=refuse)
                 rows = copy.deepcopy(fake.issues[BUSY])
                 self.assertEqual(sorted(self.read(fake), key=lambda r: r["key"]), sorted(rows, key=lambda r: r["key"]))
@@ -446,6 +449,16 @@ class WholeLists(unittest.TestCase):
                 # The first read's second page, at the cut; then the whole list again at the present.
                 pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
                 self.assertEqual(pages, [(None, 200), (CUT, status), (None, 200), (None, 200), (None, 200)])
+
+    def test_list_rows_a_query_key_unknown_naming_another_key_fails_the_read(self) -> None:
+        self.assertEqual(REFUSAL["key"], "updated_since")  # production's answer as it is: not the cut's `as_of`
+        fake = self.fake(cut=CUT, refuse=REFUSAL)
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.read(fake)
+        self.assertEqual(e.exception.code, 400)
+        self.assertEqual(fake.reads, 1)  # not read again
+        pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
+        self.assertEqual(pages, [(None, 200), (CUT, 400)])
 
     def test_list_rows_a_cut_that_leaves_out_only_unused_members_is_kept(self) -> None:
         absent = captured_absent()  # production's: /items/*/components/ids,/items/*/components/unknown

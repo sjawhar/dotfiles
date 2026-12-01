@@ -45,6 +45,7 @@ from dispatch_v2_routes import (  # noqa: E402
     Refused,
     absent_header,
     captured_absent,
+    cut_refusal,
     inventory_gaps,
     key_unknown,
     left_out,
@@ -563,7 +564,7 @@ class KeptBetweenRuns(unittest.TestCase):
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # Production's issues page and newest event for sami-said's calls (dispatch_v2/sami-said.json).
 SAMI_SAID = json.loads((dispatch_v2_routes.DATA / "sami-said.json").read_text())
-# Production's error envelope of a 400 answer (dispatch_v2/query-key-unknown.json), whose `code` a fake's refusal sets.
+# Production's 400 answer to an undeclared query key (dispatch_v2/query-key-unknown.json): it names `updated_since`.
 REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
 # Each route the fake serves: its handler, and the query keys it serves. A key the route declares and the fake does
 # not serve is refused, so the fake never answers a filter it ignored.
@@ -632,13 +633,13 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
     # their first page is served, its last row and the first row of the next page swap places. DROPS: the reads during
     # which, then, the row at DROPPED_AT leaves the list. A later page sent with `as_of` leaves out of its rows what
     # ABSENT, a Dispatch-As-Of-Absent header in production's form (dispatch_v2_routes.captured_absent), names, and sends
-    # that header, or, with REFUSE, is HTTP 400 with that code in production's error envelope. READS: the reads so far,
+    # that header, or, with REFUSE, is HTTP 400 with that body (production's error envelope). READS: the reads so far,
     # counted by their pages at offset 0.
     cut: str | None = None
     moves: Container[int] = ()
     drops: Container[int] = ()
     absent: str | None = None
-    refuse: str | None = None
+    refuse: dict | None = None
     reads = 0
     DROPPED_AT = 1  # on the first page
 
@@ -688,7 +689,7 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
         answer = page("/api/v2/issues", found, query)
         at_cut = answer["offset"] > 0 and "as_of" in query
         if at_cut and self.refuse:
-            raise Refused(400, {**REFUSAL, "code": self.refuse})
+            raise Refused(400, self.refuse)
         if at_cut and self.absent:
             answer["items"] = left_out(answer["items"], self.absent)
             self.named["Dispatch-As-Of-Absent"] = self.absent
@@ -1170,7 +1171,7 @@ class DispatchWholeList(DispatchRun):
     SS1's `uses`."""
 
     def read(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,
-             absent: str | None = None, refuse: str | None = None,
+             absent: str | None = None, refuse: dict | None = None,
              issues: list[dict] | None = None) -> tuple[list[dict], list[str], object]:
         """The rows api_list returns recent_event for the issues list of its first lookback, the keys that list holds,
         and the `uses` recent_event passes api_list. ISSUES: the list's rows (issue_rows by default)."""
@@ -1247,10 +1248,11 @@ class DispatchWholeList(DispatchRun):
     def test_api_list_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_at_the_present(self):
         used = "updated_at"
         self.assertIn(used, SS1["uses"])
-        for fault in ("absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF"):
+        for fault in ("absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF", "QUERY_KEY_UNKNOWN"):
             with self.subTest(fault=fault):
-                # /items/*/updated_at, in production's form
-                absent, refuse = (absent_header(used), None) if fault == "absent" else (None, fault)
+                # /items/*/updated_at, in production's form; QUERY_KEY_UNKNOWN names `as_of`, as a pod of the release
+                # before, which does not declare it, refuses it.
+                absent, refuse = (absent_header(used), None) if fault == "absent" else (None, cut_refusal(fault))
                 got, keys, _ = self.read(cut=CUT, absent=absent, refuse=refuse)
                 self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
                 self.assertEqual([r["key"] for r in got if not set(SS1["uses"]) <= set(r)], [])
@@ -1259,6 +1261,15 @@ class DispatchWholeList(DispatchRun):
                 pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
                 self.assertEqual(pages, [(None, 200), (CUT, 400 if refuse else 200), (None, 200), (None, 200),
                                          (None, 200)])
+
+    def test_api_list_a_query_key_unknown_naming_another_key_fails_the_read(self):
+        self.assertEqual(REFUSAL["key"], "updated_since")  # production's answer as it is: not the cut's `as_of`
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.read(cut=CUT, refuse=REFUSAL)
+        self.assertEqual(e.exception.code, 400)
+        self.assertEqual(FakeDispatch.reads, 1)  # not read again
+        pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
+        self.assertEqual(pages, [(None, 200), (CUT, 400)])
 
     def test_api_list_a_cut_that_leaves_out_only_unused_members_is_kept(self):
         absent = captured_absent()  # production's: /items/*/components/ids,/items/*/components/unknown

@@ -29,7 +29,7 @@ as a recorded call's signature, and signatures, each signature a call of the row
 inventory_gaps, which their inventory tests assert empty; cut_routes, routes.json with each `at_cut` key declared on
 its row's route, the table of a fake whose lists answer at a cut; and what a later page at that cut answers:
 captured_absent, the `Dispatch-As-Of-Absent` header production sent, absent_header, a header of that form for other
-members, and left_out, a page's rows without what such a header names.
+members, left_out, a page's rows without what such a header names, and cut_refusal, a refusal of its `as_of`.
 
 As a program it has two commands. No test runs either against a network.
 
@@ -246,6 +246,20 @@ def key_unknown(route: dict, key: str) -> dict:
     return {"code": "QUERY_KEY_UNKNOWN",
             "error": f'this route does not declare the query key "{key}"; it declares {", ".join(route["query"])}',
             "key": key, "declared": route["query"]}
+
+
+def cut_refusal(code: str) -> dict:
+    """Dispatch's 400 answer with CODE to a later page's `as_of`, after which a whole-list reader reads the list again
+    at the present, in production's error envelope (dispatch_v2/query-key-unknown.json, the issues list's refusal of
+    `updated_since`): AS_OF_NOT_SERVED or INVALID_AS_OF (dispatch://INFRA-6278's R7), that code in the captured
+    envelope; QUERY_KEY_UNKNOWN, the captured answer naming `as_of` in its `key` and `error`, as a pod of the release
+    before, which does not declare `as_of`, answers it during a rolling release."""
+    captured = json.loads((DATA / "query-key-unknown.json").read_text())
+    if code != captured["code"]:
+        return {**captured, "code": code}
+    named = f'"{captured["key"]}"'
+    assert named in captured["error"], captured["error"]
+    return {**captured, "key": "as_of", "error": captured["error"].replace(named, '"as_of"')}
 
 
 def page(route: str, rows: list, query: dict) -> dict:

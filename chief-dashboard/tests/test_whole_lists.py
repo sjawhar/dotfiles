@@ -5,7 +5,8 @@ urllib.request.urlopen for one list that can change during a read: a row moves f
 row the reader passed leaves the list. Its first answer of a read can name an instant in `Dispatch-As-Of`, and its
 later answers at that cut can leave out members, which `Dispatch-As-Of-Absent` names by JSON pointers in production's
 form (scripts/tests/dispatch_v2_routes.captured_absent: `*` in the row's place), or refuse the `as_of` (HTTP 400
-AS_OF_NOT_SERVED or INVALID_AS_OF). The members a reader's caller uses are the `uses` of its row of
+AS_OF_NOT_SERVED or INVALID_AS_OF, or QUERY_KEY_UNKNOWN naming `as_of`, as a pod of the release before answers during a
+rolling release; dispatch_v2_routes.cut_refusal). The members a reader's caller uses are the `uses` of its row of
 scripts/tests/dispatch_v2/calls.json. Each test reads through the transport that f3c7cdae also uses and reads no name
 that f3c7cdae lacks, so there its tests of the moved rows fail on an assertion."""
 
@@ -74,10 +75,10 @@ class MovingList:
     after it move up one, and the later pages' `total` is one less. CUT, when set, is the `Dispatch-As-Of` header of
     the first answer of each read. A later page sent with `as_of` leaves out of its rows what ABSENT, a
     `Dispatch-As-Of-Absent` header in production's form, names, and sends that header, or, with REFUSE, is HTTP 400
-    with that code in production's error envelope. It records the query of each request."""
+    with that body (production's error envelope). It records the query of each request."""
 
     def __init__(self, moves: Container[int] = (1,), drops: Container[int] = (), cut: str | None = None,
-                 absent: str | None = None, refuse: str | None = None, path: str = PATH,
+                 absent: str | None = None, refuse: dict | None = None, path: str = PATH,
                  rows: list[dict] | None = None) -> None:
         self.rows = rows if rows is not None else [
             {"key": key, "name": f"project {key}", "created_at": f"2026-11-{1 + n % 28:02}T00:00:00Z"}
@@ -100,7 +101,7 @@ class MovingList:
         at_cut = offset > 0 and "as_of" in query
         if at_cut and self.refuse:
             raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", email.message.Message(),
-                                         io.BytesIO(json.dumps({**REFUSAL, "code": self.refuse}).encode()))
+                                         io.BytesIO(json.dumps(self.refuse).encode()))
         items = self.rows[offset:offset + limit]
         absent = self.absent if at_cut else None
         if absent:
@@ -259,15 +260,17 @@ def test_read_pages_a_row_that_leaves_before_the_readers_place_is_read_again(rea
     assert fake.reads == 2
 
 
-@pytest.mark.parametrize("fault", ["absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF"])
+@pytest.mark.parametrize("fault", ["absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF", "QUERY_KEY_UNKNOWN"])
 @pytest.mark.parametrize("reader", READERS)
 def test_read_pages_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_at_the_present(reader, fault, install):
     row, query, used = READERS[reader][2]
     uses = CALLS[row]["uses"]
     assert used in uses
     absent = dispatch_v2_routes.absent_header(used)  # /items/*/status on D1, in production's form
+    # QUERY_KEY_UNKNOWN names `as_of`: a pod of the release before, which does not declare it, refuses it.
     fake = MovingList(moves=(), cut=CUT, absent=absent if fault == "absent" else None,
-                      refuse=None if fault == "absent" else fault, path=ISSUES, rows=issue_rows())
+                      refuse=None if fault == "absent" else dispatch_v2_routes.cut_refusal(fault), path=ISSUES,
+                      rows=issue_rows())
     got = read(reader, install(fake), "issues", uses=uses, **query)
     assert got == fake.rows  # every row once, in offset order, with every member
     assert fake.reads == 2
@@ -275,6 +278,19 @@ def test_read_pages_a_cut_that_leaves_out_a_member_or_is_refused_is_read_again_a
     assert "as_of" not in fake.queries[0]
     assert {q.get("as_of") for q in fake.queries[1:second]} == {CUT}  # the first read's later pages, at the cut
     assert [q.get("as_of") for q in fake.queries[second:]] == [None, None, None]
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_read_pages_a_query_key_unknown_naming_another_key_fails_the_read(reader, install):
+    row, query, _ = READERS[reader][2]
+    assert REFUSAL["key"] == "updated_since"  # production's answer as it is: not the cut's `as_of`
+    fake = MovingList(moves=(), cut=CUT, refuse=REFUSAL, path=ISSUES, rows=issue_rows())
+    with pytest.raises(sources.SourceError) as e:
+        read(reader, install(fake), "issues", uses=CALLS[row]["uses"], **query)
+    assert (e.value.status, e.value.code) == (400, "QUERY_KEY_UNKNOWN")
+    assert "updated_since" in str(e.value)
+    assert fake.reads == 1  # not read again
+    assert {q.get("as_of") for q in fake.queries[1:]} == {CUT}
 
 
 @pytest.mark.parametrize("reader", READERS)

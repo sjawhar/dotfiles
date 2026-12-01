@@ -41,12 +41,14 @@ AGENT_USES = ("last_activity", "session_id", "title")
 
 
 class SourceError(RuntimeError):
-    """A failed read of an outside service. STATUS and CODE: the HTTP status and the `code` of the JSON body of an
-    answer that refused the request, else None."""
+    """A failed read of an outside service. STATUS, CODE and KEY: the HTTP status, and the `code` and `key` members of
+    the JSON body, of an answer that refused the request, else None (`key` names the query key a QUERY_KEY_UNKNOWN
+    refuses)."""
 
-    def __init__(self, message: str, status: int | None = None, code: str | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, code: str | None = None,
+                 key: str | None = None) -> None:
         super().__init__(message)
-        self.status, self.code = status, code
+        self.status, self.code, self.key = status, code, key
 
 
 class Page(dict):
@@ -94,11 +96,14 @@ def _list_page(get_page: Callable[[str, dict], dict], path: str, query: dict) ->
 
 
 def _later_page(get_page: Callable[[str, dict], dict], path: str, query: dict) -> dict | None:
-    """A later page of a whole-list read, or None when Dispatch refused the cut it sends (`as_of`, CUT_REFUSED)."""
+    """A later page of a whole-list read, or None when Dispatch refused the cut it sends (`as_of`): HTTP 400 with a code
+    of CUT_REFUSED, or QUERY_KEY_UNKNOWN naming `as_of`, which a pod of the release before answers during a rolling
+    release."""
     try:
         return _list_page(get_page, path, query)
     except SourceError as e:
-        if "as_of" in query and e.status == 400 and e.code in CUT_REFUSED:
+        refused = e.code in CUT_REFUSED or (e.code == "QUERY_KEY_UNKNOWN" and e.key == "as_of")
+        if "as_of" in query and e.status == 400 and refused:
             return None
         raise
 
@@ -114,10 +119,10 @@ def read_pages(get_page: Callable[[str, dict], dict], path: str, query: dict,
     list can change while it is read: when an identity repeats, the rows kept differ in number from the last page's
     `total`, or a later page's `total` differs from the first page's, the whole list is read again. When a later page
     names a member of USES that its cut leaves out (`Dispatch-As-Of-Absent`, a Page's `absent`; `_leaves_out_used`), or
-    its `as_of` is refused (HTTP 400, CUT_REFUSED), the whole list is read again at the present, with no `as_of` on any
-    page of that read or a later one; a page that leaves out only other members is kept. After READS reads in all, a
-    SourceError names PATH, `total` and the count of distinct keys. A page that cannot be read otherwise fails the
-    whole list: its SourceError is raised."""
+    its `as_of` is refused (HTTP 400, CUT_REFUSED, or QUERY_KEY_UNKNOWN naming `as_of`), the whole list is read again
+    at the present, with no `as_of` on any page of that read or a later one; a page that leaves out only other members
+    is kept. After READS reads in all, a SourceError names PATH, `total` and the count of distinct keys. A page that
+    cannot be read otherwise fails the whole list: its SourceError is raised."""
     limit = MAX_LIMIT.get(path.removeprefix(V2 + "/"), LIST_LIMIT)
     at_cut = True
     for _ in range(READS):
@@ -176,25 +181,25 @@ def _open(req: urllib.request.Request, timeout: float) -> bytes:
 
 def _read(req: urllib.request.Request, timeout: float) -> tuple[bytes, Message]:
     """The body and the headers of the answer to REQ; a request that fails is a SourceError, with the status and the
-    body's `code` of an answer that refused it."""
+    body's `code` and `key` of an answer that refused it."""
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read(), r.headers
     except urllib.error.HTTPError as e:
         raw = e.read()
         body = raw[:300].decode(errors="replace")
-        raise SourceError(f"{req.get_method()} {req.full_url}: HTTP {e.code}: {body}", e.code, _code(raw)) from e
+        raise SourceError(f"{req.get_method()} {req.full_url}: HTTP {e.code}: {body}", e.code, *_refusal(raw)) from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise SourceError(f"{req.get_method()} {req.full_url}: {e}") from e
 
 
-def _code(body: bytes) -> str | None:
-    """The `code` member of an error answer's JSON body, or None."""
+def _refusal(body: bytes) -> tuple[str | None, str | None]:
+    """The `code` and `key` members of an error answer's JSON body, each None where it has none."""
     try:
         got = json.loads(body)
     except ValueError:
-        return None
-    return got.get("code") if isinstance(got, dict) else None
+        return None, None
+    return (got.get("code"), got.get("key")) if isinstance(got, dict) else (None, None)
 
 
 class Dispatch:
