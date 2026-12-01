@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The real box launcher forwards only the machine's usable broker route.
+"""The real box launcher forwards only a metadata broker route on a Google host.
 
 Source scripts/agentbox and stub Docker and the host-only launch steps, as in the
 Envoy launcher test. Read the environment from the arguments sent to `docker run`.
@@ -58,9 +58,9 @@ class BoxLaunch:
         write_stub(dotfiles / "scripts", "on-google-vm", 'exit "$STUB_GOOGLE_VM_STATUS"')
         (dotfiles / "scripts/agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts/agentbox-docker-snapshot")
         (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
-        self.mounts: Path = dotfiles / "agentbox/mounts"
-        self.mounts.parent.mkdir()
-        _ = self.mounts.write_text("rw .config/legion\n", encoding="utf-8")
+        mounts = dotfiles / "agentbox/mounts"
+        mounts.parent.mkdir()
+        _ = mounts.write_text("rw .config/legion\n", encoding="utf-8")
         self.run_args: Path = self.root / "run-args"
         self.env: dict[str, str] = {
             "HOME": str(home),
@@ -136,21 +136,17 @@ class AgentboxBrokerRoute(unittest.TestCase):
             self.launch.write_config("AGENT_SECRETS_URL=https://broker.example\n")
             self.assertEqual(self.launch.route(), [])
 
-    def test_box_route_case_3_pool_token_file_must_be_bound(self) -> None:
-        pool = [
-            "AGENT_SECRETS_MACHINE_IDENTITY=pool",
-            "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-pool",
-            "AGENT_SECRETS_POOL_AUDIENCE=pool-audience",
-            "AGENT_SECRETS_POOL_ACCOUNT=pool-account",
-        ]
-        for directory, bound in ((self.launch.root, False), (self.launch.legion, True)):
-            with self.subTest(bound=bound):
-                token_file = directory / "pool-token"
-                token_file.touch()
-                config = [*pool, f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"']
-                self.launch.write_config("\n".join(config) + "\n")
-                expected = [*pool, f"AGENT_SECRETS_MACHINE_TOKEN_FILE={token_file}"] if bound else []
-                self.assertCountEqual(self.launch.route(google=False), expected)
+    def test_box_route_case_3_a_route_naming_an_unbound_host_file_gives_no_route(self) -> None:
+        token_file = self.launch.root / "pool-token"
+        token_file.touch()
+        self.launch.write_config(
+            "AGENT_SECRETS_MACHINE_IDENTITY=pool\n"
+            + "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-pool\n"
+            + "AGENT_SECRETS_POOL_AUDIENCE=pool-audience\n"
+            + "AGENT_SECRETS_POOL_ACCOUNT=pool-account\n"
+            + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'
+        )
+        self.assertEqual(self.launch.route(google=True), [])
 
     def test_box_route_case_6_refused_kinds_on_a_google_host_give_no_route(self) -> None:
         (self.launch.legion / "device-login.json").touch()
@@ -175,54 +171,28 @@ class AgentboxBrokerRoute(unittest.TestCase):
                     value for value in values if value.partition("=")[0] == "AGENT_SECRETS_MACHINE_IDENTITY"
                 ], [])
 
-    def test_box_route_case_7_device_login_on_a_host_without_the_relay_gives_the_route(self) -> None:
-        with self.subTest(identity="device-login"):
-            (self.launch.legion / "device-login.json").touch()
-            self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
-            self.assertEqual(self.launch.route(google=False), ["AGENT_SECRETS_MACHINE_IDENTITY=device-login"])
-            values = self.launch.box_env(google=False)
-            self.assertNotIn("GCE_METADATA_HOST", {value.partition("=")[0] for value in values})
-        with self.subTest(identity="kubernetes"):
-            token_file = self.launch.legion / "token"
-            token_file.touch()
-            self.launch.write_config(
-                "AGENT_SECRETS_MACHINE_IDENTITY=kubernetes\n"
-                + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'
-            )
-            self.assertCountEqual(self.launch.route(google=False), [
-                "AGENT_SECRETS_MACHINE_IDENTITY=kubernetes",
-                f"AGENT_SECRETS_MACHINE_TOKEN_FILE={token_file}",
-            ])
-
-    def test_default_device_login_under_a_writable_bind_gives_a_route(self) -> None:
+    def test_box_route_case_7_no_route_on_a_host_without_the_relay(self) -> None:
         (self.launch.legion / "device-login.json").touch()
-        self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
-        self.assertEqual(self.launch.route(google=False), ["AGENT_SECRETS_MACHINE_IDENTITY=device-login"])
-
-    def test_default_device_login_with_no_host_writes_gives_no_route(self) -> None:
-        (self.launch.legion / "device-login.json").touch()
-        self.launch.write_config("AGENT_SECRETS_MACHINE_IDENTITY=device-login\n")
-        self.launch.env["AGENTBOX_NO_HOST_WRITES"] = "1"
-        self.assertEqual(self.launch.route(google=False), [])
-
-    def test_device_login_under_a_read_only_allow_list_entry_gives_no_route(self) -> None:
-        with self.launch.mounts.open("a", encoding="utf-8") as mounts:
-            _ = mounts.write("ro .config/agent-session\n")
-        device_file = self.launch.legion.parent / "agent-session/device-login.json"
-        device_file.parent.mkdir()
-        device_file.touch()
-        self.launch.write_config(
-            "AGENT_SECRETS_MACHINE_IDENTITY=device-login\n"
-            + f'AGENT_SECRETS_DEVICE_LOGIN_FILE="{device_file}"\n'
-        )
-        self.assertEqual(self.launch.route(google=False), [])
-
-    def test_metadata_on_a_non_google_host_gives_no_route(self) -> None:
-        self.launch.write_config(
-            "AGENT_SECRETS_MACHINE_IDENTITY=metadata\n"
-            + "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm\n"
-        )
-        self.assertEqual(self.launch.route(google=False), [])
+        token_file = self.launch.legion / "token"
+        token_file.touch()
+        for identity, extra in (
+            ("device-login", ""),
+            (
+                "pool",
+                "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-pool\n"
+                + "AGENT_SECRETS_POOL_AUDIENCE=pool-audience\n"
+                + "AGENT_SECRETS_POOL_ACCOUNT=pool-account\n"
+                + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n',
+            ),
+            ("metadata", "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm\n"),
+        ):
+            with self.subTest(identity=identity):
+                self.launch.write_config(f"AGENT_SECRETS_MACHINE_IDENTITY={identity}\n" + extra)
+                values = self.launch.box_env(google=False)
+                self.assertEqual([
+                    value for value in values
+                    if value.partition("=")[0] in {"AGENT_SECRETS_MACHINE_IDENTITY", "GCE_METADATA_HOST"}
+                ], [])
 
     def test_github_actions_gives_no_route(self) -> None:
         self.launch.write_config(
@@ -231,15 +201,6 @@ class AgentboxBrokerRoute(unittest.TestCase):
             + "ACTIONS_ID_TOKEN_REQUEST_URL=https://actions.example\n"
         )
         self.assertEqual(self.launch.route(), [])
-
-    def test_token_file_under_src_gives_no_route(self) -> None:
-        token_file = self.launch.src / "token"
-        token_file.touch()
-        self.launch.write_config(
-            "AGENT_SECRETS_MACHINE_IDENTITY=kubernetes\n"
-            + f'AGENT_SECRETS_MACHINE_TOKEN_FILE="{token_file}"\n'
-        )
-        self.assertEqual(self.launch.route(google=False), [])
 
     def test_an_embedded_newline_gives_no_route(self) -> None:
         self.launch.write_config(

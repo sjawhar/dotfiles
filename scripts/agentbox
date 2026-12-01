@@ -2630,30 +2630,19 @@ mount_args() {
     printf '%s\n' "${a[@]}"
 }
 
-# box_broker_route GOOGLE: the host's machine identity as `-e` and `NAME=VALUE` lines, so
-# the Envoy plugin in a box can ask the broker for a token. Read the same env.local as
-# agent-secrets-helper.service and mirror Legion's machineIdentity (packages/cipher-client/src/environment.ts).
-# A host session gets its route through agent-secrets-helper, never here. A session started
-# before this change keeps the environment it started with.
-# When a box gets the metadata relay, pass only a metadata route. With no identity setting,
-# the box's Go agent-secrets finds its machine identity through the relay. A pool route would
-# select the pool account instead. Go agent-secrets refuses kubernetes and device-login by name
-# (legion-envoy-v34.12.0: machineSource in packages/envoy/cmd/cipher/chain.go and MachineIdentity
-# in packages/envoy/internal/cipherclient/environment.go).
-# A file route can use the dotfiles and --dir binds (BOX_MOUNTS), which stay writable in
-# every mode. Device logins lock and replace their files, so only writable allow-list binds
-# qualify: rw entries in normal mode and none under --no-host-writes. Token files only need
-# to be read, so either kind of allow-list entry works in every mode.
-# Do not count $SRC, $DURABLE_DIR or the grading-farm paths: --no-host-writes replaces $SRC
-# and drops the durable disk inside mount_args's $(...) subshell, not in this launcher.
+# box_broker_route GOOGLE: read the machine identity and audience from ~/.config/agent-secrets/env.local.
+# Print them as `-e` and `NAME=VALUE` lines only with the metadata relay and a complete metadata route.
+# A host session gets its route through agent-secrets-helper, never here.
+# A box with no key finds its own machine identity through the relay. On a host that is not a Google VM,
+# it can find it through the external-account credential named by GOOGLE_APPLICATION_CREDENTIALS
+# (DetectMachineIdentity, packages/envoy/internal/cipherclient/detect.go, legion-envoy-v34.12.0).
+# A route of another kind could change or remove that identity.
+# The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, the box's own key.
 box_broker_route() {
     local google="$1" file="$HOME/.config/agent-secrets/env.local"
-    [[ -f "$file" ]] || return 0
-    local names=(
-        AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_MACHINE_TOKEN_FILE
-        AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT AGENT_SECRETS_DEVICE_LOGIN_FILE
-    ) values=()
-    # Expand the six names in the clean shell, not this launcher.
+    [[ "$google" == true && -f "$file" ]] || return 0
+    local names=(AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE) values=()
+    # Expand the two names in the clean shell, not this launcher.
     # shellcheck disable=SC2016
     mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
         LC_ALL=C.UTF-8 bash -c '
@@ -2670,52 +2659,10 @@ box_broker_route() {
         done' _ "$file" "${names[@]}" 2>/dev/null)
     [[ ${#values[@]} == "${#names[@]}" ]] || return 0
 
-    local identity="${values[0]}" audience="${values[1]}" token_file="${values[2]}"
-    local pool_audience="${values[3]}" pool_account="${values[4]}" device_file="${values[5]}"
-    local route_file="" route_args=(-e "AGENT_SECRETS_MACHINE_IDENTITY=$identity")
-    [[ "$google" != true || "$identity" == metadata ]] || return 0
-    case "$identity" in
-        metadata)
-            [[ "$google" == true && -n "$audience" ]] || return 0
-            route_args+=(-e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience")
-            ;;
-        kubernetes)
-            [[ -n "$token_file" ]] || return 0
-            route_file="$token_file"
-            route_args+=(-e "AGENT_SECRETS_MACHINE_TOKEN_FILE=$token_file")
-            ;;
-        pool)
-            [[ -n "$audience" && -n "$token_file" && -n "$pool_audience" && -n "$pool_account" ]] || return 0
-            route_file="$token_file"
-            route_args+=(-e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience" -e "AGENT_SECRETS_MACHINE_TOKEN_FILE=$token_file")
-            route_args+=(-e "AGENT_SECRETS_POOL_AUDIENCE=$pool_audience" -e "AGENT_SECRETS_POOL_ACCOUNT=$pool_account")
-            ;;
-        device-login)
-            route_file="${device_file:-$HOME/.config/legion/device-login.json}"
-            [[ -z "$device_file" ]] || route_args+=(-e "AGENT_SECRETS_DEVICE_LOGIN_FILE=$device_file")
-            ;;
-        *) return 0 ;;
-    esac
-    if [[ -n "$route_file" ]]; then
-        [[ "$route_file" == /* && "$route_file/" != */./* && "$route_file/" != */../* ]] || return 0
-        local p bound=false
-        local -a route_roots=("$DOTFILES_DIR" "$HOME/.dotfiles" ${BOX_MOUNTS[@]+"${BOX_MOUNTS[@]}"})
-        while IFS= read -r p; do
-            [[ -n "$p" ]] || continue
-            route_roots+=("$HOME/$p")
-        done < <({
-            if [[ "$identity" != device-login ]] || ! $NO_HOST_WRITES; then mounts_of rw; fi
-            if [[ "$identity" != device-login ]]; then mounts_of ro; fi
-        } 2>/dev/null)
-        for p in "${route_roots[@]}"; do
-            if move_within "$route_file" "${p%/}"; then
-                bound=true
-                break
-            fi
-        done
-        $bound || return 0
-    fi
-    printf '%s\n' "${route_args[@]}"
+    local identity="${values[0]}" audience="${values[1]}"
+    [[ "$identity" == metadata && -n "$audience" ]] || return 0
+    printf '%s\n' -e "AGENT_SECRETS_MACHINE_IDENTITY=$identity" \
+        -e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience"
 }
 
 session_env() {

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Doctor reports the Envoy NATS credential and the first broker route gap.
 
 Source agentbox and run its box-side check against a temporary envoy.json in a
