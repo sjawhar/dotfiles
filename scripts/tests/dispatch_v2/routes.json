@@ -1,6 +1,6 @@
 {
-  "commit": "36267ca7f326fe9dc622d65c27a76e24c028df27",
-  "read_at": "2026-11-30T15:43:09Z",
+  "commit": "35db2afbad6874beda6963201773952b829a2388",
+  "read_at": "2026-12-02T22:38:17Z",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents", "query": ["limit", "offset", "session"]},
@@ -151,7 +151,7 @@
     {"method": "GET", "path": "/api/v2/projects/{key}/legion/daemon", "query": ["session"]},
     {"method": "PUT", "path": "/api/v2/projects/{key}/legion/daemon", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/projects/{key}/near-copy-checks", "query": ["from", "limit", "offset", "session", "to"]},
-    {"method": "GET", "path": "/api/v2/projects/{key}/plans", "query": ["from", "limit", "offset", "session", "to"]},
+    {"method": "GET", "path": "/api/v2/projects/{key}/plans", "query": ["from", "limit", "offset", "planned_or_rated", "session", "to"]},
     {"method": "POST", "path": "/api/v2/projects/{key}/related-searches", "query": ["include", "session"]},
     {"method": "GET", "path": "/api/v2/reference-targets", "query": ["limit", "offset", "ref", "session"]},
     {"method": "GET", "path": "/api/v2/references", "query": ["after", "before", "from", "kind", "limit", "offset", "session", "sort", "to"]},

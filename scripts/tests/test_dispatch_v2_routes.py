@@ -102,13 +102,13 @@ class RouteTable(unittest.TestCase):
         self.assertEqual(served, [])
 
     def test_the_cut_key_is_refused_where_the_table_does_not_declare_it(self) -> None:
-        """A later page of a read at one cut sends `as_of`. On routes.json at 36267ca7, which declares it on no route,
-        check refuses a call of S3 with it, as production answers 400 QUERY_KEY_UNKNOWN; on a copy of the table that
-        declares it on S3's route, and on cut_routes, the same call is served."""
+        """A later page of a read at one cut sends `as_of`. On routes.json, which declares it on no route of a read by
+        offset, check refuses a call of S3 with it, as production answers 400 QUERY_KEY_UNKNOWN; on a copy of the table
+        that declares it on S3's route, and on cut_routes, the same call is served."""
         table = dispatch_v2_routes.routes()
-        self.assertEqual(table["commit"][:8], "36267ca7")
         row = next(r for r in dispatch_v2_routes.calls() if r["id"] == "S3")
         self.assertEqual(row["at_cut"], ["as_of"])
+        self.assertNotIn("as_of", next(r for r in table["routes"] if route_of(r) == route_of(row))["query"])
         url = f"{filled(row)}&{urllib.parse.urlencode({'as_of': CUT})}"
         with self.assertRaises(dispatch_v2_routes.QueryKeyUnknown) as e:
             dispatch_v2_routes.check("GET", url)
@@ -189,7 +189,7 @@ class RouteTable(unittest.TestCase):
         want = {r["id"]: f"{r['method']} {r['path']}: no operation" for r in rows if route_of(r) == gone}
         want |= {r["id"]: f"declares no query key {key}" for r in rows if route_of(r) == cut and key in r["query"]}
         # A third document serves every row and declares `as_of` on S3's route and `after` on the agents route, which
-        # routes.json at 36267ca7 declares on neither.
+        # routes.json declares on neither.
         s3_route = route_of(next(r for r in rows if r["id"] == "S3"))
         added = {s3_route: "as_of", AGENTS: "after"}
         self.assertEqual([r for r in table if route_of(r) in added and added[route_of(r)] in r["query"]], [])
