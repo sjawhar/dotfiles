@@ -26,7 +26,7 @@ Before such an action, say what changes, what could break, and the safest altern
 - Clean up your own workspaces when you're done with them. Do NOT delete your current working directory
 - Kill and wait on processes by exact process ID.
 - Read auth and config files before you change them, and change them minimally.
-- Never put anything in a gist or any other public place.
+- Never put our code, data or anything else in a gist, a paste site or another public place outside our own repositories. A pull request, a review or a comment on our own repositories is our work, not such a place.
 
 ## The goal
 
