@@ -79,6 +79,269 @@ printf '%s' "$CLIENT_STUB_RESPONSE"
 # The repository root: broker-url.sh loads its broker.env through DOTFILES_DIR.
 DOTFILES = MODULE_PATH.resolve().parents[1]
 
+# The stderr lines the legion-envoy-v35.99.0 agent-secrets client (cybermonklabs/legion
+# packages/envoy/cmd/cipher) writes on the shim's exec path. NOT_PRINTED is cipheraddr's
+# WordsNotPrinted: what the client prints for the broker's words beside a broker address that is
+# not clean. ASKED is what a refusal adds to say where the client looked (source.go's asked).
+NOT_PRINTED = "(not printed: the broker's address is not clean)"
+ASKED = "; asked the broker AGENT_SECRETS_URL names (GCP Secret Manager)"
+# The TLS handshake timeout record (tlstimeout/record.go:535-566), without and with the child's CPU.
+TLS_TIMEOUT_NOTICE = (
+    "agent-secrets: tls handshake timeout recorded: host=broker.example:443 event=handshake_timeout "
+    "go_dns_s=0.001 go_connect_s=0.002 go_tls_start_s=0.003 go_tls_done_s=- go_tls_version=- go_tls_curve=- "
+    'go_error="net/http: TLS handshake timeout" curl_namelookup_s=0.001 curl_connect_s=0.002 '
+    "curl_appconnect_s=0.005 curl_total_s=0.010 curl_exit=0 proc_user_s=0.010 proc_sys_s=0.005 "
+    "cpu_quota_us=max cpu_period_us=100000 cpu_usage_s=1.234 pids=12 bound_s=10.000 at=2026-12-03T20:00:00Z"
+)
+TLS_TIMEOUT_NOTICE_WITH_CHILD = (
+    "agent-secrets: tls handshake timeout recorded: host=broker.example:443 event=guard_bound "
+    "go_dns_s=0.001 go_connect_s=0.002 go_tls_start_s=0.003 go_tls_done_s=0.250 go_tls_version=TLS1.3 "
+    "go_tls_curve=X25519MLKEM768 go_error=- curl_namelookup_s=- curl_connect_s=- curl_appconnect_s=- "
+    "curl_total_s=- curl_exit=- proc_user_s=0.010 proc_sys_s=0.005 child_user_s=0.001 child_sys_s=0.002 "
+    "cpu_quota_us=200000 cpu_period_us=100000 cpu_usage_s=- pids=- bound_s=8.000 at=2026-12-03T20:00:01Z"
+)
+# waitingOn's sentences for a person (answer_words.go:51-67): no approver named, anyone signed in,
+# and a named approver, each without the broker's page, with it, and with words that do not print.
+WAITING_ON = (
+    "waiting for approval on the secrets broker; the broker does not say whose",
+    "waiting for approval on the secrets broker: https://broker.example/requests/req-1; the broker does not say whose",
+    f"waiting for approval on the secrets broker: {NOT_PRINTED}; the broker does not say whose",
+    "waiting for anyone signed in to the secrets broker to approve it",
+    "waiting for anyone signed in to the secrets broker to approve it: https://broker.example/requests/req-1",
+    f"waiting for anyone signed in to the secrets broker to approve it: {NOT_PRINTED}",
+    "waiting for alice to approve it on the secrets broker",
+    "waiting for alice to approve it on the secrets broker: https://broker.example/requests/req-1",
+    f"waiting for {NOT_PRINTED} to approve it on the secrets broker",
+    f"waiting for {NOT_PRINTED} to approve it on the secrets broker: {NOT_PRINTED}",
+)
+# Every notice, in each form its Go format takes: the command goes on after it, so none is ever the
+# cause of a failed call.
+CLIENT_NOTICES = (
+    # identity.go:233,236 (awaitEnrollment), with keyDirName() in each of its three forms, two of
+    # which hold parentheses of their own.
+    "agent-secrets: the launcher is still enrolling this process (AGENT_SECRETS_KEY_DIR holds "
+    "enrollment.pending); waiting up to 20s for its key.pem and enrollment",
+    "agent-secrets: the launcher is still enrolling this process ($XDG_RUNTIME_DIR/agent-secrets "
+    "(AGENT_SECRETS_KEY_DIR is unset) holds enrollment.pending); waiting up to 20s for its key.pem",
+    "agent-secrets: the launcher is still enrolling this process (/run/user/$UID/agent-secrets "
+    "(AGENT_SECRETS_KEY_DIR and XDG_RUNTIME_DIR are unset) holds enrollment.pending); waiting up to 1m30s "
+    "for its enrollment",
+    "agent-secrets: still waiting for the launcher's key.pem and enrollment",
+    "agent-secrets: still waiting for the launcher's key.pem",
+    "agent-secrets: still waiting for the launcher's enrollment",
+    # client.go:104 (tlsTimeouts).
+    TLS_TIMEOUT_NOTICE,
+    TLS_TIMEOUT_NOTICE_WITH_CHILD,
+    # signin_renewer.go:269-271 (notKept).
+    "agent-secrets: alice@example.com's sign-in enrollment is not kept renewed (exec renewer: permission "
+    "denied), so its grants and its requests waiting for a person end when its lease lapses",
+    # chain.go:166 (walkChain), for each source a walk passes over.
+    *(
+        f"agent-secrets: enrollment expired; {after}"
+        for source in ("key-dir", "sign-in", "helper", "machine")
+        for after in (f"using the {source} source", f"tried the {source} source next")
+    ),
+    # answer_words.go:26 (reportPending): the store's kind unread, read, and not printed, and an id
+    # that does not print.
+    "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is waiting for approval; waiting up to 30m0s",
+    "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names (GCP Secret Manager) is waiting for "
+    "approval; waiting up to 1h0m0s",
+    f"agent-secrets: request {NOT_PRINTED} to the broker AGENT_SECRETS_URL names ({NOT_PRINTED}) is waiting "
+    "for approval; waiting up to 30m0s",
+    # answer_words.go:27 (waitingOn): the judge's sentence, and each of a person's, alone and after the
+    # words main.go:1387 puts in front once the judge gave the request up.
+    "agent-secrets: the model judge is deciding it; nobody is asked to approve it unless the judge cannot decide it",
+    *(
+        f"agent-secrets: {judge}{waiting_on}"
+        for judge in ("", "the model judge could not decide it; ")
+        for waiting_on in WAITING_ON
+    ),
+    # main.go:1393: a status poll failed and the wait goes on, with the poll's refusal words.
+    "agent-secrets: nothing answered in time: GET https://broker.example/v1/requests/req-1 (AGENT_SECRETS_URL "
+    "names https://broker.example): i/o timeout; still waiting for request req-1",
+    f"agent-secrets: upstream said: still busy (BAD_GATEWAY){ASKED}; still waiting for request req-1",
+    f"agent-secrets: HTTP 503: {NOT_PRINTED}; asked the broker AGENT_SECRETS_URL names ({NOT_PRINTED}); still "
+    f"waiting for request {NOT_PRINTED}",
+    # main.go:1568 (reportLeftOut).
+    "agent-secrets: the profile GITHUB_APP_SJAWHAR left out checks:write, pages:write for acme-org, since the "
+    "installation there does not hold them",
+    # airlock.go:673 (prepareProxyTrustForCommand), for each of airlockBundleVars and for WGETRC.
+    *(
+        f"agent-secrets: {key} is a relative path, resolved for the trust bundle from the directory the "
+        "command starts in"
+        for key in (
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "GIT_SSL_CAINFO",
+            "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
+            "AWS_CA_BUNDLE",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        )
+    ),
+    "agent-secrets: WGETRC is a relative path, resolved for the wgetrc from the directory the command starts in",
+    # main.go:1502: the released names and their source (source.go:124-129), whose last parentheses
+    # hold the store's kind: unread, read, not printed, or one this client does not know, as the
+    # broker spells it.
+    "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names",
+    "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names (GCP Secret Manager)",
+    f"agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names ({NOT_PRINTED})",
+    "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names (aws (us-east-1))",
+    "agent-secrets: GITHUB_APP_SJAWHAR, GITHUB_APP_SJAWHAR_READ from the broker AGENT_SECRETS_URL names "
+    "(AWS Secrets Manager)",
+)
+# Lines that end the run and hold a notice's words: the three that review round 3 of
+# sjawhar/dotfiles#359 found passed over at 544509348917, then a broker refusal (main.go:584's
+# refuse: `<message> (<CODE>); asked <source>`) whose message starts as each notice does.
+END_LINES_WITH_NOTICE_WORDS = (
+    "agent-secrets: waiting for the previous enrollment to end (CONFLICT); asked the broker AGENT_SECRETS_URL "
+    "names (GCP Secret Manager)",
+    "agent-secrets: upstream said: still busy; still waiting for request req-0 (BAD_GATEWAY); asked the broker "
+    "AGENT_SECRETS_URL names (GCP Secret Manager)",
+    'agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is in unexpected state " is waiting for '
+    'approval; waiting up to 5m"',
+    "agent-secrets: the launcher is still enrolling this process (AGENT_SECRETS_KEY_DIR holds enrollment.pending) "
+    f"(CONFLICT){ASKED}",
+    f"agent-secrets: still waiting for the launcher's enrollment (CONFLICT){ASKED}",
+    f"agent-secrets: tls handshake timeout recorded: host=broker.example:443 (BAD_GATEWAY){ASKED}",
+    "agent-secrets: alice@example.com's sign-in enrollment is not kept renewed (lease lapsed), so its grants and "
+    f"its requests waiting for a person end when its lease lapses (CONFLICT){ASKED}",
+    f"agent-secrets: enrollment expired; using the helper source (CONFLICT){ASKED}",
+    f"agent-secrets: enrollment expired; tried the machine source next (CONFLICT){ASKED}",
+    "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is waiting for approval; waiting up to "
+    f"30m0s (CONFLICT){ASKED}",
+    "agent-secrets: the model judge is deciding it; nobody is asked to approve it unless the judge cannot decide "
+    f"it (CONFLICT){ASKED}",
+    f"agent-secrets: waiting for approval on the secrets broker; the broker does not say whose (CONFLICT){ASKED}",
+    f"agent-secrets: waiting for anyone signed in to the secrets broker to approve it (CONFLICT){ASKED}",
+    "agent-secrets: the model judge could not decide it; waiting for alice to approve it on the secrets broker "
+    f"(CONFLICT){ASKED}",
+    f"agent-secrets: dial tcp: i/o timeout; still waiting for request req-1 (BAD_GATEWAY){ASKED}",
+    "agent-secrets: the profile GITHUB_APP_SJAWHAR left out checks:write for acme-org, since the installation "
+    f"there does not hold them (BAD_GATEWAY){ASKED}",
+    "agent-secrets: SSL_CERT_FILE is a relative path, resolved for the trust bundle from the directory the "
+    f"command starts in (BAD_GATEWAY){ASKED}",
+    "agent-secrets: WGETRC is a relative path, resolved for the wgetrc from the directory the command starts in "
+    f"(BAD_GATEWAY){ASKED}",
+    f"agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names (BAD_GATEWAY){ASKED}",
+    "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names (BAD_GATEWAY); asked the broker "
+    "AGENT_SECRETS_URL names",
+)
+# Every other line that ends the run, by the line of main.go that writes it.
+CLIENT_END_LINES = (
+    # main.go:286: run's loadClientConfig.
+    "agent-secrets: the settings file /home/alice/.config/agent-secrets/config can be written by its group or by "
+    "others (mode 0664), and it names the broker this machine proves its identity to; nothing in it was read: "
+    "run chmod go-w /home/alice/.config/agent-secrets/config",
+    # main.go:1244: removedGitHubFlag.
+    "agent-secrets: --github-owner was removed: narrow the profile with --target ACCOUNT",
+    # main.go:1260.
+    "agent-secrets: a command is required after --",
+    # main.go:1279: ttlSeconds.
+    "agent-secrets: --ttl 1.5s is not a whole number of seconds from 1s to 2147483647s",
+    # main.go:1283.
+    "agent-secrets: at least one secret NAME is required",
+    # main.go:1288: parseNameArgs.
+    "agent-secrets: a word before -- names no secret: each is NAME or NAME=VARIABLE; nothing was asked",
+    # main.go:1296: record.TargetLocations.
+    "agent-secrets: --target names two accounts, sjawhar and acme-org: all targets of one run name one account",
+    # main.go:1303: exec.LookPath.
+    'agent-secrets: exec: "printenv": executable file not found in $PATH',
+    # main.go:1309: sessionFailed, with the chain's refusal.
+    "agent-secrets: no broker identity for this process: key-dir: no key.pem in AGENT_SECRETS_KEY_DIR (a "
+    "launcher puts one there for a box or a pod); sign-in: nobody has signed in on this machine with "
+    "`agent-secrets login`; helper: this process is in no session the helper at "
+    "/run/user/1000/agent-secrets/helper.sock registered; machine: no machine identity here",
+    # main.go:1320: readKinds, for a dotted name (main.go:1536, 1540).
+    "agent-secrets: the broker AGENT_SECRETS_URL names could not say which kinds it declares (GET /v1/settings), "
+    "which the dotted name GITHUB_APP_SJAWHAR.token needs: HTTP 502: Bad Gateway; nothing was asked",
+    "agent-secrets: the broker AGENT_SECRETS_URL names (GCP Secret Manager) declares no kinds, as a broker from "
+    "before the kinds does; nothing was asked: the broker is too old for the dotted name GITHUB_APP_SJAWHAR.token",
+    # main.go:1331: refuseNameArgs.
+    "agent-secrets: GITHUB_APP_SJAWHAR is named twice; nothing was asked",
+    # main.go:1336: refuse, for the request: the broker's refusal, and a call that never reached it.
+    f"agent-secrets: requester-not-listed (FORBIDDEN){ASKED}",
+    "agent-secrets: nothing answered: POST https://broker.example/v1/requests (AGENT_SECRETS_URL names "
+    "https://broker.example): dial tcp 203.0.113.7:443: connect: connection refused",
+    "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused",
+    # main.go:1340: grantedLifetime, with refusalText's words.
+    "agent-secrets: the broker gave request req-1 no lifetime, not --ttl 600s, so the request was ended and "
+    "nothing was run: the broker or this machine's agent-secrets-helper is from before --ttl; restart the helper "
+    f"on the pinned release, or request without --ttl{ASKED}; nothing was run",
+    # main.go:1397: refuse, for a status poll.
+    f"agent-secrets: request not found (NOT_FOUND){ASKED}",
+    # main.go:1411.
+    "agent-secrets: the wait for request req-1 to the broker AGENT_SECRETS_URL names ran out while its status "
+    "could not be read: dial tcp: i/o timeout; nothing was run. Check it with: agent-secrets status req-1",
+    # main.go:1414.
+    "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is still waiting for approval; nothing "
+    "was run. Check it with: agent-secrets status req-1",
+    # main.go:1417.
+    "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names was denied: GITHUB_APP_SJAWHAR: "
+    "requester-not-listed",
+    # main.go:1421.
+    "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names was cancelled",
+    "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names (GCP Secret Manager) was expired",
+    # main.go:1424.
+    'agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is in unexpected state "weird"',
+    # main.go:1428.
+    "agent-secrets: request req-1 was granted but its grant from the broker AGENT_SECRETS_URL names (GCP Secret "
+    "Manager) is no longer live; request it again",
+    # main.go:1434: refuse, for the release.
+    f"agent-secrets: grant is not live (CONFLICT){ASKED}",
+    # main.go:1441.
+    "agent-secrets: the broker AGENT_SECRETS_URL names (GCP Secret Manager) released GITHUB_APP_SJAWHAR without "
+    "its --target, as a broker from before --target does; nothing was run: the broker is too old for --target",
+    # main.go:1461.
+    "agent-secrets: the grant from the broker AGENT_SECRETS_URL names (GCP Secret Manager) released no value for "
+    "GITHUB_APP_SJAWHAR; nothing was run",
+    # main.go:1469: releasedVariables.
+    "agent-secrets: GITHUB_APP_SJAWHAR and GITHUB_APP_ACME are two GitHub names, each bound to github.com with "
+    "one placeholder, and git under one run takes one GitHub credential; nothing was run",
+    # main.go:1484: prepareProxyTrustForCommand.
+    "agent-secrets: write the airlock key: open /run/user/1000/agent-secrets/airlock/key.pem: permission denied; "
+    "nothing was run",
+    # main.go:1494: buildChildEnv.
+    "agent-secrets: the broker's airlock proxy URL (proxy_url) names no host; nothing was run",
+    # main.go:1504.
+    "agent-secrets: exec printenv: permission denied",
+)
+# The runs that end with more lines after the cause, the first line: the output and its cause.
+CLIENT_END_OUTPUTS_WITH_MORE = (
+    # main.go:274 (no argument) and main.go:1255 (no --): usage().
+    (
+        "usage:\n"
+        "  agent-secrets NAME[=VARIABLE]... [--reason TEXT] [--wait DURATION] [--ttl DURATION] "
+        "[--target ACCOUNT[/REPOSITORY]]... -- <command> [args...]\n"
+        "      Request secrets, wait up to --wait (default 30m) for a person to decide, and run <command>",
+        "usage:",
+    ),
+    # main.go:1274: flagSet.Parse's line (main.go:512), then the form's usage (main.go:513).
+    (
+        "invalid value for flag -wait\n"
+        "usage: agent-secrets NAME[=VARIABLE]... [--reason TEXT] [--wait DURATION] [--ttl DURATION] "
+        "[--target ACCOUNT[/REPOSITORY]]... -- <command> [args...]\n"
+        "\n"
+        "Request secrets, wait up to --wait (default 30m) for a person to decide, and run <command>\n"
+        "\n"
+        "flags:\n"
+        "  -reason string\n"
+        "    \twhy these secrets are needed; necessary where a person approves",
+        "invalid value for flag -wait",
+    ),
+    # main.go:1417-1418: a denial, then projectHint's line (main.go:1549-1557).
+    (
+        "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names (GCP Secret Manager) was denied: "
+        "GITHUB_APP_SJAWHAR: project-not-named\n"
+        "agent-secrets: this secret belongs to a private project this session does not name; start the session "
+        "with AGENT_SECRETS_PROJECTS naming that project (its owner, or `agent-secrets secret show NAME` under a "
+        "credential that reads the store, says which)",
+        "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names (GCP Secret Manager) was denied: "
+        "GITHUB_APP_SJAWHAR: project-not-named",
+    ),
+)
+
 
 def checked_now():
     """A cache entry's checked_at for a check at GitHub just now: inside the shim's interval, so
@@ -880,10 +1143,11 @@ class GhAppTokenTests(unittest.TestCase):
     def test_the_clients_other_exec_notices_are_never_the_cause(self):
         # Before the command runs the client may record a TLS handshake timeout, say what a
         # GitHub profile's token leaves out, name a relative trust setting, and name the released
-        # secrets and their source; the cause is the failure that follows.
+        # secrets and their source, whose last parentheses can hold parentheses of their own; the
+        # cause is the failure that follows.
         for notice in (
-            "agent-secrets: tls handshake timeout recorded: host=broker.example:443 "
-            "event=handshake_timeout go_dns_s=0.001 at=2026-12-03T20:00:00Z",
+            TLS_TIMEOUT_NOTICE,
+            TLS_TIMEOUT_NOTICE_WITH_CHILD,
             "agent-secrets: the profile GITHUB_APP_SJAWHAR left out checks:write for acme-org, "
             "since the installation there does not hold them",
             "agent-secrets: SSL_CERT_FILE is a relative path, resolved for the trust bundle from "
@@ -893,6 +1157,9 @@ class GhAppTokenTests(unittest.TestCase):
             "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names "
             "(GCP Secret Manager)",
             "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names",
+            "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names "
+            "((not printed: the broker's address is not clean))",
+            "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names (aws (us-east-1))",
         ):
             for cause in (
                 "agent-secrets: exec printenv: permission denied",
@@ -909,6 +1176,45 @@ class GhAppTokenTests(unittest.TestCase):
                     self.assertIn(f"failed (exit 1): {cause}", stderr)
             with self.subTest(notice=notice):
                 self.assertEqual(gh_app_token.broker_failure_cause(notice), "no message")
+        self.assertEqual(self.secrets_calls(), [])
+
+    def test_every_end_line_of_the_exec_path_stays_the_cause_alone_and_after_every_notice(self):
+        # Each line that ends the client's run says why nothing ran. It is the cause alone and after
+        # every notice the run can write, though some hold a notice's words or name the source as
+        # the release line does.
+        every_notice = "\n".join(CLIENT_NOTICES) + "\n"
+        for output, cause in (
+            *((line, line) for line in (*END_LINES_WITH_NOTICE_WORDS, *CLIENT_END_LINES)),
+            *CLIENT_END_OUTPUTS_WITH_MORE,
+        ):
+            with self.subTest(cause=cause):
+                self.assertFalse(gh_app_token.is_client_notice(cause))
+                self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
+                self.assertEqual(gh_app_token.broker_failure_cause(every_notice + output), cause)
+
+    def test_every_notice_of_the_exec_path_is_passed_over_before_an_end_line_with_its_words(self):
+        # Each notice is passed over alone, and before each end line that holds a notice's words.
+        for notice in CLIENT_NOTICES:
+            with self.subTest(notice=notice):
+                self.assertTrue(gh_app_token.is_client_notice(notice))
+                self.assertEqual(gh_app_token.broker_failure_cause(notice), "no message")
+            for end_line in END_LINES_WITH_NOTICE_WORDS:
+                with self.subTest(notice=notice, end_line=end_line):
+                    self.assertEqual(gh_app_token.broker_failure_cause(f"{notice}\n{end_line}"), end_line)
+
+    def test_the_shim_names_an_end_line_with_notice_words_after_every_notice(self):
+        # The client writes every notice, then an end line that holds a notice's words: the shim
+        # names that end line as the cause.
+        every_notice = "\n".join(CLIENT_NOTICES)
+        for end_line in END_LINES_WITH_NOTICE_WORDS:
+            with self.subTest(end_line=end_line), patch.dict(
+                os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": f"{every_notice}\n{end_line}"}
+            ):
+                rc, stdout, stderr = self.run_main(
+                    ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                )
+                self.assertEqual((rc, stdout), (1, "quit=1\n"))
+                self.assertIn(f"failed (exit 1): {end_line}", stderr)
         self.assertEqual(self.secrets_calls(), [])
 
     def test_uninstalled_owner_without_fallback_secret_quits(self):
