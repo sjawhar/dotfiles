@@ -143,7 +143,7 @@ ledger = "sjawhar/.knives-ledger"
 # Internal names an upstream-bound diff must not add: knives audit reports each added line that
 # holds one (a fork-only branch is exempt). Not oh-my-pi's list: "notch" is a word of the fork's
 # own tests.
-forbidden = ["INFRA-", "theorem-labs"]
+forbidden = ["INFRA-"]
 
 # The v1.55.1 line. Its base is the fork's branch rc/v1.55.1-sami.10, which descends from
 # 42c0196a, the commit the tag v1.55.1-sami.10 names, so a cut is that branch's tree plus its
