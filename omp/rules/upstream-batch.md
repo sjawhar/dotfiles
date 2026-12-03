@@ -1,6 +1,6 @@
 ---
 alwaysApply: true
 ---
-# An upstream report, patch or public post reaches Sami as its own ask
+# Outside messages that need approval get one ask each
 
-Any upstream bug report, patch or public post that needs Sami's yes goes to him as one ask per message, in `skill://outside-message`'s ask form ("Then the ask"). The batch on OSSV-382 no longer reaches him: on 2026-11-09 he declined to answer seventeen entries in one ask (dispatch://OSSV-382/ask/d8e87221-37c7-4d17-b0e8-bc9f11837658), and the session that kept it ended on 2026-11-12. This is the Theorem resolution of the generic batch rule in `skill://outside-message`: Theorem has no batch now, so its per-message ask form applies.
+Use `skill://outside-message` to decide whether the message needs approval. An authorized pull request into Sami's own repository is not outside contact, even if the repository is public. When outside contact needs approval, send one ask per message: the reader, the exact text, what the fresh reviewer removed, and what changes if Sami declines.
