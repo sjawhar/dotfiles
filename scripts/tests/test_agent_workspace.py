@@ -156,7 +156,94 @@ class AgentWorkspaceTest(WorkspaceCase):
             git("config", "--get", "gc.auto", cwd=self.source).stdout.strip(), "0"
         )
 
+    def test_separate_repo_starts_the_requested_branch_at_the_explicit_base(self) -> None:
+        base = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        (self.source / "file.txt").write_text("two\n")
+        git("commit", "-qam", "advance source default", cwd=self.source)
+        git("branch", "-m", "fix", cwd=self.source)
+
+        code, output = self.run_aw(
+            "new", "proj", "sep", "--separate-repo", "--branch", "fix/topic", "--base", base
+        )
+        self.assertEqual(code, 0, output)
+        tree = self.wt / "proj" / "sep"
+        self.assertEqual(git("rev-parse", "HEAD", cwd=tree).stdout.strip(), base)
+        self.assertEqual(git("branch", "--show-current", cwd=tree).stdout.strip(), "fix/topic")
+        self.assertEqual(git("branch", "--list", "fix/topic", cwd=self.source).stdout.strip(), "")
+        self.assertEqual(git("branch", "--show-current", cwd=self.source).stdout.strip(), "fix")
+
+    def test_separate_repo_refuses_an_unknown_explicit_base(self) -> None:
+        code, output = self.run_aw(
+            "new", "proj", "sep", "--separate-repo", "--branch", "fix/topic", "--base", "no-such-base"
+        )
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse((self.wt / "proj" / "sep").exists())
+        self.assertEqual(AW.read_borrowers(self.source), [])
+
+    def test_separate_repo_uses_source_head_when_only_branch_is_given(self) -> None:
+        (self.source / "file.txt").write_text("local head\n")
+        git("commit", "-qam", "advance source head", cwd=self.source)
+        head = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        code, output = self.run_aw("new", "proj", "sep", "--separate-repo", "--branch", "topic")
+        self.assertEqual(code, 0, output)
+        tree = self.wt / "proj" / "sep"
+        self.assertEqual(git("branch", "--show-current", cwd=tree).stdout.strip(), "topic")
+        self.assertEqual(git("rev-parse", "HEAD", cwd=tree).stdout.strip(), head)
+        self.assertEqual(git("branch", "--list", "topic", cwd=self.source).stdout, "")
+
+    def test_separate_repo_checkout_failure_leaves_no_clone_or_borrower(self) -> None:
+        self.assertEqual(self.run_aw("new", "proj", "keep", "--separate-repo")[0], 0)
+        keep = self.wt / "proj" / "keep"
+        dest = self.wt / "proj" / "sep"
+        real_run = AW.run
+
+        def failed_checkout(args, cwd=None, check=True):
+            if args[:2] == ["git", "switch"]:
+                return subprocess.CompletedProcess(args, 1, "", "checkout unavailable")
+            return real_run(args, cwd=cwd, check=check)
+
+        with mock.patch.object(AW, "run", side_effect=failed_checkout):
+            code, output = self.run_aw("new", "proj", "sep", "--separate-repo", "--base", "HEAD")
+        self.assertEqual(code, 1, output)
+        self.assertFalse(dest.exists())
+        self.assertEqual(AW.read_borrowers(self.source), [str(keep)])
+        self.assertEqual(self.run_aw("new", "proj", "sep", "--separate-repo", "--base", "HEAD")[0], 0)
+
     # ------------------------------------------------------------------ removal
+
+    def test_rm_by_path_clears_only_the_removed_shared_clone(self) -> None:
+        code, output = self.run_aw("new", "proj", "keep", "--separate-repo")
+        self.assertEqual(code, 0, output)
+        keep = self.wt / "proj" / "keep"
+        for kind in ("git", "jj") if HAVE_JJ else ("git",):
+            with self.subTest(kind=kind):
+                removed = self.base / "custom" / kind
+                relative = os.path.relpath(removed)
+                code, output = self.run_aw(
+                    "new", "proj", kind, "--separate-repo", "--path", relative
+                )
+                self.assertEqual(code, 0, output)
+                if kind == "jj":
+                    subprocess.run(
+                        ["jj", "git", "init", "--colocate"], cwd=removed, check=True, capture_output=True
+                    )
+                self.assertIn(removed, [Path(p).resolve() for p in AW.read_borrowers(self.source)])
+
+                code, output = self.run_aw("rm", relative)
+                self.assertEqual(code, 0, output)
+                self.assertFalse(removed.exists())
+                self.assertEqual(AW.read_borrowers(self.source), [str(keep)])
+                self.assertTrue(keep.is_dir())
+
+    def test_rm_reports_an_expected_filesystem_error(self) -> None:
+        dest = self.base / "plain-file"
+        dest.write_text("keep\n")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            code, _ = self.run_aw("rm", str(dest))
+        self.assertEqual(code, 1)
+        self.assertIn(str(dest), stderr.getvalue())
+        self.assertEqual(dest.read_text(), "keep\n")
 
     def test_rm_takes_away_the_registration_the_source_keeps(self) -> None:
         self.run_aw("new", "proj", "alpha")
@@ -219,6 +306,17 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertEqual(code, 1)
         self.assertIn("cannot be used", out)
         self.assertIn(str(self.src / "proj"), out)
+
+    def test_list_names_a_missing_borrowed_store_without_a_source_checkout(self) -> None:
+        tree = self.wt / "proj" / "borrower"
+        tree.mkdir(parents=True)
+        git("init", "-q", cwd=tree)
+        store = self.base / "removed-mirror.git" / "objects"
+        (tree / ".git" / "objects" / "info" / "alternates").write_text(str(store) + "\n")
+        code, output = self.run_aw("list", "proj")
+        self.assertEqual(code, 1, output)
+        self.assertIn(str(store), output)
+        self.assertNotIn("borrowed from None", output)
 
     def test_new_refuses_when_there_is_no_canonical_checkout(self) -> None:
         code, _ = self.run_aw("new", "absent", "alpha")
