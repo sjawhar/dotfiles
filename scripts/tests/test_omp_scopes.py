@@ -65,7 +65,8 @@ LOADS: dict[str, tuple[set[str], list[str], list[str]]] = {
 }
 # The test's skills-sources.json: a pool under the dotfiles root, one elsewhere, one turned off.
 POOL_SOURCES = {"sources": [{"root": "plugins/a"}, {"root": "../elsewhere", "ompSkillsDir": "~/elsewhere/skills"},
-                            {"root": "vendor/off", "omp": False}]}
+                            {"root": "vendor/off", "omp": False},
+                            {"root": "../ops", "ompSkillsDir": "~/ops/skills", "marketplace": "org/ops"}]}
 
 
 def yaml_json(path: Path) -> object:
@@ -101,7 +102,7 @@ class OmpScopes(unittest.TestCase):
         pools = self.scratch.dotfiles / "skills-sources.json"
         pools.unlink()
         pools.write_text(json.dumps(POOL_SOURCES) + "\n", encoding="utf-8")
-        self.pools = [str(self.scratch.dotfiles / "plugins" / "a" / "skills"), "~/elsewhere/skills"]
+        self.pools = [str(self.scratch.dotfiles / "plugins" / "a" / "skills"), "~/elsewhere/skills", "~/ops/skills"]
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -261,6 +262,23 @@ class OmpScopes(unittest.TestCase):
         self.assertEqual(len(directories), len(set(directories)), directories)
         self.assertEqual(set(directories),
                          {"~/local-dir", "~/shared-dir", "~/config-dir", "~/profile-dir", *self.pools})
+
+    def test_a_pool_whose_marketplace_the_machine_skips_is_left_out(self) -> None:
+        """The core-ops pool goes with core-ops's plugins: a machine whose omp/skip-marketplaces names
+        its marketplace loads neither (HOME-406). A comment, or another marketplace, skips nothing."""
+        self.context_file("personal\n")
+        skip = self.scratch.home / ".config" / "omp" / "skip-marketplaces"
+        for text, kept in (
+            ("# none\norg/ops-other\n", True),
+            ("# org/ops\nother/x\n", True),
+            ("other/x\n  org/ops  # HOME-406\n", False),
+        ):
+            with self.subTest(text=text):
+                skip.write_text(text, encoding="utf-8")
+                data = yaml_json(self.generated(None, self.omp()))
+                assert isinstance(data, dict)
+                self.assertEqual("~/ops/skills" in data["skills"]["customDirectories"], kept)
+                self.assertIn("~/elsewhere/skills", data["skills"]["customDirectories"])
 
     def test_a_nested_launch_names_one_overlay(self) -> None:
         """A session's PI_CONFIG_FILES reaches every omp it starts. The child drops the overlay its
