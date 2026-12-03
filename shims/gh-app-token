@@ -219,6 +219,23 @@ CLIENT_ENROLLMENT_NOTICES = (
     "agent-secrets: the launcher is still enrolling this process (",
     "agent-secrets: still waiting for the launcher's ",
 )
+CLIENT_STDERR_PREFIX = "agent-secrets: "
+# Informational lines the agent-secrets client prints on stderr before its own refusal or success:
+# the sign-in renewal notKept warning (packages/envoy/cmd/cipher/signin_renewer.go) and walkChain's
+# passed-over identity source notices (packages/envoy/cmd/cipher/chain.go).
+CLIENT_SIGNIN_NOT_KEPT_INFIX = "'s sign-in enrollment is not kept renewed ("
+CLIENT_SIGNIN_NOT_KEPT_SUFFIX = (
+    "), so its grants and its requests waiting for a person end when its lease lapses"
+)
+CLIENT_CHAIN_SOURCES = ("key-dir", "sign-in", "helper", "machine")
+CLIENT_PASSED_OVER_SUFFIXES = tuple(
+    suffix
+    for source in CLIENT_CHAIN_SOURCES
+    for suffix in (
+        f"; using the {source} source",
+        f"; tried the {source} source next",
+    )
+)
 
 
 class AppTokenError(Exception):
@@ -758,16 +775,29 @@ def box_key_dir() -> Path:
     return Path(runtime_dir) / "agent-secrets"
 
 
+def is_client_notice(line: str) -> bool:
+    """Whether a stderr line from the agent-secrets client is an informational notice rather than
+    the failure's cause: launcher enrollment wait notices, the sign-in renewal notKept notice, or
+    a walkChain passed-over source notice."""
+    if line.startswith(CLIENT_ENROLLMENT_NOTICES):
+        return True
+    if not line.startswith(CLIENT_STDERR_PREFIX):
+        return False
+    if CLIENT_SIGNIN_NOT_KEPT_INFIX in line and line.endswith(CLIENT_SIGNIN_NOT_KEPT_SUFFIX):
+        return True
+    return line.endswith(CLIENT_PASSED_OVER_SUFFIXES)
+
+
 def broker_failure_cause(stderr: str) -> str:
     """The cause of a failed broker call: the first line of its stderr that is not one of the
-    client's notices that it waits for a launcher still enrolling the box. The client names the
-    cause on that line (broker unreachable, an old broker that cannot narrow, an old client that
-    lacks a flag) and never a value there; the release itself goes only to stdout. A notice comes
-    only once wait_for_box_enrollment's own bound ran out with the marker still fresh, and the
-    client's refusal after it says what it waited for, or the later step that failed once the
-    launcher finished."""
+    client's informational notices (launcher enrollment wait notices, the sign-in renewal notKept
+    notice, or a walkChain passed-over source notice). The client names the cause on that line
+    (broker unreachable, an old broker that cannot narrow, an old client that lacks a flag) and
+    never a value there; the release itself goes only to stdout. Enrollment wait notices come only
+    once wait_for_box_enrollment's own bound ran out with the marker still fresh, and the client's
+    refusal after any notice says what it waited for, or the later step that failed."""
     for line in stderr.strip().splitlines():
-        if line and not line.startswith(CLIENT_ENROLLMENT_NOTICES):
+        if line and not is_client_notice(line):
             return line
     return "no message"
 

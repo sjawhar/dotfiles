@@ -760,6 +760,52 @@ class GhAppTokenTests(unittest.TestCase):
                 self.assertIn(f"failed (exit 1): {cause}", stderr)
         self.assertEqual(self.secrets_calls(), [])
 
+    def test_the_clients_signin_not_kept_notice_is_never_the_cause(self):
+        # The client warns on stderr when a sign-in enrollment is not kept renewed before its
+        # own refusal; the cause is the refusal line that follows.
+        notice = (
+            "agent-secrets: alice@example.com's sign-in enrollment is not kept renewed "
+            "(exec renewer: permission denied), so its grants and its requests waiting for a "
+            "person end when its lease lapses\n"
+        )
+        cause = "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused"
+        with patch.dict(
+            os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": notice + cause}
+        ):
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+            )
+        self.assertEqual((rc, stdout), (1, "quit=1\n"))
+        self.assertIn(f"failed (exit 1): {cause}", stderr)
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(gh_app_token.broker_failure_cause(notice), "no message")
+
+    def test_the_clients_walk_chain_passed_over_notices_are_never_the_cause(self):
+        # When walkChain passes over an identity source for a later one, the client prints the
+        # passed-over reason on stderr before the later source's refusal; the cause is the refusal.
+        cause = "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused"
+        for source in ("key-dir", "sign-in", "helper", "machine"):
+            for notice in (
+                f"agent-secrets: enrollment expired; using the {source} source\n",
+                f"agent-secrets: enrollment expired; tried the {source} source next\n",
+            ):
+                with self.subTest(notice=notice.strip()), patch.dict(
+                    os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": notice + cause}
+                ):
+                    rc, stdout, stderr = self.run_main(
+                        ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                    )
+                    self.assertEqual((rc, stdout), (1, "quit=1\n"))
+                    self.assertIn(f"failed (exit 1): {cause}", stderr)
+                    self.assertEqual(gh_app_token.broker_failure_cause(notice), "no message")
+        self.assertEqual(self.secrets_calls(), [])
+        for non_notice in (
+            "agent-secrets: enrollment expired; using the unknown source",
+            "other: enrollment expired; using the helper source",
+        ):
+            with self.subTest(non_notice=non_notice):
+                self.assertEqual(gh_app_token.broker_failure_cause(non_notice), non_notice)
+
     def test_uninstalled_owner_without_fallback_secret_quits(self):
         del self.git_config["gh-app.agent.fallback-secret"]
 
