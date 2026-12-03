@@ -1,5 +1,5 @@
 {
-  "$comment": "Vendored/adopted skill pools. shims/omp's scope step lists each pool's skills directory in skills.customDirectories of the profile's agent/config.scopes.yml, which omp reads at every skill discovery; omp skips a directory that does not exist. Marketplace-installed pools do NOT belong here - installers/omp.sh installs them into omp's own plugin tree with omp plugin install (omp does not read Claude Code's plugin registry). Fields: root = package root relative to the dotfiles dir (skills expected at <root>/skills); ompSkillsDir = a skills directory to use instead of <root>/skills; omp=false = skip the pool. installers/omp.sh clones the vendor/ checkouts.",
+  "$comment": "Vendored/adopted skill pools. shims/omp's scope step lists each pool's skills directory in skills.customDirectories of the profile's agent/config.scopes.yml, which omp reads at every skill discovery; omp skips a directory that does not exist. Marketplace-installed pools do NOT belong here - installers/omp.sh installs them into omp's own plugin tree with omp plugin install (omp does not read Claude Code's plugin registry). Fields: root = package root relative to the dotfiles dir (skills expected at <root>/skills); ompSkillsDir = a skills directory to use instead of <root>/skills; omp=false = skip the pool; marketplace = an owner/repo marketplace whose skip in ~/.config/omp/skip-marketplaces also skips this pool. installers/omp.sh clones the vendor/ checkouts.",
   "sources": [
     {
       "root": "plugins/sjawhar"
@@ -24,8 +24,10 @@
       "root": "vendor/sentry-cli/plugins/sentry-cli"
     },
     {
+      "$comment": "Left out on a machine whose ~/.config/omp/skip-marketplaces names theorem-labs/core-ops (shims/omp, dispatch://HOME-406).",
       "root": "../src/core-ops",
-      "ompSkillsDir": "~/src/core-ops/skills"
+      "ompSkillsDir": "~/src/core-ops/skills",
+      "marketplace": "theorem-labs/core-ops"
     },
     {
       "root": "../src/core-context",
