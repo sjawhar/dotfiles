@@ -213,119 +213,9 @@ MIN_LIFETIME_ENV = "GH_APP_TOKEN_MIN_LIFETIME"
 ENROLLMENT_MARKER = "enrollment.pending"
 ENROLLMENT_MARKER_FRESH_SECONDS = 160
 ENROLLMENT_WAIT_SECONDS = 300
+# Every line the agent-secrets client writes on stderr on this shim's path starts with this, except
+# a flag-parse error and the usage text after it (broker_failure_cause).
 CLIENT_STDERR_PREFIX = "agent-secrets: "
-# The informational lines the agent-secrets client (legion-envoy-v35.99.0,
-# packages/envoy/cmd/cipher) prints on stderr on this shim's exec path before its own refusal or
-# success. None is ever the cause of a failed call (broker_failure_cause names the lines that are).
-# Each pattern is the whole line its Go format string writes, with only the format's variable parts
-# left open, and is_client_notice matches it against the whole line (fullmatch): a line that ends
-# the call matches none of them, though it may hold a notice's words, as a broker refusal
-# (`<message> (<CODE>); asked <source>`) can hold any.
-# The parts the formats share: a time.Duration as Go prints it ("20s", "30m0s", "1h0m0s");
-# cipheraddr.WordsNotPrinted, which the client prints for the broker's words beside a broker address
-# that is not clean; a request's id (idWords); the source (source.go's String), whose last
-# parentheses hold the store's kind, as the broker spells it for a kind this client does not know,
-# so any text, but never a refusal's own "; asked <source>" (source.asked); and waitingOn's page and
-# approver (answer_words.go).
-_GO_DURATION = r"(?:0s|(?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?(?:ns|µs|us|ms|s)))"
-_WORDS_NOT_PRINTED = re.escape("(not printed: the broker's address is not clean)")
-_SHOWN_ID = rf"(?:{_WORDS_NOT_PRINTED}|\S+)"
-_BROKER_SOURCE_TAIL = r"(?: \((?!.*; asked the broker AGENT_SECRETS_URL names).*\))?"
-_BROKER_SOURCE = rf"the broker AGENT_SECRETS_URL names{_BROKER_SOURCE_TAIL}"
-_WAITING_WHERE = rf"(?:: (?:{_WORDS_NOT_PRINTED}|\S+))?"
-_WAITING_APPROVER = rf"(?:{_WORDS_NOT_PRINTED}|\S+)"
-# The TLS record's fields (tlstimeout/record.go's recordLine): a phase's end or a CPU time in seconds
-# with three decimals, a count, each `-` where unread; the host, Go-quoted where it is not plain; the
-# Go probe's error, Go-quoted; and the time of the record.
-_TLS_MOMENT = r"(?:-|\d+\.\d{3})"
-_TLS_UINT = r"(?:-|\d+)"
-_TLS_HOST = r'(?:"(?:\\.|[^"\\])*"|\S+)'
-_TLS_GO_ERROR = r'(?:-|"(?:\\.|[^"\\])*")'
-_TLS_RFC3339 = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
-# The lines the client prints while it waits for the launcher itself (identity.go:233,236,
-# awaitEnrollment). keyDirName() can hold parentheses of its own.
-CLIENT_ENROLLMENT_NOTICES = (
-    re.compile(
-        r"agent-secrets: the launcher is still enrolling this process \(.+\); "
-        + rf"waiting up to {_GO_DURATION} for its (?:key\.pem|enrollment|key\.pem and enrollment)"
-    ),
-    re.compile(r"agent-secrets: still waiting for the launcher's (?:key\.pem|enrollment|key\.pem and enrollment)"),
-)
-# The TLS handshake timeout record (client.go:104's tlsTimeouts; tlstimeout/record.go:535-566).
-CLIENT_TLS_TIMEOUT_NOTICE = re.compile(
-    rf"agent-secrets: tls handshake timeout recorded: host={_TLS_HOST} "
-    + r"event=(?:handshake_timeout|guard_bound|-) "
-    + rf"go_dns_s={_TLS_MOMENT} go_connect_s={_TLS_MOMENT} go_tls_start_s={_TLS_MOMENT} "
-    + rf"go_tls_done_s={_TLS_MOMENT} go_tls_version=\S+ go_tls_curve=\S+ go_error={_TLS_GO_ERROR} "
-    + rf"curl_namelookup_s={_TLS_MOMENT} curl_connect_s={_TLS_MOMENT} curl_appconnect_s={_TLS_MOMENT} "
-    + rf"curl_total_s={_TLS_MOMENT} curl_exit=(?:-|-?\d+) proc_user_s={_TLS_MOMENT} proc_sys_s={_TLS_MOMENT}"
-    + rf"(?: child_user_s={_TLS_MOMENT} child_sys_s={_TLS_MOMENT})? "
-    + rf"cpu_quota_us=(?:-|max|\d+) cpu_period_us={_TLS_UINT} cpu_usage_s={_TLS_MOMENT} pids={_TLS_UINT} "
-    + rf"bound_s=\d+\.\d{{3}} at={_TLS_RFC3339}"
-)
-# The sign-in renewal notKept warning (signin_renewer.go:269-271's notKept).
-CLIENT_SIGNIN_NOT_KEPT_NOTICE = re.compile(
-    r"agent-secrets: \S+'s sign-in enrollment is not kept renewed \(.+\), so its grants and its "
-    + r"requests waiting for a person end when its lease lapses"
-)
-# walkChain's passed-over identity source notices (chain.go:166).
-CLIENT_PASSED_OVER_NOTICE = re.compile(
-    r"agent-secrets: .+; (?:using the (?:key-dir|sign-in|helper|machine) source"
-    + r"|tried the (?:key-dir|sign-in|helper|machine) source next)"
-)
-# The pending request's wait: reportPending's two lines (answer_words.go:26,27): the request and
-# waitingOn's sentence (answer_words.go:51-67), the judge's or one of its three for a person, the
-# last with "the model judge could not decide it; " in front where the judge gave the request up
-# (main.go:1387); and the line that says a status poll failed and the wait goes on (main.go:1393).
-CLIENT_PENDING_NOTICE = re.compile(
-    rf"agent-secrets: request {_SHOWN_ID} to {_BROKER_SOURCE} is waiting for approval; waiting up to {_GO_DURATION}"
-)
-CLIENT_WAITING_ON_NOTICES = (
-    re.compile(
-        r"agent-secrets: the model judge is deciding it; nobody is asked to approve it unless the judge cannot decide it"
-    ),
-    re.compile(
-        r"agent-secrets: (?:the model judge could not decide it; )?waiting for approval on the secrets "
-        + rf"broker{_WAITING_WHERE}; the broker does not say whose"
-    ),
-    re.compile(
-        r"agent-secrets: (?:the model judge could not decide it; )?waiting for anyone signed in to the "
-        + rf"secrets broker to approve it{_WAITING_WHERE}"
-    ),
-    re.compile(
-        rf"agent-secrets: (?:the model judge could not decide it; )?waiting for {_WAITING_APPROVER} "
-        + rf"to approve it on the secrets broker{_WAITING_WHERE}"
-    ),
-)
-CLIENT_POLL_RETRY_NOTICE = re.compile(rf"agent-secrets: .+; still waiting for request {_SHOWN_ID}")
-# What a GitHub profile's token leaves out (main.go:1568's reportLeftOut).
-CLIENT_LEFT_OUT_NOTICE = re.compile(
-    r"agent-secrets: the profile \S+ left out .+ for \S+, since the installation there does not hold them"
-)
-# A trust setting given as a relative path (airlock.go:673's prepareProxyTrustForCommand, for each of
-# airlockBundleVars at airlock.go:764-776 and WGETRC at airlock.go:688).
-CLIENT_RELATIVE_TRUST_NOTICE = re.compile(
-    r"agent-secrets: (?:(?:SSL_CERT_FILE|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS"
-    + r"|GIT_SSL_CAINFO|CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE|AWS_CA_BUNDLE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH)"
-    + r" is a relative path, resolved for the trust bundle|WGETRC is a relative path, resolved for the "
-    + r"wgetrc) from the directory the command starts in"
-)
-# The line that names the released secrets and their source just before the command runs
-# (main.go:1502, source.go:124-129), so that the lines saying a grant is no longer live
-# (main.go:1428) or released no value (main.go:1461), which also name that source, stay causes.
-CLIENT_RELEASE_NOTICE = re.compile(rf"agent-secrets: [^\s,]+(?:, [^\s,]+)* from {_BROKER_SOURCE}")
-CLIENT_NOTICE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    *CLIENT_ENROLLMENT_NOTICES,
-    CLIENT_TLS_TIMEOUT_NOTICE,
-    CLIENT_SIGNIN_NOT_KEPT_NOTICE,
-    CLIENT_PASSED_OVER_NOTICE,
-    CLIENT_PENDING_NOTICE,
-    *CLIENT_WAITING_ON_NOTICES,
-    CLIENT_POLL_RETRY_NOTICE,
-    CLIENT_LEFT_OUT_NOTICE,
-    CLIENT_RELATIVE_TRUST_NOTICE,
-    CLIENT_RELEASE_NOTICE,
-)
 
 
 class AppTokenError(Exception):
@@ -865,30 +755,23 @@ def box_key_dir() -> Path:
     return Path(runtime_dir) / "agent-secrets"
 
 
-def is_client_notice(line: str) -> bool:
-    """Whether a stderr line from the agent-secrets client is an informational notice rather than
-    the failure's cause: the whole line matches one of CLIENT_NOTICE_PATTERNS (a launcher
-    enrollment wait notice, the TLS handshake timeout record, the sign-in renewal notKept notice, a
-    walkChain passed-over source notice, a pending request's wait line, a GitHub profile's left-out
-    permissions, a relative trust setting, or the line that names the released secrets and their
-    source)."""
-    return line.startswith(CLIENT_STDERR_PREFIX) and any(
-        pattern.fullmatch(line) is not None for pattern in CLIENT_NOTICE_PATTERNS
-    )
-
-
 def broker_failure_cause(stderr: str) -> str:
-    """The cause of a failed broker call: the first line of its stderr that is not one of the
-    client's informational notices (is_client_notice). The client names the cause on that line
-    (broker unreachable, an old broker that cannot narrow, an old client that lacks a flag, a
-    request cancelled, expired or no longer live, a failed exec) and never a value there; the
-    release itself goes only to stdout. Enrollment wait notices come only once
-    wait_for_box_enrollment's own bound ran out with the marker still fresh, and the client's
-    refusal after any notice says what it waited for, or the later step that failed."""
-    for line in stderr.strip().splitlines():
-        if line and not is_client_notice(line):
+    """The cause of a failed broker call: the last line of the client's stderr that starts with
+    CLIENT_STDERR_PREFIX. On this shim's path the client (legion-envoy-v35.99.0,
+    packages/envoy/cmd/cipher/main.go's cmdExec) writes its notices first (a launcher still
+    enrolling the box, an identity source it passed over, a sign-in it cannot keep renewed, a
+    request that waits for a person) and the line that ends the command last, and then exits. A
+    notice can hold the broker's own words, so the place of the line, not its text, tells the
+    cause. Where the command itself fails after the release, the last such line names the
+    released secrets, and it stands as the cause. A flag-parse error writes its error line and
+    then the usage text, and no line of it has the prefix, so where no line has it the cause is
+    the first line that is not empty. The client writes no value on stderr; the release itself
+    goes only to stdout."""
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith(CLIENT_STDERR_PREFIX):
             return line
-    return "no message"
+    return lines[0] if lines else "no message"
 
 
 def wait_for_box_enrollment() -> None:
