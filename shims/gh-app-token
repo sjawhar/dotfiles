@@ -220,13 +220,19 @@ CLIENT_ENROLLMENT_NOTICES = (
     "agent-secrets: still waiting for the launcher's ",
 )
 CLIENT_STDERR_PREFIX = "agent-secrets: "
-# Informational lines the agent-secrets client prints on stderr before its own refusal or success:
-# the sign-in renewal notKept warning (packages/envoy/cmd/cipher/signin_renewer.go) and walkChain's
-# passed-over identity source notices (packages/envoy/cmd/cipher/chain.go).
+# The other informational lines the agent-secrets client (legion-envoy-v35.99.0,
+# packages/envoy/cmd/cipher) prints on stderr on this shim's exec path before its own refusal or
+# success. None is ever the cause of a failed call (broker_failure_cause); every line that ends
+# the call (still pending, a wait that ran out, denied, cancelled, expired, an unexpected state,
+# a grant no longer live, a release with no value, a refusal) matches none of them.
+# The TLS handshake timeout record (client.go's tlsTimeouts; packages/envoy/tlstimeout/record.go).
+CLIENT_TLS_TIMEOUT_NOTICE = "agent-secrets: tls handshake timeout recorded:"
+# The sign-in renewal notKept warning (signin_renewer.go's notKept).
 CLIENT_SIGNIN_NOT_KEPT_INFIX = "'s sign-in enrollment is not kept renewed ("
 CLIENT_SIGNIN_NOT_KEPT_SUFFIX = (
     "), so its grants and its requests waiting for a person end when its lease lapses"
 )
+# walkChain's passed-over identity source notices (chain.go).
 CLIENT_CHAIN_SOURCES = ("key-dir", "sign-in", "helper", "machine")
 CLIENT_PASSED_OVER_SUFFIXES = tuple(
     suffix
@@ -235,6 +241,32 @@ CLIENT_PASSED_OVER_SUFFIXES = tuple(
         f"; using the {source} source",
         f"; tried the {source} source next",
     )
+)
+# The pending request's wait: reportPending's two lines (answer_words.go), the line that says the
+# model judge gave the request up (main.go's cmdExec, waitingOn's words), and the line that says a
+# status poll failed and the wait goes on (main.go's cmdExec).
+CLIENT_PENDING_PREFIX = "agent-secrets: request "
+CLIENT_PENDING_INFIX = " is waiting for approval; waiting up to "
+CLIENT_WAITING_ON_NOTICES = (
+    "agent-secrets: waiting for ",
+    "agent-secrets: the model judge is deciding it; ",
+    "agent-secrets: the model judge could not decide it; ",
+)
+CLIENT_POLL_RETRY_INFIX = "; still waiting for request "
+# What a GitHub profile's token leaves out (main.go's reportLeftOut).
+CLIENT_LEFT_OUT_PREFIX = "agent-secrets: the profile "
+CLIENT_LEFT_OUT_INFIX = " left out "
+CLIENT_LEFT_OUT_SUFFIX = ", since the installation there does not hold them"
+# A trust setting given as a relative path (airlock.go's prepareProxyTrustForCommand).
+CLIENT_RELATIVE_TRUST_SUFFIXES = (
+    " is a relative path, resolved for the trust bundle from the directory the command starts in",
+    " is a relative path, resolved for the wgetrc from the directory the command starts in",
+)
+# The line that names the released secrets and their source just before the command runs
+# (main.go's cmdExec, source.go's source.String), matched whole so that the lines saying a grant
+# is no longer live or released no value, which also name that source, stay causes.
+CLIENT_RELEASE_NOTICE = re.compile(
+    r"agent-secrets: [^\s,]+(?:, [^\s,]+)* from the broker AGENT_SECRETS_URL names(?: \([^()]+\))?"
 )
 
 
@@ -777,24 +809,38 @@ def box_key_dir() -> Path:
 
 def is_client_notice(line: str) -> bool:
     """Whether a stderr line from the agent-secrets client is an informational notice rather than
-    the failure's cause: launcher enrollment wait notices, the sign-in renewal notKept notice, or
-    a walkChain passed-over source notice."""
+    the failure's cause: a launcher enrollment wait notice, the TLS handshake timeout record, the
+    sign-in renewal notKept notice, a walkChain passed-over source notice, a pending request's wait
+    line, a GitHub profile's left-out permissions, a relative trust setting, or the line that names
+    the released secrets and their source."""
     if line.startswith(CLIENT_ENROLLMENT_NOTICES):
         return True
     if not line.startswith(CLIENT_STDERR_PREFIX):
         return False
-    if CLIENT_SIGNIN_NOT_KEPT_INFIX in line and line.endswith(CLIENT_SIGNIN_NOT_KEPT_SUFFIX):
-        return True
-    return line.endswith(CLIENT_PASSED_OVER_SUFFIXES)
+    return (
+        line.startswith(CLIENT_TLS_TIMEOUT_NOTICE)
+        or (CLIENT_SIGNIN_NOT_KEPT_INFIX in line and line.endswith(CLIENT_SIGNIN_NOT_KEPT_SUFFIX))
+        or line.endswith(CLIENT_PASSED_OVER_SUFFIXES)
+        or (line.startswith(CLIENT_PENDING_PREFIX) and CLIENT_PENDING_INFIX in line)
+        or line.startswith(CLIENT_WAITING_ON_NOTICES)
+        or CLIENT_POLL_RETRY_INFIX in line
+        or (
+            line.startswith(CLIENT_LEFT_OUT_PREFIX)
+            and CLIENT_LEFT_OUT_INFIX in line
+            and line.endswith(CLIENT_LEFT_OUT_SUFFIX)
+        )
+        or line.endswith(CLIENT_RELATIVE_TRUST_SUFFIXES)
+        or CLIENT_RELEASE_NOTICE.fullmatch(line) is not None
+    )
 
 
 def broker_failure_cause(stderr: str) -> str:
     """The cause of a failed broker call: the first line of its stderr that is not one of the
-    client's informational notices (launcher enrollment wait notices, the sign-in renewal notKept
-    notice, or a walkChain passed-over source notice). The client names the cause on that line
-    (broker unreachable, an old broker that cannot narrow, an old client that lacks a flag) and
-    never a value there; the release itself goes only to stdout. Enrollment wait notices come only
-    once wait_for_box_enrollment's own bound ran out with the marker still fresh, and the client's
+    client's informational notices (is_client_notice). The client names the cause on that line
+    (broker unreachable, an old broker that cannot narrow, an old client that lacks a flag, a
+    request cancelled, expired or no longer live, a failed exec) and never a value there; the
+    release itself goes only to stdout. Enrollment wait notices come only once
+    wait_for_box_enrollment's own bound ran out with the marker still fresh, and the client's
     refusal after any notice says what it waited for, or the later step that failed."""
     for line in stderr.strip().splitlines():
         if line and not is_client_notice(line):

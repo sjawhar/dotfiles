@@ -806,6 +806,111 @@ class GhAppTokenTests(unittest.TestCase):
             with self.subTest(non_notice=non_notice):
                 self.assertEqual(gh_app_token.broker_failure_cause(non_notice), non_notice)
 
+    def test_the_clients_pending_wait_and_renewal_notices_are_never_the_cause(self):
+        # A request that waits for approval makes the client say so and on whom it waits
+        # (reportPending), warn that its sign-in enrollment is not kept renewed (keepPending), say
+        # when the model judge gives it up and when a status poll fails, all before the line that
+        # ends the wait; the cause is that end line.
+        pending = (
+            "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is waiting for "
+            "approval; waiting up to 30m0s\n"
+        )
+        renewal = (
+            "agent-secrets: alice@example.com's sign-in enrollment is not kept renewed "
+            "(exec renewer: permission denied), so its grants and its requests waiting for a "
+            "person end when its lease lapses\n"
+        )
+        later = (
+            "agent-secrets: the model judge could not decide it; waiting for alice to approve it "
+            "on the secrets broker: https://broker.example/r/1\n"
+            "agent-secrets: dial tcp: i/o timeout; still waiting for request req-1\n"
+        )
+        for waiting_on in (
+            "agent-secrets: waiting for alice to approve it on the secrets broker: "
+            "https://broker.example/r/1\n",
+            "agent-secrets: the model judge is deciding it; nobody is asked to approve it unless "
+            "the judge cannot decide it\n",
+        ):
+            notices = pending + waiting_on + renewal + later
+            for cause in (
+                "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names was cancelled",
+                "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names was expired",
+                "agent-secrets: request req-1 was granted but its grant from the broker "
+                "AGENT_SECRETS_URL names (GCP Secret Manager) is no longer live; request it again",
+                "agent-secrets: the grant from the broker AGENT_SECRETS_URL names (GCP Secret "
+                "Manager) released no value for GITHUB_APP_SJAWHAR; nothing was run",
+                "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused",
+            ):
+                with self.subTest(waiting_on=waiting_on.strip(), cause=cause), patch.dict(
+                    os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": notices + cause}
+                ):
+                    rc, stdout, stderr = self.run_main(
+                        ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                    )
+                    self.assertEqual((rc, stdout), (1, "quit=1\n"))
+                    self.assertIn(f"failed (exit 1): {cause}", stderr)
+            with self.subTest(waiting_on=waiting_on.strip()):
+                self.assertEqual(gh_app_token.broker_failure_cause(notices), "no message")
+        self.assertEqual(self.secrets_calls(), [])
+
+    def test_the_clients_wait_end_lines_stay_the_cause(self):
+        # Every line that ends the client's wait or its release says why nothing ran; none may be
+        # passed over as a notice, though each names the request or the broker as notices do.
+        for end_line in (
+            "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is still waiting "
+            "for approval; nothing was run. Check it with: agent-secrets status req-1",
+            "agent-secrets: the wait for request req-1 to the broker AGENT_SECRETS_URL names ran "
+            "out while its status could not be read: dial tcp: i/o timeout; nothing was run. "
+            "Check it with: agent-secrets status req-1",
+            "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names was denied: "
+            "GITHUB_APP_SJAWHAR: requester-not-listed",
+            "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names was cancelled",
+            "agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names was expired",
+            'agent-secrets: request req-1 to the broker AGENT_SECRETS_URL names is in unexpected '
+            'state "weird"',
+            "agent-secrets: request req-1 was granted but its grant from the broker "
+            "AGENT_SECRETS_URL names (GCP Secret Manager) is no longer live; request it again",
+            "agent-secrets: the grant from the broker AGENT_SECRETS_URL names (GCP Secret "
+            "Manager) released no value for GITHUB_APP_SJAWHAR; nothing was run",
+            "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused",
+        ):
+            with self.subTest(end_line=end_line):
+                self.assertEqual(gh_app_token.broker_failure_cause(end_line), end_line)
+
+    def test_the_clients_other_exec_notices_are_never_the_cause(self):
+        # Before the command runs the client may record a TLS handshake timeout, say what a
+        # GitHub profile's token leaves out, name a relative trust setting, and name the released
+        # secrets and their source; the cause is the failure that follows.
+        for notice in (
+            "agent-secrets: tls handshake timeout recorded: host=broker.example:443 "
+            "event=handshake_timeout go_dns_s=0.001 at=2026-12-03T20:00:00Z",
+            "agent-secrets: the profile GITHUB_APP_SJAWHAR left out checks:write for acme-org, "
+            "since the installation there does not hold them",
+            "agent-secrets: SSL_CERT_FILE is a relative path, resolved for the trust bundle from "
+            "the directory the command starts in",
+            "agent-secrets: WGETRC is a relative path, resolved for the wgetrc from the directory "
+            "the command starts in",
+            "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names "
+            "(GCP Secret Manager)",
+            "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names",
+        ):
+            for cause in (
+                "agent-secrets: exec printenv: permission denied",
+                "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused",
+            ):
+                with self.subTest(notice=notice, cause=cause), patch.dict(
+                    os.environ,
+                    {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": f"{notice}\n{cause}"},
+                ):
+                    rc, stdout, stderr = self.run_main(
+                        ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                    )
+                    self.assertEqual((rc, stdout), (1, "quit=1\n"))
+                    self.assertIn(f"failed (exit 1): {cause}", stderr)
+            with self.subTest(notice=notice):
+                self.assertEqual(gh_app_token.broker_failure_cause(notice), "no message")
+        self.assertEqual(self.secrets_calls(), [])
+
     def test_uninstalled_owner_without_fallback_secret_quits(self):
         del self.git_config["gh-app.agent.fallback-secret"]
 
