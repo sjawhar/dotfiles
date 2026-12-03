@@ -537,6 +537,44 @@ oryx_cloudflared() {
     oryx_status cloudflared "cloudflared is installed"
 }
 
+# The laptop's personal-context sessions use oryx's personal ctx server through the tunnel's port
+# 47820 (forward-oryx.ssh-config, dispatch://HOME-380). shims/ctx picks that server where the
+# deployment root ($XDG_DATA_HOME/ctx-personal) holds `server-url`, and runs the release that
+# `ctx-version` names. That release is oryx's own, read from oryx, so client and server agree;
+# after a bump on oryx, run this installer again. Without these files, a personal session on the
+# laptop would put its ctx searches and records in the team tree.
+oryx_ctx() {
+    local data_home root version name
+    case "${XDG_DATA_HOME:-}" in
+        /*) data_home="$XDG_DATA_HOME" ;;
+        *) data_home="$HOME/.local/share" ;;
+    esac
+    root="$data_home/ctx-personal"
+    # shellcheck disable=SC2088
+    if ! version="$(ssh oryx 'cat ~/.local/share/ctx-personal/ctx-version')" \
+        || ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+        ORYX_ERROR="could not read the release oryx's personal ctx runs (ssh oryx cat ~/.local/share/ctx-personal/ctx-version gave '${version:-}')"
+        return 1
+    fi
+    if ! "$MISE" install "github:sjawhar/ctx-memory@$version"; then
+        ORYX_ERROR="could not install ctx $version (mise install github:sjawhar/ctx-memory@$version)"
+        return 1
+    fi
+    if ! mkdir -p "$root" || ! chmod 700 "$root"; then
+        ORYX_ERROR="could not create $root with mode 0700"
+        return 1
+    fi
+    local -A content=([server-url]="http://127.0.0.1:47820" [ctx-version]="$version")
+    for name in server-url ctx-version; do
+        if ! printf '%s\n' "${content[$name]}" > "$root/.$name.new" || ! mv -f -- "$root/.$name.new" "$root/$name"; then
+            rm -f -- "$root/.$name.new"
+            ORYX_ERROR="could not write $root/$name"
+            return 1
+        fi
+    done
+    oryx_status ctx "personal ctx $version at http://127.0.0.1:47820"
+}
+
 install_oryx() {
     ORYX_ERROR=""
     ORYX_TOKEN_REPLACED=0
@@ -548,6 +586,7 @@ install_oryx() {
     oryx_old_units || oryx_fail "old units" "$ORYX_ERROR"
     oryx_start || oryx_fail start "$ORYX_ERROR"
     oryx_connected || oryx_fail connected "$ORYX_ERROR"
+    oryx_ctx || oryx_fail ctx "$ORYX_ERROR"
 }
 
 [[ "${XDG_CONFIG_HOME:-$config_home}" = "$config_home" ]] \

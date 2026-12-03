@@ -11,8 +11,9 @@
 # CTX_PERSONAL_ROOT (the personal deployment's scripts do); and when the session's context is
 # `personal`, as omp/scopes.yml reads it (no profile, or one other than `personal` and `theorem`,
 # on a machine whose ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context holds `personal`) on a machine
-# that has the personal deployment (its server-url). oryx's default profile is chosen that way. A
-# machine whose context is `personal` but that has no personal deployment (the laptop) gets the
+# that has the personal deployment's server-url. oryx's default profile is chosen that way, and so is
+# the laptop's, whose server-url and ctx-version installers/forward.sh writes (oryx's server, through
+# the tunnel's port 47820). A machine whose context is `personal` but that has no server-url gets the
 # team server. Naming the personal server in a skill or a habit is not enough, because the shared
 # `ctx-memory` skill tells every session to run plain `ctx`. Every other call gets the team server.
 #
