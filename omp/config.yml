@@ -13,7 +13,7 @@ modelRoles:
   default: anthropic/claude-opus-5-5:xhigh
   plan: anthropic/claude-fable-5-1:max
   smol: anthropic/claude-sonnet-5-5
-  slow: openai-codex/gpt-5.6-terra:xhigh
+  slow: openai-codex/gpt-6.1-terra:xhigh
   task: anthropic/claude-opus-5-5:xhigh
   vision: google/gemini-3.7-flash:medium
   # The review gates and the oracle advisors run cross-family on GPT-6.1 Sol
@@ -61,7 +61,7 @@ modelRoles:
   # by dispatching sol by name.
   oracle:
     - openai-codex/gpt-6.1-sol:high
-  deep: openai-codex/gpt-5.6-terra:xhigh
+  deep: openai-codex/gpt-6.1-terra:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
   # pi-envoy's AskGate asks this role (else `default`) before each Dispatch write.
   askgate: anthropic/claude-fable-5-1:high
@@ -226,7 +226,7 @@ retry:
       - anthropic/claude-opus-4-8:high
       - anthropic/claude-opus-4-7:high
       - anthropic/claude-opus-4-6:high
-    openai-codex/gpt-5.6-terra:
+    openai-codex/gpt-6.1-terra:
       - anthropic/claude-opus-5-5
       - anthropic/claude-opus-5
       - anthropic/claude-opus-4-8:high
