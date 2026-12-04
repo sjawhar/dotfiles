@@ -159,12 +159,14 @@ retry:
     #
     # They were `[]` until 2026-10-29, which is why no cross-family review ran
     # between the Codex usage limit of 2026-10-29 and its 2026-11-04 reset, and
-    # for one commit (b9cef6d) they ended on `vertex/google/*` Gemini. Those
-    # Gemini entries are gone: no key owns a `vertex/*` model, so a walk that
-    # lands on one and then fails resolves `default` and answers from Claude —
-    # the single outcome these three keys exist to prevent. Re-adding Gemini
-    # needs a `vertex/*` (or per-id) key of its own, and that also changes what
-    # the Verified Linux Gemini sessions fall back to, so it is theirs to call.
+    # for one commit (b9cef6d) they ended on the Gemini of sami-devbox's custom
+    # `vertex` provider (omp's built-in `google-vertex` since 2026-12-05). Those
+    # Gemini entries are gone: no key owns a `google-vertex` model, so a walk
+    # that lands on one and then fails resolves `default` and answers from
+    # Claude — the single outcome these three keys exist to prevent. Re-adding
+    # Gemini needs a `google-vertex/*` (or per-id) key of its own, and that also
+    # changes what the Verified Linux Gemini sessions fall back to, so it is
+    # theirs to call.
     #
     # `openai/*: []` is the boundary for every other OpenAI model: no chain, so
     # no silent Anthropic answer and no unasked per-token spend. Exact keys beat
