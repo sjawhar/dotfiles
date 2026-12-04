@@ -327,10 +327,12 @@ actionlint = "1.7.12"  # was "latest"
 awscli = { version = "2.36.31", symlink_bins = "true" }
 "pipx:azure-cli" = { version = "2.90.0", uvx = "true" }  # `az`: Theorem's Azure credits (per-user resource groups)
 amazon-ecr-credential-helper = "0.12.0"  # ~/.docker/config.json routes every ECR registry to `ecr-login`; installed since 08-10 but unpinned, so inside a box (no ~/.local/state/mise) the shim had no version and every ECR push failed
+changie = "1.26.0"  # Match Legion CI's changelog renderer
 cmake = "4.4.2"
 ninja = "1.13.2"  # oh-my-pi's .cargo/config.toml sets CMAKE_GENERATOR=Ninja (audiopus_sys builds Opus via CMake); without a pin the mise shim has no version and `bun check` fails in check:rs
 depot = "2.102.7"
 go = "1.27.0"
+golangci-lint = "2.15.0"  # Match Legion CI's quality report
 helm = "4.2.4"  # was "latest"
 kubectl = "1.36.4"  # was "latest"
 "github:nats-io/natscli" = "0.5.0"  # `nats`: inspects the Envoy NATS hubs from a shell (stream and account info); the Theorem hub's checks run it from the laptop
