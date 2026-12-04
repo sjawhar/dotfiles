@@ -761,8 +761,8 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_the_cause_is_the_clients_last_line_after_its_notices(self):
-        # The client writes its notices (an identity source it passed over, a request that waits
-        # for a person, a sign-in it cannot keep renewed, a status poll that failed) and then the
+        # The client writes its notices (a request that waits for a person, a sign-in it cannot keep
+        # renewed, a TLS handshake timeout record and the status poll that failed on it) and then the
         # line that ends the command, which holds the poll notice's words: the cause is that last
         # line. main's broker_failure_cause, which took the first line that is not a launcher
         # enrollment notice, names the first notice, so it fails here.
@@ -772,17 +772,22 @@ class GhAppTokenTests(unittest.TestCase):
             f'unexpected state "; still waiting for request {request}"'
         )
         output = (
-            "agent-secrets: alice@example.com's sign-in holds no live enrollment, and this machine cannot renew it; "
-            "using the helper source\n"
             f"agent-secrets: request {request} to the broker AGENT_SECRETS_URL names (GCP Secret Manager) is waiting "
             "for approval; waiting up to 30m0s\n"
             "agent-secrets: waiting for alice@example.com to approve it on the secrets broker: "
-            f"https://broker.example/requests/{request}\n"
+            f"https://broker.example:8443/requests/{request}\n"
             "agent-secrets: alice@example.com's sign-in enrollment is not kept renewed (record the pending request in "
-            "the renewal directory: permission denied), so its grants and its requests waiting for a person end when "
-            "its lease lapses\n"
-            f"agent-secrets: nothing answered in time: GET https://broker.example/v1/requests/{request} "
-            f"(AGENT_SECRETS_URL names https://broker.example): i/o timeout; still waiting for request {request}\n"
+            "the sign-in's renewal directory in the sign-in store (AGENT_SECRETS_SIGNIN_DIR, or "
+            "$XDG_STATE_HOME/agent-secrets/signins where it is unset): open: permission denied), so its grants and "
+            "its requests waiting for a person end when its lease lapses\n"
+            "agent-secrets: tls handshake timeout recorded: host=broker.example:8443 event=handshake_timeout "
+            "go_dns_s=0.001 go_connect_s=0.002 go_tls_start_s=0.003 go_tls_done_s=- go_tls_version=- go_tls_curve=- "
+            'go_error="net/http: TLS handshake timeout" curl_namelookup_s=0.001 curl_connect_s=0.002 '
+            "curl_appconnect_s=0.005 curl_total_s=0.010 curl_exit=0 proc_user_s=0.010 proc_sys_s=0.005 "
+            "cpu_quota_us=max cpu_period_us=100000 cpu_usage_s=1.234 pids=12 bound_s=10.000 at=2026-12-03T20:00:00Z\n"
+            "agent-secrets: the broker at broker.example:8443 did not answer in time: GET "
+            "https://broker.example:8443/v1/requests/(the request id, not printed) (AGENT_SECRETS_URL names "
+            f"https://broker.example:8443): net/http: TLS handshake timeout; still waiting for request {request}\n"
             f"{cause}"
         )
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": output}):
@@ -795,9 +800,9 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
 
     def test_the_cause_is_the_clients_last_line_when_it_exits_2(self):
-        # A read-only request passes --target, which this end line needs. The client writes an
-        # identity source it passed over and a TLS handshake timeout record, then refuses a release
-        # that dropped the target and exits 2: the cause is that last line. main's
+        # A read-only request passes --target, which this end line needs. The client writes the
+        # sign-in source it passed over for the helper, and the request that waits for a person, then
+        # refuses a release that dropped the target and exits 2: the cause is that last line. main's
         # broker_failure_cause names the first notice, so it fails here.
         cause = (
             "agent-secrets: the broker AGENT_SECRETS_URL names (GCP Secret Manager) released GITHUB_APP_SJAWHAR_READ "
@@ -805,13 +810,12 @@ class GhAppTokenTests(unittest.TestCase):
             "for --target"
         )
         output = (
-            "agent-secrets: alice@example.com's sign-in holds no live enrollment, and this machine cannot renew it; "
+            "agent-secrets: alice@example.com's sign-in holds no live enrollment, and this machine cannot renew it: no "
+            "sign-in client is set (AGENT_SECRETS_SIGNIN_CLIENT_ID and AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE); "
             "using the helper source\n"
-            "agent-secrets: tls handshake timeout recorded: host=broker.example:443 event=handshake_timeout "
-            "go_dns_s=0.001 go_connect_s=0.002 go_tls_start_s=0.003 go_tls_done_s=- go_tls_version=- go_tls_curve=- "
-            'go_error="net/http: TLS handshake timeout" curl_namelookup_s=0.001 curl_connect_s=0.002 '
-            "curl_appconnect_s=0.005 curl_total_s=0.010 curl_exit=0 proc_user_s=0.010 proc_sys_s=0.005 "
-            "cpu_quota_us=max cpu_period_us=100000 cpu_usage_s=1.234 pids=12 bound_s=10.000 at=2026-12-03T20:00:00Z\n"
+            "agent-secrets: request 0b5c6f1e-2d3a-4c5b-9e8f-7a6b5c4d3e2f to the broker AGENT_SECRETS_URL names (GCP "
+            "Secret Manager) is waiting for approval; waiting up to 30m0s\n"
+            "agent-secrets: waiting for anyone signed in to the secrets broker to approve it\n"
             f"{cause}"
         )
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "2", "CLIENT_STUB_STDERR": output}):
@@ -910,6 +914,13 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn(f"failed (exit 1): {cause}", stderr)
         self.assertEqual(self.secrets_calls(), [])
         self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
+
+    def test_an_empty_stderr_is_no_message(self):
+        # A client killed by a signal writes nothing: with no line that is not empty, the cause is
+        # "no message". main's broker_failure_cause gives the same, so it passes there too.
+        for stderr in ("", "\n  \n"):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(gh_app_token.broker_failure_cause(stderr), "no message")
 
     def test_uninstalled_owner_without_fallback_secret_quits(self):
         del self.git_config["gh-app.agent.fallback-secret"]

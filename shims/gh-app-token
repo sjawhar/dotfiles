@@ -213,8 +213,9 @@ MIN_LIFETIME_ENV = "GH_APP_TOKEN_MIN_LIFETIME"
 ENROLLMENT_MARKER = "enrollment.pending"
 ENROLLMENT_MARKER_FRESH_SECONDS = 160
 ENROLLMENT_WAIT_SECONDS = 300
-# Every line the agent-secrets client writes on stderr on this shim's path starts with this, except
-# a flag-parse error and the usage text after it (broker_failure_cause).
+# Each line that the agent-secrets client starts on stderr on this shim's path starts with this,
+# except a flag-parse error and the usage text after it; a message that holds a newline (a
+# multi-line enrollment.error, chain.go) goes on over lines without it (broker_failure_cause).
 CLIENT_STDERR_PREFIX = "agent-secrets: "
 
 
@@ -761,12 +762,13 @@ def broker_failure_cause(stderr: str) -> str:
     packages/envoy/cmd/cipher/main.go's cmdExec) writes its notices first (a launcher still
     enrolling the box, an identity source it passed over, a sign-in it cannot keep renewed, a
     request that waits for a person) and the line that ends the command last, and then exits. A
-    notice can hold the broker's own words, so the place of the line, not its text, tells the
-    cause. Where the command itself fails after the release, the last such line names the
-    released secrets, and it stands as the cause. A flag-parse error writes its error line and
-    then the usage text, and no line of it has the prefix, so where no line has it the cause is
-    the first line that is not empty. The client writes no value on stderr; the release itself
-    goes only to stdout."""
+    notice can hold the broker's own words, so the place of the line, not its text, tells the cause.
+    Where the command itself fails after the release, the last such line names the released secrets,
+    and it stands as the cause. A message that holds a newline goes on over lines without the
+    prefix, so its first line is the one reported. A flag-parse error writes its error line and then
+    the usage text, and no line of it has the prefix, so where no line has it the cause is the first
+    line that is not empty. The client writes no value on stderr; the release itself goes only to
+    stdout."""
     lines = [line for line in stderr.splitlines() if line.strip()]
     for line in reversed(lines):
         if line.startswith(CLIENT_STDERR_PREFIX):
