@@ -916,8 +916,8 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
 
     def test_an_empty_stderr_is_no_message(self):
-        # A client killed by a signal writes nothing: with no line that is not empty, the cause is
-        # "no message". main's broker_failure_cause gives the same, so it passes there too.
+        # When the client writes nothing on stderr, or only blank lines, the cause is "no message".
+        # main's broker_failure_cause gives the same, so it passes there too.
         for stderr in ("", "\n  \n"):
             with self.subTest(stderr=stderr):
                 self.assertEqual(gh_app_token.broker_failure_cause(stderr), "no message")
