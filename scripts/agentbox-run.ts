@@ -200,6 +200,9 @@ const SESSION_SOURCE_FLAGS: Record<string, true> = {
 	"--fork": true,
 	"--from-claude": true,
 	"--from-codex": true,
+	// omp refuses `--session-id` beside `--resume` ("--session-id selects the session itself"), and a
+	// relaunch always ends with `--resume <file>`, so a box launched with an id could not restart.
+	"--session-id": true,
 };
 
 function flagConsumesValue(flag: string, next: string | undefined): boolean {
