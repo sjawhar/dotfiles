@@ -9,7 +9,7 @@
         "@sjawhar/opencode-knives": "github:sjawhar/knives#v6.1.17",
         "@sjawhar/pi-envoy": "21.80.1",
         "@sjawhar/pi-legion": "23.12.2",
-        "ctx-memory": "github:sjawhar/ctx-memory#v0.2.9",
+        "ctx-memory": "github:sjawhar/ctx-memory#v0.3.13",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",
         "secretsd": "github:sjawhar/forward#v3.8.5",
         "superpowers": "github:obra/superpowers#v7.0.1",
@@ -200,7 +200,7 @@
 
     "cross-spawn": ["cross-spawn@7.0.6", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="],
 
-    "ctx-memory": ["ctx-memory@github:sjawhar/ctx-memory#5720a6a", {}, "sjawhar-ctx-memory-5720a6a", "sha512-tl+1mAFG+kdBz2yXmTHjU44klH9J8t1CNnFyQqTlO1TzojbonjsJaQ15Oe4jZUXzkHhEqecf5PmJVZPzPf6z5w=="],
+    "ctx-memory": ["ctx-memory@github:sjawhar/ctx-memory#ceddc47", {}, "sjawhar-ctx-memory-ceddc47", "sha512-N4H/N0jldoENXn19dBHtp301u0IWCXtSPe4yVteU7fv7auT9E/C0R5qzA43nNZoMG+uW8DBrSY9dfQkNfYVzwg=="],
 
     "data-uri-to-buffer": ["data-uri-to-buffer@4.0.1", "", {}, "sha512-0R9ikRb668HB7QDxT1vkpuUBtqc53YyAwMwGeUFKRojY/NWKvdZ+9UYtRfGmhqNbRkTSVpMbmyhXipFFv2cb/A=="],
 
