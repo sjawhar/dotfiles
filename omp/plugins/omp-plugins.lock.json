@@ -40,8 +40,8 @@
       "enabledFeatures": null,
       "enabled": true
     },
-    "verification": {
-      "version": "0.24.0",
+    "dev-infra": {
+      "version": "0.8.0",
       "enabledFeatures": null,
       "enabled": true
     },
@@ -51,12 +51,12 @@
       "enabled": true
     },
     "engineering": {
-      "version": "0.4.0",
+      "version": "0.15.1",
       "enabledFeatures": null,
       "enabled": true
     },
-    "dev-infra": {
-      "version": "0.8.0",
+    "verification": {
+      "version": "0.25.1",
       "enabledFeatures": null,
       "enabled": true
     }
