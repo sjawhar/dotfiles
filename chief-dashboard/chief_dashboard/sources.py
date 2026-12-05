@@ -75,28 +75,30 @@ class Dispatch:
         return self.get("/api/v1/agents")
 
 
+def _envoy_post(path: str, fields: dict[str, object], message: str, idempotency_key: str,
+                timeout: float) -> dict[str, Any]:
+    """POST one message to the Envoy hub's PATH: FIELDS, then the message, its idempotency key, and the urgency and
+    reply flag every message from this program carries; the hub's answer, parsed."""
+    hub = _config()["envoy"]["url"].rstrip("/")
+    body = {**fields, "message": message, "idempotency_key": idempotency_key, "urgency": "med",
+            "expects_reply": "optional"}
+    req = urllib.request.Request(
+        f"{hub}{path}",
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    return json.loads(_open(req, timeout))
+
+
 def envoy_send(session_id: str, message: str, idempotency_key: str, timeout: float = 20,
                source: str = "human") -> dict:
     """Send `message` to `session_id`; the hub's envelope. Its `recipient` is set when the hub routed it to a live
     subscriber of that session. A retry with the same key is one message. `source` is who the message is from:
     `human` is Sami himself, which agents act on as his own words, and `agent` is this program (the dispatch-check
     re-drive, which carries his answer but is not him)."""
-    hub = _config()["envoy"]["url"].rstrip("/")
-    body = {
-        "source": source,
-        "target_session": session_id,
-        "message": message,
-        "idempotency_key": idempotency_key,
-        "urgency": "med",
-        "expects_reply": "optional",
-    }
-    req = urllib.request.Request(
-        f"{hub}/v1/messages/send",
-        data=json.dumps(body).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    return json.loads(_open(req, timeout))
+    return _envoy_post("/v1/messages/send", {"source": source, "target_session": session_id}, message,
+                       idempotency_key, timeout)
 
 
 def envoy_sessions(timeout: float = 20) -> list[dict]:
@@ -138,22 +140,7 @@ def envoy_role_publish(role: str, message: str, idempotency_key: str, timeout: f
     The topic names the role alone (`notifications.role.<role>`), as Legion's own messages to an architect do.
     `handoff` asks for the hand-off from a hub that would not try it for this sender by default. A retry with the
     same key is one message."""
-    hub = _config()["envoy"]["url"].rstrip("/")
-    body: dict[str, object] = {
-        "source": "agent",
-        "topic": f"notifications.role.{role}",
-        "message": message,
-        "idempotency_key": idempotency_key,
-        "urgency": "med",
-        "expects_reply": "optional",
-        "handoff": True,
-    }
+    fields: dict[str, object] = {"source": "agent", "topic": f"notifications.role.{role}", "handoff": True}
     if session := caller_session():
-        body["source_session"] = session
-    req = urllib.request.Request(
-        f"{hub}/v1/messages/publish",
-        data=json.dumps(body).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    return json.loads(_open(req, timeout))
+        fields["source_session"] = session
+    return _envoy_post("/v1/messages/publish", fields, message, idempotency_key, timeout)

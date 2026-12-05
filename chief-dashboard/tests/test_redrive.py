@@ -281,11 +281,11 @@ def test_an_issue_under_no_stream_falls_back_to_the_project_s_lead(tmp_path):
                                                ("legion-infra-daemon", "legion-infra-bet-9-architect")])
 def test_a_child_s_row_goes_to_its_tree_s_released_architect_by_its_role_and_to_no_coach_or_controller(
         tmp_path, hub, machine, role):
-    """A child of a Legion tree carries no claim of its own; its tree's claim names its architect. A released architect
-    is not listed by Dispatch and runs in no pane here, and its Envoy role still reaches it: here the hub hands the
-    message to the Legion daemon of its stopped session. The role names the deployment the architect's session runs
-    in, which need not be the issue's project. The project's coach and its controller are live, and neither gets the
-    row."""
+    """BET-10 has no architect of its own and no claim, so the architect that claims BET-9 owns its row. A released
+    architect is not listed by Dispatch and runs in no pane here, and its Envoy role still reaches it: here the hub
+    hands the message to the Legion daemon of its stopped session. The role names the deployment the architect's
+    session runs in, which need not be the issue's project. The project's coach and its controller are live, and
+    neither gets the row."""
     sent = Sent()
     hub.answers[role] = (200, {"recipient": ARCH})
     api = legion_tree(author=session(DEAD, "Legion implementer · BET-10"), machine=machine)
@@ -328,11 +328,8 @@ def own_architect_tree(author: dict, replied_to: bool = False) -> FakeDispatch:
                  id="its implementer opened the ask"),
 ])
 def test_a_child_with_its_own_architect_goes_to_that_architect_s_role_not_the_root_s(tmp_path, hub, api):
-    """INFRA-7983's tester, 2026-12-05: a Legion child has an architect of its own, which Dispatch records among the
-    child's role holders, and no claim. The re-drive sent the child's row to the root's architect by the root's
-    claim, which then had to relay it (dispatch://INFRA-7983/comment/8b835d93-2b52-42e0-9aa2-306c7a2852ef). The row
-    goes to the child's own architect, by its role since its pod is released, whoever opened the ask, and to nobody
-    else."""
+    """A Legion child has an architect of its own, which Dispatch records among its role holders, and no claim. Its
+    row goes to that architect's role, whoever opened the ask, and to nobody else."""
     sent = Sent()
     hub.answers[CHILD_ROLE] = (200, {"recipient": CHILD_ARCH})
     hub.answers[ROLE] = (200, {"holder": ARCH, "holder_state": "live"})
@@ -473,34 +470,6 @@ def test_one_reading_is_enough_to_name_a_legion_controller():
     w = redrive.Wait("BET-1", "comment", "c1", "row", "1h", author=session(by_registry, "ORCH: renamed"),
                      replied_to=session(by_comment, "Legion controller · OSSV"))
     assert redrive.legion_controllers([w], data) == {by_registry, by_board, by_claim, by_comment}
-
-
-@pytest.mark.parametrize(("recorded_name", "streams"), [
-    pytest.param("Legion controller · BET", {}, id="the ledger names the controller"),
-    pytest.param("ORCH: a title from before", COACH_AND_CONTROLLER, id="this run's scoreboard names it"),
-])
-def test_a_drive_recorded_to_a_controller_is_not_waited_out(tmp_path, hub, recorded_name, streams):
-    """A ledger from before this rule holds drives to a controller that the hub reported delivered and the controller
-    dropped. Such a drive is not waited out: the row goes to its architect now, as drive 2. The drive to the architect
-    is then waited out like any other."""
-    led = redrive.Ledger(tmp_path / "redrive.json")
-    sent_at, due = "2026-10-25T11:40:00Z", "2026-10-25T12:40:00Z"
-    led.rows["BET-10|ask|q1"] = {
-        "issue": "BET-10", "kind": "ask", "node": "q1", "first_seen": sent_at, "id": "r1", "cleared_at": None,
-        "waited": "2d 11h", "due": due, "executor": CTRL, "executor_name": recorded_name,
-        "attempts": [{"at": sent_at, "executor": CTRL, "name": recorded_name, "due": due, "delivered": True}]}
-    led.save()
-    hub.answers[ROLE] = (200, {"holder": ARCH, "holder_state": "live"})
-    lines = run(legion_tree(), driver(tmp_path), streams=streams)
-
-    assert [g["idempotency_key"] for g in hub.got] == ["redrive:BET-10|ask|q1:2"]
-    assert found(lines, "PAST-ACK") == []
-    line = drive_of(lines)[0]
-    assert line.startswith(f" 2: Legion architect · BET-9 (role {ROLE}); ")
-    assert f"drive 1 went to {recorded_name} ({CTRL})" in line, "the drive line names the controller drive 1 went to"
-    assert redrive.Ledger.load(tmp_path / "redrive.json").rows["BET-10|ask|q1"]["executor"] == ROLE
-    run(legion_tree(), driver(tmp_path), streams=streams, now=NOW + timedelta(minutes=10))
-    assert len(hub.got) == 1, "a drive to the architect inside its time is not sent again"
 
 
 def test_legion_work_no_architect_claims_is_no_executor_and_goes_to_no_coach_or_controller(tmp_path, hub):
