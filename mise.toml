@@ -298,7 +298,7 @@ zoxide = "0.10.0"
 # and matrix-mcp, the agents' client (scripts/chathub-mcp), run on oryx only
 # (installers/chathub.sh); the hub listens on loopback.
 "github:matrix-construct/tuwunel" = { version = "1.9.3", asset_pattern = "*-x86_64-v2-linux-gnu-tuwunel.zst", bin = "tuwunel" }
-"github:mautrix/gmessages" = { version = "0.2609.0", asset_pattern = "mautrix-gmessages-amd64", bin = "mautrix-gmessages" }
+"github:mautrix/gmessages" = { version = "0.2611.0", asset_pattern = "mautrix-gmessages-amd64", bin = "mautrix-gmessages" }
 "github:mautrix/whatsapp" = { version = "0.2609.0", asset_pattern = "mautrix-whatsapp-amd64", bin = "mautrix-whatsapp" }
 "github:mautrix/signal" = { version = "0.2609.0", asset_pattern = "mautrix-signal-amd64", bin = "mautrix-signal" }
 "github:mautrix/discord" = { version = "0.7.7", asset_pattern = "mautrix-discord-amd64", bin = "mautrix-discord" }
