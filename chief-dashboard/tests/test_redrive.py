@@ -8,14 +8,17 @@ that something left the tool: a message, a recorded time, or a named row nobody 
 
 from __future__ import annotations
 
+import json
 import re
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from chief_dashboard import dispatch_check as dc
-from chief_dashboard import redrive
+from chief_dashboard import redrive, sources
 from test_dispatch_check import DEAD, LIVE, NOW, SAMI, FakeDispatch, ev, found, issue, no_prs, session
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
@@ -24,6 +27,11 @@ from non_utf8_name import process_named  # noqa: E402 - found through the path a
 ASKER = "01a1asker-000-0000-0000-00000000"[:8] + "-0000-0000-0000-000000000000"
 LEAD = "01a1lead-0000-0000-0000-000000000000"
 OFF_ROSTER = "01a15237-75c3-7321-befb-e6e1cc57a948"  # taken off the lead roster on 2026-10-29
+CTRL = "01a1ctrl-0000-0000-0000-000000000000"
+ARCH = "01a1arch-0000-0000-0000-000000000000"
+ROLE = "legion-bet-bet-9-architect"  # the architect of BET-9 in the deployment whose project token is `bet`
+COACH_AND_CONTROLLER = {"BET-59": {"project": "BET", "lead": {"title": "SPEEDCOACH", "session": LEAD}},
+                        "BET-83": {"project": "BET", "lead": {"title": "Legion controller · BET", "session": CTRL}}}
 
 
 class Sent(list):
@@ -34,10 +42,71 @@ class Sent(list):
         return {"recipient": sid}
 
 
-def driver(tmp_path, sent=None, *, dry_run=False, ack_minutes=60, panes=None, screen="", roles=None) -> redrive.Driver:
+class Hub:
+    """A stand-in for the Envoy hub's publish route, on a real local port. A role publish gets the answer the test
+    gave its role, as the listener answers one: 200 naming the live holder or the stopped session it handed the message
+    to, or 202 keeping it for the role's next holder. A role with no answer gets the listener's 404, which keeps
+    nothing. `got` is each request: its path and its JSON body."""
+
+    def __init__(self) -> None:
+        self.answers: dict[str, tuple[int, dict]] = {}
+        self.got: list[dict] = []
+
+
+SESSION_MARKERS = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID")
+
+
+@pytest.fixture(autouse=True)
+def no_real_hub(tmp_path, monkeypatch):
+    """No test reaches the machine's own Envoy hub: the config is a file that does not exist, and the session that
+    runs the tests is not the caller a publish names."""
+    monkeypatch.setattr(sources, "ENVOY_CONFIG", tmp_path / "no-envoy.json")
+    for name in SESSION_MARKERS:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def hub(tmp_path, monkeypatch):
+    state = Hub()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state.got.append({"path": self.path, **body})
+            role = str(body.get("topic", "")).removeprefix("notifications.role.")
+            code, answer = state.answers.get(role, (404, {"error": f"no live holder for role {role}; nothing was kept",
+                                                          "reason": "unclaimed"}))
+            data = json.dumps(answer).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    config = tmp_path / "envoy.json"
+    config.write_text(json.dumps({"envoy": {"url": f"http://127.0.0.1:{srv.server_port}"}}))
+    monkeypatch.setattr(sources, "ENVOY_CONFIG", config)
+    yield state
+    srv.shutdown()
+    srv.server_close()
+
+
+def driver(tmp_path, sent=None, *, dry_run=False, ack_minutes=60, panes=None, screen="") -> redrive.Driver:
     return redrive.Driver(redrive.Ledger.load(tmp_path / "redrive.json"), send=sent if sent is not None else Sent(),
                           ack_minutes=ack_minutes, dry_run=dry_run,
-                          locate=(panes or {}).get, tmux=lambda *a, **k: screen, role=(roles or {}).get)
+                          locate=(panes or {}).get, tmux=lambda *a, **k: screen)
+
+
+def architect(sid: str, key: str, machine: str | None = "legion-bet-daemon") -> dict:
+    """A Legion architect's session as Dispatch records it on its claim: its title, and the machine the sessions of
+    its deployment register from."""
+    origin = {"session_title": f"Legion architect · {key}"} | ({"machine": machine} if machine else {})
+    return {"kind": "session", "id": sid, "origin": origin}
 
 
 def answered(key: str = "BET-1", ask_id: str = "q1", hours: float = 60, author=None, live=(LIVE,), extra=(),
@@ -48,6 +117,14 @@ def answered(key: str = "BET-1", ask_id: str = "q1", hours: float = 60, author=N
                  author=author, answer={"selected": ["Approve"], "text": "Ship it"}), *extra]
     nodes = {ask_id: {"ask": {"id": ask_id, "author": author}, "replies": []}}
     return FakeDispatch([issue(key, status="backlog", events=events, **kw)], nodes=nodes, live=live)
+
+
+def legion_tree(author=None, live=(LEAD, CTRL), machine: str | None = "legion-bet-daemon") -> FakeDispatch:
+    """BET-10, a child with no claim of its own, under BET-9, a Legion root whose architect claims it. The architect's
+    pod is released: Dispatch does not list its session and no pane on this box runs it."""
+    api = answered("BET-10", author=author, parent="BET-9", live=live)
+    api.issues["BET-9"] = issue("BET-9", labels=["legion"], claim=architect(ARCH, "BET-9", machine))
+    return api
 
 
 def run(api, drive, scope=None, streams=None, now=NOW, owner=None) -> list[str]:
@@ -150,18 +227,16 @@ def test_a_reply_in_a_comment_thread_goes_to_the_session_he_answered_before_the_
     """Sami replied under a live session's comment; the stream's scoreboard names another live session. The one he
     answered takes it: the lead has not read the thread (LINUX-1500, where the lead sat on it 34 minutes)."""
     sent = Sent()
-    controller = "01a1ctrl-0000-0000-0000-000000000000"
-    events = [ev("comment.created", session(controller, "Legion controller · BET"), 3, id="c1", body="What I found"),
+    events = [ev("comment.created", session(LIVE, "PIPE: task pipeline"), 3, id="c1", body="What I found"),
               ev("comment.created", SAMI, 2, id="c2", reply_to="c1", thread_root_id="c1", body="What did we learn?")]
     api = FakeDispatch([issue("BET-1", status="backlog", events=events, parent="BET-59"),
-                        issue("BET-59", status="backlog", labels=["stream"])], live=(LEAD, controller))
+                        issue("BET-59", status="backlog", labels=["stream"])], live=(LEAD, LIVE))
     streams = {"BET-59": {"project": "BET", "lead": {"title": "ORCH", "session": LEAD}}}
     lines = run(api, driver(tmp_path, sent), streams=streams)
 
-    assert [s["to"] for s in sent] == [controller]
+    assert [s["to"] for s in sent] == [LIVE]
     assert "you wrote the comment he replied to" in sent[0]["message"]
-    assert drive_of(lines) == [
-        f" 1: Legion controller · BET ({controller}); sent; acknowledge by 2026-10-25T13:00:00Z"]
+    assert drive_of(lines) == [f" 1: PIPE: task pipeline ({LIVE}); sent; acknowledge by 2026-10-25T13:00:00Z"]
 
 
 def gate_comment(hours: float = 15) -> dict:
@@ -205,48 +280,215 @@ def test_an_issue_under_no_stream_falls_back_to_the_project_s_lead(tmp_path):
     assert "you lead BET's stream BET-59 and nothing nearer the issue can take this" in sent[0]["message"]
 
 
-def test_a_legion_row_whose_architect_is_not_running_goes_to_its_controller_and_to_no_other_lead(tmp_path):
-    """A Legion architect's claim outlives its process, so Envoy not listing it means not running, not gone. Its tree is
-    woken by that project's Legion controller, which also triages the board; another stream's lead cannot take it."""
+@pytest.mark.parametrize(("machine", "role"), [("legion-bet-daemon", ROLE),
+                                               ("legion-infra-daemon", "legion-infra-bet-9-architect")])
+def test_a_child_s_row_goes_to_its_tree_s_released_architect_by_its_role_and_to_no_coach_or_controller(
+        tmp_path, hub, machine, role):
+    """A child of a Legion tree carries no claim of its own; its tree's claim names its architect. A released architect
+    is not listed by Dispatch and runs in no pane here, and its Envoy role still reaches it: here the hub hands the
+    message to the Legion daemon of its stopped session. The role names the deployment the architect's session runs
+    in, which need not be the issue's project. The project's coach and its controller are live, and neither gets the
+    row."""
     sent = Sent()
-    controller = "01a1ctrl-0000-0000-0000-000000000000"
-    api = answered(author=session(DEAD, "Legion architect · BET-1"), live=(LIVE, LEAD, controller))
-    coach = {"BET-59": {"project": "BET", "lead": {"title": "SPEEDCOACH", "session": LEAD}}}
-    only_coach = run(api, driver(tmp_path, sent, panes={}), streams=coach)
-    assert sent == [], "a stream coach is not asked to run somebody's Legion tree"
-    assert f"Legion architect · BET-1 ({DEAD}) is not listening on Envoy" in found(only_coach, "NO-EXECUTOR")[0]
+    hub.answers[role] = (200, {"recipient": ARCH})
+    api = legion_tree(author=session(DEAD, "Legion implementer · BET-10"), machine=machine)
+    lines = run(api, driver(tmp_path, sent), streams=COACH_AND_CONTROLLER)
 
-    both = dict(coach, **{"BET-83": {"project": "BET", "lead": {"title": "Legion controller · BET",
-                                                                "session": controller}}})
-    lines = run(api, driver(tmp_path / "b", sent, panes={}), streams=both)
-    assert [s["to"] for s in sent] == [controller]
-    assert found(lines, "NO-EXECUTOR") == []
+    assert sent == [] and found(lines, "NO-EXECUTOR") == []
+    assert [(g["path"], g["topic"], g["source"]) for g in hub.got] == [
+        ("/v1/messages/publish", f"notifications.role.{role}", "agent")]
+    assert "https://dispatch.test/issues/BET-10/asks/q1" in hub.got[0]["message"]
+    rec = redrive.Ledger.load(tmp_path / "redrive.json").rows["BET-10|ask|q1"]
+    assert (rec["executor"], rec["role"], rec["attempts"][-1]["delivered"]) == (role, True, True)
 
 
-def test_a_legion_labelled_issue_takes_the_controller_even_when_a_session_opened_the_ask(tmp_path):
+@pytest.mark.parametrize(("answer", "outcome"), [
+    pytest.param((200, {"holder": ARCH, "holder_state": "live"}), "delivered", id="live holder"),
+    pytest.param((200, {"recipient": ARCH}), "delivered", id="handed to the stopped session's daemon"),
+    pytest.param((202, {"kept": True, "kept_reason": "holder_lapsed", "holder": ARCH, "holder_state": "gone",
+                        "kept_until": int((NOW + timedelta(minutes=50)).timestamp() * 1000)}), "kept", id="kept"),
+    pytest.param(None, "refused", id="the hub's 404 keeps nothing"),
+])
+def test_a_role_message_delivered_kept_or_refused_is_recorded_and_reported_as_such(tmp_path, hub, answer, outcome):
+    """The hub answers a role publish three ways. A kept message is not delivered yet, and a 404 is a refusal: the
+    hub kept nothing, so no line may say it was sent, on the run that sent it or on a later run inside its time."""
+    if answer is not None:
+        hub.answers[ROLE] = answer
+    lines = run(legion_tree(), driver(tmp_path))
+
+    attempt = redrive.Ledger.load(tmp_path / "redrive.json").rows["BET-10|ask|q1"]["attempts"][-1]
+    assert (attempt["delivered"], attempt.get("kept", False)) == (outcome == "delivered", outcome == "kept")
+    assert ("NOT DELIVERED" in drive_of(lines)[0]) == (outcome == "refused")
+
+    again = drive_of(run(legion_tree(), driver(tmp_path), now=NOW + timedelta(minutes=10)))[0]
+    assert len(hub.got) == 1, "inside its time the row is not driven again"
+    assert ("was sent" in again, "kept" in again, "NOT DELIVERED" in again) == (
+        outcome == "delivered", outcome == "kept", outcome == "refused")
+
+
+@pytest.mark.parametrize(("markers", "caller"), [
+    pytest.param({"DISPATCH_SESSION_ID": LIVE}, LIVE, id="an OMP session in a Legion pod has only the Dispatch marker"),
+    pytest.param({"OMP_SESSION_ID": ASKER, "DISPATCH_SESSION_ID": LIVE}, ASKER, id="the harness's own marker first"),
+    pytest.param({"CLAUDE_CODE_SESSION_ID": ASKER, "DISPATCH_SESSION_ID": LIVE}, ASKER,
+                 id="Claude Code's own id over a Dispatch marker its parent left"),
+    pytest.param({"DISPATCH_SESSION_ID": ""}, None, id="an empty marker names no session"),
+    pytest.param({}, None, id="a timer names no session"),
+])
+def test_the_caller_session_is_the_first_session_marker_that_is_set(monkeypatch, markers, caller):
+    for name, value in markers.items():
+        monkeypatch.setenv(name, value)
+    assert sources.caller_session() == caller
+
+
+def test_a_role_publish_is_an_agent_s_names_the_session_that_runs_it_and_raises_on_the_hub_s_refusal(hub, monkeypatch):
+    """The hub keeps a role message for the role's next holder only for a sender session, which hears if the copy
+    expires, so the publish names the session the re-drive runs in: here the Dispatch marker, all an OMP session in
+    a Legion pod has. It is never a person's or a daemon's."""
+    hub.answers[ROLE] = (202, {"kept": True, "kept_reason": "unclaimed", "kept_until": 1})
+    monkeypatch.setenv("DISPATCH_SESSION_ID", ASKER)
+    sources.envoy_role_publish(ROLE, "a reminder", idempotency_key="k1")
+    monkeypatch.delenv("DISPATCH_SESSION_ID")
+    with pytest.raises(sources.SourceError, match="HTTP 404"):
+        sources.envoy_role_publish("legion-bet-bet-8-architect", "a reminder", idempotency_key="k2")
+
+    first, second = hub.got
+    assert (first["path"], first["topic"], first["source"], first["source_session"], first["handoff"]) == (
+        "/v1/messages/publish", f"notifications.role.{ROLE}", "agent", ASKER, True)
+    assert second["source"] == "agent" and "source_session" not in second
+
+
+def comment_reply_to(actor: dict, live=(CTRL,), parent=None) -> FakeDispatch:
+    """BET-1 with Sami's reply under ACTOR's comment, and nothing else that could take it."""
+    events = [ev("comment.created", actor, 3, id="c1", body="What I found"),
+              ev("comment.created", SAMI, 2, id="c2", reply_to="c1", thread_root_id="c1", body="What did we learn?")]
+    return FakeDispatch([issue("BET-1", status="backlog", events=events, parent=parent)], live=live)
+
+
+def under_stream(key: str) -> FakeDispatch:
+    api = answered(parent=key, live=(CTRL,))
+    api.issues[key] = issue(key, status="backlog", labels=["stream"])
+    return api
+
+
+CONTROLLER = session(CTRL, "Legion controller · BET")
+
+
+@pytest.mark.parametrize(("api", "streams"), [
+    pytest.param(lambda: comment_reply_to(CONTROLLER), {}, id="the comment he replied to"),
+    pytest.param(lambda: answered(author=CONTROLLER, live=(CTRL,)), {}, id="the ask"),
+    pytest.param(lambda: answered(claim=CONTROLLER, live=(CTRL,)), {}, id="the claim"),
+    pytest.param(lambda: under_stream("OSSV-5"),
+                 {"OSSV-5": {"project": "OSSV", "lead": {"title": "Legion controller · OSSV", "session": CTRL}}},
+                 id="the scoreboard of the issue's stream"),
+    pytest.param(lambda: answered(live=(CTRL,)),
+                 {"BET-83": {"project": "BET", "lead": {"title": "Legion controller · BET", "session": CTRL}}},
+                 id="the project's one scoreboard"),
+    pytest.param(lambda: answered(author=session(CTRL, "ORCH: renamed"), live=(CTRL,)),
+                 {"OSSV-1": {"project": "OSSV", "lead": {"title": "Legion controller · OSSV", "session": CTRL}}},
+                 id="an asker another project's scoreboard names a controller"),
+])
+def test_a_live_legion_controller_is_never_an_executor_whichever_way_it_comes_in(tmp_path, api, streams):
+    """A controller drops every message another agent sends it, while the hub reports the message delivered. So a
+    controller, live and the only candidate, is passed over, and the row is a NO-EXECUTOR row that names it."""
     sent = Sent()
-    controller = "01a1ctrl-0000-0000-0000-000000000000"
-    api = answered(author=None, labels=["legion"], live=(LIVE, LEAD, controller))
-    streams = {"BET-59": {"project": "BET", "lead": {"title": "FRAC", "session": LEAD}},
-               "BET-83": {"project": "BET", "lead": {"title": "Legion controller · BET", "session": controller}}}
-    run(api, driver(tmp_path, sent), streams=streams)
-    assert [s["to"] for s in sent] == [controller]
+    lines = run(api(), driver(tmp_path, sent), streams=streams)
+
+    assert sent == []
+    why = found(lines, "NO-EXECUTOR")
+    assert len(why) == 1 and CTRL in why[0] and "Legion controller" in why[0]
 
 
-def test_a_legion_controller_is_its_role_s_live_holder_not_the_session_a_scoreboard_still_names(tmp_path):
-    """A scoreboard keeps the controller session it was written with; the role has moved on to a live holder since.
-    The holder is the controller (INFRA-1481, where the scoreboard's old session left the row with no executor)."""
+def test_one_reading_is_enough_to_name_a_legion_controller():
+    """The agent registry, a stream's scoreboard and the title an actor carried on Dispatch each name a controller
+    alone, whatever title another reading gives the same session."""
+    by_registry, by_board, by_claim, by_comment = (f"01a1c{i}00-0000-0000-0000-000000000000" for i in range(4))
+    data = {"live": {by_registry: "Legion controller · BET", LIVE: "PIPE: task pipeline"},
+            "streams": {"BET-83": {"lead": {"session": by_board, "title": "Legion controller · BET"}},
+                        "BET-59": {"lead": None}},
+            "meta": {"BET-1": {"claim": {"actor": session(by_claim, "Legion controller · BET")}},
+                     "BET-2": {"claim": None}}}
+    w = redrive.Wait("BET-1", "comment", "c1", "row", "1h", author=session(by_registry, "ORCH: renamed"),
+                     replied_to=session(by_comment, "Legion controller · OSSV"))
+    assert redrive.legion_controllers([w], data) == {by_registry, by_board, by_claim, by_comment}
+
+
+@pytest.mark.parametrize(("recorded_name", "streams"), [
+    pytest.param("Legion controller · BET", {}, id="the ledger names the controller"),
+    pytest.param("ORCH: a title from before", COACH_AND_CONTROLLER, id="this run's scoreboard names it"),
+])
+def test_a_drive_recorded_to_a_controller_is_not_waited_out(tmp_path, hub, recorded_name, streams):
+    """A ledger from before this rule holds drives to a controller that the hub reported delivered and the controller
+    dropped. Such a drive is not waited out: the row goes to its architect now, as drive 2. The drive to the architect
+    is then waited out like any other."""
+    led = redrive.Ledger(tmp_path / "redrive.json")
+    sent_at, due = "2026-10-25T11:40:00Z", "2026-10-25T12:40:00Z"
+    led.rows["BET-10|ask|q1"] = {
+        "issue": "BET-10", "kind": "ask", "node": "q1", "first_seen": sent_at, "id": "r1", "cleared_at": None,
+        "waited": "2d 11h", "due": due, "executor": CTRL, "executor_name": recorded_name,
+        "attempts": [{"at": sent_at, "executor": CTRL, "name": recorded_name, "due": due, "delivered": True}]}
+    led.save()
+    hub.answers[ROLE] = (200, {"holder": ARCH, "holder_state": "live"})
+    lines = run(legion_tree(), driver(tmp_path), streams=streams)
+
+    assert [g["idempotency_key"] for g in hub.got] == ["redrive:BET-10|ask|q1:2"]
+    assert found(lines, "PAST-ACK") == []
+    line = drive_of(lines)[0]
+    assert line.startswith(f" 2: Legion architect · BET-9 (role {ROLE}); ")
+    assert f"drive 1 went to {recorded_name} ({CTRL})" in line, "the drive line names the controller drive 1 went to"
+    assert redrive.Ledger.load(tmp_path / "redrive.json").rows["BET-10|ask|q1"]["executor"] == ROLE
+    run(legion_tree(), driver(tmp_path), streams=streams, now=NOW + timedelta(minutes=10))
+    assert len(hub.got) == 1, "a drive to the architect inside its time is not sent again"
+
+
+def test_legion_work_no_architect_claims_is_no_executor_and_goes_to_no_coach_or_controller(tmp_path, hub):
     sent = Sent()
-    old, holder = "01a1oldc-0000-0000-0000-000000000000", "01a1hold-0000-0000-0000-000000000000"
-    api = answered(author=session(DEAD, "Legion architect · BET-1"), labels=["legion"], live=(holder,))
-    streams = {"BET-83": {"project": "BET", "lead": {"title": "Legion controller · BET", "session": old}}}
-    roles = {"legion-bet-controller": {"role": "legion-bet-controller", "holder": holder,
-                                       "title": "Legion controller · BET"}}
-    lines = run(api, driver(tmp_path, sent, panes={}, roles=roles), streams=streams)
+    api = answered(labels=["legion"], live=(LIVE, LEAD, CTRL))
+    lines = run(api, driver(tmp_path, sent), streams=COACH_AND_CONTROLLER)
+    assert sent == [] and hub.got == []
+    assert len(found(lines, "NO-EXECUTOR")) == 1
 
-    assert found(lines, "NO-EXECUTOR") == []
-    assert [s["to"] for s in sent] == [holder]
-    assert "you hold the role legion-bet-controller" in sent[0]["message"]
+
+def test_legion_work_no_architect_claims_goes_to_no_lead_of_the_stream_above_it(tmp_path, hub):
+    """BET-1 hangs off the stream issue BET-59, whose lead is live. Legion work goes to no stream's lead, so with no
+    architect it is NO-EXECUTOR; the same row outside Legion goes to that lead, by the stream rule."""
+    def under_bet_59(labels: list[str]) -> FakeDispatch:
+        api = answered(parent="BET-59", labels=labels, live=(LEAD,))
+        api.issues["BET-59"] = issue("BET-59", status="backlog", labels=["stream"])
+        return api
+
+    streams = {"BET-59": {"project": "BET", "lead": {"title": "FRAC", "session": LEAD}}}
+    sent = Sent()
+    legion = run(under_bet_59(["legion"]), driver(tmp_path, sent), streams=streams)
+    assert sent == [] and hub.got == [] and len(found(legion, "NO-EXECUTOR")) == 1
+
+    run(under_bet_59([]), driver(tmp_path / "b", sent), streams=streams)
+    assert [s["to"] for s in sent] == [LEAD]
+    assert "you lead stream BET-59, which BET-1 belongs to" in sent[0]["message"]
+
+
+def test_an_architect_claim_that_names_no_deployment_gets_no_guessed_role(tmp_path, hub):
+    """The role names the architect's deployment, which the issue's project does not tell. With no machine on the
+    claim's session, no role is guessed: the architect's session takes the row only while it is alive."""
+    sent = Sent()
+    released = run(legion_tree(machine=None), driver(tmp_path, sent), streams=COACH_AND_CONTROLLER)
+    assert sent == [] and hub.got == []
+    why = found(released, "NO-EXECUTOR")
+    assert len(why) == 1 and ARCH in why[0]
+
+    run(legion_tree(machine=None, live=(ARCH,)), driver(tmp_path / "b", sent))
+    assert [s["to"] for s in sent] == [ARCH] and hub.got == []
+
+
+def test_a_live_session_that_opened_a_legion_row_s_ask_still_takes_it(tmp_path, hub):
+    sent = Sent()
+    run(legion_tree(author=session(LIVE, "Legion implementer · BET-10"), live=(LIVE,)), driver(tmp_path, sent))
+    assert [s["to"] for s in sent] == [LIVE] and hub.got == []
+
+
+def test_a_dry_run_names_the_architect_s_role_and_publishes_and_records_nothing(tmp_path, hub):
+    lines = run(legion_tree(), driver(tmp_path, dry_run=True))
+    assert hub.got == [] and not (tmp_path / "redrive.json").exists()
+    assert "would send" in drive_of(lines)[0] and ROLE in drive_of(lines)[0]
 
 
 def test_a_paused_session_keeps_its_row_and_the_registry_alone_never_decides(tmp_path):

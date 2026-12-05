@@ -56,11 +56,13 @@ requests of ORG that name each issue in triage or in_progress, plus the pull req
                           printed the same 12 INFRA rows;
   DISPATCH-PAST-ACK       a driven row with no reply in its thread after the time its executor was given. This is
                           the count to drive to zero, not the raw waiting count. The row is driven again;
-  DISPATCH-NO-EXECUTOR    a waiting row that no session can take: nobody opened it, nobody claims the issue and its
-                          stream names no live lead. A live claim holder that acted on the issue after Sami wrote
-                          takes the row whatever the lead roster says, since it has already taken the issue; a
-                          claim held by a dead session, or by an off-roster one that stayed silent, leaves the row
-                          here. It is listed for the chief to place by hand, never dropped;
+  DISPATCH-NO-EXECUTOR    a waiting row that no session can take: nobody opened it, nobody claims the issue, no
+                          Legion architect claims it or an issue above it, and its stream names no live lead (a
+                          stream's lead never takes Legion work). A live claim holder that acted on the issue after
+                          Sami wrote takes the row whatever the lead roster says, since it has already taken the
+                          issue; a claim held by a dead session, or by an off-roster one that stayed silent, leaves
+                          the row here. A Legion controller is never an executor, so a row that only a controller
+                          could take is here too. It is listed for the chief to place by hand, never dropped;
   DISPATCH-STATUS         an issue in triage while work runs on it (a live claim, an agent comment or message in the
                           last 24 hours, or an open pull request DELIVERING it; agent comments on a release-queue issue
                           in triage do not count): it should be in_progress; and one
@@ -85,12 +87,13 @@ that stream's lead session when the stream's scoreboard names one; else `no owne
 key it names, else the audit's own issue. `--owner PREFIX` prints only the findings whose owner session id starts with
 PREFIX (a lead runs it for itself); the summary then counts those.
 
-The re-drive is on by default: it sends over Envoy to agent sessions only, never to a person, and keeps its ledger
-at `$DASHBOARD_STATE_DIR/redrive.json` (`--redrive-state`). `--redrive-dry-run` names the executor and the time for
-each row and sends and records nothing; `--no-redrive` prints the rows only, and the summary then ends `re-drive
-off`, so a zero PAST-ACK count is never read as "nothing is past its time". `--ack-minutes` sets how long an
-executor has to reply. A session the agent registry does not list is looked up in this box's tmux panes and its
-pane is read for the pause screen before it is passed over: a paused lane keeps the row and gets the message.
+The re-drive is on by default: it sends over Envoy, as an agent, to agent sessions only, never to a person or a Legion
+controller. A Legion architect gets its rows through its Envoy role, which the hub answers for while the architect's
+pod is released. The ledger is `$DASHBOARD_STATE_DIR/redrive.json` (`--redrive-state`). `--redrive-dry-run` names the
+executor and the time for each row and sends and records nothing; `--no-redrive` prints the rows only, and the summary
+then ends `re-drive off`, so a zero PAST-ACK count is never read as "nothing is past its time". `--ack-minutes` sets
+how long an executor has to reply. A session the agent registry does not list is looked up in this box's tmux panes
+and its pane is read for the pause screen before it is passed over: a paused lane keeps the row and gets the message.
 Nothing here calls a session dead, and nothing restarts one.
 
 `--as-of TIME` judges the events, replies, resolutions and citations as they stood at TIME (later ones are dropped,
