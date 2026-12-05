@@ -15,7 +15,7 @@ from .paths import chief_state
 from .plan import refs_in
 from .plan_issues import plan_items, read_issues, wanted_keys
 from .prs import PrCache
-from .sources import Dispatch, SourceError
+from .sources import Dispatch, SourceError, sort_asks
 from .videos import VideoStore
 
 # Optional overrides kept by the chief of staff: each stream's priority rank and whether it is one of Sami's
@@ -31,6 +31,9 @@ PILOT_STATE = Path(os.environ.get("DASHBOARD_PILOT_STATE") or chief_state("strea
 # own issue: on 2026-11-04 a colleague's Lean eval issue appeared here as a stream with no lead, and he asked why.
 # The issue's assignee is the test, because a stream issue of his already carries it.
 OWNER = os.environ.get("DASHBOARD_STREAM_OWNER", "sami@theorem.dev")
+# The snapshot holds rows of Dispatch's /api/v2 (their member names). The server loads a saved snapshot only with
+# this stamp: one written before the move holds the earlier names, which the page no longer reads.
+DISPATCH_API = 2
 
 
 def _is_samis(issue: dict) -> bool:
@@ -39,15 +42,26 @@ def _is_samis(issue: dict) -> bool:
 
 
 class VersionCache:
-    """Scoreboard versions are immutable, so each (issue, version) is downloaded once."""
+    """Scoreboard versions are immutable, so each (artifact, version) is downloaded once. An artifact's versions list
+    changes only by a new version, which moves its row's (latest_version, version_count), so the list is held against
+    that mark and read again only when it moves."""
 
     def __init__(self) -> None:
         self._data: dict[tuple[str, int], object] = {}
+        self._versions: dict[str, tuple[tuple, list[dict]]] = {}
 
-    def get(self, api: Dispatch, key: str, number: int):
-        if (key, number) not in self._data:
-            self._data[(key, number)] = api.file_version(key, SCOREBOARD_SLUG, number)
-        return self._data[(key, number)]
+    def get(self, api: Dispatch, artifact_id: str, number: int):
+        if (artifact_id, number) not in self._data:
+            self._data[(artifact_id, number)] = api.file_version(artifact_id, number)
+        return self._data[(artifact_id, number)]
+
+    def versions(self, api: Dispatch, art: dict) -> list[dict]:
+        """The versions of the artifact row ART (`Dispatch.versions`), read again only when its mark moves."""
+        mark = (art.get("latest_version"), art.get("version_count"))
+        held = self._versions.get(art["id"])
+        if held is None or held[0] != mark:
+            held = self._versions[art["id"]] = (mark, api.versions(art["id"]))
+        return held[1]
 
 
 def _now() -> str:
@@ -79,7 +93,7 @@ def scoreboard(api: Dispatch, cache: VersionCache, key: str) -> dict:
     out = {"issue_title": issue.get("title"), "versions": [], "artifacts": issue.get("artifacts", [])}
     if art is None:
         return out
-    versions = sorted(art["versions"], key=lambda v: v["number"])
+    versions = sorted(cache.versions(api, art), key=lambda v: v["number"])
     keep = {v["number"] for v in {(v.get("created_at") or "")[:10]: v for v in versions}.values()}
     if versions:
         keep.add(versions[-1]["number"])
@@ -87,7 +101,7 @@ def scoreboard(api: Dispatch, cache: VersionCache, key: str) -> dict:
         row = {"number": v["number"], "created_at": v["created_at"]}
         if v["number"] in keep:
             try:
-                data = cache.get(api, key, v["number"])
+                data = cache.get(api, art["id"], v["number"])
                 if not isinstance(data, dict):
                     raise SourceError("the file is not a JSON object")
                 row["data"] = data
@@ -101,7 +115,7 @@ def collect(
     cache: VersionCache, api: Dispatch | None = None, videos: VideoStore | None = None, prs: PrCache | None = None
 ) -> dict:
     errors: list[str] = []
-    snap: dict = {"read_at": _now(), "errors": errors}
+    snap: dict = {"read_at": _now(), "errors": errors, "dispatch_api": DISPATCH_API}
     snap["registry"] = read_registry(errors)
     # Live agent sessions per tmux window, read from this machine's processes and tmux (sessions.py), first: it
     # needs no outside service, so a Dispatch outage still shows them.
@@ -180,7 +194,8 @@ def collect(
     # the stream issue itself (BET-250 under BET-83, INFRA-26 under INFRA-49), so matching only the ask's own key
     # left every stream reading "no decisions waiting on you" while the header counted them (2026-10-26).
     issues: dict[str, dict] = {}
-    todo = sorted({(a.get("owner") or {}).get("issue", {}).get("key") for a in asks} - {None})
+    resolved: dict[str, int | None] = {}  # each ask's issue's resolved priority, for the order of the asks
+    todo = sorted({a.get("issue_key") for a in asks} - {None})
     for _ in range(6):
         parents: set[str] = set()
         for key in todo:
@@ -193,13 +208,16 @@ def collect(
                 continue
             issues[key] = {"assignee": i.get("assignee"), "title": i.get("title"), "status": i.get("status"),
                            "parent": i.get("parent")}
+            resolved[key] = i.get("resolved_priority")
             if i.get("parent"):
                 parents.add(i["parent"])
         todo = sorted(parents - issues.keys())
         if not todo:
             break
     snap["projects"] = projects
-    snap["asks"] = asks
+    # The earlier API listed each project's open asks on its own, and the projects were read in turn: each project's
+    # asks stay together, in that project's order.
+    snap["asks"] = [a for p in projects for a in sort_asks([x for x in asks if x["project"] == p], resolved)]
     snap["ask_issues"] = issues
 
     try:

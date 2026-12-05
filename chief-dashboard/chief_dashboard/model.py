@@ -579,7 +579,7 @@ class OpenAsk:
     since: datetime | None
     issue_key: str | None
     ask_id: str | None = None
-    ref: str | None = None  # the ask's path on the Dispatch web app, e.g. /issues/BET-9/asks/<id>
+    ref: str | None = None  # the ask's path on the Dispatch web app, /issues/<issue key>/asks/<id>
 
 
 def ancestry(key: str | None, issues: dict, limit: int = 8) -> list[str]:
@@ -599,7 +599,7 @@ def asks_waiting_on_sami(snap: dict, streams: list[Stream]) -> list[OpenAsk]:
     for a in snap.get("asks") or []:
         if a.get("waiting_on") != "human":
             continue
-        key = ((a.get("owner") or {}).get("issue") or {}).get("key")
+        key = a.get("issue_key")
         info = issues.get(key) or {}
         if not (
             info.get("assignee") == SAMI
@@ -609,9 +609,8 @@ def asks_waiting_on_sami(snap: dict, streams: list[Stream]) -> list[OpenAsk]:
         head, context = split_question(a.get("question", ""))
         chain = ancestry(key, issues)
         stream = next((st for st in sorted(streams, key=lambda s: s.rank) if any(k in st.scope for k in chain)), None)
-        out.append(
-            OpenAsk(head, context, stream, parse_time(a.get("created_at")), key, a.get("id"), a.get("ref"))
-        )
+        ref = f"/issues/{key}/asks/{a['id']}" if key and a.get("id") else None  # v2's own `ref` is dispatch://
+        out.append(OpenAsk(head, context, stream, parse_time(a.get("created_at")), key, a.get("id"), ref))
     return out
 
 

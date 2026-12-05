@@ -1,21 +1,35 @@
 """dispatch-check on Dispatch responses: BET-3's recorded issue and events (tests/data/dispatch_check/bet-3.json, read
-from Dispatch 2026-10-25, document diffs trimmed) and small issues built in the same shape for each other check."""
+from Dispatch 2026-10-25, document diffs trimmed) and small issues built in the same shape for each other check.
+
+The fake answers the /api/v2 routes in production's v2 shapes (tests/data/dispatch_v2): each list as {items, total,
+limit, offset}, paged by limit and offset; an issue's artifacts with their newest version number and no versions; an
+ask item's replies under `thread`, with include=thread only. It refuses a call scripts/tests/dispatch_v2/routes.json
+does not serve. bet-3.json was read from the earlier API version: its events are equal on v2, and its ask is served as
+the v2 item (`v2_ask`) and its references' edges as the rows of the references list."""
 
 from __future__ import annotations
 
+import copy
 import json
+import sys
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from chief_dashboard import dispatch_check as dc
 from chief_dashboard.sources import Dispatch, SourceError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
+import dispatch_v2_routes  # noqa: E402 - found through the path above
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 LIVE = "01a1live-0000-0000-0000-000000000000"
 DEAD = "01a1dead-0000-0000-0000-000000000000"
 SAMI = {"kind": "user", "id": "sami@theorem.dev"}
 RECORDED = json.loads((Path(__file__).parent / "data" / "dispatch_check" / "bet-3.json").read_text())
+V2_DATA = Path(__file__).parent / "data" / "dispatch_v2"
 
 
 def iso(t: datetime) -> str:
@@ -42,11 +56,36 @@ def issue(key: str, status: str = "in_progress", claim: dict | None = None, even
             "assignee": assignee}
 
 
+def open_ask(aid: str, key: str, hours: float, question: str, waiting_on: str = "agent") -> dict:
+    """An open ask as GET /api/v2/asks lists it (tests/data/dispatch_v2/asks-infra.json), opened HOURS before NOW."""
+    return {"id": aid, "issue_key": key, "question": question, "state": "open", "created_at": ago(hours),
+            "waiting_on": waiting_on, "ref": f"dispatch://{key}/ask/{aid}", "issue": {"key": key}}
+
+
+def v2_ask(recorded: dict) -> dict:
+    """An ask as the earlier API answered it ({ask, replies, ...}), as the v2 ask item: the ask's members at the top
+    level and its replies under `thread`."""
+    return {**recorded["ask"], "thread": {"replies": recorded["replies"]}}
+
+
+def page(rows: list, q: dict, **extra) -> dict:
+    """One page of a v2 list, paged by limit and offset as production pages it."""
+    limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
+    return {**extra, "items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
+
+
+def artifact_row(a: dict) -> dict:
+    """An artifact as the v2 issue item lists it: its newest version's number, and no versions."""
+    numbers = [v["number"] for v in a.get("versions") or [{"number": 1}]]
+    return {**{k: v for k, v in a.items() if k != "versions"}, "latest_version": max(numbers),
+            "version_count": len(numbers)}
+
+
 class FakeDispatch(Dispatch):
-    """Serves the routes dispatch_check reads from in-memory issues; records every path it was asked for."""
+    """Serves the /api/v2 routes dispatch_check reads from in-memory issues; records every path it was asked for."""
 
     def __init__(self, issues: list[dict], asks=(), live=(LIVE,), texts=None, streams=(), fail=(), nodes=None,
-                 refs=None, boards=None) -> None:
+                 refs=None, boards=None, files=(), as_of: str | None = None) -> None:
         self.server = "https://dispatch.test"
         self.issues = {i["key"]: i for i in issues}
         self.asks = list(asks)
@@ -54,45 +93,62 @@ class FakeDispatch(Dispatch):
         self.texts = texts or {}
         self.streams = list(streams)
         self.fail = set(fail)
-        self.nodes = nodes or {}  # comment, ask and message reads by id: {"comment": {...}, "replies": [...]}
-        self.refs = refs or {}  # dispatch:// ref: the edges citing it
-        self.boards = boards or {}  # stream issue key: its latest scoreboard.json
+        self.nodes = nodes or {}  # comment, ask and message items by id, in their v2 shape
+        self.refs = refs or {}  # dispatch:// ref: the rows of its references list
+        self.boards = boards or {}  # stream issue key: its latest scoreboard.json, version 3
+        self.files = set(files)  # artifact ids that are files: their item has no markdown
+        self.as_of = as_of or iso(NOW)  # the open-ask list's `as_of`
         self.paths: list[str] = []
 
     def get(self, path: str):
         self.paths.append(path)
+        dispatch_v2_routes.check("GET", path)
         url = urllib.parse.urlparse(path)
         q = dict(urllib.parse.parse_qsl(url.query))
-        parts = url.path.removeprefix("/api/v1/").split("/")
+        parts = url.path.removeprefix("/api/v2/").split("/")
         if parts[0] in self.fail or q.get("project") in self.fail:
             raise SourceError(f"GET {path}: HTTP 500")
         if parts == ["projects"]:
-            return [{"key": k, "name": k} for k in ("BET", "INFRA", "OSSV")]
+            return page([{"key": k, "name": k} for k in ("BET", "INFRA", "OSSV")], q)
         if parts == ["agents"]:
-            return [{"session_id": s, "title": f"live {s[:8]}"} for s in self.live]
-        if parts == ["asks", "open"]:
-            return {"asks": [a for a in self.asks if a["owner"]["issue"]["key"].startswith(q["project"] + "-")]}
+            return page([{"session_id": s, "title": f"live {s[:8]}"} for s in self.live], q)
+        if parts == ["asks"]:
+            return page([a for a in self.asks if (a.get("issue_key") or "").startswith(q["project"] + "-")], q,
+                        as_of=self.as_of)
         if parts[0] == "artifacts":
-            return {"markdown": self.texts.get(parts[1], "")}
+            if len(parts) == 4:  # a scoreboard.json version: the file itself
+                if parts[3] != "3":
+                    raise SourceError(f"GET {path}: HTTP 404")
+                return self.boards[parts[1].removeprefix("sb-")]
+            if parts[1] in self.files:
+                return {"id": parts[1], "kind": "file"}
+            text = {"markdown": self.texts.get(parts[1], "")} if q.get("include") == "text" else {}
+            return {"id": parts[1], "kind": "doc", **text}
         if parts == ["references"]:
-            return {"node": {}, "edges": self.refs.get(q["to"], [])}
+            return page(self.refs.get(q["to"], []), q, node={"ref": q["to"]})
         if parts[0] in ("comments", "asks", "messages"):
-            return self.nodes.get(parts[1], {parts[0][:-1]: {}, "replies": []})
+            node = copy.deepcopy(self.nodes.get(parts[1], {"id": parts[1], "replies": []}))
+            if parts[0] == "asks":
+                thread = node.pop("thread", {"replies": []})
+                node.pop("replies", None)
+                if q.get("include") == "thread":
+                    node["thread"] = thread
+            return node
         if parts == ["issues"]:
             if q.get("label") == "stream":
-                return self.streams
-            return [{k: v for k, v in i.items() if k != "events"} for i in self.issues.values()
-                    if i["key"].startswith(q["project"] + "-")]
+                return page(self.streams, q)
+            return page([{k: v for k, v in i.items() if k not in ("events", "artifacts")} for i in self.issues.values()
+                         if i["key"].startswith(q["project"] + "-")], q)
         if parts[1] not in self.issues:
             raise SourceError(f"GET {path}: HTTP 404")
         i = self.issues[parts[1]]
-        if len(parts) == 3:
-            return [e for n, e in enumerate(i["events"], 1) if n > int(q["after"])][: int(q["limit"])]
-        if len(parts) == 6:  # a scoreboard.json version
-            return self.boards[parts[1]]
+        if len(parts) == 3:  # the events after `after`; the page's `total` counts those
+            return page([e for n, e in enumerate(i["events"], 1) if n > int(q["after"])], {"limit": q["limit"]})
         out = {k: v for k, v in i.items() if k != "events"}
+        out["artifacts"] = [artifact_row(a) for a in out["artifacts"]]
         if i["key"] in self.boards:
-            out["artifacts"] = [*out["artifacts"], {"slug": "scoreboard-json", "id": "sb", "versions": [{"number": 3}]}]
+            out["artifacts"].append({"id": f"sb-{i['key']}", "slug": "scoreboard-json", "name": "scoreboard.json",
+                                     "kind": "file", "latest_version": 3, "version_count": 3})
         return out
 
 
@@ -211,7 +267,7 @@ def test_waiting_on_us_keeps_the_recorded_bet3_answer_until_a_session_cites_the_
     ask_id = "cd767725-a0e3-4c07-b672-d56e99337e24"
     refs = {r: v["edges"] for r, v in RECORDED["references"].items()}
     parent = issue(rec["parent"], status="done")  # BET-3's parent, read for its stream
-    api = FakeDispatch([rec, parent], live=(), refs=refs, nodes={ask_id: RECORDED["ask"]})
+    api = FakeDispatch([rec, parent], live=(), refs=refs, nodes={ask_id: v2_ask(RECORDED["ask"])})
     for t in ("2026-10-25T00:30:00Z", "2026-10-25T00:34:00Z", "2026-10-25T02:46:00Z"):
         lines = found(check(api, dc.Scope("BET"), now=at(t)), "WAITING-ON-US")
         assert len(lines) == 1, t
@@ -219,7 +275,7 @@ def test_waiting_on_us_keeps_the_recorded_bet3_answer_until_a_session_cites_the_
         assert lines[0].endswith("no event from the session that asked, no reply in the ask's thread and no session "
                                  "citation since)")
     assert found(check(api, dc.Scope("BET"), now=at("2026-10-25T02:52:00Z")), "WAITING-ON-US") == []
-    assert f"/api/v1/asks/{ask_id}" in api.paths
+    assert f"/api/v2/asks/{ask_id}?include=thread" in api.paths
 
 
 def answered(hours: float, opener: str = DEAD) -> dict:
@@ -235,8 +291,8 @@ def test_waiting_on_us_an_answer_is_followed_only_by_its_asker_its_thread_or_a_c
                                 ev("ask.opened", other, 3, id="a2")], {}, {}, True),
         "asker acts": ([answered(5), ev("artifact.version", asker, 4)], {}, {}, False),
         "thread reply": ([answered(5), ev("comment.created", other, 4, id="x", ask_id="a1")], {}, {}, False),
-        "session reply read from the ask": ([answered(5)], {"a1": {"ask": {}, "replies": [
-            {"id": "r", "author": other, "created_at": ago(4)}]}}, {}, False),
+        "session reply read from the ask": ([answered(5)], {"a1": {"id": "a1", "thread": {"replies": [
+            {"id": "r", "author": other, "created_at": ago(4)}]}}}, {}, False),
         "cited by a document": ([answered(5)], {}, {"dispatch://BET-1/ask/a1": [
             {"direction": "in", "node": {"kind": "artifact", "id": "d", "ref": "dispatch://INFRA-2/spec"},
              "created_at": ago(4)}]}, False),
@@ -273,11 +329,11 @@ def test_waiting_on_us_a_comment_is_followed_by_a_session_citation_reply_or_reso
     cases = {
         "nothing": ({}, {}, True),
         # INFRA-107 comment 79972b4e was acted on through INFRA-26 ask 69f0af1d.
-        "cited by a session's ask": ({"q": {"ask": {"author": session()}, "replies": []}}, cite("ask", "q"), False),
-        "cited by sami's own comment": ({"k": {"comment": {"author": SAMI}, "replies": []}}, cite("comment", "k"),
+        "cited by a session's ask": ({"q": {"id": "q", "author": session()}}, cite("ask", "q"), False),
+        "cited by sami's own comment": ({"k": {"id": "k", "author": SAMI, "replies": []}}, cite("comment", "k"),
                                         True),
-        "resolved": ({"c1": {"comment": {"resolved_at": ago(10)}, "replies": []}}, {}, False),
-        "session reply": ({"c1": {"comment": {}, "replies": [{"author": session(), "created_at": ago(45)}]}}, {},
+        "resolved": ({"c1": {"id": "c1", "resolved_at": ago(10), "replies": []}}, {}, False),
+        "session reply": ({"c1": {"id": "c1", "replies": [{"author": session(), "created_at": ago(45)}]}}, {},
                           False),
     }
     for name, (nodes, refs, flagged) in cases.items():
@@ -315,10 +371,8 @@ def test_each_line_names_its_owner_and_owner_filters():
 
 
 def test_waiting_on_us_open_asks_and_comments():
-    ask = {"id": "q1", "waiting_on": "agent", "age_seconds": 7200, "question": "Which  gate?",
-           "ref": "/issues/BET-1/asks/q1", "owner": {"issue": {"key": "BET-1"}}}
-    theirs = {"id": "q2", "waiting_on": "human", "age_seconds": 60, "question": "Mine?",
-              "ref": "/issues/BET-1/asks/q2", "owner": {"issue": {"key": "BET-1"}}}
+    ask = open_ask("q1", "BET-1", 2, "Which  gate?")
+    theirs = open_ask("q2", "BET-1", 1 / 60, "Mine?", waiting_on="human")
     plan = [{"slug": "plan-md", "id": "p"}]
     api = FakeDispatch([issue("BET-1", claim=session(), artifacts=plan, events=[
         ev("comment.created", SAMI, 5, id="c1", body="Why  is this late?"),
@@ -335,6 +389,121 @@ def test_waiting_on_us_open_asks_and_comments():
         "(https://dispatch.test/issues/BET-1/comments/c1)",
         "BET-1 message: Status? (sami, 1h 0m ago; no agent comment, message or ask since)",
     ]
+
+
+def recorded_v2(name: str):
+    return json.loads((V2_DATA / name).read_text())
+
+
+def fixture_issues(rows: list[dict]) -> list[dict]:
+    """The issues of an ask fixture's issue ROWS, and their parents, which the fixtures do not hold: those are read for
+    the streams, not for the order."""
+    held = {i["key"] for i in rows}
+    issues = [{**issue(i["key"], status=i["status"], parent=i["parent"], assignee=i["assignee"]), "title": i["title"],
+               "priority": i["priority"], "resolved_priority": i["resolved_priority"]} for i in rows]
+    return issues + [issue(p, status="done") for p in sorted({i["parent"] for i in rows if i["parent"]} - held)]
+
+
+@pytest.mark.parametrize("name", ["asks-infra.json", "asks-ossv.json"])
+def test_open_asks_sort_as_v1_did(name):
+    """GET /api/v2/asks orders by the ask's own priority; the earlier API ordered by its issue's resolved priority
+    (unset last), then created_at, then id (plan decision 3). Each fixture holds a project's open asks in the v2 list's
+    order, their issues, and the id order the earlier API gave the same asks in the same minute. INFRA's own
+    priorities run from 0 to 3 and unset, so a sort that drops priority fails on it; OSSV's asks inherit theirs, so a
+    sort by the ask's own priority fails on it."""
+    recorded = recorded_v2(name)
+    project = recorded["items"][0]["issue_key"].rsplit("-", 1)[0]
+    api = FakeDispatch(fixture_issues(recorded["issues"]), asks=recorded["items"], as_of=recorded["as_of"])
+    data = dc.read(api, dc.Scope(project), no_prs, [project], {}, NOW)
+    assert [a["id"] for a in recorded["items"]] != recorded["v1_order"]  # the list's own order is not it
+    assert [a["id"] for a in data["asks"]] == recorded["v1_order"]
+
+
+def test_the_asks_of_each_project_stay_together():
+    """The earlier API listed each project's open asks on its own, and the run read its projects in turn: INFRA's asks
+    in their order, then OSSV's (an extra issue of OSSV adds its project). OSSV holds asks of resolved priority 1,
+    above INFRA's last ones (2, 3 and unset), so one sort over both projects puts an OSSV ask among INFRA's. The run
+    reads only the OSSV issue it covers, so OSSV's other asks sort as unset; the run prints none of them."""
+    infra, ossv = recorded_v2("asks-infra.json"), recorded_v2("asks-ossv.json")
+    rows = infra["issues"] + ossv["issues"]
+    api = FakeDispatch(fixture_issues(rows), asks=infra["items"] + ossv["items"], as_of=infra["as_of"])
+    data = dc.read(api, dc.Scope("INFRA", issues=[ossv["items"][0]["issue_key"]]), no_prs, ["INFRA", "OSSV"], {}, NOW)
+    ids = [a["id"] for a in data["asks"]]
+    assert ids[:len(infra["v1_order"])] == infra["v1_order"]
+    assert sorted(ids[len(infra["v1_order"]):]) == sorted(ossv["v1_order"])
+    assert ids != [a["id"] for a in dc.sort_asks(data["asks"], {i["key"]: i["resolved_priority"] for i in rows})]
+
+
+def test_the_wait_is_as_of_minus_created_at():
+    """The v2 open-ask row has no age_seconds: its page carries `as_of`, and the wait is as_of - created_at, which the
+    earlier age_seconds equalled on every INFRA row checked (2026-11-30). Neither the run's time nor the clock moves
+    it: here as_of is 3h 25m after the ask, the run's NOW 4h."""
+    ask = open_ask("q1", "BET-1", 4, "Which gate?")
+    api = FakeDispatch([issue("BET-1", status="backlog")], asks=[ask], as_of=iso(NOW - timedelta(minutes=35)))
+    assert found(check(api, dc.Scope("BET")), "WAITING-ON-US") == [
+        "BET-1 ask waiting on an agent for 3h 25m: Which gate? (https://dispatch.test/issues/BET-1/asks/q1)"]
+
+
+def test_the_ask_link_is_its_web_path():
+    """v2's `ref` is dispatch://KEY/ask/ID; the line links the ask's page on the web app, {server}/issues/KEY/asks/ID,
+    the path the earlier `ref` held (the first open ask of asks-infra.json, as if it waited on an agent)."""
+    recorded = recorded_v2("asks-infra.json")
+    row = {**recorded["items"][0], "waiting_on": "agent"}
+    key = row["issue_key"]
+    assert row["ref"] == f"dispatch://{key}/ask/{row['id']}"
+    api = FakeDispatch([issue(key, status="backlog")], asks=[row], as_of=recorded["as_of"])
+    (line,) = found(check(api, dc.Scope(key.rsplit("-", 1)[0])), "WAITING-ON-US")
+    assert line.startswith(f"{key} ask waiting on an agent for ")
+    assert line.endswith(f"(https://dispatch.test/issues/{key}/asks/{row['id']})") and "dispatch://" not in line
+
+
+def test_follow_ups_read_v2_comment_ask_and_message_items():
+    """The v2 items carry their members at the top level: an ask's author, and its replies only with include=thread,
+    under `thread.replies` (ask-thread.json); a comment's author, resolved_at and replies (comment.json); a message's
+    author (message.json). A citation counts when it comes from a document block (references.json) or from a
+    session's comment, message or ask; Sami's own comment does not."""
+    ask, comment, message = recorded_v2("ask-thread.json"), recorded_v2("comment.json"), recorded_v2("message.json")
+    blocks = recorded_v2("references.json")["items"]
+
+    def cite(kind: str, node: dict, at: str) -> dict:
+        ref = f"dispatch://{node['issue_key']}/{kind}/{node['id']}"
+        return {"kind": "mentions", "direction": "in", "node": {"kind": kind, "id": node["id"], "ref": ref},
+                "created_at": at, "source_seq": 1}
+
+    by_message = cite("message", message, "2026-10-26T05:30:00Z")  # a session's message
+    by_sami = cite("comment", comment, "2026-10-25T01:00:00Z")  # Sami's own comment
+    api = FakeDispatch([], nodes={n["id"]: n for n in (ask, comment, message)},
+                       refs={f"dispatch://{ask['issue_key']}/ask/{ask['id']}": [*blocks, by_message, by_sami]})
+    out, author = dc._follow_ups(api, "ask", ask["issue_key"], ask["id"])
+    assert author == ask["author"] and "replies" not in ask
+    assert out == [*((r["created_at"], f"session reply {r['id']}") for r in ask["thread"]["replies"]
+                     if r["author"]["kind"] == "session"),
+                   *((b["created_at"], f"cited by {b['node']['ref']}") for b in blocks),
+                   (by_message["created_at"], f"cited by {by_message['node']['ref']}")]
+    assert api.paths[:2] == [f"/api/v2/asks/{ask['id']}?include=thread",
+                             f"/api/v2/references?to=dispatch%3A%2F%2F{ask['issue_key']}%2Fask%2F{ask['id']}"
+                             "&limit=200&offset=0"]
+    assert {f"/api/v2/messages/{message['id']}", f"/api/v2/comments/{comment['id']}"} <= set(api.paths)
+    # A comment: its resolution and its replies are its own members.
+    resolved = {**comment, "resolved_at": "2026-10-25T02:00:00Z",
+                "replies": [{"id": "r1", "author": ask["author"], "created_at": "2026-10-25T01:30:00Z"}]}
+    out, author = dc._follow_ups(FakeDispatch([], nodes={comment["id"]: resolved}), "comment", comment["issue_key"],
+                                 comment["id"])
+    assert author == comment["author"]
+    assert out == [("2026-10-25T02:00:00Z", "resolved"), ("2026-10-25T01:30:00Z", "session reply r1")]
+
+
+def test_a_text_read_of_a_file_is_a_source_error():
+    """GET /api/v2/artifacts/{id}?include=text answers a file with no markdown, where the earlier text route refused it
+    (400 NOT_DOCUMENT): reading a file's text stays a SourceError, so the run says NOT READ instead of judging an empty
+    document. A document reads as its markdown (artifact-text.json, BET-3's spec)."""
+    doc = recorded_v2("artifact-text.json")
+    api = FakeDispatch([issue("BET-142", status="backlog", artifacts=[
+        {"slug": "audit-md", "id": doc["id"]}, {"slug": "audit-csv", "id": "f1"}])],
+        texts={doc["id"]: doc["markdown"]}, files={"f1"})
+    assert dc._audit_text(api, ("BET-142", "audit-md")) == doc["markdown"]
+    with pytest.raises(SourceError, match="artifact f1 is not a document"):
+        dc._audit_text(api, ("BET-142", "audit-csv"))
 
 
 def test_streams_lead_and_main_number_come_from_the_latest_scoreboard():
@@ -694,7 +863,7 @@ def test_all_streams_runs_each_stream_project_and_scopes_issue_and_audit(capsys)
     assert [ln.split(" | owner: ")[1] for ln in out if ln.startswith("DISPATCH-OVERDUE")] == [
         "no owner", f"live 01a1live ({LIVE})"]
     # Open asks are read for the extra issue's project too, only in the run that covers it.
-    assert "/api/v1/asks/open?project=INFRA" in api.paths
+    assert "/api/v2/asks?state=open&project=INFRA&limit=200&offset=0" in api.paths
 
 
 def test_a_failed_dispatch_read_fails_that_project_only(capsys):
@@ -703,7 +872,8 @@ def test_a_failed_dispatch_read_fails_that_project_only(capsys):
                         issue("OSSV-142", claim=session())], streams=streams, fail={"BET"})
     assert dc.main(["--all-streams", "--no-redrive"], api=api, github=no_prs) == 1
     out = capsys.readouterr().out.splitlines()
-    assert out[1].startswith("DISPATCH-SUMMARY BET: NOT READ (SourceError: GET /api/v1/issues?project=BET: HTTP 500")
+    assert out[1].startswith("DISPATCH-SUMMARY BET: NOT READ (SourceError: GET "
+                             "/api/v2/issues?project=BET&limit=250&offset=0: HTTP 500")
     assert out[-1].startswith("DISPATCH-SUMMARY OSSV: 1 open OSSV")
 
 

@@ -3,13 +3,23 @@ dispatch-check's rules), its priority and status, its owner, and a link to the o
 
 from __future__ import annotations
 
+import json
 import re
+import sys
+import urllib.parse
+from pathlib import Path
 
 from test_dashboard import NOW, board, h, snapshot
 
 from chief_dashboard import plan_issues as pi
 from chief_dashboard import prs, v2_model, v2_render
 from chief_dashboard.plan import Item, _items
+from chief_dashboard.sources import Dispatch, SourceError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
+import dispatch_v2_routes  # noqa: E402 - found through the path above
+
+V2_DATA = Path(__file__).parent / "data" / "dispatch_v2"
 
 WEB = "https://dispatch.example"
 PR = "theorem-labs/example-task-repo#1255"
@@ -79,23 +89,55 @@ def test_keys_a_pull_request_names_as_its_work_follow_dispatch_check():
     assert pi.wanted_keys(items, states, {"BET", "INFRA"}) == {"BET-12", "BET-40"}
 
 
-class FakeDispatch:
+class FakeDispatch(Dispatch):
+    """Serves GET /api/v2/issues/{key}?include=reach from issue items in their v2 shape."""
+
     def __init__(self, issues):
+        self.server = "https://dispatch.test"
         self.issues = issues
+        self.paths: list[str] = []
 
-    def issue(self, key):
-        from chief_dashboard.sources import SourceError
-
+    def get(self, path: str):
+        self.paths.append(path)
+        dispatch_v2_routes.check("GET", path)
+        url = urllib.parse.urlparse(path)
+        key = urllib.parse.unquote(url.path.removeprefix("/api/v2/issues/"))
         if key not in self.issues:
-            raise SourceError(f"GET /api/v1/issues/{key}: HTTP 404")
-        return {**self.issues[key], "artifacts": [{"slug": "spec"}], "events": []}
+            raise SourceError(f"GET {path}: HTTP 404")
+        item = {**self.issues[key], "artifacts": [{"id": "s", "slug": "spec", "latest_version": 1}]}
+        if "reach" not in dict(urllib.parse.parse_qsl(url.query)).get("include", ""):
+            item.pop("reach", None)
+        return item
+
+
+def item(key: str, holder: str | None = None, **over) -> dict:
+    """An issue item as GET /api/v2/issues/{key}?include=reach answers it: the route holder under `reach`."""
+    return {"key": key, "title": f"title of {key}", "status": "in_progress", "priority": 1, "assignee": None,
+            "claim": None, "external_links": [], "reach": {"route_status": "live", "route_holder": holder}, **over}
 
 
 def test_read_issues_keeps_only_the_shown_fields_and_records_an_unreadable_one():
-    got = pi.read_issues(FakeDispatch({"BET-1": issue("BET-1")}), {"BET-1", "BET-404"})
+    got = pi.read_issues(FakeDispatch({"BET-1": item("BET-1")}), {"BET-1", "BET-404"})
     assert set(got["BET-1"]) == {"key", "title", "status", "priority", "assignee", "claim", "route_holder",
                                  "external_links"}
     assert "404" in got["BET-404"]["error"]
+
+
+def test_the_route_holder_comes_from_reach():
+    """The v2 issue item carries no `route_holder`: it is `reach.route_holder`, read with include=reach (INFRA-49 had
+    one on 2026-11-30)."""
+    recorded = json.loads((V2_DATA / "issue-infra-49-reach.json").read_text())
+    assert "route_holder" not in recorded and recorded["reach"]["route_holder"]
+    api = FakeDispatch({"INFRA-49": recorded})
+    got = pi.read_issues(api, {"INFRA-49"})
+    assert api.paths == ["/api/v2/issues/INFRA-49?include=reach"]
+    assert got["INFRA-49"] == {"key": "INFRA-49", "title": recorded["title"], "status": recorded["status"],
+                               "priority": recorded["priority"], "assignee": recorded["assignee"], "claim": None,
+                               "route_holder": recorded["reach"]["route_holder"], "external_links": []}
+    # The owner the plan shows is that session, as the earlier `route_holder` named it.
+    owner, sid, running, url = pi.owner_of(got["INFRA-49"], {}, WEB)
+    assert (sid, running, url) == (recorded["reach"]["route_holder"], False,
+                                   f"{WEB}/agents/{recorded['reach']['route_holder']}/live")
 
 
 def test_front_page_plan_shows_each_items_issue_and_owner_link_and_marks_items_without_one():

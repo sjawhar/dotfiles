@@ -1,0 +1,83 @@
+{
+  "id": "542d4bd9-bf7a-47d1-a085-066b327b3e6b",
+  "issue_key": "BET-3",
+  "author": {
+    "kind": "session",
+    "id": "01a13bcd-3e9f-7770-b0f4-88fa364eb58e",
+    "origin": {
+      "host": "omp",
+      "machine": "sami-rocqperf",
+      "cwd": "/mnt/nvme/sami/scratch",
+      "session_title": "\ud83d\udeb0 PIPE: task pipeline"
+    },
+    "owner": "sami@theorem.dev"
+  },
+  "state": "answered",
+  "created_at": "2026-10-25T00:31:06.533767Z",
+  "ref": "dispatch://BET-3/ask/542d4bd9-bf7a-47d1-a085-066b327b3e6b",
+  "thread": {
+    "replies": [
+      {
+        "id": "f92c937a-d694-4e35-bc1b-eadd678e43ac",
+        "author": {
+          "kind": "user",
+          "id": "sami@theorem.dev"
+        },
+        "created_at": "2026-10-25T00:32:05.739906Z"
+      },
+      {
+        "id": "ff473ecd-f8aa-445e-86c0-a9bfb15dd627",
+        "author": {
+          "kind": "session",
+          "id": "01a13bcd-3e9f-7770-b0f4-88fa364eb58e",
+          "origin": {
+            "host": "omp",
+            "machine": "sami-rocqperf",
+            "cwd": "/home/sami/src/example-task-repo",
+            "session_title": "\ud83d\udeb0 PIPE: task pipeline"
+          },
+          "owner": "sami@theorem.dev"
+        },
+        "created_at": "2026-10-25T00:33:35.334214Z"
+      },
+      {
+        "id": "e8841bc9-d187-4ab9-b6a7-5f4cae56b2b0",
+        "author": {
+          "kind": "user",
+          "id": "sami@theorem.dev"
+        },
+        "created_at": "2026-10-25T03:32:07.725019Z"
+      },
+      {
+        "id": "6bdb06df-db93-4b09-8463-859bf3824209",
+        "author": {
+          "kind": "session",
+          "id": "01a13bcd-3e9f-7770-b0f4-88fa364eb58e",
+          "origin": {
+            "host": "omp",
+            "machine": "sami-rocqperf",
+            "cwd": "/home/sami/src/example-task-repo",
+            "session_title": "\ud83d\udeb0 PIPE: task pipeline"
+          },
+          "owner": "sami@theorem.dev"
+        },
+        "created_at": "2026-10-25T03:33:43.658254Z"
+      },
+      {
+        "id": "69a31fb9-7670-4191-8f6f-dcd7e44b317f",
+        "author": {
+          "kind": "session",
+          "id": "01a13bcd-3e9f-7770-b0f4-88fa364eb58e",
+          "origin": {
+            "host": "omp",
+            "machine": "sami-rocqperf",
+            "cwd": "/home/sami/src/example-task-repo",
+            "session_title": "\ud83d\udeb0 PIPE: task pipeline"
+          },
+          "owner": "sami@theorem.dev"
+        },
+        "created_at": "2026-10-25T06:31:06.004503Z"
+      }
+    ]
+  }
+}

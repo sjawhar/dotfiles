@@ -1,0 +1,63 @@
+{
+  "projects": {
+    "items": [
+      {
+        "key": "AENGENVS",
+        "name": "Aengus's RL environments: OSS-Fuzz proof redaction pipeline"
+      },
+      {
+        "key": "AHXV6",
+        "name": "Agent-Harness-Deployable-xv6"
+      }
+    ],
+    "total": 25,
+    "limit": 2,
+    "offset": 0
+  },
+  "agents": {
+    "items": [
+      {
+        "session_id": "01a220d7-7e15-7561-b708-2cfe79bb2c60",
+        "title": "\ud83c\udf19 NIGHT: Delegate dashboard building, nudge idle GPT agents",
+        "last_activity": "2026-11-30T13:23:39.403962Z"
+      },
+      {
+        "session_id": "01a20459-ea26-767f-9108-d9a62936d7c0",
+        "title": "Legion architect \u00b7 OSSV-890",
+        "last_activity": "2026-11-30T09:36:10.141513Z"
+      }
+    ],
+    "total": 1907,
+    "limit": 2,
+    "offset": 0
+  },
+  "issues": {
+    "items": [
+      {
+        "key": "BET-1066",
+        "title": "bet-eval-pool imgbuild cannot upload its build context from sami-devbox: the in-cluster relay does not answer",
+        "status": "triage",
+        "resolved_priority": 0,
+        "labels": [],
+        "parent": "BET-564",
+        "assignee": "sami@theorem.dev",
+        "claim": null,
+        "updated_at": "2026-11-14T05:58:13.983793Z"
+      },
+      {
+        "key": "BET-855",
+        "title": "machcsl-r8 route: the machcsl server and the r8 image send grades to lean-units-grade",
+        "status": "triage",
+        "resolved_priority": 1,
+        "labels": [],
+        "parent": "BET-614",
+        "assignee": "sami@theorem.dev",
+        "claim": null,
+        "updated_at": "2026-11-29T03:41:20.396959Z"
+      }
+    ],
+    "total": 1910,
+    "limit": 2,
+    "offset": 0
+  }
+}

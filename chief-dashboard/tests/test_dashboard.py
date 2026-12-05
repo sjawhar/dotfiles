@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import copy
+import io
+import json
+import sys
+import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_dispatch_check import page
 
 from chief_dashboard import model, render
+from chief_dashboard.prs import PrCache
+from chief_dashboard.sources import Dispatch, SourceError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
+import dispatch_v2_routes  # noqa: E402 - found through the path above
+
+V2_DATA = Path(__file__).parent / "data" / "dispatch_v2"
 
 NOW = datetime(2026, 10, 24, 12, 0, tzinfo=UTC)
 
@@ -85,6 +97,7 @@ def snapshot(boards: list[dict] | None = None, asks: list[dict] | None = None) -
     return {
         "read_at": iso(NOW),
         "errors": [],
+        "dispatch_api": 2,
         "dispatch_web": "https://dispatch.example",
         "stream_issues": [
             {"key": "BET-83", "title": "Task making stream: time and cost", "project": "BET", "claim": None},
@@ -110,16 +123,18 @@ def snapshot(boards: list[dict] | None = None, asks: list[dict] | None = None) -
     }
 
 
-def ask(aid: str, key: str, project: str, hours: float, question: str, waiting_on="human", urgency="med") -> dict:
+def ask(aid: str, key: str, project: str, hours: float, question: str, waiting_on="human") -> dict:
+    """An open ask as GET /api/v2/asks lists it (tests/data/dispatch_v2/asks-infra.json), with the project the collector
+    adds."""
     return {
         "id": aid,
-        "ref": f"/issues/{key}/asks/{aid}",
+        "issue_key": key,
+        "ref": f"dispatch://{key}/ask/{aid}",
         "question": question,
-        "kind": "question",
-        "urgency": urgency,
+        "state": "open",
         "created_at": h(hours),
-        "owner": {"issue": {"key": key}},
         "waiting_on": waiting_on,
+        "issue": {"key": key},
         "project": project,
     }
 
@@ -431,18 +446,38 @@ def test_titles_from_script_front_matter_or_file_name():
     assert videos.title_from_name("explainer", "Task making") == "Task making explainer"
 
 
-class FakeDispatch:
-    def __init__(self, files: dict[str, bytes]):
-        self.files, self.opened = files, []
+class FakeDispatch(Dispatch):
+    """Serves what an explainer reads, as /api/v2 answers it: an artifact's versions list (newest first with
+    sort=-number), a version's bytes, and a document's text by its slug."""
+
+    def __init__(self, files: dict[str, bytes], versions: dict[str, list[dict]], texts=None):
+        self.server = "https://dispatch.example"
+        self.files, self.version_rows, self.texts = files, versions, texts or {}
+        self.opened: list[str] = []
+        self.paths: list[str] = []
 
     def open(self, path, timeout=600):
-        import io
-
+        dispatch_v2_routes.check("GET", path)
         self.opened.append(path)
         return io.BytesIO(self.files[path])
 
     def get(self, path):
-        return {"markdown": self.files[path].decode()}
+        dispatch_v2_routes.check("GET", path)
+        self.paths.append(path)
+        url = urllib.parse.urlparse(path)
+        q = dict(urllib.parse.parse_qsl(url.query))
+        parts = url.path.removeprefix("/api/v2/").split("/")
+        if parts[0] == "artifacts":  # artifacts/{id}/versions
+            rows = self.version_rows[parts[1]][::-1 if q.get("sort") == "-number" else 1]
+        else:  # issues/{key}/artifacts?slug=&include=text
+            md = self.texts.get((parts[1], q["slug"]))
+            rows = [] if md is None else [{"slug": q["slug"], "kind": "doc", "markdown": md}]
+        return page(rows, q)
+
+
+def artifact(aid: str, slug: str, name: str, kind: str, versions: int) -> dict:
+    """An artifact as the v2 issue item lists it: its newest version number, no versions."""
+    return {"id": aid, "slug": slug, "name": name, "kind": kind, "latest_version": versions, "version_count": versions}
 
 
 def test_videos_are_downloaded_once_with_title_length_and_served_by_sha(tmp_path):
@@ -452,19 +487,16 @@ def test_videos_are_downloaded_once_with_title_length_and_served_by_sha(tmp_path
 
     data = THROWAWAY.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
-    base = "/api/v1/issues/BET-83/artifacts"
-    api = FakeDispatch({
-        f"{base}/explainer-mp4/versions/2": data,
-        f"{base}/explainer-aengus-workflow-mp4/versions/1": data,
-        f"{base}/explainer-script-md/text": b"---\ntitle: Task making in four minutes\n---\n",
-    })
+    api = FakeDispatch(
+        files={"/api/v2/artifacts/mp4/versions/2": data, "/api/v2/artifacts/aengus-mp4/versions/1": data},
+        versions={"mp4": [{"number": 1, "created_at": h(5)}, {"number": 2, "created_at": h(1), "sha256": sha}],
+                  "aengus-mp4": [{"number": 1, "created_at": h(2)}]},
+        texts={("BET-83", "explainer-script-md"): "---\ntitle: Task making in four minutes\n---\n"})
     arts = [
-        {"slug": "explainer-mp4", "name": "explainer.mp4", "kind": "file",
-         "versions": [{"number": 1, "created_at": h(5)}, {"number": 2, "created_at": h(1), "sha256": sha}]},
-        {"slug": "explainer-aengus-workflow-mp4", "name": "explainer-aengus-workflow.mp4", "kind": "file",
-         "versions": [{"number": 1, "created_at": h(2)}]},
-        {"slug": "explainer-script-md", "name": "explainer-script.md", "kind": "doc", "versions": [{"number": 1}]},
-        {"slug": "scoreboard-json", "name": "scoreboard.json", "kind": "file", "versions": [{"number": 1}]},
+        artifact("mp4", "explainer-mp4", "explainer.mp4", "file", 2),
+        artifact("aengus-mp4", "explainer-aengus-workflow-mp4", "explainer-aengus-workflow.mp4", "file", 1),
+        artifact("script", "explainer-script-md", "explainer-script.md", "doc", 1),
+        artifact("sb", "scoreboard-json", "scoreboard.json", "file", 1),
     ]
     store = videos.VideoStore(tmp_path)
     errors: list[str] = []
@@ -478,6 +510,182 @@ def test_videos_are_downloaded_once_with_title_length_and_served_by_sha(tmp_path
     store.explainers(api, "BET-83", arts, errors)
     assert len([p for p in api.opened if p.endswith("versions/2")]) == 1  # a known sha is not downloaded again
     assert store.path("../../etc/passwd") is None
+
+
+def test_explainers_read_sha256_from_the_versions_list(tmp_path):
+    """The v2 issue item lists an artifact with no versions: its newest version, with its upload time, size and
+    sha256, is GET /api/v2/artifacts/{id}/versions?sort=-number&limit=1 (tests/data/dispatch_v2/
+    versions-bet-83-explainer.json, BET-83's explainer.mp4). A video stored under that sha256 is not downloaded again;
+    bytes that are not that version's are refused."""
+    from chief_dashboard import videos
+
+    recorded = json.loads((V2_DATA / "versions-bet-83-explainer.json").read_text())["items"]
+    newest = max(recorded, key=lambda v: v["number"])
+    art = artifact("e1", "explainer-mp4", "explainer.mp4", "file", newest["number"])
+    store = videos.VideoStore(tmp_path / "held")
+    (store.root / f"{newest['sha256']}.mp4").write_bytes(THROWAWAY.read_bytes())
+    api = FakeDispatch(files={}, versions={"e1": recorded})
+    errors: list[str] = []
+    rows = store.explainers(api, "BET-83", [art], errors)
+    assert errors == []
+    assert rows == [{"stem": "explainer", "name": "explainer.mp4", "uploaded": newest["created_at"],
+                     "size": newest["size"], "sha": newest["sha256"], "seconds": pytest.approx(2.5, abs=0.1)}]
+    assert api.paths == ["/api/v2/artifacts/e1/versions?sort=-number&limit=1"] and api.opened == []
+    fresh = videos.VideoStore(tmp_path / "fresh")
+    api = FakeDispatch(files={f"/api/v2/artifacts/e1/versions/{newest['number']}": b"another video"},
+                       versions={"e1": recorded})
+    rows = fresh.explainers(api, "BET-83", [art], errors)
+    assert "is not the recorded" in rows[0]["error"] and fresh.path(newest["sha256"]) is None
+
+
+def test_an_explainers_newest_version_is_read_again_only_when_its_latest_version_moves(tmp_path):
+    """The store holds each explainer's newest version row against its artifact row's latest_version: a second read of
+    the issue's explainers with the same row reads no versions list, and a read after a new version reads it again."""
+    import hashlib
+
+    from chief_dashboard import videos
+
+    data = THROWAWAY.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    rows = [{"number": 1, "created_at": h(5), "size": len(data), "sha256": sha}]
+    api = FakeDispatch(files={"/api/v2/artifacts/mp4/versions/1": data}, versions={"mp4": rows})
+    store = videos.VideoStore(tmp_path)
+    art = artifact("mp4", "explainer-mp4", "explainer.mp4", "file", 1)
+    newest = "/api/v2/artifacts/mp4/versions?sort=-number&limit=1"
+    errors: list[str] = []
+    first = store.explainers(api, "BET-83", [art], errors)
+    again = store.explainers(api, "BET-83", [art], errors)
+    assert api.paths == [newest] and again == first and first[0]["uploaded"] == h(5)
+    rows.append({"number": 2, "created_at": h(1), "size": len(data), "sha256": sha})
+    moved = store.explainers(api, "BET-83", [{**art, "latest_version": 2, "version_count": 2}], errors)
+    assert api.paths == [newest, newest] and moved[0]["uploaded"] == h(1)
+    assert errors == []
+
+
+class NoGitHub(PrCache):
+    def get(self, refs, errors):
+        return {"read_at": None, "states": {}}
+
+
+class AskDispatch(Dispatch):
+    """Serves what `collect.collect` reads for one project's open asks and their issues, as GET /api/v2 answers them
+    (tests/data/dispatch_v2/asks-<project>.json): no stream issue and no live session."""
+
+    def __init__(self, recorded: dict, project: str):
+        self.server = "https://dispatch.example"
+        self.recorded, self.project = recorded, project
+        self.issues = {i["key"]: i for i in recorded["issues"]}
+
+    def project_rows(self) -> list[dict]:
+        return [{"key": self.project, "name": self.project}]
+
+    def asks_of(self, project: str) -> dict:
+        """The open asks of PROJECT, as their fixture holds them: `items` and `as_of`."""
+        return self.recorded
+
+    def get(self, path):
+        dispatch_v2_routes.check("GET", path)
+        url = urllib.parse.urlparse(path)
+        q = dict(urllib.parse.parse_qsl(url.query))
+        parts = url.path.removeprefix("/api/v2/").split("/")
+        extra = {}
+        if parts == ["projects"]:
+            rows = self.project_rows()
+        elif parts == ["asks"]:
+            asks = self.asks_of(q["project"])
+            rows, extra = asks["items"], {"as_of": asks["as_of"]}
+        elif parts in (["issues"], ["agents"]):
+            rows = []
+        elif parts[1] in self.issues:
+            return {**self.issues[parts[1]], "artifacts": []}
+        else:  # a parent of an ask's issue: the fixture holds only the asks' own issues
+            raise SourceError(f"GET {path}: HTTP 404")
+        return page(rows, q, **extra)
+
+
+def collect_with(api: Dispatch, tmp_path: Path, monkeypatch) -> dict:
+    """`collect.collect` against API, with no stream overrides, no session of this machine and no GitHub."""
+    from chief_dashboard import collect, sessions, videos
+
+    monkeypatch.setattr(collect, "REGISTRY", tmp_path / "streams.json")
+    monkeypatch.setattr(collect, "PILOT_STATE", tmp_path)
+    monkeypatch.setattr(sessions, "read", lambda errors: None)
+    monkeypatch.setattr(sessions, "read_envoy", lambda errors: None)
+    return collect.collect(collect.VersionCache(), api=api, videos=videos.VideoStore(tmp_path / "videos"),
+                           prs=NoGitHub())
+
+
+def test_the_page_lists_asks_in_v1_order(tmp_path, monkeypatch):
+    """GET /api/v2/asks orders asks by their own priority, the earlier API by their issue's (plan decision 3): the page
+    keeps the earlier order, by the resolved priority of the ask's issue (unset last), then created_at, then id.
+    asks-infra.json holds INFRA's open asks, whose own priorities run from 0 to 3 and unset, their issues, and the id
+    order the earlier API gave the same asks, read in the same minute."""
+    recorded = json.loads((V2_DATA / "asks-infra.json").read_text())
+    snap = collect_with(AskDispatch(recorded, "INFRA"), tmp_path, monkeypatch)
+    # Only the parents of the asks' issues, which the fixture does not hold, could not be read.
+    held = {i["key"] for i in recorded["issues"]}
+    assert snap["errors"] and all(e.split()[1] not in held for e in snap["errors"])
+    assert set(snap["ask_issues"]) == held
+    assert [a["id"] for a in snap["asks"]] == recorded["v1_order"]
+    shown = [a.ask_id for a in model.asks_waiting_on_sami(snap, model.build_streams(snap, NOW))]
+    assert len(shown) > 1 and shown == [i for i in recorded["v1_order"] if i in set(shown)]
+
+
+class ProjectsAskDispatch(AskDispatch):
+    """AskDispatch for the open asks of several projects, each from its own fixture: the projects list names them in
+    turn, and the asks list answers the project the call names."""
+
+    def __init__(self, recorded: dict[str, dict]):
+        super().__init__({"issues": [i for r in recorded.values() for i in r["issues"]]}, "")
+        self.by_project = recorded
+
+    def project_rows(self) -> list[dict]:
+        return [{"key": p, "name": p} for p in self.by_project]
+
+    def asks_of(self, project: str) -> dict:
+        return self.by_project[project]
+
+
+def test_the_page_keeps_the_asks_of_each_project_together(tmp_path, monkeypatch):
+    """The earlier API listed each project's open asks on its own, and the page read the projects in turn: INFRA's
+    asks in their order, then OSSV's. OSSV holds asks of resolved priority 1, above INFRA's last ones (2, 3 and
+    unset), so one sort over both projects puts an OSSV ask among INFRA's."""
+    from chief_dashboard import collect
+
+    recorded = {p: json.loads((V2_DATA / f"asks-{p.lower()}.json").read_text()) for p in ("INFRA", "OSSV")}
+    snap = collect_with(ProjectsAskDispatch(recorded), tmp_path, monkeypatch)
+    ids = [a["id"] for a in snap["asks"]]
+    assert ids == recorded["INFRA"]["v1_order"] + recorded["OSSV"]["v1_order"]
+    resolved = {i["key"]: i["resolved_priority"] for r in recorded.values() for i in r["issues"]}
+    assert ids != [a["id"] for a in collect.sort_asks(snap["asks"], resolved)]
+
+
+def test_an_open_ask_keeps_its_web_path():
+    """A v2 open-ask row's `ref` is dispatch://KEY/ask/ID; the page keeps the ask's web path, /issues/KEY/asks/ID, as
+    the earlier `ref` was (tests/data/dispatch_v2/asks-infra.json)."""
+    row = json.loads((V2_DATA / "asks-infra.json").read_text())["items"][0]
+    assert row["ref"].startswith("dispatch://") and row["waiting_on"] == "human"
+    snap = snapshot(asks=[{**row, "project": "INFRA"}])
+    snap["ask_issues"][row["issue_key"]] = {"assignee": "sami@theorem.dev", "title": "its issue"}
+    (shown,) = model.asks_waiting_on_sami(snap, model.build_streams(snap, NOW))
+    assert (shown.issue_key, shown.ask_id, shown.ref) == (row["issue_key"], row["id"],
+                                                          f"/issues/{row['issue_key']}/asks/{row['id']}")
+
+
+def test_a_snapshot_without_the_v2_stamp_is_not_loaded(tmp_path, monkeypatch):
+    """A snapshot saved before the move holds ask rows of the earlier API; read with v2 names it would show no decision
+    for Sami until the first refresh ends, so the server loads only a snapshot stamped `dispatch_api: 2`."""
+    from chief_dashboard import server
+
+    monkeypatch.setattr(server, "STATE_DIR", tmp_path)
+    snap = snapshot(asks=[ask("a1", "BET-5", "BET", 2, "Should we ship it?")])
+    server.save_snapshot(snap)
+    loaded = server.load_snapshot()
+    assert loaded is not None and (loaded["dispatch_api"], loaded["read_at"]) == (2, snap["read_at"])
+    server.save_snapshot({k: v for k, v in snap.items() if k != "dispatch_api"})
+    assert server.load_snapshot() is None
+    server.save_snapshot({**snap, "dispatch_api": 1})
+    assert server.load_snapshot() is None
 
 
 def test_each_stream_section_offers_only_its_own_videos_newest_first_each_once():

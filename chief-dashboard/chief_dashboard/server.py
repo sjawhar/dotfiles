@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from . import model, render, rounds, standup, v2_model, v2_render, v3_render, videos
-from .collect import VersionCache, collect
+from .collect import DISPATCH_API, VersionCache, collect
 from .paths import chief_state
 from .prs import PrCache
 from .sources import Dispatch, envoy_send
@@ -98,11 +98,16 @@ def snapshot_path() -> Path:
 
 
 def load_snapshot() -> dict | None:
+    """The last saved snapshot, or None when there is none or it holds rows of an earlier Dispatch API (no
+    `dispatch_api` stamp of this version): read with this code's member names, such a snapshot would show no
+    decision for Sami until the first refresh ends."""
     try:
         snap = json.loads(snapshot_path().read_text())
     except (OSError, ValueError):
         return None
-    return snap if isinstance(snap, dict) and snap.get("read_at") else None
+    if not isinstance(snap, dict) or snap.get("dispatch_api") != DISPATCH_API:
+        return None
+    return snap if snap.get("read_at") else None
 
 
 def save_snapshot(snap: dict) -> None:
