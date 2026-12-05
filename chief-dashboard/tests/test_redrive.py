@@ -345,6 +345,24 @@ def test_a_child_with_its_own_architect_goes_to_that_architect_s_role_not_the_ro
     assert (row["executor"], row["role"], row["attempts"][-1]["delivered"]) == (CHILD_ROLE, True, True)
 
 
+def test_a_grandchild_with_no_architect_goes_to_the_nearest_architect_above_it_not_the_root_s(tmp_path, hub):
+    """The walk up the tree stops at the first issue that has an architect. BET-11 has none of its own, so its row goes
+    to BET-10's architect, which Dispatch records among BET-10's role holders, and not to the architect that claims the
+    root BET-9. The role still takes its deployment from the root's claim, since a child carries no claim."""
+    sent = Sent()
+    hub.answers[CHILD_ROLE] = (200, {"recipient": CHILD_ARCH})
+    hub.answers[ROLE] = (200, {"holder": ARCH, "holder_state": "live"})
+    api = answered("BET-11", author=session(DEAD, "Legion implementer · BET-11"), parent="BET-10", live=(LEAD, CTRL))
+    api.issues["BET-10"] = issue("BET-10", status="backlog", parent="BET-9")
+    api.issues["BET-10"]["role_holders"] = [{"role": "architect", "session": CHILD_ARCH}]
+    api.issues["BET-9"] = issue("BET-9", labels=["legion"], claim=architect(ARCH, "BET-9"))
+    lines = run(api, driver(tmp_path, sent), streams=COACH_AND_CONTROLLER)
+
+    assert sent == [] and found(lines, "NO-EXECUTOR") == []
+    assert [g["topic"] for g in hub.got] == [f"notifications.role.{CHILD_ROLE}"]
+    assert f"the Legion architect of BET-10 (role {CHILD_ROLE}), and BET-11 is in its tree" in hub.got[0]["message"]
+
+
 @pytest.mark.parametrize(("answer", "outcome"), [
     pytest.param((200, {"holder": ARCH, "holder_state": "live"}), "delivered", id="live holder"),
     pytest.param((200, {"recipient": ARCH}), "delivered", id="handed to the stopped session's daemon"),

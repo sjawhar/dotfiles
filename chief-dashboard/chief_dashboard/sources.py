@@ -131,9 +131,9 @@ def envoy_role_publish(role: str, message: str, idempotency_key: str, timeout: f
     - 200 with `holder` when the role's live holder took the message, or with `recipient` when no session holds it
       live and the hub handed the message to the Legion daemon of the role's stopped session, which wakes it;
     - 202 with `kept` true when it keeps the message for the role's next live holder until `kept_until` (ms), and
-      raises a wake for the role. It keeps a message only for a sender with a session, which hears if the copy
-      expires;
-    - 404, which raises SourceError here, when it kept nothing: no live holder, no hand-off, and no sender session.
+      raises a wake for the role. When the publish names a sender session, the hub tells that session if the kept
+      copy expires unread;
+    - 404, which raises SourceError here, when it kept nothing; its answer says why.
 
     The topic names the role alone (`notifications.role.<role>`), as Legion's own messages to an architect do.
     `handoff` asks for the hand-off from a hub that would not try it for this sender by default. A retry with the

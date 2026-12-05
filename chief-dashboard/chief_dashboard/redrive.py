@@ -12,13 +12,16 @@ What it does with each WAITING-ON-US row:
 1. **Names an executor**, in this order, and sends only to agent sessions, never to a person and never to a Legion
    controller: for Sami's reply in a comment thread, the session whose comment he replied to, since that is the
    session he answered and a scoreboard's lead may never have read the thread; else the session that opened the ask;
-   else the session that claims the issue; else the Legion architect that claims the issue or the nearest issue above
-   it. Work that is not Legion work goes on to the session the stream issue's scoreboard names, else the one the
-   project's own stream scoreboard names, when it names exactly one. A session that is not alive is passed over. The
-   architect is reached by its Envoy role (`legion-<deployment>-<issue>-architect`), not by its session: an
-   architect's claim outlives its process, and the hub gives a role's message to its live holder, hands it to the
-   Legion daemon of a stopped holder, which wakes it, or keeps it for the role's next holder. A child of a Legion tree
-   carries no claim of its own, so the tree's claim names its architect. A Legion controller takes only daemon wakes,
+   else the session that claims the issue; else the Legion architect that owns the issue, or, when the issue has none,
+   the one that owns the nearest issue above it. An issue's architect is the session Dispatch records in its
+   `architect` role, else the Legion architect that holds its claim. Work that is not Legion work goes on to the
+   session the stream issue's scoreboard names, else the one the project's own stream scoreboard names, when it names
+   exactly one. A session that is not alive is passed over. The architect is reached by its Envoy role
+   (`legion-<deployment>-<issue>-architect`), not by its session, and so is a Legion architect that wrote the comment
+   or opened the ask, for the issue its title names: an architect's claim outlives its process, and the hub gives a
+   role's message to its live holder, hands it to the Legion daemon of a stopped holder, which wakes it, or keeps it
+   for the role's next holder. A child of a Legion tree has an architect of its own and carries no claim, so the
+   deployment in its role comes from its tree's claim. A Legion controller takes only daemon wakes,
    a person's requests and escalations, and drops every other agent's message unseen while the hub answers that it
    delivered it (dispatch://INFRA-6331/spec#b-r-controller). So a controller is passed over wherever it appears: the
    comment Sami replied to, the ask, the claim, a stream's scoreboard or the project's. A drive recorded to a
@@ -350,6 +353,14 @@ def is_architect(a: Json, live: dict[str, str], controllers: set[str]) -> bool:
             and any(t.startswith(LEGION_ARCHITECT) for t in titles))
 
 
+def architect_role(machine: str | None, key: str) -> str | None:
+    """The Envoy role of KEY's Legion architect, `legion-<deployment>-<key>-architect` (roleToken in
+    @legion/contracts), with the deployment read from MACHINE, the machine a session registered from
+    (`LEGION_MACHINE`). None when MACHINE names no Legion deployment or KEY is no issue key."""
+    deployment = LEGION_MACHINE.fullmatch(machine or "")
+    return f"legion-{deployment[1]}-{key.lower()}-architect" if deployment and ISSUE_KEY.fullmatch(key) else None
+
+
 class Driver:
     """Re-drives the rows a run found: names an executor, sends, records the time to acknowledge by, and reports the
     rows whose time has passed."""
@@ -375,7 +386,8 @@ class Driver:
         goes on to the lead of the stream the issue belongs to, and last to the lead of the project's own stream when
         the project has exactly one. A claim a person holds is left out: executors are agent sessions. A Legion
         controller is left out wherever it is found, with a note: it drops every message another agent sends it
-        (`legion_controllers`).
+        (`legion_controllers`). A Legion architect that wrote the comment or opened the ask is reached by its Envoy
+        role, for the issue its title names, when its session's machine names its deployment (`architect_role`).
 
         A claim holder that acted on the issue after Sami wrote is an executor even when the lead roster no longer
         names it: the roster says who a STREAM's work may be handed to, not who has already taken this issue. On
@@ -403,10 +415,20 @@ class Driver:
             elif off_roster or sid not in NOT_LEADS:
                 out.append(Executor(sid, label or sid, why))
 
-        if w.replied_to and w.replied_to.get("kind") == "session":
-            add(w.replied_to["id"], title_of(w.replied_to, live), "you wrote the comment he replied to in this thread")
-        if w.author and w.author.get("kind") == "session":
-            add(w.author["id"], title_of(w.author, live), "you opened this ask")
+        for a, why in ((w.replied_to, "you wrote the comment he replied to in this thread"),
+                       (w.author, "you opened this ask")):
+            if not a or a.get("kind") != "session":
+                continue
+            role = None
+            if is_architect(a, live, controllers):
+                # Its Legion-architect title names the issue it runs: "Legion architect · BET-10".
+                title = next(t for t in ((a.get("origin") or {}).get("session_title") or "", live.get(a["id"]) or "")
+                             if t.startswith(LEGION_ARCHITECT))
+                role = architect_role((a.get("origin") or {}).get("machine"), title.partition("·")[2].strip())
+            if role is None:
+                add(a["id"], title_of(a, live), why)
+            elif all(c.address != role for c in out):
+                out.append(Executor(role, title_of(a, live), f"{why} (role {role})", role=True))
         claim: Json = ((meta.get(w.key) or {}).get("claim") or {}).get("actor") or {}
         if claim.get("kind") == "session":
             acted = claim["id"] in w.acted
@@ -417,12 +439,13 @@ class Driver:
             notes.append(note)
         if architect is not None:
             if architect.role:
-                out.append(architect)
+                if all(c.address != architect.address for c in out):
+                    out.append(architect)
             else:
                 add(architect.address, architect.label, architect.why)
             return out, notes
         if self.legion(w, data, controllers):
-            notes.append(f"{w.key} is Legion work, and no Legion architect claims it or an issue above it")
+            notes.append(f"{w.key} is Legion work, and no Legion architect owns it or an issue above it")
             return out, notes
         for k in ancestry(meta, w.key):
             if "stream" in (meta.get(k) or {}).get("labels", []) or k in streams:
@@ -442,27 +465,41 @@ class Driver:
 
     @staticmethod
     def architect(w: Wait, data: Json, controllers: set[str]) -> tuple[Executor | None, str]:
-        """(the Legion architect that owns W's issue, a note when its role cannot be named). The owner holds the
-        nearest claim, on the issue or an issue above it, that a Legion architect's session holds: a child of a tree
-        carries no claim of its own, and the tree's claim names the architect that runs it. The architect is reached
-        by its Envoy role, `legion-<deployment>-<issue>-architect` (roleToken in @legion/contracts). The deployment
-        comes from the machine its session registered from (`LEGION_MACHINE`), never from the issue's project: a tree
-        can run in another project's deployment. A claim whose session names no such machine gives the session itself,
-        which takes the row only while it is alive, and a note that says why no role was used."""
+        """(the Legion architect that owns W's issue, a note when its role cannot be named). The walk takes the issue,
+        then each issue above it, nearest first, and the first one that has an architect gives the owner: an issue
+        above is reached only when the issue has no architect of its own. An issue's architect is the session Dispatch
+        records in its `architect` role (`data["role_holders"]`), else the Legion architect's session that holds its
+        claim. A Legion child has an architect of its own and carries no claim. The architect is reached by its Envoy
+        role (`architect_role`). The deployment comes from the machine of the nearest claim, on that issue or an issue
+        above it, that a Legion architect's session holds, never from the issue's project: a tree can run in another
+        project's deployment, and a child runs in its tree's. With no such claim, or one whose session names no Legion
+        machine, the architect's session itself is given, which takes the row only while it is alive, and a note says
+        why no role was used."""
         live: dict[str, str] = data["live"]
         meta: dict[str, Json] = data["meta"]
-        for k in ancestry(meta, w.key):
-            a: Json = ((meta.get(k) or {}).get("claim") or {}).get("actor") or {}
-            if not is_architect(a, live, controllers):
+        keys = ancestry(meta, w.key)
+        claims: list[Json] = [((meta.get(k) or {}).get("claim") or {}).get("actor") or {} for k in keys]
+        for i, k in enumerate(keys):
+            owner = next((h["session"] for h in data["role_holders"][k] if h["role"] == "architect"), None)
+            if owner is not None:
+                # The nearest Legion architect's claim, on K or above it, gives the deployment: a child carries no
+                # claim, and its tree's claim is in the same deployment.
+                at, a = next(((j, c) for j, c in zip(keys[i:], claims[i:], strict=True)
+                              if is_architect(c, live, controllers)), (None, {}))
+                label = live.get(owner) or f"{LEGION_ARCHITECT} · {k}"
+                no_role = (f"the claim of {at} names no Legion deployment" if at is not None
+                           else f"no Legion architect claims {k} or an issue above it")
+            elif is_architect(claims[i], live, controllers):
+                a = claims[i]
+                owner, label, no_role = a["id"], title_of(a, live), f"the claim of {k} names no Legion deployment"
+            else:
                 continue
-            label = title_of(a, live)
             tree = "" if k == w.key else f", and {w.key} is in its tree"
-            deployment = LEGION_MACHINE.fullmatch((a.get("origin") or {}).get("machine") or "")
-            if deployment and ISSUE_KEY.fullmatch(k):
-                role = f"legion-{deployment[1]}-{k.lower()}-architect"
+            role = architect_role((a.get("origin") or {}).get("machine"), k)
+            if role:
                 return Executor(role, label, f"you are the Legion architect of {k} (role {role}){tree}", role=True), ""
-            return (Executor(a["id"], label, f"you are the Legion architect of {k}{tree}"),
-                    f"the claim of {k} names no Legion deployment, so no Envoy role reaches its architect")
+            return (Executor(owner, label, f"you are the Legion architect of {k}{tree}"),
+                    f"{no_role}, so no Envoy role reaches the architect of {k}")
         return None, ""
 
     @staticmethod
@@ -480,8 +517,8 @@ class Driver:
     @staticmethod
     def legion(w: Wait, data: Json, controllers: set[str]) -> bool:
         """Whether the row is Legion work: its issue or an issue above it carries the `legion` label, or a Legion
-        architect opened it or wrote the comment Sami replied to. A Legion architect's claim makes it Legion work
-        too (`architect`)."""
+        architect opened it or wrote the comment Sami replied to. A Legion architect that owns the issue or an issue
+        above it makes it Legion work too (`architect`)."""
         live: dict[str, str] = data["live"]
         if any(a is not None and is_architect(a, live, controllers) for a in (w.author, w.replied_to)):
             return True
