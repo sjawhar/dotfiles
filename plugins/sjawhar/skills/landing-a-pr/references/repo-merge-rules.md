@@ -33,7 +33,12 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 - Legion merges the work it produces.
 - GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
-- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer: ask the INFRA Legion controller (the Envoy role `legion-infra-controller`) which running Legion reviewer reads the repository, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
+- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer.
+  - Find that reviewer in the PR's linked Dispatch issue and current role record. Use [Answers and owner identity](../../running-the-merge-queue/references/sequencing.md#answers-and-owner-identity).
+  - Send that reviewer the PR and its head with `dispatch comment --issue <KEY> --mention session:<reviewer-id> --body '<PR URL> at <head>: review requested'`. If the record names a reviewer role, use `--mention-role <reviewer-role>` instead.
+  - If no reviewer is recorded, record the PR, head and required Legion review on the owning Dispatch issue. Search Dispatch before creating an issue when none exists.
+  - Send each new head you push to the reviewer, or update the recorded review request while no reviewer is assigned.
+  - Do not ask a controller to select or forward the reviewer.
 - Nothing on a dev box posts as the Legion review App.
 
 ## theorem-labs/*

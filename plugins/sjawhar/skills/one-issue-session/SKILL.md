@@ -43,11 +43,14 @@ else's, does not make your issue done.
 - Work outside your outcome (another stream's bug, a separate feature) is not yours: search Dispatch, then file it
   unclaimed for its owner, and do not start it.
 - When your issue's spec, a file or a command's output does not settle a choice of scope or of owner (whether a
-  piece of work is part of your outcome, or whose it is), ask your issue's Dispatch project's Legion controller.
-  That is the session that holds the Envoy role `legion-<project>-controller`, with the project key in lower case
-  (`legion-infra-controller`). Publish your question to that role (`skill://envoy`, "Roles and team topics"). Its
-  answer is advice; you decide. Decide an approach or a trade-off yourself, or consult `sami-proxy` when it may be
-  Sami's call.
+  piece of work is part of your outcome, or whose it is), ask your issue's owning session or architect.
+  Use a Dispatch comment thread on your issue. Find the recipient in the issue's current ownership and role records,
+  not a remembered session prefix.
+  Use `dispatch comment --issue <KEY> --mention session:<owner-id> --body '<scope or ownership question>'`.
+  If the record names an architect role, use `--mention-role <architect-role>` instead.
+  Do not address a controller through Envoy or Dispatch mentions. The owner's answer is advice. You decide.
+  Decide an approach or a trade-off yourself, or consult `sami-proxy` when it may be Sami's call.
+  If a human choice remains, use a person-only `dispatch ask` (`skill://dispatch`).
 
 ## Waiting on another issue
 
