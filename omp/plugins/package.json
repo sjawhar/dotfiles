@@ -6,7 +6,7 @@
     "@sjawhar/opencode-knives": "github:sjawhar/knives#v6.1.17",
     "@sjawhar/pi-envoy": "21.80.1",
     "@sjawhar/pi-legion": "23.12.2",
-    "ctx-memory": "github:sjawhar/ctx-memory#v0.2.9",
+    "ctx-memory": "github:sjawhar/ctx-memory#v0.3.13",
     "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",
     "secretsd": "github:sjawhar/forward#v3.8.5",
     "superpowers": "github:obra/superpowers#v7.0.1"
