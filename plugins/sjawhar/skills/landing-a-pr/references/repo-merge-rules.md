@@ -34,10 +34,11 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 - Legion merges the work it produces.
 - GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
 - A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer.
-  - Find that reviewer in the PR's linked Dispatch issue and current role record. Use [Answers and owner identity](../../running-the-merge-queue/references/sequencing.md#answers-and-owner-identity).
-  - Send that reviewer the PR and its head with `dispatch comment --issue <KEY> --mention session:<reviewer-id> --body '<PR URL> at <head>: review requested'`. If the record names a reviewer role, use `--mention-role <reviewer-role>` instead.
-  - If no reviewer is recorded, record the PR, head and required Legion review on the owning Dispatch issue. Search Dispatch before creating an issue when none exists.
-  - Send each new head you push to the reviewer, or update the recorded review request while no reviewer is assigned.
+  - If the PR links no Dispatch issue, search Dispatch for one. Create an issue for the review only when none exists. Ask for no separate review issue when the PR already links one.
+  - Read that issue's role holders: `dispatch api --path /api/v1/issues/<KEY>/role-holders`. In `holders`, find the entry whose `role` is `reviewer`. Its `session` is the recipient.
+  - Send that reviewer the PR and its head: `dispatch comment --issue <KEY> --mention session:<reviewer-id> --body '<PR URL> at <head>: review requested'`.
+  - If no reviewer is recorded, use `dispatch comment --issue <KEY> --body '<PR URL> at <head>: Legion review required, no reviewer recorded'` on that same issue.
+  - After each push, send the new head the same way: to the reviewer, or in a new comment while none is recorded.
   - Do not ask a controller to select or forward the reviewer.
 - Nothing on a dev box posts as the Legion review App.
 

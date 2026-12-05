@@ -42,15 +42,16 @@ else's, does not make your issue done.
   own as a child issue of its root, as `sdd` says.
 - Work outside your outcome (another stream's bug, a separate feature) is not yours: search Dispatch, then file it
   unclaimed for its owner, and do not start it.
-- When your issue's spec, a file or a command's output does not settle a choice of scope or of owner (whether a
-  piece of work is part of your outcome, or whose it is), ask your issue's owning session or architect.
-  Use a Dispatch comment thread on your issue. Find the recipient in the issue's current ownership and role records,
-  not a remembered session prefix.
-  Use `dispatch comment --issue <KEY> --mention session:<owner-id> --body '<scope or ownership question>'`.
-  If the record names an architect role, use `--mention-role <architect-role>` instead.
-  Do not address a controller through Envoy or Dispatch mentions. The owner's answer is advice. You decide.
-  Decide an approach or a trade-off yourself, or consult `sami-proxy` when it may be Sami's call.
-  If a human choice remains, use a person-only `dispatch ask` (`skill://dispatch`).
+- When your issue's spec, a file or a command's output does not settle a scope or owner question (whether a piece
+  of work is part of your outcome, or whose it is), ask another session:
+  - Read `dispatch api --path /api/v1/issues/<KEY>/role-holders`. Use the `architect` entry's `session` when it is not yours.
+  - Otherwise, read the parent or stream issue with `dispatch api --path /api/v1/issues/<PARENT-KEY>`. Use its `claim.actor.id` when `claim.actor.kind` is `session` and that id is not yours.
+  - Post on your issue: `dispatch comment --issue <KEY> --mention session:<recipient-id> --body '<scope or owner question>'`.
+  - If your brief names an architect role, use `--mention-role <architect-role>` instead. Its value is the bare token, without `notifications.role.`.
+  - If no other session is recorded, use the same comment command without `--mention`.
+  - Do not address a controller through Envoy or Dispatch mentions. The consulted session's answer is advice. You decide.
+  - Decide approaches and trade-offs yourself, or consult `sami-proxy` when it may be Sami's call.
+  - If the choice still needs a person's authority, taste or risk appetite, use `dispatch ask` (`skill://dispatch`).
 
 ## Waiting on another issue
 
