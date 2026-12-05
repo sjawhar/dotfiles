@@ -299,6 +299,52 @@ def test_a_child_s_row_goes_to_its_tree_s_released_architect_by_its_role_and_to_
     assert (rec["executor"], rec["role"], rec["attempts"][-1]["delivered"]) == (role, True, True)
 
 
+CHILD_ARCH = "01a1chld-0000-0000-0000-000000000000"
+CHILD_ROLE = "legion-bet-bet-10-architect"  # the architect Legion runs for BET-10 itself, in the `bet` deployment
+
+
+def own_architect_tree(author: dict, replied_to: bool = False) -> FakeDispatch:
+    """legion_tree, but BET-10 has an architect of its own, as a Legion child has: Dispatch records it among the
+    issue's role holders (GET /api/v1/issues/BET-10/role-holders), and BET-10 still carries no claim. That
+    architect's pod is released, so Dispatch does not list its session. With REPLIED_TO, Sami's reply sits under
+    AUTHOR's comment, in place of an ask AUTHOR opened."""
+    if replied_to:
+        events = [ev("comment.created", author, 3, id="c1", body="What I found"),
+                  ev("comment.created", SAMI, 2, id="c2", reply_to="c1", thread_root_id="c1", body="Do it.")]
+        api = FakeDispatch([issue("BET-10", status="backlog", events=events, parent="BET-9")], live=(LEAD, CTRL))
+    else:
+        api = answered("BET-10", author=author, parent="BET-9", live=(LEAD, CTRL))
+    api.issues["BET-9"] = issue("BET-9", labels=["legion"], claim=architect(ARCH, "BET-9"))
+    api.issues["BET-10"]["role_holders"] = [{"role": "architect", "session": CHILD_ARCH},
+                                            {"role": "implementer", "session": DEAD}]
+    return api
+
+
+@pytest.mark.parametrize("api", [
+    pytest.param(lambda: own_architect_tree(architect(CHILD_ARCH, "BET-10")), id="its architect opened the ask"),
+    pytest.param(lambda: own_architect_tree(architect(CHILD_ARCH, "BET-10"), replied_to=True),
+                 id="Sami replied to its architect's comment"),
+    pytest.param(lambda: own_architect_tree(session(DEAD, "Legion implementer · BET-10")),
+                 id="its implementer opened the ask"),
+])
+def test_a_child_with_its_own_architect_goes_to_that_architect_s_role_not_the_root_s(tmp_path, hub, api):
+    """INFRA-7983's tester, 2026-12-05: a Legion child has an architect of its own, which Dispatch records among the
+    child's role holders, and no claim. The re-drive sent the child's row to the root's architect by the root's
+    claim, which then had to relay it (dispatch://INFRA-7983/comment/8b835d93-2b52-42e0-9aa2-306c7a2852ef). The row
+    goes to the child's own architect, by its role since its pod is released, whoever opened the ask, and to nobody
+    else."""
+    sent = Sent()
+    hub.answers[CHILD_ROLE] = (200, {"recipient": CHILD_ARCH})
+    hub.answers[ROLE] = (200, {"holder": ARCH, "holder_state": "live"})
+    lines = run(api(), driver(tmp_path, sent), streams=COACH_AND_CONTROLLER)
+
+    assert sent == [] and found(lines, "NO-EXECUTOR") == []
+    assert [(g["path"], g["topic"], g["source"]) for g in hub.got] == [
+        ("/v1/messages/publish", f"notifications.role.{CHILD_ROLE}", "agent")]
+    [row] = redrive.Ledger.load(tmp_path / "redrive.json").rows.values()
+    assert (row["executor"], row["role"], row["attempts"][-1]["delivered"]) == (CHILD_ROLE, True, True)
+
+
 @pytest.mark.parametrize(("answer", "outcome"), [
     pytest.param((200, {"holder": ARCH, "holder_state": "live"}), "delivered", id="live holder"),
     pytest.param((200, {"recipient": ARCH}), "delivered", id="handed to the stopped session's daemon"),

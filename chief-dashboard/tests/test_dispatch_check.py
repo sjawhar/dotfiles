@@ -81,16 +81,18 @@ class FakeDispatch(Dispatch):
         if parts == ["issues"]:
             if q.get("label") == "stream":
                 return self.streams
-            return [{k: v for k, v in i.items() if k != "events"} for i in self.issues.values()
+            return [{k: v for k, v in i.items() if k not in ("events", "role_holders")} for i in self.issues.values()
                     if i["key"].startswith(q["project"] + "-")]
         if parts[1] not in self.issues:
             raise SourceError(f"GET {path}: HTTP 404")
         i = self.issues[parts[1]]
+        if parts[2:] == ["role-holders"]:  # the sessions Legion records in each role of the issue, as Dispatch answers
+            return {"issue": i["key"], "holders": list(i.get("role_holders", ()))}
         if len(parts) == 3:
             return [e for n, e in enumerate(i["events"], 1) if n > int(q["after"])][: int(q["limit"])]
         if len(parts) == 6:  # a scoreboard.json version
             return self.boards[parts[1]]
-        out = {k: v for k, v in i.items() if k != "events"}
+        out = {k: v for k, v in i.items() if k not in ("events", "role_holders")}
         if i["key"] in self.boards:
             out["artifacts"] = [*out["artifacts"], {"slug": "scoreboard-json", "id": "sb", "versions": [{"number": 3}]}]
         return out
