@@ -2948,13 +2948,27 @@ origin_guarded() {
     urls_guarded "$sshcmd" "$@"
 }
 
+# prepush_hooks_dir CHECKOUT: the directory the leak check's installer writes CHECKOUT's pre-push wrapper to, named as
+# it names it: git's hooks directory (`--git-path hooks`), unless that is the global hooks dispatcher's (its `dispatch`
+# carries PUBLIC-LEAK-CHECK-DISPATCHER; install-global-hooks.sh, which the dotfiles' .gitconfig includes): git then runs
+# the dispatcher, which runs the repository's own hooks from its common hooks directory, where the installer writes the
+# wrapper. Written for the target's bash too, since MOVE_TO_HOOK_SH carries it to a move's target.
+prepush_hooks_dir() {
+    local d
+    d="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 1
+    if grep -qs PUBLIC-LEAK-CHECK-DISPATCHER "$d/dispatch"; then
+        d="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks" || return 1
+    fi
+    printf '%s\n' "$d"
+}
+
 # has_prepush_hook CHECKOUT: true when the pre-push hook git runs in CHECKOUT is the leak check's wrapper and git can
 # run it (executable: git skips a hook it cannot run, and a box clone copies the template's hook with its mode). The
-# hook is named as the installer names it, the hooks directory (`--git-path hooks`) plus /pre-push: with
+# hook is named as the installer names it, the hooks directory (prepush_hooks_dir) plus /pre-push: with
 # --path-format=absolute, `--git-path hooks/pre-push` resolves a symlinked pre-push to its target's path.
 has_prepush_hook() {
     local hooks
-    hooks="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 1
+    hooks="$(prepush_hooks_dir "$1")" || return 1
     [[ -x "$hooks/pre-push" ]] && grep -qs PUBLIC-LEAK-CHECK-WRAPPER "$hooks/pre-push"
 }
 
@@ -2991,7 +3005,7 @@ prepush_saved_is_committed() {
 # file left as it was.
 untrack_prepush_install() {
     local hook top rel
-    hook="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)/pre-push" || return 0
+    hook="$(prepush_hooks_dir "$1")/pre-push" || return 0
     top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || return 0
     [[ "$hook" == "$top"/* ]] && [[ -e "${hook}.local" || -L "${hook}.local" ]] && grep -qs PUBLIC-LEAK-CHECK-WRAPPER "$hook" || return 0
     rel="${hook#"$top"/}"
@@ -3012,7 +3026,7 @@ untrack_prepush_install() {
 # ensure_hook through MOVE_TO_HOOK_SH, which carries it to the target).
 prepush_install_preflight() {
     local d
-    d="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 0
+    d="$(prepush_hooks_dir "$1")" || return 0
     if [ -L "$d/pre-push" ] && [ ! -e "$d/pre-push" ]; then
         echo "pre-push hook install: $d/pre-push is a symlink to nothing, which the leak check's installer would replace with its wrapper; resolve by hand"
         return 1
@@ -8832,12 +8846,12 @@ $2" </dev/null >"$t" 2>/dev/null || rc=$?
 # as before. Any other pair, an owner's symlink or a hooks directory outside the work tree above all, is someone's,
 # and ensure_hook refuses rather than touch it; so it does, through prepush_install_preflight, before the installer
 # could replace a symlink to nothing.
-MOVE_TO_HOOK_SH="$(declare -f prepush_saved_is_committed prepush_install_preflight)"'
+MOVE_TO_HOOK_SH="$(declare -f prepush_hooks_dir prepush_saved_is_committed prepush_install_preflight)"'
 i=$HOME/.local/share/public-leak-check-hooks/install-prepush-hook.sh
-hooked() { h=$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)/pre-push && [ -x "$h" ] && grep -q PUBLIC-LEAK-CHECK-WRAPPER "$h"; }
+hooked() { h=$(prepush_hooks_dir "$1")/pre-push && [ -x "$h" ] && grep -q PUBLIC-LEAK-CHECK-WRAPPER "$h"; }
 ensure_hook() {
     hooked "$1" && return 0
-    h=$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)/pre-push || { echo "pre-push hook install: git cannot name the hooks path of $1"; return 5; }
+    h=$(prepush_hooks_dir "$1")/pre-push || { echo "pre-push hook install: git cannot name the hooks path of $1"; return 5; }
     t=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || t=
     r=${h#"$t"/}
     if [ -n "$t" ] && [ "$r" != "$h" ] && { [ -e "$h.local" ] || [ -L "$h.local" ]; } \
