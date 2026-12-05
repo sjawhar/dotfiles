@@ -42,12 +42,15 @@ else's, does not make your issue done.
   own as a child issue of its root, as `sdd` says.
 - Work outside your outcome (another stream's bug, a separate feature) is not yours: search Dispatch, then file it
   unclaimed for its owner, and do not start it.
-- When your issue's spec, a file or a command's output does not settle a choice of scope or of owner (whether a
-  piece of work is part of your outcome, or whose it is), ask your issue's Dispatch project's Legion controller.
-  That is the session that holds the Envoy role `legion-<project>-controller`, with the project key in lower case
-  (`legion-infra-controller`). Publish your question to that role (`skill://envoy`, "Roles and team topics"). Its
-  answer is advice; you decide. Decide an approach or a trade-off yourself, or consult `sami-proxy` when it may be
-  Sami's call.
+- When your issue's spec, a file or a command's output does not settle a scope or owner question (whether a piece
+  of work is part of your outcome, or whose it is), ask another session:
+  1. Read `dispatch api --path /api/v1/issues/<KEY>/role-holders`. Use the `architect` entry's `session` when it is not yours.
+  2. Otherwise, read your issue's parent, then its stream issue: `dispatch api --path /api/v1/issues/<PARENT-KEY>`. Use the first `claim.actor.id` whose `claim.actor.kind` is `session`, that is not yours, and whose `claim.actor.origin.session_title` does not start with `Legion controller`.
+  3. Post on your issue: `dispatch comment --issue <KEY> --mention session:<recipient-id> --body '<scope or owner question>'`. If your brief names that recipient's architect role, you may use `--mention-role <architect-role>` instead, the bare token without `notifications.role.`.
+  4. If neither step names a recipient, post the same comment without `--mention`.
+  - Do not address a controller through Envoy or Dispatch mentions. The consulted session's answer is advice. You decide.
+  - Decide approaches and trade-offs yourself, or consult `sami-proxy` when it may be Sami's call.
+  - If the choice still needs a person's authority, taste or risk appetite, use `dispatch ask` (`skill://dispatch`).
 
 ## Waiting on another issue
 

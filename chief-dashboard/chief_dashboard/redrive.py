@@ -9,26 +9,31 @@ was the instruction step, and four hours later it had not held.
 
 What it does with each WAITING-ON-US row:
 
-1. **Names an executor**, in this order, and sends only to agent sessions, never to a person:
-   for Sami's reply in a comment thread, the session whose comment he replied to, since that is the session he
-   answered and a scoreboard's lead may never have read the thread; else the session that opened the ask; else the
-   session that claims the issue; else the session the stream issue's scoreboard names; else the one the project's
-   own stream scoreboard names (with standing leads gone, that is the project's Legion controller wherever a
-   scoreboard names one). A candidate that is
-   not alive is passed over. A row of a Legion tree, or one a Legion architect opened, takes only that project's
-   Legion controller at the last step: an architect's claim outlives its process, so a tree whose architect is not
-   running is not gone, and the controller is the session that wakes it. When nothing resolves, the row prints as
-   `DISPATCH-NO-EXECUTOR` with what was checked about each candidate it passed over. That row is for the chief to
-   place by hand; it is never dropped and nothing is invented to send it to. The claim holder is read whatever the
-   lead roster says, as long as it acted on the issue after Sami wrote: it has already taken the issue, so the
-   roster, which governs who a stream's work may be handed to, does not apply (INFRA-1168, 2026-11-07). A Legion
-   controller a scoreboard names is resolved, at each run, to the live holder of its Envoy role
-   (`legion-<project>-controller`), because a scoreboard keeps the session it was written with after the role has
-   moved on; the scoreboard's session stands only when the role has no holder.
+1. **Names an executor**, in this order, and sends only to agent sessions, never to a person and never to a Legion
+   controller: for Sami's reply in a comment thread, the session whose comment he replied to, since that is the
+   session he answered and a scoreboard's lead may never have read the thread; else the session that opened the ask;
+   else the session that claims the issue; else the Legion architect that claims the issue or the nearest issue above
+   it. Work that is not Legion work goes on to the session the stream issue's scoreboard names, else the one the
+   project's own stream scoreboard names, when it names exactly one. A session that is not alive is passed over. The
+   architect is reached by its Envoy role (`legion-<deployment>-<issue>-architect`), not by its session: an
+   architect's claim outlives its process, and the hub gives a role's message to its live holder, hands it to the
+   Legion daemon of a stopped holder, which wakes it, or keeps it for the role's next holder. A child of a Legion tree
+   carries no claim of its own, so the tree's claim names its architect. A Legion controller takes only daemon wakes,
+   a person's requests and escalations, and drops every other agent's message unseen while the hub answers that it
+   delivered it (dispatch://INFRA-6331/spec#b-r-controller). So a controller is passed over wherever it appears: the
+   comment Sami replied to, the ask, the claim, a stream's scoreboard or the project's. A drive recorded to a
+   controller is not waited out: the row is driven again at once. When nothing resolves, the row prints as
+   `DISPATCH-NO-EXECUTOR` with what was checked about each candidate it passed over, a controller included. That row
+   is for the chief to place by hand; it is never dropped and nothing is invented to send it to. The claim holder is
+   read whatever the lead roster says, as long as it acted on the issue after Sami wrote: it has already taken the
+   issue, so the roster, which governs who a stream's work may be handed to, does not apply (INFRA-1168, 2026-11-07).
 2. **Sets a time to acknowledge by** (`ACK_MINUTES`, default 60) and writes it to the ledger
    (`$DASHBOARD_STATE_DIR/redrive.json`), so the next run can tell an acknowledged row from a silent one.
 3. **Sends one message** naming the ask, Sami's answer, how long the row has waited, and what an acknowledgement is:
-   a reply in the ask's own thread saying it is received, what is being done, and by when.
+   a reply in the ask's own thread saying it is received, what is being done, and by when. The drive line says what
+   the hub answered: sent, handed to the Legion daemon of the architect's stopped session, kept for the role's next
+   holder until a time, or NOT DELIVERED. A later run inside the row's time says only whether that drive was sent,
+   kept or NOT DELIVERED.
 4. **Reports the number that matters** on the next run: `DISPATCH-PAST-ACK`, one line per row whose time to
    acknowledge has passed with no reply, and its count in the summary. That is the number to drive to zero, not the
    raw waiting count. A row past its time is driven again, to the executor that resolves now.
@@ -53,18 +58,23 @@ import subprocess
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Literal
 
-from .sources import SourceError, envoy_role, envoy_send
+from .sources import envoy_role_publish, envoy_send
 
 ACK_MINUTES = 60
 STATE_DIR = Path(os.environ.get("DASHBOARD_STATE_DIR", Path.home() / ".local" / "state" / "chief-dashboard"))
 # The pause screen omp draws over a paused session's pane.
 PAUSE_SCREEN = re.compile(r"P\s?A\s?U\s?S\s?E\s?D")
 # The titles the two Legion sessions carry: "Legion architect · INFRA-156" and "Legion controller · INFRA". An
-# architect's claim outlives its process, so an architect Envoy does not list is not running, not gone; the controller
-# of its project is the session that can wake its tree, and the one that triages that project's board.
+# architect's claim outlives its process, so an architect Envoy does not list is not running, not gone, and its Envoy
+# role still reaches it. A controller drops every message another agent sends it, so no row is ever sent to one.
 LEGION_ARCHITECT = "Legion architect"
 LEGION_CONTROLLER = "Legion controller"
+# The machine a Legion deployment's sessions register from ("legion-infra-daemon"): its middle is the deployment's
+# project token, which each role token of that deployment carries (roleToken in @legion/contracts).
+LEGION_MACHINE = re.compile(r"legion-([a-z0-9]+)-daemon")
+ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9]*-[0-9]+")
 SESSION_FILE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl")
 # Removed from the lead roster on 2026-10-29 (/mnt/nvme/sami/chief/leads.json). A scoreboard that still names one of
 # them names no lead: the check must not hand work to a session Sami has taken off the roster.
@@ -74,6 +84,8 @@ NOT_LEADS = frozenset({
     "01a15237-75c3-7321-befb-e6e1cc57a948",
     "01a14c3d-9d7f-7079-97aa-f810a884c050",
 })
+# One JSON object as dispatch-check reads it from Dispatch or the ledger keeps it, read field by field.
+Json = dict[str, Any]
 
 
 @dataclass
@@ -275,98 +287,183 @@ def message(w: Wait, server: str, due: dt.datetime, now: dt.datetime, attempt: i
     return "\n".join(lines)
 
 
+# What a send came to: a session, or the Legion daemon of a role's stopped session, has the message now
+# (`delivered`); the hub keeps it for the role's next live holder (`kept`); or nothing has it (`refused`).
+Outcome = Literal["delivered", "kept", "refused"]
+
+
+@dataclass(frozen=True)
+class Executor:
+    """Whom a row is sent to: an agent session by its id, or, with ROLE set, a Legion architect by its Envoy role
+    token (`envoy_role_publish` says what the hub does with a role's message)."""
+
+    address: str
+    label: str
+    why: str
+    role: bool = False
+
+    @property
+    def shown(self) -> str:
+        """The address as a drive line prints it."""
+        return f"role {self.address}" if self.role else self.address
+
+
+def title_of(a: Json, live: dict[str, str]) -> str:
+    """A session actor's name: the title it carried, else the title the agent registry lists, else its id. A session
+    is named by its whole id: eight hex characters are not unique in this fleet (01a16a9e is both the task-making and
+    the Rocq speed lead, 2026-11-05), so a prefix in a drive line can name the wrong executor."""
+    return (a.get("origin") or {}).get("session_title") or live.get(a["id"]) or a["id"]
+
+
+def ancestry(meta: dict[str, Json], key: str) -> list[str]:
+    """KEY and each issue above it, nearest first, by the parents META records; a loop of parents ends the list."""
+    keys: list[str] = []
+    k: str | None = key
+    while k and k not in keys:
+        keys.append(k)
+        k = (meta.get(k) or {}).get("parent")
+    return keys
+
+
+def legion_controllers(waits: list[Wait], data: Json) -> set[str]:
+    """Every session this run's data names a Legion controller. Three readings can name one: the title the agent
+    registry lists for a live session, a stream scoreboard's lead, and the title an actor carried on Dispatch (a
+    claim's holder, an ask's author, the author of the comment Sami replied to). One reading is enough, whatever title
+    another reading gives the same session."""
+    live: dict[str, str] = data["live"]
+    named: list[tuple[str | None, str | None]] = list(live.items())
+    for st in data["streams"].values():
+        lead: Json = st.get("lead") or {}
+        named.append((lead.get("session"), lead.get("title")))
+    actors: list[Json | None] = [(m.get("claim") or {}).get("actor") for m in data["meta"].values()]
+    actors += [a for w in waits for a in (w.author, w.replied_to)]
+    named += [(a.get("id"), (a.get("origin") or {}).get("session_title")) for a in actors if a]
+    return {sid for sid, title in named if sid and (title or "").startswith(LEGION_CONTROLLER)}
+
+
+def is_architect(a: Json, live: dict[str, str], controllers: set[str]) -> bool:
+    """Whether actor A is a Legion architect's session: a title it carried, or the title the agent registry lists for
+    it, says so, and no reading names it a Legion controller."""
+    sid: str = a.get("id") or ""
+    titles = ((a.get("origin") or {}).get("session_title") or "", live.get(sid) or "")
+    return (a.get("kind") == "session" and sid not in controllers
+            and any(t.startswith(LEGION_ARCHITECT) for t in titles))
+
+
 class Driver:
     """Re-drives the rows a run found: names an executor, sends, records the time to acknowledge by, and reports the
     rows whose time has passed."""
 
-    def __init__(self, ledger: Ledger, send=envoy_send, ack_minutes: int = ACK_MINUTES, dry_run: bool = False,
-                 tmux=_tmux, locate=None, role=envoy_role) -> None:
+    def __init__(self, ledger: Ledger, send=envoy_send, publish=envoy_role_publish, ack_minutes: int = ACK_MINUTES,
+                 dry_run: bool = False, tmux=_tmux, locate=None) -> None:
         self.ledger = ledger
         self.send = send
+        self.publish = publish
         self.ack = dt.timedelta(minutes=ack_minutes)
         self.dry_run = dry_run
         self.tmux = tmux
         self.locate = locate
-        self.role = role
-        self._roles: dict[str, dict | None] = {}  # role: its holder's record, read once a run
-        self.sent: list[tuple[str, str, str]] = []  # (row id, session, message), for the dry run and the tests
+        self.sent: list[tuple[str, str, str]] = []  # (row id, session or role, message), for the dry run and tests
 
     # ------------------------------------------------------------------------------------------ the executor
-    def candidates(self, w: Wait, data: dict, project: str) -> list[tuple[str, str, str]]:
-        """(session id, name, why it is the executor), in the order the rule gives: the session whose comment Sami
-        replied to in its thread (he answered that session; a scoreboard's lead may never have read the thread), the
-        session that opened the ask, the issue's claim holder, the lead of the stream the issue belongs to, and last
-        the lead of the project's own stream when the project has exactly one. A claim a person holds is left out:
-        executors are agent sessions.
+    def candidates(self, w: Wait, data: Json, project: str,
+                   controllers: set[str]) -> tuple[list[Executor], list[str]]:
+        """(executors, notes): the executors in the order the rule gives, and why the rule left out each candidate it
+        found and did not keep. The order: the session whose comment Sami replied to in its thread (he answered that
+        session; a scoreboard's lead may never have read the thread), the session that opened the ask, the issue's
+        claim holder, and the Legion architect that owns the issue (`architect`). Work that is not Legion work then
+        goes on to the lead of the stream the issue belongs to, and last to the lead of the project's own stream when
+        the project has exactly one. A claim a person holds is left out: executors are agent sessions. A Legion
+        controller is left out wherever it is found, with a note: it drops every message another agent sends it
+        (`legion_controllers`).
 
         A claim holder that acted on the issue after Sami wrote is an executor even when the lead roster no longer
         names it: the roster says who a STREAM's work may be handed to, not who has already taken this issue. On
         2026-11-07 INFRA-1168 printed NO-EXECUTOR at 13:27Z although GATE had accepted the item in a comment at
         2026-11-06T22:07:24Z and claimed the issue at 05:46:29Z; the session that opened the ask was dead and GATE
         is off the roster, so nothing was left. A claim held by a session that did not act after the answer, or by
-        one that is off the roster and silent, is passed over as before. A Legion controller lead, whether a stream's
-        or the project's, is the live holder of its role (`controller`), and the scoreboard's session only when the
-        role has no holder, since a scoreboard keeps a session after the role moved on."""
-        out: list[tuple[str, str, str]] = []
-        live, meta = data["live"], data["meta"]
-        # A session is named by its whole id: eight hex characters are not unique in this fleet (01a16a9e is both the
-        # task-making and the Rocq speed lead, 2026-11-05), so a prefix in a drive line can name the wrong executor.
-        name = lambda a: a.get("origin", {}).get("session_title") or live.get(a["id"]) or a["id"]  # noqa: E731
-        add = lambda sid, label, why, off_roster=False: (  # noqa: E731
-            out.append((sid, label or sid, why))
-            if sid and (off_roster or sid not in NOT_LEADS) and not any(c[0] == sid for c in out) else None)
+        one that is off the roster and silent, is passed over as before.
+
+        Legion work (`legion`) never goes to a stream's lead or the project's: a lead does not run somebody's Legion
+        tree. Legion work with no architect, and no live session that replied, asked or claims, is NO-EXECUTOR, and a
+        note says so."""
+        out: list[Executor] = []
+        notes: list[str] = []
+        live: dict[str, str] = data["live"]
+        meta: dict[str, Json] = data["meta"]
+        streams: dict[str, Json] = data["streams"]
+
+        def add(sid: str | None, label: str | None, why: str, off_roster: bool = False) -> None:
+            if not sid or any(c.address == sid for c in out):
+                return
+            if sid in controllers:
+                note = f"{label or sid} ({sid}) is a Legion controller, which drops a message from another agent"
+                if note not in notes:
+                    notes.append(note)
+            elif off_roster or sid not in NOT_LEADS:
+                out.append(Executor(sid, label or sid, why))
+
         if w.replied_to and w.replied_to.get("kind") == "session":
-            add(w.replied_to["id"], name(w.replied_to), "you wrote the comment he replied to in this thread")
+            add(w.replied_to["id"], title_of(w.replied_to, live), "you wrote the comment he replied to in this thread")
         if w.author and w.author.get("kind") == "session":
-            add(w.author["id"], name(w.author), "you opened this ask")
-        claim = ((meta.get(w.key) or {}).get("claim") or {}).get("actor") or {}
+            add(w.author["id"], title_of(w.author, live), "you opened this ask")
+        claim: Json = ((meta.get(w.key) or {}).get("claim") or {}).get("actor") or {}
         if claim.get("kind") == "session":
             acted = claim["id"] in w.acted
             why = f"you claim {w.key} and acted on it after he wrote" if acted else f"you claim {w.key}"
-            add(claim["id"], name(claim), why, off_roster=acted)
-        seen: set[str] = set()
-        k: str | None = w.key
-        while k and k not in seen:
-            seen.add(k)
-            if "stream" in (meta.get(k) or {}).get("labels", []) or k in data["streams"]:
-                lead = (data["streams"].get(k) or {}).get("lead") or {}
-                sid, title, note = self.controller(lead.get("session"), lead.get("title"))
-                add(sid, title, f"you lead stream {k}, which {w.key} belongs to{note}")
+            add(claim["id"], title_of(claim, live), why, off_roster=acted)
+        architect, note = self.architect(w, data, controllers)
+        if note:
+            notes.append(note)
+        if architect is not None:
+            if architect.role:
+                out.append(architect)
+            else:
+                add(architect.address, architect.label, architect.why)
+            return out, notes
+        if self.legion(w, data, controllers):
+            notes.append(f"{w.key} is Legion work, and no Legion architect claims it or an issue above it")
+            return out, notes
+        for k in ancestry(meta, w.key):
+            if "stream" in (meta.get(k) or {}).get("labels", []) or k in streams:
+                lead: Json = (streams.get(k) or {}).get("lead") or {}
+                add(lead.get("session"), lead.get("title"), f"you lead stream {k}, which {w.key} belongs to")
                 break
-            k = (meta.get(k) or {}).get("parent")
-        legion = self.legion(w, data, out)
-        leads: list[tuple[str, str, str, str]] = []
-        for sid, title, key in self.project_leads(data, project):
-            sid, title, note = self.controller(sid, title)
-            if not any(x[0] == sid for x in leads):
-                leads.append((sid, title, key, note))
-        if legion:
-            leads = [x for x in leads if x[1].startswith(LEGION_CONTROLLER)]
         # The project fallback names an executor only when the project has ONE stream lead. With several it would be
         # a guess: sorted by key, every unowned INFRA row went to the Rocq speed lead (INFRA-167) ahead of the INFRA
         # lead (INFRA-203), Sami's "@sre" request on INFRA-759 among them (2026-11-05). Such a row is NO-EXECUTOR and
-        # its owner is asked instead (Sami, 18:05Z: "A script is not a substitute for just fucking asking").
+        # its owner is asked instead (Sami, 18:05Z: "A script is not a substitute for just fucking asking"). A
+        # controller still counts as one of the leads, so leaving it out never makes another lead the only one.
+        leads = self.project_leads(data, project)
         if len(leads) == 1:
-            sid, title, key, note = leads[0]
-            add(sid, title, f"you lead {project}'s stream {key} and nothing nearer the issue can take this{note}")
-        return out
+            sid, title, key = leads[0]
+            add(sid, title, f"you lead {project}'s stream {key} and nothing nearer the issue can take this")
+        return out, notes
 
-    def controller(self, sid: str | None, title: str | None) -> tuple[str | None, str | None, str]:
-        """(session, title, note) for a lead: a "Legion controller · <PROJECT>" lead becomes the session that holds
-        the role `legion-<project>-controller` now, with a note saying so; any other lead, a role with no holder, or
-        a hub that cannot be read leaves the scoreboard's session as it is."""
-        if not (title or "").startswith(LEGION_CONTROLLER) or "·" not in title or self.role is None:
-            return sid, title, ""
-        role = f"legion-{title.rsplit('·', 1)[1].strip().lower()}-controller"
-        if role not in self._roles:
-            try:
-                self._roles[role] = self.role(role)
-            except SourceError:
-                self._roles[role] = None
-        held = self._roles[role] or {}
-        if not held.get("holder"):
-            return sid, title, ""
-        return held["holder"], held.get("title") or title, f" (you hold the role {role})"
+    @staticmethod
+    def architect(w: Wait, data: Json, controllers: set[str]) -> tuple[Executor | None, str]:
+        """(the Legion architect that owns W's issue, a note when its role cannot be named). The owner holds the
+        nearest claim, on the issue or an issue above it, that a Legion architect's session holds: a child of a tree
+        carries no claim of its own, and the tree's claim names the architect that runs it. The architect is reached
+        by its Envoy role, `legion-<deployment>-<issue>-architect` (roleToken in @legion/contracts). The deployment
+        comes from the machine its session registered from (`LEGION_MACHINE`), never from the issue's project: a tree
+        can run in another project's deployment. A claim whose session names no such machine gives the session itself,
+        which takes the row only while it is alive, and a note that says why no role was used."""
+        live: dict[str, str] = data["live"]
+        meta: dict[str, Json] = data["meta"]
+        for k in ancestry(meta, w.key):
+            a: Json = ((meta.get(k) or {}).get("claim") or {}).get("actor") or {}
+            if not is_architect(a, live, controllers):
+                continue
+            label = title_of(a, live)
+            tree = "" if k == w.key else f", and {w.key} is in its tree"
+            deployment = LEGION_MACHINE.fullmatch((a.get("origin") or {}).get("machine") or "")
+            if deployment and ISSUE_KEY.fullmatch(k):
+                role = f"legion-{deployment[1]}-{k.lower()}-architect"
+                return Executor(role, label, f"you are the Legion architect of {k} (role {role}){tree}", role=True), ""
+            return (Executor(a["id"], label, f"you are the Legion architect of {k}{tree}"),
+                    f"the claim of {k} names no Legion deployment, so no Envoy role reaches its architect")
+        return None, ""
 
     @staticmethod
     def project_leads(data: dict, project: str) -> list[tuple[str, str, str]]:
@@ -381,33 +478,32 @@ class Driver:
         return list(found.values())
 
     @staticmethod
-    def legion(w: Wait, data: dict, passed: list[tuple[str, str, str]]) -> bool:
-        """Whether the row belongs to a Legion tree: its issue or an ancestor carries the `legion` label, or a
-        Legion architect opened it. When such a tree's architect is not running, the tree is not gone — a Legion claim
-        outlives its process by design — and its controller is the one session that can wake it (it also triages that
-        project's board)."""
-        if any(label.startswith(LEGION_ARCHITECT) for _, label, _ in passed):
+    def legion(w: Wait, data: Json, controllers: set[str]) -> bool:
+        """Whether the row is Legion work: its issue or an issue above it carries the `legion` label, or a Legion
+        architect opened it or wrote the comment Sami replied to. A Legion architect's claim makes it Legion work
+        too (`architect`)."""
+        live: dict[str, str] = data["live"]
+        if any(a is not None and is_architect(a, live, controllers) for a in (w.author, w.replied_to)):
             return True
-        seen: set[str] = set()
-        k: str | None = w.key
-        while k and k not in seen:
-            seen.add(k)
-            m = data["meta"].get(k) or {}
-            if "legion" in (m.get("labels") or []):
-                return True
-            k = m.get("parent")
-        return False
+        meta: dict[str, Json] = data["meta"]
+        return any("legion" in ((meta.get(k) or {}).get("labels") or []) for k in ancestry(meta, w.key))
 
-    def executor(self, w: Wait, data: dict, liveness: Liveness,
-                 project: str) -> tuple[tuple[str, str, str] | None, str]:
-        """The executor to send to, and the reason line. A running or paused session is alive and takes the row; a
-        session that is neither is passed over, and the reason says exactly what was checked about it."""
-        passed = []
-        for sid, label, why in self.candidates(w, data, project):
-            state = liveness.state(sid)
+    def executor(self, w: Wait, data: Json, liveness: Liveness, project: str,
+                 controllers: set[str]) -> tuple[Executor | None, str]:
+        """(the executor to send to, how it is reached), or (None, why nothing can take the row). A Legion architect's
+        role is always tried ("role"): the hub answers for a role whether its session runs or not. A session is alive
+        when it is running or paused; one that is neither is passed over, and the reason says exactly what was
+        checked about it."""
+        found, notes = self.candidates(w, data, project, controllers)
+        passed: list[str] = []
+        for c in found:
+            if c.role:
+                return c, "role"
+            state = liveness.state(c.address)
             if state in ("running", "paused"):
-                return (sid, label, why), state
-            passed.append(f"{label} ({sid}) is not listening on Envoy and has no pane on this box")
+                return c, state
+            passed.append(f"{c.label} ({c.address}) is not listening on Envoy and has no pane on this box")
+        passed += notes
         if not passed:
             passed.append(f"no session opened it, no session claims the issue, and no stream of {project} names a "
                           "lead")
@@ -419,63 +515,94 @@ class Driver:
         """Drives each row of WAITS, rewrites the WAITING-ON-US findings with what it did, and appends the PAST-ACK
         and NO-EXECUTOR findings. OWNER keeps a lead's run to its own rows."""
         liveness = Liveness(data["live"], locate=self.locate, tmux=self.tmux)
+        controllers = legion_controllers(waits, data)
         server, lines = data["server"], []
         for w in waits:
             if owner and owner_of is not None and not (owner_of(w.key, data)[1] or "").startswith(owner):
                 lines.append((w.key, w.text))
                 continue
-            lines.append((w.key, w.text + " | " + self._drive(w, out, data, liveness, server, now, project)))
+            drive = self._drive(w, out, data, liveness, server, now, project, controllers)
+            lines.append((w.key, w.text + " | " + drive))
         out["WAITING-ON-US"] = lines
         self._clear_gone(waits, data, now)
         if not self.dry_run:
             self.ledger.save()
 
-    def _drive(self, w: Wait, out: dict[str, list], data: dict, liveness: Liveness, server: str,
-               now: dt.datetime, project: str) -> str:
-        rec = self.ledger.live_row(w.rid)
-        due = dt.datetime.fromisoformat(rec["due"].rstrip("Z")).replace(tzinfo=dt.UTC) if rec and rec.get("due") \
-            else None
-        if rec is not None and due is not None and now <= due:
-            at = rec["attempts"][-1]["at"]
-            return (f"drive: {rec['executor_name']} ({rec['executor']}) was sent this {at[11:16]}Z, "
-                    f"acknowledgement due {due:%H:%M}Z, in {_minutes(due - now)}")
-        if rec is not None and due is not None:
+    def _drive(self, w: Wait, out: dict[str, list[tuple[str | None, str]]], data: Json, liveness: Liveness,
+               server: str, now: dt.datetime, project: str, controllers: set[str]) -> str:
+        rec: Json | None = self.ledger.live_row(w.rid)
+        due = (dt.datetime.fromisoformat(rec["due"].rstrip("Z")).replace(tzinfo=dt.UTC)
+               if rec is not None and rec.get("due") else None)
+        # The drive the ledger holds, as this run found it: _record below rewrites the same record.
+        executor, name = (rec.get("executor"), rec.get("executor_name")) if rec is not None else (None, None)
+        shown = f"role {executor}" if rec is not None and rec.get("role") else executor
+        # A Legion controller drops a message from another agent unseen, and the hub still answers that it delivered
+        # it. A drive recorded to a controller reached nobody, so its time is not waited out: the row is driven now.
+        dropped = (rec is not None and not rec.get("role") and bool(executor)
+                   and (executor in controllers or str(name or "").startswith(LEGION_CONTROLLER)))
+        if rec is not None and due is not None and now <= due and not dropped:
+            # The last drive's own outcome: a kept or refused message stays what it was on every run in its time.
+            last: Json = rec["attempts"][-1]
+            at = last["at"][11:16]
+            if last.get("delivered"):
+                what = f"was sent this {at}Z"
+            elif last.get("kept"):
+                what = f"was kept this {at}Z for the role's next holder"
+            else:
+                what = f"was NOT DELIVERED this {at}Z"
+            return f"drive: {name} ({shown}) {what}, acknowledgement due {due:%H:%M}Z, in {_minutes(due - now)}"
+        if rec is not None and due is not None and now > due:
             out["PAST-ACK"].append((w.key, f"{w.key} {w.kind} {w.node[:8]}: no reply in its thread "
                                            f"{_minutes(now - due)} after the time set ({iso(due)}); "
                                            f"{len(rec['attempts'])} drive(s) since {rec['first_seen']}; "
                                            f"{w.text[:90]}"))
-        found, why = self.executor(w, data, liveness, project)
+        found, detail = self.executor(w, data, liveness, project, controllers)
         if found is None:
-            self._record(w, None, None, now, why)
+            self._record(w, None, None, now, detail)
             out["NO-EXECUTOR"].append((w.key, f"{w.key} {w.kind} {w.node[:8]} has waited {w.waited} and nothing can "
-                                              f"take it: {why}. Place it by hand ({w.ref(server)}); {w.text[:90]}"))
-            return f"drive: NO EXECUTOR ({why})"
-        sid, label, reason = found
+                                              f"take it: {detail}. Place it by hand ({w.ref(server)}); {w.text[:90]}"))
+            return f"drive: NO EXECUTOR ({detail})"
         attempt = len(rec["attempts"]) + 1 if rec else 1
         new_due = now + self.ack
-        text = message(w, server, new_due, now, attempt, reason)
-        state = liveness.state(sid)
-        delivered, err = self._send(w, sid, text, attempt)
-        self._record(w, found, new_due, now, why="", delivered=delivered)
-        where = "" if state == "running" else f", {state}: the message waits for it"
-        how = "would send" if self.dry_run else ("sent" if delivered else f"NOT DELIVERED ({err})")
-        return (f"drive {attempt}: {label} ({sid}){where}; {how}; acknowledge by {iso(new_due)}")
+        text = message(w, server, new_due, now, attempt, found.why)
+        outcome, how = self._send(w, found, text, attempt)
+        self._record(w, found, new_due, now, why="", outcome=outcome)
+        where = "" if found.role or detail == "running" else f", {detail}: the message waits for it"
+        before = (f"; drive {attempt - 1} went to {name} ({shown}), a Legion controller, which drops a message from "
+                  "another agent") if dropped else ""
+        return f"drive {attempt}: {found.label} ({found.shown}){where}; {how}; acknowledge by {iso(new_due)}{before}"
 
-    def _send(self, w: Wait, sid: str, text: str, attempt: int) -> tuple[bool, str]:
-        self.sent.append((w.rid, sid, text))
+    def _send(self, w: Wait, to: Executor, text: str, attempt: int) -> tuple[Outcome, str]:
+        """(what the send came to, what the drive line says of it). A session send is delivered when the hub names
+        its recipient; a role publish is read from the hub's answer as `envoy_role_publish` gives it. A failed send,
+        the hub's 404 for a role among them, is a refusal."""
+        self.sent.append((w.rid, to.address, text))
         if self.dry_run:
-            return True, ""
+            return "delivered", "would send"
+        key = f"redrive:{w.rid}:{attempt}"
         try:
-            env = self.send(sid, text, idempotency_key=f"redrive:{w.rid}:{attempt}", source="agent")
+            env = (self.publish(to.address, text, idempotency_key=key) if to.role
+                   else self.send(to.address, text, idempotency_key=key, source="agent"))
         except Exception as e:  # noqa: BLE001 - a hub failure is reported on the row, the rest of the run still goes
-            return False, " ".join(str(e).split())[:120]
+            return "refused", f"NOT DELIVERED ({' '.join(str(e).split())[:120]})"
+        if not to.role:
+            if env.get("recipient"):
+                return "delivered", "sent"
+            return "refused", "NOT DELIVERED (no listener on Envoy now)"
+        # A kept answer can also name the role's lapsed holder, so `kept` is read before `holder`.
+        if env.get("kept"):
+            until = env.get("kept_until")
+            when = f" until {dt.datetime.fromtimestamp(until / 1000, dt.UTC):%H:%M}Z" if isinstance(until, int) else ""
+            return "kept", f"kept{when} for the role's next holder, since no session holds it live"
+        if env.get("holder"):
+            return "delivered", f"sent to {env['holder']}"
         if env.get("recipient"):
-            return True, ""
-        return False, "no listener on Envoy now"
+            return "delivered", f"handed to the Legion daemon of its stopped session {env['recipient']}"
+        return "refused", "NOT DELIVERED (the hub named no session for the role)"
 
-    def _record(self, w: Wait, found: tuple[str, str, str] | None, due: dt.datetime | None, now: dt.datetime,
-                why: str, delivered: bool = False) -> None:
-        rec = self.ledger.live_row(w.rid)
+    def _record(self, w: Wait, found: Executor | None, due: dt.datetime | None, now: dt.datetime, why: str,
+                outcome: Outcome = "refused") -> None:
+        rec: Json | None = self.ledger.live_row(w.rid)
         if rec is None:
             rec = {"issue": w.key, "kind": w.kind, "node": w.node, "first_seen": iso(now), "attempts": [],
                    "id": str(uuid.uuid4())}
@@ -484,12 +611,19 @@ class Driver:
         rec["waited"] = w.waited
         if found is None:
             rec["due"], rec["executor"], rec["executor_name"], rec["no_executor"] = None, None, None, why
+            rec.pop("role", None)
             return
-        sid, label, _ = found
         rec.pop("no_executor", None)
-        rec["due"], rec["executor"], rec["executor_name"] = iso(due) if due else None, sid, label
-        rec["attempts"].append({"at": iso(now), "executor": sid, "name": label, "due": iso(due) if due else None,
-                                "delivered": delivered})
+        rec["due"], rec["executor"], rec["executor_name"] = iso(due) if due else None, found.address, found.label
+        attempt: Json = {"at": iso(now), "executor": found.address, "name": found.label,
+                         "due": iso(due) if due else None, "delivered": outcome == "delivered"}
+        if found.role:
+            rec["role"] = attempt["role"] = True
+        else:
+            rec.pop("role", None)
+        if outcome == "kept":
+            attempt["kept"] = True
+        rec["attempts"].append(attempt)
 
     def _clear_gone(self, waits: list[Wait], data: dict, now: dt.datetime) -> None:
         """A row this run covered and no longer sees was acknowledged (a session replied, cited or resolved it, which

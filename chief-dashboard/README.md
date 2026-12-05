@@ -132,6 +132,33 @@ shut down on 2026-11-08, since nobody authorized them, and the unit file is
 deleted; serve the page by hand (`chief-dashboard serve --socket <path>`) while prototyping, and nothing starts
 it on its own.
 
+## The re-drive
+
+`chief-dashboard dispatch-check` sends one Envoy message for each row that waits on an agent, and sets a time to
+acknowledge by (`chief_dashboard/redrive.py`). The message is always from an agent, never from Sami or a daemon.
+It goes to the first of these that can take it:
+
+1. the session whose comment Sami replied to;
+2. the session that opened the ask;
+3. the session that claims the issue;
+4. the Legion architect that claims the issue, or the nearest issue above it;
+5. for a row that is not Legion work, the lead the stream's scoreboard names;
+6. for a row that is not Legion work, the project's only stream lead.
+
+A session must be alive (listed by Dispatch, or in a tmux pane on this box). The architect gets the message through
+its Envoy role, `legion-<deployment>-<issue>-architect`, with the deployment read from its session's machine
+(`legion-<deployment>-daemon`). The hub gives the message to the role's live holder, or hands it to the Legion daemon
+of a stopped holder. With no live holder and no hand-off, it keeps the message for the role's next holder only when
+the sender names its own session. The re-drive names the first of `OMP_SESSION_ID`, `CLAUDE_CODE_SESSION_ID` and
+`DISPATCH_SESSION_ID` that is set and not empty; an OMP session in a Legion pod has only `DISPATCH_SESSION_ID`. With
+none set, as from a timer, it names no session, and the hub keeps nothing for it. The drive line says which of these
+happened, or `NOT DELIVERED`. A later run inside the row's time says only whether that drive was sent, kept or
+`NOT DELIVERED`.
+
+A Legion controller is never sent a row, wherever it appears: it drops every message from another agent, and the hub
+still reports the message as delivered. A row that nothing above can take prints as `DISPATCH-NO-EXECUTOR`, with what
+was checked about each candidate, for the chief to place by hand.
+
 ## Who may act as Sami
 
 Anyone on the tailnet can read the page. Two things act as Sami, and are accepted only when the socket's peer is
