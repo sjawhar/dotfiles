@@ -32,7 +32,8 @@ What it does with each WAITING-ON-US row:
 3. **Sends one message** naming the ask, Sami's answer, how long the row has waited, and what an acknowledgement is:
    a reply in the ask's own thread saying it is received, what is being done, and by when. The drive line says what
    the hub answered: sent, handed to the Legion daemon of the architect's stopped session, kept for the role's next
-   holder until a time, or NOT DELIVERED. A later run inside the row's time says the same of that drive.
+   holder until a time, or NOT DELIVERED. A later run inside the row's time says only whether that drive was sent,
+   kept or NOT DELIVERED.
 4. **Reports the number that matters** on the next run: `DISPATCH-PAST-ACK`, one line per row whose time to
    acknowledge has passed with no reply, and its count in the summary. That is the number to drive to zero, not the
    raw waiting count. A row past its time is driven again, to the executor that resolves now.
@@ -73,7 +74,7 @@ LEGION_CONTROLLER = "Legion controller"
 # The machine a Legion deployment's sessions register from ("legion-infra-daemon"): its middle is the deployment's
 # project token, which each role token of that deployment carries (roleToken in @legion/contracts).
 LEGION_MACHINE = re.compile(r"legion-([a-z0-9]+)-daemon")
-ISSUE_KEY = re.compile(r"([A-Z][A-Z0-9]*)-([0-9]+)")
+ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9]*-[0-9]+")
 SESSION_FILE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl")
 # Removed from the lead roster on 2026-10-29 (/mnt/nvme/sami/chief/leads.json). A scoreboard that still names one of
 # them names no lead: the check must not hand work to a session Sami has taken off the roster.
@@ -294,8 +295,7 @@ Outcome = Literal["delivered", "kept", "refused"]
 @dataclass(frozen=True)
 class Executor:
     """Whom a row is sent to: an agent session by its id, or, with ROLE set, a Legion architect by its Envoy role
-    token. A role reaches the session that holds it now. When no session holds it live, the hub hands the message to
-    the Legion daemon of the role's stopped session, or keeps it for the role's next holder."""
+    token (`envoy_role_publish` says what the hub does with a role's message)."""
 
     address: str
     label: str
@@ -384,7 +384,7 @@ class Driver:
         is off the roster, so nothing was left. A claim held by a session that did not act after the answer, or by
         one that is off the roster and silent, is passed over as before.
 
-        Legion work (`legion`) never goes to a stream's lead or the project's: a coach does not run somebody's Legion
+        Legion work (`legion`) never goes to a stream's lead or the project's: a lead does not run somebody's Legion
         tree. Legion work with no architect, and no live session that replied, asked or claims, is NO-EXECUTOR, and a
         note says so."""
         out: list[Executor] = []
@@ -415,13 +415,14 @@ class Driver:
         architect, note = self.architect(w, data, controllers)
         if note:
             notes.append(note)
-        if architect is not None and architect.role:
-            out.append(architect)
-        elif architect is not None:
-            add(architect.address, architect.label, architect.why)
-        if architect is not None or self.legion(w, data, controllers):
-            if architect is None:
-                notes.append(f"{w.key} is Legion work, and no Legion architect claims it or an issue above it")
+        if architect is not None:
+            if architect.role:
+                out.append(architect)
+            else:
+                add(architect.address, architect.label, architect.why)
+            return out, notes
+        if self.legion(w, data, controllers):
+            notes.append(f"{w.key} is Legion work, and no Legion architect claims it or an issue above it")
             return out, notes
         for k in ancestry(meta, w.key):
             if "stream" in (meta.get(k) or {}).get("labels", []) or k in streams:
@@ -454,11 +455,11 @@ class Driver:
             a: Json = ((meta.get(k) or {}).get("claim") or {}).get("actor") or {}
             if not is_architect(a, live, controllers):
                 continue
-            label, tree = title_of(a, live), "" if k == w.key else f", and {w.key} is in its tree"
+            label = title_of(a, live)
+            tree = "" if k == w.key else f", and {w.key} is in its tree"
             deployment = LEGION_MACHINE.fullmatch((a.get("origin") or {}).get("machine") or "")
-            issue = ISSUE_KEY.fullmatch(k)
-            if deployment and issue:
-                role = f"legion-{deployment[1]}-{issue[1].lower()}-{issue[2]}-architect"
+            if deployment and ISSUE_KEY.fullmatch(k):
+                role = f"legion-{deployment[1]}-{k.lower()}-architect"
                 return Executor(role, label, f"you are the Legion architect of {k} (role {role}){tree}", role=True), ""
             return (Executor(a["id"], label, f"you are the Legion architect of {k}{tree}"),
                     f"the claim of {k} names no Legion deployment, so no Envoy role reaches its architect")
@@ -566,16 +567,15 @@ class Driver:
         text = message(w, server, new_due, now, attempt, found.why)
         outcome, how = self._send(w, found, text, attempt)
         self._record(w, found, new_due, now, why="", outcome=outcome)
-        where = "" if detail in ("running", "role") else f", {detail}: the message waits for it"
+        where = "" if found.role or detail == "running" else f", {detail}: the message waits for it"
         before = (f"; drive {attempt - 1} went to {name} ({shown}), a Legion controller, which drops a message from "
                   "another agent") if dropped else ""
         return f"drive {attempt}: {found.label} ({found.shown}){where}; {how}; acknowledge by {iso(new_due)}{before}"
 
     def _send(self, w: Wait, to: Executor, text: str, attempt: int) -> tuple[Outcome, str]:
         """(what the send came to, what the drive line says of it). A session send is delivered when the hub names
-        its recipient. A role publish (`envoy_role_publish`) is delivered when the hub names the role's live holder,
-        or the stopped session whose Legion daemon it handed the message to; it is kept when the hub keeps it for the
-        role's next live holder; and the hub's 404, which keeps nothing, is a refusal like any failed send."""
+        its recipient; a role publish is read from the hub's answer as `envoy_role_publish` gives it. A failed send,
+        the hub's 404 for a role among them, is a refusal."""
         self.sent.append((w.rid, to.address, text))
         if self.dry_run:
             return "delivered", "would send"
@@ -589,6 +589,7 @@ class Driver:
             if env.get("recipient"):
                 return "delivered", "sent"
             return "refused", "NOT DELIVERED (no listener on Envoy now)"
+        # A kept answer can also name the role's lapsed holder, so `kept` is read before `holder`.
         if env.get("kept"):
             until = env.get("kept_until")
             when = f" until {dt.datetime.fromtimestamp(until / 1000, dt.UTC):%H:%M}Z" if isinstance(until, int) else ""
@@ -600,7 +601,7 @@ class Driver:
         return "refused", "NOT DELIVERED (the hub named no session for the role)"
 
     def _record(self, w: Wait, found: Executor | None, due: dt.datetime | None, now: dt.datetime, why: str,
-                outcome: Outcome = "delivered") -> None:
+                outcome: Outcome = "refused") -> None:
         rec: Json | None = self.ledger.live_row(w.rid)
         if rec is None:
             rec = {"issue": w.key, "kind": w.kind, "node": w.node, "first_seen": iso(now), "attempts": [],

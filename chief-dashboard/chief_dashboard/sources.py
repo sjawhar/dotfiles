@@ -108,12 +108,16 @@ def envoy_sessions(timeout: float = 20) -> list[dict]:
     return got if isinstance(got, list) else got.get("sessions") or []
 
 
+# The variables that name the agent session a program runs inside, in the order `caller_session` reads them.
+SESSION_MARKERS = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID")
+
+
 def caller_session() -> str | None:
     """The agent session this program runs inside, from the first of these that is set and not empty:
     `OMP_SESSION_ID` and `CLAUDE_CODE_SESSION_ID`, which scripts/envoy reads, then `DISPATCH_SESSION_ID`, the id the
     Dispatch plugin exports into an agent's shell (an OMP session in a Legion pod has only this one). None when none
     is set, as from a timer: the program then names no session."""
-    for name in ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID"):
+    for name in SESSION_MARKERS:
         if session := os.environ.get(name):
             return session
     return None

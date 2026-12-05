@@ -33,13 +33,12 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 - Legion merges the work it produces.
 - GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
-- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer.
-  - If the PR links no Dispatch issue, search Dispatch for one. Create an issue for the review only when none exists. Ask for no separate review issue when the PR already links one.
-  - Read that issue's role holders: `dispatch api --path /api/v1/issues/<KEY>/role-holders`. In `holders`, find the entry whose `role` is `reviewer`. Its `session` is the recipient.
-  - Send that reviewer the PR and its head: `dispatch comment --issue <KEY> --mention session:<reviewer-id> --body '<PR URL> at <head>: review requested'`.
-  - If no reviewer is recorded, use `dispatch comment --issue <KEY> --body '<PR URL> at <head>: Legion review required, no reviewer recorded'` on that same issue.
-  - After each push, send the new head the same way: to the reviewer, or in a new comment while none is recorded.
-  - Do not ask a controller to select or forward the reviewer.
+- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer. Do not ask a controller to select or forward the reviewer. Ask for the review this way:
+  1. Find `<KEY>`, the Dispatch issue the PR links. If the PR links none, search Dispatch for one first, and create an issue for the review only when none exists. Ask for no separate review issue when the PR already links one.
+  2. Read that issue's role holders: `dispatch api --path /api/v1/issues/<KEY>/role-holders`. In `holders`, find the entry whose `role` is `reviewer`. Its `session` is `<reviewer-id>`.
+  3. Send that reviewer the PR and its head: `dispatch comment --issue <KEY> --mention session:<reviewer-id> --body '<PR URL> at <head>: review requested'`.
+  4. If no reviewer is recorded, record the required review on that same issue: `dispatch comment --issue <KEY> --body '<PR URL> at <head>: Legion review required, no reviewer recorded'`.
+  5. After each push, send the new head the same way: to the reviewer, or in a new comment while none is recorded.
 - Nothing on a dev box posts as the Legion review App.
 
 ## theorem-labs/*

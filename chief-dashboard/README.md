@@ -150,9 +150,10 @@ its Envoy role, `legion-<deployment>-<issue>-architect`, with the deployment rea
 (`legion-<deployment>-daemon`). The hub gives the message to the role's live holder, or hands it to the Legion daemon
 of a stopped holder. With no live holder and no hand-off, it keeps the message for the role's next holder only when
 the sender names its own session. The re-drive names the first of `OMP_SESSION_ID`, `CLAUDE_CODE_SESSION_ID` and
-`DISPATCH_SESSION_ID` that is set; an OMP session in a Legion pod has only `DISPATCH_SESSION_ID`. With none set, as
-from a timer, it names no session, and the hub keeps nothing for it. The drive line says which of these happened,
-or `NOT DELIVERED`, and a later run inside the row's time says the same of that drive.
+`DISPATCH_SESSION_ID` that is set and not empty; an OMP session in a Legion pod has only `DISPATCH_SESSION_ID`. With
+none set, as from a timer, it names no session, and the hub keeps nothing for it. The drive line says which of these
+happened, or `NOT DELIVERED`. A later run inside the row's time says only whether that drive was sent, kept or
+`NOT DELIVERED`.
 
 A Legion controller is never sent a row, wherever it appears: it drops every message from another agent, and the hub
 still reports the message as delivered. A row that nothing above can take prints as `DISPATCH-NO-EXECUTOR`, with what

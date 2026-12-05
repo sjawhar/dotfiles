@@ -53,15 +53,12 @@ class Hub:
         self.got: list[dict] = []
 
 
-SESSION_MARKERS = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID")
-
-
 @pytest.fixture(autouse=True)
 def no_real_hub(tmp_path, monkeypatch):
     """No test reaches the machine's own Envoy hub: the config is a file that does not exist, and the session that
     runs the tests is not the caller a publish names."""
     monkeypatch.setattr(sources, "ENVOY_CONFIG", tmp_path / "no-envoy.json")
-    for name in SESSION_MARKERS:
+    for name in sources.SESSION_MARKERS:
         monkeypatch.delenv(name, raising=False)
 
 
@@ -87,7 +84,7 @@ def hub(tmp_path, monkeypatch):
             pass
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.01), daemon=True).start()
     config = tmp_path / "envoy.json"
     config.write_text(json.dumps({"envoy": {"url": f"http://127.0.0.1:{srv.server_port}"}}))
     monkeypatch.setattr(sources, "ENVOY_CONFIG", config)
@@ -105,8 +102,10 @@ def driver(tmp_path, sent=None, *, dry_run=False, ack_minutes=60, panes=None, sc
 def architect(sid: str, key: str, machine: str | None = "legion-bet-daemon") -> dict:
     """A Legion architect's session as Dispatch records it on its claim: its title, and the machine the sessions of
     its deployment register from."""
-    origin = {"session_title": f"Legion architect · {key}"} | ({"machine": machine} if machine else {})
-    return {"kind": "session", "id": sid, "origin": origin}
+    a = session(sid, f"Legion architect · {key}")
+    if machine:
+        a["origin"]["machine"] = machine
+    return a
 
 
 def answered(key: str = "BET-1", ask_id: str = "q1", hours: float = 60, author=None, live=(LIVE,), extra=(),
@@ -227,10 +226,8 @@ def test_a_reply_in_a_comment_thread_goes_to_the_session_he_answered_before_the_
     """Sami replied under a live session's comment; the stream's scoreboard names another live session. The one he
     answered takes it: the lead has not read the thread (LINUX-1500, where the lead sat on it 34 minutes)."""
     sent = Sent()
-    events = [ev("comment.created", session(LIVE, "PIPE: task pipeline"), 3, id="c1", body="What I found"),
-              ev("comment.created", SAMI, 2, id="c2", reply_to="c1", thread_root_id="c1", body="What did we learn?")]
-    api = FakeDispatch([issue("BET-1", status="backlog", events=events, parent="BET-59"),
-                        issue("BET-59", status="backlog", labels=["stream"])], live=(LEAD, LIVE))
+    api = comment_reply_to(session(LIVE, "PIPE: task pipeline"), live=(LEAD, LIVE), parent="BET-59")
+    api.issues["BET-59"] = issue("BET-59", status="backlog", labels=["stream"])
     streams = {"BET-59": {"project": "BET", "lead": {"title": "ORCH", "session": LEAD}}}
     lines = run(api, driver(tmp_path, sent), streams=streams)
 
@@ -328,7 +325,8 @@ def test_a_role_message_delivered_kept_or_refused_is_recorded_and_reported_as_su
 
 @pytest.mark.parametrize(("markers", "caller"), [
     pytest.param({"DISPATCH_SESSION_ID": LIVE}, LIVE, id="an OMP session in a Legion pod has only the Dispatch marker"),
-    pytest.param({"OMP_SESSION_ID": ASKER, "DISPATCH_SESSION_ID": LIVE}, ASKER, id="the harness's own marker first"),
+    pytest.param({"OMP_SESSION_ID": ASKER, "CLAUDE_CODE_SESSION_ID": LEAD, "DISPATCH_SESSION_ID": LIVE}, ASKER,
+                 id="the harness's own marker first"),
     pytest.param({"CLAUDE_CODE_SESSION_ID": ASKER, "DISPATCH_SESSION_ID": LIVE}, ASKER,
                  id="Claude Code's own id over a Dispatch marker its parent left"),
     pytest.param({"DISPATCH_SESSION_ID": ""}, None, id="an empty marker names no session"),
@@ -358,14 +356,15 @@ def test_a_role_publish_is_an_agent_s_names_the_session_that_runs_it_and_raises_
 
 
 def comment_reply_to(actor: dict, live=(CTRL,), parent=None) -> FakeDispatch:
-    """BET-1 with Sami's reply under ACTOR's comment, and nothing else that could take it."""
+    """BET-1, under PARENT when one is given, with Sami's reply under ACTOR's comment, and nothing else that could
+    take it."""
     events = [ev("comment.created", actor, 3, id="c1", body="What I found"),
               ev("comment.created", SAMI, 2, id="c2", reply_to="c1", thread_root_id="c1", body="What did we learn?")]
     return FakeDispatch([issue("BET-1", status="backlog", events=events, parent=parent)], live=live)
 
 
-def under_stream(key: str) -> FakeDispatch:
-    api = answered(parent=key, live=(CTRL,))
+def under_stream(key: str, live=(CTRL,), labels=()) -> FakeDispatch:
+    api = answered(parent=key, labels=labels, live=live)
     api.issues[key] = issue(key, status="backlog", labels=["stream"])
     return api
 
@@ -451,17 +450,12 @@ def test_legion_work_no_architect_claims_is_no_executor_and_goes_to_no_coach_or_
 def test_legion_work_no_architect_claims_goes_to_no_lead_of_the_stream_above_it(tmp_path, hub):
     """BET-1 hangs off the stream issue BET-59, whose lead is live. Legion work goes to no stream's lead, so with no
     architect it is NO-EXECUTOR; the same row outside Legion goes to that lead, by the stream rule."""
-    def under_bet_59(labels: list[str]) -> FakeDispatch:
-        api = answered(parent="BET-59", labels=labels, live=(LEAD,))
-        api.issues["BET-59"] = issue("BET-59", status="backlog", labels=["stream"])
-        return api
-
     streams = {"BET-59": {"project": "BET", "lead": {"title": "FRAC", "session": LEAD}}}
     sent = Sent()
-    legion = run(under_bet_59(["legion"]), driver(tmp_path, sent), streams=streams)
+    legion = run(under_stream("BET-59", live=(LEAD,), labels=["legion"]), driver(tmp_path, sent), streams=streams)
     assert sent == [] and hub.got == [] and len(found(legion, "NO-EXECUTOR")) == 1
 
-    run(under_bet_59([]), driver(tmp_path / "b", sent), streams=streams)
+    run(under_stream("BET-59", live=(LEAD,)), driver(tmp_path / "b", sent), streams=streams)
     assert [s["to"] for s in sent] == [LEAD]
     assert "you lead stream BET-59, which BET-1 belongs to" in sent[0]["message"]
 
