@@ -4,11 +4,13 @@
 # gcloud's own start-up against this box's load. The load average was 228 when this was written
 # (2026-10-30), and a cold `gcloud auth print-access-token` call costs ~2.5 s unloaded.
 #
-# It backs scripts/gcloud-metadata-emulator. Until 2026-11-29 it also backed omp's custom `vertex` provider, which
-# went when the model gateway took Gemini (dispatch://INFRA-5923). The token is the box's keyless identity (on
-# sami-devbox, the account the metadata relay serves: dev-box@theorem-agent-infra once
-# installers/agent-identity.sh switches the host to it, the VM's own dev-sjawhar@ before), so nothing here is key
-# material and the cache holds only a token that expires by itself.
+# It backs scripts/gcloud-metadata-emulator. On sami-devbox it is also the key command of omp's built-in
+# `google-vertex` provider (omp/models.local.yml; the custom `vertex` until 2026-12-05, dispatch://INFRA-5923), where
+# omp only needs it to print a value: omp signs a Vertex `/endpoints/openapi` call with its own Application Default
+# Credentials, which on that box are the metadata server's account (dev-sjawhar@theorem-agent-infra on 2026-12-05).
+# The token is the box's keyless identity (on sami-devbox, the account the metadata relay serves:
+# dev-box@theorem-agent-infra once installers/agent-identity.sh switches the host to it, the VM's own dev-sjawhar@
+# before), so nothing here is key material and the cache holds only a token that expires by itself.
 #
 # Google's access tokens are opaque, not JWTs, so freshness comes from the cache
 # file's age and not from a claim inside it: a mint lives 3600 s and the cache is
