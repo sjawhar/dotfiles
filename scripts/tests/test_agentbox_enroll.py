@@ -509,7 +509,10 @@ class EnrollFixture(unittest.TestCase):
         """A directory that stands for the host's own /run/user/<uid>/agent-secrets: the helper's
         socket, and with `key` the key.pem a host session's client signs with before it asks the
         socket (legion-envoy-v30.21.1 cmd/agent-secrets identity.go keyDir, main.go selectSigner)."""
-        host = self.root / "host-run-user" / "agent-secrets"
+        # Unix socket paths must fit even when TMPDIR does not.
+        temp_dir = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp_dir.cleanup)
+        host = Path(temp_dir.name) / "host-run-user" / "agent-secrets"
         host.mkdir(parents=True)
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(str(host / "helper.sock"))
