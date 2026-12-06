@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 ENVOY_CONFIG = Path(os.environ.get("ENVOY_CONFIG_FILE", Path.home() / ".config" / "legion" / "envoy.json"))
 
@@ -74,28 +75,28 @@ class Dispatch:
         return self.get("/api/v1/agents")
 
 
+def _envoy_post(path: str, fields: dict[str, object], message: str, idempotency_key: str,
+                timeout: float) -> dict[str, Any]:
+    hub = _config()["envoy"]["url"].rstrip("/")
+    body = {**fields, "message": message, "idempotency_key": idempotency_key, "urgency": "med",
+            "expects_reply": "optional"}
+    req = urllib.request.Request(
+        f"{hub}{path}",
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    return json.loads(_open(req, timeout))
+
+
 def envoy_send(session_id: str, message: str, idempotency_key: str, timeout: float = 20,
                source: str = "human") -> dict:
     """Send `message` to `session_id`; the hub's envelope. Its `recipient` is set when the hub routed it to a live
     subscriber of that session. A retry with the same key is one message. `source` is who the message is from:
     `human` is Sami himself, which agents act on as his own words, and `agent` is this program (the dispatch-check
     re-drive, which carries his answer but is not him)."""
-    hub = _config()["envoy"]["url"].rstrip("/")
-    body = {
-        "source": source,
-        "target_session": session_id,
-        "message": message,
-        "idempotency_key": idempotency_key,
-        "urgency": "med",
-        "expects_reply": "optional",
-    }
-    req = urllib.request.Request(
-        f"{hub}/v1/messages/send",
-        data=json.dumps(body).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    return json.loads(_open(req, timeout))
+    return _envoy_post("/v1/messages/send", {"source": source, "target_session": session_id}, message,
+                       idempotency_key, timeout)
 
 
 def envoy_sessions(timeout: float = 20) -> list[dict]:
@@ -107,15 +108,37 @@ def envoy_sessions(timeout: float = 20) -> list[dict]:
     return got if isinstance(got, list) else got.get("sessions") or []
 
 
-def envoy_role(role: str, timeout: float = 20) -> dict | None:
-    """The hub's record of ROLE (`holder` is the session that holds it, `title` that session's title), or None when
-    nobody holds it (the hub answers 404). The re-drive names a Legion controller by it."""
-    hub = _config()["envoy"]["url"].rstrip("/")
-    req = urllib.request.Request(f"{hub}/v1/roles/{urllib.parse.quote(role, safe='')}", method="GET")
-    try:
-        got = json.loads(_open(req, timeout))
-    except SourceError as e:
-        if isinstance(e.__cause__, urllib.error.HTTPError) and e.__cause__.code == 404:
-            return None
-        raise
-    return got if isinstance(got, dict) and got.get("holder") else None
+# The variables that name the agent session a program runs inside, in the order `caller_session` reads them.
+SESSION_MARKERS = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID")
+
+
+def caller_session() -> str | None:
+    """The agent session this program runs inside, from the first of these that is set and not empty:
+    `OMP_SESSION_ID` and `CLAUDE_CODE_SESSION_ID`, which scripts/envoy reads, then `DISPATCH_SESSION_ID`, the id the
+    Dispatch plugin exports into an agent's shell (an OMP session in a Legion pod has only this one). None when none
+    is set, as from a timer: the program then names no session."""
+    for name in SESSION_MARKERS:
+        if session := os.environ.get(name):
+            return session
+    return None
+
+
+def envoy_role_publish(role: str, message: str, idempotency_key: str, timeout: float = 20) -> dict[str, Any]:
+    """Publish `message` to the session that holds the Envoy role ROLE; the hub's answer. The message is always from
+    an agent (`source` agent), never from a person or a daemon, and names the agent session that runs this program as
+    `source_session` when there is one (`caller_session`). The hub answers:
+
+    - 200 with `holder` when the role's live holder took the message, or with `recipient` when no session holds it
+      live and the hub handed the message to the Legion daemon of the role's stopped session, which wakes it;
+    - 202 with `kept` true when it keeps the message for the role's next live holder until `kept_until` (ms), and
+      raises a wake for the role. When the publish names a sender session, the hub tells that session if the kept
+      copy expires unread;
+    - 404, which raises SourceError here, when it kept nothing; its answer says why.
+
+    The topic names the role alone (`notifications.role.<role>`), as Legion's own messages to an architect do.
+    `handoff` asks for the hand-off from a hub that would not try it for this sender by default. A retry with the
+    same key is one message."""
+    fields: dict[str, object] = {"source": "agent", "topic": f"notifications.role.{role}", "handoff": True}
+    if session := caller_session():
+        fields["source_session"] = session
+    return _envoy_post("/v1/messages/publish", fields, message, idempotency_key, timeout)

@@ -427,11 +427,22 @@ def test_dispatch_is_read_at_the_meetings_pace_only_while_the_room_is_in_use(roo
     assert room.wait_seconds() == standup.QUIET_SECONDS
     standup.body(room, can_send=True)  # someone opens it
     assert room.wait_seconds() == standup.POLL_SECONDS
-    room.looked = 0.0
+    room.looked = None
     room._dispatch.data[0]["replies"].append(
         msg("m9", standup.datetime.now(standup.UTC).isoformat(), "Just said.", LEAD, "VERIFY: OSS Verify lead"))
     room.refresh()
     assert room.wait_seconds() == standup.POLL_SECONDS  # a meeting in progress, whoever is watching
+
+
+def test_a_room_nobody_opened_is_quiet_on_a_freshly_booted_machine(room, monkeypatch):
+    monkeypatch.setattr(standup.time, "monotonic", lambda: 10.0)  # the clock ten seconds after boot, as on a new CI VM
+    room.refresh()
+    old = standup.datetime.now(standup.UTC) - timedelta(hours=3)
+    for ln in room.lines:
+        ln.at = old
+    assert room.wait_seconds() == standup.QUIET_SECONDS  # nobody has opened the page since boot
+    standup.body(room, can_send=True)
+    assert room.wait_seconds() == standup.POLL_SECONDS
 
 
 # ------------------------------------------------------------------------------------- the page and its routes

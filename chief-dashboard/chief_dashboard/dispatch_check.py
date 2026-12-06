@@ -10,8 +10,10 @@ the open asks of the project and of each extra issue's project, then for each op
 issue the issue and its last 200 events, the parents of those issues, each claimed open issue's plan, and the audit
 table. For each of Sami's comments and ask answers that nothing on its own issue followed, it also reads the comment or
 ask (its replies, whether it is resolved) and what cites it from any issue (GET /api/v1/references, the `Referenced by`
-of `dispatch read`). GitHub GraphQL, with the GitHub App token `gh-app-token agent --owner ORG` mints, gives the pull
-requests of ORG that name each issue in triage or in_progress, plus the pull requests linked on the issue. Prints:
+of `dispatch read`). With the re-drive on, it also reads the role holders of each waiting row's issue and of every
+issue above it (GET /api/v1/issues/<KEY>/role-holders). GitHub GraphQL, with the GitHub App token
+`gh-app-token agent --owner ORG` mints, gives the pull requests of ORG that name each issue in triage or in_progress,
+plus the pull requests linked on the issue. Prints:
 
   DISPATCH-UNOWNED        an issue of the project in triage or in_progress, or an extra issue that is not done, with no
                           claim or with a claim whose session is not running; a release-queue issue in triage
@@ -56,11 +58,14 @@ requests of ORG that name each issue in triage or in_progress, plus the pull req
                           printed the same 12 INFRA rows;
   DISPATCH-PAST-ACK       a driven row with no reply in its thread after the time its executor was given. This is
                           the count to drive to zero, not the raw waiting count. The row is driven again;
-  DISPATCH-NO-EXECUTOR    a waiting row that no session can take: nobody opened it, nobody claims the issue and its
-                          stream names no live lead. A live claim holder that acted on the issue after Sami wrote
-                          takes the row whatever the lead roster says, since it has already taken the issue; a
-                          claim held by a dead session, or by an off-roster one that stayed silent, leaves the row
-                          here. It is listed for the chief to place by hand, never dropped;
+  DISPATCH-NO-EXECUTOR    a waiting row that no session can take: nobody opened it, nobody claims the issue, no
+                          Legion architect owns it or an issue above it (none is recorded in that issue's `architect`
+                          role or holds its claim), and its stream names no live lead (a stream's lead never takes
+                          Legion work). A live claim holder that acted on the issue after
+                          Sami wrote takes the row whatever the lead roster says, since it has already taken the
+                          issue; a claim held by a dead session, or by an off-roster one that stayed silent, leaves
+                          the row here. A Legion controller is never an executor, so a row that only a controller
+                          could take is here too. It is listed for the chief to place by hand, never dropped;
   DISPATCH-STATUS         an issue in triage while work runs on it (a live claim, an agent comment or message in the
                           last 24 hours, or an open pull request DELIVERING it; agent comments on a release-queue issue
                           in triage do not count): it should be in_progress; and one
@@ -85,17 +90,18 @@ that stream's lead session when the stream's scoreboard names one; else `no owne
 key it names, else the audit's own issue. `--owner PREFIX` prints only the findings whose owner session id starts with
 PREFIX (a lead runs it for itself); the summary then counts those.
 
-The re-drive is on by default: it sends over Envoy to agent sessions only, never to a person, and keeps its ledger
-at `$DASHBOARD_STATE_DIR/redrive.json` (`--redrive-state`). `--redrive-dry-run` names the executor and the time for
-each row and sends and records nothing; `--no-redrive` prints the rows only, and the summary then ends `re-drive
-off`, so a zero PAST-ACK count is never read as "nothing is past its time". `--ack-minutes` sets how long an
-executor has to reply. A session the agent registry does not list is looked up in this box's tmux panes and its
-pane is read for the pause screen before it is passed over: a paused lane keeps the row and gets the message.
+The re-drive is on by default: it sends over Envoy, as an agent, to agent sessions only, never to a person or a Legion
+controller. A Legion architect gets its rows through its Envoy role, which the hub answers for while the architect's
+pod is released. The ledger is `$DASHBOARD_STATE_DIR/redrive.json` (`--redrive-state`). `--redrive-dry-run` names the
+executor and the time for each row and sends and records nothing; `--no-redrive` prints the rows only, and the summary
+then ends `re-drive off`, so a zero PAST-ACK count is never read as "nothing is past its time". `--ack-minutes` sets
+how long an executor has to reply. A session the agent registry does not list is looked up in this box's tmux panes
+and its pane is read for the pause screen before it is passed over: a paused lane keeps the row and gets the message.
 Nothing here calls a session dead, and nothing restarts one.
 
 `--as-of TIME` judges the events, replies, resolutions and citations as they stood at TIME (later ones are dropped,
-ages count from TIME); claims, live sessions, open asks, plans, pull requests and statuses are still read as they are
-now.
+ages count from TIME); claims, role holders, live sessions, open asks, plans, pull requests and statuses are still
+read as they are now.
 
 Exits non-zero when a Dispatch read fails (for one project of several, the others still print)."""
 
@@ -114,7 +120,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .redrive import ACK_MINUTES, NOT_LEADS, STATE_DIR, Driver, Ledger, Wait
+from .redrive import ACK_MINUTES, NOT_LEADS, STATE_DIR, Driver, Ledger, Wait, ancestry
 from .sources import Dispatch, SourceError
 
 SAMI = "sami@theorem.dev"
@@ -953,6 +959,12 @@ def run(api: Dispatch, scope: Scope, github: PrReader, project_keys: list[str], 
     data = read(api, scope, github, project_keys, streams, now)
     out, waits = evaluate(data, scope, now)
     if drive is not None:
+        # The sessions Dispatch records in each role of every waiting row's issue and of each issue above it: the
+        # Legion architect that owns a row is among them (`redrive.Driver.architect`).
+        keys = sorted({k for w in waits for k in ancestry(data["meta"], w.key)})
+        with cf.ThreadPoolExecutor(24) as pool:
+            holders = pool.map(lambda k: _get(api, f"issues/{k}/role-holders")["holders"], keys)
+            data["role_holders"] = dict(zip(keys, holders, strict=True))
         drive(out, waits, data, now, scope.project, owner_of=owner_of, owner=owner)
     return report(out, data, scope, now, owner, "" if drive is not None else "; re-drive off")
 

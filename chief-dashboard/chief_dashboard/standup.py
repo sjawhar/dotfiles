@@ -293,7 +293,9 @@ class Room:
         self.read_at: datetime | None = None
         self.lines: list[Line] = self._load()
         self._synth_lock = threading.Lock()
-        self.looked: float = 0.0  # when the page was last shown, so a watched room is read at the meeting's pace
+        # when the page was last shown, so a watched room is read at the meeting's pace; None until it is first shown,
+        # since a monotonic clock may start near zero on a freshly booted machine
+        self.looked: float | None = None
 
     # ------------------------------------------------------------------------------------------ the lines
     def dispatch(self) -> Dispatch:
@@ -494,7 +496,7 @@ class Room:
         """How long to wait before reading Dispatch again: the meeting's pace while someone is watching the page or
         something was said recently, and once every QUIET_SECONDS otherwise, so a room nobody is in is no standing
         load on Dispatch."""
-        if time.monotonic() - self.looked < WATCHED_SECONDS:
+        if self.looked is not None and time.monotonic() - self.looked < WATCHED_SECONDS:
             return POLL_SECONDS
         lines = self.all_lines()
         if not lines:

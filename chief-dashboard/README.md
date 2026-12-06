@@ -132,6 +132,38 @@ shut down on 2026-11-08, since nobody authorized them, and the unit file is
 deleted; serve the page by hand (`chief-dashboard serve --socket <path>`) while prototyping, and nothing starts
 it on its own.
 
+## The re-drive
+
+`chief-dashboard dispatch-check` sends one Envoy message for each row that waits on an agent, and sets a time to
+acknowledge by (`chief_dashboard/redrive.py`). The message is always from an agent, never from Sami or a daemon.
+It goes to the first of these that can take it:
+
+1. the session whose comment Sami replied to;
+2. the session that opened the ask;
+3. the session that claims the issue;
+4. the Legion architect that owns the issue, else the one that owns the nearest issue above it. An issue's architect
+   is the session Dispatch records in its `architect` role, else the Legion architect that holds its claim. A Legion
+   child has an architect of its own and carries no claim;
+5. for a row that is not Legion work, the lead the stream's scoreboard names;
+6. for a row that is not Legion work, the project's only stream lead.
+
+A session must be alive (listed by Dispatch, or in a tmux pane on this box). A Legion architect gets the message
+through its Envoy role, `legion-<deployment>-<issue>-architect`, whether it owns the issue or wrote the comment or
+opened the ask; for the last two, the issue is the one its title names. The deployment is read from a session's
+machine (`legion-<deployment>-daemon`): the architect's own for a comment or an ask, else that of the nearest Legion
+architect's claim on the issue or above it, since a child runs in its tree's deployment. The hub gives the message
+to the role's live holder, or hands it to the Legion daemon of a stopped holder. With no live holder and no
+hand-off, it keeps the message for the role's next holder until a time, or answers 404 and keeps nothing. The
+re-drive names the first of `OMP_SESSION_ID`, `CLAUDE_CODE_SESSION_ID` and `DISPATCH_SESSION_ID` that is set and not
+empty as the sender's session, so that the hub can tell that session when a kept copy expires unread; an OMP session
+in a Legion pod has only `DISPATCH_SESSION_ID`. With none set, as from a timer, it names no session. The drive line
+says which of these happened, or `NOT DELIVERED`. A later run inside the row's time says only whether that drive was
+sent, kept or `NOT DELIVERED`.
+
+A Legion controller is never sent a row, wherever it appears: it drops every message from another agent, and the hub
+still reports the message as delivered. A row that nothing above can take prints as `DISPATCH-NO-EXECUTOR`, with what
+was checked about each candidate, for the chief to place by hand.
+
 ## Who may act as Sami
 
 Anyone on the tailnet can read the page. Two things act as Sami, and are accepted only when the socket's peer is
@@ -159,6 +191,10 @@ uvx --python 3.12 --with pytest pytest -q          # tests, on a synthetic fixtu
 uvx ruff check .                                   # lint
 python3 -m chief_dashboard snapshot /path/snap.json  # one read of every source, as the page sees it
 ```
+
+CI runs the same test command on each pull request that changes `chief-dashboard/`, `scripts/tests/non_utf8_name.py`
+(which `tests/test_redrive.py` and `tests/test_sessions.py` import) or the workflow itself,
+`.github/workflows/chief-dashboard-tests.yml`.
 
 The review screenshots of the build (`shots/`) and the 81 commits this code was written in stayed behind when it
 moved here: the old checkout is `~/src/chief-dashboard` on sami-rocqperf, and a bundle of its whole history is at
