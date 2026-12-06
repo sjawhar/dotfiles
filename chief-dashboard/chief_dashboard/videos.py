@@ -16,7 +16,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-from .sources import Dispatch, SourceError
+from .sources import V2, Dispatch, SourceError
 
 VIDEO_NAME = re.compile(r"^(explainer(?:-[a-z0-9]+)*)\.mp4$", re.IGNORECASE)
 SHA = re.compile(r"^[0-9a-f]{64}$")
@@ -112,6 +112,7 @@ class VideoStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._durations: dict[str, float | None] = {}
         self._titles: dict[tuple[str, str, int], str | None] = {}
+        self._newest: dict[str, tuple[int, dict]] = {}
 
     def path(self, sha: str) -> Path | None:
         """The stored file for a sha256, or None (also for anything that is not a sha256)."""
@@ -120,11 +121,11 @@ class VideoStore:
         p = self.root / f"{sha}.mp4"
         return p if p.is_file() else None
 
-    def fetch(self, api: Dispatch, key: str, slug: str, number: int, sha: str | None) -> tuple[str, float | None]:
-        """Download one version once; (sha256, duration in seconds)."""
+    def fetch(self, api: Dispatch, key: str, art: dict, number: int, sha: str | None) -> tuple[str, float | None]:
+        """Download one version of the artifact ART of issue KEY once; (sha256, duration in seconds)."""
         if sha and self.path(sha):
             return sha, self.duration(sha)
-        url = f"/api/v1/issues/{urllib.parse.quote(key)}/artifacts/{slug}/versions/{number}"
+        url = f"{V2}/artifacts/{urllib.parse.quote(art['id'])}/versions/{number}"
         fd, tmp = tempfile.mkstemp(dir=self.root, suffix=".part")
         try:
             h = hashlib.sha256()
@@ -134,11 +135,22 @@ class VideoStore:
                     out.write(chunk)
             got = h.hexdigest()
             if sha and got != sha:
-                raise SourceError(f"{key} {slug} v{number}: downloaded sha256 {got} is not the recorded {sha}")
+                raise SourceError(f"{key} {art['slug']} v{number}: downloaded sha256 {got} is not the recorded {sha}")
             os.replace(tmp, self.root / f"{got}.mp4")
             return got, self.duration(got)
         finally:
             Path(tmp).unlink(missing_ok=True)
+
+    def newest(self, api: Dispatch, key: str, art: dict) -> dict:
+        """The newest version row of the artifact ART of issue KEY ({number, created_at, size, sha256}), held against
+        the row's latest_version and read again only when it moves."""
+        held = self._newest.get(art["id"])
+        if held is None or held[0] != art["latest_version"]:
+            v = api.newest_version(art["id"])
+            if v is None:
+                raise SourceError(f"{key} {art['slug']}: its versions list is empty")
+            held = self._newest[art["id"]] = (art["latest_version"], v)
+        return held[1]
 
     def duration(self, sha: str) -> float | None:
         if sha not in self._durations:
@@ -147,14 +159,17 @@ class VideoStore:
         return self._durations[sha]
 
     def script_title(self, api: Dispatch, key: str, art: dict) -> str | None:
-        number = max(v["number"] for v in art["versions"])
+        number = art["latest_version"]
         ck = (key, art["slug"], number)
         if ck not in self._titles:
-            base = f"/api/v1/issues/{urllib.parse.quote(key)}/artifacts/{art['slug']}"
             if art.get("kind") == "doc":
-                text = api.get(f"{base}/text").get("markdown", "")
+                query = urllib.parse.urlencode({"slug": art["slug"], "include": "text"})
+                rows = api.get(f"{V2}/issues/{urllib.parse.quote(key)}/artifacts?{query}").get("items") or []
+                if not rows:
+                    raise SourceError(f"no document {art['slug']} on {key}")
+                text = rows[0].get("markdown") or ""
             else:
-                with api.open(f"{base}/versions/{number}") as r:
+                with api.open(f"{V2}/artifacts/{urllib.parse.quote(art['id'])}/versions/{number}") as r:
                     text = r.read(200_000).decode(errors="replace")
             self._titles[ck] = front_matter_title(text)
         return self._titles[ck]
@@ -171,17 +186,18 @@ class VideoStore:
         out = []
         for a in artifacts:
             m = VIDEO_NAME.match(a.get("name", ""))
-            if not m or not a.get("versions"):
+            if not m or not a.get("latest_version"):
                 continue
-            v = max(a["versions"], key=lambda v: v["number"])
-            row = {"stem": m.group(1).lower(), "name": a["name"], "uploaded": v.get("created_at"), "size": v.get("size")}
+            row = {"stem": m.group(1).lower(), "name": a["name"], "uploaded": None, "size": None}
             try:
-                row["sha"], row["seconds"] = self.fetch(api, key, a["slug"], v["number"], v.get("sha256"))
+                v = self.newest(api, key, a)
+                row.update(uploaded=v.get("created_at"), size=v.get("size"))
+                row["sha"], row["seconds"] = self.fetch(api, key, a, v["number"], v.get("sha256"))
             except (SourceError, OSError) as e:
                 errors.append(f"explainer {a['name']} on {key}: {e}")
                 row["error"] = str(e)[:200]
             script = by_name.get(f"{m.group(1)}-script.md")
-            if script and script.get("versions"):
+            if script and script.get("latest_version"):
                 try:
                     row["title"] = self.script_title(api, key, script)
                 except (SourceError, OSError) as e:

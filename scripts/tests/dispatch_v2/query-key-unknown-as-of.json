@@ -1,0 +1,26 @@
+{
+  "code": "QUERY_KEY_UNKNOWN",
+  "error": "this route does not declare the query key \"as_of\"; it declares advances, closed_from, closed_to, label, limit, moved, offset, open, own, parent, pinned, priority, project, ref, route_status, session, status, updated_from, updated_to",
+  "key": "as_of",
+  "declared": [
+    "advances",
+    "closed_from",
+    "closed_to",
+    "label",
+    "limit",
+    "moved",
+    "offset",
+    "open",
+    "own",
+    "parent",
+    "pinned",
+    "priority",
+    "project",
+    "ref",
+    "route_status",
+    "session",
+    "status",
+    "updated_from",
+    "updated_to"
+  ]
+}

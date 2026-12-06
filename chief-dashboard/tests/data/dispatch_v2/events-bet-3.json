@@ -1,0 +1,79 @@
+{
+  "items": [
+    {
+      "id": 14651,
+      "issue_key": "BET-3",
+      "artifact_id": null,
+      "project": "BET",
+      "seq": 105,
+      "type": "child.status",
+      "actor": {
+        "kind": "session",
+        "id": "01a13bcd-3e9f-7770-b0f4-88fa364eb58e",
+        "origin": {
+          "host": "omp",
+          "machine": "sami-rocqperf",
+          "cwd": "/home/sami/src/example-task-repo",
+          "session_title": "\ud83d\udeb0 PIPE: task pipeline"
+        },
+        "owner": "sami@theorem.dev"
+      },
+      "notify": true,
+      "created_at": "2026-10-24T01:27:18.73944Z",
+      "payload": {
+        "to": "in_progress",
+        "from": "triage",
+        "child_key": "BET-82"
+      }
+    },
+    {
+      "id": 15681,
+      "issue_key": "BET-3",
+      "artifact_id": null,
+      "project": "BET",
+      "seq": 106,
+      "type": "artifact.version",
+      "actor": {
+        "kind": "session",
+        "id": "01a13bcd-3e9f-7770-b0f4-88fa364eb58e",
+        "origin": {
+          "host": "omp",
+          "machine": "sami-rocqperf",
+          "cwd": "/home/sami/src/example-task-repo",
+          "session_title": "\ud83d\udeb0 PIPE: task pipeline"
+        },
+        "owner": "sami@theorem.dev"
+      },
+      "notify": false,
+      "created_at": "2026-10-24T06:33:26.817505Z",
+      "payload": {
+        "diff": "(trimmed)",
+        "name": "spec.md",
+        "version": {
+          "size": 11434,
+          "named": true,
+          "number": 7,
+          "authors": [
+            {
+              "id": "01a13bcd-3e9f-7770-b0f4-88fa364eb58e",
+              "kind": "session",
+              "owner": "sami@theorem.dev",
+              "origin": {
+                "cwd": "/home/sami/src/example-task-repo",
+                "host": "omp",
+                "machine": "sami-rocqperf",
+                "session_title": "\ud83d\udeb0 PIPE: task pipeline"
+              }
+            }
+          ],
+          "summary": "The merge gate: who merges to main and how to reach it",
+          "created_at": "2026-10-24T06:33:26.817505Z"
+        },
+        "artifact_id": "b915611b-3f4e-4b87-9c01-87d176ce4265"
+      }
+    }
+  ],
+  "total": 234,
+  "limit": 2,
+  "offset": 0
+}

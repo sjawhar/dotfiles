@@ -1,19 +1,28 @@
 """lead-times on recorded responses: BET-74's issue, events and first plan version, and a selection of the theorem-labs
 pull requests merged 2026-10-21 (tests/data/lead_times/bet-74.json, read 2026-10-25, trimmed as its _note says); and
-small issues built in the same shape for each other rule."""
+small issues built in the same shape for each other rule. The fake serves them as the /api/v2 routes answer (each list
+as {items, total, limit, offset}; an artifact with its newest version number, its versions in their own list) and
+refuses a call scripts/tests/dispatch_v2/routes.json does not serve."""
 
 from __future__ import annotations
 
 import json
+import sys
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from test_dispatch_check import page
 
 from chief_dashboard import dispatch_check as dc
 from chief_dashboard import lead_times as lt
 from chief_dashboard.sources import Dispatch, SourceError
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "tests"))
+import dispatch_v2_routes  # noqa: E402 - found through the path above
+
 RECORDED = json.loads((Path(__file__).parent / "data" / "lead_times" / "bet-74.json").read_text())
+V2_DATA = Path(__file__).parent / "data" / "dispatch_v2"
 NOW = datetime(2026, 10, 25, 4, 0, tzinfo=UTC)  # the window of 7 days starts 10-18 04:00Z
 SESSION = {"kind": "session", "id": "01a1live-0000-0000-0000-000000000000"}
 
@@ -47,7 +56,7 @@ def recorded() -> dict:
 
 
 class FakeDispatch(Dispatch):
-    """Serves the routes lead_times reads from in-memory issues; records every path it was asked for."""
+    """Serves the /api/v2 routes lead_times reads from in-memory issues; records every path it was asked for."""
 
     def __init__(self, issues: list[dict], streams=(), fail=(), listed=()) -> None:
         self.server = "https://dispatch.test"
@@ -58,25 +67,33 @@ class FakeDispatch(Dispatch):
         # Keys the issue list also names, last updated before any window (their issues are never read).
         self.listed = [{"key": k, "status": "done", "updated_at": "2026-01-01T00:00:00Z"} for k in listed
                        if k not in self.issues]
+        self.plans = {a["id"]: (i, a) for i in issues for a in i["artifacts"]}  # artifact id: (issue, artifact)
 
     def get(self, path: str):
         self.paths.append(path)
+        dispatch_v2_routes.check("GET", path)
         url = urllib.parse.urlparse(path)
         q = dict(urllib.parse.parse_qsl(url.query))
-        parts = url.path.removeprefix("/api/v1/").split("/")
+        parts = url.path.removeprefix("/api/v2/").split("/")
         if q.get("project") in self.fail:
             raise SourceError(f"GET {path}: HTTP 500")
         if parts == ["issues"]:
             if q.get("label") == "stream":
-                return self.streams
-            return [{k: v for k, v in i.items() if k not in ("events", "plan", "artifacts")}
-                    for i in [*self.issues.values(), *self.listed] if i["key"].startswith(q["project"] + "-")]
+                return page(self.streams, q)
+            return page([{k: v for k, v in i.items() if k not in ("events", "plan", "artifacts")}
+                         for i in [*self.issues.values(), *self.listed] if i["key"].startswith(q["project"] + "-")], q)
+        if parts[0] == "artifacts":
+            issue, art = self.plans[parts[1]]
+            if len(parts) == 3:  # the plan's versions, oldest first
+                return page([{"number": v["number"], "created_at": v["created_at"]} for v in art["versions"]], q)
+            return issue["plan"][parts[3]]  # one version of the plan document: its markdown
         i = self.issues[parts[1]]
-        if len(parts) == 3:
-            return [e for e in i["events"] if e["seq"] > int(q["after"])][: int(q["limit"])]
-        if len(parts) == 6:
-            return i["plan"][parts[5]]
-        return {k: v for k, v in i.items() if k not in ("events", "plan")}
+        if len(parts) == 3:  # the events after `after`; the page's `total` counts those
+            return page([e for e in i["events"] if e["seq"] > int(q["after"])], {"limit": q["limit"]})
+        artifacts = [{**{k: v for k, v in a.items() if k != "versions"}, "kind": "doc",
+                      "latest_version": max((v["number"] for v in a["versions"]), default=0),
+                      "version_count": len(a["versions"])} for a in i["artifacts"]]
+        return {**{k: v for k, v in i.items() if k not in ("events", "plan")}, "artifacts": artifacts}
 
 
 def prs_of(prs):
@@ -101,7 +118,7 @@ def test_recorded_issue_prs_and_plan(capsys):
     api = FakeDispatch([recorded()], listed=RECORDED["bet_keys"])
     code, lines = run(api, RECORDED["prs"], capsys=capsys)
     # Only BET-74 was updated in the window, so only its issue is read.
-    assert not [p for p in api.paths if p.startswith("/api/v1/issues/") and "BET-74" not in p]
+    assert not [p for p in api.paths if p.startswith("/api/v2/issues/") and "BET-74" not in p]
     assert code == 0
     assert lines[0] == "== BET: 2026-10-18 04:00Z to 2026-10-25 04:00Z =="
     # Claimed 10-21 03:38:32Z, done 10-21 22:22:22Z.
@@ -164,8 +181,8 @@ def test_events_are_paged():
     api = FakeDispatch([built("BET-9", at(20), evs)])
     assert len(lt.events(api, "BET-9")) == 452
     assert [p for p in api.paths if "/events" in p] == [
-        "/api/v1/issues/BET-9/events?after=0&limit=200", "/api/v1/issues/BET-9/events?after=200&limit=200",
-        "/api/v1/issues/BET-9/events?after=400&limit=200"]
+        "/api/v2/issues/BET-9/events?after=0&limit=200", "/api/v2/issues/BET-9/events?after=200&limit=200",
+        "/api/v2/issues/BET-9/events?after=400&limit=200"]
 
 
 def test_plan_dates(capsys):
@@ -193,7 +210,26 @@ def test_plan_dates(capsys):
     assert row(lines, "plan date / done", "all")[:3] == ["1", "3.00x", "3.00x"]
     assert not [ln for ln in lines if ln.startswith("plan date / done  BET-4")]
     # The versions after the first dated one are not read.
-    assert "/api/v1/issues/BET-1/artifacts/plan-md/versions/3" not in api.paths
+    assert "/api/v2/artifacts/id-BET-1/versions/3" not in api.paths
+
+
+def test_plan_dates_read_the_versions_list():
+    """The v2 issue item lists the plan with no versions: they are GET /api/v2/artifacts/{id}/versions
+    (versions-bet-74-plan.json, BET-74's plan.md), read oldest first, and each version's markdown is
+    GET /api/v2/artifacts/{id}/versions/{n} (version-bet-74-plan.json, its first version, which holds a date)."""
+    versions = json.loads((V2_DATA / "versions-bet-74-plan.json").read_text())["items"]
+    first = json.loads((V2_DATA / "version-bet-74-plan.json").read_text())
+    issue = built("BET-74", at(20), [], plan={v["number"]: (v["created_at"], "no date yet") for v in versions})
+    issue["plan"]["1"] = first
+    api = FakeDispatch([issue])
+    item = api.get("/api/v2/issues/BET-74")
+    assert "versions" not in item["artifacts"][0]
+    api.paths.clear()
+    assert lt.plan_date(api, item) == {"slug": "plan-md", "set": dc.ts(versions[0]["created_at"]),
+                                       "due": datetime(2026, 10, 21, 23, 59, tzinfo=UTC)}
+    # The whole versions list, then the versions in order up to the first that holds a date.
+    assert api.paths == ["/api/v2/artifacts/id-BET-74/versions?limit=200&offset=0",
+                         "/api/v2/artifacts/id-BET-74/versions/1"]
 
 
 def test_github_failure_still_prints_dispatch(capsys):
@@ -225,7 +261,7 @@ def test_all_streams_one_table_per_project_and_a_failed_read(capsys):
     heads = [ln for ln in lines if ln.startswith("==")]
     assert heads == ["== BET (stream BET-59 BET-83): 2026-10-22 04:00Z to 2026-10-25 04:00Z ==",
                      "== INFRA (stream INFRA-6): 2026-10-22 04:00Z to 2026-10-25 04:00Z =="]
-    assert lines[-1].startswith("NOT READ (SourceError: GET /api/v1/issues?project=INFRA: HTTP 500")
+    assert lines[-1].startswith("NOT READ (SourceError: GET /api/v2/issues?project=INFRA&limit=250&offset=0: HTTP 500")
     assert len(calls) == 1  # the org's merged pull requests are read once for every project
 
 

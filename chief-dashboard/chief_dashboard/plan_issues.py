@@ -77,8 +77,12 @@ def wanted_keys(items: list[Item], states: dict[str, dict], project_keys: set[st
 
 
 def slim(issue: dict) -> dict:
-    return {k: issue.get(k) for k in ("key", "title", "status", "priority", "assignee", "claim", "route_holder",
-                                      "external_links")}
+    """The members the plan shows, from the issue item read with include=reach: its route holder is
+    `reach.route_holder`."""
+    holder = (issue.get("reach") or {}).get("route_holder")
+    return {"key": issue.get("key"), "title": issue.get("title"), "status": issue.get("status"),
+            "priority": issue.get("priority"), "assignee": issue.get("assignee"), "claim": issue.get("claim"),
+            "route_holder": holder, "external_links": issue.get("external_links")}
 
 
 def read_issues(api: Dispatch, keys: set[str]) -> dict[str, dict]:
@@ -90,7 +94,7 @@ def read_issues(api: Dispatch, keys: set[str]) -> dict[str, dict]:
 
     def one(key: str):
         try:
-            return key, slim(api.issue(key))
+            return key, slim(api.issue(key, include=("reach",)))
         except SourceError as e:
             return key, {"error": str(e)[:200]}
 

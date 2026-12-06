@@ -1,0 +1,19 @@
+{
+  "id": "af4f54ca-21fa-4759-ad51-b79c77b658b4",
+  "issue_key": "INFRA-460",
+  "author": {
+    "kind": "session",
+    "id": "01a13dca-e979-7264-af32-f654ef57a6f5",
+    "origin": {
+      "host": "omp",
+      "machine": "sami-rocqperf",
+      "cwd": "/tmp",
+      "tmux": "agents:1.1",
+      "pane": "%90",
+      "session_title": "\ud83d\udc54 CHIEF: chief of staff"
+    },
+    "owner": "sami@theorem.dev"
+  },
+  "created_at": "2026-10-26T05:22:42.94749Z",
+  "replies": []
+}
