@@ -34,10 +34,10 @@ members, left_out, a page's rows without what such a header names, and cut_refus
 As a program it has two commands. No test runs either against a network.
 
   dispatch_v2_routes.py capture [--commit SHA]
-      Writes routes.json from production, with GET requests only: $DISPATCH_URL/api/v2 with the bearer token in the
-      file $DISPATCH_TOKEN_FILE (the token is never printed), $DISPATCH_URL/healthz for the commit (unless --commit
-      names it), and the OpenAPI document at that commit through `gh api`. It fails when a production route has no
-      operation in the document.
+      Writes routes.json from production, with GET requests only and no credential, since both reads answer without
+      one: $DISPATCH_URL/api/v2 for each route's method and path, and $DISPATCH_URL/healthz for the commit (unless
+      --commit names it); then the OpenAPI document at that commit, packages/contracts/schemas/dispatch-openapi-v2.json,
+      through `gh api`. It fails when a production route has no operation in the document.
   dispatch_v2_routes.py missing OPENAPI.json
       Prints each row of calls.json that the document does not serve (no operation for its method and path, or an
       operation that does not declare one of its query keys). Then, for each `at_cut` key of each row, `<id> <key>
@@ -46,19 +46,23 @@ As a program it has two commands. No test runs either against a network.
       agents reads by session id need (plan W7d). These lines record what the document serves and do not change the
       exit status: 1 when a row is not served, else 0.
 
-The fixtures of this move are answers of production, read with GET only. With $S a directory from `mktemp -d`, and
-the token kept out of every command's arguments (scripts/AGENTS.md):
+The fixtures of this move are answers of production, read with GET only. A read that needs a credential runs inside
+`dispatch proxy`, which adds this session's credential, so no command holds one (scripts/AGENTS.md); with $S a
+directory from `mktemp -d`:
 
-  printf 'Authorization: Bearer %s\\n' "$(cat "$DISPATCH_TOKEN_FILE")" >"$S/auth"   # printf is a shell builtin
-  U="$DISPATCH_URL"
+  dispatch proxy --socket "$S/s" -- bash -c '<the reads>'
+  U=http://dispatch   # the proxy reads the path and the query, not the host
 
-each URL below is read with `curl -fsS -H @"$S/auth" "<URL>"`:
+each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_SOCKET" "<URL>"`:
 
-- scripts/tests/dispatch_v2/routes.json (`capture` makes these three reads): "$U/api/v2" for the method and path of
-  each route; `curl -fsS "$U/healthz"` for `commit`; and
+- scripts/tests/dispatch_v2/routes.json (`capture` makes these three reads, straight, with no credential):
+  `curl -fsS "$DISPATCH_URL/api/v2"` for the method and path of each route; `curl -fsS "$DISPATCH_URL/healthz"` for
+  `commit`; and, while that commit holds the file,
   gh api "repos/cybermonklabs/legion/contents/packages/contracts/schemas/dispatch-openapi-v2.json?ref=<commit>" \\
       -H "Accept: application/vnd.github.raw"
-  for each operation's `in: query` parameter names.
+  for each operation's `in: query` parameter names. A commit that no longer holds the file gives the document that
+  its server release (the legion-envoy-v* tag that names the commit) attaches, checked against that release's
+  SHA256SUMS (dispatch://INFRA-4077/artifact/plan-md, "(D)").
 - chief-dashboard/tests/data/dispatch_v2/lists.json, the projects, agents and issues lists (an envelope with `total`
   above `limit`): "$U/api/v2/projects?limit=2", "$U/api/v2/agents?limit=2", "$U/api/v2/issues?project=BET&limit=2".
 - issue-bet-3.json, issue-bet-75-reach.json and issue-infra-49-reach.json in that directory, the issue item plain and
@@ -374,17 +378,16 @@ def declared_cuts(document: dict) -> list[str]:
     return lines
 
 
-def _get_json(url: str, token: str | None = None):
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
+def _get_json(url: str):
+    """GET URL with no credential: production answers GET /api/v2 and /healthz without one."""
+    with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as response:
         return json.load(response)
 
 
 def capture(commit: str | None) -> None:
     """Write routes.json from production's index and the OpenAPI document at `commit` (default: /healthz's)."""
     server = os.environ["DISPATCH_URL"].rstrip("/")
-    token = Path(os.environ["DISPATCH_TOKEN_FILE"]).read_text().strip()
-    index = _get_json(f"{server}/api/v2", token)
+    index = _get_json(f"{server}/api/v2")
     items = index["items"]
     if not items or len(items) != index["total"]:
         raise SystemExit(f"GET {server}/api/v2: {len(items)} routes on the page of a total of {index['total']}")
