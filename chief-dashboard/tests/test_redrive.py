@@ -369,8 +369,10 @@ def test_a_grandchild_with_no_architect_goes_to_the_nearest_architect_above_it_n
     pytest.param(None, "refused", id="the hub's 404 keeps nothing"),
 ])
 def test_a_role_message_delivered_kept_or_refused_is_recorded_and_reported_as_such(tmp_path, hub, answer, outcome):
-    """The hub answers a role publish three ways. A kept message is not delivered yet, and a 404 is a refusal: the
-    hub kept nothing, so no line may say it was sent, on the run that sent it or on a later run inside its time."""
+    """The hub gives a role message to the role's live holder, or hands it to the Legion daemon of the role's stopped
+    session: 200, delivered. With neither, it keeps the message for the role's next holder until a time (202), or it
+    keeps nothing (404). A kept message is not delivered yet, and a 404 is a refusal, so no line may say either was
+    sent, on the run that sent it or on a later run inside its time."""
     if answer is not None:
         hub.answers[ROLE] = answer
     lines = run(legion_tree(), driver(tmp_path))

@@ -192,6 +192,10 @@ uvx ruff check .                                   # lint
 python3 -m chief_dashboard snapshot /path/snap.json  # one read of every source, as the page sees it
 ```
 
+CI runs the same test command on each pull request that changes `chief-dashboard/`, `scripts/tests/non_utf8_name.py`
+(which `tests/test_redrive.py` and `tests/test_sessions.py` import) or the workflow itself,
+`.github/workflows/chief-dashboard-tests.yml`.
+
 The review screenshots of the build (`shots/`) and the 81 commits this code was written in stayed behind when it
 moved here: the old checkout is `~/src/chief-dashboard` on sami-rocqperf, and a bundle of its whole history is at
 `/mnt/durable/sami/chief-dashboard-history.bundle`.

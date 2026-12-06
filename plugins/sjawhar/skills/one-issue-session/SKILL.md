@@ -38,19 +38,22 @@ else's, does not make your issue done.
 ## While you work
 
 - Do every part of your outcome in this issue: review findings, follow-ups, fixes to your own pull requests, the
-  parts you found late. Create no child issue for any of it, unless you run `sdd`: it files each piece of work you
-  own as a child issue of its root, as `sdd` says.
+  parts you found late. Create no child issue for any of it. When you run `sdd`, file one only where `sdd` says a
+  piece needs an issue of its own.
 - Work outside your outcome (another stream's bug, a separate feature) is not yours: search Dispatch, then file it
   unclaimed for its owner, and do not start it.
-- When your issue's spec, a file or a command's output does not settle a scope or owner question (whether a piece
-  of work is part of your outcome, or whose it is), ask another session:
-  1. Read `dispatch api --path /api/v1/issues/<KEY>/role-holders`. Use the `architect` entry's `session` when it is not yours.
-  2. Otherwise, read your issue's parent, then its stream issue: `dispatch api --path /api/v1/issues/<PARENT-KEY>`. Use the first `claim.actor.id` whose `claim.actor.kind` is `session`, that is not yours, and whose `claim.actor.origin.session_title` does not start with `Legion controller`.
-  3. Post on your issue: `dispatch comment --issue <KEY> --mention session:<recipient-id> --body '<scope or owner question>'`. If your brief names that recipient's architect role, you may use `--mention-role <architect-role>` instead, the bare token without `notifications.role.`.
-  4. If neither step names a recipient, post the same comment without `--mention`.
-  - Do not address a controller through Envoy or Dispatch mentions. The consulted session's answer is advice. You decide.
-  - Decide approaches and trade-offs yourself, or consult `sami-proxy` when it may be Sami's call.
-  - If the choice still needs a person's authority, taste or risk appetite, use `dispatch ask` (`skill://dispatch`).
+- When your issue's spec, a file or a command does not settle a scope or owner question (whether work is part of your
+  outcome, or whose it is), ask another session:
+  1. Read `dispatch api --path /api/v1/issues/<KEY>/role-holders`. Use the `architect` entry's `session` if not yours.
+  2. Otherwise walk each ancestor, nearest first (`dispatch read` names each parent), then your stream issue. On each,
+     use the `architect` entry's `session` from `/api/v1/issues/<ISSUE-KEY>/role-holders` if not yours; else in
+     `/api/v1/issues/<ISSUE-KEY>`, use `claim.actor.id` when `claim.actor.kind` is `session`, not yours, and
+     `claim.actor.origin.session_title` does not start with `Legion controller`. Stop at the first recipient.
+  3. Post on your issue: `dispatch comment --issue <KEY> --mention session:<recipient-id> --body '<question>'` (or
+     `--mention-role <architect-role>`, bare token without `notifications.role.`, if your brief names it).
+  4. With no recipient, decide yourself; send a `dispatch ask` only when it needs a person's authority, taste or risk appetite.
+  - Never address a controller through Envoy or Dispatch mentions. Advice is advisory; you decide approaches and trade-offs
+    (or consult `sami-proxy`), and use `dispatch ask` (`skill://dispatch`) only for a person's authority, taste or risk appetite.
 
 ## Waiting on another issue
 

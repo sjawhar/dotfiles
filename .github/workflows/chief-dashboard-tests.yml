@@ -1,0 +1,32 @@
+name: chief-dashboard-tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "chief-dashboard/**"
+      # Two dashboard tests import this shared filename fixture.
+      - "scripts/tests/non_utf8_name.py"
+      - ".github/workflows/chief-dashboard-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  chief-dashboard-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # No credential stays in .git/config: no test fetches from GitHub.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          # The version mise.toml pins for the dev box.
+          version: "0.12.5"
+          # A pull request's cache serves no other pull request, and no run on main saves one.
+          enable-cache: false
+      - name: pytest
+        run: uvx --python 3.12 --with pytest pytest -q
+        working-directory: chief-dashboard
