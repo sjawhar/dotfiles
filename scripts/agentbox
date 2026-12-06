@@ -8626,6 +8626,9 @@ move_to_exclude_other_sessions() {
 move_to_copy() {
     local target="$1" stamp="$2" label="${3:-}" excludes=() p stats start
     local since="" files
+    for p in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
+        move_to_jj_supported "${p%%$'\t'*}" "${p#*$'\t'}" || return 1
+    done
     # Each pass records what it saw, and every pass after the first sends only the difference.
     if [[ -z "$MOVE_TO_DELTA_DIR" ]]; then
         MOVE_TO_DELTA_DIR="$(mktemp -d)"
@@ -8666,10 +8669,19 @@ move_to_copy() {
         MOVE_TO_RSYNC_LABEL="$label"
         # A shared destination is mirrored WITHOUT --delete (move_path_shared): the target's copy
         # holds other sessions' files, and this session's move may not remove them.
-        local -a mirror_own=() mirror_shared=()
+        local -a mirror_own=() mirror_shared=() mirror_fresh=()
         for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
-            if move_path_shared "$p"; then mirror_shared+=("$p"); else mirror_own+=("$p"); fi
+            if [[ -n "${MOVE_TO_FRESH[$p]:-}" ]]; then mirror_fresh+=("$p")
+            elif move_path_shared "$p"; then mirror_shared+=("$p")
+            else mirror_own+=("$p"); fi
         done
+        if [[ -z "$since" ]] && (( ${#mirror_fresh[@]} )); then
+            # A clone made by this move has no other session's files. Match the source even
+            # when clone timestamps conceal an edit, and remove files the source deleted.
+            move_to_rsync fresh "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --checksum --delete \
+                --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
+                "${mirror_fresh[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
+        fi
         if (( ${#mirror_shared[@]} )); then
             say "mirrored WITHOUT --delete (shared on $target, other sessions' files live there): $(printf '%s ' "${mirror_shared[@]}")"
         fi
@@ -8679,6 +8691,18 @@ move_to_copy() {
                     --files-from="$files" --delete-missing-args --backup --backup-dir="$backup_dir" \
                     --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                     / "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
+                if (( ${#mirror_fresh[@]} )); then
+                    local fresh_modes="$MOVE_TO_DELTA_DIR/fresh-modes.files" fresh_root
+                    : >"$fresh_modes"
+                    while IFS= read -r p; do
+                        for fresh_root in "${mirror_fresh[@]}"; do
+                            if move_within "$p" "$fresh_root"; then printf '%s\n' "$p" >>"$fresh_modes"; break; fi
+                        done
+                    done <"$files"
+                    move_to_rsync mirror-modes "$stats" -lptgoH --no-group --omit-dir-times --relative --existing --size-only \
+                        --files-from="$fresh_modes" --ignore-missing-args --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} \
+                        -e "${MOVE_TO_SSH[*]}" / "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
+                fi
             else
                 say "rsync mirror ${label:-pass}: nothing changed since the last pass"
             fi
@@ -8759,6 +8783,8 @@ MOVE_TO_NATIVE=()
 # git runs the hook of each tree that must have it, and checks it.
 MOVE_TO_TREES=()
 declare -gA MOVE_TO_HOOKED=()
+# Only new clones, including an unfinished attempt's, may replace the whole destination tree.
+declare -gA MOVE_TO_FRESH=()
 # slug_answer_ok ANSWER: true when ANSWER, whole, is one answer `github-repo-visibility --slug` gives: exactly
 # `not-github`, exactly `unknown`, or a canonical owner/name (the helper's own pattern), with no other line or text.
 slug_answer_ok() {
@@ -8877,10 +8903,11 @@ ensure_hook() {
 # $2 is a function that logs one line.
 move_to_clone_missing() {
     local target="$1" log="${2:-echo}" w common dir url out rc hook
-    MOVE_TO_TREES=() MOVE_TO_HOOKED=()
+    MOVE_TO_TREES=() MOVE_TO_HOOKED=() MOVE_TO_FRESH=()
     for w in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
         [[ -d "$w" && -e "$w/.git" ]] || continue
         common="$(git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
+        move_to_jj_supported "$w" "$common" || return 1
         MOVE_TO_TREES+=("$w")
         # By the source's remotes, every URL of each: a copied tree takes them with its .git, and a clone made on the
         # target has the source's origin (dispatch://BET-706 R2), whether or not the source checkout has the hook;
@@ -8889,6 +8916,9 @@ move_to_clone_missing() {
         if remote_urls_guarded "$w"; then MOVE_TO_HOOKED[$w]=1; fi
         url="$(git -C "$w" remote get-url origin 2>/dev/null)" || url=""
         if move_remote "$target" "test -d $(printf '%q' "$common/objects")" </dev/null >/dev/null 2>&1; then
+            if move_remote "$target" "test -f $(printf '%q' "$common/agentbox-move-incomplete")" </dev/null; then
+                MOVE_TO_FRESH[$w]=1
+            fi
             # The target has this repository: the tree goes through git into it, whoever cloned it (this move, an
             # earlier attempt of it that failed after its clone, or someone before), and keeps the target's .git, so it
             # is decided by the target repository's remotes too.
@@ -8927,11 +8957,13 @@ if [ -e \"\$d\" ]; then
 fi
 s=\$(date +%s)
 git clone --quiet \"\$u\" \"\$d\" 2>&1 || { echo 'git clone failed'; exit 4; }
+: >\"\$d/.git/agentbox-move-incomplete\"
 if [ \"\$hook\" = 1 ]; then
     ensure_hook \"\$d\" || { rm -rf \"\$d\"; echo 'the clone is removed'; exit 5; }
 fi
 echo \"CLONED \$((\$(date +%s) - s))s \$(du -sh \"\$d/.git\" 2>/dev/null | cut -f1)\"" </dev/null 2>&1)"; then
             "$log" "cloned $url into $dir on $target (${out#CLONED }), so $w goes through git"
+            MOVE_TO_FRESH[$w]=1
         else
             rc=$?
             if ((rc == 5)); then
@@ -9112,6 +9144,7 @@ move_to_git_native_push() {
     local target="$1" n w common tag head branch script
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}" common="${n#*$'\t'}"
+        move_to_jj_supported "$w" "$common" || return 1
         tag="refs/agentbox-move/$(printf '%s' "$w" | md5sum | cut -c1-12)"
         head="$(git -C "$w" rev-parse -q --verify HEAD)" || { MOVE_TO_WHY="$w has no commit to push"; return 1; }
         branch="$(git -C "$w" symbolic-ref -q --short HEAD || true)"
@@ -9148,6 +9181,75 @@ git --git-dir=\"\$c\" update-ref -d \"\$tag\""
     return 0
 }
 
+# No Jujutsu command runs on the source: unsupported or linked metadata must be refused before
+# a clone, push or copy can write through it on the destination.
+move_to_jj_supported() {
+    local w="$1" common="$2" links t
+    [[ -e "$w/.jj" || -L "$w/.jj" ]] || return 0
+    if [[ -d "$w/.jj/repo/store" && -d "$w/.jj/repo/index" && ! -L "$w/.jj" ]]; then
+        links="$(find "$w/.jj" -type l -print -quit)" \
+            || { MOVE_TO_WHY="Jujutsu metadata of $w could not be listed; the source is kept"; return 1; }
+        if [[ -z "$links" && "$(cat "$w/.jj/repo/store/type")" == git \
+            && "$(cat "$w/.jj/repo/index/type")" == default ]]; then
+            t="$(cat "$w/.jj/repo/store/git_target")" \
+                || { MOVE_TO_WHY="Jujutsu Git target of $w could not be read; the source is kept"; return 1; }
+            [[ "$t" == /* ]] || t="$w/.jj/repo/store/$t"
+            [[ "$(realpath -e "$t")" != "$(realpath -e "$common")" ]] || return 0
+        fi
+    fi
+    MOVE_TO_WHY="Jujutsu storage of $w is not a supported local colocated Git store; the source is kept"
+    return 1
+}
+
+# Old Jujutsu operations name objects on no Git ref. Keep those objects even across Git GC;
+# a fresh clone also needs the source's refs, or jj imports their absence as bookmark deletions.
+move_to_git_native_jj() (
+    local target="$1" w="$2" common="$3" stage="$4" tmp ref object type
+    tmp="$(mktemp -d)" || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    GIT_NO_LAZY_FETCH=1 git -C "$w" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort >"$tmp/source" || return 1
+    move_remote "$target" "git --git-dir=$(printf '%q' "$common") cat-file --batch-all-objects --batch-check='%(objectname)'" \
+        </dev/null | LC_ALL=C sort >"$tmp/target" || return 1
+    LC_ALL=C comm -23 "$tmp/source" "$tmp/target" >"$tmp/missing" || return 1
+    if [[ -s "$tmp/missing" ]]; then
+        GIT_NO_LAZY_FETCH=1 git -C "$w" pack-objects --stdout <"$tmp/missing" \
+            | move_remote "$target" "git --git-dir=$(printf '%q' "$common") index-pack --stdin --keep=agentbox-jj-history" \
+                >/dev/null || return 1
+    fi
+    git -C "$w" for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags refs/jj >"$tmp/source-refs" || return 1
+    # A missing source object is absent from its inventory, but a jj keep-ref still names it.
+    # Check those tips on the target without reindexing a shared checkout.
+    cut -d' ' -f2 "$tmp/source-refs" \
+        | move_remote "$target" "git --git-dir=$(printf '%q' "$common") cat-file --batch-check='%(objectname) %(objecttype)'" \
+            >"$tmp/ref-objects" || return 1
+    while read -r object type; do
+        [[ "$type" != missing ]] || { echo "Jujutsu object $object is missing on $target" >&2; return 1; }
+    done <"$tmp/ref-objects"
+    if [[ -n "${MOVE_TO_FRESH[$w]:-}" ]]; then
+        move_remote "$target" "git --git-dir=$(printf '%q' "$common") for-each-ref --format='%(refname)' refs/heads refs/tags refs/jj" \
+            </dev/null | LC_ALL=C sort >"$tmp/target-refnames" || return 1
+        cut -d' ' -f1 "$tmp/source-refs" | LC_ALL=C sort >"$tmp/source-refnames" || return 1
+        LC_ALL=C comm -23 "$tmp/target-refnames" "$tmp/source-refnames" >"$tmp/deleted-refs" || return 1
+        {
+            echo start
+            while read -r ref object; do printf 'update %s %s\n' "$ref" "$object"; done <"$tmp/source-refs"
+            while IFS= read -r ref; do printf 'delete %s\n' "$ref"; done <"$tmp/deleted-refs"
+            printf 'prepare\ncommit\n'
+        } >"$tmp/refs" || return 1
+        move_remote "$target" "git --git-dir=$(printf '%q' "$common") update-ref --stdin" <"$tmp/refs" || return 1
+    fi
+    move_remote "$target" "$(declare -f move_to_jj_supported)
+set -e
+w=$(printf '%q' "$w") c=$(printf '%q' "$common") stage=$(printf '%q' "$stage") fresh=$(printf '%q' "${MOVE_TO_FRESH[$w]:-}")
+move_to_jj_supported \"\$w\" \"\$c\" || exit 1
+if [ \"\$stage\" = preflight ] && [ -n \"\$fresh\" ]; then
+    git --git-dir=\"\$c\" fsck --full --no-dangling
+    jj -R \"\$w\" --ignore-working-copy debug reindex
+fi
+jj -R \"\$w\" --ignore-working-copy log --no-graph -r 'all()' >/dev/null
+jj -R \"\$w\" --ignore-working-copy op log --no-graph >/dev/null" </dev/null
+)
+
 # After the mirror: each tree's index from its HEAD, its files as the mirror left them. Then every git tree of the move
 # (MOVE_TO_TREES) whose remotes, read on the target as the move left them, have a GUARD URL (or cannot be listed)
 # joins those decided before the hang-up (MOVE_TO_HOOKED), and each tree that must have the leak check's pre-push hook
@@ -9157,9 +9259,15 @@ git --git-dir=\"\$c\" update-ref -d \"\$tag\""
 # mirror left out, an unborn one) is passed over: no push goes from it. A tree that cannot be hooked fails the move
 # (1, MOVE_TO_WHY), which rolls the group back before any session resumes on the target (dispatch://BET-706 R2).
 move_to_git_native_finish() {
-    local target="$1" n w q out own
+    local target="$1" stage="${2:-final}" n w q out own
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}"
+        if [[ -e "$w/.jj" || -L "$w/.jj" ]]; then
+            if ! move_to_git_native_jj "$target" "$w" "${n#*$'\t'}" "$stage"; then
+                MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
+                return 1
+            fi
+        fi
         move_remote "$target" "git -C $(printf '%q' "$w") reset -q" </dev/null \
             || { MOVE_TO_WHY="git reset of $w on $target failed"; return 1; }
     done
@@ -9180,6 +9288,15 @@ ensure_hook $q" </dev/null 2>&1)" && continue
         return 1
     done
     return 0
+}
+
+move_to_git_native_complete() {
+    local target="$1" n common
+    for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
+        common="${n#*$'\t'}"
+        move_remote "$target" "rm -f $(printf '%q' "$common/agentbox-move-incomplete")" </dev/null \
+            || { MOVE_TO_WHY="could not finish the git move of $common on $target"; return 1; }
+    done
 }
 
 # move_to_mark SID TRANSCRIPT TARGET / move_to_unmark SID TRANSCRIPT: the marker in the session's
@@ -10385,7 +10502,8 @@ move_to_run() {
     # sessions still run.
     MOVE_TO_STATE="copying to $target, before the hang-up"
     MOVE_TO_WHY=""
-    if ! move_to_git_native_push "$target" || ! move_to_copy "$target" "$stamp-before" "before the hang-up"; then
+    if ! move_to_git_native_push "$target" || ! move_to_copy "$target" "$stamp-before" "before the hang-up" \
+        || ! move_to_git_native_finish "$target" preflight; then
         [[ -n "$MOVE_TO_WHY" ]] || MOVE_TO_WHY="the first copy to $target failed (above)"
         say "refused, nothing was hung up: $MOVE_TO_WHY"
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
@@ -10577,6 +10695,11 @@ move_to_run() {
             return 1
         fi
         for ((i = 0; i < n; i++)); do move_to_stop_services "${sids[i]}"; done
+        if ! move_to_git_native_complete "$target"; then
+            say "$MOVE_TO_WHY; the sessions run on $target, and moves are halted"
+            log_all "both-machines" "${all[@]}"
+            return 1
+        fi
         log_all moved "${all[@]}"
         for ((i = 0; i < n; i++)); do
             member_tmux "$i"
