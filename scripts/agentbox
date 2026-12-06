@@ -177,9 +177,6 @@ fi
 # stays, because tl validate's deployment-catalog check reads all of them; an agent adds the task it
 # works on with `git sparse-checkout add /tasks/<id>/`.
 declare -A CLONE_SPARSE=([agent-c]='/* !/tasks/ /tasks/*/basic_info.json')
-# git with the same credential routing a box's own git has (session_env), so a clone made here
-# uses the repo owner's GitHub App, or the person's fallback token for an owner the App has never
-# covered, whoever runs the launcher.
 APP_GIT=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path "GIT_CONFIG_VALUE_0=$DOTFILES_DIR/gh-app-routes.gitconfig" git)
 RUNTIME=sysbox-runc
 NETWORK=agentbox
