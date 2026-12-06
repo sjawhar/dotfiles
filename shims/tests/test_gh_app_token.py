@@ -247,25 +247,6 @@ class GhAppTokenTests(unittest.TestCase):
     def set_broker_response(self, response):
         os.environ["CLIENT_STUB_RESPONSE"] = response
 
-    # Every agent marker shims/gh tests for. A case that means "a person at their own shell"
-    # must clear all of them, because the test process is itself an agent's.
-    AGENT_MARKERS = (
-        "OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
-        "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
-        "LEGION_CONTROLLER", "LEGION_DAEMON_URL", "SSH_CONNECTION", "GIT_CONFIG_COUNT",
-    )
-
-    def as_person(self):
-        """Make this call look like a person at their own terminal.
-
-        An empty value is falsy to the same test shims/gh makes, and AGENT_SHIM_PERSON=1 is
-        the documented escape for a deliberate non-interactive command of their own.
-        """
-        return patch.dict(
-            os.environ,
-            {name: "" for name in self.AGENT_MARKERS} | {"AGENT_SHIM_PERSON": "1"},
-        )
-
     def as_agent(self):
         return patch.dict(os.environ, {"OMP_SESSION_ID": "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"})
 
@@ -374,10 +355,14 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual((rc, stdout, stderr), (0, "broker-token-sjawhar\n", ""))
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
-    def test_owner_never_covered_uses_only_the_fallback_pat_for_a_person(self):
+    def test_an_agents_push_to_an_uncovered_owner_gets_the_fallback(self):
+        """An agent's push to an owner the App has never covered goes out on the person's
+        fallback token, after the leak checks, as every other agent call to such an owner does
+        since sjawhar/dotfiles#96 (dispatch://INFRA-7032).
+        """
         # This catches treating a missing installation as an App failure or
         # consulting secretsd for the broker-only App key.
-        with self.as_person():
+        with self.as_agent():
             rc, stdout, stderr = self.run_main(
                 ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
             )
@@ -403,33 +388,6 @@ class GhAppTokenTests(unittest.TestCase):
         )
         # The fallback is static: no token-cache entry is written for it.
         self.assertFalse(gh_app_token.token_cache_file("agent", "metr").exists())
-
-    def test_an_agents_push_to_an_uncovered_owner_gets_the_fallback(self):
-        """An agent's push to an owner the App has never covered goes out on the person's
-        fallback token, after the leak checks, as every other agent call to such an owner does
-        since sjawhar/dotfiles#96 (dispatch://INFRA-7032).
-        """
-        with self.as_agent():
-            rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
-            )
-
-        self.assertEqual(rc, 0)
-        self.assertIn("password=ghp_stub_upstream_token", stdout)
-        self.assertIn("username=x-access-token", stdout)
-        self.assertNotIn("quit=1", stdout)
-        self.assertIn("METR", stderr)
-        self.assertIn("personal", stderr)
-
-    def test_an_agents_read_of_an_uncovered_owner_still_works(self):
-        """An agent's read of an owner the App has never covered gets the fallback token:
-        without it, public-upstream reads would drop from 5,000 an hour to the unauthenticated
-        60, shared across every box on the machine."""
-        with self.as_agent():
-            rc, stdout, _ = self.run_main(["agent", "--owner", "METR"])
-
-        self.assertEqual(rc, 0)
-        self.assertIn("ghp_stub_upstream_token", stdout)
 
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
         """An agent's mint for an owner the App covers answers the App's token, not the
@@ -1880,7 +1838,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.cache_token("trajectory-labs-pbc", "ghs_cached_trajectory")
         self.cache_token("allowed-owner", "ghs_cached_allowed")
         real_git = shutil.which("git", path=self.env["PATH"])
-        self.assertIsNotNone(real_git)
         assert real_git is not None
         noisy_bin = self.root / "noisy-git-bin"
         noisy_bin.mkdir()

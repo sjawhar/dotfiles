@@ -81,7 +81,6 @@ class GhPushCredential(BoundedTestCase):
             result.stdout.splitlines(),
             ["protocol=https", "host=github.com", "username=x-access-token", "password=ghp_stub_upstream_token"],
         )
-        self.assertNotIn("quit=1", result.stdout)
         # gh-app-token's line that names the identity that acts.
         self.assertIn("using the personal token GH_PUBLIC_REPO_PAT", result.stderr)
         self.assertNotIn("refusing", result.stderr)

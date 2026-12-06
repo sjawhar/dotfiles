@@ -50,8 +50,6 @@ class GhShimStdout(BoundedTestCase):
         self.stub = write_executable(self.root / "check", STUB)
         self.gh_log = self.root / "gh.log"
         self.stub_log = self.root / "stub.log"
-        self.gh_log.touch()
-        self.stub_log.touch()
         answer = self.root / "answer"
         answer.write_bytes(ANSWER)
         base = {
