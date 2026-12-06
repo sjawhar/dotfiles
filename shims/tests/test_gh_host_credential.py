@@ -30,6 +30,13 @@ def executable(path: Path, body: str) -> None:
 
 
 class HostCredential(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tmp: Path
+        self.home: Path
+        self.calls: Path
+        self.env: dict[str, str]
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gh-host-credential-"))
         self.home = self.tmp / "home"
@@ -64,7 +71,7 @@ class HostCredential(unittest.TestCase):
         """~/.gitconfig, the file every machine shares through the dotfiles."""
         (self.home / ".gitconfig").write_text(text)
 
-    def gh(self, *argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    def gh(self, *argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["gh", *argv], env=self.env, input=REQUEST, capture_output=True, text=True,
                               cwd=cwd or self.tmp, timeout=60, check=False)
 
@@ -129,7 +136,7 @@ class HostCredential(unittest.TestCase):
         env = {**self.env, "SSH_CONNECTION": SSH_CONNECTION, "DOTFILES_DIR": str(SHIMS.parent)}
         result = run_without_tty(["gh", "auth", "git-credential", "get"], env=env, cwd=self.tmp, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.recorded()[0], "gh-app-token agent get --for-write")
+        self.assertEqual(self.recorded()[0], "gh-app-token agent get")
 
     def test_a_persons_ssh_session_keeps_the_host_route(self):
         # Git hands a credential helper its request down a pipe, so this case has no terminal on
@@ -176,7 +183,7 @@ class HostCredential(unittest.TestCase):
                "DOTFILES_DIR": str(SHIMS.parent)}
         result = run_without_tty(["gh", "auth", "git-credential", "get"], env=env, cwd=self.tmp, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.recorded()[0], "gh-app-token agent get --for-write")
+        self.assertEqual(self.recorded()[0], "gh-app-token agent get")
 
 
 if __name__ == "__main__":

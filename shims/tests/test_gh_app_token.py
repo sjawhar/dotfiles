@@ -12,10 +12,12 @@ import threading
 import time
 import tempfile
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from typing import Protocol
 from unittest.mock import patch
 
 MODULE_PATH = Path(__file__).parents[1] / "gh-app-token"
@@ -96,7 +98,7 @@ class GitHubStandIn:
         self.revoked = set()
         self.answers = {}
         self.requests = []
-        self.during = None
+        self.during: Callable[[], object] | None = None
         stand_in = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -116,7 +118,7 @@ class GitHubStandIn:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, *args):
+            def log_message(self, format: str, *args: object) -> None:
                 pass  # a line here would land in the stderr a case captures
 
         class Server(http.server.ThreadingHTTPServer):
@@ -132,7 +134,27 @@ class GitHubStandIn:
         self.server.server_close()
 
 
+class Patcher(Protocol):
+    """What GhAppTokenTests.setUp starts and tearDown stops: a patch.object or a patch.dict."""
+
+    def start(self) -> object: ...
+
+    def stop(self) -> object: ...
+
+
 class GhAppTokenTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.git_config: dict[str, str]
+        self.refuse_owner_values: dict[str, list[str]]
+        self.cache_dir: Path
+        self.stub_dir: Path
+        self.secrets_log: Path
+        self.client_log: Path
+        self.github: GitHubStandIn
+        self.patches: list[Patcher]
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.git_config = dict(GIT_CONFIG)
@@ -224,25 +246,6 @@ class GhAppTokenTests(unittest.TestCase):
 
     def set_broker_response(self, response):
         os.environ["CLIENT_STUB_RESPONSE"] = response
-
-    # Every agent marker shims/gh and gh-app-token test for. A case that means "a person at
-    # their own shell" must clear all of them, because the test process is itself an agent's.
-    AGENT_MARKERS = (
-        "OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
-        "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
-        "LEGION_CONTROLLER", "LEGION_DAEMON_URL", "SSH_CONNECTION", "GIT_CONFIG_COUNT",
-    )
-
-    def as_person(self):
-        """Make this call look like a person at their own terminal.
-
-        An empty value is falsy to the same test the shim makes, and AGENT_SHIM_PERSON=1 is
-        the documented escape for a deliberate non-interactive command of their own.
-        """
-        return patch.dict(
-            os.environ,
-            {name: "" for name in self.AGENT_MARKERS} | {"AGENT_SHIM_PERSON": "1"},
-        )
 
     def as_agent(self):
         return patch.dict(os.environ, {"OMP_SESSION_ID": "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"})
@@ -352,12 +355,14 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual((rc, stdout, stderr), (0, "broker-token-sjawhar\n", ""))
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
-    def test_owner_never_covered_uses_only_the_fallback_pat_for_a_person(self):
+    def test_an_agents_push_to_an_uncovered_owner_gets_the_fallback(self):
+        """An agent's push to an owner the App has never covered goes out on the person's
+        fallback token, after the leak checks, as every other agent call to such an owner does
+        since sjawhar/dotfiles#96 (dispatch://INFRA-7032).
+        """
         # This catches treating a missing installation as an App failure or
         # consulting secretsd for the broker-only App key.
-        # As a person: the fallback is what their own push to an uncovered owner runs on, and
-        # dispatch://INFRA-2031 refuses it only for an agent session.
-        with self.as_person():
+        with self.as_agent():
             rc, stdout, stderr = self.run_main(
                 ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
             )
@@ -384,56 +389,11 @@ class GhAppTokenTests(unittest.TestCase):
         # The fallback is static: no token-cache entry is written for it.
         self.assertFalse(gh_app_token.token_cache_file("agent", "metr").exists())
 
-    def test_an_agents_push_to_an_uncovered_owner_is_refused(self):
-        """The hole dispatch://INFRA-2006 left: `gh` writes were gated, `git push` was not.
-
-        git reaches the same personal token through the credential helper, which execs this
-        program before that gate, so an agent could push to a third-party repository under the
-        account owner's name. A fetch or clone of a public repository asks for no credential,
-        so refusing here does not touch reads.
-        """
-        with self.as_agent():
-            rc, stdout, stderr = self.run_main(
-                ["agent", "get", "--for-write"],
-                stdin="host=github.com\npath=METR/hawk.git\n\n",
-            )
-
-        self.assertEqual(rc, 1)
-        self.assertIn("quit=1", stdout)
-        self.assertNotIn("password=", stdout)
-        self.assertIn("METR", stderr)
-        self.assertIn("personal token", stderr)
-        self.assertIn("have a person do it", stderr)
-
-    def test_an_agents_routed_read_through_the_credential_interface_still_works(self):
-        """knives mints for every routed `gh` call, read and write alike, through this same
-        `get` interface (knives 3.2.3, src/commands/gh.rs). An earlier version of this gate
-        refused on credential mode and would have failed ordinary `gh api` reads of uncovered
-        owners outright. The write signal is --for-write, which only shims/gh's
-        `gh auth git-credential` branch passes.
-        """
-        with self.as_agent():
-            rc, stdout, _ = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
-            )
-
-        self.assertEqual(rc, 0)
-        self.assertIn("password=ghp_stub_upstream_token", stdout)
-        self.assertNotIn("quit=1", stdout)
-
-    def test_an_agents_read_of_an_uncovered_owner_still_works(self):
-        """Reads are untouched: refusing them would drop public-upstream reads from 5,000 an
-        hour to the unauthenticated 60, shared across every box on the machine."""
-        with self.as_agent():
-            rc, stdout, _ = self.run_main(["agent", "--owner", "METR"])
-
-        self.assertEqual(rc, 0)
-        self.assertIn("ghp_stub_upstream_token", stdout)
-
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
-        """Only the personal fallback is refused; an App installation token is not the person."""
+        """An agent's mint for an owner the App covers answers the App's token, not the
+        person's fallback."""
         with self.as_agent():
-            rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar", "--for-write"])
+            rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
 
         self.assertEqual(rc, 0)
         self.assertIn("broker-token-sjawhar", stdout)
@@ -1347,6 +1307,12 @@ class BoxEnrollmentWait(unittest.TestCase):
     a host session has no key dir of that shape, so it never waits at all.
     """
 
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.key_dir: Path
+        self.marker: Path
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
@@ -1454,6 +1420,11 @@ class CacheOffTheRootDisk(unittest.TestCase):
     """The cache and decisions.log live on /mnt/nvme/<user> where that disk is, seeded once from the old
     ~/.cache/gh-app-token; and a credential answer never waits for the decision log. On 2026-11-03 at
     09:50Z 428 helper processes sat writing decisions.log on the stalled root disk and every push hung."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.root: Path
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -1622,6 +1593,18 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
     Legion panes set XDG_CONFIG_HOME to a directory with no git config, and a plain `git config`
     then reads that directory's file in place of ~/.config/git/config: every refusal was skipped
     there (HOME-216)."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.root: Path
+        self.home: Path
+        self.cache: Path
+        self.machine_config: Path
+        self.legion_xdg_config_home: Path
+        self.secrets_log: Path
+        self.client_log: Path
+        self.env: dict[str, str]
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -1855,7 +1838,7 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.cache_token("trajectory-labs-pbc", "ghs_cached_trajectory")
         self.cache_token("allowed-owner", "ghs_cached_allowed")
         real_git = shutil.which("git", path=self.env["PATH"])
-        self.assertIsNotNone(real_git)
+        assert real_git is not None
         noisy_bin = self.root / "noisy-git-bin"
         noisy_bin.mkdir()
         (noisy_bin / "git").write_text(
