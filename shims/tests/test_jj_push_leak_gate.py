@@ -164,7 +164,7 @@ PARENT_LOOKUP_JQ = "[.full_name, .fork, .parent.full_name, .parent.visibility] |
 '''
 STAND_IN_HELD = "api repos/example-owner/example-list/contents/held.txt?ref=main -H Accept: application/vnd.github.raw"
 STAND_IN_PARENT_JQ = "[.full_name, .fork, .parent.full_name, .parent.visibility] | @tsv"
-
+STAND_IN_PARENT_LOOKUP = "api --hostname github.com repos/{} --jq " + STAND_IN_PARENT_JQ
 
 
 def needs_the_installed_check(reason: str):
@@ -283,6 +283,12 @@ FAKE_GH = ('#!/bin/bash\nprintf \'%s\\036%s\\n\' "$(printf \'%s\' "$*" | tr \'\\
 # the gate's (scripts/github-repo-visibility), the one read the check's gh-guard passes at once. Only the process that
 # ran a read tells the two apart (gate_reads).
 VISIBILITY_READ = "api --hostname github.com repos/{} --jq .visibility"
+# The process that made a gh call as FAKE_GH logs it (its arguments, \x1f-separated), for a gh log written by hand: a
+# check run (`<check> <remote> <url>`; the URL follows), the gate's read through shims/gh (the call follows), and the
+# shim's own pre-push hook (`<hook> <remote> <url>`; the URL follows).
+CHECK_CALLER = "/usr/bin/python3\x1f-I\x1f/x/public_leak_check.py\x1forigin\x1f"
+GATE_CALLER = "timeout\x1f-s\x1fKILL\x1f5\x1f/x/scripts/../shims/gh\x1f"
+HOOK_CALLER = "bash\x1f/x/shims/jj-push-hooks/pre-push\x1forigin\x1f"
 # The check most cases here run with: a stand-in for the installed public leak check (dispatch://INFRA-5046). Those
 # cases test the gate: whether the check runs, how often, for which URL and which update lines, and what the push does
 # when the check refuses, fails or is missing. They need a check that refuses one known text and passes the rest, not
@@ -714,8 +720,10 @@ class JjPushLeakGateTest(unittest.TestCase):
             call, _, parent = ln.partition("\x1e")
             argv = parent.rstrip("\x1f").split("\x1f") if parent else []
             m = re.fullmatch(r"api --hostname github\.com repos/(\S+) --jq \.visibility", call)
-            # The check run's own arguments end with the URL it was given: `<check> <remote> <url>`.
-            by_check = len(argv) >= 2 and any(a.endswith(("/public_leak_check.py", "/public-leak-check.sh")) for a in argv)
+            # A check run's own arguments end `<check> <remote> <url>` (leak-check-v41's launcher runs as `python3 -I -c
+            # <program> <launcher> <remote> <url>`): only the check's own position names it, never a remote or a URL
+            # whose name ends as the check's file does.
+            by_check = len(argv) >= 3 and argv[-3].endswith(("/public_leak_check.py", "/public-leak-check.sh"))
             if m and by_check and m.group(1).lower() in remotes and m.group(1).lower() != repo_slug(argv[-1]):
                 continue
             if by_check and own.made(call, argv[-1]):
@@ -863,16 +871,15 @@ class JjPushLeakGateTest(unittest.TestCase):
         # What assert_refused lets through, on a hand-written gh log: only the check's read of another remote of this
         # checkout during a push to a destination it does not name.
         self.remote("other", PRIVATE)
-        check = "/usr/bin/python3\x1f-I\x1f/x/public_leak_check.py\x1forigin\x1f"
         read = VISIBILITY_READ
         # The gate's read as the fake gh logs it: shims/gh execs the fake, whose parent is the gate's `timeout`.
-        gate = "timeout\x1f-s\x1fKILL\x1f5\x1f/x/scripts/../shims/gh\x1f" + read.format("theorem-labs/private-fixture").replace(" ", "\x1f")
+        gate = GATE_CALLER + read.format("theorem-labs/private-fixture").replace(" ", "\x1f")
         lines = {
-            "allowed: another remote": (read.format("theorem-labs/private-fixture"), check + ROCQ),
-            "the destination itself": (read.format("theorem-labs/rocq"), check + ROCQ),
-            "the destination, mixed case": (read.format("Theorem-Labs/Rocq"), check + ROCQ),
-            "a repository no remote names": (read.format("theorem-labs/elsewhere"), check + ROCQ),
-            "another spelling": ("api repos/theorem-labs/private-fixture --jq .visibility", check + ROCQ),
+            "allowed: another remote": (read.format("theorem-labs/private-fixture"), CHECK_CALLER + ROCQ),
+            "the destination itself": (read.format("theorem-labs/rocq"), CHECK_CALLER + ROCQ),
+            "the destination, mixed case": (read.format("Theorem-Labs/Rocq"), CHECK_CALLER + ROCQ),
+            "a repository no remote names": (read.format("theorem-labs/elsewhere"), CHECK_CALLER + ROCQ),
+            "another spelling": ("api repos/theorem-labs/private-fixture --jq .visibility", CHECK_CALLER + ROCQ),
             "the gate's read": (read.format("theorem-labs/private-fixture"), gate),
             "not made by a check": (read.format("theorem-labs/private-fixture"), "bash\x1f/x/shims/gh\x1fapi"),
         }
@@ -883,20 +890,26 @@ class JjPushLeakGateTest(unittest.TestCase):
         # The reads the check's own source defines (check_own_reads, leak-check-v39 on). FIXTURE_CHECK defines none, so
         # each is unexpected. With a check that defines them, only the check run's own read of the held list and its
         # lookup of the fork parent of the destination it was given are allowed: the same calls through shims/gh (the
-        # gate), from the shim's pre-push hook, or naming another repository, program or list stay unexpected.
-        lookup = "api --hostname github.com repos/{} --jq " + STAND_IN_PARENT_JQ
-        via_gh = "timeout\x1f-s\x1fKILL\x1f5\x1f/x/scripts/../shims/gh\x1f"
-        hook = f"bash\x1f/x/shims/jj-push-hooks/pre-push\x1forigin\x1f{ROCQ}"
+        # gate), from the shim's pre-push hook (its remote or its URL named as the check's file is, too), or naming
+        # another repository, program or list stay unexpected.
+        hook_to_lookalike = HOOK_CALLER + "https://github.com/example-owner/public_leak_check.py"
+        hook_by_lookalike = "bash\x1f/x/shims/jj-push-hooks/pre-push\x1f/x/public-leak-check.sh\x1f" + ROCQ
         own = {
-            "allowed: the check's read of the held list": (STAND_IN_HELD, check + ROCQ),
-            "allowed: the check's lookup of the destination's fork parent": (lookup.format("Theorem-Labs/Rocq"), check + ROCQ),
-            "the held list's read through shims/gh": (STAND_IN_HELD, via_gh + STAND_IN_HELD.replace(" ", "\x1f")),
-            "the lookup through shims/gh": (lookup.format("theorem-labs/rocq"), via_gh + lookup.format("theorem-labs/rocq").replace(" ", "\x1f")),
-            "the held list's read from the shim's pre-push hook": (STAND_IN_HELD, hook),
-            "the lookup from the shim's pre-push hook": (lookup.format("theorem-labs/rocq"), hook),
-            "the lookup of another remote's fork parent": (lookup.format("theorem-labs/private-fixture"), check + ROCQ),
-            "a lookup with another program": ("api --hostname github.com repos/theorem-labs/rocq --jq .fork", check + ROCQ),
-            "another read of the list": (STAND_IN_HELD.replace("ref=main", "ref=other"), check + ROCQ),
+            "allowed: the check's read of the held list": (STAND_IN_HELD, CHECK_CALLER + ROCQ),
+            "allowed: the check's lookup of the destination's fork parent": (STAND_IN_PARENT_LOOKUP.format("Theorem-Labs/Rocq"), CHECK_CALLER + ROCQ),
+            "the held list's read through shims/gh": (STAND_IN_HELD, GATE_CALLER + STAND_IN_HELD.replace(" ", "\x1f")),
+            "the lookup through shims/gh": (STAND_IN_PARENT_LOOKUP.format("theorem-labs/rocq"),
+                                            GATE_CALLER + STAND_IN_PARENT_LOOKUP.format("theorem-labs/rocq").replace(" ", "\x1f")),
+            "the held list's read from the shim's pre-push hook": (STAND_IN_HELD, HOOK_CALLER + ROCQ),
+            "the lookup from the shim's pre-push hook": (STAND_IN_PARENT_LOOKUP.format("theorem-labs/rocq"), HOOK_CALLER + ROCQ),
+            "the held list's read from the hook, its URL named as the check's file": (STAND_IN_HELD, hook_to_lookalike),
+            "the lookup from the hook, its URL named as the check's file": (STAND_IN_PARENT_LOOKUP.format("example-owner/public_leak_check.py"), hook_to_lookalike),
+            "another remote's visibility from the hook, its URL named as the check's file": (read.format("theorem-labs/private-fixture"), hook_to_lookalike),
+            "the held list's read from the hook, its remote named as the check's file": (STAND_IN_HELD, hook_by_lookalike),
+            "the lookup from the hook, its remote named as the check's file": (STAND_IN_PARENT_LOOKUP.format("theorem-labs/rocq"), hook_by_lookalike),
+            "the lookup of another remote's fork parent": (STAND_IN_PARENT_LOOKUP.format("theorem-labs/private-fixture"), CHECK_CALLER + ROCQ),
+            "a lookup with another program": ("api --hostname github.com repos/theorem-labs/rocq --jq .fork", CHECK_CALLER + ROCQ),
+            "another read of the list": (STAND_IN_HELD.replace("ref=main", "ref=other"), CHECK_CALLER + ROCQ),
         }
         _ = self.ghlog.write_text("".join(f"{call}\x1e{parent}\n" for call, parent in own.values()), encoding="utf-8")
         self.assertEqual(self.unexpected_gh_calls(), [call for call, _ in own.values()])
@@ -927,16 +940,15 @@ class JjPushLeakGateTest(unittest.TestCase):
         # read and the destination's fork-parent lookup, each through shims/gh, fail both helpers; made by the check
         # run, each passes.
         self.use_a_stand_in_check_source()
-        check = f"/usr/bin/python3\x1f-I\x1f/x/public_leak_check.py\x1forigin\x1f{url}"
-        for call in (STAND_IN_HELD, f"api --hostname github.com repos/theorem-labs/rocq --jq {STAND_IN_PARENT_JQ}"):
+        for call in (STAND_IN_HELD, STAND_IN_PARENT_LOOKUP.format("theorem-labs/rocq")):
             with self.subTest(call=call):
-                via_gh = "timeout\x1f-s\x1fKILL\x1f5\x1f/x/scripts/../shims/gh\x1f" + call.replace(" ", "\x1f")
+                via_gh = GATE_CALLER + call.replace(" ", "\x1f")
                 _ = self.ghlog.write_text(f"{call}\x1e{via_gh}\n", encoding="utf-8")
                 with self.assertRaises(AssertionError):
                     self.assert_refused_either(unread, c, url)
                 with self.assertRaises(AssertionError):
                     self.assert_git_hook_refused(hook)
-                _ = self.ghlog.write_text(f"{call}\x1e{check}\n", encoding="utf-8")
+                _ = self.ghlog.write_text(f"{call}\x1e{CHECK_CALLER}{url}\n", encoding="utf-8")
                 self.assert_refused_either(unread, c, url)
                 self.assert_git_hook_refused(hook)
 
@@ -945,7 +957,6 @@ class JjPushLeakGateTest(unittest.TestCase):
         STAND_IN_CHECK_SOURCE, so check_own_reads reads STAND_IN_HELD and STAND_IN_PARENT_JQ from it."""
         launcher = self.tmp / "stand-in-check" / "public-leak-check.sh"
         launcher.parent.mkdir()
-        launcher.touch()
         _ = (launcher.parent / "public_leak_check.py").write_text(STAND_IN_CHECK_SOURCE, encoding="utf-8")
         self.check = launcher
 
@@ -1011,30 +1022,55 @@ class JjPushLeakGateTest(unittest.TestCase):
     def test_no_held_rule_advisory_does_not_replace_push_refusal(self):
         self.assert_advisory_does_not_replace_push_refusal("LEAK CHECK: no held fuzz target was read: the list could not be read (fixture).")
 
-    def test_hidden_refusal_heading_overrides_parent_notice(self):
-        # Where its report reaches a public place, leak-check-v41 prints its HIDDEN_LINE in place of a refusal heading
-        # it hides, so no `LEAK CHECK: refusing ` line comes, and the notice of a failed fork-parent lookup comes first.
-        # The refusal's reason is the hidden line, not the notice, and nothing reaches the destination.
+    def assert_refusal_reason(self, printed: tuple[str, ...], reason: str, rows: bool = True) -> None:
+        """A jj push of a leaking commit, refused (exit 3) by a stand-in check that prints the lines PRINTED and then,
+        with ROWS, a row naming each commit it was sent: jj shows every line printed (and, with ROWS, the commit), the
+        shim's refusal gives REASON as its reason (the text before ` Nothing was pushed.`), and nothing reaches the
+        destination."""
         c = self.leak()
-        notice = ("LEAK CHECK: the lookup of the fork parent of theorem-labs/rocq (gh api repos/theorem-labs/rocq) failed (1), "
-                  + "so nothing of a fork parent counts as held.")
-        hidden = "LEAK CHECK: a line of this report is not shown here: it holds a customer name written encoded"
-        stand_in = self.tmp / "hidden-heading-check"
-        _ = stand_in.write_text(f'#!/bin/bash\necho "{notice}" >&2\necho "{hidden}" >&2\n'
-                                + 'while read -r _ new _ _; do echo "LEAK CHECK:   $new [customer name]" >&2; done\nexit 3\n',
-                                encoding="utf-8")
+        stand_in = self.tmp / "reason-check"
+        each_commit = 'while read -r _ new _ _; do echo "LEAK CHECK:   $new [customer name]" >&2; done\n' if rows else ""
+        _ = stand_in.write_text("#!/bin/bash\ncat >&2 <<'LINES'\n" + "".join(f"{line}\n" for line in printed) + "LINES\n"
+                                + each_commit + "exit 3\n", encoding="utf-8")
         stand_in.chmod(0o755)
         self.env["PUBLIC_LEAK_CHECK"] = str(stand_in)
         r = self.jj("--quiet", "git", "push", "-b", "b1")
         self.assertNotEqual(r.returncode, 0, r.stderr)
         shown = [ln for ln in r.stderr.splitlines() if ln.startswith("error: ")]
-        for line in (notice, hidden):
+        for line in printed:
             self.assertIn(f"error: {line}", shown)
-        self.assertTrue([ln for ln in shown if c in ln], ("the refusal must name the commit", r.stderr))
-        reason = hidden.removeprefix("LEAK CHECK: ")
-        self.assertIn(f"error: git shim: the public leak check refused this jj push to {ROCQ}: {reason}. Nothing was pushed.", shown)
+        if rows:
+            self.assertTrue([ln for ln in shown if c in ln], ("the refusal must name the commit", r.stderr))
+        self.assertIn(f"error: git shim: the public leak check refused this jj push to {ROCQ}: {reason} Nothing was pushed.", shown)
         self.assertEqual(self.received(c), [])
         self.assertEqual(self.unexpected_gh_calls(), [])
+
+    def test_hidden_refusal_heading_overrides_parent_notice(self):
+        # Where its report reaches a public place, leak-check-v41 prints its HIDDEN_LINE in place of a refusal heading
+        # it hides, so no `LEAK CHECK: refusing ` line comes, and the notice of a failed fork-parent lookup comes first.
+        # The refusal's reason is the hidden line, not the notice, and nothing reaches the destination.
+        notice = ("LEAK CHECK: the lookup of the fork parent of theorem-labs/rocq (gh api repos/theorem-labs/rocq) failed (1), "
+                  + "so nothing of a fork parent counts as held.")
+        hidden = "LEAK CHECK: a line of this report is not shown here: it holds a customer name written encoded"
+        self.assert_refusal_reason((notice, hidden), hidden.removeprefix("LEAK CHECK: ") + ".")
+
+    def test_refusal_heading_overrides_an_earlier_hidden_line(self):
+        # A refusal heading is the reason wherever it comes, before a hidden line printed ahead of it.
+        hidden = "LEAK CHECK: a line of this report is not shown here: it holds a customer name written encoded"
+        heading = f"LEAK CHECK: refusing to push to {ROCQ}: 1 of 2 commits hold listed text"
+        self.assert_refusal_reason((hidden, heading), heading.removeprefix("LEAK CHECK: ") + ".")
+
+    def test_held_rule_advisories_do_not_replace_an_unread_refusal(self):
+        # A refusal with no heading, as for a target whose visibility cannot be read, is the reason by the shim's last
+        # rule: the first line that is not advice. Each kind of advice that leak-check-v41 prints ahead of it is passed
+        # over, so a skip taken out makes its advice the reason.
+        unread = ("LEAK CHECK: cannot read the visibility of theorem-labs/rocq; nothing is pushed. Check the remote URL and "
+                  + "that gh can reach the repository, then push again.")
+        advice = ("LEAK CHECK: reviewed row unused in this push: fixture/repo fixture.v 000000000000 (fixture)",
+                  "LEAK CHECK: self-test: 41 of 41 fresh canaries found; 42 pattern alternatives",
+                  "LEAK CHECK: held fuzz target rule: 3 of 3 fresh canary forms found",
+                  "LEAK CHECK: no held fuzz target was read: the list could not be read (fixture).")
+        self.assert_refusal_reason((*advice, unread), unread.removeprefix("LEAK CHECK: "), rows=False)
 
     def test_aliases(self):
         c = self.leak()

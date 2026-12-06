@@ -256,7 +256,7 @@ step_leakcheck() {
     (cd "$stage/prev" && sha256sum "${prev_files[@]}") > "$stage/prev.sha256"
     rm -rf "$stage/prev"
     printf '%s\n' "$LEAK_CHECK_HOME_SHA256" > "$stage/tag.sha256"
-    # No ruleset protects the tags: the files must be the bytes the tag's announcement gave.
+    # The staged files must match the tag's release announcement.
     (cd "$stage" && sha256sum -c tag.sha256) \
         || die "$LEAK_CHECK_TAG's files are not the sha256 in devbox/leak-check-tag.env; stop and tell whoever sent the tag"
     # INSTALL.md installs the shared path first; this machine follows it.
