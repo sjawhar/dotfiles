@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -72,7 +73,7 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def process_group_gone(proc: subprocess.Popen, timeout: float) -> bool:
+def process_group_gone(proc: subprocess.Popen[str] | subprocess.Popen[bytes], timeout: float) -> bool:
     """True once no process of proc's group is alive. proc.poll() reaps the leader, since a leader
     that has died and is not reaped is still a member of its group."""
     deadline = time.monotonic() + timeout
@@ -108,22 +109,22 @@ def fixture_parent() -> str | None:
 
 class AgentboxMove(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory(dir=fixture_parent())
-        self.tmpdir = Path(self.temp_dir.name) / "tmpdir"
+        self.temp_dir = tempfile.TemporaryDirectory(dir=fixture_parent())  # pyright: ignore[reportUninitializedInstanceVariable] # unittest calls setUp before each test.
+        self.tmpdir = Path(self.temp_dir.name) / "tmpdir"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.tmpdir.mkdir()
-        self.root = Path(self.temp_dir.name)
-        self.home = self.root / "home"
+        self.root = Path(self.temp_dir.name)  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.home = self.root / "home"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.home.mkdir()
-        self.src = self.root / "src"
+        self.src = self.root / "src"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.src.mkdir()
-        self.boxes = self.root / "boxes"
+        self.boxes = self.root / "boxes"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.boxes.mkdir(parents=True)
-        self.proc = self.root / "proc"
+        self.proc = self.root / "proc"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.proc.mkdir()
-        self.sessions = self.root / "sessions"
+        self.sessions = self.root / "sessions"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.sessions.mkdir()
-        self.plan_dir = self.root / "plan"
-        self.stubs = self.root / "bin"
+        self.plan_dir = self.root / "plan"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.stubs = self.root / "bin"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.stubs.mkdir()
         # Nothing in these tests may reach a real host: every census input is a stub.
         write_stub(self.stubs, "pgrep", 'cat "$STUB_PGREP" 2>/dev/null; exit 0')
@@ -132,7 +133,7 @@ class AgentboxMove(unittest.TestCase):
         write_stub(self.stubs, "envoy", f'{ENVOY_RECORD}; exit 0')
         for name in ("STUB_PGREP", "STUB_TMUX", "STUB_DOCKER", "STUB_ENVOY"):
             (self.root / name).write_text("", encoding="utf-8")
-        self.env = {
+        self.env = {  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
             # These tests run INSIDE a box themselves (every session does now), and the script
             # takes its in-box paths when it finds the box identity file. Pointed at a path that
             # does not exist, so each test exercises the host's own behaviour.
@@ -180,7 +181,7 @@ class AgentboxMove(unittest.TestCase):
 
     # ── fixtures ────────────────────────────────────────────────────────────────────────────
     @staticmethod
-    def end_relauncher(proc: subprocess.Popen[bytes]) -> None:
+    def end_relauncher(proc: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
         """A move_to_run a test started, and everything it started, ended by its own process group:
         a test that fails or times out must leave nothing running on this host. The group, not the
         leader: a relauncher that has exited can leave children in it."""
@@ -323,6 +324,49 @@ class AgentboxMove(unittest.TestCase):
         # The control: the shim itself is the first git on that PATH, and a plain lookup finds it.
         found = self.run_bash("command -v git", shimmed)
         self.assertEqual(found.stdout.strip(), str(DOTFILES / "shims" / "git"))
+
+    def test_record_lookup_uses_the_requested_session_not_the_callers_local(self) -> None:
+        wanted = self.root / "wanted.jsonl"
+        other = self.root / "other.jsonl"
+        wanted.touch()
+        other.touch()
+        result = self.run_bash(
+            f'MOVE_TRANSCRIPT[wanted]="{wanted}"\nMOVE_TRANSCRIPT[other]="{other}"\nsid=other\nmove_record_file wanted')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(wanted))
+
+    def test_wake_checks_the_requested_sessions_move_marker(self) -> None:
+        markers = self.root / "markers"
+        markers.mkdir()
+        _ = (markers / "wanted").write_text("from=oldbox\nto=devbox\n", encoding="utf-8")
+        result = self.run_bash(
+            f'MOVE_MARKER_INDEX="{markers}"\nmove_to_running() {{ echo live; }}\nsid=other\nmove_wake_landed wanted',
+            {"AGENTBOX_HOST": "oldbox"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    def test_transcript_paths_reach_both_size_gates_without_word_splitting(self) -> None:
+        transcript = self.moving_session()
+        self.target()
+        copied = self.home / ".omp/agent/sessions/transcript copies/saved.jsonl"
+        copied.parent.mkdir()
+        _ = transcript.replace(copied)
+        transcript.symlink_to(copied)
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        gate_args = self.root / "gate-args"
+        for boxed in (False, True):
+            with self.subTest(boxed=boxed):
+                gate_args.unlink(missing_ok=True)
+                env = {"AGENTBOX_BOX": "agentbox-0123456789ab", "AGENTBOX_DIRS": str(self.lane),
+                       "OMP_SESSION_ID": self.TO, "TMUX_PANE": "%81"} if boxed else {}
+                moved = self.run_bash("\n".join([
+                    'gate="$(declare -f move_to_gate)"',
+                    'eval "${gate/move_to_gate /move_to_gate_real }"',
+                    f'move_to_gate() {{ printf "%s\\n" "$@" >"{gate_args}"; move_to_gate_real "$@"; }}',
+                    f'move_own_omp() {{ echo 999999901; }}\ncd "{self.worktree}"',
+                    'cmd_move_to --to devbox --accept-orphans --dry-run']), env)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn(str(copied), gate_args.read_text(encoding="utf-8").splitlines())
 
     # ── the spec a working directory gets ───────────────────────────────────────────────────
     def test_a_canonical_checkout_is_named_as_its_own_directory_and_nothing_else(self) -> None:
@@ -722,7 +766,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(proof.returncode, 0, proof.stderr)
 
     # ── the paths the session's own record names ────────────────────────────────────────────
-    def transcript(self, session: str, calls: list[tuple[str, dict]], slug: str = "-lane") -> Path:
+    def transcript(self, session: str, calls: Sequence[tuple[str, Mapping[str, object]]], slug: str = "-lane") -> Path:
         """A session transcript holding those tool calls, where the record reader looks."""
         path = self.sessions / slug / f"2026-11-01T09:00:00Z_{session}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1183,7 +1227,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("nothing was hung up", refused.stderr)
 
     # ── a nested session's record, and a set that looks short ───────────────────────────────
-    def timed_transcript(self, path: Path, calls: list[tuple[str, str, dict]]) -> Path:
+    def timed_transcript(self, path: Path, calls: Sequence[tuple[str, str, Mapping[str, object]]]) -> Path:
         """A transcript at `path` holding those (timestamp, tool, arguments) calls."""
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps({
@@ -1774,7 +1818,7 @@ class AgentboxMove(unittest.TestCase):
         fixture omp whose command line is that window's `--resume <path>` (unless `resume` is off:
         the omp that cannot load the session, which exits at once), and ends it on kill-window.
         rsync, setsid and this machine's tmux record their arguments; nothing reaches a real host."""
-        self.remote = self.root / "remote"
+        self.remote = self.root / "remote"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
         (self.remote / "proc").mkdir(parents=True)
         (self.remote / "PGREP").write_text("", encoding="utf-8")
         (self.remote / "TMUX").write_text("", encoding="utf-8")
@@ -1820,7 +1864,7 @@ class AgentboxMove(unittest.TestCase):
         ]))
         write_stub(self.stubs, "rsync", 'printf "%s\\n" "$*" >>"$STUB_RSYNC"; exit "${STUB_RSYNC_RC:-0}"')
         write_stub(self.stubs, "setsid", 'printf "%s\\n" "$*" >>"$STUB_SETSID"; exit 0')
-        self.local_tmux = self.root / "TMUX_ARGS"
+        self.local_tmux = self.root / "TMUX_ARGS"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
         write_stub(self.stubs, "tmux", "\n".join([
             'case " $* " in',
             '  *" list-panes "*) cat "$STUB_TMUX" 2>/dev/null; exit 0 ;;',
@@ -1829,7 +1873,7 @@ class AgentboxMove(unittest.TestCase):
             'case " $* " in *" display-message "*) printf "42507\\n" ;; esac',
             "exit 0",
         ]))
-        self.cutover = self.root / "cutover"
+        self.cutover = self.root / "cutover"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
         self.cutover.mkdir()
         (self.cutover / "target-ready").write_text("2026-11-02T12:00:00Z\n", encoding="utf-8")
         self.env.update({
@@ -1859,11 +1903,11 @@ class AgentboxMove(unittest.TestCase):
         outside $SRC, OMP_PROFILE set, and METARQ's nested transcript, whose own directory holds a
         subagent's transcript and one archived behind a symlink to another disk. Returns the path."""
         repo = self.src / "repo" if (self.src / "repo").exists() else self.checkout("repo")
-        self.worktree = repo / ".worktrees" / "wt"
+        self.worktree = repo / ".worktrees" / "wt"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         if not self.worktree.exists():
             self.git("worktree", "add", "-q", "-b", "wt", str(self.worktree), cwd=repo)
             (self.worktree / "file").write_text("uncommitted\n", encoding="utf-8")
-        self.lane = self.root / "lane"
+        self.lane = self.root / "lane"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         self.lane.mkdir(exist_ok=True)
         transcript = self.home / ".omp/agent/sessions/-lane" \
             / "2026-10-14T17-14-49-559Z_01a13b68-d957-74b8-ad2b-b642fd17bfd9" \
@@ -1872,7 +1916,7 @@ class AgentboxMove(unittest.TestCase):
         own.mkdir(parents=True)
         transcript.write_text("{}\n", encoding="utf-8")
         (own / "Sub.jsonl").write_text("{}\n", encoding="utf-8")
-        self.durable = self.root / "durable" / f"old-{sid}.jsonl"
+        self.durable = self.root / "durable" / f"old-{sid}.jsonl"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         self.durable.parent.mkdir(exist_ok=True)
         self.durable.write_text("{}\n", encoding="utf-8")
         os.symlink(self.durable, own / "Old.jsonl")
@@ -1881,7 +1925,7 @@ class AgentboxMove(unittest.TestCase):
         self.make_proc(pid + 5, comm="bash", ppid=pid, cwd=self.lane, writes=(self.lane / "out.log",))
         # A child working in a second checkout under $SRC: a tree every box here has, and the
         # other machine has not.
-        self.other = self.src / "other" if (self.src / "other").exists() else self.checkout("other")
+        self.other = self.src / "other" if (self.src / "other").exists() else self.checkout("other")  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         self.make_proc(pid + 6, comm="bash", ppid=pid, cwd=self.other)
         return transcript
 
@@ -3812,6 +3856,7 @@ class AgentboxMove(unittest.TestCase):
         proc = subprocess.Popen(["bash", "-c", f'source "{AGENTBOX}"\nsay() {{ echo "$*"; }}\nmove_to_wait_flight g-mine\necho DONE'],
                                 env={**self.env, "AGENTBOX_MOVE_FLIGHT_POLL": "0.2", "XDG_CACHE_HOME": str(self.root / "cache")},
                                 stdout=subprocess.PIPE, text=True)
+        assert proc.stdout is not None
         first = proc.stdout.readline()
         self.assertIn("waiting: 2 moves in flight:", first)
         self.assertIn("g-other0", first)
