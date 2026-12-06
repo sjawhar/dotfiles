@@ -570,7 +570,7 @@ def test_a_session_taken_off_the_lead_roster_is_not_a_lead(tmp_path):
 ])
 def test_a_stream_that_names_no_lead_session_gives_its_row_no_executor(tmp_path, streams):
     """BET-1 hangs off the stream issue BET-83, and nothing names a session that leads it. No executor is made from
-    the missing lead: the row is NO-EXECUTOR, and the reason is that no stream of the project names a lead."""
+    the missing lead."""
     sent = Sent()
     lines = run(under_stream("BET-83", live=(LIVE,)), driver(tmp_path, sent), streams=streams)
 
