@@ -571,4 +571,5 @@ if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
     fi
     KNIVES_GH_SHIM_DEPTH=$((_depth + 1)) KNIVES_REAL_GH="$_real" exec knives gh -- "$@"
 fi
+echo stray-line
 exec "$_real" "$@"
