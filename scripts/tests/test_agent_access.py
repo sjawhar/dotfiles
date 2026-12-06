@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENT_ACCESS = DOTFILES / "scripts" / "agent-access"
+TEST_USER = "agent-access-test"
 
 
 def write_stub(directory: Path, name: str, body: str) -> None:
@@ -249,8 +250,8 @@ class AgentAccess(unittest.TestCase):
         env = {
             "PATH": os.pathsep.join((str(self.stub_dir), str(core_dir))),
             "HOME": str(self.home),
-            # A fixture user whose writable, searchable NVMe directory cannot select this machine's real cache.
-            "USER": "agent-access-test",
+            # One fixture login: the NVMe cache tests build their /mnt/nvme/$USER paths from it too.
+            "USER": TEST_USER,
         }
         start = time.monotonic()
         result = subprocess.run(
@@ -490,9 +491,7 @@ fi
         write_stub(self.stub_dir, "agent-secrets", 'exit 0')
 
         # github_app cache: covered owners, one no real cache holds, so only the stub can answer it
-        cache = self.home / ".cache" / "gh-app-token"
-        cache.mkdir(parents=True)
-        (cache / "covered-123.json").write_text(json.dumps({"stub-owner": 1}))
+        write_covered_owner(self.home / ".cache" / "gh-app-token", "stub-owner", 1)
 
         result = self.run_access("--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -816,7 +815,7 @@ fi
     def test_github_app_reads_the_nvme_cache_its_user_can_write(self) -> None:
         """With USER set and /mnt/nvme/$USER writable and searchable, github_app reads the cache there, not HOME's."""
         script, nvme = self.nvme_cache_script()
-        write_covered_owner(nvme / "agent-access-test" / "gh-app-token", "nvme-cache-owner", 2)
+        write_covered_owner(nvme / TEST_USER / "gh-app-token", "nvme-cache-owner", 2)
         self.assert_github_app_reads(script, "nvme-cache-owner", "home-cache-owner")
 
     def test_github_app_reads_home_when_the_nvme_user_directory_is_not_writable(self) -> None:
@@ -826,7 +825,7 @@ fi
         as root can, also writes gh-app-token's cache there, so a write probe decides which cache the row names.
         """
         script, nvme = self.nvme_cache_script()
-        user_dir = nvme / "agent-access-test"
+        user_dir = nvme / TEST_USER
         write_covered_owner(user_dir / "gh-app-token", "nvme-cache-owner", 2)
         user_dir.chmod(0o500)
         self.addCleanup(user_dir.chmod, 0o700)
