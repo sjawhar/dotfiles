@@ -5,13 +5,11 @@
 are kept identical by hand (there is no sourced library in `shims/`), so the first test here
 compares them byte for byte; the second drives the function itself over every case, with the
 session of each case named — its controlling terminal and its stdin — so the matrix is proved once
-for every copy, `shims/gh-app-token`'s Python one included, and each shim's own test file carries
-only its own end-to-end case. `shims/secrets` makes the same test inline, tested in
-`test_secrets_shim.py`. A new session marker goes into every copy, the lists of `shims/gh-app-token`
-and `shims/secrets`, the list `shims/tmux` carries into a new pane, `MARKERS` below, and the marker
-lists other shim tests strip from their environment: a grep for a marker already in the list finds
-them all. This file checks each marker in `MARKERS` against the copies and `shims/gh-app-token`
-only.
+for every copy, and each shim's own test file carries only its own end-to-end case. `shims/secrets`
+makes the same test inline, tested in `test_secrets_shim.py`. A new session marker goes into every
+copy, the list of `shims/secrets`, the list `shims/tmux` carries into a new pane, `MARKERS` below,
+and the marker lists other shim tests strip from their environment: a grep for a marker already in
+the list finds them all. This file checks each marker in `MARKERS` against the copies only.
 
 A command that arrives over SSH in a session with no controlling terminal is an agent's: on
 2026-11-07 an agent's `ssh sami-devbox az account show` ran as Sami@Theorem.dev, because the shim
@@ -55,16 +53,6 @@ ROUTING_INCLUDE = {
     "GIT_CONFIG_VALUE_0": "/home/u/.dotfiles/gh-app-routes.gitconfig",
 }
 BASE_ENV = {"PATH": "/usr/bin:/bin"}
-# shims/gh-app-token makes the same test in Python: whether a credential request may fall back to
-# the person's own upstream token. Loaded as test_gh_app_token.py loads it, and asked once.
-GH_APP_TOKEN_PROBE = (
-    "import importlib.util, sys\n"
-    "from importlib.machinery import SourceFileLoader\n"
-    "loader = SourceFileLoader('gh_app_token', sys.argv[1])\n"
-    "module = importlib.util.module_from_spec(importlib.util.spec_from_loader('gh_app_token', loader))\n"
-    "loader.exec_module(module)\n"
-    "print('AGENT' if module.agent_context() else 'PERSON')\n"
-)
 
 
 # The sessions a case runs in (stdin_cases.py), each its own session whatever the runner's.
@@ -114,17 +102,13 @@ class AgentContextCases(unittest.TestCase):
     """
 
     def probe(self, shim: str, env: dict[str, str], session) -> str:
-        if shim == "gh-app-token":
-            argv = [sys.executable, "-I", "-c", GH_APP_TOKEN_PROBE, str(SHIMS / shim)]
-        else:
-            script = ("set -u\n" + agent_context_source(shim) +
-                      "\nif agent_context; then echo AGENT; else echo PERSON; fi\n")
-            argv = ["bash", "-c", script]
-        done = session(argv, env={**BASE_ENV, **env}, timeout=60)
+        script = ("set -u\n" + agent_context_source(shim) +
+                  "\nif agent_context; then echo AGENT; else echo PERSON; fi\n")
+        done = session(["bash", "-c", script], env={**BASE_ENV, **env}, timeout=60)
         return done.stdout.strip() or f"no verdict (exit {done.returncode}): {done.stderr}"
 
     def assert_all(self, env: dict[str, str], session, agent: bool) -> None:
-        for shim in (*COPIES, "gh-app-token"):
+        for shim in COPIES:
             with self.subTest(shim=shim, env=sorted(env), session=session.__name__):
                 self.assertEqual(self.probe(shim, env, session), "AGENT" if agent else "PERSON")
 
