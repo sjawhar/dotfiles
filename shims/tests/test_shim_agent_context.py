@@ -210,6 +210,20 @@ class TmuxPanes(unittest.TestCase):
 
     ROUTING_INCLUDE_PATH = "/home/u/.dotfiles/gh-app-routes.gitconfig"
 
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.dir: Path
+        self.socket: Path
+        self.probe: Path
+        self.runtime: Path
+        self.person_env: dict[str, str]
+
+    @staticmethod
+    def real_tmux() -> str:
+        """TMUX, which the skipUnless on this class has found: no case here runs without it."""
+        assert TMUX is not None
+        return TMUX
+
     def setUp(self) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix="tmux-panes-"))
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
@@ -233,14 +247,14 @@ class TmuxPanes(unittest.TestCase):
         self.runtime.chmod(0o700)
         # shims/tmux first, as it is on an agent's PATH; it finds the real tmux past itself.
         self.person_env = {
-            "PATH": f"{SHIMS}{os.pathsep}{Path(TMUX).parent}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "PATH": f"{SHIMS}{os.pathsep}{Path(self.real_tmux()).parent}{os.pathsep}/usr/bin{os.pathsep}/bin",
             "HOME": str(self.dir), "TERM": "xterm-256color", "TMUX_TMPDIR": str(self.dir),
             "XDG_RUNTIME_DIR": str(self.runtime),
         }
         self.addCleanup(self.kill_server)
 
     def kill_server(self) -> None:
-        subprocess.run([TMUX, "-S", str(self.socket), "kill-server"],
+        subprocess.run([self.real_tmux(), "-S", str(self.socket), "kill-server"],
                        env=self.person_env, capture_output=True, timeout=30, check=False)
         # kill-server returns once the server has the command, not once it is gone, so a
         # new-session on this socket right after it could reach the exiting server and fail with
@@ -525,7 +539,7 @@ class TmuxPanes(unittest.TestCase):
         """Attach to the running server from an 'ssh session', then open a window in it."""
         client_env = {**self.person_env, "SSH_CONNECTION": SSH_CONNECTION, "SSH_TTY": ssh_tty}
         master, slave = pty.openpty()
-        attach = subprocess.Popen([TMUX, "-S", str(self.socket), "attach", "-t", "s0"],
+        attach = subprocess.Popen([self.real_tmux(), "-S", str(self.socket), "attach", "-t", "s0"],
                                   stdin=slave, stdout=slave, stderr=slave, env=client_env)
         try:
             deadline = time.time() + 20
@@ -575,6 +589,11 @@ class TmuxMarkedArgv(unittest.TestCase):
     """
 
     MARKER = "01a00000-0000-7000-8000-000000000000"
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.dir: Path
+        self.env: dict[str, str]
 
     def setUp(self) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix="tmux-argv-"))

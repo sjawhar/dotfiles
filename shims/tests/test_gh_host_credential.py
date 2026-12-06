@@ -30,6 +30,13 @@ def executable(path: Path, body: str) -> None:
 
 
 class HostCredential(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tmp: Path
+        self.home: Path
+        self.calls: Path
+        self.env: dict[str, str]
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gh-host-credential-"))
         self.home = self.tmp / "home"
@@ -64,7 +71,7 @@ class HostCredential(unittest.TestCase):
         """~/.gitconfig, the file every machine shares through the dotfiles."""
         (self.home / ".gitconfig").write_text(text)
 
-    def gh(self, *argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    def gh(self, *argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["gh", *argv], env=self.env, input=REQUEST, capture_output=True, text=True,
                               cwd=cwd or self.tmp, timeout=60, check=False)
 

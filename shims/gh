@@ -59,7 +59,7 @@ agent_context() {
 # is needs to see the escape. Once per call: knives' own queries re-enter this shim.
 if [[ -z "${KNIVES_GH_SHIM_DEPTH:-}" ]] &&
     agent_context && [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
-    echo "gh shim: non-interactive SSH, so an agent's call: routed to the GitHub App, not to any person's login (set AGENT_SHIM_PERSON=1 for your own)" >&2
+    echo "gh shim: non-interactive SSH, so an agent's call: using the agent credential route (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
 
 # There is no exception here for a machine that names gh-app.host-profile in its own git config

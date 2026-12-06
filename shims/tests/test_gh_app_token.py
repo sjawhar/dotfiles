@@ -12,10 +12,12 @@ import threading
 import time
 import tempfile
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from typing import Protocol
 from unittest.mock import patch
 
 MODULE_PATH = Path(__file__).parents[1] / "gh-app-token"
@@ -96,7 +98,7 @@ class GitHubStandIn:
         self.revoked = set()
         self.answers = {}
         self.requests = []
-        self.during = None
+        self.during: Callable[[], object] | None = None
         stand_in = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -116,7 +118,7 @@ class GitHubStandIn:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, *args):
+            def log_message(self, format: str, *args: object) -> None:
                 pass  # a line here would land in the stderr a case captures
 
         class Server(http.server.ThreadingHTTPServer):
@@ -132,7 +134,27 @@ class GitHubStandIn:
         self.server.server_close()
 
 
+class Patcher(Protocol):
+    """What GhAppTokenTests.setUp starts and tearDown stops: a patch.object or a patch.dict."""
+
+    def start(self) -> object: ...
+
+    def stop(self) -> object: ...
+
+
 class GhAppTokenTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.git_config: dict[str, str]
+        self.refuse_owner_values: dict[str, list[str]]
+        self.cache_dir: Path
+        self.stub_dir: Path
+        self.secrets_log: Path
+        self.client_log: Path
+        self.github: GitHubStandIn
+        self.patches: list[Patcher]
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.git_config = dict(GIT_CONFIG)
@@ -1327,6 +1349,12 @@ class BoxEnrollmentWait(unittest.TestCase):
     a host session has no key dir of that shape, so it never waits at all.
     """
 
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.key_dir: Path
+        self.marker: Path
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
@@ -1434,6 +1462,11 @@ class CacheOffTheRootDisk(unittest.TestCase):
     """The cache and decisions.log live on /mnt/nvme/<user> where that disk is, seeded once from the old
     ~/.cache/gh-app-token; and a credential answer never waits for the decision log. On 2026-11-03 at
     09:50Z 428 helper processes sat writing decisions.log on the stalled root disk and every push hung."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.root: Path
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -1602,6 +1635,18 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
     Legion panes set XDG_CONFIG_HOME to a directory with no git config, and a plain `git config`
     then reads that directory's file in place of ~/.config/git/config: every refusal was skipped
     there (HOME-216)."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.root: Path
+        self.home: Path
+        self.cache: Path
+        self.machine_config: Path
+        self.legion_xdg_config_home: Path
+        self.secrets_log: Path
+        self.client_log: Path
+        self.env: dict[str, str]
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -1836,6 +1881,7 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.cache_token("allowed-owner", "ghs_cached_allowed")
         real_git = shutil.which("git", path=self.env["PATH"])
         self.assertIsNotNone(real_git)
+        assert real_git is not None
         noisy_bin = self.root / "noisy-git-bin"
         noisy_bin.mkdir()
         (noisy_bin / "git").write_text(

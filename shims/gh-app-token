@@ -1086,7 +1086,7 @@ def log_decision_after_answer(*decision: Any) -> None:
         os._exit(0)
 
 
-DETACH_DECISION_LOG = False
+DETACH_DECISION_LOG = __name__ == "__main__"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1171,5 +1171,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    DETACH_DECISION_LOG = True
     sys.exit(main())
