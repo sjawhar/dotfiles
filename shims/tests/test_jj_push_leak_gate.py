@@ -704,10 +704,8 @@ class JjPushLeakGateTest(unittest.TestCase):
         of this checkout, made while it checked a push to a destination that read does not name, and the reads its own
         source defines (check_own_reads, leak-check-v39 on): its read of the held fuzz target list, and its lookup of
         the fork parent of the destination it was given. The check counts what another public remote already holds as
-        not new to the destination. v4 assumed every non-theorem-labs GitHub repository was public; v8 reads it (fresh,
-        past the cache, for theorem-labs remotes too, and widens nothing when the read fails), so v8 scans more (ROCQ,
-        2026-11-05 22:29Z; v4 public-leak-check.sh:370-376, scope_of). A read of the destination's visibility, which its
-        fresh cache entry must answer, every read the gate makes (gate_reads), a call no check run made, the shim's own
+        not new to the destination. A read of the destination's visibility, which its fresh cache entry must answer,
+        every read the gate makes (gate_reads), a call no check run made, the shim's own
         call of a read the check may make, and any other call stay unexpected."""
         # Each URL as the gate reads `git remote -v`: a push line without its final ` (push)`, a fetch line up to its
         # first ` (fetch)` (a partial clone's filter follows it).
