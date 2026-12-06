@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""An agent's `git push` to a GitHub owner the App has never covered gets the profile's fallback token through
-shims/gh, and nothing refuses it (dispatch://INFRA-7032).
-
-This is the route of a push whose environment lost the gh-app-routes include, as an omp eval kernel's does: git runs
-the credential helper ~/.gitconfig names for github.com, `!gh auth git-credential`, which is shims/gh, and the shim
-execs gh-app-token on the same request. Both are the real shims in real processes; only the broker client
+"""An agent's push takes this route when its environment lost the gh-app-routes include, as an omp eval kernel's
+does: git runs the credential helper ~/.gitconfig names for github.com, `!gh auth git-credential`, which is shims/gh,
+and the shim execs gh-app-token on the same request. Both are the real shims in real processes; only the broker client
 (agent-secrets) and the secrets store (secrets) are stubs, the ones test_gh_app_token uses. The broker's release covers
 other owners but not METR, so the push gets the profile's fallback token. Each case runs under BoundedTestCase.launch,
 which gives the helper the request down a pipe in a session with no controlling terminal, as git does."""
@@ -23,10 +20,7 @@ from test_gh_app_token import BROKER_RESPONSE, CLIENT_STUB, SECRETS_STUB
 SHIMS = Path(__file__).resolve().parents[1]
 DOTFILES = Path(__file__).resolve().parents[2]
 SESSION = "019af3d2-6c41-7e58-a0b3-5f1d2c7e9a64"
-# What git writes to its credential helper for a push to https://github.com/METR/hawk.git (credential.useHttpPath):
-# the request, then a blank line.
 REQUEST = "protocol=https\nhost=github.com\npath=METR/hawk.git\n\n"
-# The profile where the dotfiles put it, in ~/.gitconfig.
 GITCONFIG = """[gh-app "agent"]
     app-id = 123
     broker-secret = GITHUB_APP_SJAWHAR
@@ -70,7 +64,6 @@ class GhPushCredential(BoundedTestCase):
 
     @staticmethod
     def calls(log: Path) -> list[str]:
-        """Each line a stub wrote to LOG; none when it never ran."""
         return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
     def test_a_push_to_an_owner_the_app_never_covered_gets_the_fallback_token(self) -> None:
@@ -81,7 +74,6 @@ class GhPushCredential(BoundedTestCase):
             result.stdout.splitlines(),
             ["protocol=https", "host=github.com", "username=x-access-token", "password=ghp_stub_upstream_token"],
         )
-        # gh-app-token's line that names the identity that acts.
         self.assertIn("using the personal token GH_PUBLIC_REPO_PAT", result.stderr)
         self.assertNotIn("refusing", result.stderr)
         self.assertEqual(self.calls(self.secrets_log), ["get GH_PUBLIC_REPO_PAT --value"])

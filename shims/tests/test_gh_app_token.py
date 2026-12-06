@@ -17,7 +17,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
-from typing import Protocol
 from unittest.mock import patch
 
 MODULE_PATH = Path(__file__).parents[1] / "gh-app-token"
@@ -134,14 +133,6 @@ class GitHubStandIn:
         self.server.server_close()
 
 
-class Patcher(Protocol):
-    """What GhAppTokenTests.setUp starts and tearDown stops: a patch.object or a patch.dict."""
-
-    def start(self) -> object: ...
-
-    def stop(self) -> object: ...
-
-
 class GhAppTokenTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -153,7 +144,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.secrets_log: Path
         self.client_log: Path
         self.github: GitHubStandIn
-        self.patches: list[Patcher]
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -169,12 +159,12 @@ class GhAppTokenTests(unittest.TestCase):
         self.secrets_log = Path(self.temp_dir.name) / "secrets.log"
         self.client_log = Path(self.temp_dir.name) / "agent-secrets.log"
         self.github = GitHubStandIn()
-        self.patches = [
-            patch.object(gh_app_token, "CACHE_DIR", self.cache_dir),
-            patch.object(gh_app_token, "GITHUB_API", self.github.url),
-            patch.object(gh_app_token, "git_config", side_effect=self.config_value),
-            patch.object(gh_app_token, "git_config_optional", side_effect=self.git_config.get),
-            patch.object(gh_app_token, "refused_owners", side_effect=self.refused_owners),
+        self.enterContext(patch.object(gh_app_token, "CACHE_DIR", self.cache_dir))
+        self.enterContext(patch.object(gh_app_token, "GITHUB_API", self.github.url))
+        self.enterContext(patch.object(gh_app_token, "git_config", side_effect=self.config_value))
+        self.enterContext(patch.object(gh_app_token, "git_config_optional", side_effect=self.git_config.get))
+        self.enterContext(patch.object(gh_app_token, "refused_owners", side_effect=self.refused_owners))
+        self.enterContext(
             patch.dict(
                 os.environ,
                 {
@@ -186,14 +176,10 @@ class GhAppTokenTests(unittest.TestCase):
                     "NO_PROXY": "127.0.0.1",
                     "no_proxy": "127.0.0.1",
                 },
-            ),
-        ]
-        for patcher in self.patches:
-            patcher.start()
+            )
+        )
 
     def tearDown(self):
-        for patcher in reversed(self.patches):
-            patcher.stop()
         self.github.close()
         self.temp_dir.cleanup()
 
@@ -356,10 +342,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
     def test_an_agents_push_to_an_uncovered_owner_gets_the_fallback(self):
-        """An agent's push to an owner the App has never covered goes out on the person's
-        fallback token, after the leak checks, as every other agent call to such an owner does
-        since sjawhar/dotfiles#96 (dispatch://INFRA-7032).
-        """
         # This catches treating a missing installation as an App failure or
         # consulting secretsd for the broker-only App key.
         with self.as_agent():
@@ -390,8 +372,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertFalse(gh_app_token.token_cache_file("agent", "metr").exists())
 
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
-        """An agent's mint for an owner the App covers answers the App's token, not the
-        person's fallback."""
         with self.as_agent():
             rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
 

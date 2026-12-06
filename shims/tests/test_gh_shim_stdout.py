@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""A gh call through shims/gh in an agent session keeps gh's stdout byte for byte, including LEAK CHECK. The shim
-and the public text gate write their own lines only to stderr. A session marker or the non-interactive SSH rule makes
-each read an agent's call. Each case runs through BoundedTestCase.launch.
-
-On 2026-11-25 a reader filtered a gh read's output with `grep -v LEAK` and lost GitHub's whole one-line JSON answer,
-because the answer held that word. The shim's diagnostics and the public text gate's go to stderr, so a caller can
-tell them from GitHub's data (dispatch://INFRA-7032)."""
 from __future__ import annotations
 
 import subprocess
