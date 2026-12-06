@@ -412,7 +412,7 @@ class Driver:
         streams: dict[str, Json] = data["streams"]
 
         def add(e: Executor, off_roster: bool = False) -> None:
-            if not e.address or any(c.address == e.address for c in out):
+            if any(c.address == e.address for c in out):
                 return
             if e.role:
                 out.append(e)
@@ -450,8 +450,8 @@ class Driver:
         for k in ancestry(meta, w.key):
             if "stream" in (meta.get(k) or {}).get("labels", []) or k in streams:
                 lead: Json = (streams.get(k) or {}).get("lead") or {}
-                sid = lead.get("session") or ""
-                add(Executor(sid, lead.get("title") or sid, f"you lead stream {k}, which {w.key} belongs to"))
+                if sid := lead.get("session"):
+                    add(Executor(sid, lead.get("title") or sid, f"you lead stream {k}, which {w.key} belongs to"))
                 break
         # The project fallback names an executor only when the project has ONE stream lead. With several it would be
         # a guess: sorted by key, every unowned INFRA row went to the Rocq speed lead (INFRA-167) ahead of the INFRA

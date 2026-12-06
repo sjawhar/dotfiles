@@ -77,8 +77,6 @@ class Dispatch:
 
 def _envoy_post(path: str, fields: dict[str, object], message: str, idempotency_key: str,
                 timeout: float) -> dict[str, Any]:
-    """POST one message to the Envoy hub's PATH: FIELDS, then the message, its idempotency key, and the urgency and
-    reply flag every message from this program carries; the hub's answer, parsed."""
     hub = _config()["envoy"]["url"].rstrip("/")
     body = {**fields, "message": message, "idempotency_key": idempotency_key, "urgency": "med",
             "expects_reply": "optional"}

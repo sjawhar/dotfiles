@@ -292,6 +292,7 @@ def test_a_child_s_row_goes_to_its_tree_s_released_architect_by_its_role_and_to_
     lines = run(api, driver(tmp_path, sent), streams=COACH_AND_CONTROLLER)
 
     assert sent == [] and found(lines, "NO-EXECUTOR") == []
+    assert drive_of(lines)[0].startswith(f" 1: Legion architect · BET-9 (role {role}); ")
     assert [(g["path"], g["topic"], g["source"]) for g in hub.got] == [
         ("/v1/messages/publish", f"notifications.role.{role}", "agent")]
     assert "https://dispatch.test/issues/BET-10/asks/q1" in hub.got[0]["message"]
@@ -380,6 +381,7 @@ def test_a_role_message_delivered_kept_or_refused_is_recorded_and_reported_as_su
 
     again = drive_of(run(legion_tree(), driver(tmp_path), now=NOW + timedelta(minutes=10)))[0]
     assert len(hub.got) == 1, "inside its time the row is not driven again"
+    assert again.startswith(f": Legion architect · BET-9 (role {ROLE}) ")
     assert ("was sent" in again, "kept" in again, "NOT DELIVERED" in again) == (
         outcome == "delivered", outcome == "kept", outcome == "refused")
 
@@ -560,6 +562,21 @@ def test_a_session_taken_off_the_lead_roster_is_not_a_lead(tmp_path):
     assert found(lines, "NO-EXECUTOR"), "it is reported, not quietly handed to a session off the roster"
     assert OFF_ROSTER not in " ".join(lines)
     assert "stream BET-59 (its scoreboard names no lead)" in lines[0]
+
+
+@pytest.mark.parametrize("streams", [
+    pytest.param({"BET-83": {"project": "BET", "lead": None}}, id="its scoreboard names no lead"),
+    pytest.param({}, id="it has no scoreboard"),
+])
+def test_a_stream_that_names_no_lead_session_gives_its_row_no_executor(tmp_path, streams):
+    """BET-1 hangs off the stream issue BET-83, and nothing names a session that leads it. No executor is made from
+    the missing lead: the row is NO-EXECUTOR, and the reason is that no stream of the project names a lead."""
+    sent = Sent()
+    lines = run(under_stream("BET-83", live=(LIVE,)), driver(tmp_path, sent), streams=streams)
+
+    assert sent == []
+    assert drive_of(lines) == [": NO EXECUTOR (no session opened it, no session claims the issue, and no stream of "
+                               "BET names a lead)"]
 
 
 def test_a_dry_run_names_the_executor_and_sends_and_records_nothing(tmp_path):
