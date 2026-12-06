@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import shlex
 import shutil
 import stat
@@ -29,6 +30,12 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path = directory / name
     path.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+def write_covered_owner(cache: Path, owner: str, installation: int) -> None:
+    """Write a gh-app-token covered-owner file in CACHE that maps OWNER to INSTALLATION."""
+    cache.mkdir(parents=True)
+    (cache / "covered-test.json").write_text(json.dumps({owner: installation}), encoding="utf-8")
 
 
 # The core utils the script and its private checks rely on, on the PATH run_access gives it.
@@ -138,6 +145,12 @@ FAILURE_PICKS = {
 
 
 class RealBinary(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.root: Path
+        self.shims: Path
+        self.binaries: Path
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -203,6 +216,14 @@ class RealBinary(unittest.TestCase):
 
 
 class AgentAccess(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.root: Path
+        self.stub_dir: Path
+        self.home: Path
+        self.elapsed: float
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
@@ -212,7 +233,7 @@ class AgentAccess(unittest.TestCase):
         self.home.mkdir()
         self.addCleanup(self.temp_dir.cleanup)
 
-    def run_access(self, *args: str, timeout: float = 20, script: Path = AGENT_ACCESS) -> subprocess.CompletedProcess:
+    def run_access(self, *args: str, timeout: float = 20, script: Path = AGENT_ACCESS) -> subprocess.CompletedProcess[str]:
         # Expose only named core tools, not their neighbors (which may include
         # real credential CLIs), and keep aliases such as python3 even when its
         # resolved interpreter is named python3.12.
@@ -220,7 +241,7 @@ class AgentAccess(unittest.TestCase):
         core_dir.mkdir(exist_ok=True)
         for tool in CORE_TOOLS:
             found = real_binary(tool)
-            self.assertIsNotNone(found, f"test host is missing required tool: {tool}")
+            assert found is not None, f"test host is missing required tool: {tool}"
             link = core_dir / tool
             if link.is_symlink():
                 link.unlink()
@@ -228,8 +249,7 @@ class AgentAccess(unittest.TestCase):
         env = {
             "PATH": os.pathsep.join((str(self.stub_dir), str(core_dir))),
             "HOME": str(self.home),
-            # Not this machine's user: check_github_app reads /mnt/nvme/$USER/gh-app-token when that disk holds the
-            # user's directory, which made the github_app stub under HOME unread and this machine's owners the answer.
+            # A fixture user whose writable, searchable NVMe directory cannot select this machine's real cache.
             "USER": "agent-access-test",
         }
         start = time.monotonic()
@@ -274,7 +294,9 @@ class AgentAccess(unittest.TestCase):
         self.assertEqual(len(paths), len(CORE_TOOLS))
         for tool, found in zip(CORE_TOOLS, paths):
             with self.subTest(tool=tool):
-                self.assertTrue(os.path.samefile(found, real_binary(tool)), found)
+                binary = real_binary(tool)
+                assert binary is not None, f"test host is missing required tool: {tool}"
+                self.assertTrue(os.path.samefile(found, binary), found)
                 self.assertNotEqual(Path(found).resolve().name, "mise", found)
 
     def test_versioned_python_is_available_as_python3_without_neighboring_clis(self) -> None:
@@ -770,6 +792,60 @@ fi
                     (row["status"], row["identity"], row["detail"]),
                     ("unknown", "-", f"unreadable covered-owner cache: {covered}"),
                 )
+
+    def nvme_cache_script(self, checks: str = "") -> tuple[Path, Path]:
+        """Return a private copy of agent-access whose /mnt/nvme/ is a fixture directory, and that directory.
+
+        The copy replaces only the filesystem-root prefix /mnt/nvme/: a test cannot make /mnt/nvme/<user> on the
+        machine that runs it, and that machine's own /mnt/nvme must not answer. HOME's cache covers home-cache-owner.
+        """
+        script = self.private_check_script(checks)
+        nvme = self.root / "nvme"
+        nvme.mkdir()
+        script.write_text(script.read_text(encoding="utf-8").replace("/mnt/nvme/", f"{nvme}/"), encoding="utf-8")
+        write_covered_owner(self.home / ".cache" / "gh-app-token", "home-cache-owner", 1)
+        return script, nvme
+
+    def assert_github_app_reads(self, script: Path, owner: str, other: str) -> None:
+        """Assert that SCRIPT's github_app row is live and names OWNER, the owner of one cache, and not OTHER."""
+        row = self.access_rows(script)["github_app"]
+        self.assertEqual(row["status"], "live", row)
+        self.assertIn(owner, row["identity"])
+        self.assertNotIn(other, row["identity"])
+
+    def test_github_app_reads_the_nvme_cache_its_user_can_write(self) -> None:
+        """With USER set and /mnt/nvme/$USER writable and searchable, github_app reads the cache there, not HOME's."""
+        script, nvme = self.nvme_cache_script()
+        write_covered_owner(nvme / "agent-access-test" / "gh-app-token", "nvme-cache-owner", 2)
+        self.assert_github_app_reads(script, "nvme-cache-owner", "home-cache-owner")
+
+    def test_github_app_reads_home_when_the_nvme_user_directory_is_not_writable(self) -> None:
+        """A /mnt/nvme/$USER this process cannot write is not gh-app-token's cache, so github_app reads HOME's.
+
+        Mode 0500 lets the owner read and search the directory but not write it. A process that writes it anyway,
+        as root can, also writes gh-app-token's cache there, so a write probe decides which cache the row names.
+        """
+        script, nvme = self.nvme_cache_script()
+        user_dir = nvme / "agent-access-test"
+        write_covered_owner(user_dir / "gh-app-token", "nvme-cache-owner", 2)
+        user_dir.chmod(0o500)
+        self.addCleanup(user_dir.chmod, 0o700)
+        probe = user_dir / "permission-probe"
+        try:
+            probe.write_text("", encoding="utf-8")
+        except PermissionError:
+            owner, other = "home-cache-owner", "nvme-cache-owner"
+        else:
+            probe.unlink()
+            owner, other = "nvme-cache-owner", "home-cache-owner"
+        self.assert_github_app_reads(script, owner, other)
+
+    def test_github_app_reads_home_when_user_is_unset(self) -> None:
+        """With USER unset github_app reads HOME's cache, as gh-app-token does: the login name does not stand in."""
+        script, nvme = self.nvme_cache_script("unset USER\n")
+        login = pwd.getpwuid(os.geteuid()).pw_name
+        write_covered_owner(nvme / login / "gh-app-token", "nvme-cache-owner", 2)
+        self.assert_github_app_reads(script, "home-cache-owner", "nvme-cache-owner")
 
     def test_sentry_answer_without_a_user_line_says_so(self) -> None:
         """sentry-cli info with no `User:` line is missing: exit 0 (an org auth token) says so; a failure reports why.

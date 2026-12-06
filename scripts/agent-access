@@ -108,9 +108,10 @@ check_aws() {
 # owner). Read gh-app-token's own installation cache instead of minting a
 # fresh token just to report status.
 check_github_app() {
-    local f owners dir="/mnt/nvme/${USER:-$(id -un)}/gh-app-token"
-    # gh-app-token's cache is on /mnt/nvme/<user> where that disk is (default_cache_dir in shims/gh-app-token).
-    [[ -d "/mnt/nvme/${USER:-$(id -un)}" ]] || dir="$HOME/.cache/gh-app-token"
+    local f owners nvme="/mnt/nvme/${USER:-}" dir="$HOME/.cache/gh-app-token"
+    # The cache default_cache_dir in shims/gh-app-token chooses: /mnt/nvme/$USER/gh-app-token when USER is set and not
+    # empty and this process can write and search /mnt/nvme/$USER, else ~/.cache/gh-app-token.
+    [[ -n "${USER:-}" && -d "$nvme" && -w "$nvme" && -x "$nvme" ]] && dir="$nvme/gh-app-token"
     f="$(find "$dir" -maxdepth 1 -name 'covered-*.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)"
     if [[ -z "$f" ]]; then
         row github_app unknown - - "ls $dir/covered-*.json" \
