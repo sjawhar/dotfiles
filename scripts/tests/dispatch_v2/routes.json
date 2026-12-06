@@ -1,12 +1,13 @@
 {
-  "commit": "27e1d7d46385609815ad105be1fdf5466c481393",
-  "read_at": "2026-12-04T00:11:31Z",
+  "commit": "08971c64c94f37d10c6c4053c0f9ea267b6a97be",
+  "read_at": "2026-12-06T17:16:42Z",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents/{session_id}/answers", "query": ["from", "limit", "max_chars", "offset", "session", "to"]},
     {"method": "GET", "path": "/api/v2/agents/{session_id}/artifacts", "query": ["limit", "offset", "session", "slug"]},
     {"method": "POST", "path": "/api/v2/agents/{session_id}/artifacts", "query": ["session"]},
+    {"method": "POST", "path": "/api/v2/agents/{session_id}/interrupts", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/agents/{session_id}/messages", "query": ["limit", "offset", "session", "unread"]},
     {"method": "POST", "path": "/api/v2/agents/{session_id}/messages", "query": ["session"]},
     {"method": "DELETE", "path": "/api/v2/artifacts/{id}", "query": ["session"]},
@@ -173,6 +174,7 @@
     {"method": "PUT", "path": "/api/v2/settings/delivery", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/settings/new-issue", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/settings/text-model", "query": ["session"]},
+    {"method": "GET", "path": "/api/v2/source-maps/{file}", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/users", "query": ["limit", "offset", "session"]}
   ]
 }
