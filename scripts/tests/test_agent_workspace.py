@@ -280,6 +280,25 @@ class AgentWorkspaceTest(WorkspaceCase):
             "a branch holding work no remote has must be kept",
         )
 
+    def test_rm_deletes_a_pushed_branch_the_source_checkout_s_head_does_not_hold(self) -> None:
+        # The shared checkout sits on a branch of its own: ~/src/agent-infra's HEAD was a branch
+        # last moved on 2026-11-08. A workspace branch with no upstream that a remote holds in full
+        # is not merged into that HEAD, so `git branch -d` refuses it, and on 2026-11-21 `rm` kept
+        # two such branches of commits that origin/main and origin/INFRA-4830-phase-2 hold.
+        git("switch", "-q", "-c", "elsewhere", cwd=self.source)
+        self.run_aw("new", "proj", "gamma", "--base", "main")
+        tree = self.wt / "proj" / "gamma"
+        (tree / "file.txt").write_text("three\n")
+        git("commit", "-qam", "pushed work", cwd=tree)
+        git("push", "-q", "origin", "gamma", cwd=tree)
+        code, out = self.run_aw("rm", "proj", "gamma")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            git("branch", "--list", "gamma", cwd=self.source).stdout.strip(),
+            "",
+            f"a branch a remote holds in full must go, whatever the source's HEAD is:\n{out}",
+        )
+
     def test_rm_clears_a_registration_a_plain_deletion_left_behind(self) -> None:
         self.run_aw("new", "proj", "alpha")
         shutil.rmtree(self.wt / "proj" / "alpha")  # what an agent does today
