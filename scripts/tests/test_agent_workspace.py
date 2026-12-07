@@ -341,6 +341,39 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertIn("epsilon", git("branch", "--list", "epsilon", cwd=self.source).stdout, out)
         self.assertIn("cannot read", out)
 
+    def test_the_remote_check_fetches_nothing_into_a_partial_clone(self) -> None:
+        # ~/src/agent-infra is a blob:none partial clone, and its origin advertises 17,690 refs, most
+        # of them pull request commits the clone lacks. On 2026-12-07 rm asked `git cat-file` about
+        # every advertised commit; each one the clone lacked started a lazy `git fetch` of its own,
+        # about one every 40 s, and rm ran 16 min without ending. A tip the clone lacks bounds
+        # nothing, so the check must not fetch it, and must give the answers it gave before.
+        git("config", "uploadpack.allowFilter", "true", cwd=self.origin)
+        part = self.src / "part"
+        git("clone", "-q", "--filter=blob:none", "--branch", "main", f"file://{self.origin}", str(part), cwd=self.base)
+        held = git("rev-parse", "HEAD", cwd=part).stdout.strip()
+        # Pushed past the clone: origin now advertises a commit the partial clone does not hold.
+        git("switch", "-q", "-c", "later", cwd=self.source)
+        (self.source / "file.txt").write_text("later\n")
+        git("commit", "-qam", "past the partial clone", cwd=self.source)
+        git("push", "-q", "origin", "later", cwd=self.source)
+        # A commit only a stale tracking ref holds: pushed from the clone, then deleted on origin.
+        git("switch", "-q", "-c", "gone", cwd=part)
+        (part / "file.txt").write_text("gone\n")
+        git("commit", "-qam", "pushed then deleted on the remote", cwd=part)
+        stale = git("rev-parse", "HEAD", cwd=part).stdout.strip()
+        git("push", "-q", "origin", "gone", cwd=part)
+        git("update-ref", "-d", "refs/heads/gone", cwd=self.origin)
+        trace = self.base / "git-trace.txt"
+        with mock.patch.object(AW, "GIT_ENV", {**GIT_ENV, "GIT_TRACE": str(trace)}):
+            held_answer = AW.not_on_a_remote(part, held)
+            stale_answer = AW.not_on_a_remote(part, stale)
+        lazy = [line for line in trace.read_text().splitlines() if "fetch.negotiationAlgorithm=noop fetch" in line]
+        self.assertEqual(lazy, [], "the remote check started a partial clone's lazy fetch")
+        self.assertEqual(held_answer, "", "origin's main holds this commit")
+        self.assertEqual(
+            stale_answer, "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
+        )
+
     def test_rm_clears_a_registration_a_plain_deletion_left_behind(self) -> None:
         self.run_aw("new", "proj", "alpha")
         shutil.rmtree(self.wt / "proj" / "alpha")  # what an agent does today
