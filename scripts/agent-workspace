@@ -51,8 +51,11 @@ registration an earlier plain deletion left behind, by removing that one entry r
 running a prune (shims/git refuses a bare `git worktree prune` in an agent session, because from
 inside a box every other box's worktree looks missing and a prune deletes live registrations);
 and it deletes the workspace's branch from the shared source when a remote already holds every
-commit on it, read from the remote-tracking refs, which loses nothing, and keeps a branch with any
-commit no remote has. `--keep-branch` leaves the branch alone.
+commit on it, which loses nothing, and keeps a branch with any commit no remote has. A
+remote-tracking ref that holds the branch is confirmed against the remote's own refs first, since a
+stale one would otherwise pass. It keeps the branch too when it cannot read a remote, and refuses to
+remove a tree whose HEAD only a stale tracking ref holds, as unpushed work. `--keep-branch` leaves
+the branch alone.
 
 WHERE THEY GO. `/mnt/nvme/<user>/worktrees` on a machine with that disk, else `~/.worktrees`
 (`ws_roots`). Trees already under `~/.worktrees` stay there and keep working: `list`, `rm` and
@@ -86,9 +89,11 @@ NVME = Path("/mnt/nvme")
 ADD_LOCKS = ("agent session: locked on add (AGENTC-431)", "jj shim: locked on add (AGENTC-431)")
 
 
-def run(args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run(
+    args: list[str], cwd: Path | None = None, check: bool = True, input: str | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        args, cwd=cwd, env=GIT_ENV, capture_output=True, text=True, check=check, timeout=1800
+        args, cwd=cwd, env=GIT_ENV, capture_output=True, text=True, check=check, timeout=1800, input=input
     )
 
 
@@ -261,6 +266,49 @@ def git_dir(source: Path) -> Path:
     return source / ".git"
 
 
+def not_on_a_remote(cwd: Path, rev: str) -> str:
+    """Why no remote may hold every commit of `rev`, as one line; empty when a remote does.
+
+    The remote-tracking refs are this checkout's memory of each remote, read first because they
+    cost nothing. When none of them holds `rev`, no remote is known to have it, and that answer
+    stands. When one does, the memory can be stale: the remote deleted the branch and nothing has
+    pruned the tracking ref. So the remotes themselves are asked, and `rev` counts as held only when
+    a ref a remote advertises now contains it. On 2026-12-07 rm deleted a branch that only a stale
+    tracking ref held, and the next `fetch --prune` left its commit on no ref anywhere.
+    """
+    local = run(["git", "rev-list", "-1", rev, "--not", "--remotes"], cwd=cwd, check=False)
+    if local.returncode != 0:
+        return (local.stderr.strip().splitlines() or ["git rev-list failed"])[0]
+    if local.stdout.strip():
+        return "a commit on it is on no remote"
+    advertised: set[str] = set()
+    unread: list[str] = []
+    for remote in run(["git", "remote"], cwd=cwd, check=False).stdout.split():
+        listed = run(["git", "ls-remote", remote], cwd=cwd, check=False)
+        if listed.returncode != 0:
+            unread.append(f"{remote}: {(listed.stderr.strip().splitlines() or ['git ls-remote failed'])[0]}")
+            continue
+        advertised.update(line.split("\t", 1)[0] for line in listed.stdout.splitlines() if "\t" in line)
+    # Only a commit this checkout holds can bound the walk; a tip it lacks cannot contain `rev`'s
+    # commits as far as this checkout can tell, and rev-list would die on it.
+    kinds = run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        cwd=cwd, check=False, input="".join(f"{sha}\n" for sha in sorted(advertised)),
+    )
+    commits = [w[0] for w in (line.split() for line in kinds.stdout.splitlines()) if len(w) == 2 and w[1] == "commit"]
+    # `--not` does not reach revisions read from --stdin, so each one carries its own `^`.
+    beyond = run(
+        ["git", "rev-list", "-1", rev, "--stdin"], cwd=cwd, check=False, input="".join(f"^{c}\n" for c in commits)
+    )
+    if beyond.returncode != 0:
+        return (beyond.stderr.strip().splitlines() or ["git rev-list failed"])[0]
+    if not beyond.stdout.strip():
+        return ""
+    if unread:
+        return "cannot read " + "; ".join(unread)
+    return "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
+
+
 def unpushed_work(ws: Path) -> str:
     """What THIS tree holds that no remote has, as one line; empty when nothing.
 
@@ -277,9 +325,10 @@ def unpushed_work(ws: Path) -> str:
     found: list[str] = []
     if status.stdout.strip():
         found.append(f"{len(status.stdout.strip().splitlines())} uncommitted paths")
-    if run(["git", "rev-list", "-1", "HEAD", "--not", "--remotes"], cwd=ws, check=False).stdout.strip():
+    why = not_on_a_remote(ws, "HEAD")
+    if why:
         branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ws, check=False).stdout.strip()
-        found.append(f"commits on {branch}" if branch else "commits on a detached HEAD")
+        found.append(f"commits on {branch or 'a detached HEAD'}: {why}")
     return ", ".join(found)
 
 
@@ -659,18 +708,14 @@ def cmd_rm(args: argparse.Namespace) -> int:
             die(f"{source} still registers {dest} after the remove; look in {git_dir(source)}/worktrees")
         print(f"agent-workspace: removed the worktree and its registration in {source}")
         # The branch this workspace carried is litter in a checkout every session shares. Delete
-        # it only when a remote already holds every commit on it, which loses nothing. The
-        # remote-tracking refs answer that, not `git branch -d`: -d asks whether the branch is merged
+        # it only when a remote already holds every commit on it, which loses nothing. The remotes
+        # answer that (`not_on_a_remote`), not `git branch -d`: -d asks whether the branch is merged
         # into its upstream or, with none, into the source checkout's HEAD, and the shared checkout
         # sits on a branch of its own, so -d kept every pushed workspace branch (two on 2026-11-21).
         # git still refuses -D for a branch checked out in any worktree, and says so.
         if branch and not args.keep_branch:
-            unpushed = run(["git", "rev-list", "-1", f"refs/heads/{branch}", "--not", "--remotes"], cwd=source, check=False)
-            if unpushed.returncode != 0:
-                why = (unpushed.stderr.strip().splitlines() or ["git rev-list failed"])[0]
-            elif unpushed.stdout.strip():
-                why = "a commit on it is on no remote"
-            else:
+            why = not_on_a_remote(source, f"refs/heads/{branch}")
+            if not why:
                 gone = run(["git", "branch", "-D", branch], cwd=source, check=False)
                 why = "" if gone.returncode == 0 else (gone.stderr.strip().splitlines() or ["git branch -D failed"])[0]
             if why:
