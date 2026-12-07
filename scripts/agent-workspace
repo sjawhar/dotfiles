@@ -290,15 +290,15 @@ def not_on_a_remote(cwd: Path, rev: str) -> str:
             continue
         advertised.update(line.split("\t", 1)[0] for line in listed.stdout.splitlines() if "\t" in line)
     # Only a commit this checkout holds can bound the walk; a tip it lacks cannot contain `rev`'s
-    # commits as far as this checkout can tell, and rev-list would die on it.
-    kinds = run(
-        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        cwd=cwd, check=False, input="".join(f"{sha}\n" for sha in sorted(advertised)),
-    )
-    commits = [w[0] for w in (line.split() for line in kinds.stdout.splitlines()) if len(w) == 2 and w[1] == "commit"]
-    # `--not` does not reach revisions read from --stdin, so each one carries its own `^`.
+    # commits as far as this checkout can tell, so --ignore-missing drops it. Asking about a tip the
+    # checkout lacks must not fetch it: in a partial clone each such question starts a lazy `git
+    # fetch`, and --missing turns that off. ~/src/agent-infra is a blob:none clone whose origin
+    # advertises 17,690 refs, and on 2026-12-07 a `git cat-file` over them started one fetch about
+    # every 40 s and rm ran 16 min without ending. `--not` does not reach revisions read from
+    # --stdin, so each one carries its own `^`.
     beyond = run(
-        ["git", "rev-list", "-1", rev, "--stdin"], cwd=cwd, check=False, input="".join(f"^{c}\n" for c in commits)
+        ["git", "rev-list", "-1", "--missing=allow-promisor", "--ignore-missing", rev, "--stdin"],
+        cwd=cwd, check=False, input="".join(f"^{sha}\n" for sha in sorted(advertised)),
     )
     if beyond.returncode != 0:
         return (beyond.stderr.strip().splitlines() or ["git rev-list failed"])[0]
