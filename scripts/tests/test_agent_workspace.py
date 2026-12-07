@@ -299,6 +299,48 @@ class AgentWorkspaceTest(WorkspaceCase):
             f"a branch a remote holds in full must go, whatever the source's HEAD is:\n{out}",
         )
 
+    def test_rm_keeps_a_branch_whose_only_remote_copy_is_a_stale_tracking_ref(self) -> None:
+        # The remote-tracking refs are this checkout's memory of the remote, not the remote: on
+        # 2026-12-07 a branch was pushed, the remote then deleted it, and the checkout still held
+        # refs/remotes/origin/<branch>. rm read that ref as "a remote has all of it", deleted the
+        # branch, and the next `fetch --prune` left the commit on no ref anywhere.
+        self.run_aw("new", "proj", "delta")
+        tree = self.wt / "proj" / "delta"
+        (tree / "file.txt").write_text("four\n")
+        git("commit", "-qam", "pushed then deleted on the remote", cwd=tree)
+        tip = git("rev-parse", "HEAD", cwd=tree).stdout.strip()
+        git("push", "-q", "origin", "delta", cwd=tree)
+        git("update-ref", "-d", "refs/heads/delta", cwd=self.origin)
+        self.assertIn(
+            "origin/delta", git("branch", "-r", cwd=self.source).stdout,
+            "the premise: the checkout still tracks the deleted remote branch",
+        )
+        code, out = self.run_aw("rm", "proj", "delta")
+        self.assertEqual(code, 1, f"a tree whose commits only a stale tracking ref holds is unpushed work:\n{out}")
+        self.assertTrue(tree.exists())
+        code, out = self.run_aw("rm", "proj", "delta", "--force")
+        self.assertEqual(code, 0, out)
+        git("fetch", "-q", "--prune", "origin", cwd=self.source)
+        self.assertIn(
+            "refs/heads/delta",
+            git("for-each-ref", "--contains", tip, "--format=%(refname)", cwd=self.source).stdout,
+            f"the branch must be kept while no live remote ref holds its tip:\n{out}",
+        )
+
+    def test_rm_keeps_the_branch_when_it_cannot_read_the_remote(self) -> None:
+        # Unknown is not "pushed": with the remote unreachable, rm cannot know the remote still has
+        # the commits, so the branch stays.
+        self.run_aw("new", "proj", "epsilon")
+        tree = self.wt / "proj" / "epsilon"
+        (tree / "file.txt").write_text("five\n")
+        git("commit", "-qam", "pushed", cwd=tree)
+        git("push", "-q", "origin", "epsilon", cwd=tree)
+        git("remote", "set-url", "origin", str(self.base / "no-such-remote.git"), cwd=self.source)
+        code, out = self.run_aw("rm", "proj", "epsilon", "--force")
+        self.assertEqual(code, 0, out)
+        self.assertIn("epsilon", git("branch", "--list", "epsilon", cwd=self.source).stdout, out)
+        self.assertIn("cannot read", out)
+
     def test_rm_clears_a_registration_a_plain_deletion_left_behind(self) -> None:
         self.run_aw("new", "proj", "alpha")
         shutil.rmtree(self.wt / "proj" / "alpha")  # what an agent does today
