@@ -281,7 +281,7 @@ class AgentWorkspaceTest(WorkspaceCase):
         )
 
     def test_rm_deletes_a_pushed_branch_the_source_checkout_s_head_does_not_hold(self) -> None:
-        # The shared checkout sits on a branch of its own: ~/src/agent-infra's HEAD was a branch
+        # The shared checkout sits on a branch of its own: its HEAD was a branch
         # last moved on 2026-11-08. A workspace branch with no upstream that a remote holds in full
         # is not merged into that HEAD, so `git branch -d` refuses it, and on 2026-11-21 `rm` kept
         # two such branches of commits that origin/main and origin/INFRA-4830-phase-2 hold.
@@ -342,7 +342,7 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertIn("cannot read", out)
 
     def test_the_remote_check_fetches_nothing_into_a_partial_clone(self) -> None:
-        # ~/src/agent-infra is a blob:none partial clone, and its origin advertises 17,690 refs, most
+        # A shared checkout was a blob:none partial clone, and its origin advertised 17,690 refs, most
         # of them pull request commits the clone lacks. On 2026-12-07 rm asked `git cat-file` about
         # every advertised commit; each one the clone lacked started a lazy `git fetch` of its own,
         # about one every 40 s, and rm ran 16 min without ending. A tip the clone lacks bounds

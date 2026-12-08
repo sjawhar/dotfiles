@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 # Sourced, never run: exports AGENT_SECRETS_URL, the secrets broker's address (AGENTC-393), for
-# .bashrc (bash or zsh), scripts/agent-secrets-session, scripts/gcloud-reader, scripts/az-reader,
+# .bashrc (bash or zsh), scripts/agent-secrets-session, scripts/gcloud-reader,
 # shims/gh-app-token, scripts/agent-secrets-login and scripts/agentbox. The rule is written here
 # and nowhere else.
 #

@@ -96,7 +96,7 @@ modelRoles:
 # that must stay off OpenAI entirely avoids every cross-family agent and the
 # @review agents (bug-finder, code-reviewer, comment-analyzer, test-analyzer,
 # both thermonuclear-*) by name.
-# The model-spend records of installers/agent-spend.sh (one per model call) carry
+# The model-spend records (scripts/agent-spend-env.sh, one per model call) carry
 # the spend. openai-codex (the Codex subscription) is a separate provider and
 # was never paused.
 extensionHandlers:

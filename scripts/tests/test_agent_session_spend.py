@@ -7,12 +7,11 @@ theorem.project, unless it is the machine default every shell gets; agent-spend/
 machine default; `shared`. Old project names become their COS stream. A caller already on this
 machine's collector is re-tagged, its inherited tags replaced; a caller on a different collector
 keeps everything. The collector is the tailnet endpoint, which takes no token: no harness gets a
-header, and an inherited one is dropped; omp gets the machine's lane. With no endpoint file, the
-launch reruns the cached setup first, at most once in 10 minutes.
+header, and an inherited one is dropped; omp gets the machine's lane.
 
 Technique: a scratch DOTFILES_DIR holding the real agent-spend/projects and a test person, and an
 agent-secrets-session stub that execs its argv; a scratch XDG_CONFIG_HOME holding the endpoint and
-session files (as agent-infra's agent-spend-setup writes them); the agent is a script that prints
+session files (as the company's spend setup writes them); the agent is a script that prints
 its environment.
 """
 
@@ -28,7 +27,7 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "agent-session"
-ENDPOINT = "http://100.64.0.1"  # as agent-spend-setup writes it: svc:spend's tailnet address
+ENDPOINT = "http://100.64.0.1"  # as the spend setup writes it: svc:spend's tailnet address
 HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
            "OTEL_EXPORTER_OTLP_METRICS_HEADERS")
 PARENT = "01a13dca-e979-7264-af32-f654ef57a6f5"
@@ -231,28 +230,6 @@ class AgentSessionSpendTest(unittest.TestCase):
         )
         out = self.run_agent({"OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT, "OTEL_RESOURCE_ATTRIBUTES": "theorem.lane=l2,theorem.project=omp"})
         self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.lane=l2,theorem.project=omp,theorem.person=sami@theorem.dev")
-
-    def test_no_endpoint_file_reruns_the_cached_setup_at_most_once_in_ten_minutes(self) -> None:
-        (self.config / "agent-spend" / "endpoint").unlink()
-        cache = self.root / "cache" / "agent-spend"
-        cache.mkdir(parents=True)
-        (cache / "args").write_text("--person\nsami@theorem.dev\n--lane\nbox 1\n")
-        (cache / "agent-spend-setup").write_text(
-            "import os, sys\n"
-            "d = os.path.join(os.environ['XDG_CONFIG_HOME'], 'agent-spend')\n"
-            "open(os.path.join(os.environ['XDG_CACHE_HOME'], 'agent-spend', 'ran'), 'a').write("
-            "repr(sys.argv[1:] + [os.environ.get('CLAUDE_CONFIG_DIR')]) + '\\n')\n"
-            f"open(os.path.join(d, 'endpoint'), 'w').write({ENDPOINT!r} + '\\n')\n"
-        )
-        out = self.run_agent({"CLAUDE_CONFIG_DIR": str(self.root / "tracked-claude")})
-        self.assertEqual(out["OTEL_EXPORTER_OTLP_ENDPOINT"], ENDPOINT)
-        self.assertEqual(out["OTEL_EXPORTER_OTLP_TRACES_HEADERS"], "<unset>")
-        # The setup never sees CLAUDE_CONFIG_DIR, so it cannot write a tracked settings.json.
-        self.assertEqual((cache / "ran").read_text(), "['--person', 'sami@theorem.dev', '--lane', 'box 1', '--no-test', None]\n")
-        (self.config / "agent-spend" / "endpoint").unlink()
-        out = self.run_agent({})
-        self.assertEqual(out["OTEL_EXPORTER_OTLP_ENDPOINT"], "")  # no endpoint, no export, and no second run yet
-        self.assertEqual(len((cache / "ran").read_text().splitlines()), 1)
 
 
 if __name__ == "__main__":

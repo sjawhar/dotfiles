@@ -96,9 +96,8 @@ def fetch(refs: list[str], timeout: float = 60) -> dict[str, dict]:
 def _fetch_repo(refs: list[str], timeout: float) -> dict[str, dict]:
     """One GraphQL query for the refs of a single repository, routed to its owner's App by `GH_REPO`.
 
-    One query per repository, not per owner: the leak check refuses a call whose text it flags when that call can
-    also reach a public repository, so a query mixing a flagged private repository with a public one was refused
-    whole and every ref in it lost its state (measured 2026-11-02 13:24Z).
+    One query per repository, not per owner: on 2026-11-02 at 13:24Z a query that mixed a private repository with a
+    public one was refused whole, and every ref in it lost its state.
     """
     env = {**os.environ, "GH_REPO": refs[0].split("#")[0]}
     # Outside any checkout: the shim routes by the working directory's git remote before GH_REPO.

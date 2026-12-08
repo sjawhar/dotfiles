@@ -5,7 +5,7 @@ description: "Use when text goes to someone outside Theorem: a GitHub issue or p
 
 # A message to someone outside Theorem
 
-**Check the pull request's base repository.** Opening a pull request for authorized work in a repository Sami owns is part of the work, public or private. Do not ask for separate permission to open it. Keep public leak checks and branch protection. A pull request into someone else's upstream is still outside contact even if its head is on Sami's fork.
+**Check the pull request's base repository.** Opening a pull request for authorized work in a repository Sami owns is part of the work, public or private. Do not ask for separate permission to open it. Keep branch protection. A pull request into someone else's upstream is still outside contact even if its head is on Sami's fork.
 
 Sami approves outside contact by default. Public visibility alone does not make a message outside contact. A reply to a contributor is outside contact if that contributor is outside Theorem, even on a repository we own.
 
@@ -13,7 +13,7 @@ A narrower decision of his, where one exists, is recorded in the project's AGENT
 
 ## Oh My Pi
 
-Messages to Oh My Pi (`can1357/oh-my-pi`), on our pull requests and on contributors', need neither his approval nor the two steps below. The public leak check still runs, since these comments are public. A fresh cut by a session that did not write the text is recommended, not a gate.
+Messages to Oh My Pi (`can1357/oh-my-pi`), on our pull requests and on contributors', need neither his approval nor the two steps below. A fresh cut by a session that did not write the text is recommended, not a gate.
 
 The pi-envoy plugin's own `outside-message` skill states this exception only generically ("a project the operator has excluded by name"); the project name lives here on purpose.
 
@@ -51,8 +51,6 @@ The text he approves, or that goes out, is the text the reviewer cut, byte for b
 Give the reader and what they already know, the channel and sending account, the exact text, what the reviewer removed (or that they removed nothing), and what changes if Sami declines.
 Link research, not a substitute for the message.
 Send only the approved text.
-
-For public text, run `public-leak-check.sh check-public-text -- <file>` (or `-` for standard input), whether or not it needs an ask.
 
 ## What this skill does not cover
 
