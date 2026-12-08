@@ -334,9 +334,12 @@ jj_global_at() {
 }
 
 # Locate a subcommand past jj 0.46's global options. Call it with the first
-# token to inspect, so nested commands use the same table.
+# token to inspect, so nested commands use the same table. _pi_option is 1 when
+# the word there is an option the table does not name: clap finds no command
+# there, where a word after `--` is a command whatever it starts with.
 command_index() {
     _pi="${1:-0}"
+    _pi_option=0
     while ((_pi < ${#_pargs[@]})); do
         if jj_global_at "$_pi"; then
             case "$_jj_global_name" in
@@ -347,7 +350,7 @@ command_index() {
         fi
         case "${_pargs[_pi]}" in
             --) _pi=$((_pi + 1)); break ;;
-            -*) break ;;
+            -*) _pi_option=1; break ;;
             *) break ;;
         esac
     done
@@ -404,6 +407,51 @@ if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     printf '%s\0%s\0' "$_jj_probe_command" "$(workspace_root "$(repository_option)")"
     exit 0
 fi
+# With no command, jj runs ui.default-command, and expands aliases in it as in any command. jj reads it as it reads
+# aliases, from the invocation context before -R and --config, and uses it only when clap finds no command (no word past
+# the global options, or an option there that is none of them) and no argument is -h, --help, -V or --version. A string
+# is one word, a list is its words. A value jj has becomes the command here, before alias expansion, so every check
+# below reads the command jj runs. With no value, jj runs log and prints a hint: the arguments stay as they are.
+default_command() {
+    local config arg i
+    # A plain value on one line: a string, or a list of strings, with no quote, backslash or control character in them.
+    # Split at its quotes, its words are the fields of odd index.
+    local plain='^ui\.default-command = ("[^"\\[:cntrl:]]*"|\[("[^"\\[:cntrl:]]*"(, "[^"\\[:cntrl:]]*")*)?\])$'
+    local -a words=() fields=()
+    ((_pi >= ${#_pargs[@]} || _pi_option)) || return 0
+    for arg in "${_pargs[@]}"; do
+        case "$arg" in -h | --help | -V | --version) return 0 ;; esac
+    done
+    if ! config="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" --no-pager --color=never config list ui.default-command --include-defaults --template 'name ++ " = " ++ value ++ "\n"' 2>/dev/null)"; then
+        alias_refuse "cannot read ui.default-command"
+    fi
+    [[ -n "$config" ]] || return 0
+    if [[ "$config" =~ $plain ]]; then
+        IFS='"' read -ra fields <<< "${BASH_REMATCH[1]}"
+        for ((i = 1; i < ${#fields[@]}; i += 2)); do words+=("${fields[i]}"); done
+    else
+        # jj prints the value as its config file spells it, so the decoder reads it as TOML, as it reads an alias.
+        mapfile -d '' -t words < <("$_py" -I -c '
+import sys, tomllib
+try:
+    value = tomllib.loads(sys.stdin.read())["ui"]["default-command"]
+    if isinstance(value, str):
+        value = [value]
+    if isinstance(value, list) and all(isinstance(v, str) and "\0" not in v for v in value):
+        result = ["found", *value]
+    else:
+        result = ["error"]
+except Exception:
+    result = ["error"]
+for value in result:
+    sys.stdout.buffer.write(value.encode() + b"\0")
+' <<< "$config")
+        [[ "${words[0]:-}" == found ]] || alias_refuse "cannot read ui.default-command"
+        words=("${words[@]:1}")
+    fi
+    _pargs=("${words[@]}" "${_pargs[@]}")
+    command_index
+}
 # Expand aliases for every caller, so the push gate, the re-author and the workspace-add lock read the argv jj executes.
 # Only the names jj keeps for itself skip the lookup: each of its commands, the hidden `debug` included, and each alias
 # it gives one of them (op, evolution-log and the hidden obslog). A user's alias of one of those names is not run: jj
@@ -491,6 +539,7 @@ for value in result:
         command_index
     done
 }
+default_command
 resolve_aliases
 set -- "${_pargs[@]}"
 _jj_git_pi=-1
@@ -949,7 +998,7 @@ _pargs=("$@")
 command_index
 if [[ ":${JJ_CONFIG:-}:" == *"/omp-attribution-"* ]]; then
     case "${_pargs[_pi]:-}" in
-        "" | log | status | show | diff | evolog | evolution-log | obslog | interdiff | op | help | config | version | root | file | bookmark | tag | workspace | sparse | util | git) ;;
+        "" | log | status | show | diff | evolog | evolution-log | obslog | interdiff | op | operation | help | config | version | root | file | bookmark | tag | workspace | sparse | util | git) ;;
         *)
             trailer_on "$@" || _pre=(--config 'templates.commit_trailers=""' --config 'revset-aliases."immutable_heads()"="builtin_immutable_heads()"')
             ;;
