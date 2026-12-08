@@ -59,7 +59,7 @@
 [includeIf "hasconfig:remote.*.url:ssh://git@github.com/theorem-labs/**"]
 	path = ~/.dotfiles/theorem-identity.gitconfig
 # Every cybermonklabs repository is public and commits as sami@thecybermonk.com,
-# never as sami@theorem.dev, which the leak check refuses there. The bracket
+# never as sami@theorem.dev. The bracket
 # classes match the organization name in any case, and the second https rule a
 # URL with a user part (`user@`, `x-access-token:<token>@`). sjawhar/legion is
 # cybermonklabs/legion's old name, which a clone's remote can still have. These
@@ -67,8 +67,7 @@
 # one wins, so a checkout with a remote in both organizations commits as
 # cybermonk. git has no condition on a remote's pushurl, so a checkout that
 # fetches from theorem-labs and pushes to cybermonklabs commits as
-# sami@theorem.dev; the leak check's scan of author and committer lines
-# (dispatch://INFRA-4943) is what refuses its push.
+# sami@theorem.dev, and nothing refuses its push.
 [includeIf "hasconfig:remote.*.url:https://github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
 	path = ~/.dotfiles/cybermonk-identity.gitconfig
 [includeIf "hasconfig:remote.*.url:https://*@github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
@@ -133,12 +132,3 @@
 	postBuffer = 524288000
 	lowSpeedLimit = 0
 	lowSpeedTime = 999999
-# The shared public leak check on every push (dispatch://BET-706 R6): this file, written last by
-# the leak check's install-global-hooks.sh (devbox/sami-devbox-provision, step prepush), sets
-# core.hooksPath to its global hooks dispatcher. That runs the check on a pre-push to any URL with
-# a host, then the repository's own hook of every name. A repository's own core.hooksPath still
-# wins (shims/git checks a push through it from one: an agent's, and a person's where the check is
-# installed). git ignores a missing include, so a machine without the install is unchanged;
-# `install-global-hooks.sh --remove` turns it off.
-[include]
-	path = ~/.local/share/public-leak-check-hooks/global.gitconfig

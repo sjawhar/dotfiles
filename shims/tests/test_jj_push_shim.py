@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""shims/jj's own reading of `jj git push` and of jj's aliases, against the real jj and git, in a scratch colocated
+repository whose remotes are local bare repositories. GIT_ALLOW_PROTOCOL allows only local transports, so nothing
+leaves the machine.
+
+In an agent session the shim refuses `jj git push --deleted`, also through an alias, and runs the push jj plans only
+after every remote's plan passed the branch-name check (scripts/person-branch-guard, test_person_branch_guard.py). For
+everyone it resolves an alias as jj does, from the invocation context, before -R: up to 8 levels for an agent and 64
+for a person, whose cycle gets jj's own error. A push alias it cannot read or resolve is refused before anything runs.
+Every other command runs as jj runs it. Each push runs with jj's git set to /usr/bin/git, past shims/git, so a refusal
+here is shims/jj's alone.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import unittest
+from pathlib import Path
+
+from bounded_launch import BoundedTestCase, write_executable
+from test_jj_lock_shim import real_jj
+
+SHIMS = Path(__file__).resolve().parents[1]
+# Every git call is recorded, then goes to /usr/bin/git unchanged.
+RECORD_GIT = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "@CALLS@"\nexec /usr/bin/git "$@"\n'
+# A jj whose `config list`, the read shims/jj makes of the aliases, fails; every other call goes to the real jj.
+FAILING_ALIAS_READ = ('#!/bin/bash\nprevious=""\nfor arg in "$@"; do\n'
+                      ' if [[ "$previous" == config && "$arg" == list ]]; then exit 2; fi\n previous="$arg"\ndone\n'
+                      'exec "@REAL@" "$@"\n')
+
+
+class JjPushShimTest(BoundedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        self.real_jj = real_jj()
+        self.fake = self.root / "fake"
+        self.calls = self.root / "git-calls.log"
+        write_executable(self.fake / "git", RECORD_GIT.replace("@CALLS@", str(self.calls)))
+        jj_config = self.root / "jj.toml"
+        jj_config.write_text('[user]\nname = "Fixture"\nemail = "fixture@example.com"\n\n[signing]\nbehavior = "drop"\n',
+                             encoding="utf-8")
+        git_config = self.root / "gitconfig"
+        git_config.write_text("[user]\n\tname = Fixture\n\temail = fixture@example.com\n[init]\n\tdefaultBranch = main\n",
+                              encoding="utf-8")
+        # The environment, built from nothing: no marker, pin or identity of whoever runs the suite decides a case.
+        # The shims first, then the recording git (shims/git's real git) and the place of a stand-in jj (shims/jj's
+        # real jj, when a case writes one), then the real jj.
+        self.person = {
+            "PATH": os.pathsep.join([str(SHIMS), str(self.fake), str(self.real_jj.parent), "/usr/bin", "/bin"]),
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.xdg),
+            "TMPDIR": str(self.tmpdir),
+            "USER": "stub",
+            "JJ_CONFIG": str(jj_config),
+            "GIT_CONFIG_GLOBAL": str(git_config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_CEILING_DIRECTORIES": str(self.root),
+        }
+        self.agent = {**self.person, "AGENT_SHIM_AGENT": "1"}
+        self.env = dict(self.agent)
+        self.push_config: tuple[str, ...] = ("--config", 'git.executable-path="/usr/bin/git"')
+        self.push_command: tuple[str, ...] = ("git", "push")
+        self.bares: list[Path] = []
+        self.origin = self.bare("origin.git")
+        self.repo = self.root / "w"
+        self.repo.mkdir()
+        self.ok("git", "init", "--colocate")
+        self.remote("origin", self.origin)
+
+    def as_person(self) -> None:
+        """No agent marker: the person's environment."""
+        self.env = dict(self.person)
+
+    def jj(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        """jj through shims/jj, in this case's environment."""
+        return self.launch(["jj", *args], cwd=cwd or self.repo, env=self.env)
+
+    def direct(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        """The real jj itself, past shims/jj, in the same environment."""
+        return self.launch([str(self.real_jj), *args], cwd=cwd or self.repo, env=self.env)
+
+    def ok(self, *args: str) -> str:
+        r = self.jj(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        r = self.launch(["/usr/bin/git", *args], cwd=cwd or self.repo, env=self.person)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def bare(self, name: str) -> Path:
+        path = self.root / name
+        self.git("init", "-q", "--bare", str(path), cwd=self.root)
+        self.bares.append(path)
+        return path
+
+    def remote(self, name: str, path: Path) -> None:
+        self.ok("git", "remote", "add", name, str(path))
+
+    def commit(self, path: str, text: str, message: str, bookmark: str | None = None) -> str:
+        (self.repo / path).write_text(text + "\n", encoding="utf-8")
+        self.ok("commit", "-m", message)
+        self.assertIn(path, self.ok("diff", "-r", "@-", "--name-only"), "the commit did not take the file")
+        if bookmark:
+            self.ok("bookmark", "set", "--allow-backwards", bookmark, "-r", "@-")
+            self.assertIn(bookmark, self.ok("bookmark", "list", bookmark))
+        return self.ok("log", "--no-graph", "-r", "@-", "-T", "commit_id").strip()
+
+    def push(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        """`jj git push ARGS`, or self.push_command and ARGS, through shims/jj, with jj's git set past shims/git."""
+        return self.jj(*self.push_config, *self.push_command, *args, cwd=cwd)
+
+    def received(self, commit: str) -> list[Path]:
+        """The bare remotes that hold COMMIT."""
+        return [bare for bare in self.bares
+                if self.launch(["/usr/bin/git", "--git-dir", str(bare), "cat-file", "-e", f"{commit}^{{commit}}"],
+                               env=self.person).returncode == 0]
+
+    def tip(self, bare: Path, name: str) -> str:
+        return self.git("--git-dir", str(bare), "rev-parse", f"refs/heads/{name}", cwd=self.root)
+
+    def assert_pushed(self, r: subprocess.CompletedProcess[str], commit: str, bare: Path | None = None) -> None:
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(bare or self.origin, self.received(commit), r.stderr)
+
+    def failing_alias_read(self) -> None:
+        """shims/jj's real jj becomes FAILING_ALIAS_READ."""
+        write_executable(self.fake / "jj", FAILING_ALIAS_READ.replace("@REAL@", str(self.real_jj)))
+
+    def alias_chain(self, prefix: str, levels: int, target: list[str]) -> str:
+        for index in range(levels):
+            self.ok("config", "set", "--repo", f"aliases.{prefix}{index}", f'["{prefix}{index + 1}"]')
+        self.ok("config", "set", "--repo", f"aliases.{prefix}{levels}", "[" + ", ".join(f'"{t}"' for t in target) + "]")
+        return f"{prefix}0"
+
+    # An agent's push.
+
+    def test_quiet_clean_push_passes(self):
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.assert_pushed(self.push("--quiet", "-b", "clean"), commit)
+
+    def test_repository_equals_option_preserves_clean_push(self):
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.assert_pushed(self.push(f"-R={self.repo}", "-b", "clean", cwd=self.root), commit)
+
+    def test_clean_push_alias_preserves_own_and_caller_arguments(self):
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "--bookmark", "clean"]')
+        self.push_command = ("p",)
+        self.assert_pushed(self.push("--remote", "origin"), commit)
+
+    def test_all_remote_plans_pass_before_any_remote_receives(self):
+        # origin holds stub/stack, so moving it there creates nothing; `other` lacks it, so the same push would create
+        # a branch named with a person token there (USER=stub). The push is refused before either remote receives it.
+        self.as_person()
+        first = self.commit("a", "one", "first", "stub/stack")
+        self.assert_pushed(self.push("-b", "stub/stack"), first)
+        other = self.bare("other.git")
+        self.remote("other", other)
+        self.ok("bookmark", "track", "stub/stack@other")
+        second = self.commit("b", "two", "second", "stub/stack")
+        self.env = dict(self.agent)
+        result = self.push("--remote", "origin", "--remote", "other", "-b", "stub/stack")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"error: jj shim: this push would create the branch stub/stack on {other}, ", result.stderr)
+        self.assertEqual(self.received(second), [])
+        self.assertEqual(self.tip(self.origin, "stub/stack"), first)
+
+    # The --deleted refusal.
+
+    def test_alias_cannot_bypass_deleted_refusal(self):
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "--deleted"]')
+        self.push_command = ("p",)
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("is refused in an agent session", result.stderr)
+        self.assertEqual(self.received(commit), [])
+
+    def test_a_person_is_not_refused_deleted(self):
+        # The --deleted refusal stays agent-only: a person's `jj git push --deleted` with nothing to delete runs.
+        self.as_person()
+        result = self.push("--deleted")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("is refused in an agent session", result.stderr)
+
+    # Aliases: resolved as jj resolves them, or refused.
+
+    def test_alias_lookup_matches_invocation_context_before_repository_option(self):
+        # jj takes `p` from the directory it runs in, not from the repository -R names: there a push of a bookmark
+        # named with a person token, which the shim must read and refuse; in the other repository `p` is a log.
+        invocation = self.repo
+        self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "-b", "stub/stack"]')
+        other = self.root / "other"
+        self.ok("git", "init", "--colocate", str(other))
+        self.repo = other
+        other_origin = self.bare("other-origin.git")
+        self.remote("origin", other_origin)
+        self.ok("config", "set", "--repo", "aliases.p", '["log"]')
+        commit = self.commit("a", "one", "first", "stub/stack")
+        self.push_config += ("--repository", str(other))
+        self.push_command = ("p",)
+        result = self.push(cwd=invocation)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"error: jj shim: this push would create the branch stub/stack on {other_origin}, ", result.stderr)
+        self.assertEqual(self.received(commit), [])
+
+    def test_alias_config_failure_refuses_without_publishing(self):
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "-b", "clean"]')
+        self.failing_alias_read()
+        self.push_command = ("p",)
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("alias", result.stderr)
+        self.assertEqual(self.received(commit), [])
+
+    def test_alias_depth_limit_refuses_without_publishing(self):
+        commit = self.commit("a", "clean", "clean", "clean")
+        for index in range(9):
+            self.ok("config", "set", "--repo", f"aliases.p{index}", f'["p{index + 1}"]')
+        self.ok("config", "set", "--repo", "aliases.p9", '["git", "push", "-b", "clean"]')
+        self.push_command = ("p0",)
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("alias", result.stderr)
+        self.assertEqual(self.received(commit), [])
+
+    def test_an_agents_deep_push_alias_is_still_refused_at_the_cap(self):
+        commit = self.commit("a", "clean", "clean", "b1")
+        self.push_command = (self.alias_chain("p", 9, ["git", "push", "-b", "b1"]),)
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("alias expansion exceeds 8 levels", result.stderr)
+        self.assertEqual(self.received(commit), [])
+
+    # A person's alias: a push alias the shim cannot resolve is refused, with the whole message below and nothing
+    # sent; any other command runs as jj runs it, however deep its aliases, and a cycle gets jj's own error.
+
+    def assert_person_refused_unpushed(self, result: subprocess.CompletedProcess[str], commit: str, why: str) -> None:
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", f"jj shim: {why}. Nothing was changed.\n"))
+        self.assertEqual(self.received(commit), [])
+
+    def test_a_persons_push_alias_past_64_levels_is_refused(self):
+        self.as_person()
+        commit = self.commit("a", "clean", "clean", "b1")
+        self.push_command = (self.alias_chain("q", 66, ["git", "push", "-b", "b1"]),)
+        self.assert_person_refused_unpushed(self.push(), commit, "alias expansion exceeds 64 levels")
+
+    def test_a_persons_short_push_alias_is_refused_when_the_alias_probe_fails(self):
+        self.as_person()
+        commit = self.commit("a", "clean", "clean", "b1")
+        self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "-b", "b1"]')
+        self.failing_alias_read()
+        self.push_command = ("p",)
+        self.assert_person_refused_unpushed(self.push(), commit, "cannot read alias configuration for p")
+
+    def test_a_persons_deep_non_push_alias_runs_unchanged(self):
+        self.as_person()
+        first = self.alias_chain("l", 9, ["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+        direct = self.direct(first)
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        through = self.jj(first)
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+
+    def test_a_persons_builtin_runs_without_any_alias_work(self):
+        # A builtin other than `git` is no push and needs no alias probe: it runs even where the probe fails.
+        self.as_person()
+        self.failing_alias_read()
+        argv = ["log", "-r", "@", "--no-graph", "-T", "commit_id"]
+        direct = self.direct(*argv)
+        through = self.jj(*argv)
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+
+    def test_a_persons_cyclic_alias_gets_jjs_own_error_and_pushes_nothing(self):
+        self.as_person()
+        commit = self.commit("a", "clean", "clean", "b1")
+        self.ok("config", "set", "--repo", "aliases.c1", '["c2", "git", "push", "-b", "b1"]')
+        self.ok("config", "set", "--repo", "aliases.c2", '["c1"]')
+        direct = self.direct("c1")
+        self.assertNotEqual(direct.returncode, 0, direct.stderr)
+        through = self.jj("c1")
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        self.assertNotIn("jj shim", through.stderr)
+        self.assertEqual(self.received(commit), [])
+
+    # Every other command runs as jj and git run it.
+
+    def test_nonpush_unchanged(self):
+        argv = ["log", "-r", "@", "--no-graph", "-T", "commit_id"]
+        direct = self.direct(*argv)
+        through = self.jj(*argv)
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+
+    def test_nonpush_alias_is_unchanged(self):
+        self.ok("config", "set", "--repo", "aliases.l", '["log", "-r", "@", "--no-graph", "-T", "commit_id"]')
+        direct = self.direct("l")
+        through = self.jj("l")
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+
+    def test_push_help_is_unchanged_outside_repository(self):
+        direct = self.direct("git", "push", "--help", cwd=self.root)
+        through = self.jj("git", "push", "--help", cwd=self.root)
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+
+    def test_other_commands_are_untouched(self):
+        self.commit("a", "clean", "clean", "b1")
+        (self.repo / "untracked.txt").write_text("u\n", encoding="utf-8")
+        self.calls.unlink(missing_ok=True)
+        via = self.launch(["git", "status", "--porcelain"], cwd=self.repo, env=self.env)
+        direct = self.launch(["/usr/bin/git", "status", "--porcelain"], cwd=self.repo, env=self.env)
+        self.assertEqual((via.returncode, via.stdout, via.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        self.assertEqual(self.calls.read_text(encoding="utf-8").splitlines(), ["status --porcelain"],
+                         "git status must reach git once, unchanged")
+        self.calls.unlink()
+        argv = ["log", "--no-graph", "-r", "::@", "-T", "commit_id ++ ' ' ++ description.first_line() ++ '\\n'"]
+        via = self.jj(*argv)
+        direct = self.direct(*argv)
+        self.assertEqual((via.returncode, via.stdout), (direct.returncode, direct.stdout))
+        # The one git it runs is shims/jj's own read of the repository's commit address (git_identity): jj log runs
+        # none.
+        calls = self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
+        self.assertEqual([call.split(" ", 1)[1] for call in calls if call.startswith("--git-dir=")],
+                         ["config --get user.email"], calls)
+        self.assertEqual(len(calls), 1, calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

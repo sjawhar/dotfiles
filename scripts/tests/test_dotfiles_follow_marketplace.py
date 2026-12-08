@@ -21,7 +21,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from scripts.tests import fake_omp
-from scripts.tests.test_dotfiles_follow import FOLLOW, SCRIPT, TOOLS_PASSED, Harness, tools_passed_in
+from scripts.tests.test_dotfiles_follow import (
+    FOLLOW,
+    REGISTRY_V1,
+    SCRIPT,
+    TOOLS_PASSED,
+    Harness,
+    add_registry_render,
+    tools_passed_in,
+)
 from scripts.tests.marketplace_version_cases import CASES, EMPTY_CASES, MISSING, RAW_CASES
 
 
@@ -484,7 +492,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertIn("next run tries again", messages[0])
         self.assertNotEqual(self.state_data().get("tools_ok_head"), self.target)
         self.assertEqual(self.state_data()["last_outcome"], "tools")
-        self.assertEqual(len(self.sweeps()), 1)
         self.assert_clean_lock()
         os.environ["FAKE_OMP_FAIL"] = ""
         cleared = self.run_follow(now=1_000_600.0)
@@ -501,40 +508,60 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertEqual(len(self.calls()), 9)
         self.assert_clean_lock()
 
+    def add_registry(self) -> None:
+        """Commit the real knives registry render and a registry for it, so a run at main renders."""
+        add_registry_render(self.upstream)
+        self.target = self.commit_upstream("knives registry", **{"knives/repos.toml": REGISTRY_V1})
+
+    def block_registry_render(self) -> Path:
+        """Make the next render fail: ~/.config/knives holds no copy, so the render must write one,
+        and the directory is read-only. Returns the directory."""
+        knives = self.home / ".config/knives"
+        knives.mkdir(parents=True, exist_ok=True)
+        for name in ("repos.toml", "repos.toml.source-sha256"):
+            (knives / name).unlink(missing_ok=True)
+        knives.chmod(0o555)
+        return knives
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only directory")
     def test_post_update_report_opens_once_with_on_main_headline(self) -> None:
+        self.add_registry()
+        knives = self.block_registry_render()
         os.environ["FAKE_OMP_FAIL"] = "dev-infra"
-        os.environ["FAKE_SWEEP"] = "failed"
         opened = self.run_follow()
         self.assertEqual(len(opened), 1)
         self.assertIn("is on main, but a post-update step failed", opened[0].splitlines()[0])
         self.assertNotIn("NOT FOLLOWING MAIN", opened[0].splitlines()[0])
         self.assertIn("TOOLS NOT INSTALLED", opened[0])
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", opened[0])
+        self.assertIn("KNIVES REGISTRY NOT WRITTEN", opened[0])
         self.assertEqual(self.head(), self.target)
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         # Not reported again while it holds, even two hours later.
         self.assertEqual(self.run_follow(now=1_007_200.0), [])
         os.environ["FAKE_OMP_FAIL"] = ""
-        os.environ["FAKE_SWEEP"] = "ok"
+        knives.chmod(0o755)
         cleared = self.run_follow(now=1_008_400.0)
         self.assertEqual(len(cleared), 1)
         self.assertIn("TOOLS NOT INSTALLED cleared", cleared[0])
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED cleared", cleared[0])
+        self.assertIn("KNIVES REGISTRY NOT WRITTEN cleared", cleared[0])
         self.assertEqual(self.state_data()["last_outcome"], "ok")
 
-    def test_follow_failure_takes_headline_priority_over_hook_failure_at_main(self) -> None:
+    @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only directory")
+    def test_follow_failure_takes_headline_priority_over_registry_failure_at_main(self) -> None:
+        self.add_registry()
         self.assertEqual(self.run_follow(), [])
-        (self.repo / "scripts/tool").write_text("another person's edit\n")
-        os.environ["FAKE_SWEEP"] = "failed"
-        opened = self.run_follow(now=1_000_600.0)
+        self.sh("git", "remote", "set-url", "origin", str(self.home / "missing.git"), cwd=self.repo)
+        self.block_registry_render()
+        opened = self.run_follow(now=1_000_600.0, fetch_grace=1)
         self.assertEqual(len(opened), 1)
         self.assertIn("DOTFILES NOT FOLLOWING MAIN", opened[0].splitlines()[0])
-        self.assertIn("UNCOMMITTED CHANGES", opened[0])
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", opened[0])
+        self.assertIn("CANNOT FETCH origin/main", opened[0])
+        self.assertIn("KNIVES REGISTRY NOT WRITTEN", opened[0])
         self.assertEqual(self.head(), self.target)
-        self.assertEqual((self.repo / "scripts/tool").read_text(), "another person's edit\n")
 
-    def test_existing_follow_failure_keeps_priority_when_only_new_hook_failure_opens(self) -> None:
+    @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only directory")
+    def test_existing_follow_failure_keeps_priority_when_only_new_registry_failure_opens(self) -> None:
+        self.add_registry()
         self.assertEqual(self.run_follow(), [])
         data = self.state_data()
         data["tools_ok_head"] = None
@@ -547,12 +574,12 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertIn("CANNOT FETCH origin/main", opened[0])
         self.assertIn("TOOLS NOT INSTALLED", opened[0])
         self.assertEqual(self.head(), self.target)
-        os.environ["FAKE_SWEEP"] = "failed"
+        self.block_registry_render()
         newer = self.run_follow(now=1_001_200.0, fetch_grace=1)
         self.assertEqual(len(newer), 1)
         self.assertIn("DOTFILES NOT FOLLOWING MAIN", newer[0].splitlines()[0])
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", newer[0])
-        self.assertEqual(set(self.state_data()["incidents"]), {"fetch", "tools", "hooks"})
+        self.assertIn("KNIVES REGISTRY NOT WRITTEN", newer[0])
+        self.assertEqual(set(self.state_data()["incidents"]), {"fetch", "tools", "registry"})
 
     def wait_for_child_write_window(self, marker: Path) -> None:
         child = json.loads(marker.read_text())
@@ -647,12 +674,6 @@ class MarketplacePlugins(MarketplaceFixture):
         installed["plugins"]["dev-infra@verification-skills"][0]["version"] = "1.0.0"
         self.installed_path.write_text(json.dumps(installed))
         (self.repo / "omp/plugins/omp-plugins.lock.json").write_text(self.lock_v1)
-        # This run is FOLLOW.main() in a child, on the real clock and the real --slow-sweep-interval:
-        # a slow-root pass ended just now, so it is not overdue and the run does not leave its tools
-        # step to the next run (dotfiles-follow.md step 8).
-        data = self.state_data()
-        data["slow_sweep_at"] = time.time()
-        self.state.write_text(json.dumps(data))
         mise = self.home.parent / "bin/mise"
         original_mise = mise.read_text()
         marker = self.home.parent / "mise-recovery.pid"
@@ -665,7 +686,7 @@ class MarketplacePlugins(MarketplaceFixture):
         driver = "from scripts.tests.test_dotfiles_follow import FOLLOW; raise SystemExit(FOLLOW.main())"
         proc = subprocess.Popen([
             sys.executable, "-c", driver,
-            "--repo", str(self.repo), "--state", str(self.state), "--hooks-dir", str(self.hooks_dir),
+            "--repo", str(self.repo), "--state", str(self.state),
         ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
         try:
             deadline = time.monotonic() + 10
@@ -691,10 +712,6 @@ class MarketplacePlugins(MarketplaceFixture):
                     pass
             mise.write_text(original_mise)
 
-        # Back on the harness's clock (now = 1_000_600), where that real time is in the future.
-        data = self.state_data()
-        data["slow_sweep_at"] = 999_000.0
-        self.state.write_text(json.dumps(data))
         checkpoint = self.state_data().get("tools_ok_head")
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.version("dev-infra"), "2.0.0")
@@ -790,7 +807,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertIn("\ufffd", messages[0])
         self.assertEqual(self.version("dev-infra"), "2.0.0")
         self.assertEqual(self.version("core-ops"), "2.0.0")
-        self.assertEqual(len(self.sweeps()), 1)
         self.assertEqual(self.state_data()["last_outcome"], "tools")
         self.assertNotEqual(self.state_data().get("tools_ok_head"), self.target)
         self.assert_clean_lock()
@@ -804,7 +820,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertIn("TOOLS NOT INSTALLED", messages[0])
         self.assertIn("dev-infra", messages[0])
         self.assertEqual(self.version("core-ops"), "2.0.0")
-        self.assertEqual(len(self.sweeps()), 1)
         self.assertEqual(self.state_data()["last_outcome"], "tools")
         self.assert_clean_lock()
 
@@ -827,10 +842,6 @@ class MarketplacePlugins(MarketplaceFixture):
             ["plugin", "marketplace", "update", "verification-skills"],
         ])
         self.assert_clean_lock()
-
-    def sweeps(self) -> list[str]:
-        path = Path(f"{self.fake_log}.sweep")
-        return path.read_text().splitlines() if path.exists() else []
 
 
 # ------------------------------------------------------------------------------- the team catalog

@@ -37,7 +37,7 @@ RUN echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu && chmod 0440 /
     && echo agentbox > /etc/agentbox-identity \
     && install -d -o ubuntu -g ubuntu /home/ubuntu/.cache /home/ubuntu/.config /home/ubuntu/.local /home/ubuntu/.local/share /home/ubuntu/.ssh
 
-# bubblewrap, setuid root (2026-11-03: BET-64's leak-check tests run the real gh inside
+# bubblewrap, setuid root (sandboxed tests run their commands inside
 # `bwrap --unshare-net`). Unprivileged, bwrap cannot run in a box: Sysbox refuses its loopback
 # setup in a new network namespace ("loopback: Failed RTM_NEWADDR: Operation not permitted") and
 # a /proc mount made from a nested user namespace ("Can't mount proc on /newroot/proc"). Setuid,

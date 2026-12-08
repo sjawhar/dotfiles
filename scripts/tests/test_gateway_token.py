@@ -43,7 +43,7 @@ args, i = sys.argv[1:], 0
 req = {"headers": [], "form": [], "data": None, "stdin": None, "url": None}
 out = None
 # The field name is built rather than written beside a value: the dotfiles repository is public,
-# and its leak check refuses a pushed line that pairs that name with any literal.
+# and a secret scanner reads a line that pairs that name with any literal as a credential.
 ACCESS = "access" + "_token"
 while i < len(args):
     a = args[i]

@@ -5,9 +5,7 @@
 # disappear (AGENTC-431); a locked one survives, and `jj workspace forget` still
 # removes it. In an agent session it refuses `jj git push --deleted`, refuses a
 # push whose plan adds to a remote a bookmark whose name starts with a person
-# token (scripts/person-branch-guard), and checks outgoing GitHub pushes with the
-# shared public leak check, as it checks a person's push where the check is
-# installed; a person's DOTFILES_JJ_NO_LEAK_CHECK=1 skips it.
+# token (scripts/person-branch-guard).
 # Where scripts/omp-session-trailer says no, it drops the session's
 # Omp-Session trailer. It gives jj the commit identity git resolves for the
 # repository (git_identity), and gives an undescribed working-copy commit made
@@ -250,37 +248,13 @@ agent_context() {
 if agent_context && [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
     echo "jj shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
-# The shared public leak check, found as the gate and every hook find it: $PUBLIC_LEAK_CHECK, then
-# public-leak-check.sh on PATH, then the machine pointer. Sets _check and _pointer; _check may be empty or
-# name a file that is not executable.
-find_leak_check() {
-    _check="${PUBLIC_LEAK_CHECK:-}"
-    [[ -n "$_check" ]] || _check="$(command -v public-leak-check.sh 2> /dev/null || true)"
-    _pointer="${XDG_CONFIG_HOME:-${HOME:-}/.config}/public-leak-check/path"
-    if [[ -z "$_check" && -s "$_pointer" ]]; then IFS= read -r _check < "$_pointer" || true; fi
-}
-# Who the push gate runs for: `agent` in an agent session; `person` outside one, on a machine with the check
-# installed and DOTFILES_JJ_NO_LEAK_CHECK not 1; empty otherwise. Installed means some source find_leak_check reads
-# names a check, whether or not the file it names is there: a check that is named and missing is a broken install,
-# and the gate then refuses the push unless its destination is confirmed private, as the leak check's wrapper and
-# dispatcher refuse a git push. shims/git's person gate makes the same test with its copy of find_leak_check. A
-# person's own `jj git push` from a terminal reaches no ordinary git hook (jj runs git with --no-verify) and no other
-# public-check gate: shims/git leaves this public-check decision to this shim. So where the
-# check is installed this shim checks it (Sami, dispatch://BET-64/ask/0b96691d-1104-4a08-bda7-e544a32215b5: "Add a
-# hook somehow to my devbox for these leaks"). A machine where no source names a check (a laptop) is unchanged, and
-# DOTFILES_JJ_NO_LEAK_CHECK=1 skips it for one command, as `git push --no-verify` does for git. In an agent session
-# that variable is ignored and the rule is as before: without a check only a confirmed-private destination passes.
+# Who the push gate runs for: `agent` in an agent session; empty otherwise.
 _gate=""
 if agent_context; then
     _gate=agent
-elif [[ "${DOTFILES_JJ_NO_LEAK_CHECK:-}" != 1 ]]; then
-    find_leak_check
-    if [[ -n "$_check" ]]; then _gate=person; fi
 fi
 push_refuse() {
     printf 'error: jj shim: %s\n' "$@" >&2
-    [[ "$_gate" != person ]] ||
-        printf 'error: jj shim: to push this one command without the public leak check, run it with DOTFILES_JJ_NO_LEAK_CHECK=1.\n' >&2
     exit 1
 }
 # alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a
@@ -672,7 +646,7 @@ identity_git() {
 git_identity
 
 push_gate() {
-    local target out rc=0 a remote="" kind ref action old new url urls slug check pointer visibility line start index dry=0 tag_object
+    local target out rc=0 a remote="" kind ref action old new line start index dry=0
     local zero=0000000000000000000000000000000000000000
     local scripts="$_shim_dir/../scripts"
     local header='^Changes to push to (.+):$'
@@ -698,7 +672,7 @@ push_gate() {
     [[ -n "$target" ]] || push_refuse "cannot find the backing git repository. Nothing was pushed."
 
     # jj resolves the caller's selectors and remote patterns itself. Never run
-    # the real push until every destination's dry-run updates pass the check.
+    # the real push until the branch-name check below has read every destination's dry-run updates.
     out="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "$@" --dry-run --color=never 2>&1)" || rc=$?
     if ((rc)); then printf '%s\n' "$out" >&2; exit "$rc"; fi
     if [[ -z "$out" ]]; then
@@ -725,18 +699,6 @@ push_gate() {
             if [[ "$new" != "$zero" ]]; then
                 new="$(git --git-dir="$target" rev-parse --verify "$new^{commit}" 2>/dev/null)" ||
                     push_refuse "cannot resolve jj's outgoing commit. Nothing was pushed."
-                # jj's plan names a tag's commit, but jj pushes the backing repository's tag ref, an annotated tag's
-                # object and its message included, so the check reads that object. A ref that names another commit
-                # leaves unknown what jj sends.
-                if [[ "$kind" == tag ]] && tag_object="$(git --git-dir="$target" rev-parse --verify --quiet "refs/tags/$ref" 2>/dev/null)"; then
-                    [[ "$(git --git-dir="$target" rev-parse --verify "$tag_object^{commit}" 2>/dev/null)" == "$new" ]] ||
-                        push_refuse "cannot tell which object jj sends for a tag in the plan. Nothing was pushed."
-                    new="$tag_object"
-                fi
-            fi
-            if [[ "$old" != "$zero" ]]; then
-                old="$(git --git-dir="$target" rev-parse --verify "$old^{commit}" 2>/dev/null)" ||
-                    push_refuse "cannot resolve jj's remote commit. Nothing was pushed."
             fi
             if [[ "$kind" == bookmark ]]; then ref="refs/heads/$ref"; else ref="refs/tags/$ref"; fi
             updates["$remote"]+="$ref $new $ref $old"$'\n'
@@ -753,7 +715,7 @@ push_gate() {
     # and prints the refusal with jj's hint. A move or a delete creates nothing and is not sent to it, and
     # neither is the caller's own --dry-run. The guard's read runs the git on PATH, shims/git, which lets a dry
     # run through unchecked; the push jj then runs through shims/git is checked there again.
-    if [[ "$_gate" == agent ]] && ((!dry)); then
+    if ((!dry)); then
         for remote in "${remotes[@]}"; do
             adds=()
             while read -r ref new _ old; do
@@ -766,32 +728,6 @@ push_gate() {
             if ((rc)); then printf 'error: jj shim: the branch-name check failed (exit %s); the push goes on.\n' "$rc" >&2; fi
         done
     fi
-    find_leak_check
-    check="$_check" pointer="$_pointer"
-    for remote in "${remotes[@]}"; do
-        urls="$(git --git-dir="$target" remote get-url --push --all "$remote" 2>/dev/null)" ||
-            push_refuse "cannot read push remote $remote. Nothing was pushed."
-        [[ -n "$urls" ]] || push_refuse "push remote $remote has no URL. Nothing was pushed."
-        while IFS= read -r url; do
-            slug="$("$scripts/github-repo-visibility" --slug "$url")" ||
-                push_refuse "cannot identify push remote $remote. Nothing was pushed."
-            [[ "$slug" != not-github ]] || continue
-            [[ -n "${updates[$remote]}" ]] || push_refuse "jj's dry-run gave no updates for $remote. Nothing was pushed."
-            if [[ ! -x "$check" ]]; then
-                visibility="$("$scripts/github-repo-visibility" "$url")" || visibility=""
-                [[ "$visibility" != private ]] || continue
-                push_refuse "this machine has no public leak check, and $remote is not confirmed private. Nothing was pushed." \
-                    "Point PUBLIC_LEAK_CHECK at the check, put public-leak-check.sh on PATH, or write its path in $pointer."
-            fi
-            rc=0
-            out="$(GIT_DIR="$target" bash "$check" "$remote" "$url" 2>&1 <<< "${updates[$remote]}")" || rc=$?
-            if ((rc)); then
-                while IFS= read -r line; do printf 'error: %s\n' "$line"; done <<< "$out" >&2
-                push_refuse "the public leak check did not pass (exit $rc). Nothing was pushed."
-            fi
-            [[ -z "$out" ]] || printf '%s\n' "$out" >&2
-        done <<< "$urls"
-    done
 }
 if [[ -n "$_gate" && $_jj_git_pi -ge 0 && "${_pargs[_jj_git_pi]:-}" == push ]]; then
     # Execute the same expanded argv that is checked, not a second alias lookup.

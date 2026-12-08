@@ -2,9 +2,8 @@
 # oryx's entry point: its op step links the oryx-only mise pin and installs the
 # pinned 1Password CLI. `bash ~/.dotfiles/oryx/install.sh op` runs that step
 # alone, with no sudo, systemctl or loginctl. A full run executes it first, then
-# arms the dotfiles-follow timer, with oryx's drop-in
-# (oryx/dotfiles-follow.service.d/oryx.conf), so oryx's ~/.dotfiles follows
-# origin's main, and keeps what the A15 agent phone line needs. Run it once on
+# arms the dotfiles-follow timer, so oryx's ~/.dotfiles follows origin's main,
+# and keeps what the A15 agent phone line needs. Run it once on
 # oryx, as agent (the sudo user): bash ~/.dotfiles/oryx/install.sh
 # It needs no Tailscale and runs no forward installer: oryx-edge-cutover writes
 # oryx's forward configuration.
@@ -64,9 +63,6 @@ install_op() {
 install_op
 
 if "$run_all"; then
-    mkdir -p "$HOME/.config/systemd/user/dotfiles-follow.service.d"
-    ensure_link "$HOME/.dotfiles/oryx/dotfiles-follow.service.d/oryx.conf" \
-        "$HOME/.config/systemd/user/dotfiles-follow.service.d/oryx.conf"
     arm_user_timer devbox dotfiles-follow
 
     # The agent phone line (~/src/voice-clone/calls/hfp on sami's account): the Galaxy A15 is on

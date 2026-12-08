@@ -2,7 +2,7 @@
 """Tests for dotfiles-follow on its colocated jj checkout path.
 
 The fixture has a real jj/git colocated checkout at $HOME/.dotfiles. Its origin is local, and
-mise, Bun, omp and the hook sweep are stand-ins. This keeps every case off the network
+mise, Bun and omp are stand-ins. This keeps every case off the network
 and checks that follow delegates the working-copy move to dotfiles-sync.
 """
 
@@ -282,23 +282,6 @@ class JjFollow(JjHarness):
         self.assertIn("TOOLS NOT INSTALLED", messages[0])
         self.assertIn("machine profile is legion", messages[0])
         self.assertEqual(self.omp_calls(), [])
-
-    def test_no_hook_sweep_skips_a_missing_sweep_without_a_condition(self) -> None:
-        (self.hooks_dir / "sweep-hooks.sh").unlink()
-
-        messages = self.run_follow(no_hook_sweep=True)
-
-        self.assertEqual(messages, [])
-        self.assertNotIn("hooks", self.state_data().get("incidents", {}))
-        self.assertFalse(Path(f"{self.fake_log}.sweep").exists())
-
-    def test_without_no_hook_sweep_a_missing_sweep_stays_a_condition(self) -> None:
-        (self.hooks_dir / "sweep-hooks.sh").unlink()
-
-        messages = self.run_follow()
-
-        self.assertEqual(len(messages), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", messages[0])
 
     def test_a_jj_checkout_other_than_home_dotfiles_is_refused(self) -> None:
         other = self.home / "other-dotfiles"

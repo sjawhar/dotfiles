@@ -12,7 +12,6 @@ as they were.
 
 import argparse
 import fcntl
-import gc
 import hashlib
 import http.server
 import importlib.machinery
@@ -26,7 +25,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -77,43 +75,8 @@ PLUGINS_V2 = '{\n  "dependencies": {\n    "@sjawhar/pi-envoy": "15.5.0"\n  }\n}\
 LOCK_V1 = '{ "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@15.1.2"] }\n'
 LOCK_V2 = '{ "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@15.5.0"] }\n'
 
-# sweep-hooks.sh as the leak-check tag lays it out: settings, a `sweep ROOTS...` function, then the
-# endless loop from `i=0`, which dotfiles-follow never runs. FAKE_SWEEP picks the pass's outcome.
-FAKE_SWEEP = """#!/usr/bin/env bash
-set -uo pipefail
-here=$(dirname "$(readlink -f "$0")")
-log=$here/sweep-hooks.log
-fast_roots=(/fast)
-slow_roots=(/slow)
-sweep() {
-  echo "sweep $* here=$here" >> "$FAKE_LOG.sweep"
-  case "${FAKE_SWEEP:-ok}" in
-    ok) echo "2026-11-03T00:00:00Z sweep [$*]: 3 checkouts of the four public repos, 0 installed, 0 failed" >> "$log" ;;
-    installed) echo "2026-11-03T00:00:00Z INSTALLED /src/new" >> "$log"
-      echo "2026-11-03T00:00:00Z sweep [$*]: 3 checkouts of the four public repos, 1 installed, 0 failed" >> "$log" ;;
-    failed) echo "2026-11-03T00:00:00Z FAILED /src/broken" >> "$log"
-      echo "2026-11-03T00:00:00Z sweep [$*]: 3 checkouts of the four public repos, 0 installed, 1 failed" >> "$log" ;;
-    # The sweep of dispatch://BET-706: at most 40 GitHub visibility lookups a pass; a checkout past that is
-    # DEFERRED to a later pass and counted in the summary, and is not known to have the hook.
-    complete) echo "2026-11-03T00:00:00Z sweep [$*]: 41 checkouts hooked or public or unreadable, 0 deferred, 40 installed, 0 failed" >> "$log" ;;
-    deferred) echo "2026-11-03T00:00:00Z INSTALLED /src/one" >> "$log"
-      echo "2026-11-03T00:00:00Z DEFERRED /src/later" >> "$log"
-      echo "2026-11-03T00:00:00Z sweep [$*]: 41 checkouts hooked or public or unreadable, 1 deferred, 40 installed, 0 failed" >> "$log" ;;
-    deferred_count) echo "2026-11-03T00:00:00Z sweep [$*]: 41 checkouts hooked or public or unreadable, 2 deferred, 39 installed, 0 failed" >> "$log" ;;
-    hang) sleep 60 ;;
-    hang_logged) echo "2026-11-03T00:00:00Z FAILED /src/stuck" >> "$log"; echo "still walking"; sleep 60 ;;
-    broken) echo "sweep: cannot walk a root"; exit 3 ;;
-    nosummary) echo "2026-11-03T00:00:00Z INSTALLED /src/one" >> "$log" ;;
-  esac
-}
-i=0
-while true; do sweep "${fast_roots[@]}"; i=$((i + 1)); sleep 300; done
-"""
-
 
 class Harness(unittest.TestCase):
-    slow_sweep_interval = 1e9
-
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -129,10 +92,6 @@ class Harness(unittest.TestCase):
         for name, body in (("mise", FAKE_MISE), ("knives", FAKE_KNIVES), ("bun", FAKE_BUN)):
             (fakebin / name).write_text(body)
             (fakebin / name).chmod(0o755)
-        self.hooks_dir = root / "hooks"
-        self.hooks_dir.mkdir()
-        (self.hooks_dir / "sweep-hooks.sh").write_text(FAKE_SWEEP)
-        (self.hooks_dir / "sweep-hooks.sh").chmod(0o755)
         env = {
             key: value
             for key, value in os.environ.items()
@@ -180,10 +139,6 @@ class Harness(unittest.TestCase):
         (self.repo / "omp" / "models.local.yml").write_text("providers: {}\n")
         (self.repo / ".secrets").mkdir()
         (self.repo / ".secrets" / "secrets.local.env").write_text("X=1\n")
-        # A slow-root pass ended before the first run and, with the harness's interval, is never due
-        # again: the follow tests see the run that every period but the hourly one makes. The hook
-        # sweep classes below set an hour (slow_sweep_interval) and their own stamps.
-        self.state.write_text(json.dumps({"slow_sweep_at": 999_000.0}))
         # The cases' shared state file is ~/.dotfiles's file, DEFAULT_STATE: a run of another
         # checkout on it records nothing there (the one rule, B, in dotfiles-follow's docstring).
         self.default_state_patch = unittest.mock.patch.object(FOLLOW, "DEFAULT_STATE", self.state)
@@ -237,12 +192,6 @@ class Harness(unittest.TestCase):
             "fetch_timeout": 60.0,
             "mise_timeout": 60.0,
             "check_timeout": 60.0,
-            "hooks_dir": self.hooks_dir,
-            "sweep_timeout": 30.0,
-            "slow_sweep_interval": self.slow_sweep_interval,
-            "slow_sweep_timeout": 30.0,
-            "run_limit": 1170.0,
-            "no_hook_sweep": False,
         }
         values.update(overrides)
         return argparse.Namespace(**values)
@@ -281,8 +230,7 @@ class Harness(unittest.TestCase):
         return json.loads(self.state.read_text())
 
     def tools_passed(self, **data) -> None:
-        """A state whose tools step already passed at HEAD, so a run skips that step (and may make a
-        slow-root pass), plus DATA."""
+        """A state whose tools step already passed at HEAD, so a run skips that step, plus DATA."""
         self.state.write_text(json.dumps({"tools_ok_head": self.head(), **data}))
 
     def show(self, case: str, messages: list[str], before: dict, after: dict) -> None:
@@ -526,8 +474,9 @@ class RuleLinks(Harness):
         for k, (at, make, same_head) in enumerate(rows):
             with self.subTest(other_checkout_at=at):
                 now = 1_000_000.0 + 1800 * k
-                # Each row starts from the state setUp writes: no tools pass recorded, nothing open.
-                self.state.write_text(json.dumps({"slow_sweep_at": 999_000.0}))
+                # Each row starts as setUp leaves it: no state file, so no tools pass recorded and
+                # nothing open.
+                self.state.unlink(missing_ok=True)
                 os.environ["FAKE_LINK_RC"] = "1"
                 opened = self.run_follow(now=now)
                 self.assertEqual(self.head(), self.new)
@@ -576,6 +525,19 @@ class Follows(Harness):
         # Up to date: no fast-forward, no second mise install.
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.fake_log.read_text().split("\n").count("install"), 1)
+
+    def test_a_hooks_incident_an_older_version_wrote_is_dropped(self) -> None:
+        # An older version of dotfiles-follow wrote a `hooks` incident, a kind nothing judges now:
+        # kept, it stayed open for ever and the outcome was never ok. The run is main(), started as
+        # the unit starts it.
+        self.state.write_text(json.dumps({"incidents": {"hooks": {"opened_at": 1.0, "why": "open"}}}))
+        with (
+            unittest.mock.patch.object(sys, "argv", ["dotfiles-follow", "--state", str(self.state)]),
+            unittest.mock.patch.object(FOLLOW.time, "time", lambda: 1_000_000.0),
+        ):
+            self.assertEqual(FOLLOW.main(), 0)
+        data = self.state_data()
+        self.assertEqual((data["incidents"], data["last_outcome"]), ({}, "ok"))
 
 
 class Refuses(Harness):
@@ -693,484 +655,8 @@ class Refuses(Harness):
         self.assertIn("CANNOT FETCH origin/main", messages[0])
 
 
-class PrePushHooks(Harness):
-    """Every run makes one pass of the leak check's hook sweep (dispatch://INFRA-993, BET-589)."""
-
-    slow_sweep_interval = 3600.0
-
-    def setUp(self) -> None:
-        # The tools step passed and a slow-root pass ended a minute ago: each run here sweeps the
-        # fast roots only, unless a test says otherwise.
-        super().setUp()
-        self.tools_passed(slow_sweep_at=1_000_000.0 - 60)
-
-    def sweeps(self) -> list[str]:
-        path = Path(f"{self.fake_log}.sweep")
-        return path.read_text().splitlines() if path.exists() else []
-
-    def test_one_pass_over_both_roots_and_never_the_loop(self) -> None:
-        # No slow-root pass recorded yet: this run sweeps both kinds of root, and records when it ended.
-        self.tools_passed()
-        os.environ["FAKE_SWEEP"] = "installed"
-        self.assertEqual(self.run_follow(), [])
-        self.assertEqual(self.sweeps(), [f"sweep /fast /slow here={self.hooks_dir}"])
-        self.assertEqual(self.state_data()["last_outcome"], "ok")
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0)
-
-    def test_a_checkout_it_cannot_hook_is_reported_once_and_clears(self) -> None:
-        os.environ["FAKE_SWEEP"] = "failed"
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1)
-        self.assertIn("is on main, but a post-update step failed", messages[0].splitlines()[0])
-        self.assertNotIn("NOT FOLLOWING MAIN", messages[0].splitlines()[0])
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", messages[0])
-        self.assertIn("/src/broken", messages[0])
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        os.environ["FAKE_SWEEP"] = "ok"
-        cleared = self.run_follow(now=1_001_200.0)
-        self.assertEqual(len(cleared), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED cleared", cleared[0])
-
-    def test_a_pass_past_its_bound_is_killed_and_reported(self) -> None:
-        # A fast-root pass is bounded by --sweep-timeout, not --slow-sweep-timeout.
-        self.tools_passed(slow_sweep_at=999000.0)
-        os.environ["FAKE_SWEEP"] = "hang"
-        started = time.monotonic()
-        messages = self.run_follow(sweep_timeout=1.0, slow_sweep_timeout=30.0)
-        self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual(self.sweeps(), [f"sweep /fast here={self.hooks_dir}"])
-        self.assertEqual(len(messages), 1)
-        self.assertIn("one fast-root pass (fast_roots only) of", messages[0])
-        self.assertIn("did not end in 1s and was killed", messages[0])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 999000.0)
-
-    def test_a_killed_pass_keeps_its_log_and_only_the_newest_few(self) -> None:
-        # The pass's log lives in a temporary directory removed when the pass ends; a killed pass's
-        # log, and what it printed, are kept beside the state file, and only the newest
-        # KILLED_SWEEP_LOGS of them stay. Control: before this change the report named no log and
-        # nothing was kept.
-        self.tools_passed(slow_sweep_at=999000.0)
-        os.environ["FAKE_SWEEP"] = "hang_logged"
-        keep = self.state.parent / "killed-sweeps"
-        with unittest.mock.patch.object(FOLLOW, "KILLED_SWEEP_LOGS", 2):
-            messages = self.run_follow(sweep_timeout=1.0, slow_sweep_timeout=30.0)
-            first = sorted(keep.glob("*Z-fast.log"))
-            self.assertEqual(len(first), 1)
-            self.assertEqual(len(messages), 1)
-            self.assertIn(f"Its log is kept at {FOLLOW.display_path(first[0])}.", messages[0])
-            self.assertIn("FAILED /src/stuck", first[0].read_text())
-            self.assertIn("still walking", first[0].read_text())
-            for now in (1_000_600.0, 1_001_200.0):
-                self.run_follow(now=now, sweep_timeout=1.0, slow_sweep_timeout=30.0)
-        left = sorted(keep.glob("*Z-*.log"))
-        self.assertEqual(len(left), 2)
-        self.assertNotIn(first[0], left)
-        self.assertEqual(list(keep.glob("*.new")), [])
-
-    def test_a_missing_sweep_is_reported(self) -> None:
-        (self.hooks_dir / "sweep-hooks.sh").unlink()
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1)
-        self.assertIn("sweep-hooks.sh is missing", messages[0])
-        self.assertIn("Install it with devbox/sami-devbox-provision --only prepush.", messages[0])
-        self.assertNotIn("Install it from", messages[0])
-
-    def test_a_pass_with_zero_deferred_is_complete(self) -> None:
-        os.environ["FAKE_SWEEP"] = "complete"
-        self.assertEqual(self.run_follow(), [])
-        self.assertEqual(self.state_data()["last_outcome"], "ok")
-
-    def test_a_deferred_checkout_is_incomplete_coverage_and_clears(self) -> None:
-        # dispatch://BET-706, the sweep review's finding 1: a pass that deferred a checkout reported success.
-        os.environ["FAKE_SWEEP"] = "deferred"
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", messages[0])
-        self.assertIn("deferred 1", messages[0])
-        self.assertIn("/src/later", messages[0])
-        os.environ["FAKE_SWEEP"] = "complete"
-        cleared = self.run_follow(now=1_000_600.0)
-        self.assertEqual(len(cleared), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED cleared", cleared[0])
-
-    def test_a_deferred_count_without_its_lines_is_incomplete_coverage(self) -> None:
-        os.environ["FAKE_SWEEP"] = "deferred_count"
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1)
-        self.assertIn("deferred 2", messages[0])
-
-
-class SlowRoots(Harness):
-    """The slow roots (/mnt/nvme/sami and /mnt/durable/sami on sami-devbox: about 20,000 checkouts)
-    are swept at most once per --slow-sweep-interval; every other run sweeps the fast roots only."""
-
-    slow_sweep_interval = 3600.0
-    sweeps = PrePushHooks.sweeps
-
-    def stamp(self, at: float) -> None:
-        self.tools_passed(slow_sweep_at=at)
-
-    def test_a_fresh_slow_timestamp_sweeps_fast_roots_only(self) -> None:
-        self.stamp(1_000_000.0 - 3599)
-        self.assertEqual(self.run_follow(), [])
-        self.assertEqual(self.sweeps(), [f"sweep /fast here={self.hooks_dir}"])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0 - 3599)
-        self.assertEqual(self.state_data()["last_outcome"], "ok")
-
-    def test_an_old_slow_timestamp_sweeps_both_and_records_the_end(self) -> None:
-        self.stamp(1_000_000.0 - 3600)
-        self.assertEqual(self.run_follow(), [])
-        self.assertEqual(self.sweeps(), [f"sweep /fast /slow here={self.hooks_dir}"])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0)
-        # The next run, ten minutes later, is a fast-root pass again.
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(self.sweeps()[-1], f"sweep /fast here={self.hooks_dir}")
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0)
-
-    def test_a_slow_pass_without_its_summary_line_is_not_recorded(self) -> None:
-        self.stamp(1_000_000.0 - 7200)
-        os.environ["FAKE_SWEEP"] = "broken"
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1)
-        self.assertIn("one slow-root pass (fast_roots and slow_roots) of", messages[0])
-        self.assertIn("exited 3 without its summary line", messages[0])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0 - 7200)
-
-    def test_a_killed_slow_pass_keeps_the_timestamp_reports_and_is_retried(self) -> None:
-        # Bounded by --slow-sweep-timeout, not --sweep-timeout.
-        self.tools_passed()
-        os.environ["FAKE_SWEEP"] = "hang"
-        started = time.monotonic()
-        messages = self.run_follow(sweep_timeout=30.0, slow_sweep_timeout=1.0)
-        self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual(self.sweeps(), [f"sweep /fast /slow here={self.hooks_dir}"])
-        self.assertEqual(len(messages), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", messages[0])
-        self.assertIn("one slow-root pass (fast_roots and slow_roots) of", messages[0])
-        self.assertIn("did not end in 1s and was killed", messages[0])
-        self.assertNotIn("slow_sweep_at", self.state_data())
-        # The next run tries the slow roots again, and its completed pass clears the condition.
-        os.environ["FAKE_SWEEP"] = "ok"
-        cleared = self.run_follow(now=1_000_600.0)
-        self.assertEqual(self.sweeps()[-1], f"sweep /fast /slow here={self.hooks_dir}")
-        self.assertEqual(len(cleared), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED cleared", cleared[0])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_600.0)
-
-    def test_a_slow_pass_with_a_failed_checkout_is_recorded_and_reported(self) -> None:
-        # A pass that ends with its summary line is complete: the next slow pass waits its interval,
-        # whatever the pass found. A fast-root pass cannot clear what the slow-root pass found.
-        self.tools_passed()
-        os.environ["FAKE_SWEEP"] = "failed"
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1)
-        self.assertIn("the hook sweep's slow-root pass (fast_roots and slow_roots) could not install", messages[0])
-        self.assertIn("/src/broken", messages[0])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0)
-        os.environ["FAKE_SWEEP"] = "ok"
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(self.sweeps()[-1], f"sweep /fast here={self.hooks_dir}")
-        self.assertIn("hooks", self.state_data()["incidents"])
-        cleared = self.run_follow(now=1_003_600.0)
-        self.assertEqual(self.sweeps()[-1], f"sweep /fast /slow here={self.hooks_dir}")
-        self.assertEqual(len(cleared), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED cleared", cleared[0])
-
-    def test_a_fast_pass_reports_a_deferred_checkout_as_a_fast_root_pass(self) -> None:
-        self.stamp(1_000_000.0 - 60)
-        os.environ["FAKE_SWEEP"] = "deferred"
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1)
-        self.assertIn("the hook sweep's fast-root pass (fast_roots only) deferred 1", messages[0])
-        # A fast-root condition clears on the next clean fast-root pass.
-        os.environ["FAKE_SWEEP"] = "ok"
-        cleared = self.run_follow(now=1_000_600.0)
-        self.assertEqual(len(cleared), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED cleared", cleared[0])
-
-    def test_a_run_whose_tools_step_ran_sweeps_fast_roots_only(self) -> None:
-        # A slow-root pass is due (an hour old) but not overdue: the tools step runs, and its own
-        # limits (mise 600 s, Bun 600 s, ...) leave no room for the slow pass's 1000 s inside the
-        # unit's 1170 s; the next run, with the tools passed, sweeps the slow roots.
-        self.state.write_text(json.dumps({"slow_sweep_at": 1_000_000.0 - 3600}))
-        self.commit_upstream("new tool", scripts__tool="v2\n")
-        self.assertEqual(self.run_follow(), [])
-        self.assertEqual((self.repo / "scripts" / "tool").read_text(), "v2\n")
-        self.assertEqual(self.fake_log.read_text().split("\n").count("install"), 1)
-        self.assertEqual(self.sweeps(), [f"sweep /fast here={self.hooks_dir}"])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0 - 3600)
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(self.sweeps()[-1], f"sweep /fast /slow here={self.hooks_dir}")
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_600.0)
-
-    def test_a_run_of_another_checkout_whose_tools_step_ran_sweeps_fast_roots_only(self) -> None:
-        # The case above in another clone, on ~/.dotfiles' state file (Harness). Its tools step ran,
-        # and another checkout makes fast-root passes only (rule C), so it makes no slow-root pass.
-        self.state.write_text(json.dumps({"slow_sweep_at": 1_000_000.0 - 3600}))
-        other = self.other_checkout()
-        self.assertEqual(self.run_follow(repo=other, provision=other / "devbox/sami-devbox-provision"), [])
-        self.assertEqual(self.installs(), 1)
-        self.assertEqual(self.sweeps(), [f"sweep /fast here={self.hooks_dir}"])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0 - 3600)
-
-    # Round 2, the review's finding 1: slow_sweep_at is a finite epoch no later than now, or the
-    # slow-root pass is due. NaN and Infinity (which Python's JSON reads and writes) and a time
-    # ahead of the clock used to make every later run a fast-root pass.
-    def test_only_a_finite_past_epoch_is_a_slow_sweep_time(self) -> None:
-        for value in (None, "1000000", [], True, False, float("nan"), float("inf"), float("-inf"), -1.0,
-                      1_000_100.0, 1e300):
-            with self.subTest(value=value):
-                self.assertIsNone(FOLLOW.slow_sweep_age({"slow_sweep_at": value}, 1_000_000.0))
-                self.assertTrue(FOLLOW.slow_sweep_due(self.options(), {"slow_sweep_at": value}, 1_000_000.0))
-                self.assertTrue(FOLLOW.slow_sweep_overdue(self.options(), {"slow_sweep_at": value}, 1_000_000.0))
-        self.assertEqual(FOLLOW.slow_sweep_age({"slow_sweep_at": 999_000}, 1_000_000.0), 1000.0)
-        self.assertEqual(FOLLOW.slow_sweep_age({"slow_sweep_at": 1_000_000.0}, 1_000_000.0), 0.0)
-        self.assertIsNone(FOLLOW.slow_sweep_age({}, 1_000_000.0))
-
-    def test_a_nan_infinite_or_future_slow_sweep_time_makes_the_run_sweep_both(self) -> None:
-        for value in (float("nan"), float("inf"), 1_000_000.0 + 86_400):
-            with self.subTest(value=value):
-                Path(f"{self.fake_log}.sweep").unlink(missing_ok=True)
-                self.tools_passed(slow_sweep_at=value)
-                self.assertIn(json.dumps(value), self.state.read_text())
-                self.assertEqual(self.run_follow(), [])
-                self.assertEqual(self.sweeps(), [f"sweep /fast /slow here={self.hooks_dir}"])
-                self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0)
-                # Recorded as a real time: the next run is a fast-root pass.
-                self.assertEqual(self.run_follow(now=1_000_600.0), [])
-                self.assertEqual(self.sweeps()[-1], f"sweep /fast here={self.hooks_dir}")
-
-    def test_a_clock_set_back_makes_the_next_run_sweep_both(self) -> None:
-        self.stamp(1_000_000.0 - 3600)
-        self.assertEqual(self.run_follow(), [])
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(self.sweeps(), [f"sweep /fast /slow here={self.hooks_dir}", f"sweep /fast here={self.hooks_dir}"])
-        # The clock goes back 10,000 s: the recorded end is now in the future.
-        self.assertEqual(self.run_follow(now=990_000.0), [])
-        self.assertEqual(self.sweeps()[-1], f"sweep /fast /slow here={self.hooks_dir}")
-        self.assertEqual(self.state_data()["slow_sweep_at"], 990_000.0)
-        self.assertEqual(self.run_follow(now=990_600.0), [])
-        self.assertEqual(self.sweeps()[-1], f"sweep /fast here={self.hooks_dir}")
-
-    # Round 2, the review's finding 2: every pass ends before the run's deadline (--run-limit less
-    # the reserve for the state write), and a slow-root pass starts only with its whole budget.
-    def timed_run(self, costs: dict[str, float], now: float = 1_000_000.0, **overrides) -> tuple[list, list[str]]:
-        """A run whose clock moves by COSTS (seconds) on `git fetch`, on `git merge` (which then
-        refuses, as when costs has "merge"), and on the tools step; returns ([(kind, budget) of each
-        hook sweep pass], the reports)."""
-        clock = [5000.0]
-        passes: list = []
-        git, sweep, tools = FOLLOW.git, FOLLOW.sweep_hooks, FOLLOW.install_tools
-
-        def timed_git(repo, *args, **kwargs):
-            if args[:1] == ("fetch",):
-                clock[0] += costs.get("fetch", 0.0)
-            if args[:1] == ("merge",) and "merge" in costs:
-                clock[0] += costs["merge"]
-                return subprocess.CompletedProcess(args, 1, "", "injected merge refusal")
-            return git(repo, *args, **kwargs)
-
-        def timed_tools(repo, options):
-            clock[0] += costs.get("tools", 0.0)
-            return tools(repo, options)
-
-        def recorded_sweep(options, kind, *budget):
-            passes.append((kind, budget[0] if budget else options.slow_sweep_timeout if kind == "slow" else options.sweep_timeout))
-            return sweep(options, kind, *budget)
-
-        values = {"sweep_timeout": 420.0, "slow_sweep_timeout": 1000.0, **overrides}
-        with unittest.mock.patch.object(FOLLOW, "monotonic", lambda: clock[0], create=True), \
-                unittest.mock.patch.object(FOLLOW, "git", timed_git), \
-                unittest.mock.patch.object(FOLLOW, "install_tools", timed_tools), \
-                unittest.mock.patch.object(FOLLOW, "sweep_hooks", recorded_sweep):
-            messages = self.run_follow(now=now, **values)
-        return passes, messages
-
-    def test_a_slow_pass_does_not_start_after_a_slow_fetch_and_merge(self) -> None:
-        # The review's reproducer: fetch 119 s and a merge refusal 119 s, with a slow-root pass due.
-        # 1170 - 12 (reserve) - 238 = 920 s left: under 1000, so a fast-root pass of 420 s.
-        self.tools_passed()
-        self.commit_upstream("new tool", scripts__tool="v2\n")
-        passes, messages = self.timed_run({"fetch": 119.0, "merge": 119.0})
-        self.assertEqual(passes, [("fast", 420.0)])
-        self.assertEqual(self.sweeps(), [f"sweep /fast here={self.hooks_dir}"])
-        self.assertNotIn("slow_sweep_at", self.state_data())
-        self.assertIn("merge", self.state_data()["incidents"])
-        self.assertEqual(len(messages), 1)
-        # The next run has its time: the overdue slow-root pass gets its whole 1000 s, not a cut
-        # one (the fast-forward's tools step is left to the run after it).
-        passes, _ = self.timed_run({}, now=1_000_600.0)
-        self.assertEqual(passes, [("slow", 1000.0)])
-        self.assertEqual((self.repo / "scripts" / "tool").read_text(), "v2\n")
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_600.0)
-
-    def test_a_fast_pass_is_cut_to_the_time_left(self) -> None:
-        # 1170 - 12 (reserve) - 748 = 410 s left, under the fast pass's 420.
-        self.stamp(1_000_000.0 - 3600)
-        passes, _ = self.timed_run({"fetch": 748.0})
-        self.assertEqual(passes, [("fast", 410.0)])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0 - 3600)
-
-    def test_a_long_tools_step_cuts_the_fast_pass(self) -> None:
-        self.state.write_text(json.dumps({"slow_sweep_at": 1_000_000.0 - 60}))
-        self.commit_upstream("new tool", scripts__tool="v2\n")
-        passes, _ = self.timed_run({"tools": 800.0})
-        self.assertEqual(passes, [("fast", 358.0)])
-
-    def test_no_pass_runs_without_the_time_for_one_and_that_is_reported(self) -> None:
-        self.stamp(1_000_000.0 - 3600)
-        passes, messages = self.timed_run({"fetch": 1138.0})
-        self.assertEqual(passes, [])
-        self.assertEqual(self.sweeps(), [])
-        self.assertEqual(len(messages), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED: no hook sweep pass ran", messages[0])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0 - 3600)
-
-    # Round 2, the review's finding 3: a tools step that fails, or runs after every fast-forward, does
-    # not keep the slow roots unswept; a run never runs the tools step and a slow-root pass both.
-    def installs(self) -> int:
-        return self.fake_log.read_text().split("\n").count("install") if self.fake_log.exists() else 0
-
-    def hourly_runs(self, n: int, update: bool = False) -> list[tuple[str, bool]]:
-        """N runs an hour apart from an empty state (with an upstream commit before each when
-        UPDATE); returns [(the run's sweep line, whether its tools step ran)]."""
-        self.state.write_text("{}")
-        runs = []
-        for k in range(n):
-            if update:
-                self.commit_upstream(f"tool v{k + 2}", scripts__tool=f"v{k + 2}\n")
-            before = self.installs()
-            self.run_follow(now=1_000_000.0 + 3600 * k)
-            runs.append((self.sweeps()[-1].split(" here=")[0], self.installs() > before))
-            if update:
-                self.assertEqual((self.repo / "scripts" / "tool").read_text(), f"v{k + 2}\n")
-        return runs
-
-    def test_a_failing_tools_step_does_not_starve_the_slow_roots(self) -> None:
-        os.environ["FAKE_MISE_RC"] = "1"
-        runs = self.hourly_runs(9)
-        # Overdue at the first run (none ever) and two hours after each: the tools step waits that
-        # run out and retries on the next.
-        self.assertEqual(runs, [("sweep /fast /slow", False), ("sweep /fast", True)] * 4 + [("sweep /fast /slow", False)])
-        self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0 + 3600 * 8)
-        self.assertIn("tools", self.state_data()["incidents"])
-
-    def test_upstream_updates_every_run_do_not_starve_the_slow_roots(self) -> None:
-        runs = self.hourly_runs(6, update=True)
-        self.assertEqual(runs, [("sweep /fast /slow", False), ("sweep /fast", True)] * 3)
-        self.assertEqual(self.state_data()["tools_ok_head"], self.head())
-
-    # Round 3, the review's R2-1: a slow-root pass that never completes left slow_sweep_at overdue for
-    # ever, so every run left its tools step to the next. A run now does that at most once per
-    # --slow-sweep-interval (slow_sweep_priority_at, on disk before the pass starts).
-    def runs_with_kinds(self, n: int, step: float = 600.0, **overrides) -> list[tuple[str, bool]]:
-        """N runs STEP seconds apart from an empty state, the tools step failing every time; returns
-        [(the kind of hook sweep pass the run chose, whether its tools step ran)]."""
-        os.environ["FAKE_MISE_RC"] = "1"
-        self.state.write_text("{}")
-        sweep, runs = FOLLOW.sweep_hooks, []
-        for k in range(n):
-            kinds: list[str] = []
-
-            def recorded(options, kind, *budget, kinds=kinds):
-                kinds.append(kind)
-                return sweep(options, kind, *budget)
-
-            before = self.installs()
-            with unittest.mock.patch.object(FOLLOW, "sweep_hooks", recorded):
-                self.run_follow(now=1_000_000.0 + step * k, **overrides)
-            runs.append((kinds[0], self.installs() > before))
-        return runs
-
-    def assert_uncompleted_slow_passes_leave_tools_running(self, **overrides) -> None:
-        # Tools are tried on every run but the first and the one an interval later; the slow-root
-        # pass is tried on those two.
-        self.assertEqual(self.runs_with_kinds(7, **overrides), [("slow", False)] + [("fast", True)] * 5 + [("slow", False)])
-        data = self.state_data()
-        self.assertNotIn("slow_sweep_at", data)
-        self.assertEqual(data["slow_sweep_priority_at"], 1_000_000.0 + 3600)
-        self.assertIn("tools", data["incidents"])
-        self.assertIn("hooks", data["incidents"])
-
-    def test_a_slow_pass_broken_every_run_does_not_starve_the_tools_step(self) -> None:
-        os.environ["FAKE_SWEEP"] = "broken"
-        self.assert_uncompleted_slow_passes_leave_tools_running()
-
-    def test_a_slow_pass_killed_every_run_does_not_starve_the_tools_step(self) -> None:
-        os.environ["FAKE_SWEEP"] = "hang"
-        self.assert_uncompleted_slow_passes_leave_tools_running(sweep_timeout=1.0, slow_sweep_timeout=1.0)
-
-    def test_a_slow_pass_without_its_summary_every_run_does_not_starve_the_tools_step(self) -> None:
-        os.environ["FAKE_SWEEP"] = "nosummary"
-        self.assert_uncompleted_slow_passes_leave_tools_running()
-
-    def test_a_missing_sweep_every_run_does_not_starve_the_tools_step(self) -> None:
-        (self.hooks_dir / "sweep-hooks.sh").unlink()
-        self.assert_uncompleted_slow_passes_leave_tools_running()
-
-    def test_a_run_killed_during_its_slow_pass_still_lets_the_next_run_run_tools(self) -> None:
-        # The whole run dies inside the slow-root pass (as when systemd kills the unit): the time it
-        # left its tools for that pass is already on disk, so the next run runs them.
-        self.state.write_text("{}")
-        seen: list[dict] = []
-
-        class Killed(BaseException):
-            pass
-
-        def killed(options, kind, *budget):
-            seen.append(json.loads(self.state.read_text()))
-            raise Killed
-
-        try:
-            with unittest.mock.patch.object(FOLLOW, "sweep_hooks", killed):
-                self.run_follow()
-        except Killed:
-            pass
-        gc.collect()  # the dead run's lock file closes, as when its process exits
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(seen[0].get("slow_sweep_priority_at"), 1_000_000.0)
-        self.assertNotIn("slow_sweep_at", seen[0])
-        self.assertEqual(self.installs(), 0)
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(self.installs(), 1)
-        self.assertEqual(self.sweeps(), [f"sweep /fast here={self.hooks_dir}"])
-        self.assertNotIn("slow_sweep_at", self.state_data())
-
-    # Round 3, the review's R2-2: math.isfinite(10**400) raises OverflowError; a JSON integer past a
-    # float's range is no time, for either record, and the run goes on.
-    def test_huge_json_integers_are_no_time_for_either_record(self) -> None:
-        for value in (10**400, -(10**400)):
-            with self.subTest(sign="+" if value > 0 else "-"):
-                self.assertIsNone(FOLLOW.epoch_age(value, 1_000_000.0))
-                data = {"slow_sweep_at": value, "slow_sweep_priority_at": value}
-                self.assertTrue(FOLLOW.slow_sweep_due(self.options(), data, 1_000_000.0))
-                self.assertTrue(FOLLOW.slow_sweep_overdue(self.options(), data, 1_000_000.0))
-                self.assertTrue(FOLLOW.slow_sweep_takes_priority(self.options(), data, 1_000_000.0))
-
-    def test_a_huge_json_integer_slow_sweep_time_makes_the_run_sweep_both(self) -> None:
-        for value in (10**400, -(10**400)):
-            with self.subTest(sign="+" if value > 0 else "-"):
-                Path(f"{self.fake_log}.sweep").unlink(missing_ok=True)
-                self.tools_passed(slow_sweep_at=value)
-                self.assertIn(str(value), self.state.read_text())
-                self.assertEqual(self.run_follow(), [])
-                self.assertEqual(self.sweeps(), [f"sweep /fast /slow here={self.hooks_dir}"])
-                self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0)
-
-    def test_a_huge_json_integer_priority_time_lets_the_slow_pass_take_the_tools_run(self) -> None:
-        for value in (10**400, -(10**400)):
-            with self.subTest(sign="+" if value > 0 else "-"):
-                Path(f"{self.fake_log}.sweep").unlink(missing_ok=True)
-                self.state.write_text(json.dumps({"slow_sweep_priority_at": value}))
-                before = self.installs()
-                self.assertEqual(self.run_follow(), [])
-                self.assertEqual(self.installs(), before)
-                self.assertEqual(self.sweeps(), [f"sweep /fast /slow here={self.hooks_dir}"])
-                self.assertEqual(self.state_data()["slow_sweep_priority_at"], 1_000_000.0)
-
-
-# A state with a slow-root timestamp and an open incident: what an interrupted write must not lose.
-STATE_PRIOR = {"slow_sweep_at": 990_000.0, "incidents": {"hooks": {"pass": "slow", "why": "open", "opened_at": 1.0}}}
+# A state with a timestamp and an open incident: what an interrupted write must not lose.
+STATE_PRIOR = {"last_run": 990_000.0, "incidents": {"tools": {"why": "open", "opened_at": 1.0}}}
 
 
 class StateFile(Harness):
@@ -1181,8 +667,8 @@ class StateFile(Harness):
         self.state.write_text(json.dumps(STATE_PRIOR))
         state = FOLLOW.State(self.state)
         self.assertTrue(state.locked)
-        state.data["slow_sweep_at"] = 1_000_000.0
-        state.data["incidents"].pop("hooks")
+        state.data["last_run"] = 1_000_000.0
+        state.data["incidents"].pop("tools")
 
         def half_dump(data, handle, **kwargs):
             handle.write("{")
@@ -1217,10 +703,10 @@ class StateFile(Harness):
         inode = self.state.stat().st_ino
         state = FOLLOW.State(self.state)
         try:
-            state.data["slow_sweep_at"] = 1_000_000.0
+            state.data["last_run"] = 1_000_000.0
             state.commit()
             self.assertNotEqual(self.state.stat().st_ino, inode, "the state file was rewritten in place")
-            self.assertEqual(self.state_data()["slow_sweep_at"], 1_000_000.0)
+            self.assertEqual(self.state_data()["last_run"], 1_000_000.0)
             self.assertEqual(self.state_data()["incidents"], STATE_PRIOR["incidents"])
             self.assertTrue(self.state.with_name(self.state.name + ".lock").is_file())
             other = FOLLOW.State(self.state)
@@ -1233,7 +719,7 @@ class StateFile(Harness):
         third = FOLLOW.State(self.state)
         try:
             self.assertTrue(third.locked)
-            self.assertEqual(third.data["slow_sweep_at"], 1_000_000.0)
+            self.assertEqual(third.data["last_run"], 1_000_000.0)
         finally:
             third.close()
 
@@ -1252,8 +738,8 @@ class DefaultStateFile(Harness):
 
     def main_on_the_default(self, *argv: str, now: float, default: Path | None = None) -> None:
         """One run of main() at NOW, started with ARGV and no --state, with DEFAULT_STATE at
-        DEFAULT (this case's scratch path when none) and no hook sweep."""
-        args = ["dotfiles-follow", "--hooks-dir", str(self.hooks_dir), "--no-hook-sweep", *argv]
+        DEFAULT (this case's scratch path when none)."""
+        args = ["dotfiles-follow", *argv]
         with (
             unittest.mock.patch.object(sys, "argv", args),
             unittest.mock.patch.object(FOLLOW, "DEFAULT_STATE", default or self.default),
@@ -1358,8 +844,7 @@ class DefaultStateFile(Harness):
                 with unittest.mock.patch.object(FOLLOW, "DEFAULT_STATE", self.default):
                     self.assertEqual(FOLLOW.default_state(clone), own)
                 run = subprocess.run(
-                    [sys.executable, "-c", driver, str(self.default), "--repo", str(clone),
-                     "--hooks-dir", str(self.hooks_dir), "--no-hook-sweep"],
+                    [sys.executable, "-c", driver, str(self.default), "--repo", str(clone)],
                     cwd=DOTFILES, capture_output=True, timeout=300,
                     env={**os.environ, "PYTHONPATH": str(DOTFILES), "PYTHONIOENCODING": "utf-8:strict"},
                 )
@@ -1698,7 +1183,7 @@ class KnivesRegistry(RegistryCopy, Harness):
     def test_the_first_run_of_this_code_at_head_renders_once_and_skips_the_tools_step(self) -> None:
         # The timer run that pulled this change was the old dotfiles-follow: the checkout is at
         # HEAD, its tools passed there, and the copy holds what install.sh wrote, with no record.
-        self.tools_passed(slow_sweep_at=999_000.0)
+        self.tools_passed()
         self.copy.parent.mkdir(parents=True)
         self.copy.write_text("# what install.sh wrote from an older knives/repos.toml\n")
         self.assertFalse(self.render_record.exists())
@@ -1790,13 +1275,12 @@ class KnivesRegistry(RegistryCopy, Harness):
         )
 
     def test_the_footer_names_the_write_in_a_run_that_does_not_move(self) -> None:
-        # The first run of this code renders, and its hook sweep fails in the same run.
-        self.tools_passed(slow_sweep_at=999_000.0)
-        os.environ["FAKE_SWEEP"] = "failed"
+        # The first run of this code renders, and its tools step fails in the same run.
+        os.environ["FAKE_MISE_RC"] = "1"
         messages = self.run_follow()
         self.assert_copy_renders(REGISTRY_V1)
         self.assertEqual(len(messages), 1)
-        self.assertIn("PRE-PUSH HOOK NOT INSTALLED", messages[0])
+        self.assertIn("TOOLS NOT INSTALLED", messages[0])
         self.assertIn(
             "It changed nothing in the checkout and wrote ~/.config/knives/repos.toml from knives/repos.toml:",
             messages[0],
@@ -1809,8 +1293,8 @@ class KnivesRegistry(RegistryCopy, Harness):
 
     def logged_main(self, *argv: str) -> list[str]:
         """The log lines of one run of main(), started with ARGV as the unit starts it, but on this
-        case's state and with no hook sweep."""
-        args = ["dotfiles-follow", "--state", str(self.state), "--hooks-dir", str(self.hooks_dir), "--no-hook-sweep", *argv]
+        case's state."""
+        args = ["dotfiles-follow", "--state", str(self.state), *argv]
         with unittest.mock.patch.object(sys, "argv", args), unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
             self.assertEqual(FOLLOW.main(), 0)
         return [call.args[0] for call in logged.call_args_list]
@@ -1978,21 +1462,17 @@ class OneRule(RegistryCopy, Harness):
     """The one rule for a run of a checkout other than ~/.dotfiles (dotfiles-follow's docstring), as
     one table. Its rows are ~/.dotfiles and another checkout, each on its own state file and on
     DEFAULT_STATE named by --state (through `..`, since the rule compares resolved paths). Each
-    cell is what the row's runs of main() did, with the hook sweep on:
+    cell is what the row's runs of main() did:
       A: whether a run wrote the knives registry copy, linked the omp rules or called shims/omp;
       B: which of UNCOMMITTED CHANGES (a git-mode kind) and TOOLS NOT INSTALLED its reports opened
          and cleared, which it logged as not recorded, whether the state file it uses recorded its
          tools_ok_head and last_run, whether that file kept its bytes through every run of the row's
          checkout, which of ~/.dotfiles's conditions, open through those runs, its own next pass
          cleared, and how many of two runs at one HEAD ran the tools step after the checkout's own
-         pass and then after ~/.dotfiles's pass there;
-      C: the kind of hook sweep pass of the first run, on a fresh state file, and whether that run's
-         tools step ran, and how many slow-root passes the row's checkout made.
+         pass and then after ~/.dotfiles's pass there.
     The other checkout is a clone at ~/.dotfiles' HEAD, so ~/.dotfiles's pass is a pass at its HEAD.
     Each row has a DEFAULT_STATE of its own and starts with the plugin below its lock entry."""
 
-    slow_sweep_interval = 3600.0
-    sweeps = PrePushHooks.sweeps
     maxDiff = None  # a failure names each cell that differs
 
     HOME = {
@@ -2007,16 +1487,12 @@ class OneRule(RegistryCopy, Harness):
         "B: state file kept its bytes": False,
         "B: ~/.dotfiles's open conditions its next pass cleared": [],
         "B: tools-step runs after its own pass, then after ~/.dotfiles's": (0, 0),
-        "C: first run on a fresh state file": ("slow", "tools deferred"),
-        "C: slow-root passes": 1,
     }
     OTHER = {
         **HOME,
         "A: registry copy written": False,
         "A: omp rules linked": False,
         "A: shims/omp called": False,
-        "C: first run on a fresh state file": ("fast", "tools ran"),
-        "C: slow-root passes": 0,
     }
     TABLE = (
         ("~/.dotfiles", "its own state file", HOME),
@@ -2057,9 +1533,9 @@ class OneRule(RegistryCopy, Harness):
         return self.fake_log.read_text().splitlines() if self.fake_log.exists() else []
 
     def main_run(self, repo: Path, state: Path | None, now: float) -> tuple[list[str], list[str]]:
-        """One run of main() for REPO at NOW with the hook sweep on, by --state STATE (no --state
-        when None): (its reports, its log lines)."""
-        argv = ["dotfiles-follow", "--repo", str(repo), "--hooks-dir", str(self.hooks_dir)]
+        """One run of main() for REPO at NOW, by --state STATE (no --state when None): (its
+        reports, its log lines)."""
+        argv = ["dotfiles-follow", "--repo", str(repo)]
         if state is not None:
             argv += ["--state", str(state)]
         reports: list[str] = []
@@ -2085,7 +1561,7 @@ class OneRule(RegistryCopy, Harness):
         repo = self.repo if checkout == "~/.dotfiles" else self.other
         named = home_file.parent / ".." / home_file.parent.name / home_file.name if state_file.endswith("--state") else None
         clock = iter(1_000_000.0 + 100_000 * k + 300 * step for step in range(100))
-        opened, cleared, not_recorded, kinds, installs, kept = set(), set(), set(), [], [], []
+        opened, cleared, not_recorded, installs, kept = set(), set(), set(), [], []
         cells = {"A: registry copy written": False, "A: omp rules linked": False, "A: shims/omp called": False}
         for checkout_path in (self.repo, self.other):
             (checkout_path / "omp/plugins/installed_plugins.json").write_text(MATRIX_INSTALLED)
@@ -2103,13 +1579,12 @@ class OneRule(RegistryCopy, Harness):
             # No copy before the run, so any render writes one.
             self.copy.unlink(missing_ok=True)
             self.render_record.unlink(missing_ok=True)
-            logged, swept = len(self.fake_lines()), len(self.sweeps())
+            logged = len(self.fake_lines())
             before = used.read_bytes() if used.exists() else None
             now = next(clock)
             reports, lines = self.main_run(repo, named, now)
             kept.append((before is not None, before == (used.read_bytes() if used.exists() else None)))
             new = self.fake_lines()[logged:]
-            kinds.extend("slow" if " /slow " in line else "fast" for line in self.sweeps()[swept:])
             installs.append(new.count("install"))
             cells["A: registry copy written"] |= self.copy.exists()
             cells["A: omp rules linked"] |= f"link {repo}" in new
@@ -2138,13 +1613,11 @@ class OneRule(RegistryCopy, Harness):
             # A failing tools step on a fresh state file, then a dirty checkout, then a failing tools
             # step again: what opens, and what clears.
             checkout_run(mise="1")
-            first = (kinds[0], "tools ran" if installs[0] else "tools deferred")
             checkout_run(dirty=True)
             checkout_run(mise="1")
             if repo != self.repo and named:
-                # ~/.dotfiles opens both conditions on its file: its first run on the fresh file
-                # makes the slow-root pass, the next fails its tools step, the next is dirty.
-                home_run()
+                # ~/.dotfiles opens both conditions on its file: its first run fails its tools step,
+                # the next is dirty.
                 home_run(mise="1")
                 home_run(dirty=True)
                 self.assertEqual(sorted(recorded(home_file)["incidents"]), ["dirty", "tools"])
@@ -2153,12 +1626,9 @@ class OneRule(RegistryCopy, Harness):
             data = recorded(used)
             checkout_run()
             checkout_run()
-            # ~/.dotfiles passes at that HEAD on its file (its first run on a fresh file defers its
-            # tools step), then two more runs of the row's checkout.
+            # ~/.dotfiles passes at that HEAD on its file, then two more runs of the row's checkout.
             home_cleared = set()
-            for _ in range(2):
-                if recorded(home_file).get("tools_ok_head") == self.head():
-                    break
+            if recorded(home_file).get("tools_ok_head") != self.head():
                 for report in home_run():
                     home_cleared |= {kind for kind in ("dirty", "tools") if f"{FOLLOW.HEADLINE[kind]} cleared" in report}
             self.assertEqual(recorded(home_file).get("tools_ok_head"), self.head())
@@ -2175,15 +1645,12 @@ class OneRule(RegistryCopy, Harness):
             "B: state file kept its bytes": all(same for _, same in kept) and any(existed for existed, _ in kept),
             "B: ~/.dotfiles's open conditions its next pass cleared": sorted(home_cleared),
             "B: tools-step runs after its own pass, then after ~/.dotfiles's": (sum(installs[4:6]), sum(installs[6:8])),
-            "C: first run on a fresh state file": first,
-            "C: slow-root passes": kinds.count("slow"),
         }
 
     def test_the_one_rule(self) -> None:
-        # Review 20's two measured cases are cells here. On its own default state file another
+        # Review 20's first measured case is a cell here. On its own default state file another
         # checkout's failing tools run opened TOOLS NOT INSTALLED and no run cleared it (B: cleared,
-        # tools_ok_head recorded). Its first run on a fresh state file left its tools step for a
-        # slow-root pass (C: first run). ~/.dotfiles's rows are the controls of every cell.
+        # tools_ok_head recorded). ~/.dotfiles's rows are the controls of every cell.
         for k, (checkout, state_file, want) in enumerate(self.TABLE):
             with self.subTest(checkout=checkout, state_file=state_file):
                 got = self.row(k, checkout, state_file)
@@ -2238,10 +1705,10 @@ class SendsNothing(Harness):
 
     # Each command line a unit runs, with the routes the removed alert code took from it: the
     # dev box's unit with a BOX_HEALTH_OWNER drop-in, and oryx's drop-in as its user manager loaded
-    # it before this change (which still passes --box-health-role until oryx reloads it).
+    # it, which passes --no-hook-sweep until oryx reloads it.
     UNITS = (
         ("devbox/dotfiles-follow.service", [], {"BOX_HEALTH_OWNER": "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"}),
-        ("oryx's loaded drop-in", ["--no-hook-sweep", "--box-health-role", "legion-home-controller"], {}),
+        ("oryx's loaded drop-in", ["--no-hook-sweep"], {}),
     )
 
     def test_a_refusal_reaches_no_envoy_listener(self) -> None:
@@ -2283,8 +1750,7 @@ class SendsNothing(Harness):
                     **routes,
                 }
                 run = subprocess.run(
-                    [sys.executable, "-c", driver, "--repo", str(self.repo), "--state", str(state),
-                     "--hooks-dir", str(self.hooks_dir), *argv],
+                    [sys.executable, "-c", driver, "--repo", str(self.repo), "--state", str(state), *argv],
                     cwd=DOTFILES, env=env, capture_output=True, text=True, timeout=300,
                 )
                 output = run.stdout + run.stderr
