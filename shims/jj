@@ -406,6 +406,8 @@ if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     exit 0
 fi
 # Expand aliases for every caller, so the push gate, the re-author and the workspace-add lock read the argv jj executes.
+# Only jj's own commands, which no alias can replace, skip the lookup. jj's default aliases (b, ci, desc, st) are config
+# that a user's alias replaces, so they are looked up like any other name, and `ci` resolves to `commit`.
 # Agents retain the eight-level cap; people get 64 levels and leave a cycle to
 # jj, which reports its recursive-alias error without running the command.
 resolve_aliases() {
@@ -416,7 +418,7 @@ resolve_aliases() {
     for ((depth = 0; depth <= cap; depth++)); do
         name="${_pargs[_pi]:-}"
         case "$name" in
-            "" | -h | --help | -V | --version | abandon | absorb | backout | bisect | bookmark | b | commit | ci | config | describe | desc | diff | diffedit | duplicate | edit | evolog | file | fix | gerrit | git | help | interdiff | log | metaedit | new | next | op | operation | parallelize | prev | rebase | redo | resolve | restore | revert | root | show | sign | simplify-parents | sparse | split | squash | status | st | tag | undo | unsign | util | version | workspace) return 0 ;;
+            "" | -h | --help | -V | --version | abandon | absorb | bisect | bookmark | commit | config | describe | diff | diffedit | duplicate | edit | evolog | file | fix | gerrit | git | help | interdiff | log | metaedit | new | next | op | operation | parallelize | prev | rebase | redo | resolve | restore | revert | root | show | sign | simplify-parents | sparse | split | squash | status | tag | undo | unsign | util | version | workspace) return 0 ;;
         esac
         if ((depth >= cap)); then
             alias_refuse "alias expansion exceeds $cap levels"
@@ -676,10 +678,11 @@ push_gate() {
     out="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "$@" --dry-run --color=never 2>&1)" || rc=$?
     if ((rc)); then printf '%s\n' "$out" >&2; exit "$rc"; fi
     if [[ -z "$out" ]]; then
-        # --quiet hides the plan. First run above retains every argument; a
-        # second dry-run changes only that rendering flag, never push selection.
+        # --quiet, or ui.quiet in any config jj reads, hides the plan. First run above retains every argument; a
+        # second dry-run changes only that rendering, never push selection: it drops --quiet, which wins over
+        # every config, and sets ui.quiet=false after every config the caller gave.
         for a in "$@"; do [[ "$a" == --quiet ]] || display+=("$a"); done
-        out="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${display[@]}" --dry-run --color=never 2>&1)" || rc=$?
+        out="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${display[@]}" --dry-run --color=never --config ui.quiet=false 2>&1)" || rc=$?
         if ((rc)); then printf '%s\n' "$out" >&2; exit "$rc"; fi
     fi
     while IFS= read -r line; do
@@ -743,12 +746,12 @@ _jj_no_edit=0
 # before jj runs (below).
 _jj_opens_editor=0
 
-# jj_parse_command: reads commit, ci, describe, desc and new for the re-author below: the caller's global options, the
+# jj_parse_command: reads commit, describe and new for the re-author below: the caller's global options, the
 # revisions named, --no-edit, and whether jj opens an editor (no -m and, for describe, no --stdin, or --editor) or a
 # diff editor (commit -i or --tool). An option it cannot read leaves the command to jj, with no re-author.
 jj_parse_command() {
     local index=0 token after_options=0 message=0 stdin=0 editor=0 interactive=0
-    case "${_pargs[_pi]:-}" in commit | ci | describe | desc | new) _jj_command="${_pargs[_pi]}" ;; *) return 0 ;; esac
+    case "${_pargs[_pi]:-}" in commit | describe | new) _jj_command="${_pargs[_pi]}" ;; *) return 0 ;; esac
     while ((index < ${#_pargs[@]})); do
         token="${_pargs[index]}"
         if ((index == _pi)); then
@@ -756,7 +759,7 @@ jj_parse_command() {
             continue
         fi
         if ((after_options)); then
-            case "$_jj_command" in describe | desc | new) _jj_revisions+=("$token") ;; esac
+            case "$_jj_command" in describe | new) _jj_revisions+=("$token") ;; esac
             ((index += 1))
             continue
         fi
@@ -790,7 +793,7 @@ jj_parse_command() {
             -m?* | --message=*) message=1; ((index += 1)); continue ;;
         esac
         case "$_jj_command" in
-            commit | ci)
+            commit)
                 case "$token" in
                     -i | --interactive | --tool=*) interactive=1 ;;
                     --tool)
@@ -803,7 +806,7 @@ jj_parse_command() {
                     -*) _jj_command=""; return 0 ;;
                 esac
                 ;;
-            describe | desc)
+            describe)
                 case "$token" in
                     -r | --revision)
                         if ((index + 1 >= ${#_pargs[@]})); then _jj_command=""; return 0; fi
@@ -838,8 +841,8 @@ jj_parse_command() {
         ((index += 1))
     done
     case "$_jj_command" in
-        commit | ci) if ((!message || editor || interactive)); then _jj_opens_editor=1; fi ;;
-        describe | desc) if ((!message && !stdin || editor)); then _jj_opens_editor=1; fi ;;
+        commit) if ((!message || editor || interactive)); then _jj_opens_editor=1; fi ;;
+        describe) if ((!message && !stdin || editor)); then _jj_opens_editor=1; fi ;;
     esac
     return 0
 }
@@ -922,7 +925,7 @@ _pargs=("$@")
 command_index
 if [[ ":${JJ_CONFIG:-}:" == *"/omp-attribution-"* ]]; then
     case "${_pargs[_pi]:-}" in
-        "" | log | st | status | show | diff | evolog | interdiff | op | help | config | version | root | file | bookmark | b | tag | workspace | sparse | util | git) ;;
+        "" | log | status | show | diff | evolog | interdiff | op | help | config | version | root | file | bookmark | tag | workspace | sparse | util | git) ;;
         *)
             trailer_on "$@" || _pre=(--config 'templates.commit_trailers=""' --config 'revset-aliases."immutable_heads()"="builtin_immutable_heads()"')
             ;;

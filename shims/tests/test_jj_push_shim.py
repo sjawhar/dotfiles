@@ -5,10 +5,10 @@ leaves the machine.
 
 In an agent session the shim refuses `jj git push --deleted`, also through an alias, and runs the push jj plans only
 after every remote's plan passed the branch-name check (scripts/person-branch-guard, test_person_branch_guard.py). For
-everyone it resolves an alias as jj does, from the invocation context, before -R: up to 8 levels for an agent and 64
-for a person, whose cycle gets jj's own error. A push alias it cannot read or resolve is refused before anything runs.
-Every other command runs as jj runs it. Each push runs with jj's git set to /usr/bin/git, past shims/git, so a refusal
-here is shims/jj's alone.
+everyone it resolves an alias as jj does, from the invocation context, before -R, an alias that replaces one of jj's
+default aliases included: up to 8 levels for an agent and 64 for a person, whose cycle gets jj's own error. A push
+alias it cannot read or resolve is refused before anything runs. Every other command runs as jj runs it. Each push
+runs with jj's git set to /usr/bin/git, past shims/git, so a refusal here is shims/jj's alone.
 """
 from __future__ import annotations
 
@@ -142,6 +142,26 @@ class JjPushShimTest(BoundedTestCase):
         commit = self.commit("a", "clean", "clean", "clean")
         self.assert_pushed(self.push("--quiet", "-b", "clean"), commit)
 
+    def test_a_clean_push_with_ui_quiet_set_passes(self):
+        # ui.quiet hides jj's plan as --quiet does, wherever jj reads it from; the push itself stays quiet.
+        quiet = self.root / "quiet.toml"
+        quiet.write_text("[ui]\nquiet = true\n", encoding="utf-8")
+        forms = {
+            "--config ui.quiet=true": ("--config", "ui.quiet=true"),
+            "--config=ui.quiet=true": ("--config=ui.quiet=true",),
+            "--config-file": ("--config-file", str(quiet)),
+            "the repository's config": (),
+        }
+        for n, (form, options) in enumerate(forms.items()):
+            with self.subTest(form=form):
+                commit = self.commit(f"q{n}", "clean", "clean", f"quiet-{n}")
+                if not options:
+                    self.ok("config", "set", "--repo", "ui.quiet", "true")
+                self.push_config = ("--config", 'git.executable-path="/usr/bin/git"', *options)
+                result = self.push("-b", f"quiet-{n}")
+                self.assert_pushed(result, commit)
+                self.assertEqual((result.stdout, result.stderr), ("", ""))
+
     def test_repository_equals_option_preserves_clean_push(self):
         commit = self.commit("a", "clean", "clean", "clean")
         self.assert_pushed(self.push(f"-R={self.repo}", "-b", "clean", cwd=self.root), commit)
@@ -179,6 +199,23 @@ class JjPushShimTest(BoundedTestCase):
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertIn("is refused in an agent session", result.stderr)
         self.assertEqual(self.received(commit), [])
+
+    def test_an_alias_named_like_one_of_jjs_default_aliases_cannot_bypass_deleted_refusal(self):
+        # jj lets a user's alias replace its default aliases (b, ci, desc, st) and take backout, a command jj no longer
+        # has, so each of those names can be a push.
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.assert_pushed(self.push("-b", "clean"), commit)
+        self.ok("bookmark", "delete", "clean")
+        plain = self.push("--deleted")
+        self.assertEqual(plain.returncode, 1, plain.stderr)
+        self.assertIn("is refused in an agent session", plain.stderr)
+        for name in ("b", "ci", "desc", "st", "backout"):
+            with self.subTest(alias=name):
+                self.ok("config", "set", "--repo", f"aliases.{name}", '["git", "push", "--deleted"]')
+                self.push_command = (name,)
+                result = self.push()
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (plain.returncode, plain.stdout, plain.stderr))
+                self.assertEqual(self.tip(self.origin, "clean"), commit)
 
     def test_a_person_is_not_refused_deleted(self):
         # The --deleted refusal stays agent-only: a person's `jj git push --deleted` with nothing to delete runs.
@@ -300,6 +337,17 @@ class JjPushShimTest(BoundedTestCase):
         direct = self.direct("l")
         through = self.jj("l")
         self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+
+    def test_jjs_default_aliases_still_run(self):
+        # st and ci are jj's default aliases of status and commit, which the shim resolves as jj does.
+        (self.repo / "a").write_text("a\n", encoding="utf-8")
+        through = self.jj("st")
+        direct = self.direct("st")
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        self.assertIn("A a\n", through.stdout)
+        self.ok("ci", "-m", "x")
+        self.assertEqual(self.ok("log", "--no-graph", "-r", "@-", "-T", "description"), "x\n")
+        self.assertEqual(self.ok("diff", "-r", "@-", "--name-only"), "a\n")
 
     def test_push_help_is_unchanged_outside_repository(self):
         direct = self.direct("git", "push", "--help", cwd=self.root)

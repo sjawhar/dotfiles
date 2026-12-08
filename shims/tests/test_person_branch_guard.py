@@ -447,11 +447,14 @@ class PersonBranchGuardTest(unittest.TestCase):
                 self.assert_refused_by_jj_shim(self.jj_past_shims_git(cwd, *argv), "stub/x")
 
     def test_jj_push_through_a_push_alias_is_refused(self):
+        # `ci` replaces jj's default alias of that name, as jj lets a user's alias do.
         w = self.jj_repo()
         self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
-        for name, value in (("pub", '["git", "push"]'), ("send", '["pub"]'), ("nc", '["--color", "never", "git", "push"]')):
+        aliases = (("pub", '["git", "push"]'), ("send", '["pub"]'), ("nc", '["--color", "never", "git", "push"]'),
+                   ("ci", '["git", "push"]'))
+        for name, value in aliases:
             self.fixture(w, "jj", "config", "set", "--repo", f"aliases.{name}", value)
-        for alias in ("pub", "send", "nc"):
+        for alias, _ in aliases:
             with self.subTest(alias=alias):
                 self.assert_refused_by_jj_shim(self.jj_past_shims_git(w, alias, "-b", "stub/x"), "stub/x")
 
