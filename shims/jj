@@ -278,6 +278,22 @@ config_list() {
     ((rc == 0)) || exit "$rc"
     alias_refuse "$2"
 }
+# alias_key NAME: sets the caller's key to the config name of the alias NAME, as `jj config list` takes it. NAME is
+# quoted as one TOML key, its quote and backslash escaped and each control character written as \uXXXX, since jj takes
+# any word as an alias name: a dot, a space or a quote in it is part of the name.
+alias_key() {
+    local char i
+    key='aliases."'
+    for ((i = 0; i < ${#1}; i++)); do
+        char="${1:i:1}"
+        case "$char" in
+            [\"\\]) key+="\\$char" ;;
+            [[:cntrl:]]) printf -v char '\\u%04X' "'$char"; key+="$char" ;;
+            *) key+="$char" ;;
+        esac
+    done
+    key+='"'
+}
 _pargs=("$@")
 # jj 0.46 global options from `jj --help`. Each value is its syntax and
 # canonical name. jj_global_at() is the only reader for this grammar.
@@ -478,11 +494,37 @@ for value in result:
 # Agents retain the eight-level cap; people get 64 levels and leave a cycle to
 # jj, which reports its recursive-alias error without running the command.
 resolve_aliases() {
-    local name config="" loaded=0 plain=1 depth cap line word
+    local name config="" loaded=0 plain=1 whole=1 depth cap line word key
     # One alias of jj's listing on one line: a bare name and a list of strings with no quote, backslash or control
     # character in them. A table alias's line (aliases.NAME.definition = […]) is not one, so its listing goes to the
     # decoder.
     local entry='^aliases\.[A-Za-z0-9_-]+ = \[("[^"\\[:cntrl:]]*"(, "[^"\\[:cntrl:]]*")*)?\]$'
+    # Decode TOML without shell evaluation; NUL delimiters preserve every alias argument, including whitespace and
+    # newlines. Empty or error output from the decoder is a refusal for everyone (alias_refuse), never an unguarded
+    # fallback.
+    # jj takes an alias as a list or as a table whose `definition` is that list (listed as
+    # aliases.NAME.definition); jj ignores the table's `doc` and any key it does not know, and a table whose
+    # `enabled` is false is no alias to jj, so the decoder reads none from it, as from a table with no list. A listing
+    # that is no TOML to Python's tomllib is `undecodable`.
+    local decode='
+import sys, tomllib
+try:
+    value = tomllib.loads(sys.stdin.read()).get("aliases", {}).get(sys.argv[1])
+    if isinstance(value, dict) and value.get("enabled", True) is True:
+        value = value.get("definition", {})
+    if value is None:
+        result = ["missing"]
+    elif isinstance(value, list) and value and all(isinstance(v, str) and "\0" not in v for v in value):
+        result = ["found", *value]
+    else:
+        result = ["error"]
+except tomllib.TOMLDecodeError:
+    result = ["undecodable"]
+except Exception:
+    result = ["error"]
+for value in result:
+    sys.stdout.buffer.write(value.encode() + b"\0")
+'
     local -a alias=()
     local -A seen=() names=()
     if ((is_agent)); then cap=8; else cap=64; fi
@@ -521,29 +563,19 @@ resolve_aliases() {
             command_index
             continue
         fi
-        # Decode TOML without shell evaluation; NUL delimiters preserve every alias argument, including whitespace and
-        # newlines. Empty or error output from the decoder is a refusal for everyone (alias_refuse), never an unguarded
-        # fallback.
-        # jj takes an alias as a list or as a table whose `definition` is that list (listed as
-        # aliases.NAME.definition); jj ignores the table's `doc` and any key it does not know, and a table whose
-        # `enabled` is false is no alias to jj, so the decoder reads none from it, as from a table with no list.
-        mapfile -d '' -t alias < <("$_py" -I -c '
-import sys, tomllib
-try:
-    value = tomllib.loads(sys.stdin.read()).get("aliases", {}).get(sys.argv[1])
-    if isinstance(value, dict) and value.get("enabled", True) is True:
-        value = value.get("definition", {})
-    if value is None:
-        result = ["missing"]
-    elif isinstance(value, list) and value and all(isinstance(v, str) and "\0" not in v for v in value):
-        result = ["found", *value]
-    else:
-        result = ["error"]
-except Exception:
-    result = ["error"]
-for value in result:
-    sys.stdout.buffer.write(value.encode() + b"\0")
-' "$name" <<< "$config")
+        # jj 0.46 reads TOML 1.1 and tomllib reads 1.0, so one alias written with 1.1's \xHH or \e escape makes the
+        # whole listing undecodable. From then on each name is read alone, `config list aliases."NAME"`, which prints
+        # that alias's lines only (a table's `definition` and `doc` both) and nothing for a name with no alias, so
+        # only a name's own value can get it refused.
+        if ((whole)); then
+            mapfile -d '' -t alias < <("$_py" -I -c "$decode" "$name" <<< "$config")
+            [[ "${alias[0]:-}" != undecodable ]] || whole=0
+        fi
+        if ((!whole)); then
+            alias_key "$name"
+            config_list "$key" "cannot read alias configuration for $name"
+            mapfile -d '' -t alias < <("$_py" -I -c "$decode" "$name" <<< "$config")
+        fi
         case "${alias[0]:-}" in
             missing) return 0 ;;
             found) _pargs=("${_pargs[@]:0:_pi}" "${alias[@]:1}" "${_pargs[@]:_pi+1}") ;;

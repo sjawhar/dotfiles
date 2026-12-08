@@ -327,6 +327,34 @@ class JjPushShimTest(BoundedTestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
                                  (1, "", "jj shim: cannot resolve alias x. Nothing was changed.\n"))
 
+    def test_one_alias_the_decoder_cannot_read_refuses_no_other_name(self):
+        # jj 0.46 reads TOML 1.1, whose \xHH escape Python's tomllib rejects, so with hex in the user config the shim's
+        # decoder cannot read jj's listing of every alias. Each name is then read alone: jj's default st, a list alias,
+        # a table alias, an alias whose name holds a space and a name with no alias run as jj runs them, an agent's or
+        # a person's. Only hex, whose own value the decoder cannot read, is refused.
+        with Path(self.person["JJ_CONFIG"]).open("a", encoding="utf-8") as config:
+            config.write('\n[aliases]\nhex = ["log", "-r", "@", "--no-graph", "-T", "commit_\\x69d"]\n')
+        self.ok("config", "set", "--repo", "aliases.l", '["log", "-r", "@", "--no-graph", "-T", "commit_id"]')
+        self.ok("config", "set", "--repo", "aliases.t.definition", '["log", "-r", "@", "--no-graph", "-T", "change_id"]')
+        self.ok("config", "set", "--repo", "aliases.t.doc", '"the working copy\'s change"')
+        self.ok("config", "set", "--repo", 'aliases."s t"', '["st"]')
+        direct = self.direct("hex")
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        self.assertRegex(direct.stdout, "^[0-9a-f]{40}$")
+        (self.repo / "a").write_text("a\n", encoding="utf-8")
+        for caller, env in (("agent", self.agent), ("person", self.person)):
+            self.env = dict(env)
+            for argv in (("st",), ("l",), ("t",), ("s t",), ("nope",)):
+                with self.subTest(caller=caller, argv=argv):
+                    direct = self.direct(*argv)
+                    through = self.jj(*argv)
+                    self.assertEqual((through.returncode, through.stdout, through.stderr),
+                                     (direct.returncode, direct.stdout, direct.stderr))
+            with self.subTest(caller=caller, argv=("hex",)):
+                refused = self.jj("hex")
+                self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
+                                 (1, "", "jj shim: cannot resolve alias hex. Nothing was changed.\n"))
+
     def test_an_agents_deep_push_alias_is_still_refused_at_the_cap(self):
         commit = self.commit("a", "clean", "clean", "b1")
         self.push_command = (self.alias_chain("p", 9, ["git", "push", "-b", "b1"]),)
