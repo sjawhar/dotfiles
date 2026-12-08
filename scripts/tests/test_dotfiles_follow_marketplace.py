@@ -23,6 +23,8 @@ from types import SimpleNamespace
 from scripts.tests import fake_omp
 from scripts.tests.test_dotfiles_follow import (
     FOLLOW,
+    REGISTRY_COPY,
+    REGISTRY_RECORD,
     REGISTRY_V1,
     SCRIPT,
     TOOLS_PASSED,
@@ -516,10 +518,10 @@ class MarketplacePlugins(MarketplaceFixture):
     def block_registry_render(self) -> Path:
         """Make the next render fail: ~/.config/knives holds no copy, so the render must write one,
         and the directory is read-only. Returns the directory."""
-        knives = self.home / ".config/knives"
+        knives = self.home / REGISTRY_COPY.parent
         knives.mkdir(parents=True, exist_ok=True)
-        for name in ("repos.toml", "repos.toml.source-sha256"):
-            (knives / name).unlink(missing_ok=True)
+        for path in (REGISTRY_COPY, REGISTRY_RECORD):
+            (self.home / path).unlink(missing_ok=True)
         knives.chmod(0o555)
         return knives
 

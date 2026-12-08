@@ -305,11 +305,11 @@ zero_days=0 alerted_at=0 zero_checked_at=0
 
 load_state() {
     [[ -r "$state_file" ]] || return 0
-    local kind name value entry steps=()
+    local kind name value steps=()
     # Only the steps STEPS names keep their state: a step this script no longer has would stay in
     # every failing-step alert with its old streak, and so keep the zero-reclaim alert from ever
     # going out.
-    for entry in "${STEPS[@]}"; do steps+=("${entry%%|*}"); done
+    steps=("${STEPS[@]%%|*}")
     while read -r kind name value; do
         case "$kind" in
             zero_days) zero_days="$name" ;;

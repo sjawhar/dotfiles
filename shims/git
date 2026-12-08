@@ -646,10 +646,8 @@ person_branch_gate() {
     esac
 }
 if [[ "${args[i]}" == push ]]; then
-    is_jj=0
-    from_jj && is_jj=1
     # The branch-name refusal is an agent session's alone: a person's push went to git above.
-    if ((is_jj)); then person_branch_gate jj; else person_branch_gate git; fi
+    if from_jj; then person_branch_gate jj; else person_branch_gate git; fi
     exec "$_real" "$@"
 fi
 

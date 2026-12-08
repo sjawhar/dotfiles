@@ -411,9 +411,12 @@ fi
 # Agents retain the eight-level cap; people get 64 levels and leave a cycle to
 # jj, which reports its recursive-alias error without running the command.
 resolve_aliases() {
-    local name config="" loaded=0 depth cap
+    local name config="" loaded=0 plain=1 depth cap line word
+    # One alias of jj's listing on one line: a bare name and a list of strings with no quote, backslash or control
+    # character in them.
+    local entry='^aliases\.[A-Za-z0-9_-]+ = \[("[^"\\[:cntrl:]]*"(, "[^"\\[:cntrl:]]*")*)?\]$'
     local -a alias=()
-    local -A seen=()
+    local -A seen=() names=()
     if [[ "$_gate" == agent ]]; then cap=8; else cap=64; fi
     for ((depth = 0; depth <= cap; depth++)); do
         name="${_pargs[_pi]:-}"
@@ -435,6 +438,25 @@ resolve_aliases() {
                 alias_refuse "cannot read alias configuration for $name"
             fi
             loaded=1
+            # jj prints each value as its config file spells it, so a value over several lines (a string, a list,
+            # a table) can hold a line that reads as another alias. A listing is plain when every line is one whole
+            # alias and no name comes twice: then each line is an alias jj has.
+            while IFS= read -r line; do
+                if [[ "$line" =~ $entry && -z "${names[${line%% = *}]:-}" ]]; then
+                    names[${line%% = *}]=1
+                else
+                    plain=0
+                    break
+                fi
+            done <<< "$config"
+        fi
+        # A default alias that a plain listing shows with jj's own value is expanded here, with no decoder start; every
+        # other alias, and every alias of a listing that is not plain, goes to the decoder.
+        case "$name" in b) word=bookmark ;; ci) word=commit ;; desc) word=describe ;; st) word=status ;; *) word="" ;; esac
+        if ((plain)) && [[ -n "$word" && $'\n'"$config"$'\n' == *$'\n'"aliases.$name = [\"$word\"]"$'\n'* ]]; then
+            _pargs=("${_pargs[@]:0:_pi}" "$word" "${_pargs[@]:_pi+1}")
+            command_index
+            continue
         fi
         # Decode TOML without shell evaluation; NUL delimiters preserve every
         # alias argument, including whitespace and newlines. Empty/error output
@@ -704,7 +726,7 @@ push_gate() {
                     push_refuse "cannot resolve jj's outgoing commit. Nothing was pushed."
             fi
             if [[ "$kind" == bookmark ]]; then ref="refs/heads/$ref"; else ref="refs/tags/$ref"; fi
-            updates["$remote"]+="$ref $new $ref $old"$'\n'
+            updates["$remote"]+="$ref $new $old"$'\n'
         elif [[ -n "$remote" && "$line" == '  '* ]]; then
             push_refuse "cannot parse a jj dry-run update. Nothing was pushed."
         fi
@@ -721,7 +743,7 @@ push_gate() {
     if ((!dry)); then
         for remote in "${remotes[@]}"; do
             adds=()
-            while read -r ref new _ old; do
+            while read -r ref new old; do
                 if [[ "$old" == "$zero" && "$new" != "$zero" && "$ref" == refs/heads/?* ]]; then adds+=("$new:$ref"); fi
             done <<< "${updates[$remote]}"
             ((${#adds[@]})) || continue

@@ -229,9 +229,9 @@ class Harness(unittest.TestCase):
 
         return json.loads(self.state.read_text())
 
-    def tools_passed(self, **data) -> None:
-        """A state whose tools step already passed at HEAD, so a run skips that step, plus DATA."""
-        self.state.write_text(json.dumps({"tools_ok_head": self.head(), **data}))
+    def tools_passed(self) -> None:
+        """A state whose tools step already passed at HEAD, so a run skips that step."""
+        self.state.write_text(json.dumps({"tools_ok_head": self.head()}))
 
     def show(self, case: str, messages: list[str], before: dict, after: dict) -> None:
         print(f"\n===== {case}: {len(messages)} report(s) in the run's log", file=sys.stderr)

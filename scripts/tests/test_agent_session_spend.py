@@ -73,7 +73,6 @@ class AgentSessionSpendTest(unittest.TestCase):
             "HOME": str(self.root),
             "DOTFILES_DIR": str(dotfiles),
             "XDG_CONFIG_HOME": str(self.config),
-            "XDG_CACHE_HOME": str(self.root / "cache"),
         }
 
     def session_file(self, session: str, line: str) -> None:

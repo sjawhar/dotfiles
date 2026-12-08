@@ -115,29 +115,22 @@ class ProvisionHere(unittest.TestCase):
                 self.assertEqual(r.stdout.splitlines()[-2:], [str(self.far_home), f"a b|{self.far_home}|$x| login"])
                 self.calls()
 
-    def run_steps(self, where: dict[str, str]) -> dict[str, tuple[subprocess.CompletedProcess[str], list[str]]]:
-        return {step: (self.run_lib(where, step, log_remote=True), self.calls()) for step in ("step_secrets",)}
+    def test_on_the_box_step_secrets_copies_nothing_and_calls_no_ssh(self) -> None:
+        r = self.run_lib(ON_THE_BOX, "step_secrets", log_remote=True)
+        calls = self.calls()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c for c in calls if c.startswith("rsync ")], [])
+        self.assertFalse([c for c in calls if "sami@" in c or c.startswith("ssh ")], calls)
+        self.assertIn("remote", calls)
+        self.assertIn("the secret files are already here; nothing copied", r.stdout)
 
-    def test_on_the_box_the_steps_copy_to_local_paths_and_call_no_ssh(self) -> None:
-        runs = self.run_steps(ON_THE_BOX)
-        want: dict[str, list[str]] = {"step_secrets": []}
-        for step, (r, calls) in runs.items():
-            with self.subTest(step=step):
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual([c for c in calls if c.startswith("rsync ")], want[step])
-                self.assertFalse([c for c in calls if "sami@" in c or c.startswith("ssh ")], calls)
-                self.assertIn("remote", calls)
-        self.assertIn("the secret files are already here; nothing copied", runs["step_secrets"][0].stdout)
-
-    def test_elsewhere_the_steps_copy_to_sami_at_vm(self) -> None:
-        # The control for the test above: off the box the same steps copy over SSH to sami@sami-devbox.
-        runs = self.run_steps(ELSEWHERE["laptop"])
-        want = {"step_secrets": ["rsync sami@sami-devbox:"]}
-        for step, (r, calls) in runs.items():
-            with self.subTest(step=step):
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual([c for c in calls if c.startswith("rsync ")], want[step])
-        self.assertNotIn("already here", runs["step_secrets"][0].stdout)
+    def test_elsewhere_step_secrets_copies_to_sami_at_vm(self) -> None:
+        # The control for the test above: off the box step secrets copies over SSH to sami@sami-devbox.
+        r = self.run_lib(ELSEWHERE["laptop"], "step_secrets", log_remote=True)
+        calls = self.calls()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c for c in calls if c.startswith("rsync ")], ["rsync sami@sami-devbox:"])
+        self.assertNotIn("already here", r.stdout)
 
     def test_vm_and_host_refuse_on_the_box_and_call_nothing(self) -> None:
         for step in ("step_vm", "step_host"):

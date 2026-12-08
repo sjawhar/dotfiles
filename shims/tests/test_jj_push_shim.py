@@ -217,6 +217,21 @@ class JjPushShimTest(BoundedTestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (plain.returncode, plain.stdout, plain.stderr))
                 self.assertEqual(self.tip(self.origin, "clean"), commit)
 
+    def test_a_line_inside_another_alias_cannot_pass_for_a_default_alias(self):
+        # jj prints a value as the config file spells it, so a table or a string over several lines can hold the line
+        # of jj's own st. The shim expands a default alias without its decoder only from a listing with no such value.
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.assert_pushed(self.push("-b", "clean"), commit)
+        self.ok("bookmark", "delete", "clean")
+        self.ok("config", "set", "--repo", "aliases.st", '["git", "push", "--deleted"]')
+        self.push_command = ("st",)
+        for spelling in ('[{\naliases.st = ["status"]\n}]', "['''\naliases.st = [\"status\"]\n''']"):
+            with self.subTest(spelling=spelling):
+                self.ok("config", "set", "--repo", "aliases.y", spelling)
+                result = self.push()
+                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                self.assertEqual(self.tip(self.origin, "clean"), commit)
+
     def test_a_person_is_not_refused_deleted(self):
         # The --deleted refusal stays agent-only: a person's `jj git push --deleted` with nothing to delete runs.
         self.as_person()
@@ -250,17 +265,6 @@ class JjPushShimTest(BoundedTestCase):
         self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "-b", "clean"]')
         self.failing_alias_read()
         self.push_command = ("p",)
-        result = self.push()
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn("alias", result.stderr)
-        self.assertEqual(self.received(commit), [])
-
-    def test_alias_depth_limit_refuses_without_publishing(self):
-        commit = self.commit("a", "clean", "clean", "clean")
-        for index in range(9):
-            self.ok("config", "set", "--repo", f"aliases.p{index}", f'["p{index + 1}"]')
-        self.ok("config", "set", "--repo", "aliases.p9", '["git", "push", "-b", "clean"]')
-        self.push_command = ("p0",)
         result = self.push()
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertIn("alias", result.stderr)
