@@ -8,9 +8,11 @@ runs the push jj plans only after every remote's plan passed the branch-name che
 test_person_branch_guard.py). For everyone it resolves an alias as jj does, from the invocation context, before -R, in
 either form jj takes (a list, or a table whose `definition` is the list), an alias that replaces one of jj's default
 aliases included: up to 8 levels for an agent and 64 for a person, whose cycle gets jj's own error. With no command it
-reads ui.default-command as jj does, from the same context. A push alias or default command it cannot read or resolve
-is refused before anything runs. Every other command runs as jj runs it. Each push runs with jj's git set to
-/usr/bin/git, past shims/git, so a refusal here is shims/jj's alone.
+reads ui.default-command as jj does, from the same context, and inserts it only where jj runs it. Where jj cannot read
+its config, the caller gets jj's own error and status, and nothing runs. An alias or default command the shim's decoder
+cannot read is refused before anything runs for an agent, and goes to jj as it came for a person; an alias past the cap
+is refused for both. Every other command runs as jj runs it. Each push runs with jj's git set to /usr/bin/git, past
+shims/git, so a refusal here is shims/jj's alone.
 """
 from __future__ import annotations
 
@@ -25,10 +27,13 @@ from test_jj_lock_shim import real_jj
 SHIMS = Path(__file__).resolve().parents[1]
 # Every git call is recorded, then goes to /usr/bin/git unchanged.
 RECORD_GIT = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "@CALLS@"\nexec /usr/bin/git "$@"\n'
-# A jj whose `config list`, the read shims/jj makes of the aliases, fails; every other call goes to the real jj.
+# A jj whose `config list` fails with an error of its own (FAILED_READ, status 2), as a jj that cannot read its config
+# does; every other call goes to the real jj. shims/jj reads both the aliases and ui.default-command with `config list`,
+# so the stub fails both reads.
+FAILED_READ = "stub: config list failed"
 FAILING_ALIAS_READ = ('#!/bin/bash\nprevious=""\nfor arg in "$@"; do\n'
-                      ' if [[ "$previous" == config && "$arg" == list ]]; then exit 2; fi\n previous="$arg"\ndone\n'
-                      'exec "@REAL@" "$@"\n')
+                      ' if [[ "$previous" == config && "$arg" == list ]]; then echo "@ERROR@" >&2; exit 2; fi\n'
+                      ' previous="$arg"\ndone\nexec "@REAL@" "$@"\n')
 
 
 class JjPushShimTest(BoundedTestCase):
@@ -130,7 +135,13 @@ class JjPushShimTest(BoundedTestCase):
 
     def failing_alias_read(self) -> None:
         """shims/jj's real jj becomes FAILING_ALIAS_READ."""
-        write_executable(self.fake / "jj", FAILING_ALIAS_READ.replace("@REAL@", str(self.real_jj)))
+        write_executable(self.fake / "jj",
+                         FAILING_ALIAS_READ.replace("@ERROR@", FAILED_READ).replace("@REAL@", str(self.real_jj)))
+
+    def assert_failed_read_unpushed(self, result: subprocess.CompletedProcess[str], commit: str) -> None:
+        """RESULT is the failed read's own (FAILING_ALIAS_READ's error and status), and nothing was pushed."""
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", FAILED_READ + "\n"))
+        self.assertEqual(self.received(commit), [])
 
     def alias_chain(self, prefix: str, levels: int, target: list[str]) -> str:
         for index in range(levels):
@@ -295,15 +306,12 @@ class JjPushShimTest(BoundedTestCase):
         self.assertIn(f"error: jj shim: this push would create the branch stub/stack on {other_origin}, ", result.stderr)
         self.assertEqual(self.received(commit), [])
 
-    def test_alias_config_failure_refuses_without_publishing(self):
+    def test_a_failed_alias_read_gets_its_own_error_and_publishes_nothing(self):
         commit = self.commit("a", "clean", "clean", "clean")
         self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "-b", "clean"]')
         self.failing_alias_read()
         self.push_command = ("p",)
-        result = self.push()
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn("alias", result.stderr)
-        self.assertEqual(self.received(commit), [])
+        self.assert_failed_read_unpushed(self.push(), commit)
 
     def test_an_agents_deep_push_alias_is_still_refused_at_the_cap(self):
         commit = self.commit("a", "clean", "clean", "b1")
@@ -313,8 +321,8 @@ class JjPushShimTest(BoundedTestCase):
         self.assertIn("alias expansion exceeds 8 levels", result.stderr)
         self.assertEqual(self.received(commit), [])
 
-    # A person's alias: a push alias the shim cannot resolve is refused, with the whole message below and nothing
-    # sent; any other command runs as jj runs it, however deep its aliases, and a cycle gets jj's own error.
+    # A person's alias: a push alias past the cap is refused, with the whole message below and nothing sent; any other
+    # command runs as jj runs it, however deep its aliases, and a cycle gets jj's own error.
 
     def assert_person_refused_unpushed(self, result: subprocess.CompletedProcess[str], commit: str, why: str) -> None:
         self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", f"jj shim: {why}. Nothing was changed.\n"))
@@ -326,25 +334,57 @@ class JjPushShimTest(BoundedTestCase):
         self.push_command = (self.alias_chain("q", 66, ["git", "push", "-b", "b1"]),)
         self.assert_person_refused_unpushed(self.push(), commit, "alias expansion exceeds 64 levels")
 
-    def test_a_persons_short_push_alias_is_refused_when_the_alias_probe_fails(self):
+    def test_a_persons_short_push_alias_gets_the_failed_reads_own_error(self):
         self.as_person()
         commit = self.commit("a", "clean", "clean", "b1")
         self.ok("config", "set", "--repo", "aliases.p", '["git", "push", "-b", "b1"]')
         self.failing_alias_read()
         self.push_command = ("p",)
-        self.assert_person_refused_unpushed(self.push(), commit, "cannot read alias configuration for p")
+        self.assert_failed_read_unpushed(self.push(), commit)
 
-    def test_a_default_command_the_shim_cannot_read_is_refused(self):
-        # jj takes a string or a list of strings; the shim refuses any other value, and a read that fails.
-        self.as_person()
+    def test_a_default_command_the_shim_cannot_read(self):
+        # jj takes a string or a list of strings. Any other value is one the shim's decoder cannot read: an agent's call
+        # is refused, and a person's goes to jj as it came, which reads the value itself. A read that fails gets the
+        # read's own error and status, for both, and pushes nothing.
         commit = self.commit("a", "clean", "clean", "b1")
-        with self.subTest(case="an integer"):
-            self.ok("config", "set", "--repo", "ui.default-command", "3")
-            self.assert_person_refused_unpushed(self.jj(*self.push_config), commit, "cannot read ui.default-command")
-        with self.subTest(case="a failed read"):
-            self.ok("config", "set", "--repo", "ui.default-command", '["git", "push", "-b", "b1"]')
-            self.failing_alias_read()
-            self.assert_person_refused_unpushed(self.jj(*self.push_config), commit, "cannot read ui.default-command")
+        self.ok("config", "set", "--repo", "ui.default-command", "3")
+        with self.subTest(case="an integer", caller="agent"):
+            agent = self.jj(*self.push_config)
+            self.assertEqual((agent.returncode, agent.stdout, agent.stderr),
+                             (1, "", "jj shim: cannot read ui.default-command. Nothing was changed.\n"))
+        self.as_person()
+        with self.subTest(case="an integer", caller="person"):
+            direct = self.direct(*self.push_config)
+            self.assertIn("Config error: Invalid type or value for ui.default-command", direct.stderr)
+            person = self.jj(*self.push_config)
+            self.assertEqual((person.returncode, person.stdout, person.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        self.ok("config", "set", "--repo", "ui.default-command", '["git", "push", "-b", "b1"]')
+        self.failing_alias_read()
+        for caller, env in (("agent", self.agent), ("person", self.person)):
+            with self.subTest(case="a failed read", caller=caller):
+                self.env = dict(env)
+                self.assert_failed_read_unpushed(self.jj(*self.push_config), commit)
+
+    def test_a_config_jj_cannot_read_gets_jjs_own_error(self):
+        # jj stops at a config file it cannot parse and names the file and the line. The shim's own reads fail the same
+        # way, of the aliases for st (one of jj's default aliases) and of ui.default-command for a bare jj, and the
+        # caller gets jj's error and status, as from jj itself.
+        self.ok("config", "set", "--repo", "aliases.l", '["log"]')
+        path = Path(self.ok("config", "path", "--repo").strip())
+        self.assertTrue(path.is_file(), path)
+        with path.open("a", encoding="utf-8") as config:
+            config.write("[ui\n")
+        for caller, env in (("agent", self.agent), ("person", self.person)):
+            self.env = dict(env)
+            for argv in (("st",), ()):
+                with self.subTest(caller=caller, argv=argv):
+                    direct = self.direct(*argv)
+                    self.assertEqual(direct.returncode, 1, direct.stderr)
+                    self.assertIn("Config error: Configuration cannot be parsed as TOML document", direct.stderr)
+                    self.assertIn(str(path), direct.stderr)
+                    through = self.jj(*argv)
+                    self.assertEqual((through.returncode, through.stdout, through.stderr),
+                                     (direct.returncode, direct.stdout, direct.stderr))
 
     def test_a_persons_deep_non_push_alias_runs_unchanged(self):
         self.as_person()
@@ -403,6 +443,15 @@ class JjPushShimTest(BoundedTestCase):
                 self.assertEqual("ui.default-command" in direct.stderr, default is None, direct.stderr)
                 through = self.jj()
                 self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        # jj runs no default command where its parse finds a word or a request for help or the version: a lone `-` is a
+        # word, and no command jj has; a bundle of short options that starts with -h or -V asks for help or the
+        # version; and so does -h, --help, -V or --version as a word of its own, whatever comes before it.
+        self.ok("config", "set", "--repo", "ui.default-command", '"log"')
+        for argv in (("-",), ("-hV",), ("-Vh",), ("--limit", "1", "--help")):
+            with self.subTest(default="log", argv=argv):
+                direct = self.direct(*argv)
+                through = self.jj(*argv)
+                self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
 
     def test_jjs_default_aliases_still_run(self):
         # st and ci are jj's default aliases of status and commit, which the shim resolves as jj does.
@@ -423,12 +472,17 @@ class JjPushShimTest(BoundedTestCase):
         self.assertEqual(direct.returncode, 0, direct.stderr)
         through = self.jj("st")
         self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
-        # With `enabled = false` jj has no alias st and runs nothing; the shim refuses it.
+        # With `enabled = false` jj has no alias st and runs nothing. The shim's decoder reads no alias from it: an
+        # agent's call is refused, and a person's goes to jj as it came.
         self.ok("config", "set", "--repo", "aliases.st.enabled", "false")
-        self.assertIn("unrecognized subcommand 'st'", self.direct("st").stderr)
+        direct = self.direct("st")
+        self.assertIn("unrecognized subcommand 'st'", direct.stderr)
         disabled = self.jj("st")
         self.assertEqual((disabled.returncode, disabled.stdout, disabled.stderr),
                          (1, "", "jj shim: cannot resolve alias st. Nothing was changed.\n"))
+        self.as_person()
+        person = self.jj("st")
+        self.assertEqual((person.returncode, person.stdout, person.stderr), (direct.returncode, direct.stdout, direct.stderr))
 
     def test_a_users_alias_of_a_name_jj_keeps_runs_jjs_own_command(self):
         # jj warns of a user's alias of one of its commands, or of an alias jj gives one, and runs its own command.

@@ -256,14 +256,40 @@ push_refuse() {
     printf 'error: jj shim: %s\n' "$@" >&2
     exit 1
 }
-# alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a
-# command whose alias the shim cannot resolve is refused before anything runs. Whether that alias is a push is
-# what the shim could not read, so the refusal says only that nothing was changed, as shims/git's does.
+# alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a command
+# the shim cannot expand is refused before anything runs: an agent's whose alias or default command the shim cannot
+# decode (undecodable), and anyone's past the alias cap. Whether that command is a push is what the shim could not read,
+# so the refusal says only that nothing was changed, as shims/git's does.
 alias_refuse() {
     printf 'jj shim: %s. Nothing was changed.\n' "$1" >&2
     exit 1
 }
+# undecodable SUBJECT: jj's config holds a value the shim's decoder cannot read. An agent's call is refused
+# (alias_refuse SUBJECT). A person's call goes to the real jj as it came, which reads the value itself: the shim resolves
+# no further, and jj takes no inherited DOTFILES_GIT_EMAIL (git_identity).
+undecodable() {
+    if ((!is_agent)); then
+        unset DOTFILES_GIT_EMAIL
+        exec "$_real" ${_argv[@]+"${_argv[@]}"}
+    fi
+    alias_refuse "$1"
+}
+# config_list NAME SUBJECT: sets the caller's config to jj's listing of NAME, each value as its config file spells it.
+# The read takes no -R, --config or --config-file: jj reads aliases and ui.default-command from the invocation context,
+# before it applies those. A read that fails, as every jj call does where jj cannot read its config, ends the shim with
+# jj's own error and status, as from jj itself: the read runs again with its error on the caller's stderr. Only a second
+# read that succeeds, which has no error of jj's to show, gets the shim's refusal (alias_refuse SUBJECT).
+config_list() {
+    local rc=0
+    local -a list=(--no-pager --color=never config list "$1" --include-defaults --template 'name ++ " = " ++ value ++ "\n"')
+    config="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${list[@]}" 2> /dev/null)" && return 0
+    (DOTFILES_JJ_SHIM="$BASHPID $_handed"; exec "$_real" "${list[@]}" > /dev/null) || rc=$?
+    ((rc == 0)) || exit "$rc"
+    alias_refuse "$2"
+}
 _pargs=("$@")
+# The caller's arguments as they came, for a call that goes to jj unresolved (undecodable).
+_argv=("$@")
 # jj 0.46 global options from `jj --help`. Each value is its syntax and
 # canonical name. jj_global_at() is the only reader for this grammar.
 declare -A jj_global_options=(
@@ -333,10 +359,11 @@ jj_global_at() {
     return 0
 }
 
-# Locate a subcommand past jj 0.46's global options. Call it with the first
-# token to inspect, so nested commands use the same table. _pi_option is 1 when
-# the word there is an option the table does not name: clap finds no command
-# there, where a word after `--` is a command whatever it starts with.
+# Locate a subcommand past jj 0.46's global options. Call it with the first token to inspect, so nested commands use
+# the same table. It leaves _pi at the first word that is no global option, past a `--`, or at -h, --help, -V or
+# --version. _pi_option is 1 when the word there starts with `-` and is more than `-`, an option the table does not
+# name: clap finds no command there. A lone `-` is a word, as it is to clap, and so is a word after `--`, whatever it
+# starts with.
 command_index() {
     _pi="${1:-0}"
     _pi_option=0
@@ -350,7 +377,7 @@ command_index() {
         fi
         case "${_pargs[_pi]}" in
             --) _pi=$((_pi + 1)); break ;;
-            -*) _pi_option=1; break ;;
+            -?*) _pi_option=1; break ;;
             *) break ;;
         esac
     done
@@ -390,7 +417,7 @@ workspace_root() {
 command_index
 if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     _jj_probe_command=""
-    if ((_pi < ${#_pargs[@]})) && [[ "${_pargs[_pi]}" != -* ]]; then
+    if ((_pi < ${#_pargs[@]} && !_pi_option)); then
         _jj_probe_command="${_pargs[_pi]}"
     fi
     _jj_probe_index=0
@@ -408,10 +435,13 @@ if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     exit 0
 fi
 # With no command, jj runs ui.default-command, and expands aliases in it as in any command. jj reads it as it reads
-# aliases, from the invocation context before -R and --config, and uses it only when clap finds no command (no word past
-# the global options, or an option there that is none of them) and no argument is -h, --help, -V or --version. A string
-# is one word, a list is its words. A value jj has becomes the command here, before alias expansion, so every check
-# below reads the command jj runs. With no value, jj runs log and prints a hint: the arguments stay as they are.
+# aliases, from the invocation context before -R and --config, and uses it only when clap finds no command and is asked
+# for no help and no version. The shim inserts it only when there is no word past the global options, or an option
+# there that is none of them (a lone `-` is a word); that option does not start with -h or -V (a bundle of short
+# options, -hV or -Vh, which clap reads as a request for help or the version); and no argument is -h, --help, -V or
+# --version. A string is one word, a list is its words. A value jj has becomes the command here, before alias
+# expansion, so every check below reads the command jj runs. With no value, jj runs log and prints a hint: the
+# arguments stay as they are.
 default_command() {
     local config arg i
     # A plain value on one line: a string, or a list of strings, with no quote, backslash or control character in them.
@@ -419,12 +449,11 @@ default_command() {
     local plain='^ui\.default-command = ("[^"\\[:cntrl:]]*"|\[("[^"\\[:cntrl:]]*"(, "[^"\\[:cntrl:]]*")*)?\])$'
     local -a words=() fields=()
     ((_pi >= ${#_pargs[@]} || _pi_option)) || return 0
+    [[ "${_pargs[_pi]:-}" != -[hV]* ]] || return 0
     for arg in "${_pargs[@]}"; do
         case "$arg" in -h | --help | -V | --version) return 0 ;; esac
     done
-    if ! config="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" --no-pager --color=never config list ui.default-command --include-defaults --template 'name ++ " = " ++ value ++ "\n"' 2>/dev/null)"; then
-        alias_refuse "cannot read ui.default-command"
-    fi
+    config_list ui.default-command "cannot read ui.default-command"
     [[ -n "$config" ]] || return 0
     if [[ "$config" =~ $plain ]]; then
         IFS='"' read -ra fields <<< "${BASH_REMATCH[1]}"
@@ -446,7 +475,7 @@ except Exception:
 for value in result:
     sys.stdout.buffer.write(value.encode() + b"\0")
 ' <<< "$config")
-        [[ "${words[0]:-}" == found ]] || alias_refuse "cannot read ui.default-command"
+        [[ "${words[0]:-}" == found ]] || undecodable "cannot read ui.default-command"
         words=("${words[@]:1}")
     fi
     _pargs=("${words[@]}" "${_pargs[@]}")
@@ -481,12 +510,7 @@ resolve_aliases() {
         fi
         seen[$name]=1
         if ((loaded == 0)); then
-            # jj expands aliases in its invocation context BEFORE applying -R
-            # or --config/--config-file. Including those here could read a
-            # different alias from the one jj will execute.
-            if ! config="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" --no-pager --color=never config list aliases --include-defaults --template 'name ++ " = " ++ value ++ "\n"' 2>/dev/null)"; then
-                alias_refuse "cannot read alias configuration for $name"
-            fi
+            config_list aliases "cannot read alias configuration for $name"
             loaded=1
             # jj prints each value as its config file spells it, so a value over several lines (a string, a list,
             # a table) can hold a line that reads as another alias. A listing is plain when every line is one whole
@@ -508,12 +532,12 @@ resolve_aliases() {
             command_index
             continue
         fi
-        # Decode TOML without shell evaluation; NUL delimiters preserve every
-        # alias argument, including whitespace and newlines. Empty/error output
-        # from the decoder is a refusal, never an unguarded fallback.
+        # Decode TOML without shell evaluation; NUL delimiters preserve every alias argument, including whitespace and
+        # newlines. Empty or error output from the decoder goes to undecodable: an agent's refusal, never an unguarded
+        # fallback, and a person's call left to jj as it came.
         # jj takes an alias as a list or as a table whose `definition` is that list (listed as
         # aliases.NAME.definition); jj ignores the table's `doc` and any key it does not know, and a table whose
-        # `enabled` is false is no alias to jj, so the shim refuses it, as it refuses a table with no list.
+        # `enabled` is false is no alias to jj, so the decoder reads none from it, as from a table with no list.
         mapfile -d '' -t alias < <("$_py" -I -c '
 import sys, tomllib
 try:
@@ -534,7 +558,7 @@ for value in result:
         case "${alias[0]:-}" in
             missing) return 0 ;;
             found) _pargs=("${_pargs[@]:0:_pi}" "${alias[@]:1}" "${_pargs[@]:_pi+1}") ;;
-            *) alias_refuse "cannot resolve alias $name" ;;
+            *) undecodable "cannot resolve alias $name" ;;
         esac
         command_index
     done
