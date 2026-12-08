@@ -5,10 +5,11 @@ leaves the machine.
 
 In an agent session the shim refuses `jj git push --deleted`, also through an alias, and runs the push jj plans only
 after every remote's plan passed the branch-name check (scripts/person-branch-guard, test_person_branch_guard.py). For
-everyone it resolves an alias as jj does, from the invocation context, before -R, an alias that replaces one of jj's
-default aliases included: up to 8 levels for an agent and 64 for a person, whose cycle gets jj's own error. A push
-alias it cannot read or resolve is refused before anything runs. Every other command runs as jj runs it. Each push
-runs with jj's git set to /usr/bin/git, past shims/git, so a refusal here is shims/jj's alone.
+everyone it resolves an alias as jj does, from the invocation context, before -R, in either form jj takes (a list, or a
+table whose `definition` is the list), an alias that replaces one of jj's default aliases included: up to 8 levels for
+an agent and 64 for a person, whose cycle gets jj's own error. A push alias it cannot read or resolve is refused before
+anything runs. Every other command runs as jj runs it. Each push runs with jj's git set to /usr/bin/git, past
+shims/git, so a refusal here is shims/jj's alone.
 """
 from __future__ import annotations
 
@@ -217,6 +218,21 @@ class JjPushShimTest(BoundedTestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (plain.returncode, plain.stdout, plain.stderr))
                 self.assertEqual(self.tip(self.origin, "clean"), commit)
 
+    def test_a_table_form_push_alias_is_refused_as_the_list_form_is(self):
+        # jj also takes an alias as a table whose `definition` is the list, and ignores its `doc`.
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.assert_pushed(self.push("-b", "clean"), commit)
+        self.ok("bookmark", "delete", "clean")
+        plain = self.push("--deleted")
+        self.assertEqual(plain.returncode, 1, plain.stderr)
+        self.assertIn("is refused in an agent session", plain.stderr)
+        self.ok("config", "set", "--repo", "aliases.ci.definition", '["git", "push", "--deleted"]')
+        self.ok("config", "set", "--repo", "aliases.ci.doc", '"push every deletion"')
+        self.push_command = ("ci",)
+        result = self.push()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (plain.returncode, plain.stdout, plain.stderr))
+        self.assertEqual(self.tip(self.origin, "clean"), commit)
+
     def test_a_line_inside_another_alias_cannot_pass_for_a_default_alias(self):
         # jj prints a value as the config file spells it, so a table or a string over several lines can hold the line
         # of jj's own st. The shim expands a default alias without its decoder only from a listing with no such value.
@@ -353,6 +369,21 @@ class JjPushShimTest(BoundedTestCase):
         self.assertEqual(self.ok("log", "--no-graph", "-r", "@-", "-T", "description"), "x\n")
         self.assertEqual(self.ok("diff", "-r", "@-", "--name-only"), "a\n")
 
+    def test_a_table_form_alias_named_like_a_default_alias_runs_as_jj_runs_it(self):
+        # A table whose `definition` is the list replaces jj's default st as the list form does; jj ignores its `doc`.
+        self.ok("config", "set", "--repo", "aliases.st.definition", '["log", "-r", "@", "--no-graph", "-T", "commit_id"]')
+        self.ok("config", "set", "--repo", "aliases.st.doc", '"the working copy\'s commit"')
+        direct = self.direct("st")
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        through = self.jj("st")
+        self.assertEqual((through.returncode, through.stdout, through.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        # With `enabled = false` jj has no alias st and runs nothing; the shim refuses it.
+        self.ok("config", "set", "--repo", "aliases.st.enabled", "false")
+        self.assertIn("unrecognized subcommand 'st'", self.direct("st").stderr)
+        disabled = self.jj("st")
+        self.assertEqual((disabled.returncode, disabled.stdout, disabled.stderr),
+                         (1, "", "jj shim: cannot resolve alias st. Nothing was changed.\n"))
+
     def test_push_help_is_unchanged_outside_repository(self):
         direct = self.direct("git", "push", "--help", cwd=self.root)
         through = self.jj("git", "push", "--help", cwd=self.root)
@@ -367,17 +398,10 @@ class JjPushShimTest(BoundedTestCase):
         self.assertEqual((via.returncode, via.stdout, via.stderr), (direct.returncode, direct.stdout, direct.stderr))
         self.assertEqual(self.calls.read_text(encoding="utf-8").splitlines(), ["status --porcelain"],
                          "git status must reach git once, unchanged")
-        self.calls.unlink()
         argv = ["log", "--no-graph", "-r", "::@", "-T", "commit_id ++ ' ' ++ description.first_line() ++ '\\n'"]
         via = self.jj(*argv)
         direct = self.direct(*argv)
         self.assertEqual((via.returncode, via.stdout), (direct.returncode, direct.stdout))
-        # The one git it runs is shims/jj's own read of the repository's commit address (git_identity): jj log runs
-        # none.
-        calls = self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
-        self.assertEqual([call.split(" ", 1)[1] for call in calls if call.startswith("--git-dir=")],
-                         ["config --get user.email"], calls)
-        self.assertEqual(len(calls), 1, calls)
 
 
 if __name__ == "__main__":

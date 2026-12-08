@@ -242,25 +242,24 @@ agent_context() {
     fi
     return 1
 }
-# Say so when the SSH rule, and not a session marker, made this an agent's call: the push gate
-# below then runs as `agent`, and a person whose own non-interactive ssh command this is needs
-# the escape named.
-if agent_context && [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
-    echo "jj shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
-fi
-# Who the push gate runs for: `agent` in an agent session; empty otherwise.
-_gate=""
+# 1 in an agent session, where the push gate runs; 0 otherwise.
+is_agent=0
 if agent_context; then
-    _gate=agent
+    is_agent=1
+fi
+# Say so when the SSH rule, and not a session marker, made this an agent's call: the push gate
+# below then runs, and a person whose own non-interactive ssh command this is needs the escape named.
+if ((is_agent)) && [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
+    echo "jj shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
 push_refuse() {
     printf 'error: jj shim: %s\n' "$@" >&2
     exit 1
 }
 # alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a
-# command whose alias the shim cannot resolve is refused; where the push gate runs, as push_refuse refuses.
+# command whose alias the shim cannot resolve is refused before anything runs. Whether that alias is a push is
+# what the shim could not read, so the refusal says only that nothing was changed, as shims/git's does.
 alias_refuse() {
-    [[ -z "$_gate" ]] || push_refuse "$1. Nothing was pushed."
     printf 'jj shim: %s. Nothing was changed.\n' "$1" >&2
     exit 1
 }
@@ -406,27 +405,30 @@ if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     exit 0
 fi
 # Expand aliases for every caller, so the push gate, the re-author and the workspace-add lock read the argv jj executes.
-# Only jj's own commands, which no alias can replace, skip the lookup. jj's default aliases (b, ci, desc, st) are config
-# that a user's alias replaces, so they are looked up like any other name, and `ci` resolves to `commit`.
+# Only the names jj keeps for itself skip the lookup: each of its commands, the hidden `debug` included, and each alias
+# it gives one of them (op, evolution-log and the hidden obslog). A user's alias of one of those names is not run: jj
+# warns and runs its own command. jj's default aliases (b, ci, desc, st) are config that a user's alias replaces, so
+# they are looked up like any other name, and `ci` resolves to `commit`.
 # Agents retain the eight-level cap; people get 64 levels and leave a cycle to
 # jj, which reports its recursive-alias error without running the command.
 resolve_aliases() {
     local name config="" loaded=0 plain=1 depth cap line word
     # One alias of jj's listing on one line: a bare name and a list of strings with no quote, backslash or control
-    # character in them.
+    # character in them. A table alias's line (aliases.NAME.definition = […]) is not one, so its listing goes to the
+    # decoder.
     local entry='^aliases\.[A-Za-z0-9_-]+ = \[("[^"\\[:cntrl:]]*"(, "[^"\\[:cntrl:]]*")*)?\]$'
     local -a alias=()
     local -A seen=() names=()
-    if [[ "$_gate" == agent ]]; then cap=8; else cap=64; fi
+    if ((is_agent)); then cap=8; else cap=64; fi
     for ((depth = 0; depth <= cap; depth++)); do
         name="${_pargs[_pi]:-}"
         case "$name" in
-            "" | -h | --help | -V | --version | abandon | absorb | bisect | bookmark | commit | config | describe | diff | diffedit | duplicate | edit | evolog | file | fix | gerrit | git | help | interdiff | log | metaedit | new | next | op | operation | parallelize | prev | rebase | redo | resolve | restore | revert | root | show | sign | simplify-parents | sparse | split | squash | status | tag | undo | unsign | util | version | workspace) return 0 ;;
+            "" | -h | --help | -V | --version | abandon | absorb | arrange | bisect | bookmark | commit | config | converge | debug | describe | diff | diffedit | duplicate | edit | evolog | evolution-log | file | fix | gerrit | git | help | interdiff | log | metaedit | new | next | obslog | op | operation | parallelize | prev | rebase | redo | resolve | restore | revert | root | run | show | sign | simplify-parents | sparse | split | squash | status | tag | undo | unsign | util | version | workspace) return 0 ;;
         esac
         if ((depth >= cap)); then
             alias_refuse "alias expansion exceeds $cap levels"
         fi
-        if [[ "$_gate" != agent && -n "${seen[$name]:-}" ]]; then
+        if ((!is_agent)) && [[ -n "${seen[$name]:-}" ]]; then
             return 0
         fi
         seen[$name]=1
@@ -461,10 +463,15 @@ resolve_aliases() {
         # Decode TOML without shell evaluation; NUL delimiters preserve every
         # alias argument, including whitespace and newlines. Empty/error output
         # from the decoder is a refusal, never an unguarded fallback.
+        # jj takes an alias as a list or as a table whose `definition` is that list (listed as
+        # aliases.NAME.definition); jj ignores the table's `doc` and any key it does not know, and a table whose
+        # `enabled` is false is no alias to jj, so the shim refuses it, as it refuses a table with no list.
         mapfile -d '' -t alias < <("$_py" -I -c '
 import sys, tomllib
 try:
     value = tomllib.loads(sys.stdin.read()).get("aliases", {}).get(sys.argv[1])
+    if isinstance(value, dict) and value.get("enabled", True) is True:
+        value = value.get("definition", {})
     if value is None:
         result = ["missing"]
     elif isinstance(value, list) and value and all(isinstance(v, str) and "\0" not in v for v in value):
@@ -493,7 +500,7 @@ if [[ "${_pargs[_pi]:-}" == git ]]; then
     _jj_git_pi=$_pi
     _pi=$_jj_outer_pi
 fi
-if [[ "$_gate" == agent && $_jj_git_pi -ge 0 && "${_pargs[_jj_git_pi]:-}" == push ]]; then
+if ((is_agent && _jj_git_pi >= 0)) && [[ "${_pargs[_jj_git_pi]:-}" == push ]]; then
     _jj_deleted_index=$((_jj_git_pi + 1))
     while ((_jj_deleted_index < ${#_pargs[@]})); do
         _parg="${_pargs[_jj_deleted_index]}"
@@ -670,15 +677,15 @@ identity_git() {
 git_identity
 
 push_gate() {
-    local target out rc=0 a remote="" kind ref action old new line start index dry=0
-    local zero=0000000000000000000000000000000000000000
+    local target out rc=0 a remote="" kind ref action new line start index dry=0
     local scripts="$_shim_dir/../scripts"
     local header='^Changes to push to (.+):$'
     local update='^  (bookmark|tag): (.+) \[(.*)\]$'
     local add='^add to ([0-9a-f]+)$' delete='^delete from ([0-9a-f]+)$'
     local move='^move (forward|backward|sideways) from ([0-9a-f]+) to ([0-9a-f]+)$'
-    local -a display=() remotes=() adds=()
-    local -A updates=()
+    local -a display=() remotes=() refspecs=()
+    # Each remote's `<commit>:refs/heads/<bookmark>` lines, one for each bookmark the plan adds there.
+    local -A adds=()
     start=$((_jj_git_pi + 1))
     index=$start
     while ((index < ${#_pargs[@]})); do
@@ -711,22 +718,20 @@ push_gate() {
         if [[ "$line" =~ $header ]]; then
             remote="${BASH_REMATCH[1]}"
             remotes+=("$remote")
-            updates["$remote"]=""
+            adds["$remote"]=""
         elif [[ "$line" =~ $update ]]; then
             [[ -n "$remote" ]] || push_refuse "cannot parse jj's dry-run destination. Nothing was pushed."
             kind="${BASH_REMATCH[1]}" ref="${BASH_REMATCH[2]}" action="${BASH_REMATCH[3]}"
-            old="$zero" new="$zero"
-            if [[ "$action" =~ $add ]]; then new="${BASH_REMATCH[1]}"
-            elif [[ "$action" =~ $delete ]]; then old="${BASH_REMATCH[1]}"
-            elif [[ "$action" =~ $move ]]; then old="${BASH_REMATCH[2]}" new="${BASH_REMATCH[3]}"
-            else push_refuse "cannot parse a jj dry-run update. Nothing was pushed."
+            if [[ "$action" =~ $add ]]; then
+                new="${BASH_REMATCH[1]}"
+                if [[ "$kind" == bookmark ]]; then
+                    new="$(git --git-dir="$target" rev-parse --verify "$new^{commit}" 2>/dev/null)" ||
+                        push_refuse "cannot resolve jj's outgoing commit. Nothing was pushed."
+                    adds["$remote"]+="$new:refs/heads/$ref"$'\n'
+                fi
+            elif [[ ! "$action" =~ $delete && ! "$action" =~ $move ]]; then
+                push_refuse "cannot parse a jj dry-run update. Nothing was pushed."
             fi
-            if [[ "$new" != "$zero" ]]; then
-                new="$(git --git-dir="$target" rev-parse --verify "$new^{commit}" 2>/dev/null)" ||
-                    push_refuse "cannot resolve jj's outgoing commit. Nothing was pushed."
-            fi
-            if [[ "$kind" == bookmark ]]; then ref="refs/heads/$ref"; else ref="refs/tags/$ref"; fi
-            updates["$remote"]+="$ref $new $old"$'\n'
         elif [[ -n "$remote" && "$line" == '  '* ]]; then
             push_refuse "cannot parse a jj dry-run update. Nothing was pushed."
         fi
@@ -737,24 +742,21 @@ push_gate() {
     fi
     # In an agent session, a bookmark the plan adds to a remote, whose name starts with a person token, is
     # refused before anything is pushed: scripts/person-branch-guard asks the remote whether it holds the name,
-    # and prints the refusal with jj's hint. A move or a delete creates nothing and is not sent to it, and
+    # and prints the refusal with jj's hint. A move, a delete or a tag creates no branch and is not sent to it, and
     # neither is the caller's own --dry-run. The guard's read runs the git on PATH, shims/git, which lets a dry
     # run through unchecked; the push jj then runs through shims/git is checked there again.
     if ((!dry)); then
         for remote in "${remotes[@]}"; do
-            adds=()
-            while read -r ref new old; do
-                if [[ "$old" == "$zero" && "$new" != "$zero" && "$ref" == refs/heads/?* ]]; then adds+=("$new:$ref"); fi
-            done <<< "${updates[$remote]}"
-            ((${#adds[@]})) || continue
+            [[ -n "${adds[$remote]}" ]] || continue
+            mapfile -t refspecs <<< "${adds[$remote]%$'\n'}"
             rc=0
-            "$scripts/person-branch-guard" jj git --git-dir="$target" -- "$remote" "${adds[@]}" || rc=$?
+            "$scripts/person-branch-guard" jj git --git-dir="$target" -- "$remote" "${refspecs[@]}" || rc=$?
             if ((rc == 3)); then exit 1; fi
             if ((rc)); then printf 'error: jj shim: the branch-name check failed (exit %s); the push goes on.\n' "$rc" >&2; fi
         done
     fi
 }
-if [[ -n "$_gate" && $_jj_git_pi -ge 0 && "${_pargs[_jj_git_pi]:-}" == push ]]; then
+if ((is_agent && _jj_git_pi >= 0)) && [[ "${_pargs[_jj_git_pi]:-}" == push ]]; then
     # Execute the same expanded argv that is checked, not a second alias lookup.
     push_gate "$@"
 fi
@@ -947,7 +949,7 @@ _pargs=("$@")
 command_index
 if [[ ":${JJ_CONFIG:-}:" == *"/omp-attribution-"* ]]; then
     case "${_pargs[_pi]:-}" in
-        "" | log | status | show | diff | evolog | interdiff | op | help | config | version | root | file | bookmark | tag | workspace | sparse | util | git) ;;
+        "" | log | status | show | diff | evolog | evolution-log | obslog | interdiff | op | help | config | version | root | file | bookmark | tag | workspace | sparse | util | git) ;;
         *)
             trailer_on "$@" || _pre=(--config 'templates.commit_trailers=""' --config 'revset-aliases."immutable_heads()"="builtin_immutable_heads()"')
             ;;
