@@ -10,8 +10,9 @@ either form jj takes (a list, or a table whose `definition` is the list), an ali
 aliases included: up to 8 levels for an agent and 64 for a person, whose cycle gets jj's own error. With no command it
 reads ui.default-command as jj does, from the same context, and inserts it only where jj runs it. Where jj cannot read
 its config, the caller gets jj's own error and status, and nothing runs. An alias or default command the shim's decoder
-cannot read, and an alias past the cap, are refused before anything runs, for both. Every other command runs as jj runs
-it. Each push runs with jj's git set to /usr/bin/git, past shims/git, so a refusal here is shims/jj's alone.
+cannot read, a name with no alias the shim can see once the whole alias listing did not decode, and an alias past the
+cap, are refused before anything runs, for both. Every other command runs as jj runs it. Each push runs with jj's git
+set to /usr/bin/git, past shims/git, so a refusal here is shims/jj's alone.
 """
 from __future__ import annotations
 
@@ -327,11 +328,12 @@ class JjPushShimTest(BoundedTestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
                                  (1, "", "jj shim: cannot resolve alias x. Nothing was changed.\n"))
 
-    def test_one_alias_the_decoder_cannot_read_refuses_no_other_name(self):
+    def test_one_alias_the_decoder_cannot_read_refuses_no_other_alias(self):
         # jj 0.46 reads TOML 1.1, whose \xHH escape Python's tomllib rejects, so with hex in the user config the shim's
         # decoder cannot read jj's listing of every alias. Each name is then read alone: jj's default st, a list alias,
-        # a table alias, an alias whose name holds a space and a name with no alias run as jj runs them, an agent's or
-        # a person's. Only hex, whose own value the decoder cannot read, is refused.
+        # a table alias and an alias whose name holds a space run as jj runs them, an agent's or a person's. hex, whose
+        # own value the decoder cannot read, is refused, and so is nope, a name with no alias, which jj could run only
+        # as an alias the shim cannot see (test_an_alias_hidden_from_the_shims_reads_is_refused).
         with Path(self.person["JJ_CONFIG"]).open("a", encoding="utf-8") as config:
             config.write('\n[aliases]\nhex = ["log", "-r", "@", "--no-graph", "-T", "commit_\\x69d"]\n')
         self.ok("config", "set", "--repo", "aliases.l", '["log", "-r", "@", "--no-graph", "-T", "commit_id"]')
@@ -344,16 +346,41 @@ class JjPushShimTest(BoundedTestCase):
         (self.repo / "a").write_text("a\n", encoding="utf-8")
         for caller, env in (("agent", self.agent), ("person", self.person)):
             self.env = dict(env)
-            for argv in (("st",), ("l",), ("t",), ("s t",), ("nope",)):
+            for argv in (("st",), ("l",), ("t",), ("s t",)):
                 with self.subTest(caller=caller, argv=argv):
                     direct = self.direct(*argv)
                     through = self.jj(*argv)
                     self.assertEqual((through.returncode, through.stdout, through.stderr),
                                      (direct.returncode, direct.stdout, direct.stderr))
-            with self.subTest(caller=caller, argv=("hex",)):
-                refused = self.jj("hex")
-                self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
-                                 (1, "", "jj shim: cannot resolve alias hex. Nothing was changed.\n"))
+            for name in ("hex", "nope"):
+                with self.subTest(caller=caller, argv=(name,)):
+                    refused = self.jj(name)
+                    self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
+                                     (1, "", f"jj shim: cannot resolve alias {name}. Nothing was changed.\n"))
+
+    def test_an_alias_hidden_from_the_shims_reads_is_refused(self):
+        # A layer scoped to `jj config` applies to the shim's `jj config list` reads and not to jj's own alias lookup.
+        # Here it replaces the aliases table with a string written with TOML 1.1's \xHH escape: the shim's decoder
+        # cannot read the whole listing, the read of p alone prints nothing, and jj expands p to a push of every
+        # deletion. The shim refuses p before anything runs, an agent's or a person's, and the remote keeps clean.
+        commit = self.commit("a", "clean", "clean", "clean")
+        self.assert_pushed(self.push("-b", "clean"), commit)
+        self.ok("bookmark", "delete", "clean")
+        with Path(self.person["JJ_CONFIG"]).open("a", encoding="utf-8") as config:
+            config.write('\n[aliases]\np = ["git", "push", "--deleted"]\n\n'
+                         '[[--scope]]\n--when.commands = ["config"]\naliases = "\\x41"\n')
+        self.assertEqual(self.direct("config", "list", "aliases.p").stdout, "")
+        dry = self.direct(*self.push_config, "p", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("  bookmark: clean [delete from ", dry.stderr)
+        self.push_command = ("p",)
+        for caller, env in (("agent", self.agent), ("person", self.person)):
+            with self.subTest(caller=caller):
+                self.env = dict(env)
+                result = self.push()
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (1, "", "jj shim: cannot resolve alias p. Nothing was changed.\n"))
+                self.assertEqual(self.tip(self.origin, "clean"), commit)
 
     def test_an_agents_deep_push_alias_is_still_refused_at_the_cap(self):
         commit = self.commit("a", "clean", "clean", "b1")

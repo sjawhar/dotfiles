@@ -258,9 +258,10 @@ push_refuse() {
 }
 # alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a command
 # the shim cannot expand is refused before anything runs, an agent's or a person's: one whose alias or default command
-# the shim's decoder cannot read, one past the alias cap, and one whose config read failed and then, run again,
-# succeeded (config_list). Whether that command is a push is what the shim could not read, so the refusal says only that
-# nothing was changed, as shims/git's does.
+# the shim's decoder cannot read, one with no alias the shim can see once the whole alias listing did not decode, one
+# past the alias cap, and one whose config read failed and then, run again, succeeded (config_list). Whether that
+# command is a push is what the shim could not read, so the refusal says only that nothing was changed, as shims/git's
+# does.
 alias_refuse() {
     printf 'jj shim: %s. Nothing was changed.\n' "$1" >&2
     exit 1
@@ -565,8 +566,11 @@ for value in result:
         fi
         # jj 0.46 reads TOML 1.1 and tomllib reads 1.0, so one alias written with 1.1's \xHH or \e escape makes the
         # whole listing undecodable. From then on each name is read alone, `config list aliases."NAME"`, which prints
-        # that alias's lines only (a table's `definition` and `doc` both) and nothing for a name with no alias, so
-        # only a name's own value can get it refused.
+        # that alias's lines only (a table's `definition` and `doc` both) and nothing for a name with no alias. Such a
+        # name is then refused, an agent's or a person's: each command jj has skipped the lookup above, so jj can run
+        # this name only as an alias the shim cannot see, such as one in an `aliases` table that a layer scoped to
+        # `jj config` replaces for the shim's reads alone. With the whole listing decoded, a name with no alias runs
+        # as jj runs it.
         if ((whole)); then
             mapfile -d '' -t alias < <("$_py" -I -c "$decode" "$name" <<< "$config")
             [[ "${alias[0]:-}" != undecodable ]] || whole=0
@@ -577,7 +581,7 @@ for value in result:
             mapfile -d '' -t alias < <("$_py" -I -c "$decode" "$name" <<< "$config")
         fi
         case "${alias[0]:-}" in
-            missing) return 0 ;;
+            missing) ((whole)) || alias_refuse "cannot resolve alias $name"; return 0 ;;
             found) _pargs=("${_pargs[@]:0:_pi}" "${alias[@]:1}" "${_pargs[@]:_pi+1}") ;;
             *) alias_refuse "cannot resolve alias $name" ;;
         esac
