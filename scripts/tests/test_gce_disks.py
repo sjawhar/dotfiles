@@ -125,6 +125,18 @@ def raid_member() -> Signature:
     return DISK_BYTES - (64 << 10), bytes(sb)
 
 
+def raid_member_bad_csum() -> Signature:
+    """A version 1.2 md superblock 4 KiB into the disk whose checksum is wrong, so libblkid with
+    BADCSUM reports both TYPE=linux_raid_member and SBBADCSUM=1."""
+    sb = bytearray(256)
+    struct.pack_into("<I", sb, 0, 0xA92B4EFC)  # md magic
+    struct.pack_into("<I", sb, 4, 1)  # major version
+    struct.pack_into("<I", sb, 92, 2)  # raid_disks
+    struct.pack_into("<Q", sb, 144, 8)  # super_offset: 8 sectors (4 KiB)
+    struct.pack_into("<I", sb, 216, 0)  # sb_csum: wrong checksum
+    return 4096, bytes(sb)
+
+
 def partition_table() -> Signature:
     """A DOS partition table with one Linux partition on the disk's second MiB."""
     mbr = bytearray(512)
@@ -319,6 +331,14 @@ class ScratchArrayTest(ScratchCase):
         box.image(box.ssds[0])
         box.image(box.ssds[1], raid_member())
         box.examine(box.ssds[1], ARRAY_UUID)
+        box.image(box.md, xfs())
+        self.assert_refused(box.run(), [])
+
+    def test_raid_members_with_a_bad_superblock_checksum_are_refused(self) -> None:
+        box = self.box()
+        for ssd in box.ssds:
+            box.image(ssd, raid_member_bad_csum())
+            box.examine(ssd, ARRAY_UUID)
         box.image(box.md, xfs())
         self.assert_refused(box.run(), [])
 

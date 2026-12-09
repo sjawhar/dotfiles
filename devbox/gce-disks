@@ -219,9 +219,9 @@ settle_ssds() {
 # no size, and when the probe fails, finds signatures that contradict each other, finds a partition
 # table, or finds a superblock whose checksum is bad. Not `blkid -p`: it exits 2 both for no
 # signature and for a failed probe, and libblkid's default flags can pass over a damaged superblock,
-# which BADCSUM reports (SBBADCSUM). The probe is agent-infra bootstrap/samidevbox.go's disk_type
-# (devBoxDisks), copied unchanged. It needs python3 with ctypes and libblkid.so.1, which
-# devbox/gce-host.sh installs; without them it fails, and so does the step that called it.
+# which BADCSUM reports (SBBADCSUM). Keep this body identical to agent-infra
+# bootstrap/samidevbox.go's disk_type (devBoxDisks). It needs python3 with ctypes and libblkid.so.1,
+# which devbox/gce-host.sh installs; without them it fails, and so does the step that called it.
 disk_type() {
     python3 - "$1" <<'PY'
 import ctypes as C
