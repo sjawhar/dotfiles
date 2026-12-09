@@ -83,8 +83,11 @@ The public-text leak check that `shims/gh` requires comes from a tag `leak-check
 theorem-labs/agent-infra's `leak-check/`, installed as that tag's `leak-check/INSTALL.md` says.
 `devbox/leak-check-tag.env` names the tag, and the provision's `leakcheck` step installs it
 (`devbox/sami-devbox-provision`). When `sami-devbox-check` FAILs on those files, run
-`sami-devbox-provision --only leakcheck`. To install a new tag, change `devbox/leak-check-tag.env`
-as its header says, then run that step.
+`sami-devbox-provision --only leakcheck`. Before that step runs, the shared path
+(`LEAK_CHECK_SHARED` in `devbox/sami-devbox-provision`, now `/mnt/durable/$(id -un)/leak-check`)
+must hold the tag, as its `INSTALL.md` requires. To install a new tag, change
+`devbox/leak-check-tag.env` as its header says, install the tag in the shared path, then run that
+step. Run `sami-devbox-provision --only prepush` to install the tag's changed hook files.
 
 ## A2
 
