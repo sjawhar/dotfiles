@@ -1,9 +1,0 @@
-{
-  "id": "b915611b-3f4e-4b87-9c01-87d176ce4265",
-  "issue_key": "BET-3",
-  "slug": "spec",
-  "name": "spec.md",
-  "kind": "doc",
-  "latest_version": 29,
-  "markdown": "# Task pipeline: build and launch every task type from committed config\n\n## Problem\n\nEvery RL task type we run today is built and launched by scripts, not by one committed pipeline. On 2026-10-14, main plus 11 working branches had 184 files on the build/launch path: 36 submit jobs, 45 write the agent prompt, 79 write a launch record, 23 build or push a Docker image, 17 upload.\n"
-}

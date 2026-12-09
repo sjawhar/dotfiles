@@ -2,11 +2,11 @@
   "name": "omp-plugins",
   "private": true,
   "dependencies": {
-    "@bopstack/pi-codegraph": "^0.1.1",
-    "@sjawhar/opencode-knives": "github:sjawhar/knives#v6.1.17",
-    "@sjawhar/pi-envoy": "21.12.7",
+    "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#f1b809366d890c4411e0424b174e958a9915ce9b",
+    "@sjawhar/opencode-knives": "github:sjawhar/knives#v6.1.19",
+    "@sjawhar/pi-envoy": "21.101.0",
     "@sjawhar/pi-legion": "23.12.2",
-    "ctx-memory": "github:sjawhar/ctx-memory#v0.2.9",
+    "ctx-memory": "github:sjawhar/ctx-memory#v0.3.13",
     "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",
     "secretsd": "github:sjawhar/forward#v3.8.5",
     "superpowers": "github:obra/superpowers#v7.0.1"

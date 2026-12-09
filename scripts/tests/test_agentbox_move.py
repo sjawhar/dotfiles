@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -72,7 +73,7 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def process_group_gone(proc: subprocess.Popen, timeout: float) -> bool:
+def process_group_gone(proc: subprocess.Popen[str] | subprocess.Popen[bytes], timeout: float) -> bool:
     """True once no process of proc's group is alive. proc.poll() reaps the leader, since a leader
     that has died and is not reaped is still a member of its group."""
     deadline = time.monotonic() + timeout
@@ -108,22 +109,22 @@ def fixture_parent() -> str | None:
 
 class AgentboxMove(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory(dir=fixture_parent())
-        self.tmpdir = Path(self.temp_dir.name) / "tmpdir"
+        self.temp_dir = tempfile.TemporaryDirectory(dir=fixture_parent())  # pyright: ignore[reportUninitializedInstanceVariable] # unittest calls setUp before each test.
+        self.tmpdir = Path(self.temp_dir.name) / "tmpdir"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.tmpdir.mkdir()
-        self.root = Path(self.temp_dir.name)
-        self.home = self.root / "home"
+        self.root = Path(self.temp_dir.name)  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.home = self.root / "home"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.home.mkdir()
-        self.src = self.root / "src"
+        self.src = self.root / "src"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.src.mkdir()
-        self.boxes = self.root / "boxes"
+        self.boxes = self.root / "boxes"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.boxes.mkdir(parents=True)
-        self.proc = self.root / "proc"
+        self.proc = self.root / "proc"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.proc.mkdir()
-        self.sessions = self.root / "sessions"
+        self.sessions = self.root / "sessions"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.sessions.mkdir()
-        self.plan_dir = self.root / "plan"
-        self.stubs = self.root / "bin"
+        self.plan_dir = self.root / "plan"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.stubs = self.root / "bin"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
         self.stubs.mkdir()
         # Nothing in these tests may reach a real host: every census input is a stub.
         write_stub(self.stubs, "pgrep", 'cat "$STUB_PGREP" 2>/dev/null; exit 0')
@@ -132,7 +133,7 @@ class AgentboxMove(unittest.TestCase):
         write_stub(self.stubs, "envoy", f'{ENVOY_RECORD}; exit 0')
         for name in ("STUB_PGREP", "STUB_TMUX", "STUB_DOCKER", "STUB_ENVOY"):
             (self.root / name).write_text("", encoding="utf-8")
-        self.env = {
+        self.env = {  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
             # These tests run INSIDE a box themselves (every session does now), and the script
             # takes its in-box paths when it finds the box identity file. Pointed at a path that
             # does not exist, so each test exercises the host's own behaviour.
@@ -180,7 +181,7 @@ class AgentboxMove(unittest.TestCase):
 
     # ── fixtures ────────────────────────────────────────────────────────────────────────────
     @staticmethod
-    def end_relauncher(proc: subprocess.Popen[bytes]) -> None:
+    def end_relauncher(proc: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
         """A move_to_run a test started, and everything it started, ended by its own process group:
         a test that fails or times out must leave nothing running on this host. The group, not the
         leader: a relauncher that has exited can leave children in it."""
@@ -323,6 +324,49 @@ class AgentboxMove(unittest.TestCase):
         # The control: the shim itself is the first git on that PATH, and a plain lookup finds it.
         found = self.run_bash("command -v git", shimmed)
         self.assertEqual(found.stdout.strip(), str(DOTFILES / "shims" / "git"))
+
+    def test_record_lookup_uses_the_requested_session_not_the_callers_local(self) -> None:
+        wanted = self.root / "wanted.jsonl"
+        other = self.root / "other.jsonl"
+        wanted.touch()
+        other.touch()
+        result = self.run_bash(
+            f'MOVE_TRANSCRIPT[wanted]="{wanted}"\nMOVE_TRANSCRIPT[other]="{other}"\nsid=other\nmove_record_file wanted')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(wanted))
+
+    def test_wake_checks_the_requested_sessions_move_marker(self) -> None:
+        markers = self.root / "markers"
+        markers.mkdir()
+        _ = (markers / "wanted").write_text("from=oldbox\nto=devbox\n", encoding="utf-8")
+        result = self.run_bash(
+            f'MOVE_MARKER_INDEX="{markers}"\nmove_to_running() {{ echo live; }}\nsid=other\nmove_wake_landed wanted',
+            {"AGENTBOX_HOST": "oldbox"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    def test_transcript_paths_reach_both_size_gates_without_word_splitting(self) -> None:
+        transcript = self.moving_session()
+        self.target()
+        copied = self.home / ".omp/agent/sessions/transcript copies/saved.jsonl"
+        copied.parent.mkdir()
+        _ = transcript.replace(copied)
+        transcript.symlink_to(copied)
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        gate_args = self.root / "gate-args"
+        for boxed in (False, True):
+            with self.subTest(boxed=boxed):
+                gate_args.unlink(missing_ok=True)
+                env = {"AGENTBOX_BOX": "agentbox-0123456789ab", "AGENTBOX_DIRS": str(self.lane),
+                       "OMP_SESSION_ID": self.TO, "TMUX_PANE": "%81"} if boxed else {}
+                moved = self.run_bash("\n".join([
+                    'gate="$(declare -f move_to_gate)"',
+                    'eval "${gate/move_to_gate /move_to_gate_real }"',
+                    f'move_to_gate() {{ printf "%s\\n" "$@" >"{gate_args}"; move_to_gate_real "$@"; }}',
+                    f'move_own_omp() {{ echo 999999901; }}\ncd "{self.worktree}"',
+                    'cmd_move_to --to devbox --accept-orphans --dry-run']), env)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn(str(copied), gate_args.read_text(encoding="utf-8").splitlines())
 
     # ── the spec a working directory gets ───────────────────────────────────────────────────
     def test_a_canonical_checkout_is_named_as_its_own_directory_and_nothing_else(self) -> None:
@@ -722,7 +766,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(proof.returncode, 0, proof.stderr)
 
     # ── the paths the session's own record names ────────────────────────────────────────────
-    def transcript(self, session: str, calls: list[tuple[str, dict]], slug: str = "-lane") -> Path:
+    def transcript(self, session: str, calls: Sequence[tuple[str, Mapping[str, object]]], slug: str = "-lane") -> Path:
         """A session transcript holding those tool calls, where the record reader looks."""
         path = self.sessions / slug / f"2026-11-01T09:00:00Z_{session}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1183,7 +1227,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("nothing was hung up", refused.stderr)
 
     # ── a nested session's record, and a set that looks short ───────────────────────────────
-    def timed_transcript(self, path: Path, calls: list[tuple[str, str, dict]]) -> Path:
+    def timed_transcript(self, path: Path, calls: Sequence[tuple[str, str, Mapping[str, object]]]) -> Path:
         """A transcript at `path` holding those (timestamp, tool, arguments) calls."""
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps({
@@ -1774,7 +1818,7 @@ class AgentboxMove(unittest.TestCase):
         fixture omp whose command line is that window's `--resume <path>` (unless `resume` is off:
         the omp that cannot load the session, which exits at once), and ends it on kill-window.
         rsync, setsid and this machine's tmux record their arguments; nothing reaches a real host."""
-        self.remote = self.root / "remote"
+        self.remote = self.root / "remote"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
         (self.remote / "proc").mkdir(parents=True)
         (self.remote / "PGREP").write_text("", encoding="utf-8")
         (self.remote / "TMUX").write_text("", encoding="utf-8")
@@ -1820,7 +1864,7 @@ class AgentboxMove(unittest.TestCase):
         ]))
         write_stub(self.stubs, "rsync", 'printf "%s\\n" "$*" >>"$STUB_RSYNC"; exit "${STUB_RSYNC_RC:-0}"')
         write_stub(self.stubs, "setsid", 'printf "%s\\n" "$*" >>"$STUB_SETSID"; exit 0')
-        self.local_tmux = self.root / "TMUX_ARGS"
+        self.local_tmux = self.root / "TMUX_ARGS"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
         write_stub(self.stubs, "tmux", "\n".join([
             'case " $* " in',
             '  *" list-panes "*) cat "$STUB_TMUX" 2>/dev/null; exit 0 ;;',
@@ -1829,7 +1873,7 @@ class AgentboxMove(unittest.TestCase):
             'case " $* " in *" display-message "*) printf "42507\\n" ;; esac',
             "exit 0",
         ]))
-        self.cutover = self.root / "cutover"
+        self.cutover = self.root / "cutover"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
         self.cutover.mkdir()
         (self.cutover / "target-ready").write_text("2026-11-02T12:00:00Z\n", encoding="utf-8")
         self.env.update({
@@ -1859,11 +1903,11 @@ class AgentboxMove(unittest.TestCase):
         outside $SRC, OMP_PROFILE set, and METARQ's nested transcript, whose own directory holds a
         subagent's transcript and one archived behind a symlink to another disk. Returns the path."""
         repo = self.src / "repo" if (self.src / "repo").exists() else self.checkout("repo")
-        self.worktree = repo / ".worktrees" / "wt"
+        self.worktree = repo / ".worktrees" / "wt"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         if not self.worktree.exists():
             self.git("worktree", "add", "-q", "-b", "wt", str(self.worktree), cwd=repo)
             (self.worktree / "file").write_text("uncommitted\n", encoding="utf-8")
-        self.lane = self.root / "lane"
+        self.lane = self.root / "lane"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         self.lane.mkdir(exist_ok=True)
         transcript = self.home / ".omp/agent/sessions/-lane" \
             / "2026-10-14T17-14-49-559Z_01a13b68-d957-74b8-ad2b-b642fd17bfd9" \
@@ -1872,7 +1916,7 @@ class AgentboxMove(unittest.TestCase):
         own.mkdir(parents=True)
         transcript.write_text("{}\n", encoding="utf-8")
         (own / "Sub.jsonl").write_text("{}\n", encoding="utf-8")
-        self.durable = self.root / "durable" / f"old-{sid}.jsonl"
+        self.durable = self.root / "durable" / f"old-{sid}.jsonl"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         self.durable.parent.mkdir(exist_ok=True)
         self.durable.write_text("{}\n", encoding="utf-8")
         os.symlink(self.durable, own / "Old.jsonl")
@@ -1881,7 +1925,7 @@ class AgentboxMove(unittest.TestCase):
         self.make_proc(pid + 5, comm="bash", ppid=pid, cwd=self.lane, writes=(self.lane / "out.log",))
         # A child working in a second checkout under $SRC: a tree every box here has, and the
         # other machine has not.
-        self.other = self.src / "other" if (self.src / "other").exists() else self.checkout("other")
+        self.other = self.src / "other" if (self.src / "other").exists() else self.checkout("other")  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
         self.make_proc(pid + 6, comm="bash", ppid=pid, cwd=self.other)
         return transcript
 
@@ -2062,6 +2106,336 @@ class AgentboxMove(unittest.TestCase):
             'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\n'
             f'MOVE_TO_MIRROR=("{repo}")\nmove_to_clone_missing devbox',
             {"STUB_SRC": str(self.src), "STUB_FAR": str(far)})
+
+    def native_clone_fixture(self) -> tuple[Path, Path]:
+        """Real git and rsync, with only the transport mapped into a second filesystem root."""
+        self.target()
+        _origin, repo, far = self.clone_fixture()
+        self.env.update({"STUB_SRC": str(self.src), "STUB_FAR": str(far) + str(self.src),
+                         "STUB_TARGET_ROOT": str(far), "AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        write_stub(self.stubs, "ssh", "\n".join([
+            'while [[ "$1" == -* ]]; do case "$1" in -o|-p|-F|-i|-l) shift 2 ;; *) shift ;; esac; done',
+            'shift',
+            'script="${*//$STUB_SRC/$STUB_FAR}"',
+            'export PATH="$STUB_REMOTE/bin:$PATH"',
+            'exec bash -c "$script"',
+        ]))
+        write_stub(self.stubs, "rsync", 'printf "%s\\n" "$*" >>"$STUB_RSYNC"; exec /usr/bin/rsync "$@"')
+        write_stub(self.remote / "bin", "rsync", "\n".join([
+            'args=("$@")',
+            'args[$(( ${#args[@]} - 1 ))]="$STUB_TARGET_ROOT/"',
+            'exec /usr/bin/rsync "${args[@]}"',
+        ]))
+        return repo, Path(str(far) + str(repo))
+
+    def native_clone_run(self, repo: Path, after: str = "") -> subprocess.CompletedProcess[str]:
+        return self.run_bash("".join([
+            'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\n',
+            'say() { echo "$*"; }\n',
+            f'move_to_copy_lists < <(printf "mirror\\t%s\\n" "{repo}")\n',
+            'move_to_clone_missing devbox && move_to_git_native_plan devbox && ',
+            'move_to_git_native_push devbox && move_to_copy devbox first && ',
+            'move_to_git_native_finish devbox preflight || { echo "MOVE FAILED: $MOVE_TO_WHY"; exit 1; }\n',
+            after]))
+
+    def jj(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            [self.env["STUB_JJ_BINARY"], *args], cwd=repo, env=self.env,
+            capture_output=True, text=True, timeout=self.TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def colocated_clone_fixture(self) -> tuple[Path, Path, str, str]:
+        repo, there = self.native_clone_fixture()
+        resolved = subprocess.run(["mise", "which", "jj"], capture_output=True, text=True, check=True)
+        jj_binary = Path(resolved.stdout.strip())
+        cfg = self.root / "jj.toml"
+        _ = cfg.write_text('[user]\nname = "T"\nemail = "t@example.com"\n[signing]\nbehavior = "drop"\n', encoding="utf-8")
+        self.env.update({"JJ_CONFIG": str(cfg), "STUB_JJ_BINARY": str(jj_binary),
+                         "PATH": self.env["PATH"] + ":" + str(jj_binary.parent)})
+        _ = self.jj(repo, "git", "init", "--colocate")
+        _ = (repo / "history-only").write_text("not on a git branch\n", encoding="utf-8")
+        _ = self.jj(repo, "commit", "-m", "local jj history")
+        commit = self.jj(repo, "--ignore-working-copy", "log", "-r", "@-", "--no-graph",
+                         "-T", "commit_id").stdout.strip()
+        operation = self.jj(repo, "--ignore-working-copy", "op", "log", "--limit", "1",
+                            "--no-graph", "-T", "id").stdout.strip()
+        _ = self.jj(repo, "new", "main")
+        _ = self.jj(repo, "abandon", commit)
+        refs = subprocess.run(["/usr/bin/git", "-C", str(repo), "branch", "--contains", commit],
+                              capture_output=True, text=True, check=True)
+        self.assertEqual(refs.stdout, "", "the fixture commit must not be on a git branch")
+        return repo, there, commit, operation
+
+    def test_a_fresh_git_move_preserves_tracked_edits_and_deletions(self) -> None:
+        repo, there = self.native_clone_fixture()
+        _ = (repo / "file").write_text("y\n", encoding="utf-8")
+        old = time.time() - 7200
+        os.utime(repo / "file", (old, old))
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual((there / "file").read_text(encoding="utf-8"), "y\n")
+        (repo / "file").unlink()
+        # A second fresh clone also starts with the committed file.
+        shutil.rmtree(there)
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertFalse((there / "file").exists(), "the clone resurrected a source deletion")
+
+    def test_a_fresh_git_move_preserves_untracked_files(self) -> None:
+        repo, there = self.native_clone_fixture()
+        _ = (repo / "new-file").write_text("untracked work\n", encoding="utf-8")
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual((there / "new-file").read_text(encoding="utf-8"), "untracked work\n")
+
+    def test_a_fresh_git_move_preserves_colocated_jj_history(self) -> None:
+        repo, there, commit, operation = self.colocated_clone_fixture()
+        operations = self.jj(repo, "--ignore-working-copy", "op", "log", "--no-graph",
+                             "-T", 'id ++ "\\n"').stdout.splitlines()
+        objects = subprocess.run(
+            ["/usr/bin/git", "-C", str(repo), "cat-file", "--batch-all-objects",
+             "--batch-check=%(objectname)"], capture_output=True, text=True, check=True).stdout.splitlines()
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.git("gc", "--prune=now", cwd=there)
+        copied_objects = subprocess.run(
+            ["/usr/bin/git", "-C", str(there), "cat-file", "--batch-all-objects",
+             "--batch-check=%(objectname)"], capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertTrue(set(objects).issubset(copied_objects))
+        _ = self.jj(there, "log")
+        _ = self.jj(there, "op", "log")
+        history = self.jj(there, "--at-op", operation, "log", "-r", "all()", "--no-graph",
+                          "-T", 'commit_id ++ "\\n"').stdout.splitlines()
+        self.assertIn(commit, history)
+        copied_operations = self.jj(there, "--ignore-working-copy", "op", "log", "--no-graph",
+                                    "-T", 'id ++ "\\n"').stdout.splitlines()
+        self.assertTrue(set(operations).issubset(copied_operations))
+
+    def test_a_fresh_git_move_refuses_missing_jj_history_and_keeps_source(self) -> None:
+        repo, _there, commit, _operation = self.colocated_clone_fixture()
+        (repo / ".git" / "objects" / commit[:2] / commit[2:]).unlink()
+        before = {str(p.relative_to(repo)): p.read_bytes()
+                  for p in repo.rglob("*") if p.is_file()}
+        moved = self.native_clone_run(repo)
+        self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertIn("Jujutsu", moved.stdout + moved.stderr)
+        after = {str(p.relative_to(repo)): p.read_bytes()
+                 for p in repo.rglob("*") if p.is_file()}
+        self.assertEqual(after, before, "a refused move changed its source")
+        self.assertTrue(repo.is_dir())
+        self.assertNotIn("moved successfully", moved.stdout)
+        retried = self.native_clone_run(repo)
+        self.assertNotEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn("Jujutsu", retried.stdout + retried.stderr)
+        self.assertEqual(
+            {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob("*") if p.is_file()},
+            before, "a retried move changed its source")
+
+    def git_refs(self, repo: Path, *namespaces: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-C", str(repo), "for-each-ref", "--format=%(refname) %(objectname)",
+             *namespaces], capture_output=True, text=True, check=True).stdout
+
+    def test_a_fresh_jj_move_keeps_unpushed_bookmarks_tags_and_jj_refs(self) -> None:
+        repo, there, _commit, _operation = self.colocated_clone_fixture()
+        _ = (repo / "feature-file").write_text("feature work\n", encoding="utf-8")
+        _ = self.jj(repo, "commit", "-m", "feature work")
+        _ = self.jj(repo, "bookmark", "create", "feature", "-r", "@-")
+        _ = self.jj(repo, "status")
+        self.git("tag", "local-tag", "feature", cwd=repo)
+        self.git("update-ref", "refs/jj/local-ref", "feature", cwd=repo)
+        refs = self.git_refs(repo, "refs/heads", "refs/tags", "refs/jj")
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.git_refs(there, "refs/heads", "refs/tags", "refs/jj"), refs)
+        _ = self.jj(there, "status")
+        self.assertIn("feature", self.jj(there, "bookmark", "list").stdout)
+        self.assertEqual((there / "feature-file").read_text(encoding="utf-8"), "feature work\n")
+
+    def test_a_retry_of_a_refused_jj_move_still_owns_its_clone(self) -> None:
+        repo, there, commit, _operation = self.colocated_clone_fixture()
+        loose = repo / ".git" / "objects" / commit[:2] / commit[2:]
+        saved = loose.read_bytes()
+        loose.unlink()
+        refused = self.native_clone_run(repo)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertTrue((there / ".git/agentbox-move-incomplete").is_file())
+        _ = loose.write_bytes(saved)
+        (repo / "file").unlink()
+        _ = (repo / "old-edit").write_text("source\n", encoding="utf-8")
+        _ = (there / "old-edit").write_text("target\n", encoding="utf-8")
+        _ = (there / "clone-only").write_text("not source work\n", encoding="utf-8")
+        old = time.time() - 7200
+        os.utime(repo / "old-edit", (old, old))
+        before = {str(p.relative_to(repo)): p.read_bytes()
+                  for p in repo.rglob("*") if p.is_file()}
+        retried = self.native_clone_run(repo)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertFalse((there / "file").exists(), "the retry resurrected a source deletion")
+        self.assertFalse((there / "clone-only").exists())
+        self.assertEqual((there / "old-edit").read_text(encoding="utf-8"), "source\n")
+        self.assertEqual({str(p.relative_to(repo)): p.read_bytes()
+                          for p in repo.rglob("*") if p.is_file()}, before)
+        _ = self.jj(there, "log")
+
+    def test_native_finish_retains_the_pending_marker_until_the_move_completes(self) -> None:
+        repo, there = self.native_clone_fixture()
+        moved = self.native_clone_run(repo, "move_to_git_native_finish devbox final\n")
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertTrue((there / ".git/agentbox-move-incomplete").is_file())
+        # A linked tree must clear the common clone's marker, not look for a .git directory.
+        completed = self.native_clone_run(repo, "".join([
+            f'MOVE_TO_NATIVE=("{repo}/linked"$\'\\t\'"{repo}/.git")\n',
+            'move_to_git_native_complete devbox\n']))
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertFalse((there / ".git/agentbox-move-incomplete").exists())
+
+    def test_a_move_clears_pending_clones_only_after_all_late_guards_pass(self) -> None:
+        for late_failure in (True, False):
+            with self.subTest(late_failure=late_failure):
+                if not late_failure:
+                    self.doCleanups()
+                    self.tearDown()
+                    self.setUp()
+                _ = self.moving_session()
+                self.set_pids(999999901)
+                self.set_panes({999999900: ("%81", "agents:4.1")})
+                self.target()
+                self.assertEqual(self.move_to().returncode, 0)
+                [job] = self.jobs()
+                self.set_pids()
+                cleared = self.root / "CLONES_COMPLETED"
+                override = 'move_to_mark() { return 1; }\n' if late_failure else ""
+                moved = self.run_bash("".join([
+                    f'move_to_git_native_complete() {{ touch "{cleared}"; }}\n',
+                    override, f'move_to_run "{job}"\n']),
+                    {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+                self.assertEqual(moved.returncode, 1 if late_failure else 0, moved.stdout + moved.stderr)
+                self.assertEqual(cleared.exists(), not late_failure, moved.stdout + moved.stderr)
+
+    def test_a_shared_git_destination_gets_jj_objects_without_changing_its_refs(self) -> None:
+        repo, there, commit, operation = self.colocated_clone_fixture()
+        there.parent.mkdir(parents=True, exist_ok=True)
+        _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.root / "origin.git"), str(there)], check=True)
+        self.git("branch", "other-session", cwd=there)
+        refs = self.git_refs(there)
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        history = self.jj(there, "--at-op", operation, "log", "--no-graph", "-r", "all()",
+                          "-T", 'commit_id ++ "\\n"').stdout.splitlines()
+        self.assertIn(commit, history)
+        _ = self.jj(there, "status")
+        self.assertEqual(self.git_refs(there), refs)
+
+    def test_a_shared_git_destination_refuses_missing_jj_history(self) -> None:
+        repo, there, commit, _operation = self.colocated_clone_fixture()
+        there.parent.mkdir(parents=True, exist_ok=True)
+        _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.root / "origin.git"), str(there)], check=True)
+        (repo / ".git/objects" / commit[:2] / commit[2:]).unlink()
+        before = {str(p.relative_to(repo)): p.read_bytes()
+                  for p in repo.rglob("*") if p.is_file()}
+        moved = self.native_clone_run(repo)
+        self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertIn("Jujutsu", moved.stdout + moved.stderr)
+        self.assertEqual({str(p.relative_to(repo)): p.read_bytes()
+                          for p in repo.rglob("*") if p.is_file()}, before)
+
+    def test_fresh_delta_passes_do_not_rechecksum_the_tree_or_change_frozen_modes(self) -> None:
+        repo, there = self.native_clone_fixture()
+        frozen = repo / "frozen"
+        frozen.mkdir()
+        _ = (frozen / "proof").write_text("frozen\n", encoding="utf-8")
+        frozen.chmod(0o555)
+        moved = self.native_clone_run(repo, "".join([
+            f'rm "{repo}/file"\n',
+            f'printf later >"{repo}/later-file"\n',
+            'move_to_copy devbox hold hold && move_to_copy devbox final after\n']))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        calls = (self.root / "RSYNC").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sum("--checksum" in call for call in calls), 1, calls)
+        self.assertTrue(any("--files-from=" in call and "--delete-missing-args" in call for call in calls), calls)
+        delta_modes = [call for call in calls if "--existing" in call and "--files-from=" in call]
+        self.assertTrue(delta_modes, calls)
+        for call in delta_modes:
+            self.assertEqual(shlex.split(call)[0], "-lptgoH", "a delta modes pass must not recurse")
+        self.assertEqual((there / "frozen").stat().st_mode & 0o777, 0o555)
+        self.assertEqual(frozen.stat().st_mode & 0o777, 0o555)
+        self.assertFalse((there / "file").exists())
+        self.assertEqual((there / "later-file").read_text(encoding="utf-8"), "later")
+
+    def test_unsupported_or_symlinked_jj_storage_is_refused_before_target_writes(self) -> None:
+        for kind in ("opaque-index", "symlink"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    self.doCleanups()
+                    self.tearDown()
+                    self.setUp()
+                repo, there, _commit, _operation = self.colocated_clone_fixture()
+                if kind == "opaque-index":
+                    _ = (repo / ".jj/repo/index/type").write_text("opaque", encoding="utf-8")
+                else:
+                    _ = (repo / ".jj").rename(repo / ".jj-real")
+                    (repo / ".jj").symlink_to(repo / ".jj-real", target_is_directory=True)
+                before = {str(p.relative_to(repo)): p.read_bytes()
+                          for p in repo.rglob("*") if p.is_file()}
+                moved = self.native_clone_run(repo)
+                self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn("Jujutsu", moved.stdout + moved.stderr)
+                self.assertFalse(there.exists(), "an unsupported source wrote the destination")
+                self.assertEqual({str(p.relative_to(repo)): p.read_bytes()
+                                  for p in repo.rglob("*") if p.is_file()}, before)
+
+    def test_a_shared_jj_preflight_checks_logs_without_fsck_or_reindex(self) -> None:
+        repo, there, _commit, _operation = self.colocated_clone_fixture()
+        there.parent.mkdir(parents=True, exist_ok=True)
+        _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.root / "origin.git"), str(there)], check=True)
+        calls = self.root / "HISTORY_CHECKS"
+        write_stub(self.stubs, "jj",
+                   f'printf "jj %s\\n" "$*" >>"{calls}"; exec "{self.env["STUB_JJ_BINARY"]}" "$@"')
+        write_stub(self.stubs, "git", f'printf "git %s\\n" "$*" >>"{calls}"; exec /usr/bin/git "$@"')
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        checked = calls.read_text(encoding="utf-8")
+        self.assertIn("op log", checked)
+        self.assertIn("log --no-graph", checked)
+        self.assertNotIn("fsck", checked)
+        self.assertNotIn("debug reindex", checked)
+
+    def test_an_owned_jj_clone_does_not_restore_deleted_refs_on_retry(self) -> None:
+        repo, there, _commit, _operation = self.colocated_clone_fixture()
+        _ = (repo / "feature-file").write_text("feature work\n", encoding="utf-8")
+        _ = self.jj(repo, "commit", "-m", "feature work")
+        _ = self.jj(repo, "bookmark", "create", "feature", "-r", "@-")
+        _ = self.jj(repo, "status")
+        self.git("tag", "deleted-tag", "feature", cwd=repo)
+        self.git("update-ref", "refs/jj/deleted-ref", "feature", cwd=repo)
+        first = self.native_clone_run(repo)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        _ = self.jj(repo, "bookmark", "delete", "feature")
+        _ = self.jj(repo, "status")
+        self.git("tag", "-d", "deleted-tag", cwd=repo)
+        self.git("update-ref", "-d", "refs/jj/deleted-ref", cwd=repo)
+        retried = self.native_clone_run(repo)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertEqual(self.git_refs(there, "refs/heads", "refs/tags", "refs/jj"),
+                         self.git_refs(repo, "refs/heads", "refs/tags", "refs/jj"))
+        _ = self.jj(there, "status")
+        self.assertNotIn("feature", self.jj(there, "bookmark", "list").stdout)
+
+    def test_jj_metadata_io_failures_always_explain_the_refusal(self) -> None:
+        repo, there, _commit, _operation = self.colocated_clone_fixture()
+        for failure in ("find", "git-target"):
+            with self.subTest(failure=failure):
+                stub = 'find() { return 1; }\n' if failure == "find" else (
+                    'cat() { if [[ "$1" == */store/git_target ]]; then return 1; fi; command cat "$@"; }\n')
+                moved = self.run_bash("".join([
+                    stub, f'MOVE_TO_MIRROR=("{repo}")\nMOVE_TO_WHY=""\n',
+                    'if move_to_clone_missing devbox; then exit 11; fi\n',
+                    'printf "REFUSAL: %s\\n" "$MOVE_TO_WHY"\n']))
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn("REFUSAL: Jujutsu", moved.stdout)
+                self.assertFalse(there.exists(), "a metadata read failure wrote the destination")
 
     def test_a_repository_the_target_lacks_is_cloned_there_before_the_hang_up(self) -> None:
         """The object store is the big part of a tree, so the clone is made before the hang-up and
@@ -3482,6 +3856,7 @@ class AgentboxMove(unittest.TestCase):
         proc = subprocess.Popen(["bash", "-c", f'source "{AGENTBOX}"\nsay() {{ echo "$*"; }}\nmove_to_wait_flight g-mine\necho DONE'],
                                 env={**self.env, "AGENTBOX_MOVE_FLIGHT_POLL": "0.2", "XDG_CACHE_HOME": str(self.root / "cache")},
                                 stdout=subprocess.PIPE, text=True)
+        assert proc.stdout is not None
         first = proc.stdout.readline()
         self.assertIn("waiting: 2 moves in flight:", first)
         self.assertIn("g-other0", first)

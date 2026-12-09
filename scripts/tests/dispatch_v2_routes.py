@@ -63,37 +63,16 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
   for each operation's `in: query` parameter names. A commit that no longer holds the file gives the document that
   its server release (the legion-envoy-v* tag that names the commit) attaches, checked against that release's
   SHA256SUMS (dispatch://INFRA-4077/artifact/plan-md, "(D)").
-- chief-dashboard/tests/data/dispatch_v2/lists.json, the projects, agents and issues lists (an envelope with `total`
-  above `limit`): "$U/api/v2/projects?limit=2", "$U/api/v2/agents?limit=2", "$U/api/v2/issues?project=BET&limit=2".
-- issue-bet-3.json, issue-bet-75-reach.json and issue-infra-49-reach.json in that directory, the issue item plain and
-  with include=reach (on 2026-11-30 BET-75 had no route holder and INFRA-49 had one): "$U/api/v2/issues/BET-3",
-  "$U/api/v2/issues/BET-75?include=reach", "$U/api/v2/issues/INFRA-49?include=reach".
-- events-bet-3.json in that directory, the events envelope over the seq window that
-  chief-dashboard/tests/data/dispatch_check/bet-3.json records (it keeps its recorded events, seq 105 to 114):
+- scripts/tests/dispatch_v2/lists.json, the projects, agents and issues lists (an envelope with `total` above
+  `limit`): "$U/api/v2/projects?limit=2", "$U/api/v2/agents?limit=2", "$U/api/v2/issues?project=BET&limit=2".
+- events-bet-3.json in that directory, the events envelope of BET-3 over seq 105 to 114:
   "$U/api/v2/issues/BET-3/events?after=104&limit=2".
-- versions-bet-83-explainer.json, versions-bet-74-plan.json and version-bet-74-plan.json:
-  "$U/api/v2/artifacts/<id>/versions?limit=200", with each id from "$U/api/v2/issues/BET-83" and
-  "$U/api/v2/issues/BET-74"; "$U/api/v2/artifacts/<plan id of BET-74>/versions/<n>" for the first version that holds
-  a date.
-- artifact-text.json and artifact-by-slug-text.json, a document's text by id and by slug:
-  "$U/api/v2/artifacts/<spec id of BET-3>?include=text",
-  "$U/api/v2/issues/BET-83/artifacts?slug=<a -script slug>&include=text".
-- asks-infra.json and asks-ossv.json, for P in INFRA and OSSV: "$U/api/v2/asks?state=open&project=$P&limit=200" and
-  "$U/api/v2/issues/<key>" for each ask's issue, read in the same minute as the id order of the same asks on the
-  earlier API version. The command for that id order names a route of that version, so only the plan holds it.
-- ask-thread.json, comment.json and message.json: "$U/api/v2/asks/<BET-3 recorded ask id>?include=thread",
-  "$U/api/v2/comments/<a comment id of bet-3.json>", "$U/api/v2/messages/<a message id of messages-infra-460.json>".
-- references.json: "$U/api/v2/references?to=<the BET-3 recorded reference>&limit=2".
-- references-blocks.json, the references to a document where one node references several of its blocks, so a row's
-  `block` is part of its identity: "$U/api/v2/references?to=dispatch://INFRA-4077/spec&limit=200", trimmed with
-  jq '{node: (.node | {kind, id, ref})} + {items: [.items[] | {kind, direction, node: (.node | {kind, id, ref})}
-  + (if has("block") then {block: (.block | if . then {kind, id, ref} else null end)} else {} end)
-  + {created_at, source_seq}], total, limit, offset}'
+- message.json in that directory: "$U/api/v2/messages/<a message id of
+  "$U/api/v2/issues/INFRA-460/messages?limit=2">".
 - as-of-headers-v1-issues.txt in that directory, the `Dispatch-As-Of` and `Dispatch-As-Of-Absent` headers of
   production's answer to a page of an issue list read at a cut (2026-12-01): a capture of the earlier API version's
   issue list, as no /api/v2 list answered at a cut. Its pointers name `/issues/*`, that version's list member, where
   /api/v2 names `/items/*`. The command names a route of that version, so only the plan holds it.
-- messages-infra-460.json: "$U/api/v2/issues/INFRA-460/messages?limit=2".
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):
   "$U/api/v2/issues?updated_since=2026-11-30T00:00:00Z".
 - query-key-unknown-as-of.json and query-key-unknown-after.json, the same refusal naming `as_of` on a later page of
@@ -101,10 +80,7 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
   a rolling release (read with -sS on 2026-12-01, production /healthz 36267ca7):
   "$U/api/v2/issues?project=INFRA&limit=2&offset=2&as_of=<an RFC 3339 time a few minutes before the run>",
   "$U/api/v2/agents?limit=2&offset=0&after=<a session id>".
-- post-message.json, the 201 answer of the standup POST: not production, which takes no write from this move, but the
-  local Dispatch stack of the same-result harness: POST /api/v2/issues/<KEY>/messages with the standup body.
-- scripts/tests/dispatch_v2/sami-said.json: "$U/api/v2/issues?updated_from=<T>&limit=2",
-  "$U/api/v2/issues/<key>/events?sort=-seq&limit=1".
+- sami-said.json: "$U/api/v2/issues?updated_from=<T>&limit=2", "$U/api/v2/issues/<key>/events?sort=-seq&limit=1".
 """
 
 from __future__ import annotations
@@ -126,7 +102,6 @@ from pathlib import Path
 DATA = Path(__file__).resolve().parent / "dispatch_v2"
 ROUTES = DATA / "routes.json"
 CALLS = DATA / "calls.json"
-SHAPES = Path(__file__).resolve().parents[2] / "chief-dashboard" / "tests" / "data" / "dispatch_v2"
 DOCUMENT = "packages/contracts/schemas/dispatch-openapi-v2.json"
 TEST_ROUTES = "/api/v2/_test/"
 OPERATIONS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
@@ -308,7 +283,7 @@ def captured_absent() -> str:
     (as-of-headers-v1-issues.txt), into the /api/v2 envelope: comma-joined RFC 6901 pointers with `*` in the row's
     place, `/items/*` where the earlier version has `/issues/*`. It names the members production leaves out most often,
     an issue's components."""
-    headers = dict(line.split(": ", 1) for line in (SHAPES / "as-of-headers-v1-issues.txt").read_text().splitlines())
+    headers = dict(line.split(": ", 1) for line in (DATA / "as-of-headers-v1-issues.txt").read_text().splitlines())
     return headers["Dispatch-As-Of-Absent"].replace("/issues/*", "/items/*")
 
 

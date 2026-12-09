@@ -213,12 +213,10 @@ MIN_LIFETIME_ENV = "GH_APP_TOKEN_MIN_LIFETIME"
 ENROLLMENT_MARKER = "enrollment.pending"
 ENROLLMENT_MARKER_FRESH_SECONDS = 160
 ENROLLMENT_WAIT_SECONDS = 300
-# The lines the agent-secrets client prints while it waits for the launcher itself, before its
-# own refusal or its success; neither is ever the cause of a failed call (broker_failure_cause).
-CLIENT_ENROLLMENT_NOTICES = (
-    "agent-secrets: the launcher is still enrolling this process (",
-    "agent-secrets: still waiting for the launcher's ",
-)
+# Each line that the agent-secrets client starts on stderr on this shim's path starts with this,
+# except a flag-parse error and the usage text after it; a message that holds a newline (a
+# multi-line enrollment.error, chain.go) goes on over lines without it (broker_failure_cause).
+CLIENT_STDERR_PREFIX = "agent-secrets: "
 
 
 class AppTokenError(Exception):
@@ -759,17 +757,23 @@ def box_key_dir() -> Path:
 
 
 def broker_failure_cause(stderr: str) -> str:
-    """The cause of a failed broker call: the first line of its stderr that is not one of the
-    client's notices that it waits for a launcher still enrolling the box. The client names the
-    cause on that line (broker unreachable, an old broker that cannot narrow, an old client that
-    lacks a flag) and never a value there; the release itself goes only to stdout. A notice comes
-    only once wait_for_box_enrollment's own bound ran out with the marker still fresh, and the
-    client's refusal after it says what it waited for, or the later step that failed once the
-    launcher finished."""
-    for line in stderr.strip().splitlines():
-        if line and not line.startswith(CLIENT_ENROLLMENT_NOTICES):
+    """The cause of a failed broker call: the last line of the client's stderr that starts with
+    CLIENT_STDERR_PREFIX. On this shim's path the client (legion-envoy-v35.99.0,
+    packages/envoy/cmd/cipher/main.go's cmdExec) writes its notices first (a launcher still
+    enrolling the box, an identity source it passed over, a sign-in it cannot keep renewed, a
+    request that waits for a person) and the line that ends the command last, and then exits. A
+    notice can hold the broker's own words, so the place of the line, not its text, tells the cause.
+    Where the command itself fails after the release, the last such line names the released secrets,
+    and it stands as the cause. A message that holds a newline goes on over lines without the
+    prefix, so its first line is the one reported. A flag-parse error writes its error line and then
+    the usage text, and no line of it has the prefix, so where no line has it the cause is the first
+    line that is not empty. The client writes no value on stderr; the release itself goes only to
+    stdout."""
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith(CLIENT_STDERR_PREFIX):
             return line
-    return "no message"
+    return lines[0] if lines else "no message"
 
 
 def wait_for_box_enrollment() -> None:

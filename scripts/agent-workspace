@@ -37,9 +37,9 @@ THE HAZARD. A worktree and a `--shared` clone both die with their source.
   - A `--shared` clone is NOT registered with the source: the source's `git gc` can prune an
     object the borrower alone still needs. So `--separate-repo` turns automatic maintenance off
     in the source (`gc.auto 0`, `maintenance.auto false`) before it clones, records the borrower
-    in `<source>/.git/agent-workspace-borrowers`, and refuses when it cannot do either. `rm`
-    takes the line out again. A worktree needs none of this: git counts a worktree's HEAD and
-    index as reachable.
+    in `<source>/.git/agent-workspace-borrowers`, and refuses when it cannot do either.
+    `rm` reads that source from the clone's alternates, even with a local jj store.
+    It removes only the deleted clone's row. Git tracks worktrees without this list.
 
 REMOVING. A directory deletion is not enough for a worktree: the source keeps a registration in
 `.git/worktrees/<name>` until it is cleared, and jj keeps the workspace in its op log until
@@ -51,8 +51,11 @@ registration an earlier plain deletion left behind, by removing that one entry r
 running a prune (shims/git refuses a bare `git worktree prune` in an agent session, because from
 inside a box every other box's worktree looks missing and a prune deletes live registrations);
 and it deletes the workspace's branch from the shared source when a remote already holds every
-commit on it, which loses nothing, keeping anything `git branch -d` refuses. `--keep-branch`
-leaves the branch alone.
+commit on it, which loses nothing, and keeps a branch with any commit no remote has. A
+remote-tracking ref that holds the branch is confirmed against the remote's own refs first, since a
+stale one would otherwise pass. It keeps the branch too when it cannot read a remote, and refuses to
+remove a tree whose HEAD only a stale tracking ref holds, as unpushed work. `--keep-branch` leaves
+the branch alone.
 
 WHERE THEY GO. `/mnt/nvme/<user>/worktrees` on a machine with that disk, else `~/.worktrees`
 (`ws_roots`). Trees already under `~/.worktrees` stay there and keep working: `list`, `rm` and
@@ -70,7 +73,9 @@ import pwd
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 BORROWERS = "agent-workspace-borrowers"
@@ -84,9 +89,11 @@ NVME = Path("/mnt/nvme")
 ADD_LOCKS = ("agent session: locked on add (AGENTC-431)", "jj shim: locked on add (AGENTC-431)")
 
 
-def run(args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def run(
+    args: list[str], cwd: Path | None = None, check: bool = True, input: str | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        args, cwd=cwd, env=GIT_ENV, capture_output=True, text=True, check=check, timeout=1800
+        args, cwd=cwd, env=GIT_ENV, capture_output=True, text=True, check=check, timeout=1800, input=input
     )
 
 
@@ -259,6 +266,49 @@ def git_dir(source: Path) -> Path:
     return source / ".git"
 
 
+def not_on_a_remote(cwd: Path, rev: str) -> str:
+    """Why no remote may hold every commit of `rev`, as one line; empty when a remote does.
+
+    The remote-tracking refs are this checkout's memory of each remote, read first because they
+    cost nothing. When none of them holds `rev`, no remote is known to have it, and that answer
+    stands. When one does, the memory can be stale: the remote deleted the branch and nothing has
+    pruned the tracking ref. So the remotes themselves are asked, and `rev` counts as held only when
+    a ref a remote advertises now contains it. On 2026-12-07 rm deleted a branch that only a stale
+    tracking ref held, and the next `fetch --prune` left its commit on no ref anywhere.
+    """
+    local = run(["git", "rev-list", "-1", rev, "--not", "--remotes"], cwd=cwd, check=False)
+    if local.returncode != 0:
+        return (local.stderr.strip().splitlines() or ["git rev-list failed"])[0]
+    if local.stdout.strip():
+        return "a commit on it is on no remote"
+    advertised: set[str] = set()
+    unread: list[str] = []
+    for remote in run(["git", "remote"], cwd=cwd, check=False).stdout.split():
+        listed = run(["git", "ls-remote", remote], cwd=cwd, check=False)
+        if listed.returncode != 0:
+            unread.append(f"{remote}: {(listed.stderr.strip().splitlines() or ['git ls-remote failed'])[0]}")
+            continue
+        advertised.update(line.split("\t", 1)[0] for line in listed.stdout.splitlines() if "\t" in line)
+    # Only a commit this checkout holds can bound the walk; a tip it lacks cannot contain `rev`'s
+    # commits as far as this checkout can tell, so --ignore-missing drops it. Asking about a tip the
+    # checkout lacks must not fetch it: in a partial clone each such question starts a lazy `git
+    # fetch`, and --missing turns that off. ~/src/agent-infra is a blob:none clone whose origin
+    # advertises 17,690 refs, and on 2026-12-07 a `git cat-file` over them started one fetch about
+    # every 40 s and rm ran 16 min without ending. `--not` does not reach revisions read from
+    # --stdin, so each one carries its own `^`.
+    beyond = run(
+        ["git", "rev-list", "-1", "--missing=allow-promisor", "--ignore-missing", rev, "--stdin"],
+        cwd=cwd, check=False, input="".join(f"^{sha}\n" for sha in sorted(advertised)),
+    )
+    if beyond.returncode != 0:
+        return (beyond.stderr.strip().splitlines() or ["git rev-list failed"])[0]
+    if not beyond.stdout.strip():
+        return ""
+    if unread:
+        return "cannot read " + "; ".join(unread)
+    return "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
+
+
 def unpushed_work(ws: Path) -> str:
     """What THIS tree holds that no remote has, as one line; empty when nothing.
 
@@ -275,9 +325,10 @@ def unpushed_work(ws: Path) -> str:
     found: list[str] = []
     if status.stdout.strip():
         found.append(f"{len(status.stdout.strip().splitlines())} uncommitted paths")
-    if run(["git", "rev-list", "-1", "HEAD", "--not", "--remotes"], cwd=ws, check=False).stdout.strip():
+    why = not_on_a_remote(ws, "HEAD")
+    if why:
         branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ws, check=False).stdout.strip()
-        found.append(f"commits on {branch}" if branch else "commits on a detached HEAD")
+        found.append(f"commits on {branch or 'a detached HEAD'}: {why}")
     return ", ".join(found)
 
 
@@ -308,15 +359,16 @@ def write_borrowers(source: Path, paths: list[str]) -> None:
 # ---------------------------------------------------------------- classification
 
 
-def classify(child: Path) -> dict:
+def classify(child: Path) -> dict[str, Any]:
     """What this child of the workspaces root really is, and whether its source is reachable.
 
     `source` is the canonical CHECKOUT the tree depends on, not the internal directory its
     pointer names: a reader has to know which checkout to put back, and `<src>/.git/worktrees/<id>`
     does not say that in a way anyone can act on.
     """
-    info: dict = {"path": child, "kind": "unknown", "source": None, "broken": None}
+    info: dict[str, Any] = {"path": child, "kind": "unknown", "source": None, "broken": None}
     dot = child / ".git"
+    alt = dot / "objects" / "info" / "alternates"
     # A colocated jj workspace has BOTH a .jj directory and a .git worktree pointer file. It is a
     # jj workspace: `git worktree remove` would take the git side away and leave the workspace in
     # the jj store, which only `jj workspace forget` removes.
@@ -333,11 +385,11 @@ def classify(child: Path) -> dict:
             if not target.exists():
                 info["broken"] = f"its jj store in {info['source']} is gone"
             return info
-        # `.jj/repo` is a DIRECTORY: this tree owns its store rather than sharing one. Its
-        # backing git objects are its own too, and they are the bytes that matter.
-        info["kind"] = "jj-clone"
-        info["git_bytes"] = tree_size(child / ".jj") + (tree_size(dot) if dot.is_dir() else 0)
-        return info
+        # A local jj store can still use a git clone that borrows its objects.
+        if not alt.is_file():
+            info["kind"] = "jj-clone"
+            info["git_bytes"] = tree_size(child / ".jj") + (tree_size(dot) if dot.is_dir() else 0)
+            return info
     if dot.is_file():
         info["kind"] = "worktree"
         text = dot.read_text().strip()
@@ -349,24 +401,23 @@ def classify(child: Path) -> dict:
             info["broken"] = f"its source checkout {info['source']} is gone"
         return info
     if dot.is_dir():
-        alt = dot / "objects" / "info" / "alternates"
         info["kind"] = "shared-clone" if alt.is_file() else "clone"
         if alt.is_file():
             targets = [Path(line.strip()) for line in alt.read_text().splitlines() if line.strip()]
             first = targets[0] if targets else None
             info["store"] = first
-            # <src>/.git/objects -> <src>
-            info["source"] = first.parents[1] if first and len(first.parents) > 1 else first
+            if first and first.is_absolute() and first.name == "objects" and first.parent.name == ".git":
+                info["source"] = first.parent.parent
             missing = [t for t in targets if not t.exists()]
             if missing:
-                info["broken"] = f"the objects it borrows from {info['source']} are gone"
+                info["broken"] = f"the borrowed object store {missing[0]} is gone"
         info["git_bytes"] = tree_size(dot)
         return info
     info["kind"] = "not-a-repository"
     return info
 
 
-def broken_advice(info: dict) -> str:
+def broken_advice(info: dict[str, Any]) -> str:
     return (
         f"    This tree cannot be used: {info['broken']}.\n"
         f"    Either put the source back where it was, or take this tree away\n"
@@ -408,11 +459,47 @@ def cmd_new(args: argparse.Namespace) -> int:
         run(["git", "clone", url, str(dest)])
         made = "independent clone"
     elif args.separate_repo:
+        target = None
+        branch = name if args.branch is None else args.branch
+        if args.base is not None or args.branch is not None:
+            valid = run(["git", "check-ref-format", "--branch", branch], cwd=source, check=False)
+            if valid.returncode != 0 or valid.stdout.strip() != branch:
+                die(f"invalid branch name: {branch!r}")
+            base = "HEAD" if args.base is None else args.base
+            resolved = run(
+                ["git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"],
+                cwd=source,
+                check=False,
+            )
+            if resolved.returncode != 0:
+                die(f"base {base!r} in {source} is not a commit")
+            target = resolved.stdout.strip()
         # git gc in the source does not know a --shared clone exists, so stop it first.
         run(["git", "config", "gc.auto", "0"], cwd=source)
         run(["git", "config", "maintenance.auto", "false"], cwd=source)
-        run(["git", "clone", "--shared", str(source), str(dest)])
-        write_borrowers(source, read_borrowers(source) + [str(dest)])
+        clone = ["git", "clone", "--shared"]
+        if target is not None:
+            clone.append("--no-checkout")
+        # A failed checkout must not leave a clone or a borrower entry at the requested path.
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".agent-workspace-") as scratch:
+            checkout = Path(scratch) / "checkout"
+            run([*clone, str(source), str(checkout)])
+            if target is not None:
+                # The fresh clone inherits one local branch from the source checkout.
+                inherited = run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=checkout, check=False)
+                if inherited.returncode == 0:
+                    initial_ref = inherited.stdout.strip()
+                    requested_ref = f"refs/heads/{branch}"
+                    if requested_ref.startswith(initial_ref + "/") or initial_ref.startswith(requested_ref + "/"):
+                        run(["git", "update-ref", "-d", initial_ref], cwd=checkout)
+                switch = run(["git", "switch", "-C", branch, target], cwd=checkout, check=False)
+                if switch.returncode != 0:
+                    die(f"could not check out {branch!r} in {dest}:\n{switch.stderr.strip()}")
+            try:
+                checkout.rename(dest)
+            except OSError as error:
+                die(f"could not place the clone at {dest}: {error}")
+        write_borrowers(source, read_borrowers(source) + [os.path.realpath(dest)])
         print(
             f"agent-workspace: automatic gc is now off in {source} and {dest} is recorded in\n"
             f"  {borrowers_file(source)}; this clone's objects live in {git_dir(source)} and it\n"
@@ -481,7 +568,8 @@ def cmd_list(args: argparse.Namespace) -> int:
                 extra = f"  own object store {human(info.get('git_bytes', 0))}"
                 bad += 1
             elif info["kind"] == "shared-clone":
-                extra = f"  own refs, objects borrowed from {info['source']}"
+                source = info["source"] or info.get("store") or "an unspecified object store"
+                extra = f"  own refs, objects borrowed from {source}"
             elif info["source"]:
                 extra = f"  objects in {info['source']}"
             print(f"  {info['kind']:<17} {child.name}{extra}")
@@ -620,14 +708,20 @@ def cmd_rm(args: argparse.Namespace) -> int:
             die(f"{source} still registers {dest} after the remove; look in {git_dir(source)}/worktrees")
         print(f"agent-workspace: removed the worktree and its registration in {source}")
         # The branch this workspace carried is litter in a checkout every session shares. Delete
-        # it only when a remote already holds every commit on it, which loses nothing; `git
-        # branch -d` is the check as well as the delete, and anything it refuses is left alone.
+        # it only when a remote already holds every commit on it, which loses nothing. The remotes
+        # answer that (`not_on_a_remote`), not `git branch -d`: -d asks whether the branch is merged
+        # into its upstream or, with none, into the source checkout's HEAD, and the shared checkout
+        # sits on a branch of its own, so -d kept every pushed workspace branch (two on 2026-11-21).
+        # git still refuses -D for a branch checked out in any worktree, and says so.
         if branch and not args.keep_branch:
-            gone = run(["git", "branch", "-d", branch], cwd=source, check=False)
-            if gone.returncode == 0:
-                print(f"agent-workspace: deleted branch {branch} in {source} (a remote has all of it)")
+            why = not_on_a_remote(source, f"refs/heads/{branch}")
+            if not why:
+                gone = run(["git", "branch", "-D", branch], cwd=source, check=False)
+                why = "" if gone.returncode == 0 else (gone.stderr.strip().splitlines() or ["git branch -D failed"])[0]
+            if why:
+                print(f"agent-workspace: branch {branch} is kept in {source}: {why}")
             else:
-                print(f"agent-workspace: branch {branch} is kept in {source}: {gone.stderr.strip().splitlines()[0]}")
+                print(f"agent-workspace: deleted branch {branch} in {source} (a remote has all of it)")
         return 0
 
     if info["kind"] == "jj-workspace" and info["source"] and info["source"].exists():
@@ -644,34 +738,45 @@ def cmd_rm(args: argparse.Namespace) -> int:
         print(f"agent-workspace: forgot the jj workspace in {source} and removed {dest}")
         return 0
 
-    source = resolve_source(repo_name) if (src_root() / repo_name).exists() else None
-    if info["kind"] == "shared-clone" and source is not None:
-        write_borrowers(source, [p for p in read_borrowers(source) if p != str(dest)])
-        print(f"agent-workspace: dropped {dest} from {borrowers_file(source)}")
     if info["broken"] and info["kind"] == "worktree":
         print(
             f"agent-workspace: {dest} is a worktree whose source checkout is gone, so no source\n"
             f"  holds a registration to clear; removing the directory is the whole job."
         )
-    shutil.rmtree(dest, ignore_errors=True)
+    source = info["source"] if info["kind"] == "shared-clone" else None
+    removed = os.path.realpath(dest) if source is not None else None
+    try:
+        shutil.rmtree(dest)
+    except OSError as error:
+        die(f"could not remove {dest}: {error}")
+    if source is not None:
+        borrowers = read_borrowers(source)
+        kept = [p for p in borrowers if os.path.realpath(p) != removed]
+        if kept != borrowers:
+            write_borrowers(source, kept)
+            print(f"agent-workspace: dropped {dest} from {borrowers_file(source)}")
     print(f"agent-workspace: removed {dest}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="agent-workspace", description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(prog="agent-workspace", description=(__doc__ or "agent-workspace").splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
 
     n = sub.add_parser("new", help="make a workspace of one repository (a worktree by default)")
     n.add_argument("repo", help="repository name under ~/src, or a path to its canonical checkout")
-    n.add_argument("name", help="workspace name; also the branch name unless --branch says otherwise")
+    n.add_argument("name", help="workspace name; also the name of a new branch unless --branch says otherwise")
     n.add_argument("--path", help="put it here instead of <workspaces root>/<repo>/<name>")
-    n.add_argument("--branch", help="branch to check out or create (default: the workspace name)")
-    n.add_argument("--base", help="start the new branch here (default: origin's default branch)")
+    n.add_argument("--branch", help="branch to check out or create")
+    n.add_argument(
+        "--base",
+        help="starting commit for a new branch (default: origin's default branch for Git worktrees; "
+        "source HEAD for separate repositories)",
+    )
     n.add_argument(
         "--separate-repo",
         action="store_true",
-        help="its own refs and config, objects borrowed from the source (git clone --shared)",
+        help="borrow objects with own refs and config; resolve an explicit --base in the source",
     )
     n.add_argument(
         "--independent",

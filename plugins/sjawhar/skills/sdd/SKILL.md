@@ -12,7 +12,7 @@ Where this skill and a stock workflow skill (`subagent-driven-development`, `wri
 - Plan: you, with `writing-plans`. When the request has several independent avenues, one `planner` per avenue (`task` with `agent: "planner"`); you integrate their plans.
 - Implement, debug, acceptance: `task` with `agent: "deep"`.
 - Review plans and PRs: `task` with `agent: "reviewer"`.
-- Bounded research or advice: `task` with `agent: "oracle"` (read-only).
+- Bounded research or advice: `task` with `agent: "deep"` (read-only).
 
 You do not implement, hand the plan to another session, or serialize disjoint work. Put no cheap agent (`sonic`, `scout`, a bare `task`) in these roles: its confident plan or review misses the decision the work turns on.
 
@@ -59,8 +59,8 @@ Judge the result against the issue's goal and every requirement, not only the pl
 ## 8. Keep the issue status current
 
 - Move the root and every child issue you own at each transition: `in_progress` when implementation starts, `testing` when acceptance starts, `needs_review` once the PR is open and its merge packet sent, `done` when your own check through the real surface (what a user of the change touches, not a test, fixture or log line) shows it working in production. A green suite, a harness screenshot or a merge is groundwork, not `done`. On another tracker keep the same states.
-- Every piece of work you own is a child issue of the root before it waits on anything: each PR, held slice, defect found in review, and promise you made in a PR, comment or message. Create it when you defer or find it, as `backlog`, with what it waits on in its spec; a wait on Sami is an ask on it. Each row of a local todo or handoff file names its issue key.
-- Read `references/review-and-merge.md` before each status move: it holds the other status rules, the owner audit and producer-contract visibility.
+- A wait on Sami is an ask on the issue.
+- Read `references/review-and-merge.md` before each status move: it holds the other status rules and producer-contract visibility.
 
 ## 9. Finish
 

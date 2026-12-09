@@ -467,8 +467,11 @@ fi
 # later overlay's list replaces an earlier one's, so it must carry all three. Its
 # skills.customDirectories holds, in this order, the directories the local overlay, omp/config.yml
 # and the profile's own agent/config.yml list (oryx's names ~/src/dojo/skills), then the skill pools
-# skills-sources.json names: <root>/skills under this checkout, or the pool's ompSkillsDir. omp
-# skips one that does not exist, so a pool a machine lacks costs nothing. omp reads the setting at
+# skills-sources.json names: <root>/skills under this checkout, or the pool's ompSkillsDir. A pool
+# whose `marketplace` the machine's ${XDG_CONFIG_HOME:-$HOME/.config}/omp/skip-marketplaces names
+# is left out with that marketplace's plugins (installers/omp.sh): Sami wants no core-ops skill on
+# a machine that skips core-ops (dispatch://HOME-406). omp
+# skips a directory that does not exist, so a pool a machine lacks costs nothing. omp reads the setting at
 # every skill discovery; the pools came from an extension's resources_discover until 2026-11-28,
 # which omp's rediscovery for an unknown skill:// name drops (dispatch://HOME-380), so a session
 # lost every pool the first time it named a skill it lacked. The list also replaces a project's own
@@ -495,13 +498,17 @@ scope_build() { # scope_build AGENT_DIR CONTEXT HOST
     local built="$1/mcp.json.built.$$" settings="$1/config.scopes.yml"
     local -x SCOPE_MANIFEST="$DOTFILES_DIR/omp/scopes.yml" SCOPE_CONTEXT="$2" SCOPE_HOST="$3" \
         SCOPE_CONFIG="$overlay" SCOPE_LOCAL="$local_overlay" SCOPE_PROFILE="$1/config.yml" \
-        SCOPE_POOLS="$DOTFILES_DIR/skills-sources.json" SCOPE_DOTFILES="$DOTFILES_DIR"
+        SCOPE_POOLS="$DOTFILES_DIR/skills-sources.json" SCOPE_DOTFILES="$DOTFILES_DIR" SCOPE_SKIPPED=""
+    local skip_file="${XDG_CONFIG_HOME:-$HOME/.config}/omp/skip-marketplaces"
+    # One marketplace per line, `#` comments, as installers/omp.sh reads the file; joined with spaces.
+    [[ -f "$skip_file" ]] && SCOPE_SKIPPED=" $(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$skip_file" | grep -v '^$' | tr '\n' ' ')"
     if [[ -f "$local_overlay" ]]; then
         lists+=' + (load(strenv(SCOPE_LOCAL)).skills.ignoredSkills // [])'
         dirs="(load(strenv(SCOPE_LOCAL)).skills.customDirectories // []) + $dirs"
     fi
     [[ -f "$SCOPE_PROFILE" ]] && dirs+=' + (load(strenv(SCOPE_PROFILE)).skills.customDirectories // [])'
     [[ -f "$SCOPE_POOLS" ]] && dirs+=' + [load(strenv(SCOPE_POOLS)).sources[] | select(.omp != false)
+            | select(((" " + (.marketplace // "-none-") + " ") as $m | strenv(SCOPE_SKIPPED) | contains($m)) | not)
             | (.ompSkillsDir // (strenv(SCOPE_DOTFILES) + "/" + .root + "/skills"))]'
     if yq -o=json -I2 "(load(strenv(SCOPE_MANIFEST)) | $(scope_excluded mcp)) as \$drop
             | .mcpServers |= with_entries(select((.key as \$k | \$drop | any_c(. == \$k)) | not))

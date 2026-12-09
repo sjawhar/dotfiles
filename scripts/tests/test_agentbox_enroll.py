@@ -36,10 +36,12 @@ import time
 import unittest
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import cast
 
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 THUMBPRINT = "A" * 43
+PROCESS_TIMEOUT = 300
 
 
 @functools.cache
@@ -325,6 +327,19 @@ esac
 
 
 class EnrollFixture(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.root: Path
+        self.home: Path
+        self.stub_dir: Path
+        self.calls: Path
+        self.run_base: Path
+        self.hostdir: Path
+        self.keydir: Path
+        self.run_user_keydir: Path
+        self.broker: Path
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
@@ -431,7 +446,7 @@ class EnrollFixture(unittest.TestCase):
             **stubs,
         }
 
-    def bash(self, body: str, timeout: float = 300, **stubs: str) -> subprocess.CompletedProcess[str]:
+    def bash(self, body: str, timeout: float = PROCESS_TIMEOUT, **stubs: str) -> subprocess.CompletedProcess[str]:
         # 300 s, not 60: the slow-box test below deliberately runs 400 passes of the wait, each
         # forking a stub `docker`, and on this host at load 300-550 that alone takes over a
         # minute (it timed out at 60 s on 2026-11-01, on HEAD as well as on the change under
@@ -446,7 +461,11 @@ class EnrollFixture(unittest.TestCase):
         )
 
     def enroll(self, **stubs: str) -> subprocess.CompletedProcess[str]:
-        return self.bash('if enroll_box box1 sid-1; then echo rc=0; else echo "rc=$?"; fi', **stubs)
+        return self.bash(
+            'if enroll_box box1 sid-1; then echo rc=0; else echo "rc=$?"; fi',
+            timeout=PROCESS_TIMEOUT,
+            **stubs,
+        )
 
     def files(self, keydir: Path | None = None) -> set[str]:
         """The names in a box's key dir (box1's by default)."""
@@ -509,7 +528,10 @@ class EnrollFixture(unittest.TestCase):
         """A directory that stands for the host's own /run/user/<uid>/agent-secrets: the helper's
         socket, and with `key` the key.pem a host session's client signs with before it asks the
         socket (legion-envoy-v30.21.1 cmd/agent-secrets identity.go keyDir, main.go selectSigner)."""
-        host = self.root / "host-run-user" / "agent-secrets"
+        # Unix socket paths must fit even when TMPDIR does not.
+        temp_dir = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp_dir.cleanup)
+        host = Path(temp_dir.name) / "host-run-user" / "agent-secrets"
         host.mkdir(parents=True)
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(str(host / "helper.sock"))
@@ -717,6 +739,7 @@ class AgentboxEnroll(EnrollFixture):
             with self.subTest(case=name):
                 result = self.bash(
                     'if broker_ready; then echo ready; else echo "unready: $BROKER_UNREADY"; fi',
+                    timeout=PROCESS_TIMEOUT,
                     **env,
                 )
                 self.assertIn("unready:", result.stdout, result.stderr)
@@ -749,6 +772,7 @@ class RenewLoop(EnrollFixture):
         # The stub kills the loop, so start_renew fails; the line after it shows the run went on.
         result = self.bash(
             "start_renew box1 || true\necho loop-ended",
+            timeout=PROCESS_TIMEOUT,
             STUB_RUN_RENEW="1",
             STUB_CLOCK=str(clock),
             STUB_RENEW=modes,
@@ -1002,7 +1026,7 @@ class OpenAttempts(EnrollFixture):
     TIMED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (.*)")
 
     def close(
-        self, steps: str, close: str = 'close_box box1 ""', after: str = "", timeout: float = 300, **stubs: str
+        self, steps: str, close: str = 'close_box box1 ""', after: str = "", timeout: float = PROCESS_TIMEOUT, **stubs: str
     ) -> None:
         """`steps`, the `close` line, `close`, `after`, then `wait`, in one bash process, with
         box1's container gone (STUB_GONE). A line after the wait shows that every step ran under
@@ -1199,7 +1223,13 @@ class OpenAttempts(EnrollFixture):
         skd = self.run_base / "session-keys" / "sid-1"
         skd.mkdir(parents=True)
         (skd / "owner").write_text("box0\n")
-        self.close("enroll_box box1 sid-1 || true", STUB_ENROLL=words, AGENTBOX_UNENROLL_GRACE="0", **stubs)
+        self.close(
+            "enroll_box box1 sid-1 || true",
+            timeout=PROCESS_TIMEOUT,
+            STUB_ENROLL=words,
+            AGENTBOX_UNENROLL_GRACE="0",
+            **stubs,
+        )
         return skd
 
     def test_an_open_session_call_and_an_open_call_after_the_fallback_are_each_learned(self) -> None:
@@ -1376,6 +1406,7 @@ class OpenAttempts(EnrollFixture):
         grace_over = self.run_base / "grace-over"
         self.close(
             f'DOTFILES_DIR="{checkout}"\n{steps}',
+            timeout=PROCESS_TIMEOUT,
             after=f'rm -rf -- "{checkout}"\n: >"{grace_over}"',
             AGENTBOX_UNENROLL_GRACE="180",
             STUB_GRACE_UNTIL=str(grace_over),
@@ -1519,6 +1550,7 @@ class OpenAttempts(EnrollFixture):
         grace_over = self.run_base / "grace-over"
         self.close(
             steps,
+            timeout=PROCESS_TIMEOUT,
             after=f'/bin/sleep 0.1\ntouch "$RUN_BASE/session-keys/sid-1"\n: >"{grace_over}"',
             AGENTBOX_UNENROLL_GRACE="180",
             STUB_GRACE_UNTIL=str(grace_over),
@@ -1643,7 +1675,7 @@ class OpenAttempts(EnrollFixture):
         for path, (steps, runtime, stubs) in self.REVOKE_PATHS.items():
             with self.subTest(path=path):
                 self.reset_box()
-                self.close(steps, STUB_UNENROLL="unknown ok", **stubs)
+                self.close(steps, timeout=PROCESS_TIMEOUT, STUB_UNENROLL="unknown ok", **stubs)
                 self.assertEqual(self.revokes_after_close(), ["unenroll --helper --enrollment enr-1"] * 2)
                 self.assertEqual(self.broker_rows(runtime), [["enr-1", runtime, THUMBPRINT, "ended"]])
 
@@ -1653,7 +1685,7 @@ class OpenAttempts(EnrollFixture):
         for path, (steps, runtime, stubs) in self.REVOKE_PATHS.items():
             with self.subTest(path=path):
                 self.reset_box()
-                self.close(steps, STUB_UNENROLL="known", **stubs)
+                self.close(steps, timeout=PROCESS_TIMEOUT, STUB_UNENROLL="known", **stubs)
                 self.assertEqual(self.revokes_after_close(), ["unenroll --helper --enrollment enr-1"])
                 self.assertEqual(self.broker_rows(runtime), [["enr-1", runtime, THUMBPRINT, "live"]])
 
@@ -1663,7 +1695,7 @@ class OpenAttempts(EnrollFixture):
         (buried), so the outcome is not known. The second call succeeds: two unenroll calls of
         enr-1 after the close, and the broker's row of enr-1 has ended."""
         steps, runtime, stubs = self.REVOKE_PATHS["a learned id"]
-        self.close(steps, STUB_UNENROLL="buried ok", **stubs)
+        self.close(steps, timeout=PROCESS_TIMEOUT, STUB_UNENROLL="buried ok", **stubs)
         self.assertEqual(self.revokes_after_close(), ["unenroll --helper --enrollment enr-1"] * 2)
         self.assertEqual(self.broker_rows(runtime), [["enr-1", runtime, THUMBPRINT, "ended"]])
 
@@ -1777,6 +1809,7 @@ class EnrollWhenUp(EnrollFixture):
             f"{body}{child}\nchild=$!\n"
             f'if enroll_when_up box1 "$child" {cmd}; then echo rc=0; else echo "rc=$?"; fi\n'
             'kill "$child" 2>/dev/null || true',
+            timeout=PROCESS_TIMEOUT,
             **stubs,
         )
 
@@ -1904,7 +1937,7 @@ class Reenroll(EnrollFixture):
     PASS = "reenroll_if_not_live box1"
     ENROLLED_AGAIN = ["agentbox: box1 enrolled again: enrollment enr-1 -> enr-2"]
 
-    def run_steps(self, sid: str, steps: str, timeout: float = 300, **stubs: str) -> subprocess.CompletedProcess[str]:
+    def run_steps(self, sid: str, steps: str, timeout: float = PROCESS_TIMEOUT, **stubs: str) -> subprocess.CompletedProcess[str]:
         """enroll_box, a copy of the key it left (key-before) and that file's inode, then `steps`,
         then a line that shows every step ran under the script's set -euo pipefail."""
         result = self.bash(
@@ -2112,6 +2145,7 @@ class Reenroll(EnrollFixture):
                 for line, reason, backoff in ((lines[0], unreachable, 30), (lines[1], unready, 60)):
                     m = re.fullmatch(rf"agentbox: enrolling box1 again failed: {re.escape(reason)}; next try in (\d+)s", line)
                     self.assertIsNotNone(m, line)
+                    m = cast(re.Match[str], m)
                     self.assertIn(int(m.group(1)), range(backoff, backoff + 10), line)
                 self.assertEqual(lines[2], "agentbox: box1 enrolled again: enrollment enr-1 -> enr-2")
 
@@ -2309,7 +2343,7 @@ class CmdNew(EnrollFixture):
 
     def new_box(self, cmd: str = "bash -c true", **stubs: str) -> Path:
         (self.root / "src" / "repo1" / ".jj").mkdir(parents=True)
-        result = self.bash(f"{self.NO_HOST}cmd_new repo1 -- {cmd}", **stubs)
+        result = self.bash(f"{self.NO_HOST}cmd_new repo1 -- {cmd}", timeout=PROCESS_TIMEOUT, **stubs)
         self.assertEqual(result.returncode, 0, result.stderr)
         (box,) = self.run_base.glob("agentbox-*")
         return box / keydir_in_box_dir()

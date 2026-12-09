@@ -760,6 +760,168 @@ class GhAppTokenTests(unittest.TestCase):
                 self.assertIn(f"failed (exit 1): {cause}", stderr)
         self.assertEqual(self.secrets_calls(), [])
 
+    def test_the_cause_is_the_clients_last_line_after_its_notices(self):
+        # The client writes its notices (a request that waits for a person, a sign-in it cannot keep
+        # renewed, a TLS handshake timeout record and the status poll that failed on it) and then the
+        # line that ends the command, which holds the poll notice's words: the cause is that last
+        # line. main's broker_failure_cause, which took the first line that is not a launcher
+        # enrollment notice, names the first notice, so it fails here.
+        request = "0b5c6f1e-2d3a-4c5b-9e8f-7a6b5c4d3e2f"
+        cause = (
+            f"agent-secrets: request {request} to the broker AGENT_SECRETS_URL names (GCP Secret Manager) is in "
+            f'unexpected state "; still waiting for request {request}"'
+        )
+        output = (
+            f"agent-secrets: request {request} to the broker AGENT_SECRETS_URL names (GCP Secret Manager) is waiting "
+            "for approval; waiting up to 30m0s\n"
+            "agent-secrets: waiting for alice@example.com to approve it on the secrets broker: "
+            f"https://broker.example:8443/requests/{request}\n"
+            "agent-secrets: alice@example.com's sign-in enrollment is not kept renewed (record the pending request in "
+            "the sign-in's renewal directory in the sign-in store (AGENT_SECRETS_SIGNIN_DIR, or "
+            "$XDG_STATE_HOME/agent-secrets/signins where it is unset): open: permission denied), so its grants and "
+            "its requests waiting for a person end when its lease lapses\n"
+            "agent-secrets: tls handshake timeout recorded: host=broker.example:8443 event=handshake_timeout "
+            "go_dns_s=0.001 go_connect_s=0.002 go_tls_start_s=0.003 go_tls_done_s=- go_tls_version=- go_tls_curve=- "
+            'go_error="net/http: TLS handshake timeout" curl_namelookup_s=0.001 curl_connect_s=0.002 '
+            "curl_appconnect_s=0.005 curl_total_s=0.010 curl_exit=0 proc_user_s=0.010 proc_sys_s=0.005 "
+            "cpu_quota_us=max cpu_period_us=100000 cpu_usage_s=1.234 pids=12 bound_s=10.000 at=2026-12-03T20:00:00Z\n"
+            "agent-secrets: the broker at broker.example:8443 did not answer in time: GET "
+            "https://broker.example:8443/v1/requests/(the request id, not printed) (AGENT_SECRETS_URL names "
+            f"https://broker.example:8443): net/http: TLS handshake timeout; still waiting for request {request}\n"
+            f"{cause}"
+        )
+        with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": output}):
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+            )
+        self.assertEqual((rc, stdout), (1, "quit=1\n"))
+        self.assertIn(f"failed (exit 1): {cause}", stderr)
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
+
+    def test_the_cause_is_the_clients_last_line_when_it_exits_2(self):
+        # A read-only request passes --target, which this end line needs. The client writes the
+        # sign-in source it passed over for the helper, and the request that waits for a person, then
+        # refuses a release that dropped the target and exits 2: the cause is that last line. main's
+        # broker_failure_cause names the first notice, so it fails here.
+        cause = (
+            "agent-secrets: the broker AGENT_SECRETS_URL names (GCP Secret Manager) released GITHUB_APP_SJAWHAR_READ "
+            "without its --target, as a broker from before --target does; nothing was run: the broker is too old "
+            "for --target"
+        )
+        output = (
+            "agent-secrets: alice@example.com's sign-in holds no live enrollment, and this machine cannot renew it: no "
+            "sign-in client is set (AGENT_SECRETS_SIGNIN_CLIENT_ID and AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE); "
+            "using the helper source\n"
+            "agent-secrets: request 0b5c6f1e-2d3a-4c5b-9e8f-7a6b5c4d3e2f to the broker AGENT_SECRETS_URL names (GCP "
+            "Secret Manager) is waiting for approval; waiting up to 30m0s\n"
+            "agent-secrets: waiting for anyone signed in to the secrets broker to approve it\n"
+            f"{cause}"
+        )
+        with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "2", "CLIENT_STUB_STDERR": output}):
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get", "--read-only"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+            )
+        self.assertEqual((rc, stdout), (1, "quit=1\n"))
+        self.assertIn("a --repo/--read-only token has no fallback", stderr)
+        self.assertIn(f"failed (exit 2): {cause}", stderr)
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
+
+    def test_a_flag_parse_error_is_the_cause_before_its_usage_text(self):
+        # A flag-parse error: the legion-envoy-v35.99.0 client writes its error line, then the usage
+        # text, and exits 2 (below, the first 46 of the 50 lines it wrote for --wait nope). No line
+        # has the prefix, so the cause is the first line that is not empty. main's
+        # broker_failure_cause also names the first line, so it passes here.
+        cause = "invalid value for flag -wait"
+        output = (
+            "invalid value for flag -wait\n"
+            "usage: agent-secrets NAME[=VARIABLE]... [--reason TEXT] [--wait DURATION] [--ttl DURATION] [--target ACCOUNT[/REPOSITORY]]... -- <command> [args...]\n"
+            "\n"
+            "Request secrets, wait up to --wait (default 30m) for a person to decide, and run <command>\n"
+            "with each granted secret in its environment; nothing runs unless all are granted. For a\n"
+            "secret behind the airlock, its placeholder goes in each variable its kind declares and in\n"
+            "the variable of its own name where that name is a shell name; an AWS key pair fills\n"
+            "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and, with a session slot, AWS_SESSION_TOKEN from\n"
+            "its slots. An AWS key pair takes no =VARIABLE. NAME=VARIABLE moves a value, or the\n"
+            "placeholder of a kind that declares at most one variable, into VARIABLE alone. Inherited\n"
+            "values of granted names, their kinds' variables, an AWS pair's three and any VARIABLE\n"
+            "are dropped. A form this run cannot carry out — a malformed or repeated name, two secrets\n"
+            "of one kind, two names claiming or filling one variable, a dotted name of no kind without\n"
+            "=VARIABLE, =VARIABLE on a kind of more than one variable or an AWS pair, two GitHub names,\n"
+            "or a variable this run sets or keeps — exits 2 before the request (from the arguments and\n"
+            "GET /v1/settings) or after the release and before <command> starts. Behind the airlock, git\n"
+            "also gets GIT_CONFIG_* pairs after any inherited pairs: the run's proxy for each bound\n"
+            "host, and for a GitHub grant a credential helper that answers the run's placeholder. One\n"
+            "line on stderr names those secrets and the broker and store they came from, never a value.\n"
+            "A name a person must approve needs --reason; with none the whole request is denied. The\n"
+            "grant lasts --ttl, or 15 minutes when any secret is human tier and 12 hours otherwise\n"
+            "(until this session ends when every secret is tagged default-grant=session). The release\n"
+            "names <command>'s first 32 arguments, each cut to 256 bytes, and this call's --reason to the\n"
+            "broker, which logs them with the reason of the request the grant came of, each value of 8 bytes\n"
+            "or more the release hands out and each credential of a known shape replaced by [redacted]. Any\n"
+            "other secret on the command line, a shorter value among them, is logged as typed: pass secrets\n"
+            "in the environment, never as arguments.\n"
+            "--target narrows the one NAME's GitHub profile to ACCOUNT, or to ACCOUNT/REPOSITORY,\n"
+            "given once for each repository of one account, at most 100 times. It never widens the\n"
+            "profile; a run of two NAMEs with a target, or targets of two accounts, exits 2 and sends\n"
+            "nothing. A GitHub profile's NAME holds the JSON object of installations the release\n"
+            "makes, or one token where the profile says \"value\": \"token\". GitHub answers 401 to the\n"
+            "object sent as a token, so <command> reads one account's token out of it, keyed by the\n"
+            "login as GitHub writes it. For a login the object does not hold, jq -r alone prints\n"
+            "null and exits 0, and GitHub answers 401 to that too, so the command stops on jq -e:\n"
+            "  sh -c 'token=$(printf %s \"$NAME\" | jq -er \".installations[\\\"ACCOUNT\\\"].token\") ||\n"
+            "    { echo \"no token for ACCOUNT\" >&2; exit 1; }; GH_TOKEN=$token gh ...'\n"
+            "Never echo $NAME to see its shape: that writes a live token into the caller's logs or\n"
+            "transcript. One line on stderr names for each account of a GitHub profile the permissions\n"
+            "its token leaves out, since the installation does not hold them.\n"
+            "\n"
+            "flags:\n"
+            "  -reason string\n"
+            "    \twhy these secrets are needed; necessary where a person approves\n"
+            "  -target value\n"
+            "    \tnarrow the one NAME's GitHub profile to ACCOUNT, or to ACCOUNT/REPOSITORY (repeatable, all of one account)"
+        )
+        with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "2", "CLIENT_STUB_STDERR": output}):
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+            )
+        self.assertEqual((rc, stdout), (1, "quit=1\n"))
+        self.assertIn(f"failed (exit 2): {cause}", stderr)
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
+
+    def test_the_release_line_is_the_cause_when_the_command_fails(self):
+        # The command ran after the release and failed: the client wrote what a GitHub profile's
+        # token leaves out, a relative trust setting and the line that names the released secrets,
+        # and then the command wrote its own line, which has no prefix. The cause is the release
+        # line, the last with the prefix. main's broker_failure_cause names the first notice, so it
+        # fails here.
+        cause = "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names (GCP Secret Manager)"
+        output = (
+            "agent-secrets: the profile GITHUB_APP_SJAWHAR left out checks:write for acme-org, since the installation "
+            "there does not hold them\n"
+            "agent-secrets: SSL_CERT_FILE is a relative path, resolved for the trust bundle from the directory the "
+            "command starts in\n"
+            f"{cause}\n"
+            "printenv: write error: No space left on device"
+        )
+        with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": output}):
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+            )
+        self.assertEqual((rc, stdout), (1, "quit=1\n"))
+        self.assertIn(f"failed (exit 1): {cause}", stderr)
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
+
+    def test_an_empty_stderr_is_no_message(self):
+        # When the client writes nothing on stderr, or only blank lines, the cause is "no message".
+        # main's broker_failure_cause gives the same, so it passes there too.
+        for stderr in ("", "\n  \n"):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(gh_app_token.broker_failure_cause(stderr), "no message")
+
     def test_uninstalled_owner_without_fallback_secret_quits(self):
         del self.git_config["gh-app.agent.fallback-secret"]
 

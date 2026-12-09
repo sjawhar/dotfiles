@@ -5,9 +5,9 @@ description: "Use when text goes to someone outside Theorem: a GitHub issue or p
 
 # A message to someone outside Theorem
 
-Sami approves every outside message by default. A kind of message stops needing his approval once a skill or template guides it and he has seen how the reader's project reacts: what decides is whether the message is a vetted routine or novel contact, not who the reader is.
+**Check the pull request's base repository.** Opening a pull request for authorized work in a repository Sami owns is part of the work, public or private. Do not ask for separate permission to open it. Keep public leak checks and branch protection. A pull request into someone else's upstream is still outside contact even if its head is on Sami's fork.
 
-An outside message is one a person outside Theorem reads, not one that is only public. A reply in a bot-opened thread on a pull request Theorem authors is public, so the public leak check covers it (`public-leak-check.sh check-public-text -- <file>`, `-` for standard input; without the `--` the check reads the first word as a remote's name and exits 2), but no outside person reads it. The same thread on a contributor's pull request is read by that contributor, so it is an outside message.
+Sami approves outside contact by default. Public visibility alone does not make a message outside contact. A reply to a contributor is outside contact if that contributor is outside Theorem, even on a repository we own.
 
 A narrower decision of his, where one exists, is recorded in the project's AGENTS.md or goals document with the ask that made it; do not assume one without that record. `opening-a-pr` covers upstream pull requests.
 
@@ -19,27 +19,21 @@ The pi-envoy plugin's own `outside-message` skill states this exception only gen
 
 ## Goes without his approval
 
-For any other project, all three hold:
-
-- It is a captured routine: a skill or template guides it, and the message is that template with only the names, links and numbers that differ per send changed; any other change departs from it. The template is approved once; such a send to the reader its routine names below (an enrolled project's maintainers, or a new enrollee) needs no new ask. The captured routines:
-  - a pull request and its maintainer comments to an already-enrolled project (`upstream-bugfix-patch` holds the form and timing of a finding or patch to such a project);
-  - the enrollment thank-you and the first "we will start reviewing your PR" note to a new enrollee.
-- The two steps below ran: the writing skills passed over the text, and a fresh reviewer cut the exact text that goes out.
-- It sits in a flow we control: an enrollee who came to us, or a project already enrolled; not contact we open into a space we do not run. A new enrollee counts with no prior rapport: the control is the template and the flow.
-
-Enrolled means the enrolling project's own record lists the project. The enrolling project's stream (the line of work with its own lead and its own stream issue: the open issue labelled `stream` in Dispatch, the issue tracker the `dispatch` command reads) names where that record is in its brief, the standing instructions its agents work from. With no record found, the project has not enrolled. Do not decide it from a message's tone or from a maintainer having replied before.
+Skip a new ask only for an approved template in a flow we control: a pull request or maintainer comment for an enrolled project, or an enrollment thank-you or review-start note to someone who enrolled.
+Change only the names, links and numbers the template expects, and complete both steps below.
+Check the owning stream's enrollment record; a prior friendly reply does not establish enrollment.
 
 ## Waits for him
 
-Any one of these, except for Oh My Pi:
+For outside contact, any one of these requires approval, except as specified above for Oh My Pi:
 
-- Novel contact into a space we do not run: a first contact, or any contribution, to a project that has not enrolled, until Sami moves it to "no approval" (below). Send such a project one pull request, and no second one until Sami has seen how its maintainers reacted to the first: put that reaction, or that they have not reacted yet, in the ask for the second.
-- No skill or template yet, or a send that departs from its template.
-- It commits him or represents his position: a promise, a deadline, a disclosure, a claim he would have to stand behind.
-- A program that will post to people outside the company (a CI review comment, a merge reply, a bot answer): he reviews what it can post before it posts (to Oh My Pi too), its fixed text and the prompt behind any text a model writes. Check both first for a promise nobody decided to make, such as a promise to publish proofs.
-- A case between the two lists waits, and the ask says which way it leaned and why.
+- First contact or contribution to a project we do not run that has not enrolled.
+- No approved template, a departure from it, or doubt about whether the exception applies.
+- A promise, deadline, disclosure or other statement that commits Sami or represents his position.
+- A program that posts to outsiders, including Oh My Pi: have Sami review its fixed text and model prompt before it posts, after checking both for promises nobody approved.
 
-A project we do not run that has not enrolled starts at "approve each". It moves to "no approval" for the captured routines only when Sami says so, once per project; record his call where the project's stream keeps its enrollment record, so no agent promotes a project on its own judgement. A new enrollee or an enrolled project does not start there: its captured routines go without approval (above).
+Send no second pull request to an unenrolled project until Sami sees the first one's reception, even if nobody replied.
+Record a decision to exempt a project's captured routines in the owning stream's enrollment record.
 
 ## The two steps
 
@@ -52,16 +46,13 @@ A project we do not run that has not enrolled starts at "approve each". It moves
 
 The text he approves, or that goes out, is the text the reviewer cut, byte for byte. Any edit after the cut, even one line of fact, goes back through step 1 and a new review.
 
-## Then the ask
+## Ask for approval
 
-Put the full message text in the ask itself, not a link, a summary or "the draft is at ...": Sami cannot judge a message he has to open another document to read. In this order:
+Give the reader and what they already know, the channel and sending account, the exact text, what the reviewer removed (or that they removed nothing), and what changes if Sami declines.
+Link research, not a substitute for the message.
+Send only the approved text.
 
-1. Who the reader is, with one line on what they already know; the channel and the sending account.
-2. The message, in full, as it would be sent.
-3. What the reviewer removed, in three lines or fewer, or "the reviewer removed nothing": the list shows the step ran.
-4. What changes if he says no.
-
-Link the research, not the message. Send only the text he approved.
+For public text, run `public-leak-check.sh check-public-text -- <file>` (or `-` for standard input), whether or not it needs an ask.
 
 ## What this skill does not cover
 

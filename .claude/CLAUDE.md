@@ -26,7 +26,7 @@ Before such an action, say what changes, what could break, and the safest altern
 - Clean up your own workspaces when you're done with them. Do NOT delete your current working directory
 - Kill and wait on processes by exact process ID.
 - Read auth and config files before you change them, and change them minimally.
-- Never put anything in a gist or any other public place.
+- Before you post something to a public place, think about whether it holds anything that should stay private.
 
 ## The goal
 

@@ -58,13 +58,15 @@ class AgentboxLeakHook(unittest.TestCase):
         ]))
         # No answer: a repository without a cache entry is of unknown visibility.
         write_stub(self.stubs, "gh", f'printf "%s\\n" "$*" >> "{self.gh_log}"\nexit 1')
-        # As install-prepush-hook.sh does it: at git's effective hooks path, an existing hook that is not the wrapper
-        # kept as pre-push.local (and a refusal when pre-push.local is there already), then the wrapper, which here
-        # refuses every push, so a test can push to see whether git runs it.
+        # As install-prepush-hook.sh does it: at git's effective hooks path (the repository's common hooks directory
+        # when that path is the global hooks dispatcher's), an existing hook that is not the wrapper kept as
+        # pre-push.local (and a refusal when pre-push.local is there already), then the wrapper, which here refuses
+        # every push, so a test can push to see whether git runs it.
         self.installer = self.home / ".local/share/public-leak-check-hooks/install-prepush-hook.sh"
         write_stub(self.installer.parent, self.installer.name, "\n".join([
             f'printf "%s\\n" "$1" >> "{self.installs}"',
             'd="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks)" || exit 1',
+            'if grep -qs PUBLIC-LEAK-CHECK-DISPATCHER "$d/dispatch"; then d="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/hooks" || exit 1; fi',
             'mkdir -p "$d"',
             'if [ -e "$d/pre-push" ] && ! grep -q PUBLIC-LEAK-CHECK-WRAPPER "$d/pre-push"; then',
             '    [ -e "$d/pre-push.local" ] && { echo "SKIP $1: $d has pre-push AND pre-push.local"; exit 1; }',
@@ -260,6 +262,37 @@ class AgentboxLeakHook(unittest.TestCase):
         self.assertIn("refused by the stand-in wrapper", r.stderr)
         refs = subprocess.run(["/usr/bin/git", "--git-dir", str(target), "for-each-ref"], capture_output=True, text=True, check=True)
         self.assertEqual(refs.stdout, "", "the push landed")
+
+    def dispatcher(self) -> Path:
+        """The global hooks dispatcher (install-global-hooks.sh) on, as the dotfiles' .gitconfig has it since 2026-11-06: the test HOME's
+        core.hooksPath names its directory, whose `dispatch` carries its marker and whose pre-push runs the repository's
+        own pre-push from the common hooks directory, as the real dispatcher does after its own check."""
+        d = self.root / "global-hooks"
+        write_stub(d, "dispatch", "# PUBLIC-LEAK-CHECK-DISPATCHER\nexit 0")
+        write_stub(d, "pre-push", 'exec "$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push" "$@"')
+        (self.home / ".gitconfig").write_text(f"[core]\n\thooksPath = {d}\n", encoding="utf-8")
+        return d
+
+    def assert_wrapper_in_common_hooks(self, checkout: Path) -> None:
+        hook = checkout / ".git" / "hooks" / "pre-push"
+        self.assertTrue(os.access(hook, os.X_OK), hook)
+        self.assertIn("PUBLIC-LEAK-CHECK-WRAPPER", hook.read_text(encoding="utf-8"))
+
+    def test_under_the_global_hooks_dispatcher_a_launch_finds_the_wrapper_it_installed(self) -> None:
+        # 2026-12-06: `--git-path hooks` names the dispatcher's directory, while the installer writes the wrapper to the
+        # common hooks directory, which the dispatcher runs. Read at the first, the hook the installer had just written
+        # was never found, and every launch of a public repository failed. A new template, then an existing one.
+        d = self.dispatcher()
+        self.repo("pub", "public")
+        for n in ("b", "c"):
+            clone = self.root / "boxes" / n / "pub"
+            r = self.run_bash(f'clone_checkout pub "{clone}"')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assert_wrapper_in_common_hooks(self.templates / "pub")
+            self.assert_wrapper_in_common_hooks(clone)
+            self.assert_push_refused(clone)
+        self.assertEqual(self.installed(), [f"{self.templates}/pub.partial"])
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["dispatch", "pre-push"])
 
     def test_a_template_whose_hooks_path_holds_a_tracked_hook_keeps_the_wrapper(self) -> None:
         # The cross-family review's round-3 delta: the repository tracks .hooks/pre-push and the template's
@@ -489,6 +522,14 @@ class AgentboxLeakHook(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"cloned https://github.com/x/pub into {source} on devbox", r.stdout)
         self.assertTrue(self.hooked(clone))
+
+    def test_a_move_clone_under_the_global_hooks_dispatcher_gets_the_hook(self) -> None:
+        self.dispatcher()
+        source = self.repo("pub", "public")
+        r, clone = self.move_clone(source)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_wrapper_in_common_hooks(clone)
+        self.assert_push_refused(clone)
 
     def test_a_move_clone_of_an_unreadable_repository_gets_the_hook(self) -> None:
         source = self.repo("dark", None)

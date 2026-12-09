@@ -599,7 +599,7 @@ def issue_rows(now: datetime) -> list[dict]:
 
 def message_item(mid: str, t: datetime, author: str, body: str) -> dict:
     """GET /api/v2/messages/<id> as production answers it: the message's fields at the top level
-    (chief-dashboard/tests/data/dispatch_v2/message.json)."""
+    (scripts/tests/dispatch_v2/message.json)."""
     return {"id": mid, "issue_key": None, "author": {"kind": "user", "id": author}, "body": body,
             "created_at": stamp(t), "replies": []}
 
@@ -1158,8 +1158,8 @@ LOADER.exec_module(SAID)
 CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
 EVERY = range(1, 100)  # the read numbers of a list that changes on every read
 SS1 = next(r for r in INVENTORY if r["id"] == "SS1")  # the issues list recent_event reads, and the members it uses
-# A row of production's issues list (chief-dashboard/tests/data/dispatch_v2/lists.json).
-ISSUE_ROW = json.loads((dispatch_v2_routes.SHAPES / "lists.json").read_text())["issues"]["items"][0]
+# A row of production's issues list (scripts/tests/dispatch_v2/lists.json).
+ISSUE_ROW = json.loads((dispatch_v2_routes.DATA / "lists.json").read_text())["issues"]["items"][0]
 
 
 class DispatchWholeList(DispatchRun):

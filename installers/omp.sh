@@ -87,7 +87,8 @@ ensure_link "${DOTFILES_DIR}/omp/extensions/refusal-cooldown.ts" "${OMP_AGENT_DI
 rm -f "${OMP_AGENT_DIR}/extensions/served-model-notice.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/running-script-guard.ts" "${OMP_AGENT_DIR}/extensions/running-script-guard.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/decision-review-gate.ts" "${OMP_AGENT_DIR}/extensions/decision-review-gate.ts"
-ensure_link "${DOTFILES_DIR}/omp/extensions/zlib-reader-guard.ts" "${OMP_AGENT_DIR}/extensions/zlib-reader-guard.ts"
+# zlib-reader-guard was removed; machines set up before that hold a dangling link to it.
+rm -f "${OMP_AGENT_DIR}/extensions/zlib-reader-guard.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/path-guard.ts" "${OMP_AGENT_DIR}/extensions/path-guard.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/span-account.ts" "${OMP_AGENT_DIR}/extensions/span-account.ts"
 # The experiments extension: several session features, each behind its own gate (omp/extensions/experiments/index.ts).
@@ -271,14 +272,13 @@ install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugi
 # Vendor checkouts behind the skills-sources.json pools.
 # Our fork of compound-engineering: `sami` branch = the compound-engineering-v*
 # release tag plus fork-local patches (ce-simplify-code reviews on top-tier
-# GPT agents, not the Sonnet class; ce-babysit-pr's pr-snapshot reads a PR
-# stack its token cannot see as no stack). Pinned to a commit on that branch
-# (currently 8a776c13, compound-engineering-v3.32.0 + those patches, adopted
-# per dispatch://INFRA-245). Bump: rebase `sami` onto the new tag in the vendor
-# checkout, run its `bun run test`, push, re-pin here; check every
-# omp/config.yml skills.ignoredSkills name still exists upstream, and diff the
-# skill set for new arrivals.
-ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 8a776c13a08eea0d6485c26c9bc96ea84d5a6cc6
+# GPT agents, not the Sonnet class; ce-babysit-pr's pr-snapshot handles stacks its
+# token cannot read and names all three fields required to resume). This pins
+# compound-engineering-v3.32.0 with those changes. For an upstream version bump,
+# rebase the release on its new tag, run `bun run test`, publish, and re-pin here.
+# Check that skills.ignoredSkills in omp/config.yml still names shipped skills
+# and compare the skill catalogs before adopting the new tag.
+ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 81f50146138af26218a5f9dad3047d4d6a68508d
 if [ -d "${DOTFILES_DIR}/vendor/compound-engineering/.git" ]; then
     git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote get-url upstream &>/dev/null || \
         git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote add upstream https://github.com/EveryInc/compound-engineering-plugin.git

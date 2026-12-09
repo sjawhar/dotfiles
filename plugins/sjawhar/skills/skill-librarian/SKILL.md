@@ -11,8 +11,6 @@ Your record is the ledger: the INFRA project document `librarian-ledger-md`, whi
 
 ## Rules
 
-- Only Claude models read sessions or text from them: a session can hold HDO material that must not reach a non-Claude model. HDO material is a transcript of a model run on Theorem's HDO accounts at Anthropic, a `-hdo` repository (one whose name ends in `-hdo`), or a result from either. Discard a consult answer or reader report whose served model does not start with `anthropic/`.
-- Put no HDO material in a lesson, ledger row or reply, since none of them is on an HDO account: no quote, paraphrase or summary. OSS Verify work (the OSSV Dispatch project, the sessions that work on its issues, and their VMs) is not HDO material, although it runs on the HDO accounts; inside it, a named `-hdo` repository and HDO run results still are. Other work on the HDO accounts is HDO material.
 - Run readers as `task` agents, not `scout`, which has no bash and so no `omp-session-render`.
 - Interview a session only through omp's read-only seance consult (`task` with `agent: "seance"`). Never resume, fork or copy a session to interview it: a resumed copy keeps the live session's id, which takes over its Envoy role and its secretsd token.
 - Interview only top-level sessions on this machine; the reader covers their subagents. Not over ssh: other machines send lessons over Envoy.

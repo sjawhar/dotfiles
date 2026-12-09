@@ -4,8 +4,8 @@ E4): every project, every issue of each project, and every event of each issue u
 read whole.
 
 Technique: load the script as a module by path, as test_reflect_dispatch_settings.py does, and run its main() with a
-fake urllib.request.urlopen. The fake answers in the shapes of production's answers (chief-dashboard/tests/data/
-dispatch_v2: lists.json for the projects and issues lists, events-bet-3.json for an issue's events), one page at a
+fake urllib.request.urlopen. The fake answers in the shapes of production's answers (scripts/tests/dispatch_v2:
+lists.json for the projects and issues lists, events-bet-3.json for an issue's events), one page at a
 time: it honours limit, offset and after, and refuses a limit above the route's largest. It runs
 dispatch_v2_routes.check on each call, so a call production does not serve gets 404 and an undeclared query key gets
 production's 400 QUERY_KEY_UNKNOWN, and it records each call. The projects fill two pages at the script's limit, one
@@ -53,7 +53,6 @@ from dispatch_v2_routes import (  # noqa: E402
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "plugins" / "sjawhar" / "skills" / "reflect" / "scripts" / "extract-dispatch-human.py"
-SHAPES = DOTFILES / "chief-dashboard" / "tests" / "data" / "dispatch_v2"
 
 spec = importlib.util.spec_from_file_location("extract_dispatch_human_reads", SCRIPT)
 assert spec is not None and spec.loader is not None
@@ -71,8 +70,8 @@ PROJECTS, ISSUES, EVENTS = "/api/v2/projects", "/api/v2/issues", "/api/v2/issues
 # refused, so the fake never answers a filter it ignored.
 SERVED = {PROJECTS: {"limit", "offset"}, ISSUES: {"project", "limit", "offset"}, EVENTS: {"after", "limit"}}
 
-LISTS = json.loads((SHAPES / "lists.json").read_text())
-EVENT = json.loads((SHAPES / "events-bet-3.json").read_text())["items"][0]  # a session's child.status event
+LISTS = json.loads((dispatch_v2_routes.DATA / "lists.json").read_text())
+EVENT = json.loads((dispatch_v2_routes.DATA / "events-bet-3.json").read_text())["items"][0]  # a child.status event
 # Production's 400 answer to an undeclared query key (dispatch_v2/query-key-unknown.json): it names `updated_since`.
 REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
 BUSY = "AHXV6"  # a project of lists.json, on the first page of projects, whose issues fill two pages
