@@ -1,10 +1,11 @@
 {
-  "commit": "5f38fc74b966fd82f7a4f125c4661574a24e112e",
-  "read_at": "2026-12-08T02:34:09Z",
+  "commit": "f6e969538d9747d457ad3cf40e39593b7e7e07c6",
+  "read_at": "2026-12-09T10:47:26Z",
+  "document_sha256": "3c4f51ea7415caf257eb08b822077e671b7392eecde3ee8791eef63c295a9f3f",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents", "query": ["limit", "offset", "session"]},
-    {"method": "GET", "path": "/api/v2/agents/{session_id}/answers", "query": ["from", "limit", "max_chars", "offset", "session", "to"]},
+    {"method": "GET", "path": "/api/v2/agents/{session_id}/answers", "query": ["command_outcomes", "from", "limit", "max_chars", "offset", "session", "to"]},
     {"method": "GET", "path": "/api/v2/agents/{session_id}/artifacts", "query": ["limit", "offset", "session", "slug"]},
     {"method": "POST", "path": "/api/v2/agents/{session_id}/artifacts", "query": ["session"]},
     {"method": "POST", "path": "/api/v2/agents/{session_id}/interrupts", "query": ["session"]},
@@ -38,6 +39,7 @@
     {"method": "PATCH", "path": "/api/v2/asks/{id}", "query": ["session"]},
     {"method": "DELETE", "path": "/api/v2/asks/{id}/followers/{session_id}", "query": ["session"]},
     {"method": "PUT", "path": "/api/v2/asks/{id}/followers/{session_id}", "query": ["session"]},
+    {"method": "POST", "path": "/api/v2/asks/{id}/rewrites", "query": ["session"]},
     {"method": "PUT", "path": "/api/v2/asks/{id}/state", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/block-links", "query": ["from", "limit", "offset", "session", "to"]},
     {"method": "GET", "path": "/api/v2/block-schema", "query": ["session"]},
@@ -57,6 +59,8 @@
     {"method": "GET", "path": "/api/v2/credential-requests", "query": ["limit", "offset", "session"]},
     {"method": "PUT", "path": "/api/v2/credential-requests/{id}/state", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/dashboard-builds", "query": ["limit", "offset", "session"]},
+    {"method": "POST", "path": "/api/v2/definitions", "query": ["session"]},
+    {"method": "GET", "path": "/api/v2/definitions/{id}", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/delivery/measures", "query": ["author", "component", "deployed", "from", "issue", "parent_agent", "priority", "q", "repo", "rework", "session", "to"]},
     {"method": "GET", "path": "/api/v2/delivery/pipeline", "query": ["at", "session"]},
     {"method": "GET", "path": "/api/v2/delivery/timeline", "query": ["author", "component", "deployed", "from", "issue", "parent_agent", "priority", "q", "repo", "rework", "session", "to"]},
@@ -98,6 +102,7 @@
     {"method": "PUT", "path": "/api/v2/issues/{key}/role-holder-session-set", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/issues/{key}/role-holder-set", "query": ["session"]},
     {"method": "PUT", "path": "/api/v2/issues/{key}/role-holder-set", "query": ["session"]},
+    {"method": "POST", "path": "/api/v2/issues/{key}/status-writes", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/issues/{key}/step-tasks", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/issues/{key}/steps", "query": ["limit", "offset", "session"]},
     {"method": "PUT", "path": "/api/v2/issues/{key}/steps/{id}", "query": ["session"]},
@@ -120,6 +125,7 @@
     {"method": "DELETE", "path": "/api/v2/me/agent-tokens/{id}", "query": ["session"]},
     {"method": "PATCH", "path": "/api/v2/me/agent-tokens/{id}", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/me/answers", "query": ["limit", "offset", "session"]},
+    {"method": "GET", "path": "/api/v2/me/definitions", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/me/marks", "query": ["id", "kind", "limit", "offset", "session"]},
     {"method": "PATCH", "path": "/api/v2/me/marks", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/me/marks/{kind}/{id}", "query": ["session"]},
@@ -180,6 +186,7 @@
     {"method": "GET", "path": "/api/v2/settings/new-issue", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/settings/text-model", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/source-maps/{file}", "query": ["session"]},
-    {"method": "GET", "path": "/api/v2/users", "query": ["limit", "offset", "session"]}
+    {"method": "GET", "path": "/api/v2/users", "query": ["limit", "offset", "session"]},
+    {"method": "GET", "path": "/api/v2/words", "query": ["limit", "offset", "reader", "session"]}
   ]
 }
