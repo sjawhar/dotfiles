@@ -60,7 +60,7 @@ Judge the result against the issue's goal and every requirement, not only the pl
 
 - Move the root and every child issue you own at each transition: `in_progress` when implementation starts, `testing` when acceptance starts, `needs_review` once the PR is open and its merge packet sent, `done` when your own check through the real surface (what a user of the change touches, not a test, fixture or log line) shows it working in production. A green suite, a harness screenshot or a merge is groundwork, not `done`. On another tracker keep the same states.
 - A wait on Sami is an ask on the issue.
-- Read `references/review-and-merge.md` before each status move: it holds the other status rules, the owner audit and producer-contract visibility.
+- Read `references/review-and-merge.md` before each status move: it holds the other status rules and producer-contract visibility.
 
 ## 9. Finish
 
