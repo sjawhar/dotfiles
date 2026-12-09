@@ -250,9 +250,8 @@ class RouteTable(unittest.TestCase):
 class Capture(unittest.TestCase):
     def test_capture_reads_the_document_it_is_given(self) -> None:
         """With --document, capture reads the loopback server's index and /healthz and the document in that file,
-        records its routes, query keys, commit and file sha256, and runs no command. With --release too, it also
-        records the release; --release alone is refused with an argparse error."""
-        given = {"openapi": "3.1.0", "info": {"title": "release", "version": "0"}, "paths": {
+        records its routes, query keys, commit and file sha256, and runs no command."""
+        given = {"openapi": "3.1.0", "info": {"title": "given", "version": "0"}, "paths": {
             "/api/v2/issues": {"get": {"parameters": [{"name": "project", "in": "query"},
                                                       {"name": "limit", "in": "query"}]}},
             "/api/v2/issues/{key}/comments": {"parameters": [{"name": "key", "in": "path", "required": True}],
@@ -260,7 +259,6 @@ class Capture(unittest.TestCase):
             "/api/v2/projects": {"get": {"parameters": [{"name": "offset", "in": "query"}]}}}}
         want = [{"method": "GET", "path": "/api/v2/issues", "query": ["limit", "project"]},
                 {"method": "POST", "path": "/api/v2/issues/{key}/comments", "query": ["session"]}]
-        tag = "legion-envoy-v9.9.9"
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProduction)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         # no_proxy: a proxy of the environment would carry the reads off the machine.
@@ -271,18 +269,13 @@ class Capture(unittest.TestCase):
                 path = Path(tmp, "dispatch-openapi-v2.json")
                 path.write_text(json.dumps(given, indent=2))  # not as capture would print it: the sha256 is the file's
                 sha = hashlib.sha256(path.read_bytes()).hexdigest()
-                with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
-                    dispatch_v2_routes.main(["capture", "--release", tag])
-                self.assertEqual(e.exception.code, 2)
-                for extra in ([], ["--release", tag]):
-                    with self.subTest(argv=extra), contextlib.redirect_stdout(io.StringIO()), \
-                            mock.patch("subprocess.run", side_effect=AssertionError("capture ran a command")) as run:
-                        self.assertEqual(dispatch_v2_routes.main(["capture", "--document", str(path), *extra]), 0)
-                        run.assert_not_called()
-                        written = json.loads(routes.read_text())
-                        self.assertEqual(written, {"commit": FakeProduction.COMMIT, "read_at": written["read_at"],
-                                                   "document_sha256": sha, **({"release": tag} if extra else {}),
-                                                   "routes": want})
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        mock.patch("subprocess.run", side_effect=AssertionError("capture ran a command")) as run:
+                    self.assertEqual(dispatch_v2_routes.main(["capture", "--document", str(path)]), 0)
+                run.assert_not_called()
+                written = json.loads(routes.read_text())
+                self.assertEqual(written, {"commit": FakeProduction.COMMIT, "read_at": written["read_at"],
+                                           "document_sha256": sha, "routes": want})
         finally:
             server.shutdown()
             server.server_close()

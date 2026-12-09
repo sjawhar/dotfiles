@@ -1319,24 +1319,37 @@ class DispatchWholeList(DispatchRun):
         older, on the first), its rows production's issue row (lists.json) with their own keys and times: against the
         whole list, and against the fake with an instant on each first page (CUT) whose later pages at it leave out
         every member outside SS1's `uses`, each named in Dispatch-As-Of-Absent. sami-said reads the list once, at the
-        cut, and prints the same: a member it reads that SS1 leaves out changes what it prints or fails its run."""
+        cut, requests the events of the same issue as against the whole list (NEWEST), and prints the same: a member
+        it reads that SS1 leaves out changes the issue whose events it requests, what it prints, or fails its run. Its
+        output does not name that issue, so each run's events request is read from the fake's calls: where SS1 and
+        sami-said both leave out `updated_at`, the cut leaves NEWEST's row without its time, sami-said requests DECOY's
+        events, and its output stays the same."""
         issues = [{**ISSUE_ROW, **i} for i in issue_rows(datetime.now(UTC))]
         unused = sorted(set(ISSUE_ROW) - set(SS1["uses"]))
         self.assertTrue(unused)
         events = [dict(e, issue_key=DECOY) if e["id"] == DECOY_EVENT else e for e in FakeDispatch.events]
+
+        def anchor() -> list[str]:
+            """The events path that the last run requested: the issue it took as its anchor."""
+            return [c.path for c in FakeDispatch.calls if c.route == "/api/v2/issues/{key}/events"]
+
         whole, _ = self.run_with(None, events, issues=issues)
+        whole_anchor = anchor()
         table = dispatch_v2_routes.cut_routes()
         FakeDispatch.cut, FakeDispatch.absent, FakeDispatch.reads = CUT, absent_header(*unused), 0
         try:
             with mock.patch.object(dispatch_v2_routes, "routes", lambda: table):
                 cut, _ = self.run_with(None, events, issues=issues)
+                cut_anchor = anchor()
         finally:
             FakeDispatch.cut, FakeDispatch.absent = None, None
         self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertEqual(whole_anchor, [f"/api/v2/issues/{NEWEST}/events"])  # NEWEST, on the last page
         self.assertEqual(FakeDispatch.reads, 1)  # one read of the list, at the cut
         pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
         self.assertEqual(pages, [(None, 200), (CUT, 200), (CUT, 200)])
         self.assertEqual((cut.returncode, cut.stdout), (whole.returncode, whole.stdout), cut.stderr)
+        self.assertEqual(cut_anchor, whole_anchor)  # the same issue's events, from a row the cut answered
 
 
 if __name__ == "__main__":

@@ -14,23 +14,6 @@
     "limit": 2,
     "offset": 0
   },
-  "agents": {
-    "items": [
-      {
-        "session_id": "01a220d7-7e15-7561-b708-2cfe79bb2c60",
-        "title": "\ud83c\udf19 NIGHT: Delegate dashboard building, nudge idle GPT agents",
-        "last_activity": "2026-11-30T13:23:39.403962Z"
-      },
-      {
-        "session_id": "01a20459-ea26-767f-9108-d9a62936d7c0",
-        "title": "Legion architect \u00b7 OSSV-890",
-        "last_activity": "2026-11-30T09:36:10.141513Z"
-      }
-    ],
-    "total": 1907,
-    "limit": 2,
-    "offset": 0
-  },
   "issues": {
     "items": [
       {

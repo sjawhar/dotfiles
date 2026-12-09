@@ -1,5 +1,5 @@
 {
-  "route_map": "dispatch://INFRA-4077/artifact/plan-md@v12, section Route map",
+  "route_map": "dispatch://INFRA-4077/artifact/plan-md@v53, section Route map",
   "calls": [
     {"id": "SS1", "program": "sami-said", "method": "GET", "path": "/api/v2/issues", "query": ["limit", "offset", "updated_from"], "at_cut": ["as_of"], "uses": ["key", "updated_at"]},
     {"id": "SS2", "program": "sami-said", "method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["limit", "sort"]},
