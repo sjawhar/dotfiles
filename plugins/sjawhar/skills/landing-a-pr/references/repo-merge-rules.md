@@ -33,20 +33,7 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 - Legion merges the work it produces.
 - GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
-- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from a Legion reviewer: the one the PR's issue records, else one that runs on cybermonklabs/legion now. Do not ask a controller to select or forward the reviewer. Ask for the review this way:
-  1. Find `<KEY>`, the Dispatch issue the PR links. If the PR links none, search Dispatch for one first, and create an issue for the review only when none exists. Ask for no separate review issue when the PR already links one.
-  2. Read that issue's role holders: `dispatch api --path /api/v1/issues/<KEY>/role-holders`. In `holders`, find the entry whose `role` is `reviewer`. Its `session` is `<reviewer-id>`.
-  3. Send that reviewer the PR and its head: `dispatch comment --issue <KEY> --mention session:<reviewer-id> --body '<PR URL> at <head>: review requested'`.
-  4. If no reviewer is recorded, find a running Legion reviewer on cybermonklabs/legion, then send it the PR as in step 3:
-     - List the live reviewers: `dispatch api --path /api/v1/agents | jq -r '.[] | select(.state == "live") | select(.title | startswith("Legion reviewer · ")) | "\(.session_id) \(.title | ltrimstr("Legion reviewer · "))"'`. Each line is `<session> <ISSUE>`.
-     - Take the first line whose issue targets cybermonklabs/legion and is open (`dispatch api --path /api/v1/issues/<ISSUE> | jq -r '"\(.resolved_repo) \(.status)"'` prints `cybermonklabs/legion` and a status other than `done`), and whose `reviewer` entry in `dispatch api --path /api/v1/issues/<ISSUE>/role-holders` is that session. That session is `<reviewer-id>`.
-     - If no line passes, no Legion reviewer runs now. Record on `<KEY>` that the PR waits for one: `dispatch comment --issue <KEY> --body '<PR URL> at <head>: waits for a Legion reviewer; none runs now'`. This comment reaches no one. Look again later, and send the PR when one runs.
-  5. After each push, send the new head the same way, to the same reviewer while it runs; otherwise find one as in step 4.
-- A PR that changes a path the base's `.github/CODEOWNERS` owns also needs that code owner's approval, as "Approvals" says, whether or not a reviewer is recorded. GitHub then requests the owner's review itself (`gh pr view <N> --repo cybermonklabs/legion --json reviewRequests`). Ask for it this way:
-  1. Look in `dispatch read --issue <KEY>`, under `Open asks:`, for an open ask about this PR's approval.
-  2. If there is none, open one `dispatch ask` on `<KEY>` with the PR URL, its head SHA and the review verdict at that head, and the options `Done` and `Can't`. It reaches the issue's assignee, else the project's default assignee. When that person is not the code owner, open the ask on an issue the code owner is assigned instead.
-  3. After each push, if your session opened the open ask, change it to the new head and its verdict with `dispatch edit-ask`.
-  4. Otherwise, open one new ask for the new head that names the earlier ask. If the earlier ask is still open, retract it: `dispatch resolve-ask --ask <its full id> --kind retracted --reason 'Replaced by <new ask> for <head>'`. Never keep two open asks for one PR.
+- A PR a dev-box session has open gets a full review at its head from a cross-family subagent its author dispatches. The approval comes from Legion's own reviewer: ask the PR's issue's Legion reviewer or a running Legion reviewer on cybermonklabs/legion, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
 - Nothing on a dev box posts as the Legion review App.
 
 ## theorem-labs/*

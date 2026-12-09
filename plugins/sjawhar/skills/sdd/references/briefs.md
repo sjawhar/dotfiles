@@ -5,7 +5,7 @@ Each brief is Legion's role prompt parts, then a `# Task` section, joined with b
 - implement or debug (`deep`): `core/common.md`, `core/implementer.md`, `mechanics/interactive.md`
 - acceptance (`deep`): `core/common.md`, `core/tester.md`, `mechanics/interactive.md`
 - review (`reviewer`): `core/common.md`, `core/reviewer.md`, `mechanics/interactive.md`
-- research (`deep`): `core/common.md`, `mechanics/interactive.md`. Its `# Task` says that the worker changes nothing, cites the file and symbol behind each finding, and names for each absence the command that would have found it.
+- research (`deep`): `core/common.md`, `mechanics/interactive.md`. Its `# Task` says that the worker changes nothing.
 
 Do not fetch `core/planner.md`: you write the plan. Reject a non-200 response or an empty body:
 
