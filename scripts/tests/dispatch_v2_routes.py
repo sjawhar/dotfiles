@@ -41,10 +41,9 @@ As a program it has two commands. No test runs either against a network.
   dispatch_v2_routes.py missing OPENAPI.json
       Prints each row of calls.json that the document does not serve (no operation for its method and path, or an
       operation that does not declare one of its query keys). Then, for each `at_cut` key of each row, `<id> <key>
-      declared` or `<id> <key> not declared` (on the 18 whole-list reads by offset, `<id> as_of ...`), and once
-      `agents after declared` or `agents after not declared`: whether GET /api/v2/agents declares `after`, which the
-      agents reads by session id need (plan W7d). These lines record what the document serves and do not change the
-      exit status: 1 when a row is not served, else 0.
+      declared` or `<id> <key> not declared` (on the three reads by offset, SS1, E2 and E3, `<id> as_of ...`).
+      These lines record what the document serves and do not change the exit status: 1 when a row is not served,
+      else 0.
 
 The fixtures of this move are answers of production, read with GET only. A read that needs a credential runs inside
 `dispatch proxy`, which adds this session's credential, so no command holds one (scripts/AGENTS.md); with $S a
@@ -75,11 +74,10 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
   /api/v2 names `/items/*`. The command names a route of that version, so only the plan holds it.
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):
   "$U/api/v2/issues?updated_since=2026-11-30T00:00:00Z".
-- query-key-unknown-as-of.json and query-key-unknown-after.json, the same refusal naming `as_of` on a later page of
-  an issue list and `after` on the agents list, as a pod of a release that does not declare the key answers it during
-  a rolling release (read with -sS on 2026-12-01, production /healthz 36267ca7):
-  "$U/api/v2/issues?project=INFRA&limit=2&offset=2&as_of=<an RFC 3339 time a few minutes before the run>",
-  "$U/api/v2/agents?limit=2&offset=0&after=<a session id>".
+- query-key-unknown-as-of.json, the same refusal naming `as_of` on a later page of an issue list, as a pod of a
+  release that does not declare the key answers it during a rolling release (read with -sS on 2026-12-01,
+  production /healthz 36267ca7):
+  "$U/api/v2/issues?project=INFRA&limit=2&offset=2&as_of=<an RFC 3339 time a few minutes before the run>".
 - sami-said.json: "$U/api/v2/issues?updated_from=<T>&limit=2", "$U/api/v2/issues/<key>/events?sort=-seq&limit=1".
 """
 
@@ -105,7 +103,6 @@ CALLS = DATA / "calls.json"
 DOCUMENT = "packages/contracts/schemas/dispatch-openapi-v2.json"
 TEST_ROUTES = "/api/v2/_test/"
 OPERATIONS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
-AGENTS = "/api/v2/agents"  # the list the agents reads (S6, D2) read by session id where its route declares `after`
 
 
 @functools.cache
@@ -172,13 +169,8 @@ def check(method: str, url: str, body=None) -> dict:
 # them (2026-11-30).
 BOUNDS = {
     "/api/v2/projects": (50, 200),
-    "/api/v2/agents": (50, 200),
     "/api/v2/issues": (50, 250),
-    "/api/v2/asks": (50, 200),
-    "/api/v2/references": (50, 200),
-    "/api/v2/artifacts/{id}/versions": (50, 200),
     "/api/v2/issues/{key}/events": (200, 200),
-    "/api/v2/issues/{key}/messages": (50, 200),
 }
 
 
@@ -341,15 +333,13 @@ def missing(document: dict) -> list[str]:
 
 def declared_cuts(document: dict) -> list[str]:
     """What `document` serves of the reads at one cut: for each `at_cut` key of each row of calls.json, `<id> <key>
-    declared` or `<id> <key> not declared`; then `agents after declared` or `agents after not declared`."""
+    declared` or `<id> <key> not declared`."""
     served = document_routes(document)
     lines = []
     for row in calls():
         route = _route(served, row["method"], row["path"])
         lines += [f"{row['id']} {key} {'declared' if route and key in route['query'] else 'not declared'}"
                   for key in row.get("at_cut", [])]
-    agents = _route(served, "GET", AGENTS)
-    lines.append(f"agents after {'declared' if agents and 'after' in agents['query'] else 'not declared'}")
     return lines
 
 
