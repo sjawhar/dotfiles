@@ -3,9 +3,11 @@
 (dispatch://INFRA-4077).
 
 dispatch_v2/routes.json holds each route of production's `GET /api/v2` index, sorted by path then method: its method,
-its path template, and the names of its `in: query` parameters in packages/contracts/schemas/dispatch-openapi-v2.json
-of cybermonklabs/legion at the commit that production's /healthz named. It names that commit and the time of the
-read. The document's /api/v2/_test/* operations are not in it. dispatch_v2/calls.json holds each /api/v2 call of the
+its path template, and the names of its `in: query` parameters (a parameter by `$ref` is the one of the document's
+#/components/parameters/ that it names) in the /api/v2 OpenAPI document of cybermonklabs/legion at the commit that
+production's /healthz named. It names that commit and the time of the read, and, when `capture` read the document
+from a file, `document_sha256`, the sha256 of that file, and `release`, the tag of the release that attaches it, where
+one does. The document's /api/v2/_test/* operations are not in it. dispatch_v2/calls.json holds each /api/v2 call of the
 programs that moved (the route map of dispatch://INFRA-4077/artifact/plan-md): a row id, the program, the method, the
 route template as routes.json names it, and the query keys that the call sends. A whole-list read by offset also holds
 `at_cut`: the keys that only a later page of a read at one cut adds to them (`as_of`, the instant the first page's
@@ -33,11 +35,15 @@ members, left_out, a page's rows without what such a header names, and cut_refus
 
 As a program it has two commands. No test runs either against a network.
 
-  dispatch_v2_routes.py capture [--commit SHA]
+  dispatch_v2_routes.py capture [--commit SHA] [--document OPENAPI.json [--release TAG]]
       Writes routes.json from production, with GET requests only and no credential, since both reads answer without
       one: $DISPATCH_URL/api/v2 for each route's method and path, and $DISPATCH_URL/healthz for the commit (unless
-      --commit names it); then the OpenAPI document at that commit, packages/contracts/schemas/dispatch-openapi-v2.json,
-      through `gh api`. It fails when a production route has no operation in the document.
+      --commit names it); then the OpenAPI document of that commit: with --document, the one in that file, whose
+      sha256 routes.json records as `document_sha256`, and with --release too, the tag of the release that attaches
+      that file, recorded as `release` (--release alone is refused); else
+      packages/contracts/schemas/dispatch-openapi-v2.json at that commit, through `gh api`. It fails when a
+      production route has no operation in the document, and when a parameter has no `in` and its `$ref` names no
+      parameter of the document's #/components/parameters/.
   dispatch_v2_routes.py missing OPENAPI.json
       Prints each row of calls.json that the document does not serve (no operation for its method and path, or an
       operation that does not declare one of its query keys). Then, for each `at_cut` key of each row, `<id> <key>
@@ -54,14 +60,19 @@ directory from `mktemp -d`:
 
 each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_SOCKET" "<URL>"`:
 
-- scripts/tests/dispatch_v2/routes.json (`capture` makes these three reads, straight, with no credential):
+- scripts/tests/dispatch_v2/routes.json (`capture` makes these reads, straight, with no credential):
   `curl -fsS "$DISPATCH_URL/api/v2"` for the method and path of each route; `curl -fsS "$DISPATCH_URL/healthz"` for
   `commit`; and, while that commit holds the file,
   gh api "repos/cybermonklabs/legion/contents/packages/contracts/schemas/dispatch-openapi-v2.json?ref=<commit>" \\
       -H "Accept: application/vnd.github.raw"
   for each operation's `in: query` parameter names. A commit that no longer holds the file gives the document that
-  its server release (the legion-envoy-v* tag that names the commit) attaches, checked against that release's
-  SHA256SUMS (dispatch://INFRA-4077/artifact/plan-md, "(D)").
+  the commit's packages/contracts/scripts/openapi-files.ts assembles from its split entries under
+  packages/contracts/schemas/dispatch-openapi-v2/, in a sparse checkout of that commit
+  (dispatch://INFRA-4077/comment/01ad8b1b-7687-4518-aacb-cb9d5fee42ea); else the document that its server release
+  (the legion-envoy-v* tag that names the commit) attaches, checked against that release's SHA256SUMS
+  (dispatch://INFRA-4077/artifact/plan-md, "(D)"). `capture --document <that file>` reads either one in place of the
+  `gh api` read, with `--release <the tag>` for a release's document; routes.json then holds `document_sha256`, the
+  sha256 of that file, and, with --release, `release`, the tag.
 - scripts/tests/dispatch_v2/lists.json, the projects, agents and issues lists (an envelope with `total` above
   `limit`): "$U/api/v2/projects?limit=2", "$U/api/v2/agents?limit=2", "$U/api/v2/issues?project=BET&limit=2".
 - events-bet-3.json in that directory, the events envelope of BET-3 over seq 105 to 114:
@@ -87,6 +98,7 @@ import argparse
 import copy
 import datetime as dt
 import functools
+import hashlib
 import itertools
 import json
 import os
@@ -101,13 +113,15 @@ DATA = Path(__file__).resolve().parent / "dispatch_v2"
 ROUTES = DATA / "routes.json"
 CALLS = DATA / "calls.json"
 DOCUMENT = "packages/contracts/schemas/dispatch-openapi-v2.json"
+PARAMETERS = "#/components/parameters/"
 TEST_ROUTES = "/api/v2/_test/"
 OPERATIONS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
 
 
 @functools.cache
 def routes() -> dict:
-    """routes.json: {commit, read_at, routes: [{method, path, query}]}."""
+    """routes.json: {commit, read_at, routes: [{method, path, query}]}, and document_sha256 (and release, where
+    given) when capture read the document from a file."""
     return json.loads(ROUTES.read_text())
 
 
@@ -300,17 +314,37 @@ def left_out(items: list[dict], header: str) -> list[dict]:
     return out
 
 
+def _parameter(document: dict, operation: str, parameter: dict) -> dict:
+    """PARAMETER of OPERATION (`<METHOD> <path>`), or, where it has no `in`, the parameter of the document's
+    #/components/parameters/ that its `$ref` names. SystemExit where neither has an `in`: dropped, the parameter would
+    make a key that the document declares look undeclared."""
+    if "in" in parameter:
+        return parameter
+    ref = parameter.get("$ref")
+    if ref is None:
+        raise SystemExit(f"{operation}: a parameter has neither `in` nor `$ref`: {json.dumps(parameter)}")
+    named = document.get("components", {}).get("parameters", {}).get(ref.removeprefix(PARAMETERS)) \
+        if ref.startswith(PARAMETERS) else None
+    if not isinstance(named, dict) or "in" not in named:
+        raise SystemExit(f"{operation}: the $ref {ref} of a parameter names no parameter with an `in` at "
+                         f"{PARAMETERS}<name> of the document")
+    return named
+
+
 def document_routes(document: dict) -> list[dict]:
-    """Each operation of an OpenAPI document outside /api/v2/_test/, as a route of routes.json."""
+    """Each operation of an OpenAPI document outside /api/v2/_test/, as a route of routes.json. A parameter by `$ref`
+    is the one of the document's #/components/parameters/ that it names."""
     out = []
     for path, item in document["paths"].items():
         if path.startswith(TEST_ROUTES):
             continue
         for operation in OPERATIONS:
             if operation in item:
-                params = [*item.get("parameters", []), *item[operation].get("parameters", [])]
-                out.append({"method": operation.upper(), "path": path,
-                            "query": sorted({p["name"] for p in params if p.get("in") == "query"})})
+                method = operation.upper()
+                params = [_parameter(document, f"{method} {path}", p)
+                          for p in [*item.get("parameters", []), *item[operation].get("parameters", [])]]
+                out.append({"method": method, "path": path,
+                            "query": sorted({p["name"] for p in params if p["in"] == "query"})})
     return sorted(out, key=lambda r: (r["path"], r["method"]))
 
 
@@ -349,26 +383,38 @@ def _get_json(url: str):
         return json.load(response)
 
 
-def capture(commit: str | None) -> None:
-    """Write routes.json from production's index and the OpenAPI document at `commit` (default: /healthz's)."""
+def capture(commit: str | None, document: Path | None = None, release: str | None = None) -> None:
+    """Write routes.json from production's index and an OpenAPI document of `commit` (default: /healthz's): the file
+    `document` where given, which the release `release` attaches where that is given too; else the commit's committed
+    document, through `gh api`."""
     server = os.environ["DISPATCH_URL"].rstrip("/")
     index = _get_json(f"{server}/api/v2")
     items = index["items"]
     if not items or len(items) != index["total"]:
         raise SystemExit(f"GET {server}/api/v2: {len(items)} routes on the page of a total of {index['total']}")
     commit = commit or _get_json(f"{server}/healthz")["commit"]
-    text = subprocess.run(["gh", "api", f"repos/cybermonklabs/legion/contents/{DOCUMENT}?ref={commit}",
-                           "-H", "Accept: application/vnd.github.raw"],
-                          check=True, stdout=subprocess.PIPE, text=True).stdout
-    served = {(r["method"], r["path"]): r for r in document_routes(json.loads(text))}
+    if document is None:
+        data = subprocess.run(["gh", "api", f"repos/cybermonklabs/legion/contents/{DOCUMENT}?ref={commit}",
+                               "-H", "Accept: application/vnd.github.raw"],
+                              check=True, stdout=subprocess.PIPE, text=True).stdout
+        source, recorded = f"{DOCUMENT} at {commit}", {}
+    else:
+        data = document.read_bytes()
+        recorded = {"document_sha256": hashlib.sha256(data).hexdigest()}
+        if release is not None:
+            recorded["release"] = release
+        source = f"{document} ({', '.join(f'{k} {v}' for k, v in recorded.items())})"
+    served = {(r["method"], r["path"]): r for r in document_routes(json.loads(data))}
     if absent := [f"{i['method']} {i['path']}" for i in items if (i["method"], i["path"]) not in served]:
-        raise SystemExit(f"{DOCUMENT} at {commit} has no operation for these production routes: " + "; ".join(absent))
+        raise SystemExit(f"{source} has no operation for these production routes: " + "; ".join(absent))
     table = sorted((served[(i["method"], i["path"])] for i in items), key=lambda r: (r["path"], r["method"]))
     read_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fields = "".join(f"  {json.dumps(k)}: {json.dumps(v)},\n"
+                     for k, v in {"commit": commit, "read_at": read_at, **recorded}.items())
     rows = ",\n".join(f"    {json.dumps(r)}" for r in table)
-    ROUTES.write_text(f'{{\n  "commit": {json.dumps(commit)},\n  "read_at": {json.dumps(read_at)},\n'
-                      f'  "routes": [\n{rows}\n  ]\n}}\n')
-    print(f"{ROUTES}: {len(table)} routes of production's index, query keys at {commit}, read at {read_at}")
+    ROUTES.write_text(f'{{\n{fields}  "routes": [\n{rows}\n  ]\n}}\n')
+    print(f"{ROUTES}: {len(table)} routes of production's index, query keys at {commit}"
+          + (f" from {source}" if document is not None else "") + f", read at {read_at}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -377,12 +423,17 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     read = commands.add_parser("capture", help="write routes.json from production (GET only)")
     read.add_argument("--commit", help="the cybermonklabs/legion commit of the document (default: /healthz's)")
+    read.add_argument("--document", type=Path, help="the commit's OpenAPI document, from this file (default: the "
+                      "commit's committed dispatch-openapi-v2.json, through gh api)")
+    read.add_argument("--release", help="the legion-envoy-v* release that attaches the --document file")
     find = commands.add_parser("missing", help="print each row of calls.json that the document does not serve, then "
                                "whether it declares each key a read at one cut sends")
     find.add_argument("document", type=Path, help="an OpenAPI document (dispatch-openapi-v2.json)")
     args = parser.parse_args(argv)
     if args.command == "capture":
-        capture(args.commit)
+        if args.release is not None and args.document is None:
+            read.error("--release needs --document: it names the release that attaches that file")
+        capture(args.commit, args.document, args.release)
         return 0
     document = json.loads(args.document.read_text())
     lines = missing(document)

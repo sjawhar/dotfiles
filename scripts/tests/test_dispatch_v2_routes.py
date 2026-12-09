@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """scripts/tests/dispatch_v2_routes.py: each call of dispatch_v2/calls.json is a route of dispatch_v2/routes.json, the
 calls of an edit that changes only the API version in each path are refused, a read at one cut sends `as_of` only where
-the table declares it, each read at one cut uses the members its reader keeps a row by, and `missing` names each call
-that an OpenAPI document does not serve and what it declares of the reads at one cut. No test reads a network: each
-document is built from routes.json."""
+the table declares it, each read at one cut uses the members its reader keeps a row by, `missing` names each call that
+an OpenAPI document does not serve and what it declares of the reads at one cut, a parameter by `$ref` is resolved or
+refused, and `capture` reads the document it is given. No test reads a network: each document is built in the test,
+and `capture` reads a fake production on 127.0.0.1."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import hashlib
+import http.server
+import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -61,6 +68,28 @@ def document(table: list[dict]) -> dict:
         params = [{"name": k, "in": "query", "schema": {"type": "string"}} for k in route["query"]]
         paths.setdefault(route["path"], {})[route["method"].lower()] = {"parameters": params}
     return {"openapi": "3.1.0", "info": {"title": "routes.json", "version": "0"}, "paths": paths}
+
+
+class FakeProduction(http.server.BaseHTTPRequestHandler):
+    """The two reads of production that `capture` makes with no credential: GET /api/v2, an index of two routes, and
+    GET /healthz, a commit."""
+    INDEX = [{"method": "POST", "path": "/api/v2/issues/{key}/comments"}, {"method": "GET", "path": "/api/v2/issues"}]
+    COMMIT = "f6e96953" + "0" * 32
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        answers = {"/api/v2": {"items": self.INDEX, "total": len(self.INDEX)}, "/healthz": {"commit": self.COMMIT}}
+        if self.path not in answers:
+            self.send_error(404)
+            return
+        data = json.dumps(answers[self.path]).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 class RouteTable(unittest.TestCase):
@@ -185,6 +214,78 @@ class RouteTable(unittest.TestCase):
         self.assertEqual(sorted(printed), sorted(want))
         for row_id, line in printed.items():
             self.assertIn(want[row_id], line)
+
+    def test_a_parameter_with_no_in_is_resolved_or_refused(self) -> None:
+        """A parameter by `$ref` is the parameter of the document's components/parameters that it names, kept when that
+        one is `in: query`. One whose `$ref` does not resolve, or that has neither `in` nor `$ref`, is refused: dropped,
+        it would make a key the document declares look undeclared."""
+        path = "/api/v2/issues/{key}/events"
+
+        def built(*params: dict) -> dict:
+            return {"openapi": "3.1.0", "info": {"title": "parameters", "version": "0"},
+                    "components": {"parameters": {"Limit": {"name": "limit", "in": "query",
+                                                            "schema": {"type": "integer"}},
+                                                  "Key": {"name": "key", "in": "path", "required": True},
+                                                  "Alias": {"$ref": "#/components/parameters/Limit"}},
+                                   "schemas": {"Limit": {"type": "integer"}}},
+                    "paths": {path: {"parameters": [{"$ref": "#/components/parameters/Key"}],
+                                     "get": {"parameters": list(params)}}}}
+
+        served = dispatch_v2_routes.document_routes(built({"$ref": "#/components/parameters/Limit"},
+                                                          {"name": "after", "in": "query"}))
+        self.assertEqual(served, [{"method": "GET", "path": path, "query": ["after", "limit"]}])
+        for case, param, named in (
+                ("missing", {"$ref": "#/components/parameters/Gone"}, "#/components/parameters/Gone"),
+                ("in another file", {"$ref": "other.json#/components/parameters/Limit"},
+                 "other.json#/components/parameters/Limit"),
+                ("not a parameter", {"$ref": "#/components/schemas/Limit"}, "#/components/schemas/Limit"),
+                ("a parameter with no in", {"$ref": "#/components/parameters/Alias"}, "#/components/parameters/Alias"),
+                ("neither in nor $ref", {"name": "limit"}, "neither `in` nor `$ref`")):
+            with self.subTest(case), self.assertRaises(SystemExit) as e:
+                dispatch_v2_routes.document_routes(built({"name": "after", "in": "query"}, param))
+            self.assertIn(f"GET {path}", str(e.exception))
+            self.assertIn(named, str(e.exception))
+
+
+class Capture(unittest.TestCase):
+    def test_capture_reads_the_document_it_is_given(self) -> None:
+        """With --document, capture reads the loopback server's index and /healthz and the document in that file,
+        records its routes, query keys, commit and file sha256, and runs no command. With --release too, it also
+        records the release; --release alone is refused with an argparse error."""
+        given = {"openapi": "3.1.0", "info": {"title": "release", "version": "0"}, "paths": {
+            "/api/v2/issues": {"get": {"parameters": [{"name": "project", "in": "query"},
+                                                      {"name": "limit", "in": "query"}]}},
+            "/api/v2/issues/{key}/comments": {"parameters": [{"name": "key", "in": "path", "required": True}],
+                                              "post": {"parameters": [{"name": "session", "in": "query"}]}},
+            "/api/v2/projects": {"get": {"parameters": [{"name": "offset", "in": "query"}]}}}}
+        want = [{"method": "GET", "path": "/api/v2/issues", "query": ["limit", "project"]},
+                {"method": "POST", "path": "/api/v2/issues/{key}/comments", "query": ["session"]}]
+        tag = "legion-envoy-v9.9.9"
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProduction)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # no_proxy: a proxy of the environment would carry the reads off the machine.
+        env = {"DISPATCH_URL": f"http://127.0.0.1:{server.server_port}/", "no_proxy": "127.0.0.1"}
+        try:
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env), \
+                    mock.patch.object(dispatch_v2_routes, "ROUTES", Path(tmp, "routes.json")) as routes:
+                path = Path(tmp, "dispatch-openapi-v2.json")
+                path.write_text(json.dumps(given, indent=2))  # not as capture would print it: the sha256 is the file's
+                sha = hashlib.sha256(path.read_bytes()).hexdigest()
+                with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                    dispatch_v2_routes.main(["capture", "--release", tag])
+                self.assertEqual(e.exception.code, 2)
+                for extra in ([], ["--release", tag]):
+                    with self.subTest(argv=extra), contextlib.redirect_stdout(io.StringIO()), \
+                            mock.patch("subprocess.run", side_effect=AssertionError("capture ran a command")) as run:
+                        self.assertEqual(dispatch_v2_routes.main(["capture", "--document", str(path), *extra]), 0)
+                        run.assert_not_called()
+                        written = json.loads(routes.read_text())
+                        self.assertEqual(written, {"commit": FakeProduction.COMMIT, "read_at": written["read_at"],
+                                                   "document_sha256": sha, **({"release": tag} if extra else {}),
+                                                   "routes": want})
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
