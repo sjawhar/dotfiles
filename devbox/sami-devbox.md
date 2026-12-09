@@ -148,6 +148,28 @@ At that boot:
   `devbox/gce-disks` says how); `/var/tmp` keeps its files across the reset as before.
 - A stop of the VM empties both, with the rest of `/mnt/scratch`.
 
+### The local-SSD scratch
+
+A stop of the VM erases every local SSD, so the next start needs a fresh `scratch` RAID 0 and XFS.
+A reboot preserves them.
+
+- Inactive array (`scratch_array`): `disk_type` probes every SSD before `mdadm` creates or assembles the array.
+  Creation requires no signature on any SSD. Assembly requires every SSD to be a RAID member with
+  the same UUID from `mdadm --examine`.
+  Other SSD signatures, unreadable RAID superblocks, missing or different UUIDs, and mixtures of
+  blank SSDs and RAID members stop before `mdadm --create` or `mdadm --assemble`.
+- Already-active array (`scratch_array`): the SSD holders must name one array, and its member count
+  must match the SSD count. This path returns that array without probing individual SSDs or running
+  `mdadm --examine`.
+- Array filesystem (`mount_scratch`): `disk_type` probes the array even when it was already active.
+  It keeps existing XFS and makes XFS only when the probe finds no signature on the array.
+  Other array signatures or probe failures stop before `mkfs.xfs` or `ensure_mount`,
+  possibly after `mdadm --assemble`.
+
+At either probe stage, a partition table, a bad superblock checksum or conflicting signatures causes refusal.
+A device of no size or a failed probe also causes refusal. The unit is then red and the machine is not ready.
+`gce-disks` never formats, clears or rebuilds a refused disk itself. Read the disk before doing anything to it.
+
 ## Next planned reset
 
 What takes effect only at the next planned reset, and what to do after it:

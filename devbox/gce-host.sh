@@ -46,7 +46,8 @@ devbox_user="$(getent passwd "$DEVBOX_UID" | cut -d: -f1)"
 
 # --- 1. packages ---------------------------------------------------------------------------------
 # mdadm, xfsprogs, nvme-cli: devbox/gce-disks (the VM's startup script installs them too, but this
-#   layer must not depend on that having run);
+#   layer must not depend on that having run); python3 and libblkid1: gce-disks' disk_type probe,
+#   which loads libblkid.so.1 through python3's ctypes;
 # unzip, tmux, inotify-tools, libpcsclite1, jq: installers that call them, or apt-get them with a
 #   sudo prompt, before mise has run (jj.sh, tmux.sh, secretsd.sh, claude.sh, lib.sh ensure_json);
 # socat, e2fsprogs: scripts/agentbox's host relays and box disk images;
@@ -69,7 +70,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Lists first: a fresh image ships none, and the headers' meta package is looked up below.
 apt-get update -qq
 packages=(
-    mdadm xfsprogs nvme-cli
+    mdadm xfsprogs nvme-cli python3 libblkid1
     unzip tmux inotify-tools libpcsclite1 jq
     socat e2fsprogs
     build-essential pkg-config libssl-dev
