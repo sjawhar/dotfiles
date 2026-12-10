@@ -1,7 +1,7 @@
 {
-  "commit": "f6e969538d9747d457ad3cf40e39593b7e7e07c6",
-  "read_at": "2026-12-09T10:47:26Z",
-  "document_sha256": "3c4f51ea7415caf257eb08b822077e671b7392eecde3ee8791eef63c295a9f3f",
+  "commit": "9fba6e119a2d46d12a4e8cef7c325917df52256f",
+  "read_at": "2026-12-10T14:27:25Z",
+  "document_sha256": "4856182112414fb54bcb4349d3f3a35f32bd70e6913ae6ad5502016f861fecf1",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents", "query": ["limit", "offset", "session"]},
@@ -50,6 +50,8 @@
     {"method": "DELETE", "path": "/api/v2/comments/{id}", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/comments/{id}", "query": ["include", "session"]},
     {"method": "PATCH", "path": "/api/v2/comments/{id}", "query": ["session"]},
+    {"method": "GET", "path": "/api/v2/comments/{id}/body", "query": ["session"]},
+    {"method": "PUT", "path": "/api/v2/comments/{id}/body", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/comments/{id}/corrections", "query": ["after", "before", "limit", "offset", "session"]},
     {"method": "POST", "path": "/api/v2/comments/{id}/deliveries", "query": ["session"]},
     {"method": "POST", "path": "/api/v2/comments/{id}/replies", "query": ["session"]},
@@ -92,6 +94,7 @@
     {"method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["after", "before", "ids", "limit", "offset", "session", "sort"]},
     {"method": "GET", "path": "/api/v2/issues/{key}/handoffs", "query": ["include", "limit", "offset", "phase", "session", "sort"]},
     {"method": "POST", "path": "/api/v2/issues/{key}/handoffs", "query": ["session"]},
+    {"method": "GET", "path": "/api/v2/issues/{key}/map", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/issues/{key}/messages", "query": ["limit", "offset", "session"]},
     {"method": "POST", "path": "/api/v2/issues/{key}/messages", "query": ["session"]},
     {"method": "PUT", "path": "/api/v2/issues/{key}/plans/{id}", "query": ["session"]},
