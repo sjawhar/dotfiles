@@ -22,18 +22,28 @@
 #             verdict line (CHANGES, FAIL, BLOCKS, REJECT) at the head, by
 #             comment time. A red line voids every green line before it, since
 #             any of them may be the same gate's: a gate that posts MERGE and
-#             then CHANGES at the same head is not counted. The cost: when a
-#             gate posts CHANGES and then its own MERGE at the same head (a
-#             body-only round), the other gates' earlier greens are voided too,
-#             so n reads low; the tail prints the verdicts in time order. n
-#             counts lines, not gates: one gate posting three greens reads 3/3,
-#             and n above 3 means some gate posted twice. Other verdict words
-#             count neither way.
+#             then CHANGES at the same head is not counted.
+#             A red line is WITHDRAWN, and voids nothing, when a later green
+#             line at the head links its comment (`#issuecomment-<id>`) on the
+#             first non-empty line after the verdict line, where a gate says
+#             what it re-judges: "Updates the reviewer verdict at df5fe814
+#             (...#issuecomment-7595061464)" (lattice#117), "This supersedes my
+#             [CHANGES at 5a9f7e62](...)" (lattice#115). Only that line counts:
+#             lattice#25's deep review linked code quality's CHANGES lower in
+#             its body, and that CHANGES stood.
+#             The cost: a gate that posts CHANGES and then its own MERGE without
+#             that link (a body-only round) voids the other gates' earlier
+#             greens too, so n reads low; the tail prints the verdicts in time
+#             order. n counts lines, not gates: one gate posting three greens
+#             reads 3/3, a gate whose MERGE, CHANGES and withdrawing MERGE are
+#             all at one head counts twice, and n above 3 means some gate
+#             posted twice. Other verdict words count neither way.
 #   ACPT      the LATEST "Acceptance: PASS|FAIL at <sha>" at the head: `yes`
 #             for PASS, `FAIL` for FAIL, `NO` for none.
 #   SIMP      `yes` when a "Simplify record at <sha>" names the head.
 #   MISSING   `reviews` when n < 3, `CHANGES(r)` for r red verdict lines at the
-#             head, `acceptance` when ACPT is not `yes`, `simplify`.
+#             head that no green withdrew, `acceptance` when ACPT is not `yes`,
+#             `simplify`.
 #
 # A rejection in a review BODY is invisible here: this script reads issue
 # comments only. ~/.dotfiles/scripts/pr-gate answers a different question, and
@@ -76,18 +86,21 @@ for n in "${prs[@]}"; do
   short=${head:0:8}
   mergeable=$(jq -r '.mergeable + "/" + .mergeStateStatus' <<<"$meta")
 
-  # The first line of every comment with its time, oldest first. The API lists
-  # comments by ascending id; the stable sort keeps that order within a second.
+  # One record per comment, oldest first: time, id, first line, and the first
+  # non-empty line after it. The API lists comments by ascending id; the sort
+  # keeps that order within a second.
   lines=$(gh api "repos/$repo/issues/$n/comments" --paginate \
-    --jq '.[] | [.created_at, (.body | split("\n")[0])] | @tsv' 2>/dev/null) || {
+    --jq '.[] | [.created_at, (.id | tostring), (.body | split("\n") | .[0]),
+                 (.body | split("\n") | .[1:] | map(select(test("\\S"))) | .[0] // "")]
+              | @tsv' 2>/dev/null) || {
     printf '%-7s %-9s %-14s %s\n' "#$n" "$short" "$mergeable" "(comments unreadable)"; continue; }
-  lines=$(sort -s -t $'\t' -k1,1 <<<"$lines")
+  lines=$(sort -s -t $'\t' -k1,1 -k2,2n <<<"$lines")
 
-  # The head is matched by PREFIX: any hex run of 7 to 40 characters on the line
-  # counts when the head starts with it, since verdict lines name the short head
-  # ("Verdict: MERGE at b9891193"). A verdict naming an ANCESTOR of the head
-  # reads as absent, which is correct. A bold line (`**Verdict: ...`) is
-  # admitted, since reviewers emit both.
+  # The head is matched by PREFIX: any hex run of 7 to 40 characters on the
+  # first line counts when the head starts with it, since verdict lines name the
+  # short head ("Verdict: MERGE at b9891193"). A verdict naming an ANCESTOR of
+  # the head reads as absent, which is correct. A bold line (`**Verdict: ...`)
+  # is admitted, since reviewers emit both.
   read -r green red acpt simp < <(awk -F '\t' -v head="$head" '
     function at_head(s,    tok) {
       while (match(s, /[0-9a-f]{7,40}/)) {
@@ -97,14 +110,30 @@ for n in "${prs[@]}"; do
       }
       return 0
     }
-    BEGIN { green = red = 0; acpt = simp = "NO" }
-    !at_head($2) { next }
-    $2 ~ /^\**Verdict:\**[[:space:]]*(MERGE|APPROVE|clean|DOES NOT BLOCK)/ { green++; next }
-    $2 ~ /^\**Verdict:\**[[:space:]]*(CHANGES|FAIL|BLOCKS|REJECT)/ { red++; green = 0; next }
-    $2 ~ /^\**Acceptance:\**[[:space:]]*PASS/ { acpt = "yes"; next }
-    $2 ~ /^\**Acceptance:\**[[:space:]]*FAIL/ { acpt = "FAIL"; next }
-    tolower($2) ~ /^\**simplify/ { simp = "yes" }
-    END { print green, red, acpt, simp }
+    BEGIN { acpt = simp = "NO" }
+    !at_head($3) { next }
+    $3 ~ /^\**Verdict:\**[[:space:]]*(MERGE|APPROVE|clean|DOES NOT BLOCK)/ {
+      kind[++k] = "G"
+      # Each comment this green links on its second line is withdrawn by it.
+      s = $4
+      while (match(s, /issuecomment-[0-9]+/)) {
+        withdrawn_by[substr(s, RSTART + 13, RLENGTH - 13)] = k
+        s = substr(s, RSTART + RLENGTH)
+      }
+      next
+    }
+    $3 ~ /^\**Verdict:\**[[:space:]]*(CHANGES|FAIL|BLOCKS|REJECT)/ { kind[++k] = "R"; id[k] = $2; next }
+    $3 ~ /^\**Acceptance:\**[[:space:]]*PASS/ { acpt = "yes"; next }
+    $3 ~ /^\**Acceptance:\**[[:space:]]*FAIL/ { acpt = "FAIL"; next }
+    tolower($3) ~ /^\**simplify/ { simp = "yes" }
+    END {
+      green = red = 0
+      for (i = 1; i <= k; i++) {
+        if (kind[i] == "G") green++
+        else if (!(id[i] in withdrawn_by) || withdrawn_by[id[i]] < i) { red++; green = 0 }
+      }
+      print green, red, acpt, simp
+    }
   ' <<<"$lines")
 
   missing=""
@@ -118,10 +147,10 @@ for n in "${prs[@]}"; do
     "#$n" "$short" "$mergeable" "$green/3" "$acpt" "$simp" "$missing"
 done
 
-# A red at the head may already be superseded by the same gate's later green,
-# and the greens it voided may be other gates'. Print the command that settles
-# it: every comment at the head in time order, with its first two non-empty
-# lines, where a gate that names itself does so.
+# A red that no green withdrew may still be superseded by the same gate's later
+# green that did not link it, and the greens it voided may be other gates'.
+# Print the command that settles it: every comment at the head in time order,
+# with its first two non-empty lines, where a gate that names itself does so.
 if [ -n "$red_prs" ]; then
   echo
   echo "CHANGES(r): read the verdicts at the head in time order to see whose each one is:"
