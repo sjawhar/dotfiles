@@ -1,7 +1,7 @@
 {
-  "commit": "9fba6e119a2d46d12a4e8cef7c325917df52256f",
-  "read_at": "2026-12-10T14:27:25Z",
-  "document_sha256": "4856182112414fb54bcb4349d3f3a35f32bd70e6913ae6ad5502016f861fecf1",
+  "commit": "33c09deb8c61b701d1a26b5cb90338e34dd2e05b",
+  "read_at": "2026-12-10T18:38:00Z",
+  "document_sha256": "fee7c9321e9fd8ef7dca99031ee2c66d971ebe762828d7258a0fe734ee1014bc",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents", "query": ["limit", "offset", "session"]},
@@ -145,6 +145,7 @@
     {"method": "POST", "path": "/api/v2/messages/{id}/replies", "query": ["follow_up", "session"]},
     {"method": "GET", "path": "/api/v2/near-copy-checks/{id}", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/nodes", "query": ["limit", "offset", "person", "project", "session"]},
+    {"method": "GET", "path": "/api/v2/openapi", "query": ["session"]},
     {"method": "GET", "path": "/api/v2/priorities", "query": ["include", "limit", "offset", "project", "session"]},
     {"method": "POST", "path": "/api/v2/priorities", "query": ["session"]},
     {"method": "DELETE", "path": "/api/v2/priorities/{id}", "query": ["session"]},
