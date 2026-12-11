@@ -51,7 +51,7 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 ## theorem-labs/*
 
 - Their own required checks and reviews; approvals as in "Approvals".
-- On `theorem-labs/agent-infra` the CI reviewer App (`theorem-labs-ci-review`) reviews each head, and its approval meets the merge rule: push, fix what it finds, and request no review App for your own reviewer. A cross-family review of your own is optional and posts as a comment.
+- On `theorem-labs/agent-infra` the CI reviewer App is suspended and its workflows are deleted (the repository's `CONTRIBUTING.md`). The approval comes from a Legion reviewer: ask the INFRA Legion controller (the Envoy role `legion-infra-controller`) to route one, and send it each new head. A path `.github/CODEOWNERS` assigns also needs a code owner's review, which main's ruleset requires.
 
 ## A repository another person maintains
 
