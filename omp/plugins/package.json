@@ -4,7 +4,7 @@
   "dependencies": {
     "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#f1b809366d890c4411e0424b174e958a9915ce9b",
     "@sjawhar/opencode-knives": "github:sjawhar/knives#v6.1.19",
-    "@sjawhar/pi-envoy": "21.101.0",
+    "@sjawhar/pi-envoy": "21.112.3",
     "@sjawhar/pi-legion": "23.12.2",
     "ctx-memory": "github:sjawhar/ctx-memory#v0.3.13",
     "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",

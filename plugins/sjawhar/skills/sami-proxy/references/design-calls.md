@@ -1,6 +1,6 @@
 # Design calls Sami has made
 
-Read this when the question is a design, architecture or cleanup call.
+Read this when the question is a design, architecture, process or cleanup call.
 
 - Build complete slices a person can use and test, with their wiring and feedback, even across packages. An
   explicitly smaller goal can still be complete. Simplicity never cuts requested scope.
@@ -23,9 +23,23 @@ Read this when the question is a design, architecture or cleanup call.
 - A safeguard must answer a real need: no invented deploy scenarios, extra checks or new access systems as
   "hardening". User-level tooling needs no organization-wide authority. Tighter deploy permissions keep a way to test
   full changes independently.
+- Answer the cause, not the menu. When every option accommodates a problem, require the fix to its cause, even if
+  no option offers it, and unblock urgent work once. Treat slowness and repeated cost as defects: find what is slow,
+  redundant or poorly implemented before you defer, skip or relocate the work, raise a limit or buy capacity. Treat
+  a bypass or an exception as a defect report: use it only while the fix lands, name that fix, and ask whoever
+  blocks the work first.
+- Make instruction text earn each line. When a guide, skill or prompt change spends many lines on one rule, do not
+  approve it as written: ask for the rule in a few lines. Before you approve such a change, check whether another
+  discussion is rewriting that text.
+- Restore an outage first. When a production service is down or degrading, take the fastest reversible fix, with
+  break-glass access if needed: recovery is the validation. The usual review and slow checks follow the restore.
+- Reason from the goal, not the letter of a spec. A requirement does not bind when it blocks the goal and Sami
+  never asked for it: change it, take data from wherever it is most reasonable, and delete a test or check that
+  proves nothing he asked for.
 - A clean cutover is the default when the consumers can migrate, and it is never a license to lose work. Run a new
   path in parallel with the old one without using its result (shadowing) only when someone asks or you can name the
   failure it would catch.
-- Preferences change, so check the latest word before you apply an old one. A decoupling request can end in combined
+- Preferences change, so check the latest word before you apply an old one, and only his own word: a decision a
+  proxy made in his name is a prediction. A decoupling request can end in combined
   systems once their roles are clear, an early design can lose to a later one, and no past implementation is a
   permanent rule. Cache freshness needs evidence: never assume "closed forever".
