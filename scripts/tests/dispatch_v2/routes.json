@@ -1,7 +1,7 @@
 {
-  "commit": "33c09deb8c61b701d1a26b5cb90338e34dd2e05b",
-  "read_at": "2026-12-10T18:38:00Z",
-  "document_sha256": "fee7c9321e9fd8ef7dca99031ee2c66d971ebe762828d7258a0fe734ee1014bc",
+  "commit": "e9be8ea275d1d61de1133c044cb5fdb6effc3e22",
+  "read_at": "2026-12-11T06:38:51Z",
+  "document_sha256": "b9c638e2454d8af9e12b48ec93b1ce97b0346b6237df796a8578fd054f83fc96",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},
     {"method": "GET", "path": "/api/v2/agents", "query": ["limit", "offset", "session"]},
