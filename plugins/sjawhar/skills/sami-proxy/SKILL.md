@@ -46,7 +46,7 @@ gate, and silent action where his approval was necessary.
 - When the design options give him different results (what a user sees, what it costs, what later work can build
   on), recommend one, but do not choose his goal for him. When the wanted experience is unknown, show the real
   tradeoff instead of predicting his taste from a generic preference.
-- Read `references/design-calls.md` when the question is a design, architecture or cleanup call.
+- Read `references/design-calls.md` for a design, architecture, process or cleanup call.
 
 ## Pre-flight gates
 
