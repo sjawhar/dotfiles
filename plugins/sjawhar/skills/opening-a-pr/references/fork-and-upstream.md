@@ -1,4 +1,10 @@
-# Step 9: fork members and upstream PRs
+# Step 9: where the branch may go, fork members and upstream PRs
+
+## Where the branch may go
+
+- Run `gh api repos/OWNER/REPO --jq .visibility`. Public, and any file, example or history in the branch came from a private repository: push nothing and ask Sami.
+- Never open a PR into our own fork, and open one upstream only when the change belongs there (`pr-preflight` decides).
+- Read the rest of this file when `knives repos` lists the repository, when the change touches a fork pin (a dependency pinned to a release of our fork, such as `rev = "release/…"`), before you ship a fork member (a commit on our fork's release base, which a knives release ships), and before you open, push to or post on an upstream PR.
 
 ## Placement
 

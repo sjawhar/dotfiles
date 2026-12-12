@@ -19,7 +19,7 @@ Keep one row per PR and one cell per required gate. At the packet, fill each cel
 ## PRs
 
 - The implementer opens each PR under `opening-a-pr` and owns `landing-a-pr` for its checks, reviews and conflicts.
-- When a merge-queue controller runs (`running-the-merge-queue`), send it the packet and it merges. Otherwise the implementer runs `gh pr merge --auto`.
+- When a merge-queue controller runs (`running-the-merge-queue`), send it the packet and it merges. Otherwise, for a PR that a session opened outside a daemon workflow, only the implementer, as its owning session, enables auto-merge as `landing-a-pr`'s "Reviewed-head auto-merge" says: in the turn it receives or reads the last result needed to qualify this head. Before every push to the open PR, its owner or publishing delegate disables auto-merge in that push's turn, dequeues if queued, then freshly confirms the expected head, auto-merge off and no queue entry. Failed or unread state stops the push. Daemon-owned PRs follow their role's procedure.
 - A stacked PR follows the same path, plus a reviewer as it lands: `gh-stack` for dependent PRs, `squash-stack` for a finished stack.
 - If consolidation changes the delivered diff, refresh acceptance and the PR gates. Do not stop to ask about stacking.
 
