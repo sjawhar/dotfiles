@@ -202,6 +202,19 @@ class Stdin(Base):
         self.assertEqual(len(runs), 1, "the check was run on stdin it cannot read whole")
         self.assertEqual(left, [])
 
+    def test_without_a_check_a_descriptor_goes_to_gh_unbuffered(self):
+        # With no check installed the shim buffers no descriptor, so text over the check's 64 MiB limit, named as
+        # /dev/stdin, still reaches gh.
+        data = b"a" * (64 * 1024 * 1024 + 1)
+        (self.tmp / "t").mkdir(exist_ok=True)
+        env = {**self.env, "GH_STDIN": str(self.tmp / "gh-stdin"), "TMPDIR": str(self.tmp / "t")}
+        result = subprocess.run([str(GH), "api", "--method", "POST", "repos/o/r/releases/1/assets",
+                                 "--input", "/dev/stdin"], env=env, input=data, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "gh-stdin").stat().st_size, len(data))
+        self.assertEqual(self.stub_log.read_text(), "")
+        self.assertEqual(sorted((self.tmp / "t").iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
