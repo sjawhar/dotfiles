@@ -223,11 +223,56 @@ step_secrets() {
     # address (dispatch://INFRA-5923): this box's direct Anthropic login fails since 2026-11-24, and
     # every Claude chain here reaches Claude through the gateway. installers/omp.sh merges the
     # overlay at step tools; yq is not here before that.
+    # Each of those entries also sets apiKeyMaxAgeSeconds: 60, so omp runs gateway-token again once
+    # its last token is 60 s old and never sends one past its hour: gateway-token can read the box's
+    # metadata relay, which keeps a token until 5 minutes before it expires (MARGIN in
+    # scripts/agentbox-gce-metadata-relay), so a token goes out at most 3300 + 60 s old. An omp build
+    # without the setting ignores the key. The edit first drops any apiKeyMaxAgeSeconds line of the
+    # same entry, so a second run leaves the file unchanged and no entry holds the key twice.
     remote 'set -e
         f=~/.dotfiles/omp/models.local.yml
         sed -i -E "s|^( +)(apiKey: \"!cat /run/user/[0-9]+/ossv-box/gateway-(key\|token)\"\|apiKeyFile: /run/user/[0-9]+/ossv-box/gateway-key)\$|\1apiKey: \"!/home/sami/.dotfiles/scripts/gateway-token\"|" "$f"
         ! grep -nE "ossv-box/gateway-(key|token)" "$f"
-        grep -n "scripts/gateway-token" "$f"'
+        /usr/bin/python3 -I -c "import sys, textwrap; exec(textwrap.dedent(sys.stdin.read()))" "$f" <<"PY"
+        import re, sys
+        path = sys.argv[1]
+        with open(path) as fh:
+            text = fh.read()
+        lines = text.split("\n")
+        key = re.compile(r"^( +)apiKey: \x22!/home/sami/[.]dotfiles/scripts/gateway-token\x22$")
+        def depth(line):
+            return len(line) - len(line.lstrip(" "))
+        def opens(line):
+            return line.strip() != "" and not line.lstrip().startswith("#")
+        drop, add = set(), {}
+        for k, line in enumerate(lines):
+            m = key.match(line)
+            if not m:
+                continue
+            pad = m.group(1)
+            first, last = k, k
+            while first > 0 and not (opens(lines[first - 1]) and depth(lines[first - 1]) < len(pad)):
+                first -= 1
+            while last + 1 < len(lines) and not (opens(lines[last + 1]) and depth(lines[last + 1]) < len(pad)):
+                last += 1
+            for j in range(first, last + 1):
+                if lines[j].startswith(pad + "apiKeyMaxAgeSeconds:"):
+                    drop.add(j)
+            add[k] = pad + "apiKeyMaxAgeSeconds: 60"
+        out = []
+        for k, line in enumerate(lines):
+            if k in drop:
+                continue
+            out.append(line)
+            if k in add:
+                out.append(add[k])
+        new = "\n".join(out)
+        if new != text:
+            with open(path, "w") as fh:
+                fh.write(new)
+PY
+        grep -n "scripts/gateway-token" "$f"
+        grep -n "apiKeyMaxAgeSeconds" "$f"'
     remote "install -d -m 0755 ~/.config/agent-azure
         printf '%s\n' $AGENT_AZURE_CLIENT_ID > ~/.config/agent-azure/client-id
         chmod 0644 ~/.config/agent-azure/client-id
