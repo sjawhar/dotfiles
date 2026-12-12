@@ -28,7 +28,7 @@ detail nobody outside the work needs, and anything that reads like the agents' o
 title states the point, the axis is honest, the point is obvious. Check that the brief and the sections agree.
 
 ## Fact check
-Use a reviewer from another model family, which does not share the drafter's blind spots.
+Prefer a reviewer from another model family, which does not share the drafter's blind spots.
 Check every number, date and weekend label against every stream draft and the chart script. For each: OK, or
 WRONG or OVERSTATED with the source text and a corrected sentence. Open the cited record itself when a claim is
 load-bearing (an item's result or number rests on it) or unsupported, or when two drafts disagree: agreement with a
