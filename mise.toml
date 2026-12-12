@@ -311,9 +311,17 @@ mautrix-instagram = { version = "0.2609.0", asset_pattern = "mautrix-instagram-a
 # mautrix-manager signs bridges in to websites (Google, Facebook, Instagram, LinkedIn) in its own
 # window; chathub/login-screen runs it on the hub and shows it in Sami's browser.
 "github:mautrix/manager" = { version = "0.2.1", asset_pattern = "mautrix-manager-linux-x64-*.zip", bin_path = "mautrix-manager-linux-x64", bin = "mautrix-manager" }
-# Browser CLI the compound-engineering ce-dogfood and ce-polish skills drive. Its
-# Chrome for Testing download is installers/agent-browser.sh.
-agent-browser = "0.39.0"
+# Browser CLI that the compound-engineering browser skills and agent sessions on a shared Chrome
+# drive. From npm, because the package carries skill-data/ beside the binary, so each pin brings its
+# own `agent-browser skills get core`. Each command runs through the package's Node launcher (about
+# 35 ms), since that launcher does not replace mise's npm shim. 0.45.0 keeps a session's running
+# daemon when a later command gives another --idle-timeout or none (vercel-labs/agent-browser#2288;
+# 0.39.0 replaced it with a daemon on the built-in default), and caps the requests a daemon keeps
+# (#2207). The 20-minute idle timeout is agent-browser/config.json, which installers/agent-browser.sh
+# links, because the built-in default never stops a daemon attached with --cdp or running a headed
+# browser. That installer also downloads Chrome for Testing. Roll back with
+# `agent-browser = "0.39.0"` (aqua), which loses #2288, #2207 and the skill data.
+"npm:agent-browser" = "0.45.0"
 
 # Development
 "npm:basedpyright" = "1.39.10"
