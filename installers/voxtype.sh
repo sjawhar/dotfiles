@@ -4,8 +4,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 YDOTOOL_VERSION="1.0.4"
 # --- voxtype binary from sjawhar fork release ---
-# Custom fork with eager processing wiring. Downloads latest sami-tagged release.
-# Once upstream merges PR #275 and cuts a release, switch back to peteonrails/voxtype.
+# The fork's `sami` release adds to upstream dev the Deepgram engine (#506), the
+# [vocabulary] config (#539), streaming_commit (#1122), ydotool Shift+Enter and
+# streaming stop fixes. Upstream rc/1.4.0 already carries #506 and #1122.
 VOXTYPE_REPO="sjawhar/voxtype"
 VOXTYPE_BIN="${DOTFILES_DIR}/bin/voxtype"
 VOXTYPE_INSTALLED_TAG="${DOTFILES_DIR}/bin/.voxtype-tag"
