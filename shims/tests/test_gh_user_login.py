@@ -140,6 +140,7 @@ class UserLogin(unittest.TestCase):
             "HOME": str(self.home), "USER": os.environ.get("USER", "u"), "LANG": "C.UTF-8",
             "XDG_RUNTIME_DIR": str(self.tmp), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.tmp}/no-bus",
             "TMPDIR": str(self.tmp), "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
+            "PUBLIC_LEAK_CHECK": "/bin/true",
             "DOTFILES_DIR": str(DOTFILES),
         }
         self.agent = {"PI_SESSION_FILE": str(self.tmp / "session.jsonl")}
