@@ -13,7 +13,8 @@
 #      journald's cap on the boot disk (devbox/journald-cap.conf), and rsyslog's rotation there,
 #      with logrotate run hourly (devbox/logrotate-rsyslog, devbox/logrotate-hourly.conf); root's perf
 #      build-id cache on the state disk (devbox/perfconfig); the open-file limit of tailscaled's and
-#      sshd's sessions (devbox/nofile.conf); the per-user pipe buffer soft limit (devbox/sysctl-pipes.conf);
+#      sshd's sessions (devbox/nofile.conf); the per-user pipe buffer soft limit (devbox/sysctl-pipes.conf)
+#      and the per-user inotify watch limit (devbox/sysctl-inotify.conf);
 #   3. Docker (installers/docker.sh, for the user): docker-ce and docker-ce-cli pinned at one
 #      version, dockerd's live-restore on, and conntrack's TCP TIME_WAIT at 15 s
 #      (devbox/sysctl-conntrack.conf); then Sysbox (installers/sysbox.sh), which registers itself
@@ -45,7 +46,8 @@ devbox_user="$(getent passwd "$DEVBOX_UID" | cut -d: -f1)"
 
 # --- 1. packages ---------------------------------------------------------------------------------
 # mdadm, xfsprogs, nvme-cli: devbox/gce-disks (the VM's startup script installs them too, but this
-#   layer must not depend on that having run);
+#   layer must not depend on that having run); python3 and libblkid1: gce-disks' disk_type probe,
+#   which loads libblkid.so.1 through python3's ctypes;
 # unzip, tmux, inotify-tools, libpcsclite1, jq: installers that call them, or apt-get them with a
 #   sudo prompt, before mise has run (jj.sh, tmux.sh, secretsd.sh, claude.sh, lib.sh ensure_json);
 # socat, e2fsprogs: scripts/agentbox's host relays and box disk images;
@@ -68,7 +70,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Lists first: a fresh image ships none, and the headers' meta package is looked up below.
 apt-get update -qq
 packages=(
-    mdadm xfsprogs nvme-cli
+    mdadm xfsprogs nvme-cli python3 libblkid1
     unzip tmux inotify-tools libpcsclite1 jq
     socat e2fsprogs
     build-essential pkg-config libssl-dev
@@ -202,6 +204,11 @@ systemctl show tailscaled.service ssh.service -p Id -p LimitNOFILESoft
 # differs; systemd-sysctl applies it at each boot.
 ensure_sysctl_conf "$DEVBOX_DIR/sysctl-pipes.conf" /etc/sysctl.d/90-pipe-user-pages.conf \
     fs.pipe-user-pages-soft
+
+# The per-user inotify watch limit: 8388608, not the kernel's 1048576 (the file says why). The same
+# helper writes and applies it only when the file or the kernel differs.
+ensure_sysctl_conf "$DEVBOX_DIR/sysctl-inotify.conf" /etc/sysctl.d/90-inotify-watches.conf \
+    fs.inotify.max_user_watches
 
 # --- 3. Docker, then Sysbox -----------------------------------------------------------------------
 # docker-ce and docker-ce-cli at exactly this version, with dockerd's live-restore on

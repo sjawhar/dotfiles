@@ -156,7 +156,94 @@ class AgentWorkspaceTest(WorkspaceCase):
             git("config", "--get", "gc.auto", cwd=self.source).stdout.strip(), "0"
         )
 
+    def test_separate_repo_starts_the_requested_branch_at_the_explicit_base(self) -> None:
+        base = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        (self.source / "file.txt").write_text("two\n")
+        git("commit", "-qam", "advance source default", cwd=self.source)
+        git("branch", "-m", "fix", cwd=self.source)
+
+        code, output = self.run_aw(
+            "new", "proj", "sep", "--separate-repo", "--branch", "fix/topic", "--base", base
+        )
+        self.assertEqual(code, 0, output)
+        tree = self.wt / "proj" / "sep"
+        self.assertEqual(git("rev-parse", "HEAD", cwd=tree).stdout.strip(), base)
+        self.assertEqual(git("branch", "--show-current", cwd=tree).stdout.strip(), "fix/topic")
+        self.assertEqual(git("branch", "--list", "fix/topic", cwd=self.source).stdout.strip(), "")
+        self.assertEqual(git("branch", "--show-current", cwd=self.source).stdout.strip(), "fix")
+
+    def test_separate_repo_refuses_an_unknown_explicit_base(self) -> None:
+        code, output = self.run_aw(
+            "new", "proj", "sep", "--separate-repo", "--branch", "fix/topic", "--base", "no-such-base"
+        )
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse((self.wt / "proj" / "sep").exists())
+        self.assertEqual(AW.read_borrowers(self.source), [])
+
+    def test_separate_repo_uses_source_head_when_only_branch_is_given(self) -> None:
+        (self.source / "file.txt").write_text("local head\n")
+        git("commit", "-qam", "advance source head", cwd=self.source)
+        head = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        code, output = self.run_aw("new", "proj", "sep", "--separate-repo", "--branch", "topic")
+        self.assertEqual(code, 0, output)
+        tree = self.wt / "proj" / "sep"
+        self.assertEqual(git("branch", "--show-current", cwd=tree).stdout.strip(), "topic")
+        self.assertEqual(git("rev-parse", "HEAD", cwd=tree).stdout.strip(), head)
+        self.assertEqual(git("branch", "--list", "topic", cwd=self.source).stdout, "")
+
+    def test_separate_repo_checkout_failure_leaves_no_clone_or_borrower(self) -> None:
+        self.assertEqual(self.run_aw("new", "proj", "keep", "--separate-repo")[0], 0)
+        keep = self.wt / "proj" / "keep"
+        dest = self.wt / "proj" / "sep"
+        real_run = AW.run
+
+        def failed_checkout(args, cwd=None, check=True):
+            if args[:2] == ["git", "switch"]:
+                return subprocess.CompletedProcess(args, 1, "", "checkout unavailable")
+            return real_run(args, cwd=cwd, check=check)
+
+        with mock.patch.object(AW, "run", side_effect=failed_checkout):
+            code, output = self.run_aw("new", "proj", "sep", "--separate-repo", "--base", "HEAD")
+        self.assertEqual(code, 1, output)
+        self.assertFalse(dest.exists())
+        self.assertEqual(AW.read_borrowers(self.source), [str(keep)])
+        self.assertEqual(self.run_aw("new", "proj", "sep", "--separate-repo", "--base", "HEAD")[0], 0)
+
     # ------------------------------------------------------------------ removal
+
+    def test_rm_by_path_clears_only_the_removed_shared_clone(self) -> None:
+        code, output = self.run_aw("new", "proj", "keep", "--separate-repo")
+        self.assertEqual(code, 0, output)
+        keep = self.wt / "proj" / "keep"
+        for kind in ("git", "jj") if HAVE_JJ else ("git",):
+            with self.subTest(kind=kind):
+                removed = self.base / "custom" / kind
+                relative = os.path.relpath(removed)
+                code, output = self.run_aw(
+                    "new", "proj", kind, "--separate-repo", "--path", relative
+                )
+                self.assertEqual(code, 0, output)
+                if kind == "jj":
+                    subprocess.run(
+                        ["jj", "git", "init", "--colocate"], cwd=removed, check=True, capture_output=True
+                    )
+                self.assertIn(removed, [Path(p).resolve() for p in AW.read_borrowers(self.source)])
+
+                code, output = self.run_aw("rm", relative)
+                self.assertEqual(code, 0, output)
+                self.assertFalse(removed.exists())
+                self.assertEqual(AW.read_borrowers(self.source), [str(keep)])
+                self.assertTrue(keep.is_dir())
+
+    def test_rm_reports_an_expected_filesystem_error(self) -> None:
+        dest = self.base / "plain-file"
+        dest.write_text("keep\n")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            code, _ = self.run_aw("rm", str(dest))
+        self.assertEqual(code, 1)
+        self.assertIn(str(dest), stderr.getvalue())
+        self.assertEqual(dest.read_text(), "keep\n")
 
     def test_rm_takes_away_the_registration_the_source_keeps(self) -> None:
         self.run_aw("new", "proj", "alpha")
@@ -193,6 +280,100 @@ class AgentWorkspaceTest(WorkspaceCase):
             "a branch holding work no remote has must be kept",
         )
 
+    def test_rm_deletes_a_pushed_branch_the_source_checkout_s_head_does_not_hold(self) -> None:
+        # The shared checkout sits on a branch of its own: ~/src/agent-infra's HEAD was a branch
+        # last moved on 2026-11-08. A workspace branch with no upstream that a remote holds in full
+        # is not merged into that HEAD, so `git branch -d` refuses it, and on 2026-11-21 `rm` kept
+        # two such branches of commits that origin/main and origin/INFRA-4830-phase-2 hold.
+        git("switch", "-q", "-c", "elsewhere", cwd=self.source)
+        self.run_aw("new", "proj", "gamma", "--base", "main")
+        tree = self.wt / "proj" / "gamma"
+        (tree / "file.txt").write_text("three\n")
+        git("commit", "-qam", "pushed work", cwd=tree)
+        git("push", "-q", "origin", "gamma", cwd=tree)
+        code, out = self.run_aw("rm", "proj", "gamma")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            git("branch", "--list", "gamma", cwd=self.source).stdout.strip(),
+            "",
+            f"a branch a remote holds in full must go, whatever the source's HEAD is:\n{out}",
+        )
+
+    def test_rm_keeps_a_branch_whose_only_remote_copy_is_a_stale_tracking_ref(self) -> None:
+        # The remote-tracking refs are this checkout's memory of the remote, not the remote: on
+        # 2026-12-07 a branch was pushed, the remote then deleted it, and the checkout still held
+        # refs/remotes/origin/<branch>. rm read that ref as "a remote has all of it", deleted the
+        # branch, and the next `fetch --prune` left the commit on no ref anywhere.
+        self.run_aw("new", "proj", "delta")
+        tree = self.wt / "proj" / "delta"
+        (tree / "file.txt").write_text("four\n")
+        git("commit", "-qam", "pushed then deleted on the remote", cwd=tree)
+        tip = git("rev-parse", "HEAD", cwd=tree).stdout.strip()
+        git("push", "-q", "origin", "delta", cwd=tree)
+        git("update-ref", "-d", "refs/heads/delta", cwd=self.origin)
+        self.assertIn(
+            "origin/delta", git("branch", "-r", cwd=self.source).stdout,
+            "the premise: the checkout still tracks the deleted remote branch",
+        )
+        code, out = self.run_aw("rm", "proj", "delta")
+        self.assertEqual(code, 1, f"a tree whose commits only a stale tracking ref holds is unpushed work:\n{out}")
+        self.assertTrue(tree.exists())
+        code, out = self.run_aw("rm", "proj", "delta", "--force")
+        self.assertEqual(code, 0, out)
+        git("fetch", "-q", "--prune", "origin", cwd=self.source)
+        self.assertIn(
+            "refs/heads/delta",
+            git("for-each-ref", "--contains", tip, "--format=%(refname)", cwd=self.source).stdout,
+            f"the branch must be kept while no live remote ref holds its tip:\n{out}",
+        )
+
+    def test_rm_keeps_the_branch_when_it_cannot_read_the_remote(self) -> None:
+        # Unknown is not "pushed": with the remote unreachable, rm cannot know the remote still has
+        # the commits, so the branch stays.
+        self.run_aw("new", "proj", "epsilon")
+        tree = self.wt / "proj" / "epsilon"
+        (tree / "file.txt").write_text("five\n")
+        git("commit", "-qam", "pushed", cwd=tree)
+        git("push", "-q", "origin", "epsilon", cwd=tree)
+        git("remote", "set-url", "origin", str(self.base / "no-such-remote.git"), cwd=self.source)
+        code, out = self.run_aw("rm", "proj", "epsilon", "--force")
+        self.assertEqual(code, 0, out)
+        self.assertIn("epsilon", git("branch", "--list", "epsilon", cwd=self.source).stdout, out)
+        self.assertIn("cannot read", out)
+
+    def test_the_remote_check_fetches_nothing_into_a_partial_clone(self) -> None:
+        # ~/src/agent-infra is a blob:none partial clone, and its origin advertises 17,690 refs, most
+        # of them pull request commits the clone lacks. On 2026-12-07 rm asked `git cat-file` about
+        # every advertised commit; each one the clone lacked started a lazy `git fetch` of its own,
+        # about one every 40 s, and rm ran 16 min without ending. A tip the clone lacks bounds
+        # nothing, so the check must not fetch it, and must give the answers it gave before.
+        git("config", "uploadpack.allowFilter", "true", cwd=self.origin)
+        part = self.src / "part"
+        git("clone", "-q", "--filter=blob:none", "--branch", "main", f"file://{self.origin}", str(part), cwd=self.base)
+        held = git("rev-parse", "HEAD", cwd=part).stdout.strip()
+        # Pushed past the clone: origin now advertises a commit the partial clone does not hold.
+        git("switch", "-q", "-c", "later", cwd=self.source)
+        (self.source / "file.txt").write_text("later\n")
+        git("commit", "-qam", "past the partial clone", cwd=self.source)
+        git("push", "-q", "origin", "later", cwd=self.source)
+        # A commit only a stale tracking ref holds: pushed from the clone, then deleted on origin.
+        git("switch", "-q", "-c", "gone", cwd=part)
+        (part / "file.txt").write_text("gone\n")
+        git("commit", "-qam", "pushed then deleted on the remote", cwd=part)
+        stale = git("rev-parse", "HEAD", cwd=part).stdout.strip()
+        git("push", "-q", "origin", "gone", cwd=part)
+        git("update-ref", "-d", "refs/heads/gone", cwd=self.origin)
+        trace = self.base / "git-trace.txt"
+        with mock.patch.object(AW, "GIT_ENV", {**GIT_ENV, "GIT_TRACE": str(trace)}):
+            held_answer = AW.not_on_a_remote(part, held)
+            stale_answer = AW.not_on_a_remote(part, stale)
+        lazy = [line for line in trace.read_text().splitlines() if "fetch.negotiationAlgorithm=noop fetch" in line]
+        self.assertEqual(lazy, [], "the remote check started a partial clone's lazy fetch")
+        self.assertEqual(held_answer, "", "origin's main holds this commit")
+        self.assertEqual(
+            stale_answer, "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
+        )
+
     def test_rm_clears_a_registration_a_plain_deletion_left_behind(self) -> None:
         self.run_aw("new", "proj", "alpha")
         shutil.rmtree(self.wt / "proj" / "alpha")  # what an agent does today
@@ -219,6 +400,17 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertEqual(code, 1)
         self.assertIn("cannot be used", out)
         self.assertIn(str(self.src / "proj"), out)
+
+    def test_list_names_a_missing_borrowed_store_without_a_source_checkout(self) -> None:
+        tree = self.wt / "proj" / "borrower"
+        tree.mkdir(parents=True)
+        git("init", "-q", cwd=tree)
+        store = self.base / "removed-mirror.git" / "objects"
+        (tree / ".git" / "objects" / "info" / "alternates").write_text(str(store) + "\n")
+        code, output = self.run_aw("list", "proj")
+        self.assertEqual(code, 1, output)
+        self.assertIn(str(store), output)
+        self.assertNotIn("borrowed from None", output)
 
     def test_new_refuses_when_there_is_no_canonical_checkout(self) -> None:
         code, _ = self.run_aw("new", "absent", "alpha")

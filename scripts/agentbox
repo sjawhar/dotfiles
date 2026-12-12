@@ -336,6 +336,7 @@ box_record_session() {
     [[ -f "$rec" ]] || return 0
     [[ -z "$(box_record_get "$box" session)" ]] || return 0
     tmp="$rec.$$"
+    # shellcheck disable=SC2015 # Either a failed rewrite or a failed rename needs the same cleanup.
     sed "s|^session=.*|session=$sid|" "$rec" >"$tmp" 2>/dev/null && mv -f "$tmp" "$rec" 2>/dev/null \
         || { rm -f "$tmp"; echo "agentbox: could not record $sid as $box's session in $rec" >&2; }
     return 0
@@ -401,7 +402,7 @@ record_box_exit() {
     return 0
 }
 
-EMBED_NAME=omp-embed
+EMBED_NAME="omp-embed"
 EMBED_PORT="${OMP_EMBED_PORT:-8087}"
 IMDS_PORT="${AGENTBOX_IMDS_PORT:-8169}"
 # The Envoy HTTP API listens on the host's loopback (envoy-listener, :9020);
@@ -424,6 +425,7 @@ SECRETSD_SOCK="/run/user/$UID_/secretsd.sock"
 # The secrets broker (AGENTC-393): the URL the caller chose, else this machine's env.local, else
 # broker.env's (agent-secrets/broker-url.sh).
 # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
+# shellcheck disable=SC1091 # This runtime helper is outside ShellCheck's default source traversal.
 . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
 # The operator agent-secrets-login recorded.
 LAUNCHER_DIR="$HOME/.config/agent-secrets"
@@ -996,6 +998,7 @@ ensure_session_key() {
     local sid="$1" skd tp
     skd="$(session_keydir "$sid")"
     SESSION_TP=""
+    # shellcheck disable=SC2174 # Only these named key directories need 0700; ancestors keep their modes.
     mkdir -p -m 700 "$RUN_BASE/session-keys" "$skd" || return 1
     if [[ -s "$skd/key.pem" && -s "$skd/thumbprint" ]]; then
         SESSION_TP="$(<"$skd/thumbprint")"
@@ -1636,7 +1639,7 @@ AGENTBOX_UNENROLL_GRACE="${AGENTBOX_UNENROLL_GRACE:-180}"
 # touched the session's key dir before its first call. Test 3 passes while the key dir's mtime is
 # not later than the close, whose time unenroll_box gives the waiter.
 unenroll_box() {
-    local box="$1" eid="" sid="" skd owner fns e own=() ses=() closed
+    local box="$1" eid="" sid="" skd owner fns e own_enrollments=() ses=() closed
     # The close's time for the waiter's test 3, in nanoseconds. A value that is not a number
     # makes the waiter leave everything alone.
     closed="$(date +%s%N 2>/dev/null)" || closed=""
@@ -1658,19 +1661,20 @@ unenroll_box() {
     fi
     for e in ${ENROLL_OPEN[@]+"${ENROLL_OPEN[@]}"}; do
         case "$e" in
-            "own "*) own+=("$e") ;;
+            "own "*) own_enrollments+=("$e") ;;
             "session "*) ses+=("$e") ;;
         esac
     done
-    [[ -n "$sid" ]] || (( ${#own[@]} + ${#ses[@]} )) || return 0
+    [[ -n "$sid" ]] || (( ${#own_enrollments[@]} + ${#ses[@]} )) || return 0
+    # shellcheck disable=SC2174 # The named key directory alone needs 0700.
     mkdir -p -m 700 "$RUN_BASE/session-keys" || true
     fns="$(unenroll_fns)"
     # `8>&-`: each child is detached and outlives the caller, and fd 8 is the collector's lock
     # (cmd_collect). A waiter that inherited it held the lock through its whole grace, and every
     # collector started meanwhile ended "another collector runs" (Proof1720, 2026-11-16 18:39Z).
-    if (( ${#own[@]} )); then
+    if (( ${#own_enrollments[@]} )); then
         setsid env AGENT_SECRETS_URL="$AGENT_SECRETS_URL" \
-            bash -c "$fns"$'\n''unenroll_learn_each "$@"' agentbox-unenroll "$RUN_BASE" "$box" "${own[@]}" \
+            bash -c "$fns"$'\n''unenroll_learn_each "$@"' agentbox-unenroll "$RUN_BASE" "$box" "${own_enrollments[@]}" \
             </dev/null >>"$RUN_BASE/session-keys/unenroll.log" 2>&1 8>&- &
     fi
     if [[ -n "$sid" ]]; then
@@ -2002,6 +2006,7 @@ ensure_bus_relay() {
     mkdir -p "$(dirname "$BUS_SOCK")"
     start_unit "$unit" /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-bus-relay" "$BUS_SOCK" "/run/user/$UID_/bus" || true
     # The socket alone proves nothing while the old unit's still exists, so the unit is the verdict.
+    # shellcheck disable=SC2015 # Either readiness failure must report the relay as unavailable.
     wait_for systemctl --user is-active --quiet "$unit" && wait_for test -S "$BUS_SOCK" \
         || die "relay $unit did not open $BUS_SOCK (journalctl --user -u $unit)"
     if systemctl --user is-active --quiet "$legacy"; then
@@ -2105,6 +2110,7 @@ ensure_tmux_forwarder() {
     [[ -x "$guard" ]] || { echo "agentbox: $guard is not executable; this box gets no host tmux" >&2; return 0; }
     sock="$(box_tmux_dir "$box")/tmux-$BOX_UID/default"
     unit="agentbox-tmux-$box"
+    # shellcheck disable=SC2174 # The socket directory alone needs 0700, not its existing ancestors.
     mkdir -p -m 700 "$(dirname "$sock")"
     # NEVER fatal. The session bus and the metadata service are what a box cannot work without;
     # the host's tmux is what a LEAD wants, and a box with no relay is still a usable box. Under
@@ -2551,7 +2557,9 @@ mount_args() {
     # socket is gone or refuses. Docker mounts by destination depth (~/.omp, then
     # ~/.omp/run, then collab-hosts); the host-side mkdirs make each
     # mountpoint the user's, 0700 like omp's own.
+    # shellcheck disable=SC2174 # Only the named runtime directories need 0700.
     mkdir -p -m 700 "$HOME/.omp/run" "$BOXES/$box/omp-run"
+    # shellcheck disable=SC2174 # Only the named collaboration directories need 0700.
     mkdir -p -m 700 "$HOME/.omp/run/collab-hosts" "$BOXES/$box/omp-run/collab-hosts"
     a+=(-v "$BOXES/$box/omp-run:$HOME/.omp/run")
     a+=(-v "$HOME/.omp/run/collab-hosts:$HOME/.omp/run/collab-hosts")
@@ -2560,6 +2568,7 @@ mount_args() {
     # ~/.omp/run is above. It dies with the box, which is the trade the flag makes: a run whose
     # record must survive passes a --dir and writes it there.
     if $NO_HOST_WRITES; then
+        # shellcheck disable=SC2174 # The session directory alone needs 0700.
         mkdir -p -m 700 "$BOXES/$box/omp-sessions"
         a+=(-v "$BOXES/$box/omp-sessions:$HOME/.omp/agent/sessions")
     fi
@@ -2582,6 +2591,7 @@ mount_args() {
     # host never reads or writes through it.
     local run_user="$RUN_BASE/$box/run-user" keydir
     keydir="$(box_keydir "$box")"
+    # shellcheck disable=SC2174 # Only the named runtime and key directories need 0700.
     mkdir -p -m 700 "$run_user" "$keydir"
     mkdir -p "$run_user/bus" "$run_user/forward" "$run_user/secretsd" "$run_user/envoy" "$run_user/agent-secrets"
     chmod 700 "$run_user" "$run_user/secretsd" "$run_user/agent-secrets" "$keydir"
@@ -2594,12 +2604,14 @@ mount_args() {
     # mounted as a directory: a restarted `forward serve` rebinds them, which
     # a directory mount shows at once and a mount of a socket file would not.
     # Created here so a box started before the serve still sees it later.
+    # shellcheck disable=SC2174 # The forward directory alone needs 0700.
     mkdir -p -m 700 "/run/user/$UID_/forward"
     a+=(-v "/run/user/$UID_/forward:/run/user/$UID_/forward")
     # The host's cached NATS nkey seed (scripts/envoy-nats-seed), which an envoy.json
     # `natsSeed: "!$HOME/.dotfiles/scripts/envoy-nats-seed --value"` command run in a box
     # reads. A directory, so the rename a refresh does reaches a running box,
     # and so an in-box fetch, when the host had none, lands in the host's cache.
+    # shellcheck disable=SC2174 # The Envoy directory alone needs 0700.
     mkdir -p -m 700 "/run/user/$UID_/envoy"
     a+=(-v "/run/user/$UID_/envoy:/run/user/$UID_/envoy")
     # The verified-grader stream's gateway key is shared writable. A named --dir already supplies
@@ -2610,6 +2622,7 @@ mount_args() {
     # mint this machine's identity token per call through the metadata relay a box already has
     # (scripts/gateway-token), so there is no gateway credential file for a box to read
     # (dispatch://INFRA-993/comment/be112388).
+    # shellcheck disable=SC2174 # The grader directory alone needs 0700.
     mkdir -p -m 700 "/run/user/$UID_/verified-grader"
     box_dir_named "/run/user/$UID_/verified-grader" \
         || a+=(-v "/run/user/$UID_/verified-grader:/run/user/$UID_/verified-grader")
@@ -2623,11 +2636,47 @@ mount_args() {
     # tmux-<box uid>/default, so a bare `tmux` in the box under TMUX_TMPDIR (session_env) finds
     # it and a relay restarted since the box started is seen at once. A host with no tmux has
     # no relay and the directory is empty, where `tmux` starts a server of the box's own.
+    # shellcheck disable=SC2174 # Only this user's tmux directory needs 0700.
     mkdir -p -m 700 "$(box_tmux_dir "$box")/tmux-$BOX_UID"
     a+=(-v "$(box_tmux_dir "$box"):/run/user/$UID_/tmux")
     # The inner dockerd's image store: anonymous, dies with the box.
     a+=(-v /var/lib/docker)
     printf '%s\n' "${a[@]}"
+}
+
+# box_broker_route GOOGLE: read the machine identity and audience from ~/.config/agent-secrets/env.local.
+# Print them as `-e` and `NAME=VALUE` lines only with the metadata relay and a complete metadata route.
+# A host session gets its route through agent-secrets-helper, never here.
+# A box with no key finds its own machine identity through the relay. On a host that is not a Google VM,
+# it can find it through the external-account credential named by GOOGLE_APPLICATION_CREDENTIALS
+# (DetectMachineIdentity, packages/envoy/internal/cipherclient/detect.go, legion-envoy-v34.12.0).
+# A route of another kind could change or remove that identity.
+# The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, the box's own key.
+box_broker_route() {
+    local google="$1" file="$HOME/.config/agent-secrets/env.local"
+    [[ "$google" == true && -f "$file" ]] || return 0
+    local names=(AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE) values=()
+    # Expand the two names in the clean shell, not this launcher.
+    # shellcheck disable=SC2016
+    mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
+        LC_ALL=C.UTF-8 bash -c '
+        . "$1" >/dev/null 2>&1 || exit 0
+        shift
+        # Match JavaScript trim(); keep this set in sync with check_envoy_inbound.
+        printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+        for name; do
+            value=${!name-}
+            value=${value#"${value%%[!"$whitespace"]*}"}
+            value=${value%"${value##*[!"$whitespace"]}"}
+            [[ "$value" != *[[:cntrl:]]* ]] || exit 0
+            printf "%s\0" "$value"
+        done' _ "$file" "${names[@]}" 2>/dev/null)
+    [[ ${#values[@]} == "${#names[@]}" ]] || return 0
+
+    local identity="${values[0]}" audience="${values[1]}"
+    [[ "$identity" == metadata && -n "$audience" ]] || return 0
+    printf '%s\n' -e "AGENT_SECRETS_MACHINE_IDENTITY=$identity" \
+        -e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience"
 }
 
 session_env() {
@@ -2686,6 +2735,7 @@ session_env() {
     if [[ -f "$session_env_file" && -O "$session_env_file" ]] \
         && [[ -z "$(find "$session_env_file" -perm /022 -print -quit 2> /dev/null)" ]]; then
         local kv
+        # shellcheck disable=SC2016 # The isolated child shell expands these variables.
         while IFS= read -r kv; do
             [[ -n "$kv" ]] && e+=(-e "$kv")
         done < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" bash -c '
@@ -2721,7 +2771,9 @@ session_env() {
     # GCE_METADATA_ROOT, and GCE_METADATA_IP for its probe (compute_engine/_metadata.py), Go
     # GCE_METADATA_HOST, which alone also makes it decide it is on GCE. On another machine none is
     # set, so no client takes the AWS or Azure metadata service for Google's.
-    if "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null; then
+    local google=false
+    "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null && google=true
+    if $google; then
         e+=(-e "GCE_METADATA_HOST=$NETWORK_GATEWAY:$IMDS_PORT" -e "GCE_METADATA_ROOT=$NETWORK_GATEWAY:$IMDS_PORT")
         e+=(-e "GCE_METADATA_IP=$NETWORK_GATEWAY:$IMDS_PORT")
     fi
@@ -2758,6 +2810,7 @@ session_env() {
     # The box's broker identity: its key dir (mount_args) and the broker. The launcher enrolls
     # the key once the box is up (enroll_box). No helper socket: a box is not a host session.
     e+=(-e "AGENT_SECRETS_URL=$AGENT_SECRETS_URL" -e "AGENT_SECRETS_KEY_DIR=/run/user/$UID_/agent-secrets")
+    mapfile -t -O "${#e[@]}" e < <(box_broker_route "$google")
     if curl -fsS -m 1 "http://127.0.0.1:${EMBED_PORT}/health" >/dev/null 2>&1; then
         e+=(-e "MNEMOPI_EMBEDDING_API_URL=http://$EMBED_NAME/v1")
     fi
@@ -2910,13 +2963,27 @@ origin_guarded() {
     urls_guarded "$sshcmd" "$@"
 }
 
+# prepush_hooks_dir CHECKOUT: the directory the leak check's installer writes CHECKOUT's pre-push wrapper to, named as
+# it names it: git's hooks directory (`--git-path hooks`), unless that is the global hooks dispatcher's (its `dispatch`
+# carries PUBLIC-LEAK-CHECK-DISPATCHER; install-global-hooks.sh, which the dotfiles' .gitconfig includes): git then runs
+# the dispatcher, which runs the repository's own hooks from its common hooks directory, where the installer writes the
+# wrapper. Written for the target's bash too, since MOVE_TO_HOOK_SH carries it to a move's target.
+prepush_hooks_dir() {
+    local d
+    d="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 1
+    if grep -qs PUBLIC-LEAK-CHECK-DISPATCHER "$d/dispatch"; then
+        d="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks" || return 1
+    fi
+    printf '%s\n' "$d"
+}
+
 # has_prepush_hook CHECKOUT: true when the pre-push hook git runs in CHECKOUT is the leak check's wrapper and git can
 # run it (executable: git skips a hook it cannot run, and a box clone copies the template's hook with its mode). The
-# hook is named as the installer names it, the hooks directory (`--git-path hooks`) plus /pre-push: with
+# hook is named as the installer names it, the hooks directory (prepush_hooks_dir) plus /pre-push: with
 # --path-format=absolute, `--git-path hooks/pre-push` resolves a symlinked pre-push to its target's path.
 has_prepush_hook() {
     local hooks
-    hooks="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 1
+    hooks="$(prepush_hooks_dir "$1")" || return 1
     [[ -x "$hooks/pre-push" ]] && grep -qs PUBLIC-LEAK-CHECK-WRAPPER "$hooks/pre-push"
 }
 
@@ -2953,7 +3020,7 @@ prepush_saved_is_committed() {
 # file left as it was.
 untrack_prepush_install() {
     local hook top rel
-    hook="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)/pre-push" || return 0
+    hook="$(prepush_hooks_dir "$1")/pre-push" || return 0
     top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || return 0
     [[ "$hook" == "$top"/* ]] && [[ -e "${hook}.local" || -L "${hook}.local" ]] && grep -qs PUBLIC-LEAK-CHECK-WRAPPER "$hook" || return 0
     rel="${hook#"$top"/}"
@@ -2974,7 +3041,7 @@ untrack_prepush_install() {
 # ensure_hook through MOVE_TO_HOOK_SH, which carries it to the target).
 prepush_install_preflight() {
     local d
-    d="$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 0
+    d="$(prepush_hooks_dir "$1")" || return 0
     if [ -L "$d/pre-push" ] && [ ! -e "$d/pre-push" ]; then
         echo "pre-push hook install: $d/pre-push is a symlink to nothing, which the leak check's installer would replace with its wrapper; resolve by hand"
         return 1
@@ -3069,6 +3136,7 @@ refresh_template() {
             "${APP_GIT[@]}" -C "$tpl.partial" sparse-checkout set --no-cone "${pats[@]}" || return 1
         fi
         if [[ -n "$installer" ]]; then
+            # shellcheck disable=SC2015 # A failed preflight or install must reject the unchecked template.
             prepush_install_preflight "$tpl.partial" >&2 && "$installer" "$tpl.partial" >&2 || {
                 echo "agentbox: no leak-check pre-push hook in the new template $tpl ($installer failed, or would replace a symlink of yours: see above); a box clone of $repo would push unchecked" >&2
                 return 1
@@ -3082,6 +3150,7 @@ refresh_template() {
     upstream="$(git -C "$tpl" symbolic-ref --short refs/remotes/origin/HEAD)" || return 1
     detached "${APP_GIT[@]}" -C "$tpl" checkout --quiet -f -B "${upstream#origin/}" "$upstream" >&2 || return 1
     if ((TEMPLATE_HOOK)) && ! has_prepush_hook "$tpl"; then
+        # shellcheck disable=SC2015 # Preflight, installation and hook verification share the failure path.
         prepush_install_preflight "$tpl" >&2 && "$installer" "$tpl" >&2 && has_prepush_hook "$tpl" || {
             echo "agentbox: no leak-check pre-push hook in the template $tpl ($installer failed, would replace a symlink of yours, or left none where git runs it: see above); a box clone of $repo would push unchecked" >&2
             return 1
@@ -3136,6 +3205,7 @@ clone_checkout() {
     fi
     detached git -C "$ws" checkout --quiet -f HEAD >&2 || return 1
     if ((hook)) && ! has_prepush_hook "$ws"; then
+        # shellcheck disable=SC2015 # A missing installer or any hook-installation failure must reject the checkout.
         [[ -x "$installer" ]] && prepush_install_preflight "$ws" >&2 && "$installer" "$ws" >&2 && has_prepush_hook "$ws" || {
             echo "agentbox: no leak-check pre-push hook where the box clone $ws runs it ($installer missing, failed, or would replace a symlink of yours: see above); a box clone of $repo would push unchecked" >&2
             return 1
@@ -4037,6 +4107,7 @@ box_record_launcher() {
     [[ -f "$rec" ]] || return 0
     start="$(proc_start "/proc/$me")" || start=""
     tmp="$rec.$$"
+    # shellcheck disable=SC2015 # Either a failed rewrite or a failed rename needs the same cleanup.
     sed -e "s|^launcher=.*|launcher=$me|" -e "s|^launcher_start=.*|launcher_start=$start|" "$rec" >"$tmp" 2>/dev/null \
         && mv -f "$tmp" "$rec" 2>/dev/null \
         || { rm -f "$tmp"; echo "agentbox: could not name this launcher in $box's record $rec" >&2; }
@@ -4168,6 +4239,7 @@ cmd_new() {
     fi
     set_resource_args "$mem_from" "$cpu_from" "$pids_from"
     set_disk_bytes "$disk_from"
+    # shellcheck disable=SC2015 # A missing separator or an empty source list is a usage error.
     [[ "${1:-}" == -- ]] && (( ${#box_repos[@]} + ${#BOX_DIRS[@]} )) \
         || die "$usage  (a box needs a repo or a --dir; repos: $(repos | tr '\n' ' '))"
     shift
@@ -4194,6 +4266,7 @@ cmd_new() {
         fi
         if [[ -n "$resume_target" ]] \
             && live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$resume_target")"; then
+            # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
             die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it. If that omp is stuck, end it by its pid first."
         fi
     fi
@@ -4443,6 +4516,7 @@ box_runner_pid() {
     docker exec "$1" sh -c 'p=$(pgrep -P 1 | head -1); [ -n "$p" ] && tr "\0" " " </proc/$p/cmdline | grep -q agentbox-run && echo "$p"' 2>/dev/null || true
 }
 
+# shellcheck disable=SC2016 # Backticks in this notice are instructions for its reader, not shell commands.
 RESTART_NOTICE='agentbox: a restart of your omp is pending (new omp/plugins on the host). Finish the current step and start no new subagents or long jobs. When `read proc://` lists none of your jobs or services still running, run `agentbox restart` from your bash tool: omp quits gracefully and relaunches in this same box with --resume of this session; the box, its workspace and /tmp stay, supervised processes only if started with persist. If you are idle, do it now.'
 
 # How long a restart command waits for the runner's answer to its signal, and how long the host's
@@ -4740,7 +4814,8 @@ move_shared_roots() {
         IFS=: read -r -a MOVE_SHARED_ROOTS <<<"$AGENTBOX_MOVE_ROOTS"
         return 0
     fi
-    local nvme="/mnt/nvme/$(id -un)"
+    local nvme
+    nvme="/mnt/nvme/$(id -un)" || true
     MOVE_SHARED_ROOTS=("$HOME/Code" "$HOME/Code/personal" "$HOME/.worktrees" "$HOME/tmp")
     # session-tmp holds one directory per session (devbox/session-scratch-reap) and tmp one per
     # `work-dir NAME`, so both are roots and neither is ever a path a box is given. `wt` is the
@@ -5093,6 +5168,7 @@ move_proc_dirs() {
         case "$target" in /proc/*|/sys/*|/dev/*|/run/*) continue ;; esac
         # A directory decided once: a lead's processes hold thousands of files in a few dozen.
         if move_dir_in_box "$dir"; then
+            # shellcheck disable=SC2015 # An excluded source or two failed ownership alternatives drop this directory.
             $MOVE_PROC_KEEP_SRC && { move_within "$dir" "$SRC" || move_to_own_git_tree "$dir" >/dev/null; } || { dropped[$dir]=1; continue; }
         fi
         pid="${src#"$PROC"/}"
@@ -5114,7 +5190,7 @@ move_proc_dirs() {
         done 2>/dev/null <"$PROC/$pid/fdinfo/$fd"
         [[ -n "$flags" ]] || continue
         # O_WRONLY (1) or O_RDWR (2) in the low two bits of the octal open flags.
-        (( (8#$flags & 3) )) || continue
+        (( 8#$flags & 3 )) || continue
         said[$dir]=1
         printf '%s\t%s\n' "$dir" "$comm (pid $pid) holds ${target##*/} open for writing"
     done < <(find "${args[@]}" -maxdepth 1 -type l -printf '%p\t%l\n' 2>/dev/null)
@@ -5168,16 +5244,17 @@ move_read_transcripts() {
     if $MOVE_TRANSCRIPT_READ; then return 0; fi
     MOVE_TRANSCRIPT_READ=true
     move_session_roots
-    local root roots=() file base sid
-    for root in "${SESSION_ROOTS[@]}"; do [[ -d "$root" ]] && roots+=("$root"); done
-    (( ${#roots[@]} )) || return 0
+    local root file base sid
+    local -a transcript_roots=()
+    for root in "${SESSION_ROOTS[@]}"; do [[ -d "$root" ]] && transcript_roots+=("$root"); done
+    (( ${#transcript_roots[@]} )) || return 0
     while IFS= read -r file; do
         base="${file##*/}"
         sid="${base##*_}"
         sid="${sid%.jsonl}"
         [[ "$sid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || continue
         MOVE_TRANSCRIPT[$sid]="$file"
-    done < <(find "${roots[@]}" -mindepth 2 -maxdepth 2 -name '*_*.jsonl' \( -type l -o -newermt "$MOVE_RECORD_SINCE" \) 2>/dev/null)
+    done < <(find "${transcript_roots[@]}" -mindepth 2 -maxdepth 2 -name '*_*.jsonl' \( -type l -o -newermt "$MOVE_RECORD_SINCE" \) 2>/dev/null)
     return 0
 }
 
@@ -5310,6 +5387,7 @@ move_record_prefetch() {
     done
     (( ${#pairs[@]} )) || return 0
     MOVE_RECORD_CACHE="$(mktemp -t agentbox-record.XXXXXX)"
+    # shellcheck disable=SC2016 # xargs' child shell expands the record reader's exported variables.
     printf '%s\n' "${pairs[@]}" \
         | MOVE_RECORD_PY="$MOVE_RECORD_PY" MOVE_RECORD_SINCE="$MOVE_RECORD_SINCE" \
           MOVE_RECORD_CACHE="$MOVE_RECORD_CACHE" \
@@ -5326,7 +5404,8 @@ move_record_prefetch() {
 # it: move_transcript finds the file the omp holds open, names in --resume, or keeps under its
 # agent directory at any depth, which is where a nested transcript is.
 move_record_file() {
-    local sid="$1" pid="${2:-}" file="${MOVE_TRANSCRIPT[$sid]:-}" row_pid="" _c _r
+    local sid="$1" pid="${2:-}" file row_pid="" _c _r
+    file="${MOVE_TRANSCRIPT[$sid]:-}"
     if [[ -z "$file" && -n "${MT_ROW_OF[$sid]:-}" ]]; then
         IFS="$SEP" read -r _c row_pid _r <<<"${MT_ROW_OF[$sid]}"
         file="$(move_transcript "$row_pid" "$sid" 2>/dev/null || true)"
@@ -5541,6 +5620,7 @@ move_dirs_why() {
             move_take_candidates < <(
                 while IFS=$'\t' read -r path why; do
                     [[ -d "$path" ]] || continue
+                    # shellcheck disable=SC2016 # The backticks delimit a command in human-readable output.
                     printf '%s\tthe last `agentbox move --plan` gave it to this session\n' "$path"
                 done < <(move_plan_read "$sid")
             )
@@ -5818,13 +5898,12 @@ move_to_index_transcripts() {
 # (move_step) and the seconds since the start, and a bound (AGENTBOX_MOVE_SCAN_LIMIT, 600 s) after
 # which it gives up and says the step it was in. Nothing is hung up before the hand-off, so giving
 # up costs nothing. Two leads' dry runs printed nothing for 600 and 900 s (2026-11-03).
-MOVE_PROGRESS_FILE="" MOVE_PROGRESS_PID="" MOVE_PROGRESS_START=0
+MOVE_PROGRESS_FILE="" MOVE_PROGRESS_PID=""
 MOVE_SCAN_LIMIT="${AGENTBOX_MOVE_SCAN_LIMIT:-600}"
 move_step() { [[ -z "$MOVE_PROGRESS_FILE" ]] || printf '%s\n' "$*" >"$MOVE_PROGRESS_FILE"; }
 move_progress_start() {
     local main=$$ limit="$MOVE_SCAN_LIMIT"
     MOVE_PROGRESS_FILE="$(mktemp)"
-    MOVE_PROGRESS_START=$SECONDS
     echo "starting" >"$MOVE_PROGRESS_FILE"
     # A limit of 0 means no bound (the tests, and a session that asks for none).
     (( limit > 0 )) || limit=0
@@ -5984,6 +6063,7 @@ move_omp_flags() {
     # The argv is copied to a regular file first: bun reads a stdin redirected from a /proc file,
     # whose size is 0, as empty (measured on sami-devbox, bun 1.4.4), and the flags would be lost
     # without a word. Both files hold NUL-separated words, as a value may hold spaces or newlines.
+    # shellcheck disable=SC2015 # Either allocation failure takes the same cleanup path; argv may not exist yet.
     argv="$(mktemp -t agentbox-argv.XXXXXX)" && out="$(mktemp -t agentbox-flags.XXXXXX)" \
         || { MOVE_OMP_FLAGS_WHY="no temporary file for omp $pid's launch flags"; rm -f "${argv:-}"; return 1; }
     if ! cat "$PROC/$pid/cmdline" >"$argv" 2>/dev/null || [[ ! -s "$argv" ]]; then
@@ -6420,6 +6500,7 @@ move_hand_off() {
     # path from a directory the pane is about to leave.
     local run_copy
     run_copy="$(mktemp "${TMPDIR:-/tmp}/agentbox-relaunch-XXXXXX")" || return 1
+    # shellcheck disable=SC2015 # A failed copy or a failed chmod must remove the runner.
     cat "$(readlink -f "${BASH_SOURCE[0]}")" >"$run_copy" && chmod +x "$run_copy" || {
         rm -f "$run_copy"
         return 1
@@ -6567,7 +6648,8 @@ MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying
 # it left this machine.
 move_wake_landed() {
-    local sid="$1" marker="$MOVE_MARKER_INDEX/$sid" here
+    local sid="$1" marker here
+    marker="$MOVE_MARKER_INDEX/$sid"
     # The census of THIS machine (one scan of /proc), which sees a box's omp too.
     [[ -n "$(move_to_running "" "$sid" 2>/dev/null)" ]] || return 1
     if [[ -r "$marker" ]]; then
@@ -7216,6 +7298,7 @@ cmd_move_self() {
 # services of every session the broker serves (measured 2026-11-02: a session saw seven, none of
 # them its own, and so never found the moment to move). What the hang-up ends is exactly the
 # omp's own process tree, so that tree is the test. %PID% is the session's omp pid.
+# shellcheck disable=SC2016 # Backticks and apostrophes belong to the notice sent to the session.
 MOVE_NOTICE_HEAD='agentbox: this session moves into an agent box (dispatch://INFRA-702). Do not stop, delay or shorten any work for it. The next time none of YOUR jobs is running, write your handover into the transcript and run `agentbox move --self` from your bash tool. A job is yours when its process descends from this session'"'"'s omp, pid %PID%: `pstree -p %PID%` shows them all (the bash tool you run it in is one; ignore it). Do not use `read proc://` to decide: it also lists services of other sessions that share an omp worker broker. If this session is finished or is ending, do not move it: end as you planned. A move starts a new omp, and the secrets broker drops this session'"'"'s human-tier grants: each needs Sami'"'"'s approval again, which nobody gives while he is away, so if you still need one before he is back, move after you no longer need it. `move --self` hangs this omp up gracefully and respawns this pane as'
 # A move that WORKS comes back to the caller as a tool error: the relauncher hangs the session's
 # omp up, which kills the bash tool's own shell before any exit status can be returned, so the
@@ -7227,7 +7310,9 @@ MOVE_NOTICE_TAIL='so you come back with the same session id, the same transcript
 # What the box gets, and the one thing the session must check before it runs the command. The
 # paths come from the session's live processes, from its own record of today and from the last
 # plan; an unnamed path is not absent in the box, it is writable there and lost with the box.
+# shellcheck disable=SC2016 # The backticks delimit a command for the notice's reader.
 MOVE_NOTICE_DIRS='The box gets these paths of yours, and nothing else outside ~/src, the dotfiles and the home allow-list (a worktree under ~/src/<repo>/.worktrees/... is in ~/src, so it IS in the box). They come from your live processes, from your own record of today (the tool calls in your transcript) and from the last `move --plan`:'
+# shellcheck disable=SC2016 # The backticks delimit commands for the notice's reader.
 MOVE_NOTICE_ADD='Read that list. If you work in a path it does not name, add it yourself: `agentbox move --self --dir PATH --dir PATH`. A path no box is given is still writable inside the box and is lost when the box ends. If you are idle, do it now.'
 # A supervisor whose workers have exited has nothing for a live scan to read, and a lane that
 # sees two directories must be told that before it decides the list is complete.
@@ -7317,7 +7402,8 @@ cmd_move_notify() {
             move_hand_off "$pid" "$sid" "$pane" "$cwd" "$MOVE_RESUME" "${spec[@]}" -- ${flags[@]+"${flags[@]}"}
             continue
         fi
-        local notice="${MOVE_NOTICE_HEAD//%PID%/$pid} \`agentbox new ${spec[*]} -- $omp_line\`, $MOVE_NOTICE_TAIL $MOVE_NOTICE_DIRS $(printf '%s; ' "${whys[@]}" | sed 's/; $//'). $MOVE_NOTICE_ADD"
+        local notice
+        notice="${MOVE_NOTICE_HEAD//%PID%/$pid} \`agentbox new ${spec[*]} -- $omp_line\`, $MOVE_NOTICE_TAIL $MOVE_NOTICE_DIRS $(printf '%s; ' "${whys[@]}" | sed 's/; $//'). $MOVE_NOTICE_ADD" || true
         [[ -z "$short" ]] || notice+=" ${short//$'\n'/ }"
         # What dies with the hang-up, so the session decides before it runs the move.
         local orphans
@@ -8113,6 +8199,7 @@ move_to_print_lists() {
     for p in ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"}; do echo "  merge   $p"; done
     for p in ${MOVE_TO_MKDIR[@]+"${MOVE_TO_MKDIR[@]}"}; do echo "  empty   $p"; done
     echo "NOT CARRIED (the session will not see these on $target; pass --dir for any it needs):"
+    # shellcheck disable=SC2001 # Each omitted-path line needs its own indentation.
     if [[ -n "$not_carried" ]]; then sed 's/^/  /' <<<"$not_carried"; else echo "  (nothing its processes use now)"; fi
     if (( ${#MOVE_TO_UNASKED[@]} )); then
         echo "WOULD COPY, NOT ASKED FOR (inferred, over $(numfmt --to=si "$MOVE_TO_GATE_BYTES")B or not measurable; pass --dir to carry it):"
@@ -8574,6 +8661,9 @@ move_to_exclude_other_sessions() {
 move_to_copy() {
     local target="$1" stamp="$2" label="${3:-}" excludes=() p stats start
     local since="" files
+    for p in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
+        move_to_jj_supported "${p%%$'\t'*}" "${p#*$'\t'}" || return 1
+    done
     # Each pass records what it saw, and every pass after the first sends only the difference.
     if [[ -z "$MOVE_TO_DELTA_DIR" ]]; then
         MOVE_TO_DELTA_DIR="$(mktemp -d)"
@@ -8614,10 +8704,19 @@ move_to_copy() {
         MOVE_TO_RSYNC_LABEL="$label"
         # A shared destination is mirrored WITHOUT --delete (move_path_shared): the target's copy
         # holds other sessions' files, and this session's move may not remove them.
-        local -a mirror_own=() mirror_shared=()
+        local -a mirror_own=() mirror_shared=() mirror_fresh=()
         for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
-            if move_path_shared "$p"; then mirror_shared+=("$p"); else mirror_own+=("$p"); fi
+            if [[ -n "${MOVE_TO_FRESH[$p]:-}" ]]; then mirror_fresh+=("$p")
+            elif move_path_shared "$p"; then mirror_shared+=("$p")
+            else mirror_own+=("$p"); fi
         done
+        if [[ -z "$since" ]] && (( ${#mirror_fresh[@]} )); then
+            # A clone made by this move has no other session's files. Match the source even
+            # when clone timestamps conceal an edit, and remove files the source deleted.
+            move_to_rsync fresh "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --checksum --delete \
+                --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
+                "${mirror_fresh[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
+        fi
         if (( ${#mirror_shared[@]} )); then
             say "mirrored WITHOUT --delete (shared on $target, other sessions' files live there): $(printf '%s ' "${mirror_shared[@]}")"
         fi
@@ -8627,6 +8726,18 @@ move_to_copy() {
                     --files-from="$files" --delete-missing-args --backup --backup-dir="$backup_dir" \
                     --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                     / "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
+                if (( ${#mirror_fresh[@]} )); then
+                    local fresh_modes="$MOVE_TO_DELTA_DIR/fresh-modes.files" fresh_root
+                    : >"$fresh_modes"
+                    while IFS= read -r p; do
+                        for fresh_root in "${mirror_fresh[@]}"; do
+                            if move_within "$p" "$fresh_root"; then printf '%s\n' "$p" >>"$fresh_modes"; break; fi
+                        done
+                    done <"$files"
+                    move_to_rsync mirror-modes "$stats" -lptgoH --no-group --omit-dir-times --relative --existing --size-only \
+                        --files-from="$fresh_modes" --ignore-missing-args --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} \
+                        -e "${MOVE_TO_SSH[*]}" / "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
+                fi
             else
                 say "rsync mirror ${label:-pass}: nothing changed since the last pass"
             fi
@@ -8707,6 +8818,8 @@ MOVE_TO_NATIVE=()
 # git runs the hook of each tree that must have it, and checks it.
 MOVE_TO_TREES=()
 declare -gA MOVE_TO_HOOKED=()
+# Only new clones, including an unfinished attempt's, may replace the whole destination tree.
+declare -gA MOVE_TO_FRESH=()
 # slug_answer_ok ANSWER: true when ANSWER, whole, is one answer `github-repo-visibility --slug` gives: exactly
 # `not-github`, exactly `unknown`, or a canonical owner/name (the helper's own pattern), with no other line or text.
 slug_answer_ok() {
@@ -8794,12 +8907,13 @@ $2" </dev/null >"$t" 2>/dev/null || rc=$?
 # as before. Any other pair, an owner's symlink or a hooks directory outside the work tree above all, is someone's,
 # and ensure_hook refuses rather than touch it; so it does, through prepush_install_preflight, before the installer
 # could replace a symlink to nothing.
-MOVE_TO_HOOK_SH="$(declare -f prepush_saved_is_committed prepush_install_preflight)"'
+# shellcheck disable=SC2016 # The target shell, not the source shell, expands the hook installer's variables.
+MOVE_TO_HOOK_SH="$(declare -f prepush_hooks_dir prepush_saved_is_committed prepush_install_preflight)"'
 i=$HOME/.local/share/public-leak-check-hooks/install-prepush-hook.sh
-hooked() { h=$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)/pre-push && [ -x "$h" ] && grep -q PUBLIC-LEAK-CHECK-WRAPPER "$h"; }
+hooked() { h=$(prepush_hooks_dir "$1")/pre-push && [ -x "$h" ] && grep -q PUBLIC-LEAK-CHECK-WRAPPER "$h"; }
 ensure_hook() {
     hooked "$1" && return 0
-    h=$(git -C "$1" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)/pre-push || { echo "pre-push hook install: git cannot name the hooks path of $1"; return 5; }
+    h=$(prepush_hooks_dir "$1")/pre-push || { echo "pre-push hook install: git cannot name the hooks path of $1"; return 5; }
     t=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || t=
     r=${h#"$t"/}
     if [ -n "$t" ] && [ "$r" != "$h" ] && { [ -e "$h.local" ] || [ -L "$h.local" ]; } \
@@ -8825,10 +8939,11 @@ ensure_hook() {
 # $2 is a function that logs one line.
 move_to_clone_missing() {
     local target="$1" log="${2:-echo}" w common dir url out rc hook
-    MOVE_TO_TREES=() MOVE_TO_HOOKED=()
+    MOVE_TO_TREES=() MOVE_TO_HOOKED=() MOVE_TO_FRESH=()
     for w in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
         [[ -d "$w" && -e "$w/.git" ]] || continue
         common="$(git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
+        move_to_jj_supported "$w" "$common" || return 1
         MOVE_TO_TREES+=("$w")
         # By the source's remotes, every URL of each: a copied tree takes them with its .git, and a clone made on the
         # target has the source's origin (dispatch://BET-706 R2), whether or not the source checkout has the hook;
@@ -8837,6 +8952,9 @@ move_to_clone_missing() {
         if remote_urls_guarded "$w"; then MOVE_TO_HOOKED[$w]=1; fi
         url="$(git -C "$w" remote get-url origin 2>/dev/null)" || url=""
         if move_remote "$target" "test -d $(printf '%q' "$common/objects")" </dev/null >/dev/null 2>&1; then
+            if move_remote "$target" "test -f $(printf '%q' "$common/agentbox-move-incomplete")" </dev/null; then
+                MOVE_TO_FRESH[$w]=1
+            fi
             # The target has this repository: the tree goes through git into it, whoever cloned it (this move, an
             # earlier attempt of it that failed after its clone, or someone before), and keeps the target's .git, so it
             # is decided by the target repository's remotes too.
@@ -8875,11 +8993,13 @@ if [ -e \"\$d\" ]; then
 fi
 s=\$(date +%s)
 git clone --quiet \"\$u\" \"\$d\" 2>&1 || { echo 'git clone failed'; exit 4; }
+: >\"\$d/.git/agentbox-move-incomplete\"
 if [ \"\$hook\" = 1 ]; then
     ensure_hook \"\$d\" || { rm -rf \"\$d\"; echo 'the clone is removed'; exit 5; }
 fi
 echo \"CLONED \$((\$(date +%s) - s))s \$(du -sh \"\$d/.git\" 2>/dev/null | cut -f1)\"" </dev/null 2>&1)"; then
             "$log" "cloned $url into $dir on $target (${out#CLONED }), so $w goes through git"
+            MOVE_TO_FRESH[$w]=1
         else
             rc=$?
             if ((rc == 5)); then
@@ -8996,7 +9116,8 @@ move_to_git_native_prepush() {
         # branches of a shared checkout are the same for every session of it, and HARNESS and
         # SQLPAGE each spent 55+ min pushing the branches of oss-verify-proofs-internal-src
         # (17:05-18:05Z, 2026-11-03).
-        local stamp="$MOVE_TO_JOBS/pushed/$target$(tr / _ <<<"$common")"
+        local stamp
+        stamp="$MOVE_TO_JOBS/pushed/$target$(tr / _ <<<"$common")" || true
         if [[ -n "$(find "$stamp" -newermt "-$MOVE_TO_PUSH_AGAIN_MIN minutes" 2>/dev/null)" ]]; then
             "$log" "the branches of $common went to $target less than $MOVE_TO_PUSH_AGAIN_MIN min ago (another move); not pushed again"
             continue
@@ -9060,6 +9181,7 @@ move_to_git_native_push() {
     local target="$1" n w common tag head branch script
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}" common="${n#*$'\t'}"
+        move_to_jj_supported "$w" "$common" || return 1
         tag="refs/agentbox-move/$(printf '%s' "$w" | md5sum | cut -c1-12)"
         head="$(git -C "$w" rev-parse -q --verify HEAD)" || { MOVE_TO_WHY="$w has no commit to push"; return 1; }
         branch="$(git -C "$w" symbolic-ref -q --short HEAD || true)"
@@ -9096,6 +9218,75 @@ git --git-dir=\"\$c\" update-ref -d \"\$tag\""
     return 0
 }
 
+# No Jujutsu command runs on the source: unsupported or linked metadata must be refused before
+# a clone, push or copy can write through it on the destination.
+move_to_jj_supported() {
+    local w="$1" common="$2" links t
+    [[ -e "$w/.jj" || -L "$w/.jj" ]] || return 0
+    if [[ -d "$w/.jj/repo/store" && -d "$w/.jj/repo/index" && ! -L "$w/.jj" ]]; then
+        links="$(find "$w/.jj" -type l -print -quit)" \
+            || { MOVE_TO_WHY="Jujutsu metadata of $w could not be listed; the source is kept"; return 1; }
+        if [[ -z "$links" && "$(cat "$w/.jj/repo/store/type")" == git \
+            && "$(cat "$w/.jj/repo/index/type")" == default ]]; then
+            t="$(cat "$w/.jj/repo/store/git_target")" \
+                || { MOVE_TO_WHY="Jujutsu Git target of $w could not be read; the source is kept"; return 1; }
+            [[ "$t" == /* ]] || t="$w/.jj/repo/store/$t"
+            [[ "$(realpath -e "$t")" != "$(realpath -e "$common")" ]] || return 0
+        fi
+    fi
+    MOVE_TO_WHY="Jujutsu storage of $w is not a supported local colocated Git store; the source is kept"
+    return 1
+}
+
+# Old Jujutsu operations name objects on no Git ref. Keep those objects even across Git GC;
+# a fresh clone also needs the source's refs, or jj imports their absence as bookmark deletions.
+move_to_git_native_jj() (
+    local target="$1" w="$2" common="$3" stage="$4" tmp ref object type
+    tmp="$(mktemp -d)" || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    GIT_NO_LAZY_FETCH=1 git -C "$w" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort >"$tmp/source" || return 1
+    move_remote "$target" "git --git-dir=$(printf '%q' "$common") cat-file --batch-all-objects --batch-check='%(objectname)'" \
+        </dev/null | LC_ALL=C sort >"$tmp/target" || return 1
+    LC_ALL=C comm -23 "$tmp/source" "$tmp/target" >"$tmp/missing" || return 1
+    if [[ -s "$tmp/missing" ]]; then
+        GIT_NO_LAZY_FETCH=1 git -C "$w" pack-objects --stdout <"$tmp/missing" \
+            | move_remote "$target" "git --git-dir=$(printf '%q' "$common") index-pack --stdin --keep=agentbox-jj-history" \
+                >/dev/null || return 1
+    fi
+    git -C "$w" for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags refs/jj >"$tmp/source-refs" || return 1
+    # A missing source object is absent from its inventory, but a jj keep-ref still names it.
+    # Check those tips on the target without reindexing a shared checkout.
+    cut -d' ' -f2 "$tmp/source-refs" \
+        | move_remote "$target" "git --git-dir=$(printf '%q' "$common") cat-file --batch-check='%(objectname) %(objecttype)'" \
+            >"$tmp/ref-objects" || return 1
+    while read -r object type; do
+        [[ "$type" != missing ]] || { echo "Jujutsu object $object is missing on $target" >&2; return 1; }
+    done <"$tmp/ref-objects"
+    if [[ -n "${MOVE_TO_FRESH[$w]:-}" ]]; then
+        move_remote "$target" "git --git-dir=$(printf '%q' "$common") for-each-ref --format='%(refname)' refs/heads refs/tags refs/jj" \
+            </dev/null | LC_ALL=C sort >"$tmp/target-refnames" || return 1
+        cut -d' ' -f1 "$tmp/source-refs" | LC_ALL=C sort >"$tmp/source-refnames" || return 1
+        LC_ALL=C comm -23 "$tmp/target-refnames" "$tmp/source-refnames" >"$tmp/deleted-refs" || return 1
+        {
+            echo start
+            while read -r ref object; do printf 'update %s %s\n' "$ref" "$object"; done <"$tmp/source-refs"
+            while IFS= read -r ref; do printf 'delete %s\n' "$ref"; done <"$tmp/deleted-refs"
+            printf 'prepare\ncommit\n'
+        } >"$tmp/refs" || return 1
+        move_remote "$target" "git --git-dir=$(printf '%q' "$common") update-ref --stdin" <"$tmp/refs" || return 1
+    fi
+    move_remote "$target" "$(declare -f move_to_jj_supported)
+set -e
+w=$(printf '%q' "$w") c=$(printf '%q' "$common") stage=$(printf '%q' "$stage") fresh=$(printf '%q' "${MOVE_TO_FRESH[$w]:-}")
+move_to_jj_supported \"\$w\" \"\$c\" || exit 1
+if [ \"\$stage\" = preflight ] && [ -n \"\$fresh\" ]; then
+    git --git-dir=\"\$c\" fsck --full --no-dangling
+    jj -R \"\$w\" --ignore-working-copy debug reindex
+fi
+jj -R \"\$w\" --ignore-working-copy log --no-graph -r 'all()' >/dev/null
+jj -R \"\$w\" --ignore-working-copy op log --no-graph >/dev/null" </dev/null
+)
+
 # After the mirror: each tree's index from its HEAD, its files as the mirror left them. Then every git tree of the move
 # (MOVE_TO_TREES) whose remotes, read on the target as the move left them, have a GUARD URL (or cannot be listed)
 # joins those decided before the hang-up (MOVE_TO_HOOKED), and each tree that must have the leak check's pre-push hook
@@ -9105,9 +9296,15 @@ git --git-dir=\"\$c\" update-ref -d \"\$tag\""
 # mirror left out, an unborn one) is passed over: no push goes from it. A tree that cannot be hooked fails the move
 # (1, MOVE_TO_WHY), which rolls the group back before any session resumes on the target (dispatch://BET-706 R2).
 move_to_git_native_finish() {
-    local target="$1" n w q out own
+    local target="$1" stage="${2:-final}" n w q out own
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}"
+        if [[ -e "$w/.jj" || -L "$w/.jj" ]]; then
+            if ! move_to_git_native_jj "$target" "$w" "${n#*$'\t'}" "$stage"; then
+                MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
+                return 1
+            fi
+        fi
         move_remote "$target" "git -C $(printf '%q' "$w") reset -q" </dev/null \
             || { MOVE_TO_WHY="git reset of $w on $target failed"; return 1; }
     done
@@ -9128,6 +9325,15 @@ ensure_hook $q" </dev/null 2>&1)" && continue
         return 1
     done
     return 0
+}
+
+move_to_git_native_complete() {
+    local target="$1" n common
+    for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
+        common="${n#*$'\t'}"
+        move_remote "$target" "rm -f $(printf '%q' "$common/agentbox-move-incomplete")" </dev/null \
+            || { MOVE_TO_WHY="could not finish the git move of $common on $target"; return 1; }
+    done
 }
 
 # move_to_mark SID TRANSCRIPT TARGET / move_to_unmark SID TRANSCRIPT: the marker in the session's
@@ -9226,7 +9432,7 @@ MOVE_TO_START_WAIT_MAX="${AGENTBOX_MOVE_START_WAIT_MAX:-900}"
 MOVE_TO_RETRY_WAIT="${AGENTBOX_MOVE_RETRY_WAIT:-60}"
 # move_to_start_slot TARGET: wait until the target can take another box start.
 move_to_start_slot() {
-    local target="$1" out load starting waited=0 said=""
+    local target="$1" out load starting waited=0 last_starting=""
     (( MOVE_TO_START_MAX > 0 )) || return 0
     while (( waited < MOVE_TO_START_WAIT_MAX )); do
         out="$(move_remote "$target" "cut -d' ' -f1 /proc/loadavg; ls -1 $(printf '%q' "$MOVE_TO_CUTOVER/starting") 2>/dev/null | wc -l" </dev/null 2>/dev/null)" || return 0
@@ -9234,9 +9440,9 @@ move_to_start_slot() {
         [[ "$load" =~ ^[0-9]+ ]] || return 0
         (( ${load%%.*} >= MOVE_TO_TARGET_LOAD )) || return 0
         (( ${starting:-0} >= MOVE_TO_START_MAX )) || return 0
-        if [[ "$said" != "$starting" ]]; then
+        if [[ "$last_starting" != "$starting" ]]; then
             say "waiting to start on $target: its load is $load and $starting box start(s) run there (at most $MOVE_TO_START_MAX while the load is $MOVE_TO_TARGET_LOAD or more)"
-            said="$starting"
+            last_starting="$starting"
         fi
         MOVE_TO_STATE="waiting for a box-start slot on $target (load $load, $starting starting)"
         sleep 10
@@ -9277,6 +9483,7 @@ move_to_start() {
     # 2026-11-03: four `agentbox new` launchers on sami-devbox waited behind a stuck umount after
     # their windows were killed, and a person ended them). It removes the file when it ends.
     local started="$MOVE_TO_CUTOVER/starting/$sid"
+    # shellcheck disable=SC2016 # printf writes a command whose variables expand only in the target pane.
     run="$(printf 'mkdir -p %q; printf "pid=%%s\\nbox=%%s\\nwindow=%%s\\n" "$$" "${AGENTBOX_BOX:-}" "${TMUX_PANE:-}" >%q; trap "rm -f %q" EXIT; %s' \
         "${started%/*}" "$started" "$started" "$run")"
     run="$run; echo; echo 'agentbox: the box has exited; this window is a shell again'; exec bash -i"
@@ -9362,14 +9569,14 @@ move_to_scan_processes() {
 # move_to_writes LINK: true when LINK, a /proc/<pid>/fd/<n> or /proc/<pid>/cwd, is a working
 # directory or a file open for writing (O_WRONLY or O_RDWR), as move_proc_dirs counts it.
 move_to_writes() {
-    local link="$1" key value flags=""
+    local link="$1" key value open_flags=""
     [[ "$link" == */cwd ]] && return 0
     local pid="${link#"$PROC"/}"
     pid="${pid%%/*}"
     while read -r key value; do
-        [[ "$key" == flags: ]] && { flags="$value"; break; }
+        [[ "$key" == flags: ]] && { open_flags="$value"; break; }
     done 2>/dev/null <"$PROC/$pid/fdinfo/${link##*/}" || true
-    [[ -n "$flags" ]] && (( (8#$flags & 3) ))
+    [[ -n "$open_flags" ]] && (( 8#$open_flags & 3 ))
 }
 
 # move_to_process_trees SID: the git working trees SID's own processes work in (a working
@@ -9460,7 +9667,7 @@ MOVE_TO_GROUP_MAX="${AGENTBOX_MOVE_GROUP_MAX:-6}"
 move_to_find_group() {
     local self="$1" o link trees="" own_cwd_tree="" t
     shift
-    local -A in=([$self]=1) why=()
+    local -A in=([$self]=1) group_reason=()
     MOVE_USE_PLAN=true
     MOVE_TO_GROUP=("$self")
     move_to_session_record "$self" "$@"
@@ -9475,7 +9682,7 @@ move_to_find_group() {
         [[ -n "${MT_ROW_OF[$o]:-}" && -z "${in[$o]:-}" ]] || continue
         move_to_writes "$link" || continue
         in[$o]=1
-        why[$o]="$t"
+        group_reason[$o]="$t"
         MOVE_TO_GROUP+=("$o")
     done < <(TREES="$trees" awk -F'\t' '
         BEGIN { n = split(ENVIRON["TREES"], t, "\n") }
@@ -9486,7 +9693,7 @@ move_to_find_group() {
         }' <<<"$MT_TOUCHES")
     if (( ${#MOVE_TO_GROUP[@]} > MOVE_TO_GROUP_MAX )); then
         local o2 list=""
-        for o2 in "${MOVE_TO_GROUP[@]:1}"; do list+="$o2 in ${why[$o2]}; "; done
+        for o2 in "${MOVE_TO_GROUP[@]:1}"; do list+="$o2 in ${group_reason[$o2]}; "; done
         die "this session's group would be ${#MOVE_TO_GROUP[@]} sessions (over $MOVE_TO_GROUP_MAX), through shared trees: ${list% }. Nothing was hung up. Work in a worktree of your own and pass --leave for the shared tree (agentbox move --to <machine> --cwd <your tree> --leave <shared tree>), or name the group's sessions to Main"
     fi
     move_to_records_parallel "${MOVE_TO_GROUP[@]}"
@@ -9600,6 +9807,7 @@ move_to_job() {
 }
 
 # The notice to a member of a group that has not said it is at its safe point.
+# shellcheck disable=SC2016 # Backticks delimit commands for the session that receives this notice.
 MOVE_TO_NOTICE='agentbox: this session moves to %TARGET% with its group (sessions %GROUP%), which shares a working tree with it (dispatch://INFRA-993). Do not stop, delay or shorten any work for it. The next time none of YOUR jobs is running (`pstree -p %PID%` shows them; ignore the bash tool you run it in), write your handover into the transcript, run `agentbox move --to %TARGET%` from your bash tool, and then end your turn and start no new work for 10 minutes (after that your readiness lapses and you are asked again): the last session of the group to run it moves the whole group, and hangs up every session in it. You come back on %TARGET% with the same session id, transcript and trees, uncommitted work included. If this session is finished or is ending, do not move it: end as you planned, and tell the session that sent this. (An automated notice from agentbox, not a person.)'
 
 # A ready file says one session is at its safe point for a move to one target.
@@ -9747,7 +9955,7 @@ cmd_move_to() {
     # Only what was asked for, or inferred at its own size (move_to_gate).
     move_step "measuring the inferred directories the session did not name"
     local -a asked=()
-    mapfile -t asked < <(printf '%s\n' ${BOX_DIRS[@]+"${BOX_DIRS[@]}"} "${cwds[@]}" $tpaths | sed '/^$/d')
+    mapfile -t asked < <(printf '%s\n' ${BOX_DIRS[@]+"${BOX_DIRS[@]}"} "${cwds[@]}" "$tpaths" | sed '/^$/d')
     MOVE_TO_NAMED=(${BOX_DIRS[@]+"${BOX_DIRS[@]}"})
     move_to_gate "${asked[@]}"
     local not_carried
@@ -9866,7 +10074,7 @@ move_to_in_box() {
     # Only what was asked for - this move's --dir paths (the box's own are inferred), the working
     # directory, the transcript - or inferred at its own size (move_to_gate).
     local -a asked=()
-    mapfile -t asked < <(printf '%s\n' "${@}" "$cwd" $(cut -f2 <<<"$tpaths") | sed '/^$/d')
+    mapfile -t asked < <(printf '%s\n' "${@}" "$cwd" "$(cut -f2 <<<"$tpaths")" | sed '/^$/d')
     MOVE_TO_NAMED=("$@")
     move_to_gate "${asked[@]}"
     local touches="" p
@@ -9907,12 +10115,12 @@ move_to_in_box() {
     fi
     [[ "$started" != false ]] || die "no way to start the relauncher on the host: no tmux client here speaks to its server, and $MOVE_TO_JOBS/queue could not be written; nothing was hung up"
     if [[ "$started" == queued ]]; then
-        local waiting=0 queued_job
+        local queued_count=0 queued_job
         for queued_job in "$MOVE_TO_JOBS/queue/"*.json; do
             [[ -e "$queued_job" ]] || continue
-            waiting=$((waiting + 1))
+            queued_count=$((queued_count + 1))
         done
-        echo "agentbox: no tmux client in this box speaks to the host's server, so the job is queued at $MOVE_TO_JOBS/queue; $waiting queued move(s) waiting. To start them, run \`agentbox move --run-queue\` on host ${AGENTBOX_HOST:-the host that runs this box}." >&2
+        echo "agentbox: no tmux client in this box speaks to the host's server, so the job is queued at $MOVE_TO_JOBS/queue; $queued_count queued move(s) waiting. To start them, run \`agentbox move --run-queue\` on host ${AGENTBOX_HOST:-the host that runs this box}." >&2
     fi
     if (( MOVE_TO_HOLD_WAIT > 0 )); then
         echo "agentbox: the host checks $target, clones and copies, then tells you over Envoy to run \`agentbox move --go\`; only that hangs this box up. Log: $MOVE_TO_JOBS/$group.log. Go on with your work."
@@ -10053,6 +10261,7 @@ move_to_in_flight() {
         [[ -f "$f" ]] || continue
         pid="$(sed -n 's/^pid=//p' "$f" 2>/dev/null)"
         job="$(sed -n 's/^job=//p' "$f" 2>/dev/null)"
+        # shellcheck disable=SC2015 # A missing pid or a dead process both skip this session.
         [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || continue
         g="${job##*/}"
         g="${g%%-2[0-9][0-9][0-9][0-9][0-9][0-9][0-9]T*}"
@@ -10272,14 +10481,14 @@ move_to_run() {
         # notice is already with them, and a `--go` against a hold nobody holds hangs nothing up
         # while the session waits for a move that is gone (pivot, S4, KNOTCURVE, SPEEDCOACH and
         # FDBK, 2026-11-04).
-        local held=0 s2
+        local hold_withdrawn=0 s2
         for s2 in ${MOVE_TO_ACTIVE_SIDS[@]+"${MOVE_TO_ACTIVE_SIDS[@]}"}; do
             [[ -e "$MOVE_TO_HOLD/$s2" ]] || continue
             rm -f "$MOVE_TO_HOLD/$s2"
-            held=1
+            hold_withdrawn=1
             envoy_send_text --source envoy "$s2" "agentbox: the move to ${MOVE_TO_TARGET:-the target} was STOPPED while it waited for your \`agentbox move --go\`. The hold is withdrawn: do NOT run --go, nothing will hang you up, and this session stays here. Ask for the move again when you want it. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
         done
-        (( held == 0 )) || say "the hold was withdrawn and every member told (stopped by signal $1)"
+        (( hold_withdrawn == 0 )) || say "the hold was withdrawn and every member told (stopped by signal $1)"
         # To stderr: a signal can come while stdout is redirected (an rsync's --stats file).
         # ${MOVE_TO_TARGET:-} and not $target: a signal can arrive while this shell is outside
         # move_to_run's own scope (it waits in the flight queue, or the relauncher has returned),
@@ -10333,7 +10542,8 @@ move_to_run() {
     # sessions still run.
     MOVE_TO_STATE="copying to $target, before the hang-up"
     MOVE_TO_WHY=""
-    if ! move_to_git_native_push "$target" || ! move_to_copy "$target" "$stamp-before" "before the hang-up"; then
+    if ! move_to_git_native_push "$target" || ! move_to_copy "$target" "$stamp-before" "before the hang-up" \
+        || ! move_to_git_native_finish "$target" preflight; then
         [[ -n "$MOVE_TO_WHY" ]] || MOVE_TO_WHY="the first copy to $target failed (above)"
         say "refused, nothing was hung up: $MOVE_TO_WHY"
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
@@ -10525,6 +10735,11 @@ move_to_run() {
             return 1
         fi
         for ((i = 0; i < n; i++)); do move_to_stop_services "${sids[i]}"; done
+        if ! move_to_git_native_complete "$target"; then
+            say "$MOVE_TO_WHY; the sessions run on $target, and moves are halted"
+            log_all "both-machines" "${all[@]}"
+            return 1
+        fi
         log_all moved "${all[@]}"
         for ((i = 0; i < n; i++)); do
             member_tmux "$i"
@@ -10693,6 +10908,7 @@ cmd_move_plan_to() {
 
 # One usage text for every form of `move`, so no refusal prints a stale one (`move --help` and
 # `move --plan --self` both printed a line naming neither --plan nor --self before this).
+# shellcheck disable=SC2016 # Backticks in the usage text are literal commands for the reader.
 MOVE_USAGE='usage:
   agentbox move --plan [--json]                     every live host session, the box it would get,
                                                     each path that box gets and why, and the disk
@@ -10802,9 +11018,12 @@ probe_gcloud() {
     echo "${a:-gcloud names no active account}"; return 1
 }
 probe_gke() {
-    # The build pool the agents submit jobs to; the plugin that gets its credential
-    # (gke-gcloud-auth-plugin) is a symlink into the SDK, so this fails wherever gcloud does.
-    k="$(timeout 60 kubectl --context gke_theorem-agent-infra_us-west1_dispatch -n builds auth can-i create jobs 2>&1 | grep -v "^[[:space:]]*$" | tail -1)"
+    # The build pool the agents submit jobs to: the Kueue MultiKueue manager, which sends each Job
+    # to a worker. Each account holds the Job verbs there that it holds
+    # in builds on dispatch (agent-infra cluster-grants/managersubmit.go, managerSubmitGrants). The
+    # plugin that gets its credential (gke-gcloud-auth-plugin) is a symlink into the SDK, so this
+    # fails wherever gcloud does.
+    k="$(timeout 60 kubectl --context gke_theorem-agent-infra_us-central1_theorem-multikueue -n builds auth can-i create jobs 2>&1 | grep -v "^[[:space:]]*$" | tail -1)"
     [ "$k" = yes ] && { echo "can create jobs in the builds namespace"; return 0; }
     echo "$k"; return 1
 }
@@ -10862,6 +11081,348 @@ check_durable() {
 }
 '
 
+# check_envoy_inbound follows the plugin order in packages/envoy-client/src/envoy-settings.ts
+# (cybermonklabs/legion). It checks broker route settings, not a token trade, as
+# brokerRouteConfigured and machineIdentity do. Everything expands inside the box.
+# shellcheck disable=SC2016
+ENVOY_NATS_CHECK='
+# Use whitespace and LC_ALL from check_envoy_inbound.
+blank() { [[ "$1" != *[!"$whitespace"]* ]]; }
+
+# Set choice and choice_source in the caller. Only jq sees the raw file value.
+read_choice() {
+    local var="$1" key="$2" first="$3" second="$4" file="$5"
+    if [[ -n "${!var:-}" ]]; then
+        choice_source="$var"
+        case "${!var}" in "$first"|"$second") choice="${!var}" ;; *) choice=other ;; esac
+    else
+        choice_source="envoy.$key in $file"
+        choice="$(jq -r --arg key "$key" --arg first "$first" --arg second "$second" "
+            .envoy | if has(\$key) | not then \"\"
+            elif .[\$key] == \$first or .[\$key] == \$second then .[\$key]
+            else \"other\" end
+        " "$file" 2>/dev/null)"
+    fi
+}
+
+# Set kind, gap and gap_throws in the caller.
+broker_route_gap() {
+    local var route_vars=()
+    kind="" gap="" gap_throws=false
+    if blank "${AGENT_SECRETS_URL:-}"; then
+        gap="AGENT_SECRETS_URL names no secrets broker to trade it at"
+        return 0
+    fi
+    kind="${AGENT_SECRETS_MACHINE_IDENTITY:-}"
+    kind="${kind#"${kind%%[!"$whitespace"]*}"}"
+    kind="${kind%"${kind##*[!"$whitespace"]}"}"
+    case "$kind" in
+        "") gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine proves" ;;
+        kubernetes) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE) ;;
+        metadata) route_vars=(AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+        pool) route_vars=(AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_MACHINE_AUDIENCE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT) ;;
+        github-actions) route_vars=(ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN AGENT_SECRETS_MACHINE_AUDIENCE) ;;
+        device-login)
+            if blank "${AGENT_SECRETS_DEVICE_LOGIN_FILE:-}" && blank "${HOME:-}"; then
+                gap="AGENT_SECRETS_DEVICE_LOGIN_FILE names no file and HOME names no home directory, so this machine has nowhere to keep its device login"
+                gap_throws=true
+            fi
+            ;;
+        *)
+            gap="AGENT_SECRETS_MACHINE_IDENTITY names no identity this machine can prove; it takes kubernetes, metadata, pool, github-actions or device-login"
+            gap_throws=true
+            ;;
+    esac
+    for var in "${route_vars[@]}"; do
+        if blank "${!var:-}"; then
+            gap="$var is required by AGENT_SECRETS_MACHINE_IDENTITY=$kind"
+            gap_throws=true
+            break
+        fi
+    done
+}
+
+# Set helper_output and error in the caller without mixing the two streams.
+run_envoy_helper() {
+    local stderr_file status=0
+    stderr_file="$(mktemp 2>/dev/null)" || { printf -v error "%b" "could not capture the helper\x27s errors: mktemp failed"; return 1; }
+    helper_output="$("$@" 2>"$stderr_file")" || status=$?
+    if (( status != 0 )); then
+        IFS= read -r error <"$stderr_file" || true
+    fi
+    rm -f -- "$stderr_file"
+    return "$status"
+}
+
+# Use the conflict, choice, bearer and route already read by check_envoy_inbound.
+check_envoy_listener() {
+    local bearer
+    if [[ -n "$conflict" ]]; then
+        fail "$conflict: box sessions take no inbound messages"
+    elif [[ "$bearer_set" == true ]]; then
+        printf -v bearer "%b" "the listener\047s credential is a bearer (ENVOY_TOKEN, ENVOY_TOKEN_FILE or envoy.token), and the relay socket admits only the session\047s broker token"
+        fail "$choice_source is listener, but $bearer: box sessions take no inbound messages"
+    elif [[ -n "$gap" ]]; then
+        fail "$choice_source is listener, but $gap: box sessions take no inbound messages"
+    else
+        ok "box sessions take inbound messages through the listener relay with their broker token ($choice_source is listener; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
+    fi
+}
+
+# Compare named (ENVOY_NATS_URL) and file_servers (envoy.natsUrls), the JSON-encoded
+# entries read by check_envoy_inbound.
+compare_nats_servers() {
+    local ej="$1" remedy="$2" mismatch
+    (( ${#named[@]} )) || return 0
+    if python3 -I - "${#named[@]}" 3< <(printf "%s\n" "${named[@]}" "${file_servers[@]}") 2>/dev/null <<"PY"
+import json
+import os
+import re
+import sys
+
+with os.fdopen(3, encoding="utf-8") as entries:
+    servers = [json.loads(entry) for entry in entries]
+named_count = int(sys.argv[1])
+
+# Mirror natsServerKey, including its fallback for a URL that does not match.
+pattern = re.compile(
+    r"([a-z][a-z0-9+.-]*)://([^@/]*@)?(\[[^\]]*\]|[^:/]*)(?::(\d+))?(/[^\r\n\u2028\u2029]*)?",
+    re.IGNORECASE | re.ASCII,
+)
+
+def server_key(url):
+    match = pattern.fullmatch(url)
+    if not match:
+        return url
+    scheme, userinfo, host, port, rest = match.groups("")
+    port = port or "4222"
+    rest = rest.rstrip("/")
+    return f"{scheme.lower()}://{userinfo}{host.lower()}:{port}{rest}"
+
+sys.exit({server_key(url) for url in servers[:named_count]} !=
+         {server_key(url) for url in servers[named_count:]})
+PY
+    then
+        return 0
+    fi
+    printf -v mismatch "ENVOY_NATS_URL names other servers than %s\047s envoy.natsUrls; set %s for them: box sessions take no inbound messages" "$ej" "$remedy"
+    fail "$mismatch"
+    return 1
+}
+
+check_envoy_nats() {
+    local ej="$1" choice choice_source seed_source="" seed helper_output error
+    read_choice NATS_AUTH natsAuth broker none "$ej"
+    local auth="$choice" auth_source="$choice_source"
+    if [[ "$auth" == other ]]; then
+        fail "$auth_source is neither broker nor none: box sessions take no inbound messages"
+        return 0
+    fi
+
+    if [[ "${NATS_NKEY_SEED_FILE+set}" ]]; then
+        if [[ -z "$NATS_NKEY_SEED_FILE" ]]; then
+            fail "NATS_NKEY_SEED_FILE is set but empty: box sessions take no inbound messages"
+            return 0
+        fi
+        # Bash cannot store NUL. Replace it with another control byte so we still reject it.
+        if [[ ! -f "$NATS_NKEY_SEED_FILE" ]] || ! seed="$(tr "\\000" "\\001" 2>/dev/null <"$NATS_NKEY_SEED_FILE")"; then
+            fail "NATS_NKEY_SEED_FILE names a file that could not be read: box sessions take no inbound messages"
+            return 0
+        fi
+        if blank "$seed"; then
+            fail "NATS_NKEY_SEED_FILE names a file that is empty: box sessions take no inbound messages"
+            return 0
+        fi
+        seed="${seed#"${seed%%[!"$whitespace"]*}"}"
+        seed="${seed%"${seed##*[!"$whitespace"]}"}"
+        if [[ "$seed" == *["$whitespace"]* || "$seed" == *[[:cntrl:]]* ]]; then
+            fail "NATS_NKEY_SEED_FILE names a file that holds whitespace or a control character: box sessions take no inbound messages"
+            return 0
+        fi
+        seed_source="the file NATS_NKEY_SEED_FILE names"
+    elif [[ "${NATS_NKEY_SEED+set}" ]]; then
+        if blank "$NATS_NKEY_SEED"; then
+            fail "NATS_NKEY_SEED is set but empty: box sessions take no inbound messages"
+            return 0
+        fi
+        seed_source=NATS_NKEY_SEED
+    elif jq -e ".envoy | has(\"natsSeed\")" "$ej" >/dev/null 2>&1; then
+        compare_nats_servers "$ej" NATS_NKEY_SEED_FILE || return 0
+        if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" seed-check "$ej"; then
+            fail "${error#envoy: }: box sessions take no inbound messages"
+            return 0
+        fi
+        case "$helper_output" in
+            literal|command|empty) ;;
+            *)
+                fail "envoy seed-check gave no verdict: box sessions take no inbound messages"
+                return 0
+                ;;
+        esac
+        seed_source="envoy.natsSeed in $ej"
+    fi
+
+    if [[ -n "$seed_source" ]]; then
+        if [[ "$auth" == broker ]]; then
+            fail "$auth_source is broker, and $seed_source names an nkey seed: set one of the two (box sessions take no inbound messages)"
+            return 0
+        elif [[ "$seed_source" != "envoy.natsSeed in $ej" ]]; then
+            ok "nkey seed set by $seed_source"
+            return 0
+        elif [[ "$helper_output" == command ]]; then
+            ok "natsSeed command prints a seed"
+            return 0
+        elif [[ "$helper_output" == literal ]]; then
+            ok "natsSeed set in $ej"
+            return 0
+        fi
+    fi
+    if [[ "$auth" != broker ]]; then
+        echo "note box: $ej names no natsSeed (envoy connects without a credential)"
+        return 0
+    fi
+
+    if [[ -n "$gap" ]]; then
+        fail "$auth_source is broker, but $gap: box sessions take no inbound messages"
+    else
+        if [[ "$auth_source" != NATS_AUTH ]]; then
+            compare_nats_servers "$ej" NATS_AUTH=broker || return 0
+        fi
+        ok "box sessions present their broker token to the Envoy hub ($auth_source is broker; AGENT_SECRETS_MACHINE_IDENTITY=$kind)"
+    fi
+}
+
+# SERVER is a JSON string.
+probe_nats() {
+    local server="$1" setting="$2" hp host
+    # Drop everything through the last @ before cutting the path: userinfo can contain /.
+    hp="$(jq -r "
+        sub(\"^[^:]*://\"; \"\") | split(\"@\")[-1]
+        | split(\"/\")[0] | split(\"?\")[0] | split(\"#\")[0]
+        | gsub(\"[[:cntrl:]]\"; \"\ufffd\")
+    " <<<"$server")"
+    if [[ "$hp" == \[*\] || "$hp" != *:* ]]; then hp="$hp:4222"; fi
+    host="${hp%:*}"; host="${host#[}"; host="${host%]}"
+    if timeout 5 python3 -I -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "$host" "${hp##*:}" 2>/dev/null; then
+        ok "envoy nats reachable ($hp)"
+    else
+        fail "envoy nats $hp (the first server of $setting) unreachable"
+    fi
+    return 0
+}
+
+check_envoy_inbound() {
+    local ej="$1" choice choice_source conflict="" plain_http bearer_set=false kind gap gap_throws
+    # Bash can then trim the same characters as JavaScript in any caller locale.
+    # Keep this set in sync with the env.local reader in box_broker_route.
+    local LC_ALL=C.UTF-8 whitespace
+    printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+    local error helper_output requests parsed="" protocol=http host=127.0.0.1
+    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" config-check "$ej"; then
+        fail "${error#envoy: }: box sessions have no Envoy"
+        return 0
+    fi
+    requests="$(jq -c "
+        (env.ENVOY_URL | if . == \"\" then null else . end) as \$named
+        | if \$named == null and .envoy.url == null then []
+          else [{value: \$named, trim: false}, {value: .envoy.url, trim: true}] end
+    " "$ej")"
+    if [[ "$requests" != "[]" ]]; then
+        if ! run_envoy_helper "$DOTFILES_DIR/scripts/http-url" <<<"$requests"; then
+            fail "$error: box sessions have no Envoy"
+            return 0
+        fi
+        parsed="$helper_output"
+        # A request batch has one entry for ENVOY_URL and one for envoy.url.
+        if ! jq -es "
+            length == 1 and (.[0] | type == \"array\" and length == 2 and
+                all(.[]; . == null or (type == \"object\" and
+                    (.protocol | type == \"string\") and (.hostname | type == \"string\"))))
+        " <<<"$parsed" >/dev/null 2>&1; then
+            fail "http-url gave no reading of ENVOY_URL and envoy.url: box sessions have no Envoy"
+            return 0
+        fi
+        if [[ -n "${ENVOY_URL:-}" ]] && jq -e ".[0] == null" <<<"$parsed" >/dev/null; then
+            fail "ENVOY_URL must be an http or https URL: box sessions have no Envoy"
+            return 0
+        fi
+    fi
+
+    read_choice ENVOY_INBOUND inbound nats listener "$ej"
+    local -a nats_entries=() named=() file_servers=()
+    local named_count nats_setting="" first_server
+    # Count the named entries first. JSON strings preserve even NULs inside a file entry.
+    mapfile -d "" -t nats_entries < <(jq -j --arg whitespace "$whitespace" "
+        def trim: gsub(\"^[\" + \$whitespace + \"]+|[\" + \$whitespace + \"]+\$\"; \"\");
+        [(env.ENVOY_NATS_URL // \"\") | split(\",\")[] | trim | select(length > 0)] as \$named
+        | (\$named | length | tostring), \"\u0000\",
+          ((\$named[], (.envoy.natsUrls[]? | trim)) | @json, \"\u0000\")
+    " "$ej")
+    named_count="${nats_entries[0]:-0}"
+    named=("${nats_entries[@]:1:named_count}")
+    file_servers=("${nats_entries[@]:1+named_count}")
+    if (( ${#named[@]} )); then
+        nats_setting=ENVOY_NATS_URL
+        first_server="${named[0]}"
+    elif (( ${#file_servers[@]} )); then
+        nats_setting="envoy.natsUrls in $ej"
+        first_server="${file_servers[0]}"
+    fi
+
+    if [[ "$choice" == listener ]]; then
+        if [[ -n "$nats_setting" ]]; then
+            conflict="$choice_source is listener, and $nats_setting names NATS servers: set one of the two"
+        fi
+        if [[ -n "$parsed" ]]; then
+            local -a listener=()
+            mapfile -t listener < <(jq -r ".[0] // .[1] | .protocol, .hostname" <<<"$parsed")
+            protocol="${listener[0]}" host="${listener[1]}"
+        fi
+        # Bun canonicalizes the hostname, including IPv4 shorthand and case.
+        if [[ "$protocol" == http && ! "$host" =~ ^(localhost|127(\.[0-9]{1,3}){3}|\[::1\])$ ]]; then
+            printf -v plain_http "the listener\047s address is plain http to %s, which is not this machine, so the session\047s token would cross the network unencrypted; use an https address" "$host"
+            if [[ -n "$conflict" ]]; then
+                fail "$conflict. And $plain_http: box sessions have no Envoy"
+            else
+                fail "$choice_source is listener, but $plain_http: box sessions have no Envoy"
+            fi
+            return 0
+        fi
+    fi
+    broker_route_gap
+    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" bearer-check "$ej"; then
+        fail "${error#envoy: }: box sessions have no Envoy"
+        return 0
+    fi
+    case "$helper_output" in
+        bearer) bearer_set=true ;;
+        none)
+            if [[ "$gap_throws" == true ]]; then
+                fail "$gap: box sessions have no Envoy"
+                return 0
+            fi
+            ;;
+        *)
+            fail "envoy bearer-check gave no verdict: box sessions have no Envoy"
+            return 0
+            ;;
+    esac
+    case "$choice" in
+        other) fail "$choice_source is neither nats nor listener: box sessions take no inbound messages" ;;
+        listener) check_envoy_listener ;;
+        *)
+            if [[ -z "$nats_setting" ]]; then
+                fail "Envoy has no NATS server (envoy.natsUrls, ENVOY_NATS_URL): box sessions take no inbound messages"
+                return 0
+            fi
+            probe_nats "$first_server" "$nats_setting"
+            check_envoy_nats "$ej"
+            ;;
+    esac
+}
+'
+
 # A probe's name for a person, and the command that shows the same answer on the host.
 probe_label() {
     case "$1" in
@@ -10870,7 +11431,7 @@ probe_label() {
         aws)         echo "aws" ;;
         google)      echo "google-user-token" ;;
         gcloud)      echo "gcloud auth list" ;;
-        gke)         echo "kubectl auth can-i create jobs (builds)" ;;
+        gke)         echo "kubectl auth can-i create jobs (builds, the MultiKueue manager)" ;;
     esac
 }
 probe_command() {
@@ -10880,7 +11441,7 @@ probe_command() {
         aws)         echo "aws sts get-caller-identity" ;;
         google)      echo "google-user-token" ;;
         gcloud)      echo "gcloud auth list" ;;
-        gke)         echo "kubectl --context gke_theorem-agent-infra_us-west1_dispatch -n builds auth can-i create jobs" ;;
+        gke)         echo "kubectl --context gke_theorem-agent-infra_us-central1_theorem-multikueue -n builds auth can-i create jobs" ;;
     esac
 }
 PROBE_NAMES=(secrets dockerhub aws google gcloud gke)
@@ -10917,7 +11478,7 @@ while read -r m p; do
             mounted "$HOME/$p" && ! writable "$HOME/$p" && ok "ro $p" || fail "ro $p: not a read-only mount (mounts entry newer than this box: relaunch to pick it up)";;
     esac
 done < <(cat "$DOTFILES_DIR/agentbox/mounts"; [ -r "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts" ] && cat "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts")
-r="$(python3 -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"DBUS_SESSION_BUS_ADDRESS\"].split(\"=\",1)[1]); s.sendall(b\"\\0AUTH EXTERNAL 31303030\\r\\n\"); print(s.recv(64).split()[0].decode())" 2>&1)"; [ "$r" = OK ] && ok "session bus (keyring) reachable through the relay" || fail "session bus: $r"
+r="$(python3 -I -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"DBUS_SESSION_BUS_ADDRESS\"].split(\"=\",1)[1]); s.sendall(b\"\\0AUTH EXTERNAL 31303030\\r\\n\"); print(s.recv(64).split()[0].decode())" 2>&1)"; [ "$r" = OK ] && ok "session bus (keyring) reachable through the relay" || fail "session bus: $r"
 # SSH state is shared with the host, without a key-name allow-list.
 [ -d "$HOME/.ssh" ] && ok ".ssh is shared host state" || fail ".ssh is missing"
 jq -e "type == \"object\"" "$HOME/.docker/config.json" >/dev/null 2>&1 && ok "Docker config loaded without filtering host logins" || fail "Docker config is missing or invalid"
@@ -10980,7 +11541,8 @@ probe_run secrets dockerhub aws google gcloud gke
 # Envoy and Dispatch as a box session reads them: the envoy.json `envoy config-path` names (for a
 # session without a profile of its own, the neutral file of the host, agentbox/mounts), the switch
 # of each section, the listener through `envoy` itself (the URL in the file or the default, through
-# the entrypoint relay, with the bearer in the file), the NATS by name, the seed command.
+# the entrypoint relay, with the bearer in the file), the NATS by name, and the NATS credential
+# as the plugin reads it.
 if ! ej="$("$DOTFILES_DIR/scripts/envoy" config-path 2>&1)"; then
     fail "$ej: box sessions have no Dispatch or Envoy"
 elif [ ! -r "$ej" ]; then
@@ -10994,14 +11556,7 @@ else
     case "$(jq -r ".envoy.enabled" "$ej" 2>/dev/null)" in
         true)
             out="$(ENVOY_MAX_TIME=3 "$DOTFILES_DIR/scripts/envoy" ps --json 2>&1)" && ok "envoy api answers ($(jq length <<<"$out") sessions)" || fail "envoy api: $(head -1 <<<"$out")"
-            nu="$(jq -r ".envoy.natsUrls[0] // empty" "$ej" 2>/dev/null)"; hp="${nu#*://}"; hp="${hp##*@}"; hp="${hp%%/*}"; case "$hp" in *:*) ;; *) hp="$hp:4222";; esac
-            timeout 5 python3 -c "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close()" "${hp%:*}" "${hp##*:}" 2>/dev/null && ok "envoy nats reachable ($hp)" || fail "envoy nats ${nu:-unset in $ej} unreachable"
-            s="$(jq -r ".envoy.natsSeed // empty" "$ej" 2>/dev/null)"
-            case "$s" in
-                "") echo "note box: $ej names no natsSeed (envoy connects without a credential)";;
-                "!"*) n="$(timeout 10 sh -c "${s#!}" 2>/dev/null | tr -d "[:space:]" | wc -c)"; [ "$n" -gt 0 ] && ok "natsSeed command prints a seed" || fail "natsSeed command ${s#!} printed nothing";;
-                *) ok "natsSeed set in $ej";;
-            esac
+            check_envoy_inbound "$ej"
             ;;
         false) echo "note box: $ej turns Envoy off";;
         *) echo "note box: $ej has no envoy section with enabled true: box sessions have no Envoy";;
@@ -11136,7 +11691,7 @@ cmd_doctor() {
             # The host's durable figures of this moment, not of the launch above.
             local durable_env=()
             [[ -z "$DURABLE_DIR" ]] || durable_env=(-e "AGENTBOX_DURABLE_FS=$(durable_fs)")
-            box_out="$(docker exec --user ubuntu -w "$ws" ${durable_env[@]+"${durable_env[@]}"} "$box" bash -c "$PROBE_FUNCS$DURABLE_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
+            box_out="$(docker exec --user ubuntu -w "$ws" ${durable_env[@]+"${durable_env[@]}"} "$box" bash -c "$PROBE_FUNCS$DURABLE_CHECK$ENVOY_NATS_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
         else
             fail "host: doctor box did not reach sleep-running state"
         fi
@@ -11164,7 +11719,7 @@ cmd_doctor() {
 cmd_doctor_here() {
     [[ -n "${AGENTBOX_BOX:-}" ]] || die "doctor --here runs INSIDE a box; on the host run 'agentbox doctor'"
     local out fails name line
-    out="$(bash -c "$PROBE_FUNCS$DURABLE_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
+    out="$(bash -c "$PROBE_FUNCS$DURABLE_CHECK$ENVOY_NATS_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
     grep -vE '^@' <<<"$out"
     # Inside a box there is no host answer to compare with, so a credential the machine itself
     # may not hold is reported and never counted: `agentbox doctor` on the host is what tells a

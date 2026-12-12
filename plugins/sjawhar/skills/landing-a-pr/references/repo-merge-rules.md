@@ -33,13 +33,13 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 - Legion merges the work it produces.
 - GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
-- A PR a dev-box session has open gets a full review at its head from a subagent its author dispatches. The approval comes from Legion's own reviewer: ask the INFRA Legion controller (the Envoy role `legion-infra-controller`) which running Legion reviewer reads the repository, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
+- A PR a dev-box session has open gets a full review at its head from a subagent its author dispatches. The approval comes from Legion's own reviewer: ask the PR's issue's Legion reviewer or a running Legion reviewer on cybermonklabs/legion, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
 - Nothing on a dev box posts as the Legion review App.
 
 ## theorem-labs/*
 
 - Their own required checks and reviews; approvals as in "Approvals".
-- On `theorem-labs/agent-infra` the CI reviewer App (`theorem-labs-ci-review`) reviews each head, and its approval meets the merge rule: push, fix what it finds, and request no review App for your own reviewer. A cross-family review of your own is optional and posts as a comment.
+- On `theorem-labs/agent-infra` the CI reviewer App is suspended and its workflows are deleted (the repository's `CONTRIBUTING.md`). The approval comes from a Legion reviewer: ask the INFRA Legion controller (the Envoy role `legion-infra-controller`) to route one, and send it each new head. A path `.github/CODEOWNERS` assigns also needs a code owner's review, which main's ruleset requires.
 
 ## A repository another person maintains
 

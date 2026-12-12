@@ -598,9 +598,9 @@ class AJobWhoseMemoryIsUnboundedIsNotToldToBuyMore(unittest.TestCase):
             return self.series_text([2 + i for i in range(13)])
 
         with patch.object(WATCH, "read_object", side_effect=[job, result]), \
-                patch.object(WATCH, "read_pod", return_value=None), \
+                patch.object(WATCH, "read_pod", return_value=(None, {})), \
                 patch.object(WATCH, "run_text", side_effect=commands):
-            found, _ = WATCH.collect("farm/test-run", "test-context")
+            found, _ = WATCH.collect("farm/test-run", ["test-context"])
         self.assertEqual([Path(args[0]).name for args in calls], ["pod-memory-series", "gcloud"])
         self.assertIsNone(found["script_error"])
         self.assertNotIn("--memory", WATCH.message(found))
@@ -958,15 +958,15 @@ class APodNamedDirectly(unittest.TestCase):
         import contextlib
         import io
         out = io.StringIO()
-        with patch.object(WATCH, "read_pod", return_value=found_pod), \
+        with patch.object(WATCH, "read_pod", return_value=(found_pod, {})), \
                 patch.object(WATCH, "run_text", return_value=""), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(WATCH.main(argv), 0)
         return out.getvalue()
 
-    def test_a_pod_the_cluster_does_not_have_says_so_and_does_not_claim_it_is_running(self) -> None:
+    def test_a_pod_no_worker_has_says_so_and_does_not_claim_it_is_running(self) -> None:
         text = self.main(["--pod", "builds-bet/gone"], None)
-        self.assertIn("not in the cluster", text)
+        self.assertIn("which no worker holds (dispatch or theorem-us-central1 read)", text)
         self.assertNotIn("still running", text)
 
     def test_a_pod_with_no_kill_says_there_is_nothing_to_explain(self) -> None:
@@ -979,14 +979,233 @@ class APodNamedDirectly(unittest.TestCase):
         self.assertNotIn("None", text)
 
     def test_the_namespace_defaults_to_the_farms_own(self) -> None:
-        with patch.object(WATCH, "read_pod", return_value=None) as read_pod:
-            WATCH.collect_pod("just-a-pod", "test-context")
+        with patch.object(WATCH, "read_pod", return_value=(None, {})) as read_pod:
+            WATCH.collect_pod("just-a-pod", ["test-context"])
         self.assertEqual(read_pod.call_args.args[:2], ("builds-ossv", "just-a-pod"))
 
     def test_a_run_id_and_a_pod_together_are_refused(self) -> None:
         for argv in (["farm/run", "--pod", "ns/pod"], []):
             with self.assertRaises(SystemExit):
                 WATCH.main(argv)
+
+
+class APodIsReadOnTheWorkerThatRunsIt(unittest.TestCase):
+    """The MultiKueue manager theorem-multikueue runs no pod: it sends a builds-ossv Job to dispatch or to
+    theorem-us-central1. The watch has the pod's name and not the Job's, so it reads
+    the pod by that name on each build worker in turn and keeps the first that has it."""
+
+    DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
+    CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"
+
+    def run_main(self, argv: list[str], holder: str | None) -> tuple[list[str], dict]:
+        """main() with the pod in builds-ossv on holder alone, and kubectl answering NotFound on each other worker;
+        the contexts kubectl was asked, and the JSON."""
+        import contextlib
+        import io
+        import subprocess
+        asked: list[str] = []
+
+        def run(args, **kwargs):
+            if args[0] != "kubectl":
+                return subprocess.CompletedProcess(args, 1, "", "")
+            asked.append(args[2])
+            if args[2] == holder and args[3:] == ["-n", "builds-ossv", "get", "pod", "p", "-o", "json"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps(pod(name="p")), "")
+            return subprocess.CompletedProcess(args, 1, "", 'Error from server (NotFound): pods "p" not found\n')
+
+        out = io.StringIO()
+        with patch.object(WATCH.subprocess, "run", side_effect=run), contextlib.redirect_stdout(out):
+            self.assertEqual(WATCH.main([*argv, "--pod", "builds-ossv/p", "--json"]), 0)
+        return asked, json.loads(out.getvalue())
+
+    def test_with_no_context_a_pod_on_theorem_us_central1_is_found_after_dispatch(self) -> None:
+        asked, got = self.run_main([], self.CENTRAL)
+        self.assertEqual(asked, [self.DISPATCH, self.CENTRAL])
+        self.assertTrue(got["evidence"]["pod_found"])
+        self.assertEqual(got["evidence"]["reason"], "OOMKilled")
+
+    def test_a_pod_on_dispatch_needs_no_second_read(self) -> None:
+        asked, got = self.run_main([], self.DISPATCH)
+        self.assertEqual(asked, [self.DISPATCH])
+        self.assertTrue(got["evidence"]["pod_found"])
+
+    def test_a_pod_on_no_worker_names_each_worker_it_read(self) -> None:
+        asked, got = self.run_main([], None)
+        self.assertEqual(asked, [self.DISPATCH, self.CENTRAL])
+        self.assertFalse(got["evidence"]["pod_found"])
+        self.assertIn("which no worker holds (dispatch or theorem-us-central1 read)", got["message"])
+
+    def test_a_context_given_is_the_only_one_read(self) -> None:
+        asked, got = self.run_main(["--context", self.CENTRAL], self.CENTRAL)
+        self.assertEqual(asked, [self.CENTRAL])
+        self.assertTrue(got["evidence"]["pod_found"])
+
+
+class APodNoWorkerHoldsIsSaidToBeGone(unittest.TestCase):
+    """A pod that no worker holds is the usual state of a pod whose Job ended, not a wrong name: Kueue deletes the
+    Job's copy on the worker, and its pods, seconds after the Job ends. So each message that says the pod was not
+    read says that, and names where the evidence remains: the farm's record (result.json) and Cloud Logging."""
+
+    GONE = "Kueue deletes the Job's copy on the worker, and its pods, seconds after the Job ends"
+
+    def assert_says_gone(self, text: str) -> None:
+        self.assertIn(self.GONE, text)
+        self.assertIn("the farm's record (result.json)", text)
+        self.assertIn("Cloud Logging", text)
+
+    def test_a_pod_named_directly_and_its_missing_entry(self) -> None:
+        with patch.object(WATCH, "read_pod", return_value=(None, {})):
+            found, missing = WATCH.collect_pod("builds-ossv/gone", list(WATCH.BUILD_WORKERS))
+        self.assertFalse(found["pod_found"])
+        [entry] = missing
+        self.assertTrue(entry.startswith("the pod builds-ossv/gone, which no worker holds"
+                                         " (dispatch or theorem-us-central1 read)"), entry)
+        self.assert_says_gone(entry)
+
+    def test_the_failed_pod_of_a_farm_run_and_its_missing_entry(self) -> None:
+        with patch.object(WATCH, "read_object", side_effect=[job_record(), result_record(2025984000, 21106288640)]), \
+                patch.object(WATCH, "read_pod", return_value=(None, {})):
+            _, missing = WATCH.collect("farm/20261104t210028z-2d717d", list(WATCH.BUILD_WORKERS))
+        [entry] = [m for m in missing if m.startswith("the pod ")]
+        self.assertTrue(entry.startswith("the pod ossv-farm-20261104t210028z-2d717d-kx45t-qw6vn, which no worker"
+                                         " holds"), entry)
+        self.assert_says_gone(entry)
+
+    def test_the_pod_not_found_notice(self) -> None:
+        import contextlib
+        import io
+        out = io.StringIO()
+        with patch.object(WATCH, "read_pod", return_value=(None, {})), \
+                patch.object(WATCH, "run_text", return_value=""), contextlib.redirect_stdout(out):
+            self.assertEqual(WATCH.main(["--pod", "builds-ossv/gone"]), 0)
+        headline = out.getvalue().splitlines()[0]
+        self.assertTrue(headline.startswith("The pod builds-ossv/gone, which no worker holds"
+                                            " (dispatch or theorem-us-central1 read)"), headline)
+        self.assert_says_gone(headline)
+
+
+class AWorkerThatCannotBeReadIsNotCalledEmpty(unittest.TestCase):
+    """A worker whose read fails is not a worker that holds no pod. kubectl answers NotFound when the worker holds no
+    pod of that name. Any other failure leaves the worker unread: a refused token, a context that the box's
+    ~/.kube/config lacks because gcloud-sdk.sh has not run again since it learned the worker, a timeout. Then the
+    watch may not say that no worker holds the pod, or that Kueue deleted it, which sends the owner to Cloud Logging
+    for a pod that may still run. It names the worker it could not read and kubectl's error, as job_where does for a
+    refused read (running-heavy-jobs, references/job-where.md: "A refused read prints the refusal: a grant is
+    missing, not the Job")."""
+
+    DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
+    CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"
+    ERRORS = ("error: You must be logged in to the server (Unauthorized)",
+              f"error: context was not found for specified context: {CENTRAL}")
+
+    def run_main(self, central_error: str) -> dict:
+        """main() on builds-ossv/p, with kubectl answering NotFound on dispatch and central_error on
+        theorem-us-central1, at the boundary where the watch runs kubectl."""
+        import contextlib
+        import io
+        import subprocess
+
+        def run(args, **kwargs):
+            if list(args[:1]) == ["kubectl"] and self.DISPATCH in args:
+                return subprocess.CompletedProcess(args, 1, "", 'Error from server (NotFound): pods "p" not found\n')
+            if list(args[:1]) == ["kubectl"] and self.CENTRAL in args:
+                return subprocess.CompletedProcess(args, 1, "", central_error + "\n")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        out = io.StringIO()
+        with patch.object(WATCH.subprocess, "run", side_effect=run), contextlib.redirect_stdout(out):
+            WATCH.main(["--pod", "builds-ossv/p", "--json"])
+        return json.loads(out.getvalue())
+
+    def test_an_unreadable_worker_is_named_and_the_pod_is_not_called_gone(self) -> None:
+        for error in self.ERRORS:
+            with self.subTest(error=error):
+                got = self.run_main(error)
+                text = json.dumps(got)
+                self.assertFalse(got["evidence"]["pod_found"])
+                self.assertNotIn("no worker holds", text)
+                self.assertNotIn("Kueue deletes the Job's copy", text)
+                self.assertIn("theorem-us-central1", got["message"])
+                self.assertIn(error, text)
+
+
+class AFarmRunsUnreadWorkerIsNamedInItsMissingEntry(unittest.TestCase):
+    """A farm run's failed pod is read on each build worker as --pod reads it. When kubectl answers NotFound on
+    dispatch and refuses the token on theorem-us-central1, the run's missing entry names theorem-us-central1 and
+    kubectl's error, and does not say that no worker holds the pod: the pod may still run there."""
+
+    DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
+    CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"
+    UNAUTHORIZED = "error: You must be logged in to the server (Unauthorized)"
+    POD = "ossv-farm-20261104t210028z-2d717d-kx45t-qw6vn"
+
+    def test_the_failed_pods_unread_worker_is_named_with_kubectls_error(self) -> None:
+        import subprocess
+        not_found = f'Error from server (NotFound): pods "{self.POD}" not found\n'
+
+        def run(args, **kwargs):
+            if list(args[:1]) == ["kubectl"] and self.DISPATCH in args:
+                return subprocess.CompletedProcess(args, 1, "", not_found)
+            if list(args[:1]) == ["kubectl"] and self.CENTRAL in args:
+                return subprocess.CompletedProcess(args, 1, "", self.UNAUTHORIZED + "\n")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        with patch.object(WATCH, "read_object", side_effect=[job_record(), result_record(2025984000, 21106288640)]), \
+                patch.object(WATCH.subprocess, "run", side_effect=run):
+            found, missing = WATCH.collect("farm/20261104t210028z-2d717d", list(WATCH.BUILD_WORKERS))
+        [entry] = [m for m in missing if m.startswith("the pod ")]
+        self.assertTrue(entry.startswith(f"the pod {self.POD}, which is not on dispatch (NotFound)"), entry)
+        self.assertIn(f"theorem-us-central1 ({self.UNAUTHORIZED})", entry)
+        self.assertIn("may still run on theorem-us-central1", entry)
+        self.assertNotIn("no worker holds", entry)
+        self.assertNotIn("Kueue deletes the Job's copy", entry)
+        self.assertEqual(found["workers_unread"], {"theorem-us-central1": self.UNAUTHORIZED})
+
+
+class APodsMessageSaysWhyThePodWasNotReadOnce(unittest.TestCase):
+    """For --pod, the text that says why no worker gave the pod (pod_not_read) is the message's headline. The message
+    gives that text one time: "Could not be read:" does not give it again in other words."""
+
+    DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
+    CENTRAL = "gke_theorem-agent-infra_us-central1_theorem-us-central1"
+    NOT_FOUND = 'Error from server (NotFound): pods "p" not found'
+    UNAUTHORIZED = "error: You must be logged in to the server (Unauthorized)"
+
+    def message(self, central_error: str) -> str:
+        """What main() prints for builds-ossv/p, with kubectl answering NotFound on dispatch and central_error on
+        theorem-us-central1."""
+        import contextlib
+        import io
+        import subprocess
+
+        def run(args, **kwargs):
+            if list(args[:1]) == ["kubectl"] and self.DISPATCH in args:
+                return subprocess.CompletedProcess(args, 1, "", self.NOT_FOUND + "\n")
+            if list(args[:1]) == ["kubectl"] and self.CENTRAL in args:
+                return subprocess.CompletedProcess(args, 1, "", central_error + "\n")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        out = io.StringIO()
+        with patch.object(WATCH.subprocess, "run", side_effect=run), contextlib.redirect_stdout(out):
+            self.assertEqual(WATCH.main(["--pod", "builds-ossv/p"]), 0)
+        return out.getvalue()
+
+    def assert_each_once(self, text: str, facts: list[str]) -> None:
+        self.assertNotIn("Could not be read", text)
+        for fact in facts:
+            with self.subTest(fact=fact):
+                self.assertEqual(text.count(fact), 1, text)
+
+    def test_a_pod_that_an_unread_worker_may_run(self) -> None:
+        self.assert_each_once(self.message(self.UNAUTHORIZED), [
+            "dispatch (NotFound)", f"theorem-us-central1 ({self.UNAUTHORIZED})",
+            "may still run on theorem-us-central1", "make kubectl read theorem-us-central1",
+            "installers/gcloud-sdk.sh"])
+
+    def test_a_pod_that_no_worker_holds(self) -> None:
+        self.assert_each_once(self.message(self.NOT_FOUND), [
+            "which no worker holds (dispatch or theorem-us-central1 read)", "Kueue deletes the Job's copy",
+            "result.json", "Cloud Logging", "the kernel's own line in the node's journal"])
 
 
 if __name__ == "__main__":

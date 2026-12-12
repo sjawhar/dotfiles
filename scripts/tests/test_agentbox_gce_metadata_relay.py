@@ -34,7 +34,7 @@ from pathlib import Path
 
 from gce_metadata_stub import PROJECT, SCOPES, STUB_BEARER, MetadataStub
 from gce_metadata_stub import id_token as metadata_id_token
-from iam_credentials_stub import IamCredentialsStub
+from iam_credentials_stub import IamCredentialsStub, id_token as iam_id_token
 
 DOTFILES = Path(__file__).resolve().parents[2]
 RELAY = DOTFILES / "scripts" / "agentbox-gce-metadata-relay"
@@ -224,6 +224,17 @@ class TheRelayServesTheTarget(RelayCase):
         self.assertTrue(before + 3600 <= expiry(claims) <= after + 3600, claims)
         status, _, _ = self.relay.get(ACCOUNTS + "default/identity")
         self.assertEqual(status, 400)
+
+    def test_box_route_case_5_metadata_identity_uses_the_target(self) -> None:
+        audience = "agent-secrets-vm"
+        status, _, body = self.relay.get(ACCOUNTS + f"default/identity?audience={audience}&format=full")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.iam.calls, [
+            ("generateIdToken", TARGET, f"Bearer {STUB_BEARER}", {"audience": audience, "includeEmail": True}),
+        ])
+        claims = payload(body)
+        self.assertEqual((claims["aud"], claims["email"]), (audience, TARGET))
+        self.assertEqual(body, iam_id_token(TARGET, audience, expiry(claims)))
 
     def test_a_token_inside_its_lifetime_is_not_minted_again(self) -> None:
         first = json.loads(self.relay.get(ACCOUNTS + "default/token")[2])
@@ -501,6 +512,13 @@ class TheSwitchIsOffWithoutTheAccountFile(RelayCase):
         self.assertEqual(self.relay.get(ACCOUNTS + "default/email")[::2], (200, REAL))
         self.assertEqual(json.loads(self.relay.get(ACCOUNTS + "default/token")[2])["access_token"], STUB_BEARER)
         self.assertEqual(self.relay.get(f"{ACCOUNTS}{REAL}/email")[::2], (200, REAL))
+        self.assertEqual(self.iam.calls, [])
+
+    def test_box_route_case_4_metadata_identity_passes_through(self) -> None:
+        path = ACCOUNTS + "default/identity?audience=agent-secrets-vm&format=full"
+        status, _, body = self.relay.get(path)
+        self.assertEqual((status, body), (200, metadata_id_token("agent-secrets-vm")))
+        self.assertIn(path, self.metadata.requests)
         self.assertEqual(self.iam.calls, [])
 
     def test_writing_the_file_switches_a_running_relay_and_the_old_account_switches_it_back(self) -> None:

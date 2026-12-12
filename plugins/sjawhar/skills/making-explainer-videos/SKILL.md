@@ -44,9 +44,8 @@ Leave out what the viewer already knows: their priorities and targets, which str
 4. Build the video under the product-demos skill's "Production rules".
 5. Review the finished MP4 as the product-demos skill's "Review before it ships" section says, with every check it lists. Its vision reviewer also flags every frame that holds still for more than 3 seconds, and every empty frame (one that shows only a background, with no text, chart, diagram or recording). Fix every CUT.
 6. Deliver:
-   - Upload the video to the stream's Dispatch issue as an artifact named `explainer-<subject>.mp4` (`<subject>` in lowercase letters, digits and dashes), and its script as `explainer-<subject>-script.md` with front matter `title: <the title the viewer sees>`. The streams dashboard (`chief-dashboard/`) plays the latest version of every such artifact on a stream issue under that title.
+   - Upload the video to the stream's Dispatch issue as an artifact named `explainer-<subject>.mp4` (`<subject>` in lowercase letters, digits and dashes), and its script as `explainer-<subject>-script.md` with front matter `title: <the title the viewer sees>`.
    - One video per subject: a correction is a new version of the same artifact, not a second name.
-   - Before you report it, play it on the dashboard's front page, from the video dropdown beside its stream.
    - Keep `<subject>.src/` in your own directory, beside your copy of the Revideo project: script, narration audio, clips, and the exact rebuild command.
 
 Run at most 3 rounds of any check here (red team, teach-back, video review), because agent checking agent does not converge on its own. Each round re-reads only what changed and may not raise a finding an earlier round raised. After the third, ship it and write what is still weak in the video's `.src/README.md`.

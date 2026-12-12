@@ -40,6 +40,16 @@ describe("relaunchArgv", () => {
 			argv: ["omp", "--ext-flag", "value"],
 			expected: ["omp", "--ext-flag", "value", "--resume", resumed],
 		},
+		{
+			name: "drops a launch's session id, which omp refuses beside --resume",
+			argv: ["omp", "--session-id", "01a1e000-0000-7000-8000-000000000002", "--model", "x"],
+			expected: ["omp", "--model", "x", "--resume", resumed],
+		},
+		{
+			name: "drops an inline session id",
+			argv: ["omp", "--session-id=01a1e000-0000-7000-8000-000000000002", "--model", "x"],
+			expected: ["omp", "--model", "x", "--resume", resumed],
+		},
 	])("$name", ({ argv, expected }) => {
 		expect(relaunchArgv(argv, resumed)).toEqual(expected);
 	});

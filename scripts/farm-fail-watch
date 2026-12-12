@@ -23,9 +23,11 @@ memory raise.
 
 Evidence, in the order it is preferred (each part is optional; the message says what was
 missing):
-  the pod            `kubectl -n <ns> get pod <pod> -o json`: the job container's
-                     terminated reason and exit code, and the container's own memory limit
-                     and ephemeral-storage request. A killed pod is often already gone.
+  the pod            `kubectl --context <worker> -n <ns> get pod <pod> -o json`, on each build
+                     worker in turn (BUILD_WORKERS): the job container's terminated reason and
+                     exit code, and the container's own memory limit and ephemeral-storage
+                     request. A killed pod is often already gone. A worker that kubectl cannot
+                     read is named with kubectl's error, not taken as a worker without the pod.
   result.json        the farm's own record, gs://<bucket>/out/ossv/<run>/result.json:
                      memory_peak_bytes, disk_peak_bytes, oom_kill, the failed pods.
   usage.json         the sampler's last sample, beside it, when result.json has no peaks.
@@ -47,6 +49,7 @@ does not fix it; where it reports a disk kill of a job whose size came from the 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import glob
 import json
@@ -86,6 +89,14 @@ ALONE_CORES = 1.5
 # The N6 farm's runs bucket, where a run's job.json and result.json live when this machine
 # has no job-buckets record of the run (devbox/sami-devbox-check, N6_BUCKETS).
 RUNS_BUCKET = "gs://theorem-ossv-runs"
+# The build workers of the Kueue MultiKueue manager theorem-multikueue, in the order the manager
+# lists them (agent-infra cluster-grants/manager.go, managerWorkerNames): the manager sends a
+# builds-ossv Job to dispatch or to theorem-us-central1, and runs no pod itself.
+# read_pod says why it reads each of them.
+BUILD_WORKERS = (
+    "gke_theorem-agent-infra_us-west1_dispatch",
+    "gke_theorem-agent-infra_us-central1_theorem-us-central1",
+)
 
 # Monitoring samples every 60 s, occasionally 120 s. Allow 5 s of timestamp jitter,
 # 0.10 GiB of drawdown from the running high, and pauses shorter than five minutes.
@@ -833,15 +844,92 @@ def read_object(bucket: str, path: str) -> dict | None:
         return None
 
 
-def read_pod(namespace: str, pod: str, context: str) -> dict | None:
-    text = run_text(["kubectl", "--context", context, "-n", namespace, "get", "pod", pod, "-o", "json"])
-    try:
-        return json.loads(text) if text else None
-    except json.JSONDecodeError:
-        return None
+def cluster_name(context: str) -> str:
+    """The cluster that a kubectl context names: the last field of gke_<project>_<location>_<cluster>."""
+    return context.rsplit("_", 1)[-1]
 
 
-def collect_pod(ref: str, context: str) -> tuple[dict, list[str]]:
+def cluster_names(contexts: Sequence[str]) -> str:
+    """The clusters that kubectl contexts name, for a message."""
+    return " or ".join(cluster_name(context) for context in contexts)
+
+
+def pod_not_read(pod: str, contexts: Sequence[str], unread: Mapping[str, str]) -> str:
+    """What a message says of a pod that read_pod found on no worker of contexts (unread: cluster
+    -> kubectl's error, from read_pod). Both collectors put this text in missing, and the message
+    of --pod gives it as its headline.
+
+    With no unread worker, no worker holds the pod. That is not a wrong name: it is the usual
+    state of a pod whose Job ended. So the text says why the pod is gone and where its evidence
+    remains.
+
+    With an unread worker, the pod may still run there. So the text does not say that no worker
+    holds the pod or that Kueue deleted it. It names each worker that answered NotFound, each
+    unread worker with kubectl's error, and how to make the read work.
+    """
+    if not unread:
+        return (f"the pod {pod}, which no worker holds ({cluster_names(contexts)} read): Kueue deletes"
+                " the Job's copy on the worker, and its pods, seconds after the Job ends. The evidence"
+                " remains in the farm's record (result.json), which OSS Verify runs write, and in"
+                " Cloud Logging")
+    answered = [context for context in contexts if cluster_name(context) not in unread]
+    absent = f"which is not on {cluster_names(answered)} (NotFound) but " if answered else ""
+    errors = " and ".join(f"{cluster} ({error})" for cluster, error in unread.items())
+    return (f"the pod {pod}, {absent}which kubectl could not read on {errors}: the pod may still run"
+            f" on {' or '.join(unread)}. To read it, make kubectl read {' and '.join(unread)} and run"
+            " farm-fail-watch again: on a box, installers/gcloud-sdk.sh writes the kubectl context of"
+            " each worker")
+
+
+def read_pod(namespace: str, pod: str, contexts: Sequence[str]) -> tuple[dict | None, dict[str, str]]:
+    """The pod, from the first of contexts that holds it, else None, and each worker that kubectl
+    could not read before it found the pod (cluster -> error).
+
+    A farm Job is created on the MultiKueue manager, which runs no pod: the pod runs on the one
+    worker that the Job's Workload names. This tool has the pod's name (result.json's
+    failed_pods, or --pod) and not the manager Job's uid, which finds the Workload. A lane that
+    deletes a killed Job also deletes its Workload. So the pod is read by its name on each
+    worker in turn: one name is one pod, of one Job, on one worker. Kueue deletes the worker's
+    copy of a Job, and its pods, seconds after the Job ends, so a pod of an ended Job is on no
+    worker (pod_not_read).
+
+    A worker holds no pod of that name only when kubectl says so: kubectl exits non-zero and the
+    last line of its stderr holds `(NotFound)`. Any other failure does not tell if the worker
+    holds the pod: a refused token, a context that ~/.kube/config does not have, a timeout, a
+    kubectl that does not start, or an exit 0 whose output is not JSON. That worker is unread,
+    and the pod may still run on it. Its error is kubectl's last stderr line, or a short
+    sentence for a timeout or a failed start. A None with an unread worker is not a gone pod
+    (pod_not_read).
+    """
+    unread: dict[str, str] = {}
+    for context in contexts:
+        args = ["kubectl", "--context", context, "-n", namespace, "get", "pod", pod, "-o", "json"]
+        try:
+            done = subprocess.run(args, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            error = "kubectl did not answer in 90 s"
+        except (OSError, subprocess.SubprocessError) as failure:
+            error = f"kubectl did not start: {failure}"
+        else:
+            if done.returncode != 0:
+                lines = (done.stderr or "").strip().splitlines()
+                last = lines[-1].strip() if lines else ""
+                if "(NotFound)" in last:
+                    continue
+                error = last or f"kubectl exited {done.returncode} and wrote no error"
+            else:
+                try:
+                    found = json.loads(done.stdout)
+                except (TypeError, json.JSONDecodeError):
+                    found = None
+                if isinstance(found, dict):
+                    return found, unread
+                error = "kubectl exited 0, but its output is not a pod in JSON"
+        unread[cluster_name(context)] = error
+    return None, unread
+
+
+def collect_pod(ref: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
     """The evidence for a pod named directly: "<namespace>/<pod>", or "<pod>" in builds-ossv.
 
     A lane outside OSS Verify has a pod name and no run id. The failure notice tells the owner
@@ -860,10 +948,12 @@ def collect_pod(ref: str, context: str) -> tuple[dict, list[str]]:
     namespace, _, name = ref.rpartition("/")
     namespace = namespace or "builds-ossv"
     missing: list[str] = []
-    pod = read_pod(namespace, name, context)
+    pod, unread = read_pod(namespace, name, contexts)
     if pod is None:
-        missing.append(f"the pod {namespace}/{name} (not in the cluster)")
+        missing.append(pod_not_read(f"{namespace}/{name}", contexts, unread))
     found = evidence(None, None, pod)
+    if unread:
+        found["workers_unread"] = unread
     found.setdefault("namespace", namespace)
     found["pod_found"] = pod is not None
     if not found.get("pod"):
@@ -874,7 +964,7 @@ def collect_pod(ref: str, context: str) -> tuple[dict, list[str]]:
     return found, missing
 
 
-def collect(run_id: str, context: str) -> tuple[dict, list[str]]:
+def collect(run_id: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
     """The evidence for a job id ("farm/<run>" or "<run>"), and what could not be read."""
     run = run_id.split("/", 1)[1] if "/" in run_id else run_id
     missing: list[str] = []
@@ -892,15 +982,18 @@ def collect(run_id: str, context: str) -> tuple[dict, list[str]]:
     else:
         missing.append("the run's bucket (no job-buckets record, no OSSV_RUNS_BUCKET)")
     pod = None
+    unread: dict[str, str] = {}
     names = [pod.get("name") for pod in ((result or {}).get("failed_pods") or []) if pod.get("name")]
     namespace = (job or {}).get("namespace") or "builds-ossv"
     if names:
-        pod = read_pod(namespace, names[-1], context)
+        pod, unread = read_pod(namespace, names[-1], contexts)
         if pod is None:
-            missing.append(f"the pod {names[-1]} (gone from the cluster)")
+            missing.append(pod_not_read(names[-1], contexts, unread))
     else:
         missing.append("the pod (no failed pod recorded)")
     found = evidence(job, result, pod)
+    if unread:
+        found["workers_unread"] = unread
     if not found.get("pod") and names:
         found["pod"] = names[-1]
     if verdict(found)["resource"] in ("memory", "both"):
@@ -937,8 +1030,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Say what killed a farm job, and what its lane should do about it.")
     parser.add_argument("job", nargs="?", help="the job id, farm/<run> or <run>")
-    parser.add_argument("--context", default="gke_theorem-agent-infra_us-west1_dispatch",
-                        help="the kubectl context the farm's namespace is in")
+    parser.add_argument("--context", action="append", dest="contexts",
+                        help="a kubectl context to read the pod in; repeatable, read in turn"
+                             " (default: each build worker of the MultiKueue manager, dispatch"
+                             " then theorem-us-central1)")
     parser.add_argument("--send", action="store_true",
                         help="send the message to the job's owning session over Envoy"
                              " (without it, the message is printed and nobody is told)")
@@ -954,15 +1049,20 @@ def main(argv: list[str] | None = None) -> int:
     if bool(options.job) == bool(options.pod):
         parser.error("give exactly one of the job id or --pod NAMESPACE/POD")
 
-    found, missing = (collect_pod(options.pod, options.context) if options.pod
-                      else collect(options.job, options.context))
+    contexts = options.contexts or list(BUILD_WORKERS)
+    found, missing = (collect_pod(options.pod, contexts) if options.pod
+                      else collect(options.job, contexts))
     call = verdict(found)
+    unsaid = missing
     if options.pod and not found.get("pod_found"):
-        text = (f"{options.pod}: not in the cluster, so there is nothing to read. A pod that"
-                " has been deleted keeps its kill only in the farm's record, which exists for"
-                " OSS Verify runs; for another namespace the evidence is gone with the pod."
-                "\nCatch the next one while it is still there, or keep the kill yourself: the"
-                " kernel's own line in the node's journal survives the pod.")
+        # collect_pod's one entry in missing is pod_not_read's text. It is the headline here, so
+        # "Could not be read:" does not give it again.
+        [headline] = missing
+        unsaid = []
+        text = f"{headline[0].upper()}{headline[1:]}."
+        if not found.get("workers_unread"):
+            text += ("\nCatch the next one while it is still there, or keep the kill yourself: the"
+                     " kernel's own line in the node's journal survives the pod.")
     elif options.pod and not found.get("reason") and found.get("exit_code") is None:
         # A pod still running, or one that ended without being killed, has no kill to explain.
         # message() would render its killed-job sentence with None in every slot, which reads
@@ -973,11 +1073,11 @@ def main(argv: list[str] | None = None) -> int:
                    else f", and it finished at {found['finished_at']}.")
                 + "\nIf you expected a kill here, the pod you want is a previous one: a"
                 " restarted container's kill lives in its last state, and a deleted pod's"
-                " lives only in the farm's record.")
+                " lives in the farm's record and in Cloud Logging.")
     else:
         text = message(found, call)
-    if missing:
-        text += "\nCould not be read: " + "; ".join(missing) + "."
+    if unsaid:
+        text += "\nCould not be read: " + "; ".join(unsaid) + "."
     if options.json:
         print(json.dumps({"evidence": found, "verdict": call, "missing": missing,
                           "message": text}, indent=1, sort_keys=True))

@@ -91,7 +91,7 @@ if [[ -n "${CLOUDFLARED_FAIL:-}" ]]; then exit "$CLOUDFLARED_FAIL"; fi''',
         write_executable(
             self.dotfiles / "bin" / "mise",
             '''case "$*" in
-                "which forward"|"which omp"|"activate --shims bash"|"exec github:sjawhar/oh-my-pi -- omp browser-relay install --dir $HOME/.omp/browser-relay/extension") exit 0 ;;
+                "which forward"|"which omp"|"activate --shims bash"|"exec github:sjawhar/oh-my-pi -- omp browser-relay install --dir $HOME/.omp/browser-relay/extension"|"install github:sjawhar/ctx-memory@0.3.9") exit 0 ;;
                 *) echo "unexpected mise arguments: $*" >&2; exit 2 ;;
             esac''',
         )
@@ -185,6 +185,10 @@ if [[ "$#" -eq 2 && "$1" == oryx && "$2" == "$ORYX_TOKEN_COMMAND" ]]; then
     cat "$TOKEN_FIXTURE"
     if [[ "${SSH_CANARY:-}" == 1 ]]; then printf 'stub SSH canary\\n' >&2; fi
     exit "${TOKEN_FAIL:-0}"
+fi
+if [[ "$#" -eq 2 && "$1" == oryx && "$2" == 'cat ~/.local/share/ctx-personal/ctx-version' ]]; then
+    printf '%s\\n' "${ORYX_CTX_VERSION-0.3.9}"
+    exit "${CTX_VERSION_FAIL:-0}"
 fi
 if [[ " $* " == *" -O exit "* ]]; then exit 0; fi
 echo "unexpected ssh call: $*" >&2
@@ -721,7 +725,7 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
     def assert_oryx_success(self, result: subprocess.CompletedProcess[str]) -> None:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.endswith(
-            "forward.sh daemon: oryx: connected: forward-oryx is running\n"
+            "forward.sh daemon: oryx: ctx: personal ctx 0.3.9 at http://127.0.0.1:47820\n"
         ))
 
     def add_old_token_dropin(self) -> Path:
@@ -784,8 +788,22 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
         self.assertFalse(token_conf.exists())
         self.assertFalse(token_conf.is_symlink())
         self.assertFalse(token_conf.parent.exists())
-        for step in ("cloudflared", "key", "enrol", "token", "unit", "old units", "start", "connected"):
+        for step in ("cloudflared", "key", "enrol", "token", "unit", "old units", "start", "connected", "ctx"):
             self.assertIn(f"forward.sh daemon: oryx: {step}:", result.stdout)
+        ctx_root = self.home / ".local/share/ctx-personal"
+        self.assertEqual((ctx_root / "server-url").read_text(encoding="utf-8"), "http://127.0.0.1:47820\n")
+        self.assertEqual((ctx_root / "ctx-version").read_text(encoding="utf-8"), "0.3.9\n")
+        self.assertEqual(stat.S_IMODE(ctx_root.stat().st_mode), 0o700)
+
+    def test_an_unreadable_oryx_ctx_version_fails_and_writes_no_ctx_file(self) -> None:
+        """A laptop that cannot read oryx's release must not name the server: shims/ctx would then
+        run no release, or the wrong one, against it."""
+        for env in ({"CTX_VERSION_FAIL": "1"}, {"ORYX_CTX_VERSION": "latest"}):
+            with self.subTest(env=env):
+                result = self.install("daemon", **env)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("forward.sh daemon: oryx: ctx failed:", result.stderr)
+                self.assertFalse((self.home / ".local/share/ctx-personal/server-url").exists())
 
     def test_second_run_keeps_every_oryx_file_unchanged(self) -> None:
         self.assert_oryx_success(self.install("daemon"))

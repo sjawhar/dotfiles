@@ -88,19 +88,28 @@ if ((crc == 0)); then
     exec_own_hook "$@"
 fi
 while IFS= read -r line; do printf 'error: %s\n' "$line"; done <<< "$out" >&2
-# The check's own decisive line, lifted into the refusal. Its output can be dozens of advisory
-# lines -- one `reviewed row unused in this push` per unused row -- with the line that actually
-# decided it first. A reader who takes the end of the output, with `tail` or by reading the
-# refusal itself, sees only the advice. On 2026-11-06 that cost six agents about an hour and four
-# discarded theories: the first line said `cannot read the visibility of <repo>` because `gh` was
-# not on PATH, and the 37 lines after it sent every reader to the allow-list. The refusal is the
-# one line every reader sees, so it carries the reason rather than pointing above itself. The
-# Python check (leak-check-v7 on) prints its self-test line first, on a refusal too, so a refusal
-# read `refused this push to <url>: self-test: 41 of 41 fresh canaries found` (oryx, 2026-11-08).
+# The final refusal summary repeats the check's decisive diagnostic. Advisory lines before or
+# after it can hide the reason from a reader who sees only the start or end of the output.
+# The summary must contain that reason rather than point at the lines above it.
+# The check's refusal heading starts `LEAK CHECK: refusing ` (leak-check-v41), and other notices
+# can come before it, such as the failed lookup of a fork parent, so the first such line is the
+# reason. Where its report reaches a public place, the check prints `LEAK CHECK: a line of this
+# report is not shown here: ...` in place of a line it hides, a heading among them, so the first
+# such line is the reason next. A check that prints neither, as for a visibility refusal, gives
+# its first line that is not advice.
 reason=
 while IFS= read -r line; do
+    case "$line" in "LEAK CHECK: refusing "*) reason="${line#LEAK CHECK: }"; break ;; esac
+done <<< "$out"
+while [[ -z "$reason" ]] && IFS= read -r line; do
     case "$line" in
-        *"reviewed row unused"* | "LEAK CHECK: self-test:"*) continue ;;
+        "LEAK CHECK: a line of this report is not shown here:"*) reason="${line#LEAK CHECK: }"; break ;;
+    esac
+done <<< "$out"
+while [[ -z "$reason" ]] && IFS= read -r line; do
+    case "$line" in
+        *"reviewed row unused"* | "LEAK CHECK: self-test:"* | \
+            "LEAK CHECK: held fuzz target rule:"* | "LEAK CHECK: no held fuzz target was read:"*) continue ;;
         "LEAK CHECK: "*) reason="${line#LEAK CHECK: }"; break ;;
     esac
 done <<< "$out"

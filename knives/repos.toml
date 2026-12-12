@@ -143,7 +143,7 @@ ledger = "sjawhar/.knives-ledger"
 # Internal names an upstream-bound diff must not add: knives audit reports each added line that
 # holds one (a fork-only branch is exempt). Not oh-my-pi's list: "notch" is a word of the fork's
 # own tests.
-forbidden = ["INFRA-", "theorem-labs"]
+forbidden = ["INFRA-"]
 
 # The v1.55.1 line. Its base is the fork's branch rc/v1.55.1-sami.10, which descends from
 # 42c0196a, the commit the tag v1.55.1-sami.10 names, so a cut is that branch's tree plus its
@@ -195,6 +195,11 @@ origin = "https://github.com/sjawhar/lean4"
 base = "releases/v4.36.0"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "/theorem/knives-ws/lean4"
+
+[repos.quint]
+upstream = "https://github.com/quint-co/quint.git"
+origin = "https://github.com/sjawhar/quint.git"
+base = "main"
 
 [repos.rocq]
 upstream = "https://github.com/rocq-prover/rocq.git"
