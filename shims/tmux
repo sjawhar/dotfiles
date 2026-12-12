@@ -372,8 +372,21 @@ fi
 # second server: at 00:29:44Z on 2026-11-03 a review job's `tmux new-session -d` did, and its
 # config restored the snapshot and resumed 51 live sessions a second time. So the workspace
 # directory is the default here, on the host; a box sets its own TMUX_TMPDIR (scripts/agentbox).
+# A caller that cleared its environment has no HOME either (a Legion daemon test runs
+# `tmux show-environment -s -g` that way), and a bare $HOME under `set -u` ended the shim before
+# tmux ran. Its home is then the uid's home in the passwd database, which ~ reads when HOME is
+# unset (as in mise_paths below); never /.tmux/sockets, and without one the call is refused
+# rather than sent to a server in /tmp.
 if [[ -z "${TMUX_TMPDIR:-}" && ! -e /etc/agentbox-identity ]]; then
-    export TMUX_TMPDIR="$HOME/.tmux/sockets"
+    home="${HOME:-}"
+    if [[ -z "$home" ]]; then
+        home="$(unset HOME; printf '%s' ~)"
+        if [[ "$home" != /?* ]]; then
+            echo "tmux shim: refusing: HOME is unset and the passwd database names no home for uid $(id -u), so the workspace socket directory (~/.tmux/sockets) is unknown. Set HOME or TMUX_TMPDIR." >&2
+            exit 1
+        fi
+    fi
+    export TMUX_TMPDIR="$home/.tmux/sockets"
 fi
 
 # Real tmux: first executable `tmux` on PATH that is not this shim. Content
