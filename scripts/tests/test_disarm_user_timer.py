@@ -110,7 +110,7 @@ class DevboxInstallCleaners(unittest.TestCase):
     def test_arms_box_cleanup_and_disarms_each_cleaner_it_runs(self) -> None:
         install = (DOTFILES / "devbox" / "install.sh").read_text()
         steps = re.findall(r'^\s*"([a-z0-9-]+)\|\d+\|', (DOTFILES / "devbox" / "box-cleanup").read_text(), re.M)
-        # The steps that once ran from a timer of their own (the hook sweep's two never had one).
+        # The steps that once ran from a timer of their own.
         timed = [s for s in steps if (DOTFILES / "devbox" / f"{s}.timer").exists()]
         self.assertEqual(len(timed), 7, timed)
         armed = re.findall(r"^\s*arm_user_timer devbox ([a-z0-9-]+)\s*$", install, re.M)

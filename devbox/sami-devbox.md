@@ -25,8 +25,6 @@ moves a session (step 5).
   signs in there as sami@theorem.dev. After the join, bootstrap/'s hosts entries `sami-devbox`
   and `sami-devbox-v6` must hold the two addresses the step prints (agent-infra
   `bootstrap/README.md`, "sami-devbox", "The tailnet").
-- For the az check of A2: agent-infra #1146 (the `agent-azure` identity) applied, and its client
-  id in `~/.config/agent-azure/client-id` on sami-devbox.
 
 ## The run
 
@@ -78,16 +76,6 @@ purpose. `scripts/dotfiles-follow`, when it runs here (nothing arms it on this m
 keeps every `SECRET_FILES` path that git tracks (read from this list, not a second one) and
 refuses on any other change; it also refuses when main changes such a file
 (`scripts/dotfiles-follow.md`).
-
-The public-text leak check that `shims/gh` requires comes from a tag `leak-check-vN` of
-theorem-labs/agent-infra's `leak-check/`, installed as that tag's `leak-check/INSTALL.md` says.
-`devbox/leak-check-tag.env` names the tag, and the provision's `leakcheck` step installs it
-(`devbox/sami-devbox-provision`). When `sami-devbox-check` FAILs on those files, run
-`sami-devbox-provision --only leakcheck`. Before that step runs, the shared path
-(`LEAK_CHECK_SHARED` in `devbox/sami-devbox-provision`, now `/mnt/durable/$(id -un)/leak-check`)
-must hold the tag, as its `INSTALL.md` requires. To install a new tag, change
-`devbox/leak-check-tag.env` as its header says, install the tag in the shared path, then run that
-step. Run `sami-devbox-provision --only prepush` to install the tag's changed hook files.
 
 ## A2
 

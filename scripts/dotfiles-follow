@@ -81,23 +81,9 @@ What one run does:
      The run judges TOOLS NOT INSTALLED and records a pass at HEAD (tools_ok_head) in the state
      file it uses (rule B, below). Its pass line names the tools step's parts, whether or not each
      had work, and in another --repo the parts it skipped there.
-  8. Every run, whatever the checkout's state: one pass of the leak check's hook sweep
-     (sweep-hooks.sh of the leak-check tag, in ~/.local/share/public-leak-check-hooks, which
-     devbox/sami-devbox-provision's step prepush installs) over its fast roots, under
-     --sweep-timeout; only for ~/.dotfiles (rule C, below), at most once per --slow-sweep-interval
-     and not in a run whose tools step ran, a pass over its fast and slow roots together instead,
-     under --slow-sweep-timeout. Every pass ends before the run's deadline (--run-limit less the
-     time kept for the state write): a slow-root pass starts only with its whole budget left, a
-     fast-root pass is cut to the time left, and none runs with under 30 s left. A slow-root pass
-     overdue by twice its interval is made before the tools step, which that run leaves to the
-     next, at most once per interval (slow_sweep_priority_at, written before the pass starts). It
-     installs the pre-push hook in every checkout of a public repository under those roots that
-     lacks it; a checkout it cannot hook, a checkout it deferred to a later pass (its cap on GitHub
-     visibility lookups, dispatch://BET-706), a pass that does not end within its timeout, a pass
-     that could not run for lack of time, or a missing sweep is a condition.
-  9. Log each new condition once, all of one run's in one report, and log when it clears. When HEAD
-     is at origin/main and only tools/registry/hooks remain open, the report says a post-update
-     step failed, not that the checkout failed to follow. Any open follow failure keeps the
+  8. Log each new condition once, all of one run's in one report, and log when it clears. When HEAD
+     is at origin/main and only tools/registry remain open, the report says a post-update step
+     failed, not that the checkout failed to follow. Any open follow failure keeps the
      not-following headline.
 
 In git mode, it never stashes, resets, rebases or abandons. In jj mode, dotfiles-sync rebases
@@ -111,9 +97,7 @@ and the state file holds the conditions still open.
 The state file is DEFAULT_STATE for ~/.dotfiles, by any spelling of its path. A run of any other
 checkout with no --state keeps a file of its own beside it, named for the checkout's resolved path
 (default_state), so nothing that run judges or records reaches ~/.dotfiles's state, and it never
-holds ~/.dotfiles's state lock. The killed-sweeps/ directory beside the state files
-(keep_killed_sweep_log) is one directory for both: every checkout's run keeps its killed passes'
-logs there, as before.
+holds ~/.dotfiles's state lock.
 
 One rule says what a run of a checkout other than ~/.dotfiles does (git mode takes any --repo,
 and DOTFILES_DIR names the default one):
@@ -121,8 +105,7 @@ and DOTFILES_DIR names the default one):
       machine at that checkout: the knives registry copy (step 6), and the omp rule links and the
       marketplace plugins, the team catalog's fetch and move included (step 7). Another checkout
       logs each one it skips. Additive writes run for any checkout: `mise install` of its own pins
-      into the shared MISE_DATA_DIR, under the install lock (step 7); Bun's cache (step 7); and the
-      fast-root pass of the hook sweep (step 8, rule C).
+      into the shared MISE_DATA_DIR, under the install lock (step 7); and Bun's cache (step 7).
   (B) Judgments and records go to the state file the run uses. On a file other than DEFAULT_STATE
       (its own, by default) another checkout opens and clears its conditions and records its
       tools pass (tools_ok_head) as ~/.dotfiles does on DEFAULT_STATE, so after a pass it skips
@@ -132,8 +115,6 @@ and DOTFILES_DIR names the default one):
       conditions and records stay byte for byte as they were, each problem the run found is
       logged as not recorded, and it runs its tools step on every run until ~/.dotfiles passes at
       that HEAD; after that it skips the step.
-  (C) Only ~/.dotfiles makes slow-root hook sweep passes (step 8). Another checkout makes
-      fast-root passes only, and never leaves its tools step to the next run for a slow-root pass.
 """
 
 from __future__ import annotations
@@ -143,7 +124,6 @@ import fcntl
 import getpass
 import hashlib
 import json
-import math
 import os
 import re
 import signal
@@ -175,10 +155,9 @@ HEADLINE = {
     "merge": "FAST-FORWARD FAILED",
     "tools": "TOOLS NOT INSTALLED",
     "registry": "KNIVES REGISTRY NOT WRITTEN",
-    "hooks": "PRE-PUSH HOOK NOT INSTALLED",
 }
 KINDS = tuple(HEADLINE)
-POST_FOLLOW_KINDS = {"tools", "registry", "hooks"}
+POST_FOLLOW_KINDS = {"tools", "registry"}
 # A tracked exception file may differ from its commit in the work tree or the index; any other
 # status of it (deleted, renamed, in conflict) is a change like any other.
 KEPT_STATUSES = {" M", "M ", "MM"}
@@ -191,8 +170,6 @@ IN_PROGRESS = {
     "REVERT_HEAD": "a revert",
 }
 LIST_LIMIT = 20
-# How many logs of killed hook sweep passes are kept, newest first (keep_killed_sweep_log).
-KILLED_SWEEP_LOGS = 5
 
 
 def log(message: str) -> None:
@@ -387,9 +364,8 @@ def display_path(path: Path) -> str:
 def is_home_dotfiles(repo: Path) -> bool:
     """True when REPO is ~/.dotfiles, by any spelling of its path: both are resolved, so a
     ~/.dotfiles that is a symlink counts by its real path too. Only that checkout writes this
-    machine's places, ~/.config/knives/repos.toml, ~/.omp/agent/rules/ and ~/.omp/plugins, and
-    makes slow-root hook sweep passes (the one rule, A and C, in the module docstring): git mode
-    takes any --repo."""
+    machine's places, ~/.config/knives/repos.toml, ~/.omp/agent/rules/ and ~/.omp/plugins (the one
+    rule, A, in the module docstring): git mode takes any --repo."""
     return repo.resolve() == (Path.home() / ".dotfiles").resolve()
 
 
@@ -1209,212 +1185,6 @@ def install_tools(repo: Path, options: argparse.Namespace) -> str:
     return ""
 
 
-# ------------------------------------------------------------------------------- pre-push hooks
-
-# One pass of sweep-hooks.sh: the script loops for ever, so its code up to the loop (`i=0`) is
-# loaded and `sweep` runs once over the script's own fast roots, or its fast and slow roots, with
-# its log in a temp file.
-SWEEP_ONCE = 'eval "$(sed "/^i=0\\$/,\\$d" "$1")" && here=$2 && log=$3 && sweep '
-SWEEP_ROOTS = {"fast": '"${fast_roots[@]}"', "slow": '"${fast_roots[@]}" "${slow_roots[@]}"'}
-SWEEP_KIND = {"fast": "fast-root pass (fast_roots only)", "slow": "slow-root pass (fast_roots and slow_roots)"}
-SWEEP_SUMMARY_RE = re.compile(r" sweep \[[^\]]*\]: (\d+) checkouts.*, (\d+) installed, (\d+) failed$")
-# The sweep of dispatch://BET-706 also counts the checkouts it left for a later pass (its cap on GitHub
-# visibility lookups per pass), just before the installed count; an older sweep has no such count.
-SWEEP_DEFERRED_RE = re.compile(r", (\d+) deferred, \d+ installed, \d+ failed$")
-
-
-# The end of a run's time that is kept for what comes after the sweep: the state write (a temp
-# file, two fsyncs and a rename, with no timeout of their own) and the interpreter's start before
-# the run's clock starts.
-STATE_RESERVE = 12.0
-# A fast-root pass with less time than this left is not started (and reported as not run).
-MIN_SWEEP_SECONDS = 30.0
-
-
-def monotonic() -> float:
-    """The run's clock (its own name, so the tests can move it without touching subprocess's)."""
-    return time.monotonic()
-
-
-def epoch_age(value: object, now: float) -> float | None:
-    """Seconds since VALUE, an epoch the state file holds, or None when it is no such time: missing,
-    not a number (a bool included), negative, later than now (a clock set back since it was
-    written), or NaN or infinite (Python's JSON reads and writes both). The bounds come first: an
-    integer too large for a float (JSON allows 10**400) compares exactly, where math.isfinite would
-    raise OverflowError, and NaN fails no comparison, so isfinite runs on floats only, last."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    if value < 0 or value > now:
-        return None
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return now - value
-
-
-def slow_sweep_age(data: dict, now: float) -> float | None:
-    """Seconds since the last slow-root pass ended with its summary line (slow_sweep_at), or None."""
-    return epoch_age(data.get("slow_sweep_at"), now)
-
-
-def slow_sweep_due(options: argparse.Namespace, data: dict, now: float) -> bool:
-    """True when no slow-root pass has ended with its summary line in the last --slow-sweep-interval."""
-    age = slow_sweep_age(data, now)
-    return age is None or age >= options.slow_sweep_interval
-
-
-def slow_sweep_overdue(options: argparse.Namespace, data: dict, now: float) -> bool:
-    """True when no slow-root pass has ended with its summary line in twice --slow-sweep-interval,
-    or ever."""
-    age = slow_sweep_age(data, now)
-    return age is None or age >= 2 * options.slow_sweep_interval
-
-
-def slow_sweep_takes_priority(options: argparse.Namespace, data: dict, now: float) -> bool:
-    """True when this run leaves its tools step to the next run to make a slow-root pass: one is
-    overdue, and no run has done so in the last --slow-sweep-interval (slow_sweep_priority_at,
-    validated as slow_sweep_at is). The second rule keeps a slow-root pass that never completes
-    (killed, broken, without its summary line, its script missing) from taking every run's tools
-    step: slow_sweep_at, written only on completion, would stay overdue for ever."""
-    if not slow_sweep_overdue(options, data, now):
-        return False
-    age = epoch_age(data.get("slow_sweep_priority_at"), now)
-    return age is None or age >= options.slow_sweep_interval
-
-
-def sweep_hooks(options: argparse.Namespace, kind: str, timeout: float) -> tuple[str, bool]:
-    """("" when one sweep pass left every public checkout with the pre-push hook, else why; whether
-    the pass ended with its summary line).
-
-    A checkout the pass deferred (`DEFERRED <path>`, counted in the summary) is not known to have
-    the hook, so such a pass is incomplete coverage, reported like a failed one: the next pass,
-    with the visibility answers this one kept, reaches it.
-
-    KIND "fast" sweeps the script's fast_roots; "slow" sweeps its fast_roots and slow_roots
-    together. The pass is bounded by TIMEOUT, and on it the pass's whole process group is killed.
-    run_once chooses both. A budget has to fit a WHOLE pass, because the sweep walks its roots in a
-    stable order: a pass always killed at the same point never reaches the checkouts after it, so a
-    new public checkout late in that order would never be hooked, and the only sign would be this
-    condition. A full pass took about 20 s over 148 public checkouts on 2026-11-03 and 3 min 25 s
-    over 249 on 2026-11-04 at idle priority, which is what the first 120 s default could not fit.
-
-    Why the slow roots are swept at most once an hour (--slow-sweep-interval): on sami-devbox
-    /mnt/nvme/sami and /mnt/durable/sami hold about 20,000 checkouts and millions of directories,
-    and every run walked them. On 2026-11-06 the old sweep's cold walk of all roots took 434.7 s at
-    load 191 (24,884 `.git` entries; a warm pass right after it took 146.4 s). Passes were killed at
-    the 420 s cap (07:42:43Z, 08:02:43Z) and at a raised 870 s cap (10:50:16Z), and at 11:48Z the
-    walk's `find` sat in uninterruptible IO wait beside 31 other processes in a disk stall that
-    wedged six sessions' shells (the SRE). A longer cap on every run gave the walk more time on a
-    stalled disk and finished nothing more. The timer starts a run 10 minutes after the previous
-    one STARTED (OnUnitActiveSec=10min), and at once after a run longer than that: from 10:35Z to
-    12:02Z each run took 14 min 32 s and the next began the second it ended, so the walk of all
-    roots ran almost without a break. So every run sweeps the fast roots, where sessions'
-    checkouts are made, under --sweep-timeout (420 s), and a run of ~/.dotfiles at most once per
-    --slow-sweep-interval (3600 s) sweeps both kinds of root under --slow-sweep-timeout (1000 s);
-    another checkout sweeps the fast roots only (the one rule, C, in the module docstring).
-    The time is recorded only when a slow pass ends with its summary line, so a killed one is tried
-    again on the next run. A killed pass's log is kept (keep_killed_sweep_log), so the next look at
-    a kill can read what the pass did before it.
-
-    How each pass fits the unit's TimeoutStartSec=1170 (--run-limit): run_once keeps a monotonic
-    deadline, its start plus --run-limit less STATE_RESERVE (12 s), and no pass runs
-    past it. A slow-root pass starts only when the time left holds its whole --slow-sweep-timeout,
-    so it is never a shortened walk; otherwise the run makes a fast-root pass, bounded by the
-    smaller of --sweep-timeout and the time left, or none, reported, when under MIN_SWEEP_SECONDS
-    are left. A run that ran the tools step makes no slow-root pass. A slow-root pass that is
-    overdue (none in twice the interval, or ever) is made before the tools step, which that run
-    leaves to the next, so failing or frequent tools runs cannot keep the slow roots unswept; and a
-    run does that at most once per interval (slow_sweep_takes_priority), so a slow-root pass that
-    never completes cannot keep the tools step from running either.
-    """
-    label = SWEEP_KIND[kind]
-    script = options.hooks_dir / "sweep-hooks.sh"
-    if not script.is_file():
-        return (
-            f"{display_path(script)} is missing, so no checkout's pre-push hook was checked or installed"
-            f" (this run's {label})."
-            " Install it with devbox/sami-devbox-provision --only prepush."
-        ), False
-    with tempfile.TemporaryDirectory(prefix="dotfiles-follow-sweep-") as tmp:
-        sweep_log = Path(tmp) / "sweep.log"
-        argv = ["nice", "-n", "19", "ionice", "-c", "3", "bash", "-c", SWEEP_ONCE + SWEEP_ROOTS[kind], "_",
-                str(script), str(options.hooks_dir), str(sweep_log)]
-        try:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        except OSError as error:
-            return f"the hook sweep's {label} could not start: {error}", False
-        try:
-            out, _ = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, 9)
-            except OSError:
-                pass
-            late, _ = proc.communicate()
-            kept = keep_killed_sweep_log(options, kind, sweep_log, late)
-            return (
-                f"one {label} of {display_path(script)} did not end in {timeout:.0f}s and was killed,"
-                " so some checkouts may lack the pre-push hook."
-                + (f" Its log is kept at {display_path(kept)}." if kept else " Its log could not be kept.")
-            ), False
-        lines = sweep_log.read_text().splitlines() if sweep_log.exists() else []
-    summary = next((m for m in map(SWEEP_SUMMARY_RE.search, reversed(lines)) if m), None)
-    if proc.returncode != 0 or summary is None:
-        return (f"one {label} of {display_path(script)} exited {proc.returncode} without its summary line:\n"
-                f"{tail((out or '') + chr(10).join(lines))}"), False
-    for line in lines:
-        if " INSTALLED " in line:
-            log(f"hooks: {line}")
-    deferred = [line.split(" DEFERRED ", 1)[1] for line in lines if " DEFERRED " in line]
-    counted = SWEEP_DEFERRED_RE.search(summary.string)
-    n_deferred = max(int(counted.group(1)) if counted else 0, len(deferred))
-    log(f"hooks ({kind}): {summary.group(1)} public checkout(s), {summary.group(2)} installed, {summary.group(3)} failed,"
-        f" {n_deferred} deferred")
-    failed = [line.split(" FAILED ", 1)[1] for line in lines if " FAILED " in line]
-    why = []
-    if failed or summary.group(3) != "0":
-        why.append(
-            f"the hook sweep's {label} could not install the leak check's pre-push hook in {summary.group(3)} public checkout(s):\n"
-            + "\n".join(f"    {path}" for path in failed[:LIST_LIMIT])
-            + f"\n  Install it by hand: {display_path(options.hooks_dir / 'install-prepush-hook.sh')} <checkout>."
-        )
-    if n_deferred:
-        why.append(
-            f"the hook sweep's {label} deferred {n_deferred} public or unreadable checkout(s) to a later pass (its cap on GitHub"
-            " visibility lookups per pass), so they are not known to have the leak check's pre-push hook yet:\n"
-            + "\n".join(f"    {path}" for path in deferred[:LIST_LIMIT])
-            + "\n  The next pass reaches them; this clears when a pass defers none."
-        )
-    return "\n".join(why), True
-
-
-def keep_killed_sweep_log(options: argparse.Namespace, kind: str, sweep_log: Path, output: str | None) -> Path | None:
-    """The path a killed pass's log, and what the pass printed, are kept at, or None when they could
-    not be written. They go in killed-sweeps/ beside the state file, named by the time and the kind
-    of pass, each through a `.new` file and a rename, and only the newest KILLED_SWEEP_LOGS stay.
-
-    Why: the pass's log is in a temporary directory that is removed when the pass ends, and on
-    2026-11-20 journald dropped this unit's lines for the hour around a killed slow-root pass, so
-    nothing showed what that pass had done before its 1000 s bound."""
-    keep = options.state.parent / "killed-sweeps"
-    try:
-        keep.mkdir(parents=True, exist_ok=True)
-        ns = time.time_ns()
-        name = time.strftime("%Y%m%dT%H%M%S", time.gmtime(ns // 10**9)) + f".{ns % 10**9:09d}Z-{kind}.log"
-        text = sweep_log.read_text(errors="replace") if sweep_log.exists() else ""
-        if output:
-            text += "--- what the pass printed ---\n" + output
-        dest = keep / name
-        new = keep / (name + ".new")
-        new.write_text(text)
-        os.replace(new, dest)
-        for old in sorted(keep.glob("*Z-*.log"))[:-KILLED_SWEEP_LOGS]:
-            old.unlink(missing_ok=True)
-    except OSError:
-        return None
-    return dest
-
-
 # ------------------------------------------------------------------------------- state
 
 
@@ -1500,37 +1270,14 @@ def judge_fetch(
 
 
 def run_tools_step(
-    repo: Path, options: argparse.Namespace, state: State, deadline: float, head: str,
-    found: dict[str, str], judged: set[str], facts: dict,
+    repo: Path, options: argparse.Namespace, state: State, head: str,
+    found: dict[str, str], judged: set[str],
 ) -> None:
     """The post-update tools step at HEAD, shared by git mode and jj mode.
-
-    A run of ~/.dotfiles on which a slow-root pass takes priority (slow_sweep_takes_priority:
-    overdue, and no run has left its tools for one in the last interval), and the time left still
-    holds that whole pass, leaves the tools step to the next run and makes the slow-root pass
-    instead (sweep_hooks): otherwise a tools step that fails, or runs after every fast-forward,
-    would keep the slow roots unswept for as long as it does. That run's time is on disk before the
-    pass starts, so a pass that never completes, even one whose whole run is killed, takes at most
-    one run's tools step per interval. With --no-hook-sweep there is no pass, so the tools step
-    always runs. Another checkout makes no slow-root pass, so it never leaves its tools step for one
-    (the one rule, C, in the module docstring).
 
     The run judges TOOLS NOT INSTALLED and records a pass (tools_ok_head) in the state file it uses
     (rule B): a State that is not writable commits neither."""
     data = state.data
-    now = time.time()
-    if (
-        is_home_dotfiles(repo)
-        and not getattr(options, "no_hook_sweep", False)
-        and slow_sweep_takes_priority(options, data, now)
-        and deadline - monotonic() >= options.slow_sweep_timeout
-    ):
-        facts["tools_deferred"] = True
-        data["slow_sweep_priority_at"] = now
-        state.commit()
-        log(f"tools: left to the next run, which retries them at {short(head)}: this run makes the overdue slow-root hook sweep pass")
-        return
-    facts["tools_ran"] = True
     judged.add("tools")
     why = install_tools(repo, options)
     if why:
@@ -1628,7 +1375,7 @@ def restore_marketplace_lock(
 
 
 def assess_jj_and_follow(
-    repo: Path, options: argparse.Namespace, state: State, deadline: float
+    repo: Path, options: argparse.Namespace, state: State
 ) -> tuple[dict[str, str], set[str], dict]:
     """Follow a colocated jj checkout through dotfiles-sync."""
     data = state.data
@@ -1709,19 +1456,18 @@ def assess_jj_and_follow(
     # changed since the last render (run_registry_step).
     run_registry_step(repo, options, found, judged, facts)
     if data.get("tools_ok_head") != head:
-        run_tools_step(repo, options, state, deadline, head, found, judged, facts)
+        run_tools_step(repo, options, state, head, found, judged)
     return found, judged, facts
 
 # ------------------------------------------------------------------------------- one run
 
 
 def assess_and_follow(
-    repo: Path, options: argparse.Namespace, state: State, deadline: float
+    repo: Path, options: argparse.Namespace, state: State
 ) -> tuple[dict[str, str], set[str], dict]:
-    """Do the run's work, with DEADLINE (monotonic) the end of the run's time before its reserve.
-    Returns ({kind: why} found now, kinds judged this run, facts)."""
+    """Do the run's work. Returns ({kind: why} found now, kinds judged this run, facts)."""
     if is_jj_checkout(repo):
-        return assess_jj_and_follow(repo, options, state, deadline)
+        return assess_jj_and_follow(repo, options, state)
     data = state.data
     found: dict[str, str] = {}
     judged: set[str] = {"fetch", "dirty", "not-ff"}
@@ -1856,37 +1602,14 @@ def assess_and_follow(
     if head == target and "dirty" not in found:
         run_registry_step(repo, options, found, judged, facts)
         if facts["fast_forwarded"] or data.get("tools_ok_head") != head:
-            run_tools_step(repo, options, state, deadline, head, found, judged, facts)
+            run_tools_step(repo, options, state, head, found, judged)
     return found, judged, facts
-
-
-def choose_sweep(options: argparse.Namespace, data: dict, tools_ran: bool, now: float,
-                 deadline: float) -> tuple[str, float]:
-    """(the kind of hook sweep pass this run makes, its budget in seconds; 0 for none).
-
-    A slow-root pass only in a run of ~/.dotfiles (the one rule, C, in the module docstring), when
-    one is due, no tools step ran this run (TOOLS_RAN, the run's fact), and the time left before
-    DEADLINE holds its whole --slow-sweep-timeout: never a shortened walk of the slow roots.
-    Otherwise a fast-root pass bounded by the smaller of --sweep-timeout and the time left, or none
-    when the time left is under MIN_SWEEP_SECONDS."""
-    left = deadline - monotonic()
-    if (
-        is_home_dotfiles(options.repo)
-        and not tools_ran
-        and slow_sweep_due(options, data, now)
-        and left >= options.slow_sweep_timeout
-    ):
-        return "slow", options.slow_sweep_timeout
-    return "fast", min(options.sweep_timeout, left) if left >= MIN_SWEEP_SECONDS else 0.0
 
 
 def run_once(options: argparse.Namespace) -> list[str]:
     """One run. Returns its reports, each also written to the log: none when nothing opened or
     cleared, when the run records nothing (the one rule, B), or when another run holds the state
     lock."""
-    # The run's deadline: systemd kills the unit at --run-limit (TimeoutStartSec) after its start;
-    # the last STATE_RESERVE seconds of that are kept for the state write.
-    deadline = monotonic() + options.run_limit - STATE_RESERVE
     now = time.time()
     repo = options.repo
     # The one rule, B, in the module docstring: judgments and records go to the run's own state
@@ -1899,30 +1622,10 @@ def run_once(options: argparse.Namespace) -> list[str]:
         return []
     data = state.data
     incidents: dict = data.setdefault("incidents", {})
-    found, judged, facts = assess_and_follow(repo, options, state, deadline)
-    if getattr(options, "no_hook_sweep", False):
-        log("hooks: hook sweep is off by configuration")
-        sweep_kind, completed, why = "", False, ""
-        judged.add("hooks")
-    else:
-        sweep_kind, budget = choose_sweep(options, data, bool(facts.get("tools_ran")), now, deadline)
-        if budget:
-            why, completed = sweep_hooks(options, sweep_kind, budget)
-        else:
-            why, completed = (
-                f"no hook sweep pass ran: this run had {max(0.0, deadline - monotonic()):.0f}s left before its"
-                f" {options.run_limit:.0f}s limit, less {STATE_RESERVE:.0f}s kept for the state write,"
-                f" under the {MIN_SWEEP_SECONDS:.0f}s a fast-root pass (fast_roots only) needs. The next run sweeps."
-            ), False
-        if sweep_kind == "slow" and completed:
-            data["slow_sweep_at"] = time.time()
-        hooks_incident = incidents.get("hooks")
-        # A fast-root pass does not reach the slow roots, so it cannot clear a condition a slow-root
-        # pass found; the next slow-root pass judges it.
-        if sweep_kind == "slow" or not hooks_incident or hooks_incident.get("pass") != "slow":
-            judged.add("hooks")
-        if why:
-            found["hooks"] = why
+    # An older version of this script wrote a `hooks` incident, and nothing judges that kind now:
+    # kept, it would stay open for ever and keep every run's outcome from being ok.
+    incidents.pop("hooks", None)
+    found, judged, facts = assess_and_follow(repo, options, state)
 
     opened: dict[str, str] = {}
     cleared: list[str] = []
@@ -1950,8 +1653,6 @@ def run_once(options: argparse.Namespace) -> list[str]:
                     f" (opened {iso(incident['opened_at'])})."
                 )
                 incidents.pop(kind)
-        if "hooks" in found:
-            incidents["hooks"]["pass"] = "slow" if sweep_kind == "slow" or (hooks_incident or {}).get("pass") == "slow" else "fast"
 
     host = socket.gethostname().split(".")[0]
     display = display_path(repo)
@@ -2045,22 +1746,8 @@ def main() -> int:
     parser.add_argument("--fetch-timeout", type=float, default=120.0)
     parser.add_argument("--mise-timeout", type=float, default=600.0)
     parser.add_argument("--check-timeout", type=float, default=180.0)
-    parser.add_argument(
-        "--hooks-dir",
-        type=Path,
-        default=Path.home() / ".local/share/public-leak-check-hooks",
-        help="where step prepush put the leak-check tag's sweep-hooks.sh (default ~/.local/share/public-leak-check-hooks)",
-    )
-    parser.add_argument("--sweep-timeout", type=float, default=420.0, help="one fast-root hook sweep pass, killed after this many seconds (default 420; a longer cap only lengthened passes stuck on a stalled disk)")
-    parser.add_argument("--slow-sweep-interval", type=float, default=3600.0, help="sweep the slow roots too at most once per this many seconds, counted from the last slow-root pass that ended with its summary line (default 3600)")
-    parser.add_argument("--slow-sweep-timeout", type=float, default=1000.0, help="one hook sweep pass over the fast and slow roots, killed after this many seconds; started only when the run has this long left before its deadline (default 1000)")
-    parser.add_argument("--run-limit", type=float, default=1170.0, help="seconds the whole run may take, the unit's TimeoutStartSec; no hook sweep pass runs past it less the time kept for the state write (default 1170)")
-    parser.add_argument("--no-hook-sweep", action="store_true", help="skip the hook sweep for this machine")
-    # Ignored. oryx's user manager loaded its drop-in's ExecStart, which passes this flag, before the
-    # drop-in dropped it, and keeps passing it until its next `systemctl --user daemon-reload`
-    # (oryx/install.sh runs one); refusing it would stop oryx following main, with nothing to say so.
-    # It goes once `systemctl --user show -p ExecStart dotfiles-follow.service` on oryx omits it.
-    parser.add_argument("--box-health-role", help=argparse.SUPPRESS)
+    # Ignored: oryx's user manager passes it until its next `systemctl --user daemon-reload`.
+    parser.add_argument("--no-hook-sweep", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--team-catalog",
         action="store_true",

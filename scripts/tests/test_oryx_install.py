@@ -178,9 +178,6 @@ class OryxInstall(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("dotfiles-follow: armed", result.stdout)
-        dropin = self.home / ".config/systemd/user/dotfiles-follow.service.d/oryx.conf"
-        self.assertTrue(dropin.is_symlink())
-        self.assertEqual(dropin.resolve(), self.dotfiles / "oryx/dotfiles-follow.service.d/oryx.conf")
         for suffix in ("service", "timer"):
             unit = self.home / f".config/systemd/user/dotfiles-follow.{suffix}"
             self.assertTrue(unit.is_symlink())
@@ -227,27 +224,6 @@ class OryxInstall(unittest.TestCase):
             "loginctl show-user sami -p Linger --value",
         ])
         self.assertFalse([call for call in self.calls() if call.startswith("sudo ")])
-
-    def test_run_from_a_workspace_links_the_dropin_from_home_dotfiles(self) -> None:
-        # arm_user_timer links the units from ~/.dotfiles so that a unit armed from a workspace
-        # checkout does not point into a directory that will be removed (installers/lib.sh).
-        # systemd skips a dangling drop-in, and the unit then runs the plain ExecStart: the hook
-        # sweep on, and alerts to lead-box-health and then the company SRE session.
-        workspace = self.home / "src/dotfiles-wt"
-        shutil.copytree(DOTFILES, workspace, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"))
-        write_mise_stub(workspace)
-
-        result = subprocess.run(
-            ["/bin/bash", str(workspace / "oryx/install.sh")], env=self.env, capture_output=True, text=True
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        dropin = self.home / ".config/systemd/user/dotfiles-follow.service.d/oryx.conf"
-        self.assertEqual(dropin.readlink(), self.dotfiles / "oryx/dotfiles-follow.service.d/oryx.conf")
-        self.assertEqual(self.op_link().readlink(), self.dotfiles / "oryx/mise-op.toml")
-        shutil.rmtree(workspace)
-        self.assertTrue(dropin.exists())
-        self.assertTrue(self.op_link().exists())
 
     def test_op_alone_links_only_the_pinned_config_and_installs_under_lock(self) -> None:
         before = self.home_paths()

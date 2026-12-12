@@ -2081,10 +2081,7 @@ class AgentboxMove(unittest.TestCase):
     def clone_fixture(self) -> tuple[Path, Path, Path]:
         """A checkout with an origin, and a `target` whose paths are the same ones under another
         root: move_remote is replaced in the test shell by one that maps the first root onto the
-        second and runs the script here, since the stub's target machine is this one. gh calls the
-        origin's repository private, so the clone gets no leak-check hook (test_agentbox_leak_hook.py
-        tests that rule) and no GitHub lookup leaves the machine."""
-        write_stub(self.stubs, "gh", "echo private")
+        second and runs the script here, since the stub's target machine is this one."""
         origin = self.root / "origin.git"
         # HEAD names main, the branch pushed below: with git's own default (master, where no
         # init.defaultBranch says main) a clone warns that HEAD refers to a nonexistent ref.
@@ -4248,47 +4245,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(str(self.lane), doc["merge"])
         self.assertNotIn(str(self.lane), doc["mirror"])
 
-    def test_a_path_the_session_names_inside_a_pointer_file_s_tree_is_copied(self) -> None:
-        """S3, 2026-11-03: the leak-check pointer names a file under a lane tree that is bounded at
-        a shared root, and S3's own `--dir <that tree>/s3` collapsed into the pointer's entry,
-        which the move then dropped: no copy, no message. The pointer is not read for a move."""
-        self.moving_session()
-        lanes = self.home / "tmp" / "frac-verify"
-        (lanes / "shared/leak-check").mkdir(parents=True)
-        (lanes / "s3").mkdir()
-        pointer = self.home / ".config/public-leak-check/path"
-        pointer.parent.mkdir(parents=True)
-        pointer.write_text(f"{lanes}/shared/leak-check/public-leak-check.sh\n", encoding="utf-8")
-        self.set_pids(999999901)
-        self.set_panes({999999900: ("%81", "agents:4.1")})
-        self.target()
-        moved = self.move_to(f'--to devbox --dir "{lanes / "s3"}"')
-        self.assertEqual(moved.returncode, 0, moved.stderr)
-        [job] = self.jobs()
-        doc = json.loads(job.read_text(encoding="utf-8"))
-        self.assertIn(str(lanes / "s3"), doc["merge"])
-        self.assertIn(str(lanes / "s3"), doc["members"][0]["spec"])
-
-    def test_what_a_pointer_file_names_stays_the_machine_s_own(self) -> None:
-        """The leak check a pointer file names is configuration of each machine, as the pointer is:
-        on sami-rocqperf it is inside a whole lane tree. A move neither copies it nor names it as a
-        --dir, since the target's `agentbox new` binds its own."""
-        self.moving_session()
-        leak = self.root / "lanes/frac-verify/shared/leak-check"
-        leak.mkdir(parents=True)
-        pointer = self.home / ".config/public-leak-check/path"
-        pointer.parent.mkdir(parents=True)
-        pointer.write_text(f"{leak}/public-leak-check.sh\n", encoding="utf-8")
-        self.set_pids(999999901)
-        self.set_panes({999999900: ("%81", "agents:4.1")})
-        self.target()
-        moved = self.move_to()
-        self.assertEqual(moved.returncode, 0, moved.stderr)
-        [job] = self.jobs()
-        doc = json.loads(job.read_text(encoding="utf-8"))
-        for listed in (doc["mirror"], doc["merge"], doc["members"][0]["spec"]):
-            self.assertFalse([p for p in listed if p.startswith(str(self.root / "lanes"))], listed)
-
     def test_a_move_reads_the_paths_of_its_own_group_only(self) -> None:
         """The group is found from the sessions' processes: a session whose processes are in none
         of the group's trees is never inferred, since inferring every session on the host took
@@ -4645,11 +4601,11 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"{verified}\t", here.stdout)
 
     def test_sibling_dir_paths_are_copied_exactly_never_their_parent(self) -> None:
-        """S3, 2026-11-03: --dir …/frac-verify/s3, …/shared/leak-check and …/bet257/s3/p5e2e, with
+        """S3, 2026-11-03: --dir …/frac-verify/s3, …/shared/tools and …/bet257/s3/p5e2e, with
         its record naming files in s3, became all of /mnt/nvme/sami/frac-verify, whose S4 trees
         it cannot read. Each --dir is copied as itself, and nothing joins them to their parent."""
         fv = self.home / "tmp" / "frac-verify"
-        dirs = [fv / "s3", fv / "shared" / "leak-check", fv / "bet257" / "s3" / "p5e2e"]
+        dirs = [fv / "s3", fv / "shared" / "tools", fv / "bet257" / "s3" / "p5e2e"]
         for d in dirs:
             d.mkdir(parents=True)
             (d / "f").write_text("x\n", encoding="utf-8")

@@ -431,11 +431,67 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
         self.assert_refused_by_jj_shim(self.jj(w, "git", "push"), "stub/x")
 
+    # The guard reads the bookmarks of jj's own dry run of the push, so each way of spelling it is refused alike. jj
+    # runs the real git here, past shims/git, so the refusal is shims/jj's alone.
+
+    def jj_past_shims_git(self, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return self.jj(cwd, "--config", f"git.executable-path={self.git_bin}", *args)
+
+    def test_jj_push_with_global_options_before_and_after_git_push_is_refused(self):
+        w = self.jj_repo()
+        self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
+        for cwd, argv in ((self.tmp, ["--color", "always", "-R", str(w), "git", "push", "-b", "stub/x"]),
+                          (w, ["git", "--color", "never", "push", "-b", "stub/x"]),
+                          (self.tmp, ["git", "push", "-b", "stub/x", "--color=never", "-R", str(w)])):
+            with self.subTest(argv=argv):
+                self.assert_refused_by_jj_shim(self.jj_past_shims_git(cwd, *argv), "stub/x")
+
+    def test_jj_push_through_a_push_alias_is_refused(self):
+        # `ci` replaces jj's default alias of that name, as jj lets a user's alias do.
+        w = self.jj_repo()
+        self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
+        aliases = (("pub", '["git", "push"]'), ("send", '["pub"]'), ("nc", '["--color", "never", "git", "push"]'),
+                   ("ci", '["git", "push"]'))
+        for name, value in aliases:
+            self.fixture(w, "jj", "config", "set", "--repo", f"aliases.{name}", value)
+        for alias, _ in aliases:
+            with self.subTest(alias=alias):
+                self.assert_refused_by_jj_shim(self.jj_past_shims_git(w, alias, "-b", "stub/x"), "stub/x")
+
+    def test_jj_push_of_a_revision_is_refused(self):
+        w = self.jj_repo()
+        self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
+        self.fixture(w, "jj", "bookmark", "track", "stub/x@origin")
+        self.assert_refused_by_jj_shim(self.jj_past_shims_git(w, "git", "push", "-r", "@-"), "stub/x")
+
+    def test_jj_push_quiet_is_refused(self):
+        # --quiet hides jj's plan, so the shim reads it from a second dry run without the flag.
+        w = self.jj_repo()
+        self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
+        self.assert_refused_by_jj_shim(self.jj_past_shims_git(w, "--quiet", "git", "push", "-b", "stub/x"), "stub/x")
+
     # Refused by shims/git alone.
 
     def test_the_jj_binary_run_by_its_path_is_refused_by_shims_git(self):
         w = self.jj_repo()
         result = self.run_case([str(self.jj_bin), "git", "push", "--named", "stub-j=@-"], w)
+        self.assertEqual(self.calls("jj"), [])
+        self.assert_refused(result, "stub-j")
+        self.assertIn("error: jj shim: Push the same revision under a name that names the work", result.stderr)
+
+    def test_a_jj_binary_replaced_while_it_runs_is_still_jj(self):
+        # mise replacing jj under a running jj leaves /proc/<pid>/exe reading "…/jj (deleted)": shims/git still takes
+        # the push for jj's, and gives the refusal jj's prefix and hint.
+        w = self.jj_repo()
+        copy = self.tmp / "jjcopy"
+        copy.mkdir()
+        shutil.copy2(self.jj_bin, copy / "jj")
+        wrapper = self.tmp / "git-deleting-jj"
+        write_executable(wrapper, '#!/bin/bash\nrm -f -- "$(readlink /proc/$PPID/exe)"\n'
+                                  f'exec {shlex.quote(str(self.root / "full" / "shims" / "git"))} "$@"\n')
+        result = self.run_case([str(copy / "jj"), "--config", f"git.executable-path={wrapper}", "git", "push", "--named",
+                                "stub-j=@-"], w)
+        self.assertFalse((copy / "jj").exists(), "the wrapper did not delete the running jj")
         self.assertEqual(self.calls("jj"), [])
         self.assert_refused(result, "stub-j")
         self.assertIn("error: jj shim: Push the same revision under a name that names the work", result.stderr)

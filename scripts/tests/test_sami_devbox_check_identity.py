@@ -4,14 +4,13 @@
 metadata_account_check reads the account the metadata server serves the way every client reads it
 (GCE_METADATA_HOST: the host's relay, or a box's), and passes only on dev-box@; a server that still
 answers dev-sjawhar@ fails it, which is the check's state before the switch. identity_limits_check
-holds the four lines of what the plain dev box may not and may do: no infra-applier@ token mint (a
+holds the three lines of what the plain dev box may not do: no infra-applier@ token mint (a
 testIamPermissions answer with no permission, the token on curl's stdin, never its argv), no Envoy
-Secret read, no exec into an Envoy pod, and `theorem-session list --all` working.
+Secret read, and no exec into an Envoy pod.
 
 Technique, as test_sami_devbox_check_logins.py: the real script sourced without its dispatch, each
-function run alone. gce_metadata_stub.py is the metadata server; `gcloud`, `curl`, `kubectl` and
-`theorem-session` are stubs on PATH where a case needs them; a case may also put `theorem-session` in the
-~/.local/bin of a throwaway HOME.
+function run alone. gce_metadata_stub.py is the metadata server; `gcloud`, `curl` and `kubectl` are
+stubs on PATH where a case needs them.
 """
 
 from __future__ import annotations
@@ -84,12 +83,6 @@ case "$*" in
     *"-n envoy auth can-i create pods/exec"*) cat "$STUB_DIR/exec" ;;
     *) echo "unexpected kubectl $*" >&2; exit 2 ;;
 esac
-"""
-# Answers only `list --all`: a bare `list` shows the caller's own agents alone (theorem-labs/agent-infra#5776), so a
-# check that runs it gets exit 2 and fails its line.
-SESSION = r"""#!/bin/bash
-[[ "$*" == "list --all" ]] && exit "$(cat "$STUB_DIR/sessions")"
-exit 2
 """
 # The refusal with its reason that GKE gave sami-devbox on 2026-11-22 at 12:07Z.
 NO_WITH_REASON = (
@@ -165,32 +158,22 @@ class MetadataAccount(CheckCase):
 class IdentityLimits(CheckCase):
     def setUp(self) -> None:
         super().setUp()
-        for name, body in (("gcloud", GCLOUD), ("curl", CURL), ("kubectl", KUBECTL), ("theorem-session", SESSION)):
+        for name, body in (("gcloud", GCLOUD), ("curl", CURL), ("kubectl", KUBECTL)):
             write_stub(self.bin, name, body)
-        # A throwaway HOME: the sessions line looks in ~/.local/bin first, and must find only what a case puts there,
-        # never the real install.
-        self.local_bin.mkdir(parents=True)
-        self.env["HOME"] = str(self.root / "home")
-        self.answers(tip={}, secrets="no", exec_="no", sessions=0)
+        self.answers(tip={}, secrets="no", exec_="no")
 
-    @property
-    def local_bin(self) -> Path:
-        return self.root / "home" / ".local" / "bin"
-
-    def answers(self, tip: Mapping[str, object], secrets: str, exec_: str, sessions: int) -> None:
+    def answers(self, tip: Mapping[str, object], secrets: str, exec_: str) -> None:
         (self.root / "tip.json").write_text(json.dumps(tip), encoding="utf-8")
         (self.root / "secrets").write_text(secrets + "\n", encoding="utf-8")
         (self.root / "exec").write_text(exec_ + "\n", encoding="utf-8")
-        (self.root / "sessions").write_text(str(sessions), encoding="utf-8")
 
     def lines(self) -> dict[str, str]:
         out = self.run_function('identity_limits_check "on the host"')
-        self.assertEqual(len(out), 4, out)
+        self.assertEqual(len(out), 3, out)
         return {line.split(" ", 1)[1].split(" on the host")[0].strip(): line.split(" ", 1)[0] for line in out}
 
-    def test_the_plain_dev_box_passes_all_four(self) -> None:
-        self.assertEqual(self.lines(), {"infra-applier closed": "ok", "no envoy secrets": "ok", "no envoy exec": "ok",
-                                        "sessions": "ok"})
+    def test_the_plain_dev_box_passes_all_three(self) -> None:
+        self.assertEqual(self.lines(), {"infra-applier closed": "ok", "no envoy secrets": "ok", "no envoy exec": "ok"})
         # The token went to curl on stdin, in a config line, and never in its arguments.
         self.assertIn(f'header = "Authorization: Bearer {TOKEN}"', (self.root / "curl.stdin").read_text(encoding="utf-8"))
         argv = (self.root / "curl.argv").read_text(encoding="utf-8")
@@ -198,50 +181,22 @@ class IdentityLimits(CheckCase):
         self.assertIn("serviceAccounts/infra-applier@theorem-agent-infra.iam.gserviceaccount.com:testIamPermissions", argv)
 
     def test_the_old_account_fails_each_limit(self) -> None:
-        self.answers(tip={"permissions": ["iam.serviceAccounts.getAccessToken"]}, secrets="yes", exec_="yes", sessions=1)
+        self.answers(tip={"permissions": ["iam.serviceAccounts.getAccessToken"]}, secrets="yes", exec_="yes")
         self.assertEqual(set(self.lines().values()), {"FAIL"})
 
     def test_a_refused_or_broken_answer_is_no_pass(self) -> None:
         """An error from IAM, or from the cluster, says nothing about the grant: each is a FAIL."""
         error = {"error": {"code": 401, "message": "Request had invalid authentication credentials.", "status": "UNAUTHENTICATED"}}
-        self.answers(tip=error, secrets="error: You must be logged in to the server", exec_="", sessions=0)
+        self.answers(tip=error, secrets="error: You must be logged in to the server", exec_="")
         got = self.lines()
         self.assertEqual((got["infra-applier closed"], got["no envoy secrets"], got["no envoy exec"]), ("FAIL", "FAIL", "FAIL"))
 
     def test_a_refusal_with_or_without_its_reason_passes_and_every_other_answer_fails(self) -> None:
         for answer, want in CAN_I_ANSWERS:
             with self.subTest(answer=answer):
-                self.answers(tip={}, secrets=answer, exec_=answer, sessions=0)
+                self.answers(tip={}, secrets=answer, exec_=answer)
                 got = self.lines()
                 self.assertEqual((got["no envoy secrets"], got["no envoy exec"]), (want, want))
-
-    def sessions_line(self) -> str:
-        [line] = [line for line in self.run_function('identity_limits_check "on the host"') if " sessions " in line]
-        return line
-
-    def test_no_theorem_session_in_local_bin_or_on_path_fails_the_sessions_line_naming_its_installer(self) -> None:
-        (self.bin / "theorem-session").unlink()
-        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
-        line = self.sessions_line()
-        self.assertTrue(line.startswith("FAIL "), line)
-        self.assertIn("installers/theorem-session.sh installs it", line)
-
-    def test_theorem_session_in_local_bin_passes_when_path_lacks_it(self) -> None:
-        """installers/theorem-session.sh installs to ~/.local/bin, which a login shell's PATH holds (~/.profile) and an
-        agent session's or an ssh command's PATH lacks: the line finds it there, runs it and names it."""
-        write_stub(self.local_bin, "theorem-session", SESSION)
-        (self.bin / "theorem-session").unlink()
-        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
-        line = self.sessions_line()
-        self.assertTrue(line.startswith("ok "), line)
-        self.assertIn(f"{self.local_bin}/theorem-session list --all exits 0", line)
-
-    def test_the_local_bin_copy_runs_before_one_on_path_as_in_a_login_shell(self) -> None:
-        write_stub(self.local_bin, "theorem-session", SESSION)
-        write_stub(self.bin, "theorem-session", "#!/bin/bash\nexit 2\n")
-        line = self.sessions_line()
-        self.assertTrue(line.startswith("ok "), line)
-        self.assertIn(f"{self.local_bin}/theorem-session list --all exits 0", line)
 
     def test_a_cut_short_iam_answer_is_no_pass_even_if_the_json_is_complete(self) -> None:
         write_stub(self.bin, "curl", '#!/bin/bash\ncat >/dev/null\nprintf "{}"\nexit 18\n')
@@ -280,13 +235,6 @@ case "$*" in
     *) echo "unexpected gcloud $*" >&2; exit 2 ;;
 esac
 """
-AZ_READER = r"""#!/bin/bash
-printf '%s|%s\n' "${AZ_READER_REASON:-}" "$*" >>"$STUB_DIR/az-reader.argv"
-[[ "$*" == "account show --query "*" -o json" ]] || { echo "unexpected az-reader $*" >&2; exit 2; }
-# The real reader prints the broker's notice on stderr before az's answer on stdout (seen on sami-devbox).
-echo "agent-secrets: METADATA_READ from the broker AGENT_SECRETS_URL names (GCP Secret Manager)" >&2
-cat "$STUB_DIR/az-reader"
-"""
 DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
 GRADE = "gke_theorem-agent-infra_us-west1-b_grade-us-west1"
 # The Kueue MultiKueue manager: each check of a right to create Jobs asks it.
@@ -303,7 +251,7 @@ class RoutedOffTheBox(CheckCase):
 
     def setUp(self) -> None:
         super().setUp()
-        for name, body in (("kubectl", ROUTED_KUBECTL), ("gcloud", ROUTED_GCLOUD), ("az-reader", AZ_READER)):
+        for name, body in (("kubectl", ROUTED_KUBECTL), ("gcloud", ROUTED_GCLOUD)):
             write_stub(self.bin, name, body)
         self.plain_dev_box()
 
@@ -417,20 +365,6 @@ class RoutedOffTheBox(CheckCase):
                 [line] = self.run_function(f'SSH_PATH="{self.bin}:$SSH_PATH"; host_plain_path_kubectl')
                 self.assertTrue(line.startswith("FAIL "), line)
 
-    def test_azure_reads_go_through_az_reader(self) -> None:
-        (self.root / "az-reader").write_text(json.dumps({"user": "legion-reader", "type": "servicePrincipal",
-                                                         "subscription": "s"}), encoding="utf-8")
-        [line] = self.run_function("azure_check")
-        self.assertTrue(line.startswith("ok "), line)
-        reason, args = (self.root / "az-reader.argv").read_text(encoding="utf-8").strip().split("|", 1)
-        self.assertTrue(reason, "az-reader needs AZ_READER_REASON")
-        self.assertTrue(args.startswith("account show --query"), args)
-
-    def test_a_refused_az_reader_fails_the_azure_line(self) -> None:
-        (self.root / "az-reader").write_text("AADSTS700213: No matching federated identity record found\n", encoding="utf-8")
-        [line] = self.run_function("azure_check")
-        self.assertTrue(line.startswith("FAIL "), line)
-
 
 # Stubs for whole runs of host() and in_box(), and for boxid_check and host_identity alone. Each answers only the exact
 # target it is asked about, from a file named for it; anything else is "unexpected" and fails its line.
@@ -499,8 +433,8 @@ class WholeRunCase(CheckCase):
         ssh_bin = self.root / "ssh-bin"
         ssh_bin.mkdir()
         write_stub(ssh_bin, "kubectl", """#!/bin/bash\necho '{"kind":"JobList","items":[{}],"metadata":{}}'\n""")
-        for name, body in (("gcloud", BOX_GCLOUD), ("curl", CURL), ("kubectl", BOX_KUBECTL), ("theorem-session", SESSION),
-                           ("az-reader", AZ_READER), ("timeout", TIMEOUT), ("tailscale", TAILSCALE), ("id", ID),
+        for name, body in (("gcloud", BOX_GCLOUD), ("curl", CURL), ("kubectl", BOX_KUBECTL), ("timeout", TIMEOUT),
+                           ("tailscale", TAILSCALE), ("id", ID),
                            ("hostname", "#!/bin/bash\necho sami-devbox\n"), ("secrets", "#!/bin/bash\nexit 1\n")):
             write_stub(self.bin, name, body)
         self.env = {"HOME": str(home), "PATH": f"{self.bin}:/usr/bin:/bin", "STUB_DIR": str(self.root),
@@ -520,9 +454,7 @@ class WholeRunCase(CheckCase):
         """Every identity answer of the plain dev box."""
         for name, value in (("tip.json", "{}"), ("kubectl.envoy-secrets", "no"), ("kubectl.envoy-exec", "no"),
                             ("kubectl.build-pool", "yes"), ("kubectl.grade", "yes"), ("kubectl.boxid", "yes"),
-                            ("sessions", "0"), ("gcloud.boxid", "ok"),
-                            (f"tokeninfo.{BOXID_TOKEN}", json.dumps({"email": DEV_BOX})),
-                            ("az-reader", json.dumps({"user": "legion-reader", "type": "servicePrincipal", "subscription": "s"}))):
+                            ("gcloud.boxid", "ok"), (f"tokeninfo.{BOXID_TOKEN}", json.dumps({"email": DEV_BOX}))):
             self.set(name, value)
         (self.root / f"tokeninfo.{TOKEN}").unlink(missing_ok=True)
         if self.BOX_TOKEN_EMAIL is not None:
@@ -553,18 +485,17 @@ class TheRunsCallTheIdentityChecks(WholeRunCase):
     so a fault changes exactly its own line and adds exactly one to the count."""
 
     HOST_UNRELATED = ("host_disks host_rootfs host_units host_packages host_bwrap host_nofile dispatch_cli_check "
-                      "mise_check host_logins host_omp_logins host_owners host_guard github_check tq_check "
-                      "leak_check_host_check prepush_hook_host_check global_hooks_host_check n6_disk_host_check n6_check "
-                      "host_kernel")
+                      "mise_check host_logins host_omp_logins host_owners github_check tq_check n6_disk_host_check "
+                      "n6_check host_kernel")
     BOX_UNRELATED = ("moved_gcloud_config_check gateway_check tools_check github_check tq_check n6_check host_sshd_check "
                      "dispatch_cli_check")
     HOST = {"host: hostname": "ok", "host: user": "ok", "tailnet:": "ok", "metadata account on the host": "ok",
             "host: the VM's attached account": "note", "host: no box_credential_config.json": "ok",
             "infra-applier closed on the host": "ok", "no envoy secrets on the host": "ok",
-            "no envoy exec on the host": "ok", "sessions on the host": "ok", "ssh-PATH kubectl": "ok"}
+            "no envoy exec on the host": "ok", "ssh-PATH kubectl": "ok"}
     BOX = {"metadata account in the box": "ok", "infra-applier closed in the box": "ok", "no envoy secrets in the box": "ok",
-           "no envoy exec in the box": "ok", "sessions in the box": "ok", "build pool:": "ok", "grade pool in the box": "ok",
-           "boxid: CLOUDSDK_CONFIG=": "ok", "boxid: kubectl --kubeconfig": "ok", "Azure:": "ok"}
+           "no envoy exec in the box": "ok", "build pool:": "ok", "grade pool in the box": "ok",
+           "boxid: CLOUDSDK_CONFIG=": "ok", "boxid: kubectl --kubeconfig": "ok"}
 
     def count(self, out: list[str]) -> int:
         """The run's own failure count, which must be the number of FAIL lines it printed."""
@@ -578,8 +509,7 @@ class TheRunsCallTheIdentityChecks(WholeRunCase):
         return [(f"metadata account {where}", "GCE_METADATA_HOST", self.metadata(OLD)),
                 (f"infra-applier closed {where}", "tip.json", json.dumps({"permissions": ["iam.serviceAccounts.getAccessToken"]})),
                 (f"no envoy secrets {where}", "kubectl.envoy-secrets", "yes"),
-                (f"no envoy exec {where}", "kubectl.envoy-exec", "yes"),
-                (f"sessions {where}", "sessions", "1")]
+                (f"no envoy exec {where}", "kubectl.envoy-exec", "yes")]
 
     def assert_each_fault_fails_its_line(self, call: str, unrelated: str, want: dict[str, str],
                                          faults: list[tuple[str, str, str]]) -> None:
@@ -604,8 +534,7 @@ class TheRunsCallTheIdentityChecks(WholeRunCase):
         faults = self.faults("in the box") + [("build pool:", "kubectl.build-pool", "no"),
                                               ("grade pool in the box", "kubectl.grade", "no"),
                                               ("boxid: kubectl --kubeconfig", "kubectl.boxid", "no"),
-                                              ("boxid: CLOUDSDK_CONFIG=", "gcloud.boxid", "error"),
-                                              ("Azure:", "az-reader", "AADSTS700213: No matching federated identity record found")]
+                                              ("boxid: CLOUDSDK_CONFIG=", "gcloud.boxid", "error")]
         self.assert_each_fault_fails_its_line("in_box", self.BOX_UNRELATED, self.BOX, faults)
 
 

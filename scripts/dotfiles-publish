@@ -40,7 +40,7 @@
 #     <commit> itself would publish those commits under your push, and rebasing it onto main
 #     would drop them from the working copy, so from the files on disk. On 2026-11-02 at 15:46Z
 #     two such commits sat under an earlyoom-kill-watch commit and went into its push, which
-#     the leak check refused.
+#     was refused.
 #   - <commit>'s change is divergent (more than one commit holds it): a copy is dropped only when a
 #     copy on main@origin has its tree byte for byte, it has no children, and the working copy is
 #     not built on it; when every copy off main is such a copy, main already has the change and

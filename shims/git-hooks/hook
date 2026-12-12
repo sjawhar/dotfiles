@@ -16,7 +16,6 @@
 # back out (the last one equal to it: a git run inside a hook appends its own after it), and
 # leaves every entry the caller set: a hooks directory the caller chose there, or in any
 # config file, is the one whose hook runs, and that hook sees the caller's environment.
-# jj-push-hooks/hook does the same for the jj push gate's override.
 set -euo pipefail
 
 name="${0##*/}"

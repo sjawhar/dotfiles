@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """gh outside an agent session on a machine with no person's GitHub login gets the App's token.
 
-On sami-devbox (dispatch://INFRA-993) a host shell's gh had no token: installers/agent-spend.sh's
-`gh api` fetch failed, and a hooked push was refused because the leak check could not read the
-repository's visibility. Where the machine's own git config names `gh-app.host-profile`
-(installers/gh-app-host.sh), shims/gh mints an installation token for the call's target owner
-with `gh-app-token <profile> --owner OWNER` and gives it to gh as GH_TOKEN. gh-app-token and the
-real gh are stubs that record how they were called.
+On sami-devbox (dispatch://INFRA-993) a host shell's gh had no token. Where the machine's own git
+config names `gh-app.host-profile` (installers/gh-app-host.sh), shims/gh mints an installation
+token for the call's target owner with `gh-app-token <profile> --owner OWNER` and gives it to gh
+as GH_TOKEN. gh-app-token and the real gh are stubs that record how they were called.
 """
 
 import os
@@ -66,10 +64,10 @@ class HostToken(unittest.TestCase):
 
     def test_api_repos_path_names_the_owner(self):
         self.machine_config()
-        self.gh("api", "repos/theorem-labs/agent-infra", "--jq", ".full_name")
+        self.gh("api", "repos/theorem-labs/verification-skills", "--jq", ".full_name")
         self.assertEqual(self.recorded(), [
             "gh-app-token agent --owner theorem-labs life=1800",
-            "real gh api repos/theorem-labs/agent-infra --jq .full_name token=ghs_APP_theorem-labs",
+            "real gh api repos/theorem-labs/verification-skills --jq .full_name token=ghs_APP_theorem-labs",
         ])
 
     def test_repo_flags_name_the_owner(self):

@@ -127,8 +127,8 @@ class GitIdentityTest(Home):
 
     def test_a_remote_in_both_organizations_commits_as_cybermonk(self) -> None:
         # Both orders of the remotes: the include that comes later in .gitconfig decides, not the remote.
-        for remotes in (("https://github.com/theorem-labs/agent-infra", "https://github.com/cybermonklabs/legion.git"),
-                        ("git@github.com:cybermonklabs/legion.git", "git@github.com:theorem-labs/agent-infra.git")):
+        for remotes in (("https://github.com/theorem-labs/verification-skills", "https://github.com/cybermonklabs/legion.git"),
+                        ("git@github.com:cybermonklabs/legion.git", "git@github.com:theorem-labs/verification-skills.git")):
             with self.subTest(remotes=remotes):
                 self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
@@ -138,7 +138,7 @@ class GitIdentityTest(Home):
                     "git@github.com:Cybermonklabs/legion.git", "ssh://git@github.com/CyberMonkLabs/oh-my-pi",
                     "https://x-access-token@github.com/cybermonklabs/legion.git",
                     "https://user@github.com/cybermonklabs/legion", "https://user@github.com/CybermonkLabs/legion"):
-            for remotes in ((url,), ("https://github.com/theorem-labs/agent-infra", url)):
+            for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url)):
                 with self.subTest(remotes=remotes):
                     self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
@@ -146,10 +146,11 @@ class GitIdentityTest(Home):
         for url in ("https://github.com/cybermonklabs-other/x", "https://github.com/CybermonkLabs-other/x",
                     "https://user@github.com/cybermonklabs-other/x", "git@github.com:cybermonklabs-other/x.git"):
             with self.subTest(url=url):
-                self.assertEqual(self.commit_identity("https://github.com/theorem-labs/agent-infra", url), (THEOREM, THEOREM))
+                self.assertEqual(self.commit_identity("https://github.com/theorem-labs/verification-skills", url),
+                                 (THEOREM, THEOREM))
 
     def test_a_theorem_labs_remote_alone_commits_as_theorem(self) -> None:
-        for url in url_forms("theorem-labs/agent-infra"):
+        for url in url_forms("theorem-labs/verification-skills"):
             with self.subTest(url=url):
                 self.assertEqual(self.commit_identity(url), (THEOREM, THEOREM))
 
@@ -174,7 +175,7 @@ class GitIdentityTest(Home):
         self.assertEqual(removed, 4, "the four cybermonklabs rules were not found")
         (self.home / ".gitconfig").unlink()
         (self.home / ".gitconfig").write_text(without, encoding="utf-8")
-        self.assertEqual(self.commit_identity("https://github.com/theorem-labs/agent-infra",
+        self.assertEqual(self.commit_identity("https://github.com/theorem-labs/verification-skills",
                                               "https://github.com/cybermonklabs/legion.git"), (THEOREM, THEOREM))
 
 
@@ -759,9 +760,9 @@ class JjIdentityTest(Home):
         self.assertEqual(self.commit_identity(workspace), (CYBERMONK, CYBERMONK))
 
     def test_a_theorem_labs_checkout_commits_as_theorem_wherever_it_lives(self) -> None:
-        for path in ("Code/personal/theorem/agent-infra", "src/agent-infra"):
+        for path in ("Code/personal/theorem/verification-skills", "src/verification-skills"):
             with self.subTest(path=path):
-                repo = self.init(path, "https://github.com/theorem-labs/agent-infra")
+                repo = self.init(path, "https://github.com/theorem-labs/verification-skills")
                 self.assertEqual(self.commit_identity(repo), (THEOREM, THEOREM))
 
     def test_a_checkouts_own_git_identity_decides(self) -> None:

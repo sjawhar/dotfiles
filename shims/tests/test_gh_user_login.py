@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """No gh an agent process runs may act as the user's own GitHub login.
 
-On 2026-11-02T00:07Z an omp Python eval cell ran `gh pr review 1178 -R theorem-labs/agent-infra
+On 2026-11-02T00:07Z an omp Python eval cell ran `gh pr review 1178 -R <repository>
 --approve`; mise's python3 shim had put mise's own gh ahead of shims/gh on the kernel's PATH, gh
 read the user's login from ~/.config/gh, and the approval went out as the user.
 
@@ -140,7 +140,6 @@ class UserLogin(unittest.TestCase):
             "HOME": str(self.home), "USER": os.environ.get("USER", "u"), "LANG": "C.UTF-8",
             "XDG_RUNTIME_DIR": str(self.tmp), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.tmp}/no-bus",
             "TMPDIR": str(self.tmp), "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
-            "PUBLIC_LEAK_CHECK": "/bin/true",
             "DOTFILES_DIR": str(DOTFILES),
         }
         self.agent = {"PI_SESSION_FILE": str(self.tmp / "session.jsonl")}
@@ -210,7 +209,7 @@ class UserLogin(unittest.TestCase):
 
     def test_a_write_to_an_owner_without_the_app_goes_out_on_the_upstream_token(self):
         # An owner with no App installation gets the upstream token, and a write there goes out on it, unchanged and
-        # with no citation, after the leak checks. knives mints through gh-app-token, which here answers that token,
+        # with no citation. knives mints through gh-app-token, which here answers that token,
         # and answers `--source` with the fallback, so a shim that gated writes on it would refuse this call.
         executable(self.bin / "gh-app-token",
                    '[[ " $* " == *" --source "* ]] && { echo fallback-personal-token; exit 0; }\n'

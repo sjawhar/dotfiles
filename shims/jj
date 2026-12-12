@@ -5,9 +5,7 @@
 # disappear (AGENTC-431); a locked one survives, and `jj workspace forget` still
 # removes it. In an agent session it refuses `jj git push --deleted`, refuses a
 # push whose plan adds to a remote a bookmark whose name starts with a person
-# token (scripts/person-branch-guard), and checks outgoing GitHub pushes with the
-# shared public leak check, as it checks a person's push where the check is
-# installed; a person's DOTFILES_JJ_NO_LEAK_CHECK=1 skips it.
+# token (scripts/person-branch-guard).
 # Where scripts/omp-session-trailer says no, it drops the session's
 # Omp-Session trailer. It gives jj the commit identity git resolves for the
 # repository (git_identity), and gives an undescribed working-copy commit made
@@ -244,51 +242,58 @@ agent_context() {
     fi
     return 1
 }
-# Say so when the SSH rule, and not a session marker, made this an agent's call: the push gate
-# below then runs as `agent`, and a person whose own non-interactive ssh command this is needs
-# the escape named.
-if agent_context && [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
-    echo "jj shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
-fi
-# The shared public leak check, found as the gate and every hook find it: $PUBLIC_LEAK_CHECK, then
-# public-leak-check.sh on PATH, then the machine pointer. Sets _check and _pointer; _check may be empty or
-# name a file that is not executable.
-find_leak_check() {
-    _check="${PUBLIC_LEAK_CHECK:-}"
-    [[ -n "$_check" ]] || _check="$(command -v public-leak-check.sh 2> /dev/null || true)"
-    _pointer="${XDG_CONFIG_HOME:-${HOME:-}/.config}/public-leak-check/path"
-    if [[ -z "$_check" && -s "$_pointer" ]]; then IFS= read -r _check < "$_pointer" || true; fi
-}
-# Who the push gate runs for: `agent` in an agent session; `person` outside one, on a machine with the check
-# installed and DOTFILES_JJ_NO_LEAK_CHECK not 1; empty otherwise. Installed means some source find_leak_check reads
-# names a check, whether or not the file it names is there: a check that is named and missing is a broken install,
-# and the gate then refuses the push unless its destination is confirmed private, as the leak check's wrapper and
-# dispatcher refuse a git push. shims/git's person gate makes the same test with its copy of find_leak_check. A
-# person's own `jj git push` from a terminal reaches no ordinary git hook (jj runs git with --no-verify) and no other
-# public-check gate: shims/git leaves this public-check decision to this shim. So where the
-# check is installed this shim checks it (Sami, dispatch://BET-64/ask/0b96691d-1104-4a08-bda7-e544a32215b5: "Add a
-# hook somehow to my devbox for these leaks"). A machine where no source names a check (a laptop) is unchanged, and
-# DOTFILES_JJ_NO_LEAK_CHECK=1 skips it for one command, as `git push --no-verify` does for git. In an agent session
-# that variable is ignored and the rule is as before: without a check only a confirmed-private destination passes.
-_gate=""
+# 1 in an agent session, where the push gate runs; 0 otherwise.
+is_agent=0
 if agent_context; then
-    _gate=agent
-elif [[ "${DOTFILES_JJ_NO_LEAK_CHECK:-}" != 1 ]]; then
-    find_leak_check
-    if [[ -n "$_check" ]]; then _gate=person; fi
+    is_agent=1
+fi
+# Say so when the SSH rule, and not a session marker, made this an agent's call: the push gate
+# below then runs, and a person whose own non-interactive ssh command this is needs the escape named.
+if ((is_agent)) && [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
+    echo "jj shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
 push_refuse() {
     printf 'error: jj shim: %s\n' "$@" >&2
-    [[ "$_gate" != person ]] ||
-        printf 'error: jj shim: to push this one command without the public leak check, run it with DOTFILES_JJ_NO_LEAK_CHECK=1.\n' >&2
     exit 1
 }
-# alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a
-# command whose alias the shim cannot resolve is refused; where the push gate runs, as push_refuse refuses.
+# alias_refuse SUBJECT: the push gate, the re-author and the workspace-add lock read the expanded command, so a command
+# the shim cannot expand is refused before anything runs, an agent's or a person's: one whose alias or default command
+# the shim's decoder cannot read, one with no alias the shim can see once the whole alias listing did not decode, one
+# past the alias cap, and one whose config read failed and then, run again, succeeded (config_list). Whether that
+# command is a push is what the shim could not read, so the refusal says only that nothing was changed, as shims/git's
+# does.
 alias_refuse() {
-    [[ -z "$_gate" ]] || push_refuse "$1. Nothing was pushed."
     printf 'jj shim: %s. Nothing was changed.\n' "$1" >&2
     exit 1
+}
+# config_list NAME SUBJECT: sets the caller's config to jj's listing of NAME, each value as its config file spells it.
+# The read takes no -R, --config or --config-file: jj reads aliases and ui.default-command from the invocation context,
+# before it applies those. A read that fails, as every jj call does where jj cannot read its config, ends the shim with
+# jj's own error and status, as from jj itself: the read runs again with its error on the caller's stderr. Only a second
+# read that succeeds, which has no error of jj's to show, gets the shim's refusal (alias_refuse SUBJECT).
+config_list() {
+    local rc=0
+    local -a list=(--no-pager --color=never config list "$1" --include-defaults --template 'name ++ " = " ++ value ++ "\n"')
+    config="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${list[@]}" 2> /dev/null)" && return 0
+    (DOTFILES_JJ_SHIM="$BASHPID $_handed"; exec "$_real" "${list[@]}" > /dev/null) || rc=$?
+    ((rc == 0)) || exit "$rc"
+    alias_refuse "$2"
+}
+# alias_key NAME: sets the caller's key to the config name of the alias NAME, as `jj config list` takes it. NAME is
+# quoted as one TOML key, its quote and backslash escaped and each control character written as \uXXXX, since jj takes
+# any word as an alias name: a dot, a space or a quote in it is part of the name.
+alias_key() {
+    local char i
+    key='aliases."'
+    for ((i = 0; i < ${#1}; i++)); do
+        char="${1:i:1}"
+        case "$char" in
+            [\"\\]) key+="\\$char" ;;
+            [[:cntrl:]]) printf -v char '\\u%04X' "'$char"; key+="$char" ;;
+            *) key+="$char" ;;
+        esac
+    done
+    key+='"'
 }
 _pargs=("$@")
 # jj 0.46 global options from `jj --help`. Each value is its syntax and
@@ -360,10 +365,14 @@ jj_global_at() {
     return 0
 }
 
-# Locate a subcommand past jj 0.46's global options. Call it with the first
-# token to inspect, so nested commands use the same table.
+# Locate a subcommand past jj 0.46's global options. Call it with the first token to inspect, so nested commands use
+# the same table. It leaves _pi at the first word that is no global option, past a `--`, or at -h, --help, -V or
+# --version. _pi_option is 1 when the word there starts with `-` and is more than `-`, an option the table does not
+# name: clap finds no command there. A lone `-` is a word, as it is to clap, and so is a word after `--`, whatever it
+# starts with.
 command_index() {
     _pi="${1:-0}"
+    _pi_option=0
     while ((_pi < ${#_pargs[@]})); do
         if jj_global_at "$_pi"; then
             case "$_jj_global_name" in
@@ -374,7 +383,7 @@ command_index() {
         fi
         case "${_pargs[_pi]}" in
             --) _pi=$((_pi + 1)); break ;;
-            -*) break ;;
+            -?*) _pi_option=1; break ;;
             *) break ;;
         esac
     done
@@ -414,7 +423,7 @@ workspace_root() {
 command_index
 if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     _jj_probe_command=""
-    if ((_pi < ${#_pargs[@]})) && [[ "${_pargs[_pi]}" != -* ]]; then
+    if ((_pi < ${#_pargs[@]} && !_pi_option)); then
         _jj_probe_command="${_pargs[_pi]}"
     fi
     _jj_probe_index=0
@@ -431,45 +440,39 @@ if [[ "${DOTFILES_JJ_SHIM_READ_GLOBALS:-}" == 1 ]]; then
     printf '%s\0%s\0' "$_jj_probe_command" "$(workspace_root "$(repository_option)")"
     exit 0
 fi
-# Expand aliases for every caller, so the push gate, the re-author and the workspace-add lock read the argv jj executes.
-# Agents retain the eight-level cap; people get 64 levels and leave a cycle to
-# jj, which reports its recursive-alias error without running the command.
-resolve_aliases() {
-    local name config="" loaded=0 depth cap
-    local -a alias=()
-    local -A seen=()
-    if [[ "$_gate" == agent ]]; then cap=8; else cap=64; fi
-    for ((depth = 0; depth <= cap; depth++)); do
-        name="${_pargs[_pi]:-}"
-        case "$name" in
-            "" | -h | --help | -V | --version | abandon | absorb | backout | bisect | bookmark | b | commit | ci | config | describe | desc | diff | diffedit | duplicate | edit | evolog | file | fix | gerrit | git | help | interdiff | log | metaedit | new | next | op | operation | parallelize | prev | rebase | redo | resolve | restore | revert | root | show | sign | simplify-parents | sparse | split | squash | status | st | tag | undo | unsign | util | version | workspace) return 0 ;;
-        esac
-        if ((depth >= cap)); then
-            alias_refuse "alias expansion exceeds $cap levels"
-        fi
-        if [[ "$_gate" != agent && -n "${seen[$name]:-}" ]]; then
-            return 0
-        fi
-        seen[$name]=1
-        if ((loaded == 0)); then
-            # jj expands aliases in its invocation context BEFORE applying -R
-            # or --config/--config-file. Including those here could read a
-            # different alias from the one jj will execute.
-            if ! config="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" --no-pager --color=never config list aliases --include-defaults --template 'name ++ " = " ++ value ++ "\n"' 2>/dev/null)"; then
-                alias_refuse "cannot read alias configuration for $name"
-            fi
-            loaded=1
-        fi
-        # Decode TOML without shell evaluation; NUL delimiters preserve every
-        # alias argument, including whitespace and newlines. Empty/error output
-        # from the decoder is a refusal, never an unguarded fallback.
-        mapfile -d '' -t alias < <("$_py" -I -c '
+# With no command, jj runs ui.default-command, and expands aliases in it as in any command. jj reads it as it reads
+# aliases, from the invocation context before -R and --config, and uses it only when clap finds no command and is asked
+# for no help and no version. The shim inserts it only when there is no word past the global options, or an option
+# there that is none of them (a lone `-` is a word); that option does not start with -h or -V (a bundle of short
+# options, -hV or -Vh, which clap reads as a request for help or the version); and no argument is -h, --help, -V or
+# --version. A string is one word, a list is its words. A value jj has becomes the command here, before alias
+# expansion, so every check below reads the command jj runs. With no value, jj runs log and prints a hint: the
+# arguments stay as they are.
+default_command() {
+    local config arg i
+    # A plain value on one line: a string, or a list of strings, with no quote, backslash or control character in them.
+    # Split at its quotes, its words are the fields of odd index.
+    local plain='^ui\.default-command = ("[^"\\[:cntrl:]]*"|\[("[^"\\[:cntrl:]]*"(, "[^"\\[:cntrl:]]*")*)?\])$'
+    local -a words=() fields=()
+    ((_pi >= ${#_pargs[@]} || _pi_option)) || return 0
+    [[ "${_pargs[_pi]:-}" != -[hV]* ]] || return 0
+    for arg in "${_pargs[@]}"; do
+        case "$arg" in -h | --help | -V | --version) return 0 ;; esac
+    done
+    config_list ui.default-command "cannot read ui.default-command"
+    [[ -n "$config" ]] || return 0
+    if [[ "$config" =~ $plain ]]; then
+        IFS='"' read -ra fields <<< "${BASH_REMATCH[1]}"
+        for ((i = 1; i < ${#fields[@]}; i += 2)); do words+=("${fields[i]}"); done
+    else
+        # jj prints the value as its config file spells it, so the decoder reads it as TOML, as it reads an alias.
+        mapfile -d '' -t words < <("$_py" -I -c '
 import sys, tomllib
 try:
-    value = tomllib.loads(sys.stdin.read()).get("aliases", {}).get(sys.argv[1])
-    if value is None:
-        result = ["missing"]
-    elif isinstance(value, list) and value and all(isinstance(v, str) and "\0" not in v for v in value):
+    value = tomllib.loads(sys.stdin.read())["ui"]["default-command"]
+    if isinstance(value, str):
+        value = [value]
+    if isinstance(value, list) and all(isinstance(v, str) and "\0" not in v for v in value):
         result = ["found", *value]
     else:
         result = ["error"]
@@ -477,15 +480,115 @@ except Exception:
     result = ["error"]
 for value in result:
     sys.stdout.buffer.write(value.encode() + b"\0")
-' "$name" <<< "$config")
+' <<< "$config")
+        [[ "${words[0]:-}" == found ]] || alias_refuse "cannot read ui.default-command"
+        words=("${words[@]:1}")
+    fi
+    _pargs=("${words[@]}" "${_pargs[@]}")
+    command_index
+}
+# Expand aliases for every caller, so the push gate, the re-author and the workspace-add lock read the argv jj executes.
+# Only the names jj keeps for itself skip the lookup: each of its commands, the hidden `debug` included, and each alias
+# it gives one of them (op, evolution-log and the hidden obslog). A user's alias of one of those names is not run: jj
+# warns and runs its own command. jj's default aliases (b, ci, desc, st) are config that a user's alias replaces, so
+# they are looked up like any other name, and `ci` resolves to `commit`.
+# Agents retain the eight-level cap; people get 64 levels and leave a cycle to
+# jj, which reports its recursive-alias error without running the command.
+resolve_aliases() {
+    local name config="" loaded=0 plain=1 whole=1 depth cap line word key
+    # One alias of jj's listing on one line: a bare name and a list of strings with no quote, backslash or control
+    # character in them. A table alias's line (aliases.NAME.definition = […]) is not one, so its listing goes to the
+    # decoder.
+    local entry='^aliases\.[A-Za-z0-9_-]+ = \[("[^"\\[:cntrl:]]*"(, "[^"\\[:cntrl:]]*")*)?\]$'
+    # Decode TOML without shell evaluation; NUL delimiters preserve every alias argument, including whitespace and
+    # newlines. Empty or error output from the decoder is a refusal for everyone (alias_refuse), never an unguarded
+    # fallback.
+    # jj takes an alias as a list or as a table whose `definition` is that list (listed as
+    # aliases.NAME.definition); jj ignores the table's `doc` and any key it does not know, and a table whose
+    # `enabled` is false is no alias to jj, so the decoder reads none from it, as from a table with no list. A listing
+    # that is no TOML to Python's tomllib is `undecodable`.
+    local decode='
+import sys, tomllib
+try:
+    value = tomllib.loads(sys.stdin.read()).get("aliases", {}).get(sys.argv[1])
+    if isinstance(value, dict) and value.get("enabled", True) is True:
+        value = value.get("definition", {})
+    if value is None:
+        result = ["missing"]
+    elif isinstance(value, list) and value and all(isinstance(v, str) and "\0" not in v for v in value):
+        result = ["found", *value]
+    else:
+        result = ["error"]
+except tomllib.TOMLDecodeError:
+    result = ["undecodable"]
+except Exception:
+    result = ["error"]
+for value in result:
+    sys.stdout.buffer.write(value.encode() + b"\0")
+'
+    local -a alias=()
+    local -A seen=() names=()
+    if ((is_agent)); then cap=8; else cap=64; fi
+    for ((depth = 0; depth <= cap; depth++)); do
+        name="${_pargs[_pi]:-}"
+        case "$name" in
+            "" | -h | --help | -V | --version | abandon | absorb | arrange | bisect | bookmark | commit | config | converge | debug | describe | diff | diffedit | duplicate | edit | evolog | evolution-log | file | fix | gerrit | git | help | interdiff | log | metaedit | new | next | obslog | op | operation | parallelize | prev | rebase | redo | resolve | restore | revert | root | run | show | sign | simplify-parents | sparse | split | squash | status | tag | undo | unsign | util | version | workspace) return 0 ;;
+        esac
+        if ((depth >= cap)); then
+            alias_refuse "alias expansion exceeds $cap levels"
+        fi
+        if ((!is_agent)) && [[ -n "${seen[$name]:-}" ]]; then
+            return 0
+        fi
+        seen[$name]=1
+        if ((loaded == 0)); then
+            config_list aliases "cannot read alias configuration for $name"
+            loaded=1
+            # jj prints each value as its config file spells it, so a value over several lines (a string, a list,
+            # a table) can hold a line that reads as another alias. A listing is plain when every line is one whole
+            # alias and no name comes twice: then each line is an alias jj has.
+            while IFS= read -r line; do
+                if [[ "$line" =~ $entry && -z "${names[${line%% = *}]:-}" ]]; then
+                    names[${line%% = *}]=1
+                else
+                    plain=0
+                    break
+                fi
+            done <<< "$config"
+        fi
+        # A default alias that a plain listing shows with jj's own value is expanded here, with no decoder start; every
+        # other alias, and every alias of a listing that is not plain, goes to the decoder.
+        case "$name" in b) word=bookmark ;; ci) word=commit ;; desc) word=describe ;; st) word=status ;; *) word="" ;; esac
+        if ((plain)) && [[ -n "$word" && $'\n'"$config"$'\n' == *$'\n'"aliases.$name = [\"$word\"]"$'\n'* ]]; then
+            _pargs=("${_pargs[@]:0:_pi}" "$word" "${_pargs[@]:_pi+1}")
+            command_index
+            continue
+        fi
+        # jj 0.46 reads TOML 1.1 and tomllib reads 1.0, so one alias written with 1.1's \xHH or \e escape makes the
+        # whole listing undecodable. From then on each name is read alone, `config list aliases."NAME"`, which prints
+        # that alias's lines only (a table's `definition` and `doc` both) and nothing for a name with no alias. Such a
+        # name is then refused, an agent's or a person's: each command jj has skipped the lookup above, so jj can run
+        # this name only as an alias the shim cannot see, such as one in an `aliases` table that a layer scoped to
+        # `jj config` replaces for the shim's reads alone. With the whole listing decoded, a name with no alias runs
+        # as jj runs it.
+        if ((whole)); then
+            mapfile -d '' -t alias < <("$_py" -I -c "$decode" "$name" <<< "$config")
+            [[ "${alias[0]:-}" != undecodable ]] || whole=0
+        fi
+        if ((!whole)); then
+            alias_key "$name"
+            config_list "$key" "cannot read alias configuration for $name"
+            mapfile -d '' -t alias < <("$_py" -I -c "$decode" "$name" <<< "$config")
+        fi
         case "${alias[0]:-}" in
-            missing) return 0 ;;
+            missing) ((whole)) || alias_refuse "cannot resolve alias $name"; return 0 ;;
             found) _pargs=("${_pargs[@]:0:_pi}" "${alias[@]:1}" "${_pargs[@]:_pi+1}") ;;
             *) alias_refuse "cannot resolve alias $name" ;;
         esac
         command_index
     done
 }
+default_command
 resolve_aliases
 set -- "${_pargs[@]}"
 _jj_git_pi=-1
@@ -495,7 +598,7 @@ if [[ "${_pargs[_pi]:-}" == git ]]; then
     _jj_git_pi=$_pi
     _pi=$_jj_outer_pi
 fi
-if [[ "$_gate" == agent && $_jj_git_pi -ge 0 && "${_pargs[_jj_git_pi]:-}" == push ]]; then
+if ((is_agent && _jj_git_pi >= 0)) && [[ "${_pargs[_jj_git_pi]:-}" == push ]]; then
     _jj_deleted_index=$((_jj_git_pi + 1))
     while ((_jj_deleted_index < ${#_pargs[@]})); do
         _parg="${_pargs[_jj_deleted_index]}"
@@ -672,15 +775,15 @@ identity_git() {
 git_identity
 
 push_gate() {
-    local target out rc=0 a remote="" kind ref action old new url urls slug check pointer visibility line start index dry=0 tag_object
-    local zero=0000000000000000000000000000000000000000
+    local target out rc=0 a remote="" kind ref action new line start index dry=0
     local scripts="$_shim_dir/../scripts"
     local header='^Changes to push to (.+):$'
     local update='^  (bookmark|tag): (.+) \[(.*)\]$'
     local add='^add to ([0-9a-f]+)$' delete='^delete from ([0-9a-f]+)$'
     local move='^move (forward|backward|sideways) from ([0-9a-f]+) to ([0-9a-f]+)$'
-    local -a display=() remotes=() adds=()
-    local -A updates=()
+    local -a display=() remotes=() refspecs=()
+    # Each remote's `<commit>:refs/heads/<bookmark>` lines, one for each bookmark the plan adds there.
+    local -A adds=()
     start=$((_jj_git_pi + 1))
     index=$start
     while ((index < ${#_pargs[@]})); do
@@ -698,48 +801,35 @@ push_gate() {
     [[ -n "$target" ]] || push_refuse "cannot find the backing git repository. Nothing was pushed."
 
     # jj resolves the caller's selectors and remote patterns itself. Never run
-    # the real push until every destination's dry-run updates pass the check.
+    # the real push until the branch-name check below has read every destination's dry-run updates.
     out="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "$@" --dry-run --color=never 2>&1)" || rc=$?
     if ((rc)); then printf '%s\n' "$out" >&2; exit "$rc"; fi
     if [[ -z "$out" ]]; then
-        # --quiet hides the plan. First run above retains every argument; a
-        # second dry-run changes only that rendering flag, never push selection.
+        # --quiet, or ui.quiet in any config jj reads, hides the plan. First run above retains every argument; a
+        # second dry-run changes only that rendering, never push selection: it drops --quiet, which wins over
+        # every config, and sets ui.quiet=false after every config the caller gave.
         for a in "$@"; do [[ "$a" == --quiet ]] || display+=("$a"); done
-        out="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${display[@]}" --dry-run --color=never 2>&1)" || rc=$?
+        out="$(DOTFILES_JJ_SHIM="$BASHPID $_handed" "$_real" "${display[@]}" --dry-run --color=never --config ui.quiet=false 2>&1)" || rc=$?
         if ((rc)); then printf '%s\n' "$out" >&2; exit "$rc"; fi
     fi
     while IFS= read -r line; do
         if [[ "$line" =~ $header ]]; then
             remote="${BASH_REMATCH[1]}"
             remotes+=("$remote")
-            updates["$remote"]=""
+            adds["$remote"]=""
         elif [[ "$line" =~ $update ]]; then
             [[ -n "$remote" ]] || push_refuse "cannot parse jj's dry-run destination. Nothing was pushed."
             kind="${BASH_REMATCH[1]}" ref="${BASH_REMATCH[2]}" action="${BASH_REMATCH[3]}"
-            old="$zero" new="$zero"
-            if [[ "$action" =~ $add ]]; then new="${BASH_REMATCH[1]}"
-            elif [[ "$action" =~ $delete ]]; then old="${BASH_REMATCH[1]}"
-            elif [[ "$action" =~ $move ]]; then old="${BASH_REMATCH[2]}" new="${BASH_REMATCH[3]}"
-            else push_refuse "cannot parse a jj dry-run update. Nothing was pushed."
-            fi
-            if [[ "$new" != "$zero" ]]; then
-                new="$(git --git-dir="$target" rev-parse --verify "$new^{commit}" 2>/dev/null)" ||
-                    push_refuse "cannot resolve jj's outgoing commit. Nothing was pushed."
-                # jj's plan names a tag's commit, but jj pushes the backing repository's tag ref, an annotated tag's
-                # object and its message included, so the check reads that object. A ref that names another commit
-                # leaves unknown what jj sends.
-                if [[ "$kind" == tag ]] && tag_object="$(git --git-dir="$target" rev-parse --verify --quiet "refs/tags/$ref" 2>/dev/null)"; then
-                    [[ "$(git --git-dir="$target" rev-parse --verify "$tag_object^{commit}" 2>/dev/null)" == "$new" ]] ||
-                        push_refuse "cannot tell which object jj sends for a tag in the plan. Nothing was pushed."
-                    new="$tag_object"
+            if [[ "$action" =~ $add ]]; then
+                new="${BASH_REMATCH[1]}"
+                if [[ "$kind" == bookmark ]]; then
+                    new="$(git --git-dir="$target" rev-parse --verify "$new^{commit}" 2>/dev/null)" ||
+                        push_refuse "cannot resolve jj's outgoing commit. Nothing was pushed."
+                    adds["$remote"]+="$new:refs/heads/$ref"$'\n'
                 fi
+            elif [[ ! "$action" =~ $delete && ! "$action" =~ $move ]]; then
+                push_refuse "cannot parse a jj dry-run update. Nothing was pushed."
             fi
-            if [[ "$old" != "$zero" ]]; then
-                old="$(git --git-dir="$target" rev-parse --verify "$old^{commit}" 2>/dev/null)" ||
-                    push_refuse "cannot resolve jj's remote commit. Nothing was pushed."
-            fi
-            if [[ "$kind" == bookmark ]]; then ref="refs/heads/$ref"; else ref="refs/tags/$ref"; fi
-            updates["$remote"]+="$ref $new $ref $old"$'\n'
         elif [[ -n "$remote" && "$line" == '  '* ]]; then
             push_refuse "cannot parse a jj dry-run update. Nothing was pushed."
         fi
@@ -750,50 +840,21 @@ push_gate() {
     fi
     # In an agent session, a bookmark the plan adds to a remote, whose name starts with a person token, is
     # refused before anything is pushed: scripts/person-branch-guard asks the remote whether it holds the name,
-    # and prints the refusal with jj's hint. A move or a delete creates nothing and is not sent to it, and
+    # and prints the refusal with jj's hint. A move, a delete or a tag creates no branch and is not sent to it, and
     # neither is the caller's own --dry-run. The guard's read runs the git on PATH, shims/git, which lets a dry
     # run through unchecked; the push jj then runs through shims/git is checked there again.
-    if [[ "$_gate" == agent ]] && ((!dry)); then
+    if ((!dry)); then
         for remote in "${remotes[@]}"; do
-            adds=()
-            while read -r ref new _ old; do
-                if [[ "$old" == "$zero" && "$new" != "$zero" && "$ref" == refs/heads/?* ]]; then adds+=("$new:$ref"); fi
-            done <<< "${updates[$remote]}"
-            ((${#adds[@]})) || continue
+            [[ -n "${adds[$remote]}" ]] || continue
+            mapfile -t refspecs <<< "${adds[$remote]%$'\n'}"
             rc=0
-            "$scripts/person-branch-guard" jj git --git-dir="$target" -- "$remote" "${adds[@]}" || rc=$?
+            "$scripts/person-branch-guard" jj git --git-dir="$target" -- "$remote" "${refspecs[@]}" || rc=$?
             if ((rc == 3)); then exit 1; fi
             if ((rc)); then printf 'error: jj shim: the branch-name check failed (exit %s); the push goes on.\n' "$rc" >&2; fi
         done
     fi
-    find_leak_check
-    check="$_check" pointer="$_pointer"
-    for remote in "${remotes[@]}"; do
-        urls="$(git --git-dir="$target" remote get-url --push --all "$remote" 2>/dev/null)" ||
-            push_refuse "cannot read push remote $remote. Nothing was pushed."
-        [[ -n "$urls" ]] || push_refuse "push remote $remote has no URL. Nothing was pushed."
-        while IFS= read -r url; do
-            slug="$("$scripts/github-repo-visibility" --slug "$url")" ||
-                push_refuse "cannot identify push remote $remote. Nothing was pushed."
-            [[ "$slug" != not-github ]] || continue
-            [[ -n "${updates[$remote]}" ]] || push_refuse "jj's dry-run gave no updates for $remote. Nothing was pushed."
-            if [[ ! -x "$check" ]]; then
-                visibility="$("$scripts/github-repo-visibility" "$url")" || visibility=""
-                [[ "$visibility" != private ]] || continue
-                push_refuse "this machine has no public leak check, and $remote is not confirmed private. Nothing was pushed." \
-                    "Point PUBLIC_LEAK_CHECK at the check, put public-leak-check.sh on PATH, or write its path in $pointer."
-            fi
-            rc=0
-            out="$(GIT_DIR="$target" bash "$check" "$remote" "$url" 2>&1 <<< "${updates[$remote]}")" || rc=$?
-            if ((rc)); then
-                while IFS= read -r line; do printf 'error: %s\n' "$line"; done <<< "$out" >&2
-                push_refuse "the public leak check did not pass (exit $rc). Nothing was pushed."
-            fi
-            [[ -z "$out" ]] || printf '%s\n' "$out" >&2
-        done <<< "$urls"
-    done
 }
-if [[ -n "$_gate" && $_jj_git_pi -ge 0 && "${_pargs[_jj_git_pi]:-}" == push ]]; then
+if ((is_agent && _jj_git_pi >= 0)) && [[ "${_pargs[_jj_git_pi]:-}" == push ]]; then
     # Execute the same expanded argv that is checked, not a second alias lookup.
     push_gate "$@"
 fi
@@ -807,12 +868,12 @@ _jj_no_edit=0
 # before jj runs (below).
 _jj_opens_editor=0
 
-# jj_parse_command: reads commit, ci, describe, desc and new for the re-author below: the caller's global options, the
+# jj_parse_command: reads commit, describe and new for the re-author below: the caller's global options, the
 # revisions named, --no-edit, and whether jj opens an editor (no -m and, for describe, no --stdin, or --editor) or a
 # diff editor (commit -i or --tool). An option it cannot read leaves the command to jj, with no re-author.
 jj_parse_command() {
     local index=0 token after_options=0 message=0 stdin=0 editor=0 interactive=0
-    case "${_pargs[_pi]:-}" in commit | ci | describe | desc | new) _jj_command="${_pargs[_pi]}" ;; *) return 0 ;; esac
+    case "${_pargs[_pi]:-}" in commit | describe | new) _jj_command="${_pargs[_pi]}" ;; *) return 0 ;; esac
     while ((index < ${#_pargs[@]})); do
         token="${_pargs[index]}"
         if ((index == _pi)); then
@@ -820,7 +881,7 @@ jj_parse_command() {
             continue
         fi
         if ((after_options)); then
-            case "$_jj_command" in describe | desc | new) _jj_revisions+=("$token") ;; esac
+            case "$_jj_command" in describe | new) _jj_revisions+=("$token") ;; esac
             ((index += 1))
             continue
         fi
@@ -854,7 +915,7 @@ jj_parse_command() {
             -m?* | --message=*) message=1; ((index += 1)); continue ;;
         esac
         case "$_jj_command" in
-            commit | ci)
+            commit)
                 case "$token" in
                     -i | --interactive | --tool=*) interactive=1 ;;
                     --tool)
@@ -867,7 +928,7 @@ jj_parse_command() {
                     -*) _jj_command=""; return 0 ;;
                 esac
                 ;;
-            describe | desc)
+            describe)
                 case "$token" in
                     -r | --revision)
                         if ((index + 1 >= ${#_pargs[@]})); then _jj_command=""; return 0; fi
@@ -902,8 +963,8 @@ jj_parse_command() {
         ((index += 1))
     done
     case "$_jj_command" in
-        commit | ci) if ((!message || editor || interactive)); then _jj_opens_editor=1; fi ;;
-        describe | desc) if ((!message && !stdin || editor)); then _jj_opens_editor=1; fi ;;
+        commit) if ((!message || editor || interactive)); then _jj_opens_editor=1; fi ;;
+        describe) if ((!message && !stdin || editor)); then _jj_opens_editor=1; fi ;;
     esac
     return 0
 }
@@ -986,7 +1047,7 @@ _pargs=("$@")
 command_index
 if [[ ":${JJ_CONFIG:-}:" == *"/omp-attribution-"* ]]; then
     case "${_pargs[_pi]:-}" in
-        "" | log | st | status | show | diff | evolog | interdiff | op | help | config | version | root | file | bookmark | b | tag | workspace | sparse | util | git) ;;
+        "" | log | status | show | diff | evolog | evolution-log | obslog | interdiff | op | operation | help | config | version | root | file | bookmark | tag | workspace | sparse | util | git) ;;
         *)
             trailer_on "$@" || _pre=(--config 'templates.commit_trailers=""' --config 'revset-aliases."immutable_heads()"="builtin_immutable_heads()"')
             ;;

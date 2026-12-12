@@ -60,49 +60,6 @@ jobs:
           tests: shims/tests
           path-after: ${{ steps.python-shim.outputs.dir }}
           skips: |
-            # They need the installed public leak check, theorem-labs/agent-infra's leak-check/, which is private: the
-            # public CI of this repository cannot fetch it. Each one's own skip message says what it needs. The ones
-            # named <case>_with_the_installed_check are the installed-check forms of a case that runs here with the
-            # tests' fixture check (also_with_the_installed_check in test_jj_push_leak_gate.py).
-            # The installed check's own behaviour:
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_private_push_url_first_does_not_hide_the_commit
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_clean_push_runs_the_check_and_pushes
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_visibility_failure_is_not_called_leaked_text
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_other_names_and_url_forms_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_every_other_target_of_a_guarded_checkout_is_decided_by_the_check_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_the_cache_decides_and_an_unreadable_one_refuses_with_the_installed_check
-            # They need the installed public leak check: their installed-check forms caught faults of its releases.
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_transport_prefixed_url_is_guarded_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_checkouts_own_ssh_command_makes_an_alias_unknown_with_the_installed_check
-            # They need the installed public leak check: sweep-hooks.sh, which its tag installs.
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_guarded_is_the_sweepers_rule
-            # They need the installed public leak check: the pre-push hook its tag installs (install-prepush-hook.sh).
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_the_same_verdict_as_the_git_hook
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_without_the_dispatcher_an_executable_wrapper_checks_alone_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_without_the_dispatcher_a_non_executable_wrapper_is_checked_by_the_shim_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_an_unsearchable_parent_of_the_cache_refuses_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_cache_behind_a_symlink_into_an_unsearchable_directory_refuses_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_remote_path_with_a_space_is_read_whole_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_an_ssh_alias_with_a_hash_or_question_mark_is_guarded_with_the_installed_check
-            # They need the installed public leak check: the global hooks dispatcher its tag installs (install-global-hooks.sh).
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_with_the_global_dispatcher_a_fresh_clone_is_checked_once
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_with_the_global_dispatcher_a_checkout_holding_the_wrapper_is_checked_once
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_with_the_global_dispatcher_a_husky_hooks_path_is_checked_once
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_non_executable_wrapper_in_its_own_hooks_path_is_checked_by_the_shim_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_an_executable_wrapper_in_its_own_hooks_path_still_checks_alone_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_with_the_global_dispatcher_a_non_executable_wrapper_is_checked_once
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_an_empty_local_hooks_path_is_checked_by_the_shim
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_an_empty_worktree_hooks_path_is_checked_by_the_shim
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_with_the_global_dispatcher_the_shim_adds_no_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_persons_push_through_the_dispatcher_is_checked_once
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_persons_push_with_a_husky_hooks_path_is_checked_by_the_shim_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_persons_no_verify_push_with_a_husky_hooks_path_is_the_users_choice_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_a_persons_url_push_from_an_unguarded_checkout_is_checked_with_the_installed_check
-            shims/tests/test_jj_push_leak_gate.py::JjPushLeakGateTest::test_an_agents_url_push_from_an_unguarded_checkout_is_checked_with_the_installed_check
-            # They need the global hooks dispatcher of the public leak check's tag (install-global-hooks.sh and its
-            # global-hooks/), from the same private repository.
-            shims/tests/test_git_commit_trailer.py::GitCommitTrailerTest::test_with_the_global_dispatcher_a_merge_carries_one_trailer_and_each_hook_runs_once
-            shims/tests/test_git_commit_trailer.py::GitCommitTrailerTest::test_with_the_global_dispatcher_plain_git_runs_each_repository_hook_once
             # They run inside InShimEnvironment, in google-user-token's own uv environment, which has the shim's
             # imports; InShimEnvironment fails when one of them fails there.
             shims/tests/test_google_user_token.py::ScopeExpansion

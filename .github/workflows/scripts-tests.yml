@@ -33,17 +33,16 @@ jobs:
       #   - socat and inotify-tools, from Ubuntu as on sami-devbox: test_agentbox_tmux_guard.py, and
       #     test_tmux_attention.py's cockpit view.
       #   - The pins the tests resolve through mise or find on PATH: jj, knives, yq, bun (which
-      #     `agentbox move` runs to read an omp's launch flags), tmux, codegraph, the Azure CLI, and
+      #     `agentbox move` runs to read an omp's launch flags), tmux, codegraph, and
       #     age (test_secretsd_installer_config.py runs the pinned age-keygen, which `mise which`
-      #     finds). test_az_reader.py runs the real az; the runner's own az started no telemetry
-      #     uploader in the test's control (run 44875049666).
+      #     finds).
       - uses: ./.github/actions/dev-box-tools
         with:
           apt: zsh socat inotify-tools
           tools: >-
             github:sjawhar/jj github:sjawhar/knives yq bun github:sjawhar/tmux-builds
-            github:colbymchenry/codegraph pipx:azure-cli age
-          binaries: jj knives yq bun tmux codegraph az age
+            github:colbymchenry/codegraph age
+          binaries: jj knives yq bun tmux codegraph age
       # sami-devbox's layout, where the tests read it:
       #   - Unprivileged user namespaces, which Ubuntu 24.04's AppArmor restricts and sami-devbox
       #     allows (kernel.apparmor_restrict_unprivileged_userns reads 0 there): the mount tests of

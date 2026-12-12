@@ -1199,7 +1199,7 @@ route_get_credentials_kubeconfig() {
 # what it finds and prints nothing when there is nothing to remove. There is no separate read: a
 # grep for the Azure path reported as a bare grep on a credential store, which reads to a human
 # like an exfiltration and cost one [high] triage. GCLOUD_CHILD does not exempt either of them --
-# it wants the SDK's bundled interpreter with empty arguments (monitoring/host/guard.sh) -- so
+# it wants the SDK's bundled interpreter with empty arguments (the host monitor's rule) -- so
 # the fix is to not read, not to be excused for reading.
 AZURE_IMDS_TOKEN_PATH=/metadata/identity/oauth2/token
 

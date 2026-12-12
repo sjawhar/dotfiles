@@ -3,8 +3,8 @@
 # shims/claude and shims/codex. `agent_spend_env AGENT [AGENT ARGS…]` exports it; AGENT is the harness's name (omp,
 # claude, codex), the args are the ones the harness gets (read for a resumed session's id). It never exits the caller.
 #
-# theorem-labs/agent-infra spend/SETUP.md, dispatch://INFRA-165 and dispatch://INFRA-832: installers/agent-spend.sh runs
-# that repository's spend/client/agent-spend-setup, which writes the collector's tailnet endpoint
+# theorem-labs/agent-infra spend/SETUP.md, dispatch://INFRA-165 and dispatch://INFRA-832: the company's spend setup,
+# which these dotfiles do not run, writes the collector's tailnet endpoint
 # (svc:spend's tailnet address) to ~/.config/agent-spend/endpoint and the settings each harness reads (Claude Code's
 # settings.json, Codex's config.toml block, omp's .env per profile). The tailnet endpoint takes no token: this machine
 # reaches it as a device of Theorem's tailnet. This function adds what those settings cannot: each launch's own tags.
@@ -34,26 +34,11 @@
 # OTEL_RESOURCE_ATTRIBUTES from the environment). No harness gets a header from here, and each loses a generic,
 # metrics, traces or logs header it inherited (an earlier version of this function gave omp the public endpoint's
 # token in its traces header). The exporter switches are set for every harness.
-# When the endpoint file is missing or empty (the setup has not run here), the launch first runs the setup again, as
-# installers/agent-spend.sh last ran it, at most once in 10 minutes (agent_spend_retry).
-agent_spend_retry() {
-    local cache="${XDG_CACHE_HOME:-${HOME:-}/.cache}/agent-spend" a args=()
-    [[ -r "$cache/agent-spend-setup" && -r "$cache/args" ]] && command -v python3 > /dev/null || return 0
-    [[ -z "$(find "$cache/retry.stamp" -mmin -10 2> /dev/null)" ]] || return 0
-    : > "$cache/retry.stamp" 2> /dev/null || return 0
-    while IFS= read -r a; do args+=("$a"); done < "$cache/args"
-    local run=(env -u CLAUDE_CONFIG_DIR python3 "$cache/agent-spend-setup" ${args[@]+"${args[@]}"} --no-test)
-    ! command -v timeout > /dev/null || run=(timeout 30 "${run[@]}")
-    "${run[@]}" < /dev/null > "$cache/retry.log" 2>&1 \
-        || echo "agent-spend: the spend setup has not run here and could not run now ($cache/retry.log); this session exports no spend records" >&2
-}
-
 agent_spend_env() {
     local agent="${1##*/}"
     shift
     local dotfiles="${DOTFILES_DIR:-${HOME:-}/.dotfiles}"
     local conf="$dotfiles/agent-spend" local_dir="${XDG_CONFIG_HOME:-${HOME:-}/.config}/agent-spend"
-    [[ -s "$local_dir/endpoint" ]] || agent_spend_retry
     [[ -s "$local_dir/endpoint" ]] || return 0
     local endpoint
     endpoint="$(< "$local_dir/endpoint")"
