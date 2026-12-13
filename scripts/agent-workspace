@@ -30,6 +30,12 @@ The three shapes, and when each is right:
                            the caller who genuinely needs the source to be irrelevant; it prints
                            what the copy cost.
 
+BRANCH AND BASE. Every shape honors --branch and --base or refuses them; none drops one. A
+worktree and --separate-repo resolve --base in the source, --independent in the new clone (a full
+sha origin did not send is fetched). A jj workspace takes --base as its revision and refuses
+--branch, since it has no current branch. On 2026-12-13 --independent dropped both without a word
+and a worker built on origin's default branch until it noticed.
+
 THE HAZARD. A worktree and a `--shared` clone both die with their source.
 
   - Remove or move `~/src/<repo>` and every worktree of it, and every `--shared` clone of it,
@@ -70,6 +76,7 @@ from __future__ import annotations
 import argparse
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -87,6 +94,9 @@ NVME = Path("/mnt/nvme")
 # the git shim did not lock. Each shim lets a `git worktree remove` past either only inside a
 # session. They are the locks `rm` takes off; any other lock is someone's claim on the tree.
 ADD_LOCKS = ("agent session: locked on add (AGENTC-431)", "jj shim: locked on add (AGENTC-431)")
+# A full commit id, sha-1 or sha-256: the only form of --base `new --independent` can fetch from
+# origin when the new clone did not receive it.
+FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def run(
@@ -442,6 +452,66 @@ def default_base(source: Path, jj: bool) -> str:
     return "HEAD"
 
 
+def check_branch_name(cwd: Path, branch: str) -> None:
+    valid = run(["git", "check-ref-format", "--branch", branch], cwd=cwd, check=False)
+    if valid.returncode != 0 or valid.stdout.strip() != branch:
+        die(f"invalid branch name: {branch!r}")
+
+
+def commit_of(cwd: Path, rev: str) -> str | None:
+    """The commit REV names in the repository at CWD, or None when it names none."""
+    res = run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"], cwd=cwd, check=False
+    )
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def start_branch(checkout: Path, dest: Path, branch: str, start: list[str]) -> None:
+    """Check out BRANCH in a fresh `--no-checkout` clone, made by `git switch -C <branch> START...`."""
+    # The fresh clone has one local branch, the one its origin's HEAD names. A requested branch
+    # nested in it, or holding it, cannot be made beside it, and nothing is on it yet.
+    inherited = run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=checkout, check=False)
+    if inherited.returncode == 0:
+        initial_ref = inherited.stdout.strip()
+        requested_ref = f"refs/heads/{branch}"
+        if requested_ref.startswith(initial_ref + "/") or initial_ref.startswith(requested_ref + "/"):
+            run(["git", "update-ref", "-d", initial_ref], cwd=checkout)
+    switch = run(["git", "switch", "-C", branch, *start], cwd=checkout, check=False)
+    if switch.returncode != 0:
+        die(f"could not check out {branch!r} in {dest}:\n{switch.stderr.strip()}")
+
+
+def independent_start(checkout: Path, url: str, branch: str, base: str | None) -> list[str]:
+    """What `git switch -C <branch>` starts from in a new full clone of URL.
+
+    The clone has its own object store, so BASE is resolved in it, not in the source: as git
+    names it (a commit, a tag, `origin/<x>`), else as a branch of origin's. A full sha the clone
+    did not receive (on no ref origin advertises) is fetched from origin before that fails.
+    Without a base, a BRANCH origin has is checked out tracking origin's, and a new one starts at
+    origin's default branch.
+    """
+    if base is None:
+        if commit_of(checkout, f"refs/remotes/origin/{branch}"):
+            return ["--track", f"origin/{branch}"]
+        target = commit_of(checkout, "HEAD")
+        if target is None:
+            die(f"origin's default branch in {url} has no commit to start {branch!r} from; pass --base")
+        return [str(target)]
+    target = commit_of(checkout, base) or commit_of(checkout, f"refs/remotes/origin/{base}")
+    why = "it is no commit, tag or ref in the new clone, and origin has no branch by that name"
+    if target is None and FULL_SHA.fullmatch(base):
+        fetched = run(["git", "fetch", "--quiet", "origin", base], cwd=checkout, check=False)
+        if fetched.returncode == 0:
+            target = commit_of(checkout, base)
+        else:
+            why = "the new clone lacks it, and origin would not send it: " + (
+                fetched.stderr.strip().splitlines() or ["git fetch failed"]
+            )[0]
+    if target is None:
+        die(f"base {base!r} names no commit of {url}: {why}")
+    return [str(target)]
+
+
 def cmd_new(args: argparse.Namespace) -> int:
     source = resolve_source(args.repo)
     name = args.name
@@ -455,25 +525,36 @@ def cmd_new(args: argparse.Namespace) -> int:
 
     if args.independent:
         url = out(["git", "remote", "get-url", "origin"], cwd=source)
+        # A branch is made only when one is asked for; without either option the clone stays on
+        # origin's default branch, as a plain `git clone` leaves it.
+        branch = None
+        if args.base is not None or args.branch is not None:
+            branch = name if args.branch is None else args.branch
+            check_branch_name(source, branch)
         print(f"agent-workspace: full clone of {url} (its own object store, by request)")
-        run(["git", "clone", url, str(dest)])
-        made = "independent clone"
+        clone = ["git", "clone"] + (["--no-checkout"] if branch is not None else [])
+        # A failed clone or checkout must not leave a half-made clone at the requested path.
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".agent-workspace-") as scratch:
+            checkout = Path(scratch) / "checkout"
+            cloned = run([*clone, "--", url, str(checkout)], check=False)
+            if cloned.returncode != 0:
+                die(f"git clone of {url} failed:\n{cloned.stderr.strip()}")
+            if branch is not None:
+                start_branch(checkout, dest, branch, independent_start(checkout, url, branch, args.base))
+            try:
+                checkout.rename(dest)
+            except OSError as error:
+                die(f"could not place the clone at {dest}: {error}")
+        made = "independent clone" if branch is None else f"independent clone on branch {branch}"
     elif args.separate_repo:
         target = None
         branch = name if args.branch is None else args.branch
         if args.base is not None or args.branch is not None:
-            valid = run(["git", "check-ref-format", "--branch", branch], cwd=source, check=False)
-            if valid.returncode != 0 or valid.stdout.strip() != branch:
-                die(f"invalid branch name: {branch!r}")
+            check_branch_name(source, branch)
             base = "HEAD" if args.base is None else args.base
-            resolved = run(
-                ["git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"],
-                cwd=source,
-                check=False,
-            )
-            if resolved.returncode != 0:
+            target = commit_of(source, base)
+            if target is None:
                 die(f"base {base!r} in {source} is not a commit")
-            target = resolved.stdout.strip()
         # git gc in the source does not know a --shared clone exists, so stop it first.
         run(["git", "config", "gc.auto", "0"], cwd=source)
         run(["git", "config", "maintenance.auto", "false"], cwd=source)
@@ -485,16 +566,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             checkout = Path(scratch) / "checkout"
             run([*clone, str(source), str(checkout)])
             if target is not None:
-                # The fresh clone inherits one local branch from the source checkout.
-                inherited = run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=checkout, check=False)
-                if inherited.returncode == 0:
-                    initial_ref = inherited.stdout.strip()
-                    requested_ref = f"refs/heads/{branch}"
-                    if requested_ref.startswith(initial_ref + "/") or initial_ref.startswith(requested_ref + "/"):
-                        run(["git", "update-ref", "-d", initial_ref], cwd=checkout)
-                switch = run(["git", "switch", "-C", branch, target], cwd=checkout, check=False)
-                if switch.returncode != 0:
-                    die(f"could not check out {branch!r} in {dest}:\n{switch.stderr.strip()}")
+                start_branch(checkout, dest, branch, [target])
             try:
                 checkout.rename(dest)
             except OSError as error:
@@ -507,17 +579,48 @@ def cmd_new(args: argparse.Namespace) -> int:
         )
         made = "shared clone (own refs, borrowed objects)"
     elif jj:
-        run(["jj", "-R", str(source), "workspace", "add", str(dest), "--name", name])
-        made = "jj workspace"
+        if args.branch is not None:
+            die(
+                f"--branch {args.branch} cannot be honored: {source} is a jj repository, and a jj workspace\n"
+                f"  has no current branch. Make the workspace without --branch (--base names the revision\n"
+                f"  it starts on), then set a bookmark in it: jj bookmark set {args.branch} -r @"
+            )
+        add = ["jj", "-R", str(source), "workspace", "add", str(dest), "--name", name]
+        if args.base is not None:
+            # `jj workspace add` makes the workspace before it resolves its revision, and one it cannot
+            # resolve left the directory, a git worktree and a workspace entry behind (jj 0.46,
+            # 2026-12-13). So the revision is resolved first.
+            found = run(
+                ["jj", "-R", str(source), "log", "--no-graph", "--limit", "1", "-r", args.base, "-T", "commit_id"],
+                check=False,
+            )
+            if found.returncode != 0 or not found.stdout.strip():
+                die(
+                    f"base {args.base!r} names no revision in {source}. --base of a jj workspace is a jj\n"
+                    f"  revision: a commit or change id, a bookmark, or <bookmark>@origin.\n"
+                    f"  {found.stderr.strip() or 'jj resolved it to no commit'}"
+                )
+            add += ["-r", args.base]
+        res = run(add, check=False)
+        if res.returncode != 0:
+            die(f"jj workspace add failed in {source}:\n{res.stderr.strip()}")
+        made = "jj workspace" if args.base is None else f"jj workspace on {args.base}"
     else:
         base = args.base or default_base(source, jj)
         branch = args.branch or name
-        exists = (
-            run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=source, check=False).returncode
-            == 0
-        )
+        tip = commit_of(source, f"refs/heads/{branch}")
+        # An existing branch is checked out as it is, so an explicit base it is not at would be dropped.
+        if tip is not None and args.base is not None:
+            want = commit_of(source, args.base)
+            if want is None:
+                die(f"base {args.base!r} in {source} is not a commit")
+            if want != tip:
+                die(
+                    f"branch {branch!r} already exists in {source} at {tip[:12]}, not at --base {args.base}.\n"
+                    f"  Drop --base to check that branch out as it is, or name a new branch with --branch."
+                )
         add = ["git", "worktree", "add"]
-        add += [str(dest), branch] if exists else ["-b", branch, str(dest), base]
+        add += [str(dest), branch] if tip is not None else ["-b", branch, str(dest), base]
         res = run(add, cwd=source, check=False)
         if res.returncode != 0:
             die(f"git worktree add failed:\n{res.stderr.strip()}")
@@ -765,13 +868,27 @@ def main(argv: list[str] | None = None) -> int:
 
     n = sub.add_parser("new", help="make a workspace of one repository (a worktree by default)")
     n.add_argument("repo", help="repository name under ~/src, or a path to its canonical checkout")
-    n.add_argument("name", help="workspace name; also the name of a new branch unless --branch says otherwise")
+    n.add_argument(
+        "name",
+        help="workspace name; also the name of a new branch unless --branch says otherwise "
+        "(--independent makes a branch only with --branch or --base; a jj workspace has none)",
+    )
     n.add_argument("--path", help="put it here instead of <workspaces root>/<repo>/<name>")
-    n.add_argument("--branch", help="branch to check out or create")
+    n.add_argument(
+        "--branch",
+        help="branch to check out or create (default: the workspace name). Honored by a Git worktree, "
+        "--separate-repo and --independent, which checks out origin's branch of that name, tracking it, "
+        "when no --base is given. Refused for a jj workspace, which has no current branch: set a bookmark "
+        "in it after",
+    )
     n.add_argument(
         "--base",
-        help="starting commit for a new branch (default: origin's default branch for Git worktrees; "
-        "source HEAD for separate repositories)",
+        help="commit a new branch starts at. Git worktree: resolved in the source (default: origin's "
+        "default branch); refused when the branch already exists and is not at it. "
+        "--separate-repo: resolved in the source (default: source HEAD). --independent: resolved in the "
+        "new clone as a commit (a full sha the clone lacks is fetched from origin), a tag, origin/<x> or a "
+        "branch on origin (default: origin's default branch). jj workspace: a jj revision, the parent of "
+        "its working-copy commit (default: the parent of the source's working-copy commit)",
     )
     n.add_argument(
         "--separate-repo",
