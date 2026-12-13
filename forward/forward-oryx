@@ -36,15 +36,37 @@ mv -f -- "$xdg_open_tmp" "$bin/xdg-open" \
 
 daemon=""
 connection=""
+watcher=""
 # shellcheck disable=SC2329
 stop_children() {
     local child
-    for child in "$daemon" "$connection"; do
+    for child in "$daemon" "$connection" "$watcher"; do
         [[ -n "$child" ]] || continue
         kill -TERM "$child" 2>/dev/null || true
     done
 }
 trap 'stop_children; exit 143' TERM INT
+
+# A wake from suspend leaves ssh on a connection that Cloudflare dropped while the laptop slept, and
+# ssh notices only when its keepalive gives up, about 60 s later (ServerAliveInterval 15 times
+# ServerAliveCountMax 4). logind signals the wake on the system bus (PrepareForSleep false); the
+# watcher ends on it, and the wrapper then stops ssh and the daemon so systemd reconnects at once
+# (dispatch://HOME-444). A missing gdbus or a bus that does not answer never ends the connection:
+# the watcher then waits until the wrapper stops it.
+resume_monitor=(gdbus monitor --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1)
+watch_resume() {
+    local line monitor fd
+    exec {fd}< <(exec "${resume_monitor[@]}" 2>/dev/null)
+    monitor=$!
+    trap 'kill "$monitor" 2>/dev/null; exit 0' TERM INT
+    while IFS= read -r -u "$fd" line; do
+        if [[ "$line" == *'.PrepareForSleep (false,)'* ]]; then
+            kill "$monitor" 2>/dev/null
+            return 0
+        fi
+    done
+    exec sleep infinity
+}
 
 child_is_running() {
     local stat
@@ -79,10 +101,20 @@ env -u DISPLAY -u WAYLAND_DISPLAY -u BROWSER \
     "$ssh" -F "$here/forward-oryx.ssh-config" -N oryx </dev/null &
 connection=$!
 
-if wait -n -p exited "$daemon" "$connection"; then
+watch_resume &
+watcher=$!
+
+if wait -n -p exited "$daemon" "$connection" "$watcher"; then
     status=0
 else
     status=$?
+fi
+
+if [[ "$exited" == "$watcher" ]]; then
+    printf '%s\n' 'forward-oryx: the laptop woke from sleep; stopping ssh and the daemon so systemd reconnects at once' >&2
+    stop_child "$connection"
+    stop_child "$daemon"
+    exit 1
 fi
 
 if [[ "$exited" == "$daemon" ]]; then
@@ -99,4 +131,5 @@ if [[ -e "$browser_refused" ]]; then
     printf '%s\n' 'forward-oryx: cloudflared asked for a browser sign-in, so Cloudflare Access refused or lacks the service token; no browser was opened; run bash ~/.dotfiles/installers/forward.sh daemon' >&2
 fi
 stop_child "$other"
+stop_child "$watcher"
 exit 1

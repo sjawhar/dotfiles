@@ -338,17 +338,39 @@ fi
 while :; do sleep 1; done''' % (peer_wait % "DAEMON_PID"),
         )
 
-    def write_wrapper(self, *, ssh_path: Path | None) -> None:
+    def write_wrapper(self, *, ssh_path: Path | None, resume_monitor: Path | None = None) -> None:
         source = (FORWARD / "forward-oryx").read_text(encoding="utf-8")
         copied = source
+        expected: list[tuple[str, str]] = []
+        replacements = []
         if ssh_path is not None:
-            original = "ssh=/usr/bin/ssh\n"
-            replacement = f"ssh={ssh_path}\n"
+            replacements.append(("ssh=/usr/bin/ssh\n", f"ssh={ssh_path}\n"))
+        if resume_monitor is not None:
+            line = next(l for l in source.splitlines(keepends=True) if l.startswith("resume_monitor=("))
+            replacements.append((line, f"resume_monitor=({resume_monitor})\n"))
+        for original, replacement in replacements:
             self.assertEqual(source.count(original), 1)
-            copied = source.replace(original, replacement)
-            self.assert_only_line_changes(source, copied, [(original, replacement)])
+            copied = copied.replace(original, replacement)
+            expected.append((original, replacement))
+        if expected:
+            self.assert_only_line_changes(source, copied, expected)
         self.wrapper.write_text(copied, encoding="utf-8")
         self.wrapper.chmod(0o755)
+
+    def write_resume_monitor(self, lines: list[str], *, then_exit: bool = False) -> Path:
+        """A stand-in for `gdbus monitor` on logind: once both children are up, it prints `lines`,
+        then either exits (a monitor that died) or waits as gdbus does, recording its pid."""
+        monitor = self.root / "resume-monitor"
+        self.monitor_pid = self.root / "monitor-pid"
+        body = "\n".join(f"printf '%s\\n' {line!r}" for line in lines)
+        write_executable(
+            monitor,
+            f'''printf '%s\\n' "$$" > "{self.monitor_pid}"
+for ((i = 0; i < 300; i++)); do [[ -s "$DAEMON_PID" && -s "$SSH_PID" ]] && break; sleep 0.05; done
+{body}
+{"exit 1" if then_exit else 'while :; do sleep 1; done'}''',
+        )
+        return monitor
 
     def wrapper_env(self, **extra: str) -> dict[str, str]:
         env = {
@@ -627,6 +649,48 @@ exit 1''',
             ("wrapper stdout", stdout),
             ("wrapper stderr", stderr),
         )
+
+    SLEEP_LINE = "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)"
+    WAKE_LINE = "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (false,)"
+
+    def test_a_wake_stops_both_children_at_once(self) -> None:
+        """After a wake, ssh's connection is dead but ssh waits about 60 s for its keepalive. logind's
+        PrepareForSleep(false) makes the wrapper stop ssh and the daemon at once (HOME-444)."""
+        monitor = self.write_resume_monitor(
+            ["Monitoring signals on object /org/freedesktop/login1 owned by org.freedesktop.login1",
+             self.SLEEP_LINE, self.WAKE_LINE])
+        self.write_wrapper(ssh_path=self.ssh, resume_monitor=monitor)
+        result = self.run_wrapper(TUNNEL_SERVICE_TOKEN_ID=TOKEN_ID, TUNNEL_SERVICE_TOKEN_SECRET=TOKEN_SECRET)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("forward-oryx: the laptop woke from sleep; ", result.stderr)
+        self.wait_for_not_alive(self.pid_from(self.daemon_pid))
+        self.wait_for_not_alive(self.pid_from(self.ssh_pid))
+        self.wait_for_not_alive(self.pid_from(self.monitor_pid))
+
+    def test_going_to_sleep_or_a_dead_monitor_never_ends_the_connection(self) -> None:
+        """Only the wake ends the connection: not the signal sent before sleep, and not a gdbus that is
+        missing or stopped, which would otherwise restart the tunnel every 5 s."""
+        for name, lines, then_exit in (("going to sleep", [self.SLEEP_LINE], False),
+                                       ("monitor exited", [], True)):
+            with self.subTest(name):
+                monitor = self.write_resume_monitor(lines, then_exit=then_exit)
+                self.write_wrapper(ssh_path=self.ssh, resume_monitor=monitor)
+                process = subprocess.Popen(
+                    ["bash", str(self.wrapper)], cwd=self.root,
+                    env=self.wrapper_env(TUNNEL_SERVICE_TOKEN_ID=TOKEN_ID, TUNNEL_SERVICE_TOKEN_SECRET=TOKEN_SECRET),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                daemon_pid, ssh_pid = self.pid_from(self.daemon_pid), self.pid_from(self.ssh_pid)
+                self.pid_from(self.monitor_pid)
+                time.sleep(1.5)
+                self.assertIsNone(process.poll(), "the wrapper ended without a wake")
+                process.send_signal(signal.SIGTERM)
+                _, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 143)
+                self.assertNotIn("woke from sleep", stderr)
+                self.wait_for_not_alive(daemon_pid)
+                self.wait_for_not_alive(ssh_pid)
+                for path in (self.daemon_pid, self.ssh_pid, self.monitor_pid, self.daemon_record, self.ssh_record):
+                    path.unlink(missing_ok=True)
 
 
 @unittest.skipUnless(user_manager_is_running(), "systemd user manager is not running")
