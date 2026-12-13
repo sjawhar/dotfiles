@@ -75,6 +75,29 @@ if [ ! -f "$MODEL_FILE" ]; then
     echo "Downloading whisper large-v3-turbo model (~1.6 GB)..."
     voxtype setup --download --model large-v3-turbo --quiet
 fi
+# --- ffmpeg for meeting import (voxtype/mise-ffmpeg.toml) ---
+# mise reads conf.d beside the global config, so this pin reaches only machines that run this
+# installer. From $HOME and with no MISE_GLOBAL_CONFIG_FILE, as oryx/install.sh installs op, so
+# mise reads the conf.d file rather than a checkout's mise.toml; under the shared install lock.
+mkdir -p ~/.config/mise/conf.d
+ensure_link "$HOME/.dotfiles/voxtype/mise-ffmpeg.toml" ~/.config/mise/conf.d/ffmpeg.toml
+ffmpeg_rc=0
+(
+    cd "$HOME" || exit 1
+    unset MISE_GLOBAL_CONFIG_FILE
+    export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}" MISE_CONFIG_DIR="$HOME/.config/mise"
+    mkdir -p "$MISE_DATA_DIR"
+    # shellcheck disable=SC2016  # the inner bash expands $? and $rc; this shell must not
+    install='rc=0; mise install ffmpeg || rc=$?; [ "$rc" != 75 ] || rc=1; exit "$rc"'
+    if [ -n "${DOTFILES_INSTALL_LOCK_HELD:-}" ]; then
+        bash -c "$install"
+    else
+        DOTFILES_INSTALL_LOCK_HELD=1 flock -w 600 -E 75 "$MISE_DATA_DIR/.dotfiles-install.lock" bash -c "$install"
+    fi
+) || ffmpeg_rc=$?
+if [ "$ffmpeg_rc" != 0 ]; then
+    echo "voxtype: ffmpeg not installed (exit $ffmpeg_rc; 75 means another install held the lock for 600 s); meeting import cannot run ffmpeg" >&2
+fi
 # --- Services ---
 systemctl --user daemon-reload
 for unit in "${daemons[@]}"; do
