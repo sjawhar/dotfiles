@@ -5,8 +5,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 YDOTOOL_VERSION="1.0.4"
 # --- voxtype binary from sjawhar fork release ---
 # The fork's `sami` release adds to upstream dev the Deepgram engine (#506), the
-# [vocabulary] config (#539), streaming_commit (#1122), ydotool Shift+Enter and
-# streaming stop fixes. Upstream rc/1.4.0 already carries #506 and #1122.
+# [vocabulary] config (#539), streaming_commit (#1122), ydotool Shift+Enter,
+# streaming stop fixes, and full-length phonetic codes in vocabulary correction
+# (#1237: "agents" no longer becomes "agent-c"). Upstream rc/1.4.0 already
+# carries #506 and #1122.
 VOXTYPE_REPO="sjawhar/voxtype"
 VOXTYPE_BIN="${DOTFILES_DIR}/bin/voxtype"
 VOXTYPE_INSTALLED_TAG="${DOTFILES_DIR}/bin/.voxtype-tag"
