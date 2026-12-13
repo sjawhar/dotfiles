@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# AWS sign-in pages open in the browser that holds the account's login.
+#
+# .bashrc's aws function runs `aws-signin aws <args>`. On a machine with a display, that puts this
+# file in BROWSER, names the profile and sso-session the args or AWS_PROFILE choose, and runs the
+# real aws. AWS CLI opens its sign-in page with `$BROWSER <url>` (Python's webbrowser) and waits
+# for that command to end, so this file, run with the URL, starts the browser in the background:
+#   - sso-session trajectorylabs (the profiles management, default, staging and contractor):
+#     Chrome's profile trajectorylabs.net, the one that holds the Trajectory start URL's login;
+#   - profile personal (`aws login`): Brave, which holds the personal account's console login;
+#   - any other sign-in: the default browser, as without this file.
+# Both sign-ins take their result on a 127.0.0.1 callback, so the browser that opens the page
+# finishes them: a URL copied from one browser into another fails.
+set -euo pipefail
+
+if [ "${1:-}" = aws ]; then
+    shift
+    [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || exec aws "$@"
+    profile=${AWS_PROFILE:-${AWS_DEFAULT_PROFILE:-default}}
+    session=""
+    prev=""
+    for arg in "$@"; do
+        case $prev in
+            --profile) profile=$arg ;;
+            --sso-session) session=$arg ;;
+        esac
+        case $arg in
+            --profile=*) profile=${arg#*=} ;;
+            --sso-session=*) session=${arg#*=} ;;
+        esac
+        prev=$arg
+    done
+    BROWSER=$(readlink -f "${BASH_SOURCE[0]}") AWS_SIGNIN_PROFILE=$profile AWS_SIGNIN_SSO_SESSION=$session \
+        exec aws "$@"
+fi
+
+url=${1:?usage: aws-signin aws <aws arguments>, or aws-signin <url> as AWS CLI runs it}
+profile=${AWS_SIGNIN_PROFILE:-}
+session=${AWS_SIGNIN_SSO_SESSION:-}
+if [ -z "$session" ] && [ -n "$profile" ]; then
+    session=$(aws configure get sso_session --profile "$profile" 2>/dev/null) || session=""
+fi
+
+background() { setsid -f "$@" </dev/null >/dev/null 2>&1; }
+
+if [ "$session" = trajectorylabs ]; then
+    state="$HOME/.var/app/com.google.Chrome/config/google-chrome/Local State"
+    dir=$(jq -r --arg name trajectorylabs.net \
+        'first(.profile.info_cache | to_entries[] | select(.value.name == $name) | .key) // empty' \
+        "$state" 2>/dev/null) || dir=""
+    if [ -n "$dir" ]; then
+        background flatpak run com.google.Chrome --profile-directory="$dir" "$url"
+        exit 0
+    fi
+    echo "aws-signin: $state names no Chrome profile trajectorylabs.net; the default browser opens the page" >&2
+elif [ "$profile" = personal ]; then
+    background brave-browser "$url"
+    exit 0
+fi
+# BROWSER names this file; xdg-open falls back to it, so it goes.
+exec env -u BROWSER xdg-open "$url"
