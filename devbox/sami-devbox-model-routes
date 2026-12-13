@@ -19,7 +19,8 @@
 # rows of `openai` go there. This script:
 #   1. in omp/models.local.yml, makes sure that `openai` entry declares the gateway's two Flex tiers of
 #      GPT-6.1 Sol, `gpt-6.1-sol-flex` and `gpt-6.1-sol-flex-only`, which omp's catalog lacks, each with
-#      its own baseUrl and api so the entry's baseUrl still applies to every catalog row;
+#      its own baseUrl and api so the entry's baseUrl still applies to every catalog row, and sets each
+#      one's contextWindow to 922000, OpenAI's input limit for GPT-6.1 Sol (omp/models.yml says why);
 #   2. in omp/config.local.yml, points the review and oracle roles at the Flex tier then the standard
 #      tier (`openai/gpt-6.1-sol-flex`, `openai/gpt-6.1-sol`), and the cross-family sol, astra,
 #      astra-api and gpt-api agents at `openai/gpt-6.1-sol`. These selectors live in that machine-local
@@ -48,17 +49,19 @@ trap 'rm -rf "$tmp"' EXIT
 cp -p "$models" "$tmp/models.yml"
 cp -p "$config" "$tmp/config.yml"
 
-# Each Flex model is added only when the entry lacks it; a declared one is left as it is. `cost` is the
-# standard rate on purpose (omp/models.local.yml says why).
+# Each Flex model is added only when the entry lacks it; `cost` is the standard rate on purpose
+# (omp/models.local.yml says why). Each one's contextWindow is then set to 922000, a declared one's too:
+# an entry written with the catalog's 1,050,000 let sessions pass OpenAI's limit before they compacted.
 for id in gpt-6.1-sol-flex gpt-6.1-sol-flex-only; do
     ID="$id" URL="$url" yq -i '
         (select([.providers.openai.models[]? | select(.id == strenv(ID))] | length == 0)
             | .providers.openai.models) += [{
                 "id": strenv(ID), "name": strenv(ID), "api": "openai-responses", "baseUrl": strenv(URL),
-                "reasoning": true, "input": ["text", "image"], "contextWindow": 1050000, "maxTokens": 128000,
+                "reasoning": true, "input": ["text", "image"], "contextWindow": 922000, "maxTokens": 128000,
                 "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
                 "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]}}]
     ' "$tmp/models.yml"
+    ID="$id" yq -i '(.providers.openai.models[] | select(.id == strenv(ID)) | .contextWindow) = 922000' "$tmp/models.yml"
 done
 
 SOL="$SOL" FLEX="$FLEX" yq -i '
