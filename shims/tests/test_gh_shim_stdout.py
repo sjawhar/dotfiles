@@ -20,6 +20,10 @@ STUB = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$STUB_LOG"
 exit 0
 """
+REFUSE = r"""#!/bin/bash
+printf 'synthetic check: refusing %s\n' "$*" >&2
+exit 1
+"""
 ANSWER = (
     b'{"body":"The review quotes a LEAK CHECK refusal."}\n'
     b"LEAK CHECK\n"
@@ -80,15 +84,17 @@ class GhShimStdout(BoundedTestCase):
                     self.assertIn(b"gh shim: non-interactive SSH", result.stderr)
 
     def test_the_shim_and_gate_write_their_own_lines_only_to_stderr(self) -> None:
+        refuse = write_executable(self.root / "refuse", REFUSE)
         cases = (
-            ("gate", ["pr", "comment", "9", "-R", "o/r", "--body", "x"], b'gh shim: refusing "gh pr comment'),
-            ("shim", ["auth", "token"], b"gh shim: REFUSED"),
+            ("gate", ["pr", "comment", "9", "-R", "o/r", "--body", "x"], {"PUBLIC_LEAK_CHECK": str(refuse)},
+             b"synthetic check: refusing gh-guard pr comment"),
+            ("shim", ["auth", "token"], {}, b"gh shim: REFUSED"),
         )
-        for source, argv, diagnostic in cases:
+        for source, argv, check, diagnostic in cases:
             with self.subTest(source=source):
                 self.gh_log.write_text("", encoding="utf-8")
                 result: subprocess.CompletedProcess[bytes] = self.launch(
-                    [str(GH), *argv], cwd=self.root, env=self.sessions["marker"], text=False, timeout=60)
+                    [str(GH), *argv], cwd=self.root, env={**self.sessions["marker"], **check}, text=False, timeout=60)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(result.stdout, b"")
                 self.assertIn(diagnostic, result.stderr)
