@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -69,17 +70,37 @@ echo "timeout $*" >>"$STUB_LOG"
 if [[ -n "${STUB_TIMEOUT_EXIT:-}" ]]; then
     exit "$STUB_TIMEOUT_EXIT"
 fi
-# Stay in the test's process group so its outer watchdog also stops a polling shell.
-exec /usr/bin/timeout --foreground "$@"
+# Run as the installer's real timeout runs: a timeout without --foreground puts its command in a
+# process group of its own and ends that whole group at its deadline. That group is out of reach of
+# test_l6's outer watchdog, so a duration with no nonzero digit, which timeout reads as no deadline
+# at all, is refused here rather than left to poll forever. The installer passes no option but
+# --foreground.
+for arg in "$@"; do
+    [[ "$arg" == -* ]] && continue
+    if [[ "$arg" =~ ^[0.]+[smhd]?$ ]]; then
+        echo "timeout stub: $arg is no deadline" >&2
+        exit 125
+    fi
+    break
+done
+exec /usr/bin/timeout "$@"
 '''
 
 # A helper that a start or a restart left booting (the systemctl stub's `booting` file) refuses
 # `sessions` STUB_REFUSALS times (default 3; `never` keeps refusing), as the real helper refuses
 # with exit 2 before its socket listens, and then answers. Each answer adds a `helper answered`
-# line to the log after the call's own line.
+# line to the log after the call's own line. With STUB_REFUSE_DELAY set, each refusal takes that
+# many seconds and logs a `helper refused` line when it ends, and a SIGTERM during it takes
+# STUB_STOP_DELAY seconds and logs a `helper stopped` line, like a helper that saves its state as it
+# stops.
 BOOTING_HELPER_STUB = r'''
 echo "helper $*" >>"$STUB_LOG"
 if [[ "$1" == sessions && -f "$STUB_STATE/booting" ]]; then
+    if [[ -n "${STUB_REFUSE_DELAY:-}" ]]; then
+        trap 'sleep "${STUB_STOP_DELAY:-0}"; echo "helper stopped" >>"$STUB_LOG"; exit 143' TERM
+        sleep "$STUB_REFUSE_DELAY"
+        echo "helper refused $* after $STUB_REFUSE_DELAY s" >>"$STUB_LOG"
+    fi
     refused=$(( $(cat "$STUB_STATE/refused" 2>/dev/null || echo 0) + 1 ))
     echo "$refused" >"$STUB_STATE/refused"
     limit="${STUB_REFUSALS:-3}"
@@ -810,6 +831,54 @@ class AgentSecretsLocal(unittest.TestCase):
         self.assertIn("helper sessions", self.calls())
         self.assertNotIn("agent-secrets machine login-status", self.calls())
         self.assertLess(elapsed, 8)
+
+    def test_l8_a_wait_that_ends_leaves_no_sessions_call_running(self) -> None:
+        # On 2026-12-13, under `pytest -n 16`, test_l6 failed in tearDown with "Directory not
+        # empty": the `sessions` call in flight when the installer's wait ended ran on after the
+        # installer exited, and wrote this test's stub log while tearDown removed the directory.
+        # Here each refusal takes 1.5 s, so the 1 s wait ends inside the first call, and that call
+        # takes 0.3 s to stop once it is told to.
+        self.use_booting_helper(self.mise_v1)
+        self.write_env_local("AGENT_SECRETS_URL=https://broker.example.invalid\n")
+        # Every process the run starts inherits the write end of this pipe, which the installer
+        # never redirects, so its read end reaches end of file once the last of them has exited.
+        read_end, write_end = os.pipe()
+        try:
+            result = subprocess.run(
+                ["bash", str(LOCAL_INSTALLER)],
+                capture_output=True,
+                text=True,
+                env={
+                    **self.env,
+                    "STUB_REFUSALS": "never",
+                    "STUB_REFUSE_DELAY": "1.5",
+                    "STUB_STOP_DELAY": "0.3",
+                    "AGENT_SECRETS_HELPER_SOCKET_WAIT": "1",
+                },
+                check=False,
+                timeout=30,
+                pass_fds=(write_end,),
+            )
+            at_exit = self.calls()
+            os.close(write_end)
+            write_end = -1
+            ended, _, _ = select.select([read_end], [], [], 10)
+        finally:
+            for fd in (read_end, write_end):
+                if fd != -1:
+                    os.close(fd)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("within 1 s after its start", result.stdout)
+        self.assertIn("helper sessions", at_exit)
+        self.assertTrue(ended, "a process the installer started still ran 10 s after it exited")
+        # The call in flight is stopped at the deadline, not left to finish its refusal ...
+        self.assertIn("helper stopped", at_exit, at_exit)
+        self.assertNotIn("helper refused sessions after 1.5 s", self.calls())
+        # ... and the installer goes on only once it has exited.
+        self.assertEqual(
+            self.calls()[len(at_exit) :], [], "a call the installer started logged after it exited"
+        )
 
     def test_r1_root_installer_continues_when_helper_binary_is_absent(self) -> None:
         root_installer = self.prepare_root_installer()

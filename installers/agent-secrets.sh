@@ -103,8 +103,17 @@ if [ "$helper_started" -eq 1 ] || [ "$helper_restarted" -eq 1 ]; then
         echo "agent-secrets: AGENT_SECRETS_HELPER_SOCKET_WAIT must be a positive number of seconds; using 10 s" >&2
         wait_s=10
     fi
+    # No `sessions` call this run started may outlive the wait. At the deadline the outer timeout
+    # sends SIGTERM to its process group. The inner timeout is --foreground, so it is in that group
+    # and the call in flight ends at once. The loop shell traps TERM, so it exits only once that
+    # call has exited, and the outer timeout waits for the loop shell. The loop shell's stderr goes
+    # to /dev/null, where bash reports that call as "Terminated". A plain inner timeout made a
+    # group of its own and ran on for up to 2 s, and a loop shell that died at once left its call
+    # to finish a write after this script had exited. In
+    # scripts/tests/test_agent_secrets_local.py such a call wrote into the test's temporary
+    # directory while tearDown removed it (2026-12-13).
     # shellcheck disable=SC2016 # The child shell expands this command string.
-    if ! timeout "$wait_s" bash -c 'until timeout 2 "$0" sessions >/dev/null 2>&1; do sleep 0.2; done' "$HELPER_BIN"; then
+    if ! timeout "$wait_s" bash -c 'exec 2>/dev/null; trap "exit 124" TERM; until timeout --foreground 2 "$0" sessions >/dev/null; do sleep 0.2; done' "$HELPER_BIN"; then
         echo "agent-secrets: the helper did not answer on its socket within ${wait_s} s after its ${how} (systemctl --user status agent-secrets-helper); its login state was not read"
         exit 0
     fi
