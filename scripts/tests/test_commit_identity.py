@@ -56,11 +56,10 @@ def wait_for_child(pid: int, comm: str, limit: float = 600) -> bool:
     return False
 
 
-def url_forms(repository: str, *, with_user: bool = True) -> tuple[str, ...]:
+def url_forms(repository: str) -> tuple[str, ...]:
     """Each supported form of a GitHub remote URL for REPOSITORY (owner/name)."""
-    prefixes = ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
-    if with_user:
-        prefixes += ("https://user@github.com/",)
+    prefixes = ("https://github.com/", "git@github.com:", "ssh://git@github.com/",
+                "https://user@github.com/", "https://x-access-token:token@github.com/")
     return tuple(f"{prefix}{repository}{suffix}"
                  for prefix in prefixes
                  for suffix in ("", ".git"))
@@ -131,7 +130,8 @@ class GitIdentityTest(Home):
     def test_sjawhar_remotes_commit_as_cybermonk_alone_and_with_theorem(self) -> None:
         for repository in ("sjawhar/pivot", "sjawhar/ctx-memory", "SjAwHaR/pivot", "SJAWHAR/ctx-memory"):
             for url in url_forms(repository):
-                for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url)):
+                for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url),
+                                ("https://user@github.com/theorem-labs/verification-skills", url)):
                     with self.subTest(remotes=remotes):
                         self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
@@ -170,9 +170,16 @@ class GitIdentityTest(Home):
                                  (THEOREM, THEOREM))
 
     def test_a_theorem_labs_remote_alone_commits_as_theorem(self) -> None:
-        for url in url_forms("theorem-labs/verification-skills", with_user=False):
+        for url in url_forms("theorem-labs/verification-skills"):
             with self.subTest(url=url):
                 self.assertEqual(self.commit_identity(url), (THEOREM, THEOREM))
+
+    def test_user_part_theorem_remote_beside_sjawhar_commits_as_cybermonk(self) -> None:
+        theorem = "https://x-access-token:token@github.com/theorem-labs/verification-skills"
+        personal = "https://github.com/sjawhar/pivot"
+        for remotes in ((theorem, personal), (personal, theorem)):
+            with self.subTest(remotes=remotes):
+                self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
     def test_any_other_remote_commits_with_the_default_identity(self) -> None:
         for remotes in ((), ("https://github.com/cybermonklabs-other/x",),
@@ -196,9 +203,10 @@ class GitIdentityTest(Home):
         (self.home / ".gitconfig").unlink()
         (self.home / ".gitconfig").write_text(without, encoding="utf-8")
         for url in ("https://github.com/cybermonklabs/legion.git", "https://github.com/sjawhar/pivot"):
-            with self.subTest(url=url):
-                self.assertEqual(self.commit_identity("https://github.com/theorem-labs/verification-skills", url),
-                                 (THEOREM, THEOREM))
+            for theorem in ("https://github.com/theorem-labs/verification-skills",
+                            "https://user@github.com/theorem-labs/verification-skills"):
+                with self.subTest(url=url, theorem=theorem):
+                    self.assertEqual(self.commit_identity(theorem, url), (THEOREM, THEOREM))
 
 
 class JjIdentityTest(Home):
@@ -323,7 +331,8 @@ class JjIdentityTest(Home):
     def test_sjawhar_remotes_commit_as_cybermonk_alone_and_with_theorem(self) -> None:
         for repository in ("sjawhar/pivot", "sjawhar/ctx-memory", "SjAwHaR/pivot", "SJAWHAR/ctx-memory"):
             for url in url_forms(repository):
-                for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url)):
+                for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url),
+                                ("https://user@github.com/theorem-labs/verification-skills", url)):
                     with self.subTest(remotes=remotes):
                         repo = self.init(f"case-{len(list(self.home.glob('case-*')))}", *remotes)
                         self.assertEqual(self.commit_identity(repo), (CYBERMONK, CYBERMONK))
@@ -802,6 +811,18 @@ class JjIdentityTest(Home):
             with self.subTest(path=path):
                 repo = self.init(path, "https://github.com/theorem-labs/verification-skills")
                 self.assertEqual(self.commit_identity(repo), (THEOREM, THEOREM))
+
+    def test_a_theorem_remote_in_each_url_form_commits_as_theorem(self) -> None:
+        for i, url in enumerate(url_forms("theorem-labs/verification-skills")):
+            with self.subTest(url=url):
+                self.assertEqual(self.commit_identity(self.init(f"theorem-url-{i}", url)), (THEOREM, THEOREM))
+
+    def test_user_part_theorem_remote_beside_sjawhar_commits_as_cybermonk(self) -> None:
+        theorem = "https://x-access-token:token@github.com/theorem-labs/verification-skills"
+        personal = "https://github.com/sjawhar/pivot"
+        for i, remotes in enumerate(((theorem, personal), (personal, theorem))):
+            with self.subTest(remotes=remotes):
+                self.assertEqual(self.commit_identity(self.init(f"both-{i}", *remotes)), (CYBERMONK, CYBERMONK))
 
     def test_a_checkouts_own_git_identity_decides(self) -> None:
         # ~/src/oh-my-pi's local git config holds the noreply address, which wins over its cybermonklabs remote.

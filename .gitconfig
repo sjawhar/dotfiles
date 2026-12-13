@@ -54,6 +54,8 @@
 # Every theorem-labs repository commits as sami@theorem.dev.
 [includeIf "hasconfig:remote.*.url:https://github.com/theorem-labs/**"]
 	path = ~/.dotfiles/theorem-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:https://*@github.com/theorem-labs/**"]
+	path = ~/.dotfiles/theorem-identity.gitconfig
 [includeIf "hasconfig:remote.*.url:git@github.com:theorem-labs/**"]
 	path = ~/.dotfiles/theorem-identity.gitconfig
 [includeIf "hasconfig:remote.*.url:ssh://git@github.com/theorem-labs/**"]
