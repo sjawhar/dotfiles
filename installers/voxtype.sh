@@ -4,8 +4,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 YDOTOOL_VERSION="1.0.4"
 # --- voxtype binary from sjawhar fork release ---
-# Custom fork with eager processing wiring. Downloads latest sami-tagged release.
-# Once upstream merges PR #275 and cuts a release, switch back to peteonrails/voxtype.
+# The fork's `sami` release adds to upstream dev the Deepgram engine (#506), the
+# [vocabulary] config (#539), streaming_commit (#1122), ydotool Shift+Enter,
+# streaming stop fixes, and full-length phonetic codes in vocabulary correction
+# (#1237: "agents" no longer becomes "agent-c"). Upstream rc/1.4.0 already
+# carries #506 and #1122.
 VOXTYPE_REPO="sjawhar/voxtype"
 VOXTYPE_BIN="${DOTFILES_DIR}/bin/voxtype"
 VOXTYPE_INSTALLED_TAG="${DOTFILES_DIR}/bin/.voxtype-tag"
@@ -58,18 +61,59 @@ mkdir -p ~/.config/systemd/user
 mkdir -p ~/.local/share/pop-launcher/plugins
 ensure_link "${DOTFILES_DIR}/voxtype/config.toml"               ~/.config/voxtype/config.toml
 ensure_link "${DOTFILES_DIR}/voxtype/voxtype-tray.desktop"     ~/.config/autostart/voxtype-tray.desktop
-ensure_link "${DOTFILES_DIR}/voxtype/voxtype.service"          ~/.config/systemd/user/voxtype.service
-ensure_link "${DOTFILES_DIR}/voxtype/ydotoold.service"          ~/.config/systemd/user/ydotoold.service
+# A daemon someone disabled or masked stays off (installers/AGENTS.md). Each is checked before
+# its link: linking over a mask undoes it, and a unit just linked on a new machine reads disabled.
+daemons=()
+for unit in voxtype ydotoold; do
+    user_unit_stopped_on_purpose "$unit.service" && continue
+    ensure_link "${DOTFILES_DIR}/voxtype/$unit.service" ~/.config/systemd/user/"$unit.service"
+    daemons+=("$unit")
+done
 ensure_link "${DOTFILES_DIR}/voxtype/launcher-plugin"         ~/.local/share/pop-launcher/plugins/voxtype-history
 MODEL_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/voxtype/models/ggml-large-v3-turbo.bin"
 if [ ! -f "$MODEL_FILE" ]; then
     echo "Downloading whisper large-v3-turbo model (~1.6 GB)..."
     voxtype setup --download --model large-v3-turbo --quiet
 fi
+# --- ffmpeg for meeting import (voxtype/mise-ffmpeg.toml) ---
+# mise reads conf.d beside the global config, so this pin reaches only machines that run this
+# installer. From $HOME and with no MISE_GLOBAL_CONFIG_FILE, as oryx/install.sh installs op, so
+# mise reads the conf.d file rather than a checkout's mise.toml; under the shared install lock.
+mkdir -p ~/.config/mise/conf.d
+ensure_link "$HOME/.dotfiles/voxtype/mise-ffmpeg.toml" ~/.config/mise/conf.d/ffmpeg.toml
+ffmpeg_rc=0
+(
+    cd "$HOME" || exit 1
+    unset MISE_GLOBAL_CONFIG_FILE
+    export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}" MISE_CONFIG_DIR="$HOME/.config/mise"
+    mkdir -p "$MISE_DATA_DIR"
+    # shellcheck disable=SC2016  # the inner bash expands $? and $rc; this shell must not
+    install='rc=0; mise install ffmpeg || rc=$?; [ "$rc" != 75 ] || rc=1; exit "$rc"'
+    if [ -n "${DOTFILES_INSTALL_LOCK_HELD:-}" ]; then
+        bash -c "$install"
+    else
+        DOTFILES_INSTALL_LOCK_HELD=1 flock -w 600 -E 75 "$MISE_DATA_DIR/.dotfiles-install.lock" bash -c "$install"
+    fi
+) || ffmpeg_rc=$?
+if [ "$ffmpeg_rc" != 0 ]; then
+    echo "voxtype: ffmpeg not installed (exit $ffmpeg_rc; 75 means another install held the lock for 600 s); meeting import cannot run ffmpeg" >&2
+fi
 # --- Services ---
 systemctl --user daemon-reload
-systemctl --user enable --now ydotoold 2>/dev/null || true
-systemctl --user enable --now voxtype 2>/dev/null || true
+for unit in "${daemons[@]}"; do
+    systemctl --user enable --now "$unit" 2>/dev/null || true
+done
+# The daemon reads vocabulary.json only when it starts. This path unit restarts it after the
+# file changes, once it is idle (voxtype/voxtype-restart-when-idle).
+if ! user_unit_stopped_on_purpose voxtype-vocabulary-reload.path "$HOME/.dotfiles/voxtype"; then
+    for suffix in path service; do
+        ensure_link "$HOME/.dotfiles/voxtype/voxtype-vocabulary-reload.$suffix" \
+            ~/.config/systemd/user/voxtype-vocabulary-reload.$suffix
+    done
+    systemctl --user daemon-reload
+    systemctl --user enable --now voxtype-vocabulary-reload.path 2>/dev/null \
+        || echo "NOTE: could not enable voxtype-vocabulary-reload.path (no user systemd session here?)"
+fi
 if [ ! -f ~/.config/sops/age/keys.txt ]; then
     echo "WARNING: ~/.config/sops/age/keys.txt not found."
     echo "  The voxtype daemon needs this to decrypt the Groq API key."

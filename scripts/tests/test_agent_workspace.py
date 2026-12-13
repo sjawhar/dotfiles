@@ -280,6 +280,100 @@ class AgentWorkspaceTest(WorkspaceCase):
             "a branch holding work no remote has must be kept",
         )
 
+    def test_rm_deletes_a_pushed_branch_the_source_checkout_s_head_does_not_hold(self) -> None:
+        # The shared checkout sits on a branch of its own: its HEAD was a branch
+        # last moved on 2026-11-08. A workspace branch with no upstream that a remote holds in full
+        # is not merged into that HEAD, so `git branch -d` refuses it, and on 2026-11-21 `rm` kept
+        # two such branches of commits that origin/main and origin/INFRA-4830-phase-2 hold.
+        git("switch", "-q", "-c", "elsewhere", cwd=self.source)
+        self.run_aw("new", "proj", "gamma", "--base", "main")
+        tree = self.wt / "proj" / "gamma"
+        (tree / "file.txt").write_text("three\n")
+        git("commit", "-qam", "pushed work", cwd=tree)
+        git("push", "-q", "origin", "gamma", cwd=tree)
+        code, out = self.run_aw("rm", "proj", "gamma")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            git("branch", "--list", "gamma", cwd=self.source).stdout.strip(),
+            "",
+            f"a branch a remote holds in full must go, whatever the source's HEAD is:\n{out}",
+        )
+
+    def test_rm_keeps_a_branch_whose_only_remote_copy_is_a_stale_tracking_ref(self) -> None:
+        # The remote-tracking refs are this checkout's memory of the remote, not the remote: on
+        # 2026-12-07 a branch was pushed, the remote then deleted it, and the checkout still held
+        # refs/remotes/origin/<branch>. rm read that ref as "a remote has all of it", deleted the
+        # branch, and the next `fetch --prune` left the commit on no ref anywhere.
+        self.run_aw("new", "proj", "delta")
+        tree = self.wt / "proj" / "delta"
+        (tree / "file.txt").write_text("four\n")
+        git("commit", "-qam", "pushed then deleted on the remote", cwd=tree)
+        tip = git("rev-parse", "HEAD", cwd=tree).stdout.strip()
+        git("push", "-q", "origin", "delta", cwd=tree)
+        git("update-ref", "-d", "refs/heads/delta", cwd=self.origin)
+        self.assertIn(
+            "origin/delta", git("branch", "-r", cwd=self.source).stdout,
+            "the premise: the checkout still tracks the deleted remote branch",
+        )
+        code, out = self.run_aw("rm", "proj", "delta")
+        self.assertEqual(code, 1, f"a tree whose commits only a stale tracking ref holds is unpushed work:\n{out}")
+        self.assertTrue(tree.exists())
+        code, out = self.run_aw("rm", "proj", "delta", "--force")
+        self.assertEqual(code, 0, out)
+        git("fetch", "-q", "--prune", "origin", cwd=self.source)
+        self.assertIn(
+            "refs/heads/delta",
+            git("for-each-ref", "--contains", tip, "--format=%(refname)", cwd=self.source).stdout,
+            f"the branch must be kept while no live remote ref holds its tip:\n{out}",
+        )
+
+    def test_rm_keeps_the_branch_when_it_cannot_read_the_remote(self) -> None:
+        # Unknown is not "pushed": with the remote unreachable, rm cannot know the remote still has
+        # the commits, so the branch stays.
+        self.run_aw("new", "proj", "epsilon")
+        tree = self.wt / "proj" / "epsilon"
+        (tree / "file.txt").write_text("five\n")
+        git("commit", "-qam", "pushed", cwd=tree)
+        git("push", "-q", "origin", "epsilon", cwd=tree)
+        git("remote", "set-url", "origin", str(self.base / "no-such-remote.git"), cwd=self.source)
+        code, out = self.run_aw("rm", "proj", "epsilon", "--force")
+        self.assertEqual(code, 0, out)
+        self.assertIn("epsilon", git("branch", "--list", "epsilon", cwd=self.source).stdout, out)
+        self.assertIn("cannot read", out)
+
+    def test_the_remote_check_fetches_nothing_into_a_partial_clone(self) -> None:
+        # A shared checkout was a blob:none partial clone, and its origin advertised 17,690 refs, most
+        # of them pull request commits the clone lacks. On 2026-12-07 rm asked `git cat-file` about
+        # every advertised commit; each one the clone lacked started a lazy `git fetch` of its own,
+        # about one every 40 s, and rm ran 16 min without ending. A tip the clone lacks bounds
+        # nothing, so the check must not fetch it, and must give the answers it gave before.
+        git("config", "uploadpack.allowFilter", "true", cwd=self.origin)
+        part = self.src / "part"
+        git("clone", "-q", "--filter=blob:none", "--branch", "main", f"file://{self.origin}", str(part), cwd=self.base)
+        held = git("rev-parse", "HEAD", cwd=part).stdout.strip()
+        # Pushed past the clone: origin now advertises a commit the partial clone does not hold.
+        git("switch", "-q", "-c", "later", cwd=self.source)
+        (self.source / "file.txt").write_text("later\n")
+        git("commit", "-qam", "past the partial clone", cwd=self.source)
+        git("push", "-q", "origin", "later", cwd=self.source)
+        # A commit only a stale tracking ref holds: pushed from the clone, then deleted on origin.
+        git("switch", "-q", "-c", "gone", cwd=part)
+        (part / "file.txt").write_text("gone\n")
+        git("commit", "-qam", "pushed then deleted on the remote", cwd=part)
+        stale = git("rev-parse", "HEAD", cwd=part).stdout.strip()
+        git("push", "-q", "origin", "gone", cwd=part)
+        git("update-ref", "-d", "refs/heads/gone", cwd=self.origin)
+        trace = self.base / "git-trace.txt"
+        with mock.patch.object(AW, "GIT_ENV", {**GIT_ENV, "GIT_TRACE": str(trace)}):
+            held_answer = AW.not_on_a_remote(part, held)
+            stale_answer = AW.not_on_a_remote(part, stale)
+        lazy = [line for line in trace.read_text().splitlines() if "fetch.negotiationAlgorithm=noop fetch" in line]
+        self.assertEqual(lazy, [], "the remote check started a partial clone's lazy fetch")
+        self.assertEqual(held_answer, "", "origin's main holds this commit")
+        self.assertEqual(
+            stale_answer, "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
+        )
+
     def test_rm_clears_a_registration_a_plain_deletion_left_behind(self) -> None:
         self.run_aw("new", "proj", "alpha")
         shutil.rmtree(self.wt / "proj" / "alpha")  # what an agent does today

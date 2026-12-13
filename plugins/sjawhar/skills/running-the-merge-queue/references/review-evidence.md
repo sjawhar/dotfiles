@@ -51,7 +51,7 @@ For `sdd` work the packet also names the head the FINAL reviewer (the review `sd
 
 ## Independence and identity
 
-- Seats: read the actual reports and substitution disclosures. A rubric loaded into a different seat is not the named review, and a rubric name does not prove the model, depth, tool access or cross-model independence.
-- A quota error, provider error or refusal is neither a verdict nor a finding. Use the approved route, disclose the actual seat, and keep the failed attempt recorded. Never silently swap a cross-model review for the same family, and never turn one failed call into a fleet-wide policy.
+- Seats: read the actual reports and substitution disclosures. A rubric loaded into a different seat is not the named review, and a rubric name does not prove the review's depth or tool access.
+- A quota error, provider error or refusal is neither a verdict nor a finding. Use the approved route, disclose the actual seat, and keep the failed attempt recorded. Never turn one failed call into a fleet-wide policy.
 - An APPROVE under Sami's login can be an automated controller approval. Read its body before you attribute it.
 - Your own earlier "Verified ... at head" approval never becomes your independent verdict on retry.

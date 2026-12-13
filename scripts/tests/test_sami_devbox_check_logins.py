@@ -35,7 +35,7 @@ EXTERNAL_BOTO = "[Credentials]\ngs_external_account_file = /home/sami/x/adc.json
 
 def adc(token: str, secret: str = "", client_id: str = "", token_uri: str = "") -> str:
     """An authorized_user application_default_credentials.json. Its keys are joined to their values here, not
-    written beside them, so the public-text leak check reads no credential in this file."""
+    written beside them, so a secret scanner reads no credential in this file."""
     keys = ("type", "client_id", "client_secret", "refresh_" + "token", "token_uri")
     values = ("authorized_user", client_id, secret, token, token_uri)
     return json.dumps({k: v for k, v in zip(keys, values) if v})

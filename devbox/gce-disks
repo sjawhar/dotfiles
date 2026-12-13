@@ -15,14 +15,22 @@
 #     /mnt/nvme/<name>;
 #   - every local NVMe SSD as one RAID 0 (md name `scratch`, XFS label `scratch`) at /mnt/scratch,
 #     with a 256 GiB swap file and /mnt/scratch/<user> for uid 1000. A stop of the VM erases every
-#     local SSD, so after a start the array is created fresh; after a reboot it is assembled again;
+#     local SSD, so the next start needs a fresh array. After a reboot it reuses or assembles the array.
+#     For an inactive array, scratch_array uses libblkid's probe (disk_type) on each SSD before
+#     mdadm creates or assembles it. It creates only over blank SSDs, or assembles only when all
+#     SSDs are RAID members with one UUID. Other SSD signatures, bad checksums and failed probes
+#     stop before either mdadm action.
+#     mount_scratch then probes the array before mkfs.xfs or ensure_mount, even if already active.
+#     It retains XFS and formats only when the probe finds no signature on the array.
+#     Other array signatures, bad checksums and failed probes stop here, possibly after mdadm --assemble.
 #   - /tmp and /var/tmp bound from /mnt/scratch/tmp and /mnt/scratch/var-tmp, during boot only.
 #
 # Every step looks first and changes only what is missing, so it runs at every boot and by hand
 # (`systemctl start gce-disks` after a failure). It never unmounts, stops an array, formats a
-# state or cold disk, or removes a file other than a swap file of the wrong size, an entry of the
-# boot disk's /var/tmp that it moves to the scratch one, and at a boot, before the bind, what the
-# boot's cleanup removes from the scratch /tmp and /var/tmp (bind_tmp). A failed step
+# state or cold disk, creates the scratch array or its XFS over a disk not shown blank, or removes
+# a file other than a swap file of the wrong size, an entry of the boot disk's /var/tmp that it
+# moves to the scratch one, and at a boot, before the bind, what the boot's cleanup removes from
+# the scratch /tmp and /var/tmp (bind_tmp). A failed step
 # does not stop the steps that do not depend on it (a broken scratch array still leaves /home
 # mounted for whoever logs in to repair it), but the script then exits non-zero and does not write
 # /run/gce-disks/ready, so the unit is red and the units whose drop-in asserts that file
@@ -206,11 +214,83 @@ settle_ssds() {
     printf '%s\n' "$cur"
 }
 
+# disk_type DEV: the TYPE that libblkid's safe probe finds on DEV (xfs, linux_raid_member, ...), or
+# nothing when the probe finishes and finds no signature. It fails when DEV cannot be opened or has
+# no size, and when the probe fails, finds signatures that contradict each other, finds a partition
+# table, or finds a superblock whose checksum is bad. Not `blkid -p`: it exits 2 both for no
+# signature and for a failed probe, and libblkid's default flags can pass over a damaged superblock,
+# which BADCSUM reports (SBBADCSUM). Keep this body identical to agent-infra
+# bootstrap/samidevbox.go's disk_type (devBoxDisks). It needs python3 with ctypes and libblkid.so.1,
+# which devbox/gce-host.sh installs; without them it fails, and so does the step that called it.
+disk_type() {
+    python3 - "$1" <<'PY'
+import ctypes as C
+import os
+import sys
+
+lib = C.CDLL("libblkid.so.1")
+probe_t = C.c_void_p
+
+def bind(name, result, *args):
+    fn = getattr(lib, "blkid_" + name)
+    fn.restype = result
+    fn.argtypes = args
+    return fn
+
+open_probe = bind("new_probe_from_filename", probe_t, C.c_char_p)
+free_probe = bind("free_probe", None, probe_t)
+probe_size = bind("probe_get_size", C.c_int64, probe_t)
+enable_superblocks = bind("probe_enable_superblocks", C.c_int, probe_t, C.c_int)
+set_superblocks_flags = bind("probe_set_superblocks_flags", C.c_int, probe_t, C.c_int)
+enable_partitions = bind("probe_enable_partitions", C.c_int, probe_t, C.c_int)
+safeprobe = bind("do_safeprobe", C.c_int, probe_t)
+has_tag = bind("probe_has_value", C.c_int, probe_t, C.c_char_p)
+lookup = bind("probe_lookup_value", C.c_int, probe_t, C.c_char_p,
+              C.POINTER(C.c_char_p), C.POINTER(C.c_size_t))
+
+# Setting flags replaces the defaults. Keep TYPE and report damaged superblocks.
+BLKID_SUBLKS_LABEL = 1 << 1
+BLKID_SUBLKS_UUID = 1 << 3
+BLKID_SUBLKS_TYPE = 1 << 5
+BLKID_SUBLKS_SECTYPE = 1 << 6
+BLKID_SUBLKS_BADCSUM = 1 << 10
+
+probe = open_probe(os.fsencode(sys.argv[1]))
+if not probe:
+    sys.exit("cannot open device for probing")
+try:
+    if probe_size(probe) <= 0:
+        sys.exit("the device has no size")
+    if enable_superblocks(probe, 1) != 0 or enable_partitions(probe, 1) != 0:
+        sys.exit("cannot enable device probes")
+    if set_superblocks_flags(probe, BLKID_SUBLKS_LABEL | BLKID_SUBLKS_UUID |
+                             BLKID_SUBLKS_TYPE | BLKID_SUBLKS_SECTYPE | BLKID_SUBLKS_BADCSUM) != 0:
+        sys.exit("cannot set superblock probe flags")
+    result = safeprobe(probe)
+    if has_tag(probe, b"SBBADCSUM"):
+        sys.exit("the superblock checksum is invalid")
+    if result == 1:
+        sys.exit(0)  # No signatures.
+    if result != 0:
+        sys.exit(f"safeprobe failed (status {result})")
+    kind = C.c_char_p()
+    if has_tag(probe, b"PTTYPE") or lookup(probe, b"TYPE", C.byref(kind), None) != 0 or not kind.value:
+        sys.exit("unexpected signature without a usable filesystem or RAID type")
+    print(kind.value.decode("ascii"))
+finally:
+    free_probe(probe)
+PY
+}
+
 # The active md array that holds every SSD, assembled from their superblocks after a reboot, or
-# created over all of them after a start (blank SSDs). Prints the md device.
+# created over all of them after a start (blank SSDs). Prints the md device. An SSD is blank only
+# when disk_type finds no signature on it, and a member only when disk_type finds a RAID superblock
+# whose array UUID mdadm --examine reads; any other SSD stops the step before mdadm creates or
+# assembles anything. mdadm --examine fails alike on a blank SSD, on one that holds another file
+# system and on one it cannot read, so its failure never makes an SSD blank.
 scratch_array() {
     local -a ssds holders=() uuids=()
-    local dev h md members list
+    local dev h md members list kind uuid
     # Not `< <(settle_ssds)`: a process substitution's exit status is lost, and its die with it.
     list="$(settle_ssds)"
     mapfile -t ssds <<<"$list"
@@ -231,8 +311,17 @@ scratch_array() {
         return 0
     fi
     for dev in "${ssds[@]}"; do
-        # A blank SSD has no superblock and --examine fails: that is an empty UUID, not an error.
-        uuids+=("$({ mdadm --examine --export "$dev" 2>/dev/null || true; } | sed -n 's/^MD_UUID=//p')")
+        kind="$(disk_type "$dev")" || die "scratch: cannot identify the signatures on $dev; not creating or assembling an array over it"
+        case "$kind" in
+        "") uuids+=("") ;;
+        linux_raid_member)
+            uuid="$(mdadm --examine --export "$dev" | sed -n 's/^MD_UUID=//p')" \
+                || die "scratch: $dev holds a RAID superblock that mdadm --examine cannot read; not creating or assembling an array over it"
+            [[ -n "$uuid" ]] || die "scratch: $dev holds a RAID superblock with no array UUID; not creating or assembling an array over it"
+            uuids+=("$uuid")
+            ;;
+        *) die "scratch: $dev holds $kind, not a RAID member; not creating an array over it. Read the SSD before doing anything to it." ;;
+        esac
     done
     if [[ -z "$(printf '%s' "${uuids[@]}")" ]]; then
         local -a force=()
@@ -252,7 +341,8 @@ scratch_array() {
 mount_scratch() {
     local md fstype
     md="$(scratch_array)"
-    fstype="$(blkid -p -s TYPE -o value "$md" || true)"
+    # disk_type, not blkid: only a probe that finishes and finds no signature leads to mkfs.xfs.
+    fstype="$(disk_type "$md")" || die "scratch: cannot identify the signatures on $md; not formatting or mounting it"
     case "$fstype" in
     "")
         log "scratch: making XFS (label scratch) on $md"

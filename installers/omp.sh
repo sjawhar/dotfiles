@@ -278,7 +278,7 @@ install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugi
 # rebase the release on its new tag, run `bun run test`, publish, and re-pin here.
 # Check that skills.ignoredSkills in omp/config.yml still names shipped skills
 # and compare the skill catalogs before adopting the new tag.
-ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 81f50146138af26218a5f9dad3047d4d6a68508d
+ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 9265c4755e9b2edf5c62a505d0f12a8f640402ab
 if [ -d "${DOTFILES_DIR}/vendor/compound-engineering/.git" ]; then
     git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote get-url upstream &>/dev/null || \
         git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote add upstream https://github.com/EveryInc/compound-engineering-plugin.git

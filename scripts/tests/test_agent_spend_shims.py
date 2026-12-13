@@ -10,7 +10,7 @@ real binary past its own PATH entry, never mise's shims dir (which hands the cal
 and hands it its arguments and PATH unchanged.
 
 Technique: the real shims, run with DOTFILES_DIR at a scratch copy holding scripts/agent-spend-env.sh and a test
-person, XDG_CONFIG_HOME holding the endpoint as agent-infra's agent-spend-setup writes it; PATH is the shims dir, a
+person, XDG_CONFIG_HOME holding the endpoint as the company's spend setup writes it; PATH is the shims dir, a
 scratch mise shims dir whose claude and codex would loop back to PATH, and a dir of stand-in binaries that print their
 argv, PATH and spend environment.
 """
@@ -27,7 +27,7 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIMS = DOTFILES / "shims"
-ENDPOINT = "http://100.64.0.1"  # as agent-spend-setup writes it: svc:spend's tailnet address
+ENDPOINT = "http://100.64.0.1"  # as the spend setup writes it: svc:spend's tailnet address
 PARENT = "01a14b36-227b-7141-acdb-b5397251a0b1"
 KEYS = (
     "THEOREM_PROJECT",
@@ -157,7 +157,7 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["CLAUDE_CODE_ENABLE_TELEMETRY"], "<unset>")
         self.assertEqual((out["OTEL_EXPORTER_OTLP_HEADERS"], out["OTEL_EXPORTER_OTLP_METRICS_HEADERS"]), ("<unset>", "<unset>"))
 
-    def test_a_machine_the_setup_never_ran_on_runs_claude_untouched(self) -> None:
+    def test_no_endpoint_file_runs_claude_untouched(self) -> None:
         (self.config / "agent-spend" / "endpoint").unlink()
         out = self.run_shim("claude", {"OTEL_LOGS_EXPORTER": "none"}, "--version")
         self.assertEqual(out["ARGS"], "--version")
@@ -179,7 +179,7 @@ class AgentSpendShimTest(unittest.TestCase):
 class TrackedClaudeSettingsTest(unittest.TestCase):
     """The tracked .claude/settings.json (every machine's CLAUDE_CONFIG_DIR, .bashrc) makes a claude started by its
     path record its spend: telemetry on, logs only, to the collector's tailnet endpoint (svc:spend's tailnet address,
-    http:// and an IPv4 address in 100.64.0.0/10, agent-infra bootstrap's output spendCollectorTailnetUrl), content
+    http:// and an IPv4 address in 100.64.0.0/10), content
     capture off, the four header variables emptied, and no otelHeadersHelper, so the file holds no token and no
     machine's path. The tailnet endpoint takes no token (dispatch://INFRA-832); a machine off the tailnet cannot reach
     it. The address is svc:spend's, bootstrap's output spendCollectorTailnetUrl of the 2026-10-31 06:48Z apply."""

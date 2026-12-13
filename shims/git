@@ -4,10 +4,8 @@
 # throwaway repository, lock every `git worktree add`, let `git worktree remove` past a
 # lock of ours and no further, give every commit an omp session makes its Omp-Session trailer
 # where it does now, refuse every `git push`, the one jj runs included, that would create on the
-# remote a branch whose name starts with a person token (scripts/person-branch-guard), run the
-# shared public leak check where no hook of the checkout runs it (an agent's push, and a
-# person's verified push where the check is installed), and keep a pruning `git fetch` from
-# deleting the destination of a short-named refspec.
+# remote a branch whose name starts with a person token (scripts/person-branch-guard), and keep
+# a pruning `git fetch` from deleting the destination of a short-named refspec.
 # From inside an agent box every other box's worktree path looks missing, so a
 # prune there deletes live sessions' registrations in the shared store
 # (AGENTC-431: 17 bare prunes on 2026-09-26, from five boxes). A locked
@@ -19,7 +17,7 @@
 set -euo pipefail
 
 # This shim's own directory, through a link to it: a caller may run the shim by a link in a
-# directory of its own, and scripts/ and the hook dirs are beside the shim, not beside the link
+# directory of its own, and scripts/ and git-hooks/ are beside the shim, not beside the link
 # (shims/tests/test_shim_moved_home.py).
 _shim_dir="${BASH_SOURCE[0]}"
 [[ ! -L "$_shim_dir" ]] || _shim_dir="$(command -p readlink -f -- "$_shim_dir")"
@@ -450,19 +448,18 @@ git_expand_aliases
 git_read_global_options args
 
 # A pass a git handed the call back to gets it as the pass before rewrote it: with a last
-# `-c core.hooksPath=` at the git-hooks/ or jj-push-hooks/ of this shim. Read as the caller's choice,
-# that hooks path turned off the push's public check and the trailer hook of a merge, pull,
-# cherry-pick or revert, and its second copy kept the hook from finding the hook git would
-# otherwise run. Such a hooks path, a git-hooks/ or jj-push-hooks/ beside a copy of this shim (its
-# git carries the marker), is a shim's own and never the caller's: an entry spelled as this shim
-# writes it, `-c core.hooksPath=<dir>`, is dropped here, and this pass adds its own again wherever
-# it adds one. A caller that names one that way gets this shim's checks, as with no hooks path at
-# all; another spelling (`--config-env`, another case of the key) stays the caller's hooks path, as
-# any hooks path the caller sets is.
+# `-c core.hooksPath=` at the git-hooks/ of this shim. Read as the caller's choice, that hooks path
+# turned off the trailer hook of a merge, pull, cherry-pick or revert, and its second copy kept the
+# hook from finding the hook git would otherwise run. Such a hooks path, a git-hooks/ beside a copy
+# of this shim (its git carries the marker), is a shim's own and never the caller's: an entry
+# spelled as this shim writes it, `-c core.hooksPath=<dir>`, is dropped here, and this pass adds
+# its own again wherever it adds one. A caller that names one that way gets this shim's checks, as
+# with no hooks path at all; another spelling (`--config-env`, another case of the key) stays the
+# caller's hooks path, as any hooks path the caller sets is.
 # Bash alone reads it, so an ordinary call pays one loop over its -c entries.
 shim_hooks_dir() {
     local header=""
-    [[ "$1" == */git-hooks || "$1" == */jj-push-hooks ]] && [[ -f "${1%/*}/git" ]] || return 1
+    [[ "$1" == */git-hooks ]] && [[ -f "${1%/*}/git" ]] || return 1
     IFS= read -r -n 512 -d '' header < "${1%/*}/git" || true
     [[ "$header" == *git-worktree-shim* ]]
 }
@@ -505,9 +502,9 @@ if agent_context; then
     is_agent=1
 fi
 # Say so when the SSH rule, and not a session marker, made this an agent's call: the agent-session
-# rules below (the session trailer, the worktree lock, the prune refusal, the branch-name refusal, the
-# public check of a push) are otherwise silent about why, and a person whose own non-interactive ssh
-# command this is needs the escape named.
+# rules below (the session trailer, the worktree lock, the prune refusal, the branch-name refusal)
+# are otherwise silent about why, and a person whose own non-interactive ssh command this is needs
+# the escape named.
 if [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
     echo "git shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
@@ -532,9 +529,7 @@ fi
 # An ordinary alias is expanded first, so it gets the trailer of the command it names. A commit
 # made through a shell alias (`!…`), `git rebase`, `git am` or `git commit-tree` carries none.
 session_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-if [[ "${args[i]:-}" != push ]]; then
-    agent_context || exec "$_real" "$@"
-fi
+((is_agent)) || exec "$_real" "$@"
 case "${args[i]:-}" in
     commit | merge | pull | cherry-pick | revert)
         if [[ "${OMP_SESSION_ID:-}" =~ $session_re ]] &&
@@ -591,406 +586,11 @@ fi
 # so every other command runs without bash parsing it.
 [[ "${args[i]:-}" == worktree || "${args[i]:-}" == push ]] || exec "$_real" "$@"
 
-# jj publishes through git and turns git's hooks off: `jj git push` runs, once per
-# remote, `git -c core.fsmonitor=false -c submodule.recurse=false --git-dir <dir>
-# push --porcelain --no-verify --force-with-lease=<ref>:<old>… -- <remote>
-# <sha>:<ref>…` (jj 0.46, measured 2026-11-01). So the pre-push hook through which
-# a git checkout runs the shared public leak check never runs for a jj push, and
-# theorem-labs/rocq alone has fourteen jj checkouts here (dispatch://BET-214/ask/19a77b7a;
-# Sami, dispatch://BET-214/ask/3f2020ba: "Some reasonable check makes sense").
-# This block gives a push that needs the shared public check the gate's pre-push hook: it drops
-# every verification option of the caller (jj's --no-verify included), adds --verify and points
-# core.hooksPath at jj-push-hooks/, whose pre-push runs the check. git itself hands the
-# hook the URL it is pushing to and the updates it is about to send, so nothing
-# about the push is guessed here: an up-to-date ref is not checked, a bookmark
-# moved meanwhile does not change what goes out, and a remote changed meanwhile
-# does not change where it goes. jj has resolved every way of naming what to
-# push (--bookmark, --named, -r, --change, --all, --tag, aliases, git.push,
-# global options) before it runs git.
-# - Guarded is the rule of dispatch://BET-706, which the hook sweep (sweep-hooks.sh, beside the shared check) also
-#   installs the hook by: a checkout is guarded when any URL its `git remote -v` prints is GUARD by
-#   ../scripts/github-repo-visibility: a GitHub repository (github.com, www.github.com or ssh.github.com, directly or through an ssh
-#   alias, after a leading `<transport>::` or `git+`) that is public or whose visibility cannot be read (the leak
-#   check's fresh cache entry, then gh), or a URL whose host part cannot be parsed. A private or internal repository,
-#   a local path and another host are not. A line is read as git prints it, the URL whole after the tab: on a push
-#   line, without its final ` (push)`; on a fetch line, up to its first ` (fetch)`, since a partial clone's filter,
-#   whose text may hold anything, follows it (`<url> (fetch) [sparse:oid=HEAD:a [b]]`). So a space in a path or a # or ? in an ssh
-#   alias changes nothing. When git would run an ssh command of its own (the
-#   checkout's core.sshCommand, or GIT_SSH_COMMAND or GIT_SSH), an ssh alias is unknown, since that command may
-#   resolve it otherwise than ssh -G. The sweep has its own reader of the same rule, in another repository
-#   (tests/test_jj_push_leak_gate.py runs both on the same checkouts).
-# - Unknown counts as public (spec R4): every failure to read a visibility, a cache that cannot be reached, an entry
-#   that is empty or holds another word, gh that fails or does not answer in 5 s, a helper that cannot run, guards the
-#   checkout. The public check then decides, and refuses a push to a theorem-labs repository whose visibility it cannot
-#   read.
-# - A checkout that is not guarded can still push to a destination that is no configured remote (a URL or a
-#   `<transport>::` form on the command line, an insteadOf alias). Where its push needs the public check, the URL git
-#   hands the hook decides it by the same rule: GIT_SHIM_PUBLIC_CHECK=url, and the hook checks when that URL is GUARD
-#   (dispatch://INFRA-4951: a husky checkout whose only remote was private sent a leak to a public URL unchecked).
-# A plain `git push` runs the pre-push hook of git's effective hooks directory: core.hooksPath where it is set, else
-# the repository's common hooks directory. The leak check reaches it there in two ways only: the leak-check wrapper
-# that install-prepush-hook.sh and the sweep install (marker PUBLIC-LEAK-CHECK-WRAPPER), or the global hooks
-# dispatcher (~/.local/share/public-leak-check-hooks/global, dispatch://BET-706 R6), whose `dispatch` carries
-# PUBLIC-LEAK-CHECK-DISPATCHER. Neither reaches a fresh clone on a machine or in an agent box without the dispatcher
-# (a box made before 2026-11-05 has its ~/.gitconfig bound to a deleted file, so it never saw the include, and has no
-# hooks directory), nor a repository whose own core.hooksPath (local or worktree, an empty value included, which git
-# 2.43 reads as `/`: husky, the pre-commit framework) overrides the dispatcher. For such a push the shim's gate runs
-# the check itself: for an agent, and for a person on a machine where the check is installed (dispatch://INFRA-4951).
-# The hook sweep puts the wrapper in such a repository's hooks directory only at its next pass over that root (on
-# sami-devbox, devbox/box-cleanup runs one every 15 minutes over the fast roots and every hour over the slow ones), and
-# never in one outside its roots (sweep-hooks.sh's fast_roots and slow_roots); the gate covers a push from it before
-# that pass and outside those roots. The gate names the plain verified push's own hooks directory in
-# GIT_SHIM_OWN_HOOKS, and its pre-push runs after the public check passes.
-# The public check remains unseen by `git push --no-verify`, a hooks path set on the command
-# line or in the environment (the caller's own choice), a person's push on a machine where no source names the check,
-# a jj told to run another git (`git.executable-path`) or copied under another name, and a remote changed between
-# this decision and git reading its config. A push to a destination that is no configured remote is not among them:
-# the URL git pushes to decides it, as above.
 from_jj() { # true when the process that ran this git is jj, also a jj binary replaced since it started
     local exe
     exe="$(readlink "/proc/$PPID/exe" 2> /dev/null)" || return 1
     exe="${exe% (deleted)}"
     [[ "${exe##*/}" == jj ]]
-}
-jj_push_refuse() {
-    printf 'error: git shim: %s\n' "$@" >&2
-    exit 1
-}
-JJ_PUSH_UNREAD="Nothing was pushed, and nothing is wrong with your commits: your commits were not read."
-# The visibility helper, as shims/jj finds it: scripts/ beside this shims dir.
-jj_gate_visibility="$_shim_dir/../scripts/github-repo-visibility"
-# jj_push_guarded LISTING: true when the checkout whose `git remote -v` is LISTING is guarded (above): some URL in it
-# is GUARD. Each URL is read once, and the first GUARD one decides. The checkout's core.sshCommand goes to the helper
-# as GIT_SSH_COMMAND, which git itself puts ahead of it. A helper that exits other than 0 is unknown, whatever it
-# printed. A remote whose config has no url is listed with a blank URL (`<name><TAB>` and nothing else); git pushes to
-# its name as the URL, after url.<base>.insteadOf and pushInsteadOf rewrite it, so such a remote's URLs are those
-# `git remote get-url --push --all <name>` and `git remote get-url --all <name>` print, read with the same global
-# options as `git remote -v`, and a failure of either is unknown (dispatch://BET-706: seven partial clones of
-# `[remote "https://github.com/theorem-labs/rocq.git"]`; the sweep reads them by the same rule).
-jj_push_guarded() {
-    local line url name push fetch sshcmd v
-    local -a urls
-    local -A checked=() named=()
-    sshcmd="$("$_real" "${args[@]:0:i}" config --get core.sshCommand 2> /dev/null)" || sshcmd=""
-    while IFS= read -r line; do
-        [[ "$line" == *$'\t'* ]] || continue
-        # A line with no tab is no remote's: the rest of a filter holding a newline. A push line's URL ends at its final
-        # ` (push)`. A fetch line's ends at its first ` (fetch)`: git prints a partial clone's filter after that
-        # annotation (`<url> (fetch) [blob:none]`), and the filter may hold ` [`, `]` or ` (fetch)` itself. The sweep
-        # reads the lines by the same rule.
-        url="${line#*$'\t'}"
-        if [[ "$url" == *" (push)" ]]; then url="${url% (push)}"; else url="${url%% (fetch)*}"; fi
-        if [[ -n "$url" ]]; then
-            urls=("$url")
-        else
-            name="${line%%$'\t'*}"
-            [[ -z "${named[$name]:-}" ]] || continue
-            named[$name]=1
-            push="$("$_real" "${args[@]:0:i}" remote get-url --push --all -- "$name" 2> /dev/null)" || return 0
-            fetch="$("$_real" "${args[@]:0:i}" remote get-url --all -- "$name" 2> /dev/null)" || return 0
-            mapfile -t urls <<< "$push"$'\n'"$fetch"
-        fi
-        for url in "${urls[@]}"; do
-            [[ -n "$url" && -z "${checked[$url]:-}" ]] || continue
-            checked[$url]=1
-            v="$(GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-$sshcmd}" "$jj_gate_visibility" "$url" 2> /dev/null)" || v=unknown
-            case "$v" in
-                private | internal | not-github) ;;
-                *) return 0 ;;
-            esac
-        done
-    done <<< "$1"
-    return 1
-}
-# jj_push_gate, for every gated push, jj's or a plain one (test_jj_push_leak_gate.py cuts the
-# shim at this name): runs this push with git's hooks on and a last
-# -c core.hooksPath=jj-push-hooks/, which beats jj's own core.hooksPath, the
-# caller's and every earlier one, so the gate's pre-push runs;
-# jj-push-hooks/hook, which every other hook name there links to, takes that
-# one -c back out and runs the hook git would have run without it. A plain
-# push receives its own pre-push after the public check passes.
-# When git's stderr carries git's own "failed to push some refs", jj 0.46 reads
-# only git's stdout, which is empty when a pre-push hook refused, and drops the
-# stderr: the person sees "Git push output unfamiliar" and nothing else
-# (measured 2026-11-02). git prints that line for a destination right after
-# that destination's pre-push hook refused, so the one that belongs to the
-# gate's refusal is the one right after its `error: git shim: ` line; that line
-# alone is left out, and jj then reports git's stderr, the check's lines
-# naming the commit and the text that matched included, under --quiet too. Another
-# destination's failure keeps its line: jj then reports that failure from git's
-# porcelain and drops the stderr, the gate's refusal with it. The push is
-# refused either way: git exits 1. A plain push needs no filter: Git is the
-# final reader of its stderr.
-# The argv is --verify and then PUSH_REBUILT: every argument of the caller, in
-# order and byte for byte, except the options push_parse read as --no-verify or
-# its negation, so no spelling of --no-verify can turn the gate's hook off.
-jj_push_gate() {
-    local is_jj=$1
-    if ((is_jj)); then
-        exec "$_real" "${args[@]:0:i}" -c "core.hooksPath=$PUSH_GATE_HOOKS" push --verify "${PUSH_REBUILT[@]}" \
-            2> >(awk '/^error: git shim: /{ gate = 1; print; fflush(); next }
-                      gate && /^error: failed to push some refs to /{ gate = 0; next }
-                      { gate = 0; print; fflush() }' >&2)
-    fi
-    exec "$_real" "${args[@]:0:i}" -c "core.hooksPath=$PUSH_GATE_HOOKS" push --verify "${PUSH_REBUILT[@]}"
-}
-# A push takes this hooks path only where it needs the shared public check (the push block below): an agent's jj
-# push, and a plain verified push whose own hooks run no public check (an agent's, or a person's where the check is
-# installed). From a guarded checkout it sets GIT_SHIM_PUBLIC_CHECK=1; from one that is not guarded, to a destination
-# that is no configured remote, GIT_SHIM_PUBLIC_CHECK=url, so the hook checks when the URL git gives it is GUARD; and
-# such a push from a checkout that is not guarded to one of its configured remotes goes to git untouched. For a plain
-# verified push, the hook receives the pre-push directory Git would otherwise run in GIT_SHIM_OWN_HOOKS and invokes
-# it after the check passes. GIT_SHIM_JJ_PUSH=1 tells the hook that jj ran the push, so its refusals name a jj push
-# or a push.
-push_cannot_read() {
-    jj_push_refuse "cannot read option $1, so the public leak check cannot run. Nothing was pushed."
-}
-# The long options of builtin/push.c at git v2.43.0, as name:kind:noneg. Kind n takes no
-# value, r takes a required value (`--x=v` or `--x v`), o takes an optional value only as
-# `--x=v`. noneg N is PARSE_OPT_NONEG. `branches` is OPT_ALIAS of `all`.
-PUSH_LONG_OPTIONS=(
-    verbose:n: quiet:n: repo:r: all:n: branches:n: mirror:n: delete:n: tags:n: dry-run:n:
-    porcelain:n: force:n: force-with-lease:o: force-if-includes:n: recurse-submodules:r:
-    thin:n: receive-pack:r: exec:r: set-upstream:n: progress:n: prune:n: no-verify:n:
-    follow-tags:n: signed:o: atomic:n: push-option:r: ipv4:n:N ipv6:n:N
-)
-# push_long_parse ARG: ARG is a long option without its leading `--`. This is
-# parse_long_opt of parse-options.c at git v2.43.0: an exact name (or `no-` and an exact
-# name, or a `no-` name without its `no-`) wins, else the one unique abbreviation of a name
-# or of its negation. Sets PUSH_OPTION, PUSH_KIND, PUSH_UNSET, PUSH_ATTACHED and
-# PUSH_VALUE; returns 1 for an unknown option and 2 for an ambiguous one.
-push_long_parse() {
-    local arg=$1 name_part entry long kind noneg name rest state unset opt_unset
-    local abbrev="" abbrev_kind="" abbrev_unset=0 ambiguous=0
-    name_part="${arg%%=*}"
-    PUSH_OPTION="" PUSH_KIND="" PUSH_UNSET=0 PUSH_ATTACHED=0 PUSH_VALUE=""
-    for entry in "${PUSH_LONG_OPTIONS[@]}"; do
-        IFS=: read -r long kind noneg <<< "$entry"
-        name=$long unset=0 opt_unset=0 rest="" state=skip
-        while :; do
-            if [[ "$arg" == "$name"* ]]; then
-                rest="${arg:${#name}}" state=exact
-                break
-            fi
-            if [[ "$name" == "$name_part"* ]]; then
-                state=abbrev
-                break
-            fi
-            [[ "$noneg" != N ]] || break
-            if [[ "no-" == "$arg"* ]]; then
-                unset=1 state=abbrev
-                break
-            fi
-            if [[ "$arg" != no-* ]]; then
-                if [[ "$name" == no-* ]]; then
-                    name="${name#no-}" opt_unset=1
-                    continue
-                fi
-                break
-            fi
-            unset=1
-            if [[ "${arg:3}" == "$name"* ]]; then
-                rest="${arg:3+${#name}}" state=exact
-            elif [[ "$name" == "${arg:3}"* ]]; then
-                state=abbrev
-            fi
-            break
-        done
-        case "$state" in
-            skip) continue ;;
-            abbrev)
-                [[ -z "$abbrev" ]] || ambiguous=1
-                abbrev=$long abbrev_kind=$kind abbrev_unset=$((unset ^ opt_unset))
-                continue
-                ;;
-        esac
-        if [[ -n "$rest" ]]; then
-            [[ "$rest" == =* ]] || continue
-            PUSH_ATTACHED=1 PUSH_VALUE="${rest#=}"
-        fi
-        PUSH_OPTION=$long PUSH_KIND=$kind PUSH_UNSET=$((unset ^ opt_unset))
-        return 0
-    done
-    ((!ambiguous)) || return 2
-    [[ -n "$abbrev" ]] || return 1
-    PUSH_OPTION=$abbrev PUSH_KIND=$abbrev_kind PUSH_UNSET=$abbrev_unset
-    # An abbreviation keeps the value after `=`; a negated one cannot carry `=`.
-    if [[ "$arg" == *=* ]]; then PUSH_ATTACHED=1 PUSH_VALUE="${arg#*=}"; fi
-    return 0
-}
-# Parse the push argv as git 2.43's parse_options with builtin/push.c's options does.
-# PUSH_REBUILT keeps every caller argument byte for byte, in order, except the options that
-# set or clear --no-verify; jj_push_gate puts back one --verify before them. The
-# repository is the first non-option argument, else the last --repo. An option git does not
-# know, an ambiguous abbreviation, or a value git would reject refuses the push. A help
-# request, and an option left without the value it requires at the end of the argv, run git
-# unchanged, since git then prints its usage or rejects the option and pushes nothing.
-push_parse() {
-    local a position short index character options_done=0 positional_set=0 repo_set=0 repo=""
-    local -a taken
-    PUSH_REPOSITORY="" PUSH_REPOSITORY_SET=0 PUSH_VERIFIED=1 PUSH_REBUILT=()
-    for ((position = i + 1; position < ${#args[@]}; position++)); do
-        a="${args[position]}"
-        if ((options_done)) || [[ "$a" != -?* ]]; then
-            if ((!positional_set)); then
-                positional_set=1 PUSH_REPOSITORY="$a"
-            fi
-            PUSH_REBUILT+=("$a")
-            continue
-        fi
-        if [[ "$a" == -- || "$a" == --end-of-options ]]; then
-            options_done=1
-            PUSH_REBUILT+=("$a")
-            continue
-        fi
-        if [[ "$a" == --help || "$a" == --help-all ]] ||
-            [[ $((${#args[@]} - i - 1)) -eq 1 && ("$a" == --git-completion-helper || "$a" == --git-completion-helper-all) ]]; then
-            exec "$_real" "${args[@]}"
-        fi
-        taken=("$a")
-        if [[ "$a" == --* ]]; then
-            push_long_parse "${a#--}" || push_cannot_read "$a"
-            if ((PUSH_UNSET)) && ((PUSH_ATTACHED)); then push_cannot_read "$a"; fi
-            case "$PUSH_KIND" in
-                n) ((!PUSH_ATTACHED)) || push_cannot_read "$a" ;;
-                r)
-                    if ((!PUSH_UNSET && !PUSH_ATTACHED)); then
-                        ((position + 1 < ${#args[@]})) || exec "$_real" "${args[@]}"
-                        ((++position))
-                        PUSH_VALUE="${args[position]}"
-                        taken+=("$PUSH_VALUE")
-                    fi
-                    ;;
-            esac
-            case "$PUSH_OPTION" in
-                no-verify)
-                    PUSH_VERIFIED=$PUSH_UNSET
-                    continue
-                    ;;
-                repo)
-                    if ((PUSH_UNSET)); then repo_set=0 repo=""; else repo_set=1 repo="$PUSH_VALUE"; fi
-                    ;;
-            esac
-            PUSH_REBUILT+=("${taken[@]}")
-            continue
-        fi
-        short="${a#-}"
-        for ((index = 0; index < ${#short}; index++)); do
-            character="${short:index:1}"
-            case "$character" in
-                v | q | d | n | f | u | 4 | 6) ;;
-                o)
-                    if ((index + 1 == ${#short})); then
-                        ((position + 1 < ${#args[@]})) || exec "$_real" "${args[@]}"
-                        ((++position))
-                        taken+=("${args[position]}")
-                    fi
-                    break
-                    ;;
-                h) exec "$_real" "${args[@]}" ;;
-                *) push_cannot_read "$a" ;;
-            esac
-        done
-        PUSH_REBUILT+=("${taken[@]}")
-    done
-    if ((!positional_set && repo_set)); then
-        PUSH_REPOSITORY="$repo"
-        PUSH_REPOSITORY_SET=1
-    fi
-    ((!positional_set)) || PUSH_REPOSITORY_SET=1
-}
-# Read the exact hooks directory Git would run for a plain verified push. `--type=path`
-# expands `~` without involving the shell. An unset core.hooksPath takes the common
-# directory (not a linked worktree's `$GIT_DIR/hooks`); a set empty one is `/`, as
-# Git's `strbuf_repo_git_path()` resolves it. The scope matters: a command-scope
-# hooks path is the caller's choice, and that push gets no public check here. A
-# value that begins with `./` is relative to the top-level working tree (and in a
-# bare repository, to the git directory), as Git is; `git rev-parse
-# --path-format=absolute --git-path hooks` is not used because an empty
-# core.hooksPath would turn it into `<git-dir>/` instead of `/`.
-# The wrapper marker belongs to the `pre-push` itself, the dispatcher marker to
-# its sibling `dispatch`: dispatch's `pre-push` is an ordinary symlink and its
-# bytes only name `dispatch`. A missing directory, hook or dispatcher is normal.
-# This one `git config` call sees `-c core.hooksPath` as well as config files, and
-# its scope tells the public check to leave a caller's command-line hook alone.
-# `git -c core.hooksPath=… push` appends the last matching pair to
-# GIT_CONFIG_PARAMETERS, so jj-push-hooks/pre-push removes its own exact pair
-# before it invokes this hook.
-push_own_hooks() {
-    local out own base scope
-    PUSH_OWN_HOOKS_SCOPE=default
-    if out="$("$_real" "${args[@]:0:i}" config --show-scope --type=path --get core.hooksPath 2> /dev/null)"; then
-        scope="${out%%$'\t'*}"
-        own="${out#*$'\t'}"
-        PUSH_OWN_HOOKS_SCOPE="$scope"
-        [[ -n "$own" ]] || own=/
-        if [[ "$own" != /* ]]; then
-            base="$("$_real" "${args[@]:0:i}" rev-parse --show-toplevel 2> /dev/null)" ||
-                base="$("$_real" "${args[@]:0:i}" rev-parse --absolute-git-dir 2> /dev/null)" || return 1
-            own="$base/$own"
-        fi
-    else
-        own="$("$_real" "${args[@]:0:i}" rev-parse --path-format=absolute --git-common-dir 2> /dev/null)/hooks" || return 1
-    fi
-    PUSH_OWN_HOOKS="$own"
-}
-push_own_hooks_run_public_check() {
-    [[ -x "$PUSH_OWN_HOOKS/pre-push" ]] || return 1
-    grep -qs PUBLIC-LEAK-CHECK-WRAPPER -- "$PUSH_OWN_HOOKS/pre-push" && return 0
-    [[ -x "$PUSH_OWN_HOOKS/dispatch" ]] &&
-        grep -qs PUBLIC-LEAK-CHECK-DISPATCHER -- "$PUSH_OWN_HOOKS/dispatch"
-}
-# The shared public leak check, found as jj-push-hooks/pre-push and every hook find it: $PUBLIC_LEAK_CHECK, then
-# public-leak-check.sh on PATH, then the machine pointer. Sets _check and _pointer; _check may be empty or name a file
-# that is not executable. A copy of shims/jj's (test_shim_moved_home.py, SharedFunctionCopies, keeps them identical):
-# the two person gates take the check as installed when _check is not empty, so a check that is named and missing is a
-# broken install, refused with the gate's setup message as the wrapper and the dispatcher refuse it, and a machine
-# where no source names one (a laptop) is unchanged.
-find_leak_check() {
-    _check="${PUBLIC_LEAK_CHECK:-}"
-    [[ -n "$_check" ]] || _check="$(command -v public-leak-check.sh 2> /dev/null || true)"
-    _pointer="${XDG_CONFIG_HOME:-${HOME:-}/.config}/public-leak-check/path"
-    if [[ -z "$_check" && -s "$_pointer" ]]; then IFS= read -r _check < "$_pointer" || true; fi
-}
-push_is_named_remote() {
-    local remote=$1 out name
-    out="$("$_real" "${args[@]:0:i}" remote 2> /dev/null)" || return 1
-    while IFS= read -r name; do
-        [[ "$name" == "$remote" ]] && return 0
-    done <<< "$out"
-    return 1
-}
-# The destination git 2.43 uses when the push names none (pushremote_for_branch in
-# remote.c): branch.<current>.pushRemote, remote.pushDefault, branch.<current>.remote,
-# else origin. The current branch is HEAD's symbolic target under refs/heads/.
-push_effective_repository() {
-    local branch="" candidate
-    if ((PUSH_REPOSITORY_SET)); then
-        printf '%s\n' "$PUSH_REPOSITORY"
-        return
-    fi
-    candidate="$("$_real" "${args[@]:0:i}" symbolic-ref --quiet HEAD 2> /dev/null)" || candidate=""
-    [[ "$candidate" != refs/heads/* ]] || branch="${candidate#refs/heads/}"
-    if [[ -n "$branch" ]]; then
-        candidate="$("$_real" "${args[@]:0:i}" config --get "branch.$branch.pushRemote" 2> /dev/null)" || candidate=""
-        [[ -n "$candidate" ]] && {
-            printf '%s\n' "$candidate"
-            return
-        }
-    fi
-    candidate="$("$_real" "${args[@]:0:i}" config --get remote.pushDefault 2> /dev/null)" || candidate=""
-    [[ -n "$candidate" ]] && {
-        printf '%s\n' "$candidate"
-        return
-    }
-    if [[ -n "$branch" ]]; then
-        candidate="$("$_real" "${args[@]:0:i}" config --get "branch.$branch.remote" 2> /dev/null)" || candidate=""
-        [[ -n "$candidate" ]] && {
-            printf '%s\n' "$candidate"
-            return
-        }
-    fi
-    printf '%s\n' origin
 }
 # person_branch_gate TOOL: refuses a push that would create on the remote a branch whose name starts with a
 # person token. scripts/person-branch-guard decides, from the push's own arguments and the remote's answer
@@ -1046,57 +646,8 @@ person_branch_gate() {
     esac
 }
 if [[ "${args[i]}" == push ]]; then
-    unset GIT_SHIM_PUBLIC_CHECK GIT_SHIM_OWN_HOOKS GIT_SHIM_JJ_PUSH
-    is_jj=0
-    from_jj && is_jj=1
-    # The branch-name refusal is an agent session's alone and runs first, so no route below, the
-    # unguarded checkout's own included, pushes a name it refuses.
-    if ((is_agent)); then
-        if ((is_jj)); then person_branch_gate jj; else person_branch_gate git; fi
-    fi
-    # The public check (GIT_SHIM_PUBLIC_CHECK=1) is needed by an agent's jj push, and by a plain verified push whose
-    # effective hooks directory, unless the caller chose it on the command line, runs neither the leak-check wrapper nor
-    # the dispatcher: an agent's, and a person's on a machine where the check is installed (find_leak_check names one),
-    # since a person's push from a repository whose own core.hooksPath overrides the dispatcher otherwise reaches no
-    # public check until the sweep's next pass puts its wrapper there, and never outside the sweep's roots
-    # (dispatch://INFRA-4951). jj runs git with --no-verify, so a person's jj push is never such a push (shims/jj
-    # checks it), and `git push --no-verify` skips the check for anyone. Every other push goes to git as it is.
-    if ((!is_agent)); then
-        ((!is_jj)) || exec "$_real" "$@"
-        find_leak_check
-        [[ -n "$_check" ]] || exec "$_real" "$@"
-    fi
-    push_parse
-    if ((!is_jj)); then
-        ((PUSH_VERIFIED)) && push_own_hooks && [[ "$PUSH_OWN_HOOKS_SCOPE" != command ]] &&
-            ! push_own_hooks_run_public_check || exec "$_real" "$@"
-    fi
-    if ((is_jj)); then what="jj push"; else what=push; fi
-    # A listing that cannot be read is refused: whether the checkout is guarded is then unknown.
-    listing="$("$_real" "${args[@]:0:i}" remote -v 2> /dev/null)" ||
-        jj_push_refuse "cannot list this repository's remotes, so whether this $what needs the public leak check is unknown and it is refused." \
-            "$JJ_PUSH_UNREAD"
-    if jj_push_guarded "$listing"; then
-        public_check=1
-    elif push_is_named_remote "$(push_effective_repository)"; then
-        # A checkout that is not guarded, pushing to one of its configured remotes, keeps Git's unmodified route.
-        exec "$_real" "$@"
-    else
-        # A checkout that is not guarded, pushing to a destination that is no configured remote: a URL, a
-        # `<transport>::` form, an insteadOf alias. Its remotes cannot decide, since git pushes elsewhere, so the
-        # URL git hands the hook decides, by the rule a remote's URL guards a checkout by (dispatch://INFRA-4951).
-        # jj pushes only to configured remotes (`jj git push --help`: "Use `--remote` to select the remote Git
-        # repository by name"), so this is a plain push's.
-        public_check=url
-    fi
-
-    PUSH_GATE_HOOKS="$(cd -P -- "$_shim_dir" && pwd)/jj-push-hooks"
-    [[ -x "$PUSH_GATE_HOOKS/pre-push" ]] ||
-        jj_push_refuse "the public-check gate's hook $PUSH_GATE_HOOKS/pre-push is missing, so this push is refused." \
-            "$JJ_PUSH_UNREAD"
-    export GIT_SHIM_PUBLIC_CHECK="$public_check" GIT_SHIM_JJ_PUSH="$is_jj"
-    ((is_jj)) || export GIT_SHIM_OWN_HOOKS="$PUSH_OWN_HOOKS"
-    jj_push_gate "$is_jj"
+    # The branch-name refusal is an agent session's alone: a person's push went to git above.
+    if from_jj; then person_branch_gate jj; else person_branch_gate git; fi
     exec "$_real" "$@"
 fi
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""shims/gh gives gh every byte of a text file an agent's call names by a descriptor that is a pipe, after the public
-text gate read it.
+"""shims/gh gives gh every byte of a text file an agent's call names, with the public text check installed and
+without it.
 
 `gh pr edit 11 --body-file <(…)` names the read end of a pipe, /dev/fd/63, whose bytes can be read once. A gate that
 read them would take them from gh, so the public text gate refused such a call, and on 2026-11-23 a builder's body edit
-never reached GitHub. In an agent session the shim now reads each such stream into a private unlinked file before the
-gate and points the same descriptor at that file (gh_shim_buffer_fds), so the gate and then gh read the same bytes.
+never reached GitHub. Where a check is installed, the shim now reads each such stream into a private unlinked file
+before the gate and points the same descriptor at that file (gh_shim_buffer_fds), so the gate and then gh read the same
+bytes. Where no check is installed, the shim reads nothing and gh reads the stream itself.
 
 A fake gh, first on PATH, records each call's arguments and the bytes it read from each file the call names. The
 gate's check is a stub, which reads whole each file the call names, as the fake gh does, and refuses one that is not a
@@ -16,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -81,7 +83,11 @@ PIPE_FORMS = (
 )
 
 
-class GhPipeBody(BoundedTestCase):
+class PipeBodyBase(BoundedTestCase):
+    """The fixture of both cases: WITH_CHECK says whether the stub check is installed."""
+
+    WITH_CHECK = True
+
     def setUp(self) -> None:
         super().setUp()
         self.private_home()
@@ -95,6 +101,10 @@ class GhPipeBody(BoundedTestCase):
         # The shim runs from outside PATH, so it takes the fake gh first (real_gh in shims/gh).
         path = os.pathsep.join([str(self.root / "bin"), *(entry for entry in os.environ["PATH"].split(os.pathsep)
                                                           if entry and Path(entry).resolve() != SHIMS.resolve())])
+        if not self.WITH_CHECK:
+            # No check anywhere the shim looks: a check this machine has on PATH would change what the case tests.
+            path = os.pathsep.join([str(self.root / "bin"), "/usr/bin", "/bin"])
+            self.assertIsNone(shutil.which("public-leak-check.sh", path=path))
         inherited = {name: value for name, value in base_environment().items()
                      if not name.startswith(("GH_", "GIT_SSH", "KNIVES_", "PUBLIC_LEAK_CHECK"))}
         self.agent = {
@@ -110,9 +120,10 @@ class GhPipeBody(BoundedTestCase):
             "GH": str(GH),
             "REPO": REPO,
             "OMP_SESSION_ID": SESSION,
-            "PUBLIC_LEAK_CHECK": str(self.gate),
             "GATE_READ": str(self.gate_read),
         }
+        if self.WITH_CHECK:
+            self.agent["PUBLIC_LEAK_CHECK"] = str(self.gate)
 
     def run_line(self, line: str, input: bytes | None = None, body: str = "", **extra: str
                  ) -> subprocess.CompletedProcess[bytes]:
@@ -144,7 +155,8 @@ class GhPipeBody(BoundedTestCase):
         self.assertEqual(calls[0][1], list(reads))
         return calls[0][0]
 
-    # --- the cases ------------------------------------------------------------------------------------------------
+
+class WithACheck(PipeBodyBase):
 
     def test_a_process_substitution_reaches_gh_whole_after_the_gate_reads_it(self) -> None:
         for name, line in PIPE_FORMS:
@@ -191,6 +203,30 @@ class GhPipeBody(BoundedTestCase):
         self.assertEqual(result.returncode, 1, stderr)
         self.assertIn("gate stub: pipe is not a regular file", stderr)
         self.assertEqual(self.gh_calls(), [])
+
+
+class WithoutACheck(PipeBodyBase):
+    WITH_CHECK = False
+
+    def test_a_process_substitution_reaches_gh_whole(self) -> None:
+        for name, line in PIPE_FORMS:
+            with self.subTest(form=name):
+                result = self.run_line(line, body=LONG)
+                sent = json.dumps({"body": LONG}) if "--input" in name else LONG
+                arguments = self.assert_sent(result, sent.encode())
+                self.assertTrue(any(re.search(r"/dev/fd/\d+$", argument) for argument in arguments), arguments)
+                self.assertFalse(self.gate_read.exists(), "the gate ran with no check installed")
+
+    def test_a_regular_file_and_standard_input_reach_gh(self) -> None:
+        (self.work / "body.md").write_text(LONG, encoding="utf-8")
+        self.assert_sent(self.run_line('"$GH" pr edit 11 -R "$REPO" --body-file body.md'), LONG.encode())
+        self.assert_sent(self.run_line('"$GH" pr edit 11 -R "$REPO" --body-file /dev/stdin', input=LONG.encode()),
+                         LONG.encode())
+
+    def test_a_stream_past_64_mib_reaches_gh_unbuffered(self) -> None:
+        result = self.run_line('"$GH" pr edit 11 -R "$REPO" --body-file <(head -c 67108865 /dev/zero)')
+        self.assert_sent(result, b"\0" * 67108865)
+        self.assertEqual(list(self.tmpdir.iterdir()), [], "the shim buffered a stream with no check installed")
 
 
 if __name__ == "__main__":

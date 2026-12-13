@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart voxtype, once it is idle, so it reads the changed vocabulary.json
+
+[Service]
+Type=oneshot
+# User units do not inherit a login shell's PATH. voxtype is installed in dotfiles/bin.
+Environment=PATH=%h/.dotfiles/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.dotfiles/voxtype/voxtype-restart-when-idle

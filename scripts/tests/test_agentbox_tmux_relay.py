@@ -16,6 +16,7 @@ with real unix sockets standing in for the tmux servers.
 from __future__ import annotations
 
 import os
+import pwd
 import socket
 import subprocess
 import tempfile
@@ -145,6 +146,15 @@ class TmuxRelay(unittest.TestCase):
         own = subprocess.run([str(DOTFILES / "shims" / "tmux"), "ls"], capture_output=True, text=True,
                              env={"HOME": str(self.root), "PATH": path, "TMUX_TMPDIR": "/x"}, timeout=30, check=False)
         self.assertEqual(own.stdout.strip(), "TMUX_TMPDIR=/x")
+        # A caller that cleared its environment has no HOME (a Legion daemon test runs `tmux
+        # show-environment -s -g` so): the shim exited on an unbound $HOME before tmux ran. The
+        # home is then the passwd database's, never /.tmux/sockets.
+        passwd_home = pwd.getpwuid(os.getuid()).pw_dir
+        for env in ({"PATH": path}, {"HOME": "", "PATH": path}):
+            homeless = subprocess.run([str(DOTFILES / "shims" / "tmux"), "show-environment", "-s", "-g"],
+                                      capture_output=True, text=True, env=env, timeout=30, check=False)
+            self.assertEqual((homeless.returncode, homeless.stdout.strip()),
+                             (0, f"TMUX_TMPDIR={passwd_home}/.tmux/sockets"), homeless.stderr)
 
 if __name__ == "__main__":
     unittest.main()

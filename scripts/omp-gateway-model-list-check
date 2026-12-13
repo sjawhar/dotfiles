@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Compare, in both directions, what omp lists for one provider with what the model
+gateway serves this machine's key.
+
+R2 of dispatch://INFRA-5923 says `omp models <provider>` lists each model the gateway
+lets this box call AND lists no other chat row. The check that served R2 before took its
+models from the gateway, so it could never fail on a row omp lists and the gateway
+refuses: 61 such rows under `openai` on 2026-12-01 (dispatch://INFRA-5923/comment/7a6556f0).
+
+Both directions, each with a control that makes it fail:
+  --plant-served <id>  puts <id> in the served set: `served but not listed` must name it.
+  --plant-listed <id>  declares <id> in the copy of the provider file omp reads, under
+                       the provider, with the entry's own address: `listed but not
+                       served` must name it.
+
+Which served row belongs to which omp provider is read from the gateway, not guessed
+from the id text: GET /v1/model/info gives each served name its backing model, whose
+prefix (`openai/`, `anthropic/`, `vertex_ai/`) names the vendor. A served name that
+carries that prefix is compared without it, because omp sends the bare catalog id.
+
+A part that enumerated nothing prints UNKNOWN and never a pass: no served row, no
+listed row, a gateway answer that is not 200, or an omp run that fails.
+
+A start that reads no roster is `--no-discovery`: the entry is pointed at an address
+where nothing answers, the private HOME carries no model cache, and the served side is
+still read from the real gateway, so only the listing side starts blind.
+
+Usage:
+  omp-gateway-model-list-check --provider openai [--no-discovery]
+                               [--plant-served ID] [--plant-listed ID]
+                               [--models FILE] [--omp PATH] [--gateway URL]
+                               [--token-command CMD] [--no-token] [--json]
+
+Exit: 0 both directions empty, 1 a difference, 2 UNKNOWN, 3 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any
+
+HOME = os.path.expanduser("~")
+DEFAULT_TOKEN_COMMAND = f"{HOME}/.dotfiles/scripts/gateway-token"
+DEFAULT_MODELS = f"{HOME}/.omp/agent/models.yml"
+DEFAULT_OMP = f"{HOME}/.dotfiles/shims/omp"
+# Nothing listens on port 9, so a run pointed here reads no roster at all.
+DEAD_ENDPOINT = "http://127.0.0.1:9"
+# The gateway's backing-model prefix for each omp provider id.
+VENDOR_PREFIXES = {
+    "openai": ("openai",),
+    "anthropic": ("anthropic",),
+    "google": ("vertex_ai", "gemini", "google"),
+}
+
+
+def gateway_of(models_file: str, provider: str) -> str:
+    """The address the provider entry itself names, so the check reads the caller's own endpoint.
+
+    A hard-coded address would compare the list against a gateway the file may not use.
+    """
+    head = f"  {provider}:"
+    lines = open(models_file, encoding="utf-8").read().splitlines()
+    try:
+        start = next(index for index, line in enumerate(lines) if line == head)
+    except StopIteration:
+        raise Unknown(f"no `{head}` provider entry in {models_file} to read an address from") from None
+    for line in lines[start + 1 :]:
+        if line.strip() and not line.startswith("    ") and not line.lstrip().startswith("#"):
+            break
+        if line.strip().startswith("baseUrl:"):
+            base = line.split("baseUrl:", 1)[1].strip().strip("\"'").rstrip("/")
+            return base[: -len("/v1")] if base.endswith("/v1") else base
+    raise Unknown(f"the `{head}` entry of {models_file} names no baseUrl")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Unknown(Exception):
+    pass
+
+
+def get_json(url: str, token: str | None, what: str) -> Any:
+    request = urllib.request.Request(url)
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            if answer.status != 200:
+                raise Unknown(f"{what}: {url} answered {answer.status}")
+            return json.loads(answer.read().decode())
+    except urllib.error.HTTPError as error:
+        raise Unknown(f"{what}: {url} answered {error.code}") from error
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise Unknown(f"{what}: {url} gave no answer to read ({error})") from error
+
+
+def mint_token(command: str) -> str:
+    run = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=60)
+    if run.returncode != 0 or not run.stdout.strip():
+        raise Unknown(f"token command failed: {command}: {run.stderr.strip()[:200]}")
+    return run.stdout.strip()
+
+
+def served_ids(gateway: str, token: str | None, provider: str) -> tuple[set[str], dict[str, Any]]:
+    """The ids the gateway serves this key for `provider`, with the reading's own counts."""
+    models = get_json(f"{gateway}/v1/models", token, "served list")
+    rows = models.get("data") or []
+    if not rows:
+        raise Unknown(f"GET {gateway}/v1/models listed no row")
+    info = get_json(f"{gateway}/v1/model/info", token, "served model info")
+    info_rows = info.get("data") or []
+    if not info_rows:
+        raise Unknown(f"GET {gateway}/v1/model/info listed no row")
+
+    backing: dict[str, str] = {}
+    for row in info_rows:
+        name = row.get("model_name")
+        model = (row.get("litellm_params") or {}).get("model") or ""
+        if name and model:
+            backing.setdefault(name, model.split("/", 1)[0] if "/" in model else model)
+
+    prefixes = VENDOR_PREFIXES[provider]
+    ids: set[str] = set()
+    unclassified: list[str] = []
+    for row in rows:
+        name = row.get("id")
+        if not name:
+            continue
+        vendor = backing.get(name)
+        if vendor is None:
+            unclassified.append(name)
+            continue
+        if vendor not in prefixes:
+            continue
+        bare = name.split("/", 1)[1] if name.startswith(tuple(f"{p}/" for p in prefixes)) else name
+        ids.add(bare)
+    if not ids:
+        raise Unknown(
+            f"no served row of {gateway} backs provider {provider} "
+            f"(prefixes {prefixes}); {len(rows)} rows read"
+        )
+    return ids, {
+        "served_rows": len(rows),
+        "served_info_rows": len(info_rows),
+        "served_unclassified": sorted(unclassified),
+    }
+
+
+def planted_models_file(source: str, target: str, provider: str, planted_id: str | None) -> None:
+    """Copy the provider file, declaring `planted_id` under `provider` when asked.
+
+    The declaration carries the entry's own address and api, the shape the box's own
+    declared models use, so a planted row differs from a real one only in its id.
+    """
+    text = open(source, encoding="utf-8").read()
+    if planted_id is None:
+        open(target, "w", encoding="utf-8").write(text)
+        return
+    lines = text.splitlines()
+    head = f"  {provider}:"
+    try:
+        start = next(index for index, line in enumerate(lines) if line == head)
+    except StopIteration:
+        raise Unknown(f"no `{head}` provider entry in {source} to plant a row under") from None
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if line.strip() and not line.startswith("    ") and not line.lstrip().startswith("#"):
+            end = index
+            break
+    entry = lines[start:end]
+    base_url = next(
+        (line.split("baseUrl:", 1)[1].strip() for line in entry if line.strip().startswith("baseUrl:")),
+        None,
+    )
+    if base_url is None:
+        raise Unknown(f"the `{head}` entry of {source} names no baseUrl to give a planted row")
+    row = [
+        f"      - id: {planted_id}",
+        f"        name: {planted_id}",
+        "        api: openai-completions",
+        f"        baseUrl: {base_url}",
+        "        contextWindow: 8192",
+        "        maxTokens: 1024",
+    ]
+    models_at = next((index for index, line in enumerate(entry) if line == "    models:"), None)
+    if models_at is None:
+        entry = [entry[0], "    models:", *row, *entry[1:]]
+    else:
+        entry = [*entry[: models_at + 1], *row, *entry[models_at + 1 :]]
+    open(target, "w", encoding="utf-8").write("\n".join([*lines[:start], *entry, *lines[end:]]) + "\n")
+
+
+def listed_ids(omp: str, models_file: str, provider: str, extra_env: dict[str, str]) -> tuple[set[str], str]:
+    """`omp models <provider> --json` in a private HOME whose only provider file is this one."""
+    home = tempfile.mkdtemp(prefix="omp-list-check.")
+    agent = os.path.join(home, ".omp", "agent")
+    os.makedirs(agent, exist_ok=True)
+    shutil.copyfile(models_file, os.path.join(agent, "models.yml"))
+    env = {
+        "PATH": f"{HOME}/.dotfiles/shims:{HOME}/.dotfiles/bin:/usr/bin:/bin",
+        "HOME": home,
+        "TMPDIR": os.path.join(home, "tmp"),
+        "XDG_DATA_HOME": os.path.join(home, "xdg", "data"),
+        "XDG_STATE_HOME": os.path.join(home, "xdg", "state"),
+        "XDG_CACHE_HOME": os.path.join(home, "xdg", "cache"),
+        "PI_CODING_AGENT_DIR": agent,
+        "TERM": "dumb",
+        **extra_env,
+    }
+    for key in ("TMPDIR", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        os.makedirs(env[key], exist_ok=True)
+    command = [
+        "systemd-run", "--user", "--scope", "--quiet",
+        "-p", "TasksMax=4096", "-p", "MemoryMax=8G",
+        "env", "-i", *[f"{key}={value}" for key, value in env.items()],
+        omp, "models", provider, "--json", "--no-extensions",
+    ]
+    run = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    if run.returncode != 0:
+        raise Unknown(f"omp models {provider} failed ({run.returncode}): {run.stderr.strip()[:300]}")
+    try:
+        rows = json.loads(run.stdout)
+    except json.JSONDecodeError as error:
+        raise Unknown(f"omp models {provider} printed no JSON to read ({error})") from error
+    if isinstance(rows, dict):
+        rows = rows.get("models") or rows.get("data") or []
+    ids = {row["id"] for row in rows if isinstance(row, dict) and row.get("id")}
+    if not ids:
+        raise Unknown(f"omp models {provider} listed no row")
+    return ids, home
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--provider", required=True, choices=sorted(VENDOR_PREFIXES))
+    parser.add_argument("--gateway", default=None, help="default: the provider entry's own baseUrl")
+    parser.add_argument("--token-command", default=DEFAULT_TOKEN_COMMAND)
+    parser.add_argument("--no-token", action="store_true", help="read the gateway with no key (a control)")
+    parser.add_argument("--models", default=DEFAULT_MODELS)
+    parser.add_argument("--omp", default=DEFAULT_OMP)
+    parser.add_argument("--no-discovery", action="store_true",
+                        help="point the entry at an address that answers nothing, with no cache (a start that reads no roster)")
+    parser.add_argument("--plant-served", default=None, metavar="ID")
+    parser.add_argument("--plant-listed", default=None, metavar="ID")
+    parser.add_argument("--env", action="append", default=[], metavar="K=V",
+                        help="an extra environment variable for the omp run")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    report: dict[str, object] = {"read_at": now(), "provider": args.provider}
+    extra_env: dict[str, str] = dict(item.split("=", 1) for item in args.env)
+    work = tempfile.mkdtemp(prefix="omp-list-check-input.")
+    provider: str = args.provider
+    served_sorted: list[str] = []
+    listed_sorted: list[str] = []
+    listed_not_served: list[str] = []
+    served_not_listed: list[str] = []
+    verdict = "UNKNOWN"
+    unknown = ""
+    gateway = ""
+    try:
+        gateway = args.gateway or gateway_of(args.models, provider)
+        report["gateway"] = gateway
+        token = None if args.no_token else mint_token(args.token_command)
+        served, counts = served_ids(gateway, token, provider)
+        report.update(counts)
+        if args.plant_served:
+            served = served | {args.plant_served}
+            report["planted_served"] = args.plant_served
+
+        models_file = os.path.join(work, "models.yml")
+        planted_models_file(args.models, models_file, provider, args.plant_listed)
+        if args.plant_listed:
+            report["planted_listed"] = args.plant_listed
+        if args.no_discovery:
+            # A first start that reaches no endpoint: nothing answers at this address, and the
+            # private HOME the run makes carries no model cache. The served side is still read
+            # from the real gateway, so only the listing side starts blind.
+            copy = open(models_file, encoding="utf-8").read()
+            if gateway not in copy:
+                raise Unknown(f"{args.models} does not name {gateway}, so --no-discovery changed nothing")
+            open(models_file, "w", encoding="utf-8").write(copy.replace(gateway, DEAD_ENDPOINT))
+            report["no_discovery_endpoint"] = DEAD_ENDPOINT
+        listed, home = listed_ids(args.omp, models_file, provider, extra_env)
+        report["omp_home"] = home
+
+        served_sorted = sorted(served)
+        listed_sorted = sorted(listed)
+        listed_not_served = sorted(listed - served)
+        served_not_listed = sorted(served - listed)
+        verdict = "PASS" if not listed_not_served and not served_not_listed else "FAIL"
+        report["served"] = served_sorted
+        report["listed"] = listed_sorted
+        report["listed_not_served"] = listed_not_served
+        report["served_not_listed"] = served_not_listed
+    except Unknown as problem:
+        verdict, unknown = "UNKNOWN", str(problem)
+        report["unknown"] = unknown
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    report["verdict"] = verdict
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"{now()}  provider {provider}  gateway {gateway or 'UNKNOWN'}")
+        if verdict == "UNKNOWN":
+            print(f"UNKNOWN: {unknown}")
+        else:
+            print(f"served (gateway, classified by /v1/model/info): {len(served_sorted)}")
+            print(f"listed (omp models {provider} --json):      {len(listed_sorted)}")
+            for name, rows in (("listed_not_served", listed_not_served), ("served_not_listed", served_not_listed)):
+                print(f"{name}: {len(rows)}")
+                for row in rows:
+                    print(f"  {row}")
+        print(f"verdict {verdict}")
+    return {"PASS": 0, "FAIL": 1, "UNKNOWN": 2}[verdict]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

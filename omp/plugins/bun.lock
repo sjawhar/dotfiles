@@ -6,8 +6,8 @@
       "name": "omp-plugins",
       "dependencies": {
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#f1b809366d890c4411e0424b174e958a9915ce9b",
-        "@sjawhar/opencode-knives": "github:sjawhar/knives#v6.1.19",
-        "@sjawhar/pi-envoy": "21.80.1",
+        "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.0.8",
+        "@sjawhar/pi-envoy": "21.119.1",
         "@sjawhar/pi-legion": "23.12.2",
         "ctx-memory": "github:sjawhar/ctx-memory#v0.3.13",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",
@@ -152,9 +152,9 @@
 
     "@silvia-odwyer/photon-node": ["@silvia-odwyer/photon-node@0.3.4", "", {}, "sha512-bnly4BKB3KDTFxrUIcgCLbaeVVS8lrAkri1pEzskpmxu9MdfGQTy8b8EgcD83ywD3RPMsIulY8xJH5Awa+t9fA=="],
 
-    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#d3a059f", {}, "sjawhar-knives-d3a059f", "sha512-K1JVb5nmFbJMxEKngxnnWJq6bolpXIxsd/IZQDGYC7EP9S0UV0NOUGdb8mghB80rPrsZa+fVM/hyplip6GXZuA=="],
+    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#2c8ed9f", {}, "sjawhar-knives-2c8ed9f", "sha512-98V+KjkbPondRrj6Y70VaD8rIuFK45QkwncJW/+hGOAue7kYKFLZUz8WzTXrw1XPNPDTzWiSGbDsa4fzFBRRsg=="],
 
-    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@21.80.1", "", {}, "sha512-NR9587p4NGGTAa2fXOOvgo4ftxTNCImUOBnKll+j//5iW8HOZVk2lE9r77K8v5IRjaKdZpaVUVH8n4ym86ukVA=="],
+    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@21.119.1", "", {}, "sha512-QahoVXivz21VsIkcMBUJ4abJnhso8iT/Gd07/igugft3AThBGOJqZlgBlezeN5C++GeS/Be6ZPeyT+LLK1HabQ=="],
 
     "@sjawhar/pi-legion": ["@sjawhar/pi-legion@23.12.2", "", {}, "sha512-sLnN5aZKN1PRVAwjOxx3eV3hNEV/YBtbU2IO372SnH8A7NIPf+PiTbVsJpO1LZop+JOVjOLQ5+vsroWCDhNWXA=="],
 

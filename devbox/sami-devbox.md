@@ -25,8 +25,6 @@ moves a session (step 5).
   signs in there as sami@theorem.dev. After the join, bootstrap/'s hosts entries `sami-devbox`
   and `sami-devbox-v6` must hold the two addresses the step prints (agent-infra
   `bootstrap/README.md`, "sami-devbox", "The tailnet").
-- For the az check of A2: agent-infra #1146 (the `agent-azure` identity) applied, and its client
-  id in `~/.config/agent-azure/client-id` on sami-devbox.
 
 ## The run
 
@@ -78,13 +76,6 @@ purpose. `scripts/dotfiles-follow`, when it runs here (nothing arms it on this m
 keeps every `SECRET_FILES` path that git tracks (read from this list, not a second one) and
 refuses on any other change; it also refuses when main changes such a file
 (`scripts/dotfiles-follow.md`).
-
-The public-text leak check that `shims/gh` requires comes from a tag `leak-check-vN` of
-theorem-labs/agent-infra's `leak-check/`, installed as that tag's `leak-check/INSTALL.md` says.
-`devbox/leak-check-tag.env` names the tag, and the provision's `leakcheck` step installs it
-(`devbox/sami-devbox-provision`). When `sami-devbox-check` FAILs on those files, run
-`sami-devbox-provision --only leakcheck`. To install a new tag, change `devbox/leak-check-tag.env`
-as its header says, then run that step.
 
 ## A2
 
@@ -144,6 +135,28 @@ At that boot:
 - `gce-disks` prepares the scratch copies and binds both (the comment above `bind_tmp` in
   `devbox/gce-disks` says how); `/var/tmp` keeps its files across the reset as before.
 - A stop of the VM empties both, with the rest of `/mnt/scratch`.
+
+### The local-SSD scratch
+
+A stop of the VM erases every local SSD, so the next start needs a fresh `scratch` RAID 0 and XFS.
+A reboot preserves them.
+
+- Inactive array (`scratch_array`): `disk_type` probes every SSD before `mdadm` creates or assembles the array.
+  Creation requires no signature on any SSD. Assembly requires every SSD to be a RAID member with
+  the same UUID from `mdadm --examine`.
+  Other SSD signatures, unreadable RAID superblocks, missing or different UUIDs, and mixtures of
+  blank SSDs and RAID members stop before `mdadm --create` or `mdadm --assemble`.
+- Already-active array (`scratch_array`): the SSD holders must name one array, and its member count
+  must match the SSD count. This path returns that array without probing individual SSDs or running
+  `mdadm --examine`.
+- Array filesystem (`mount_scratch`): `disk_type` probes the array even when it was already active.
+  It keeps existing XFS and makes XFS only when the probe finds no signature on the array.
+  Other array signatures or probe failures stop before `mkfs.xfs` or `ensure_mount`,
+  possibly after `mdadm --assemble`.
+
+At either probe stage, a partition table, a bad superblock checksum or conflicting signatures causes refusal.
+A device of no size or a failed probe also causes refusal. The unit is then red and the machine is not ready.
+`gce-disks` never formats, clears or rebuilds a refused disk itself. Read the disk before doing anything to it.
 
 ## Next planned reset
 
