@@ -1,0 +1,12 @@
+# ffmpeg and ffprobe for voxtype: meeting import and re-transcription run them. mise holds a
+# shim for ffmpeg on this machine, and the voxtype service's PATH reaches ~/.mise/shims before
+# /usr/bin, so with no version set every call stopped with "No version is set for shim: ffmpeg".
+# Only installers/voxtype.sh links this file to ~/.config/mise/conf.d/ffmpeg.toml, so machines
+# that do not run voxtype skip the 647 MB install.
+
+[tool_alias]
+# conda-forge's prebuilt ffmpeg. The registry's other backend, asdf, builds from source.
+ffmpeg = "conda:ffmpeg"
+
+[tools]
+ffmpeg = "9.0.2"
