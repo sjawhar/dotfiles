@@ -373,6 +373,13 @@ alog() {
     done
 }
 
+# AWS sign-in pages open in the browser that holds the account's login
+# (laptop/aws-signin): personal in Brave, the trajectorylabs sso-session in its
+# Chrome profile. Without a display, aws runs unchanged.
+aws() {
+    "$DOTFILES_DIR/laptop/aws-signin" aws "$@"
+}
+
 # ------------------------------------------------------------------------------
 # GNOME keyring / Secret Service unlock (headless boxes)
 # ------------------------------------------------------------------------------
