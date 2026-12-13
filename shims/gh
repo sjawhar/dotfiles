@@ -292,7 +292,10 @@ if agent_context; then
     _leak_check="${PUBLIC_LEAK_CHECK:-}"
     [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
     _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    [[ -n "$_leak_check" || ! -s "$_leak_pointer" ]] || _leak_check="$(< "$_leak_pointer")"
+    # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
+    if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
+        _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
+    fi
     if [[ -x "$_leak_check" ]]; then
         gh_shim_buffer_fds "$@"
         unset PUBLIC_LEAK_CHECK_STDIN
