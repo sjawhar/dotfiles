@@ -59,8 +59,14 @@ mkdir -p ~/.config/systemd/user
 mkdir -p ~/.local/share/pop-launcher/plugins
 ensure_link "${DOTFILES_DIR}/voxtype/config.toml"               ~/.config/voxtype/config.toml
 ensure_link "${DOTFILES_DIR}/voxtype/voxtype-tray.desktop"     ~/.config/autostart/voxtype-tray.desktop
-ensure_link "${DOTFILES_DIR}/voxtype/voxtype.service"          ~/.config/systemd/user/voxtype.service
-ensure_link "${DOTFILES_DIR}/voxtype/ydotoold.service"          ~/.config/systemd/user/ydotoold.service
+# A daemon someone disabled or masked stays off (installers/AGENTS.md). Each is checked before
+# its link: linking over a mask undoes it, and a unit just linked on a new machine reads disabled.
+daemons=()
+for unit in voxtype ydotoold; do
+    user_unit_stopped_on_purpose "$unit.service" && continue
+    ensure_link "${DOTFILES_DIR}/voxtype/$unit.service" ~/.config/systemd/user/"$unit.service"
+    daemons+=("$unit")
+done
 ensure_link "${DOTFILES_DIR}/voxtype/launcher-plugin"         ~/.local/share/pop-launcher/plugins/voxtype-history
 MODEL_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/voxtype/models/ggml-large-v3-turbo.bin"
 if [ ! -f "$MODEL_FILE" ]; then
@@ -69,8 +75,20 @@ if [ ! -f "$MODEL_FILE" ]; then
 fi
 # --- Services ---
 systemctl --user daemon-reload
-systemctl --user enable --now ydotoold 2>/dev/null || true
-systemctl --user enable --now voxtype 2>/dev/null || true
+for unit in "${daemons[@]}"; do
+    systemctl --user enable --now "$unit" 2>/dev/null || true
+done
+# The daemon reads vocabulary.json only when it starts. This path unit restarts it after the
+# file changes, once it is idle (voxtype/voxtype-restart-when-idle).
+if ! user_unit_stopped_on_purpose voxtype-vocabulary-reload.path "$HOME/.dotfiles/voxtype"; then
+    for suffix in path service; do
+        ensure_link "$HOME/.dotfiles/voxtype/voxtype-vocabulary-reload.$suffix" \
+            ~/.config/systemd/user/voxtype-vocabulary-reload.$suffix
+    done
+    systemctl --user daemon-reload
+    systemctl --user enable --now voxtype-vocabulary-reload.path 2>/dev/null \
+        || echo "NOTE: could not enable voxtype-vocabulary-reload.path (no user systemd session here?)"
+fi
 if [ ! -f ~/.config/sops/age/keys.txt ]; then
     echo "WARNING: ~/.config/sops/age/keys.txt not found."
     echo "  The voxtype daemon needs this to decrypt the Groq API key."

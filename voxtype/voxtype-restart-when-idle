@@ -1,0 +1,57 @@
+#!/bin/bash
+# Restart the voxtype daemon so it reads a changed vocabulary.json: the daemon reads that file
+# only when it starts. voxtype-vocabulary-reload.path starts this on each change. It waits until
+# voxtype allows a restart, because restarting during a dictation or a meeting loses it.
+set -euo pipefail
+
+VOCABULARY="${1:-$HOME/.dotfiles/voxtype/vocabulary.json}"
+
+if ! systemctl --user is-active --quiet voxtype.service; then
+    echo "voxtype.service is not running; it reads $VOCABULARY when it starts"
+    exit 0
+fi
+
+# Find jq, skipping mise shims (which hang in daemon context), as voxtype-post-process does.
+JQ=""
+IFS=: read -ra path_dirs <<< "$PATH"
+for dir in "${path_dirs[@]}"; do
+    [[ "$dir" == *shims* ]] && continue
+    [[ -x "$dir/jq" ]] && JQ="$dir/jq" && break
+done
+if [[ -z "$JQ" && -x "$HOME/.dotfiles/bin/mise" ]]; then
+    JQ=$("$HOME/.dotfiles/bin/mise" which jq 2>/dev/null || true)
+fi
+[[ -f "$JQ" && -x "$JQ" ]] || { echo "jq not found; not restarting voxtype" >&2; exit 1; }
+
+# jq accepts a stream of JSON documents, but the daemon requires exactly one.
+validate_vocabulary() {
+    if ! "$JQ" -se 'length == 1 and (.[0] | type == "array" and all(type == "string"))' "$VOCABULARY" >/dev/null 2>&1; then
+        echo "$VOCABULARY is not a JSON array of strings; not restarting voxtype" >&2
+        return 1
+    fi
+}
+validate_vocabulary
+
+# The daemon's own rule for a safe restart (validate_idle_for_restart in voxtype's
+# src/model_selection.rs): dictation idle, and no meeting under way. Plain `voxtype status` says
+# idle during a meeting. `voxtype config validate-selection --require-idle` applies the rule but
+# first validates the model selection, so a selection it rejects would hold this loop forever.
+daemon_idle() {
+    voxtype status --format json --extended 2>/dev/null |
+        "$JQ" -e '.alt == "idle" and (.meeting_status == "idle" or .meeting_status == "stopped")' >/dev/null 2>&1
+}
+while true; do
+    # It may have stopped, or begun a restart, while we waited. Never start a stopped daemon.
+    if ! systemctl --user is-active --quiet voxtype.service; then
+        echo "voxtype.service is not running; it reads $VOCABULARY when it starts"
+        exit 0
+    fi
+    daemon_idle && break
+    sleep 1
+done
+# PathChanged coalesces writes while this oneshot waits. Validate the latest file, not the one
+# that was on disk before the dictation began. try-restart also leaves a concurrently stopped
+# daemon off.
+validate_vocabulary
+systemctl --user try-restart voxtype.service
+echo "restarted voxtype.service, if it was still running, so it reads $VOCABULARY"

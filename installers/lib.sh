@@ -249,31 +249,34 @@ ensure_box_health_owner() {
     echo "$name: alerts go to session $owner"
 }
 
-# user_unit_stopped_on_purpose <name>.<timer|service> [<unit-dir>]: true, after it says so, when
+# user_unit_stopped_on_purpose <name>.<timer|path|service> [<unit-dir>]: true, after it says so, when
 # someone stopped that systemd user unit on purpose (scripts/AGENTS.md, "Acting on the system"): it
 # is not running, and this user manager has it but not enabled (`disabled`, or `linked` with
 # nothing wanting it). `systemctl --user disable` also removes the link of a unit linked from
 # outside the unit search path, as every unit arm_user_timer and arm_user_service link is (measured
-# on systemd 255): a timer someone disabled then reads `not-found`, and the sign left is its
-# service's link, still to the unit in <unit-dir>. A service someone disabled leaves no sign and
-# reads as one never armed. A unit that is enabled, running or new was not stopped.
+# on systemd 255): a timer or path unit someone disabled then reads `not-found`, and the sign left
+# is its service's link, still to the unit in <unit-dir>. A service someone disabled leaves no sign
+# and reads as one never armed. A masked unit was stopped on purpose too: linking over its mask
+# would undo it. A unit that is enabled, running or new was not stopped.
 user_unit_stopped_on_purpose() {
-    local unit="$1" units="${2:-}" state
+    local unit="$1" units="${2:-}" state remedy
     local name="${unit%.*}"
     local service="$HOME/.config/systemd/user/$name.service"
     systemctl --user is-active --quiet "$unit" && return 1
     state="$(systemctl --user is-enabled "$unit" 2>/dev/null)" || true
+    remedy="systemctl --user enable --now ${units:+$units/}$unit"
     case "$state" in
         disabled) ;;
         linked) state="linked but not enabled" ;;
+        masked | masked-runtime) remedy="systemctl --user unmask $unit, then $remedy," ;;
         not-found)
-            [[ "$unit" == *.timer && -n "$units" && -L "$service" && "$service" -ef "$units/$name.service" ]] || return 1
+            [[ ("$unit" == *.timer || "$unit" == *.path) && -n "$units" && -L "$service" && "$service" -ef "$units/$name.service" ]] || return 1
             state=disabled
             ;;
         *) return 1 ;;
     esac
     echo "$name: $unit is $state and not running, so someone stopped it on purpose; leaving it alone." \
-        "systemctl --user enable --now ${units:+$units/}$unit arms it again."
+        "$remedy arms it again."
 }
 
 # Arm the systemd user timer <name> whose units are <unit-dir>/<name>.service and

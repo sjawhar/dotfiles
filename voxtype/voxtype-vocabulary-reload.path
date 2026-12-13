@@ -1,0 +1,10 @@
+[Unit]
+Description=Restart voxtype when vocabulary.json changes
+# The daemon reads its vocabulary only when it starts (upstream documents "Restart the daemon
+# after editing the file"). The service this starts waits until the daemon is idle.
+
+[Path]
+PathChanged=%h/.dotfiles/voxtype/vocabulary.json
+
+[Install]
+WantedBy=default.target
