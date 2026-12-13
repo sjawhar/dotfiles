@@ -8,7 +8,8 @@ free. The tests build the same shape in miniature and check the six things the p
 must get right: the default shares, the flag that does not is the flag, removal clears the
 registration the source keeps, removal takes off the lock shims/git puts on an agent session's
 tree and no other lock, a tree whose source is gone is named rather than handed over broken,
-and a colocated jj workspace is removed as a jj workspace and not as a git worktree.
+and a colocated jj workspace is removed as a jj workspace and not as a git worktree. Beside
+those: an explicit --branch or --base is honored on every path or refused, never ignored.
 """
 
 import importlib.machinery
@@ -440,6 +441,180 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertNotIn("wsa:", workspaces)
         listing = git("worktree", "list", "--porcelain", cwd=self.source).stdout
         self.assertNotIn(str(self.wt / "proj" / "wsa"), listing)
+
+
+class BranchAndBaseTest(WorkspaceCase):
+    """An explicit --branch or --base is honored on every path, or `new` refuses; never ignored.
+
+    On 2026-12-13 `new ctx-memory t6-review-phase --independent --branch feat/review-phase
+    --base <commit>` made a clone on `main` and said nothing, and a worker built on the wrong
+    base until it noticed (dispatch://INFRA-7449/comment/2600e862-3e77-4fb2-b38f-96a4aacbb32e).
+    The jj path dropped both options the same way.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # A real origin's HEAD names its default branch; `git init --bare` points it at master.
+        git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.origin)
+        self.first = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        (self.source / "file.txt").write_text("two\n")
+        git("commit", "-qam", "second", cwd=self.source)
+        git("push", "-q", "origin", "main", cwd=self.source)
+        self.main = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        # A branch only origin has: the source's own copy is deleted, so a tree that finds it
+        # found it on origin.
+        git("switch", "-q", "-c", "feat/x", cwd=self.source)
+        (self.source / "file.txt").write_text("feature\n")
+        git("commit", "-qam", "feature", cwd=self.source)
+        git("push", "-q", "origin", "feat/x", cwd=self.source)
+        self.feature = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        git("switch", "-q", "main", cwd=self.source)
+        git("branch", "-q", "-D", "feat/x", cwd=self.source)
+
+    def aw(self, *argv: str) -> tuple[int, str]:
+        """Run agent-workspace; stderr, where a refusal goes, joins the output."""
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code, out = self.run_aw(*argv)
+        return code, out + err.getvalue()
+
+    def head(self, tree: Path) -> tuple[str, str]:
+        """The tree's current branch and the commit it is at."""
+        branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=tree).stdout.strip()
+        return branch, git("rev-parse", "HEAD", cwd=tree).stdout.strip()
+
+    def assert_nothing_left(self, dest: Path, out: str) -> None:
+        self.assertFalse(dest.exists(), f"a refused workspace left {dest} behind:\n{out}")
+        leftovers = list(dest.parent.glob(".agent-workspace-*")) if dest.parent.is_dir() else []
+        self.assertEqual(leftovers, [], f"a refused workspace left its scratch clone behind:\n{out}")
+
+    # ------------------------------------------------------------------ --independent
+
+    def test_independent_with_neither_option_clones_origin_s_default_branch(self) -> None:
+        # The control: without either option the full clone is what it always was.
+        code, out = self.aw("new", "proj", "solo", "--independent")
+        self.assertEqual(code, 0, out)
+        tree = self.wt / "proj" / "solo"
+        self.assertEqual(self.head(tree), ("main", self.main), out)
+        self.assertEqual((tree / "file.txt").read_text(), "two\n")
+        self.assertTrue(self.object_dirs(tree))
+
+    def test_independent_starts_the_requested_branch_at_an_explicit_sha(self) -> None:
+        code, out = self.aw("new", "proj", "solo", "--independent", "--branch", "b", "--base", self.first)
+        self.assertEqual(code, 0, out)
+        tree = self.wt / "proj" / "solo"
+        self.assertEqual(self.head(tree), ("b", self.first), out)
+        self.assertEqual((tree / "file.txt").read_text(), "one\n")
+        self.assertEqual(git("status", "--porcelain", cwd=tree).stdout, "", "the checkout must be clean")
+        self.assertTrue(self.object_dirs(tree))
+
+    def test_independent_resolves_a_base_given_as_origin_x_or_as_x(self) -> None:
+        for n, base in enumerate(("origin/feat/x", "feat/x")):
+            with self.subTest(base=base):
+                name = f"solo-{n}"
+                code, out = self.aw("new", "proj", name, "--independent", "--base", base)
+                self.assertEqual(code, 0, out)
+                # --base alone starts a branch named for the workspace, as the other paths do.
+                self.assertEqual(self.head(self.wt / "proj" / name), (name, self.feature), out)
+
+    def test_independent_branch_that_exists_on_origin_tracks_it(self) -> None:
+        code, out = self.aw("new", "proj", "solo", "--independent", "--branch", "feat/x")
+        self.assertEqual(code, 0, out)
+        tree = self.wt / "proj" / "solo"
+        self.assertEqual(self.head(tree), ("feat/x", self.feature), out)
+        upstream = git("rev-parse", "--abbrev-ref", "feat/x@{upstream}", cwd=tree).stdout.strip()
+        self.assertEqual(upstream, "origin/feat/x")
+
+    def test_independent_branch_new_to_origin_starts_at_origin_s_default_branch(self) -> None:
+        code, out = self.aw("new", "proj", "solo", "--independent", "--branch", "fresh")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(self.wt / "proj" / "solo"), ("fresh", self.main), out)
+
+    def test_independent_fetches_a_base_sha_the_new_clone_lacks(self) -> None:
+        # Pushed, then deleted on origin: origin still holds the commit and advertises no ref to it,
+        # so a clone does not receive it. A path URL would copy origin's whole object store, so
+        # the source names origin by a file:// URL, which clones as a real transport does.
+        git("remote", "set-url", "origin", f"file://{self.origin}", cwd=self.source)
+        git("switch", "-q", "-c", "gone", cwd=self.source)
+        (self.source / "file.txt").write_text("gone\n")
+        git("commit", "-qam", "pushed then deleted on the remote", cwd=self.source)
+        gone = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        git("push", "-q", "origin", "gone", cwd=self.source)
+        git("update-ref", "-d", "refs/heads/gone", cwd=self.origin)
+        git("switch", "-q", "main", cwd=self.source)
+        code, out = self.aw("new", "proj", "solo", "--independent", "--branch", "b", "--base", gone)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(self.wt / "proj" / "solo"), ("b", gone), out)
+
+    def test_independent_refuses_a_bad_base_and_leaves_nothing_at_the_path(self) -> None:
+        for n, base in enumerate(("no-such-base", "0123456789abcdef0123456789abcdef01234567")):
+            with self.subTest(base=base):
+                dest = self.wt / "proj" / f"solo-{n}"
+                code, out = self.aw("new", "proj", dest.name, "--independent", "--branch", "b", "--base", base)
+                self.assertEqual(code, 1, out)
+                self.assertIn(base, out)
+                self.assert_nothing_left(dest, out)
+
+    # ------------------------------------------------------------------ the git worktree
+
+    def test_worktree_refuses_a_base_an_existing_branch_is_not_at(self) -> None:
+        # `git worktree add <path> <branch>` checks out an existing branch as it is, so a --base
+        # it does not point at would be dropped.
+        git("branch", "old", self.first, cwd=self.source)
+        dest = self.wt / "proj" / "wt"
+        code, out = self.aw("new", "proj", "wt", "--branch", "old", "--base", "main")
+        self.assertEqual(code, 1, out)
+        self.assertIn("old", out)
+        self.assert_nothing_left(dest, out)
+        code, out = self.aw("new", "proj", "wt", "--branch", "old", "--base", self.first)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(dest), ("old", self.first), out)
+
+    # ------------------------------------------------------------------ jj
+
+    def jj_source(self) -> None:
+        subprocess.run(["jj", "git", "init", "--colocate"], cwd=self.source, check=True, capture_output=True)
+
+    def jj_workspaces(self) -> str:
+        return subprocess.run(
+            ["jj", "-R", str(self.source), "workspace", "list"], check=True, capture_output=True, text=True
+        ).stdout
+
+    @unittest.skipUnless(HAVE_JJ, "jj is not installed")
+    def test_jj_workspace_starts_on_the_explicit_base(self) -> None:
+        self.jj_source()
+        code, out = self.aw("new", "proj", "wsa", "--base", self.first)
+        self.assertEqual(code, 0, out)
+        parent = subprocess.run(
+            ["jj", "-R", str(self.wt / "proj" / "wsa"), "log", "--no-graph", "-r", "@-", "-T", "commit_id"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertEqual(parent, self.first, out)
+        self.assertEqual((self.wt / "proj" / "wsa" / "file.txt").read_text(), "one\n")
+
+    @unittest.skipUnless(HAVE_JJ, "jj is not installed")
+    def test_jj_workspace_refuses_branch_and_says_to_set_a_bookmark(self) -> None:
+        self.jj_source()
+        dest = self.wt / "proj" / "wsa"
+        code, out = self.aw("new", "proj", "wsa", "--branch", "feat/y", "--base", self.first)
+        self.assertEqual(code, 1, out)
+        self.assertIn("bookmark", out)
+        self.assert_nothing_left(dest, out)
+        self.assertNotIn("wsa:", self.jj_workspaces())
+
+    @unittest.skipUnless(HAVE_JJ, "jj is not installed")
+    def test_jj_workspace_refuses_a_base_jj_cannot_resolve_and_leaves_nothing(self) -> None:
+        # `jj workspace add --revision <bad>` makes the workspace, then fails: it left a directory,
+        # a git worktree and a workspace entry behind when tried on 2026-12-13.
+        self.jj_source()
+        dest = self.wt / "proj" / "wsa"
+        code, out = self.aw("new", "proj", "wsa", "--base", "no-such-base")
+        self.assertEqual(code, 1, out)
+        self.assertIn("no-such-base", out)
+        self.assert_nothing_left(dest, out)
+        self.assertNotIn("wsa:", self.jj_workspaces())
+        listing = git("worktree", "list", "--porcelain", cwd=self.source).stdout
+        self.assertNotIn(str(dest), listing)
 
 
 class WorkspaceRootTest(WorkspaceCase):
