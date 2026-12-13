@@ -28,12 +28,6 @@ bash "${DOTFILES_DIR}/installers/agent-secrets-signin.sh"
 # dispatch cluster's context (see installers/gcloud-sdk.sh). Before gcloud-box.sh, which needs it.
 bash "${DOTFILES_DIR}/installers/gcloud-sdk.sh"
 
-# theorem-session, agent-infra's command for the agent sessions on the dispatch cluster, from its
-# pinned release at ~/.local/bin, checked by SHA-256 (see installers/theorem-session.sh). After
-# agent-secrets.sh, whose broker mints the GitHub token the download needs. It reaches the cluster
-# with Google's application default credentials (gcloud-box.sh, below), not a kubeconfig.
-bash "${DOTFILES_DIR}/installers/theorem-session.sh"
-
 # gcloud and ADC act as the machine's own identity with no sign-in: the account the metadata
 # server serves on a Google VM, the box-identity account on an enrolled Azure VM (see
 # installers/gcloud-box.sh).
@@ -57,22 +51,17 @@ bash "${DOTFILES_DIR}/installers/agent-identity.sh"
 # installers/gh-app-host.sh).
 bash "${DOTFILES_DIR}/installers/gh-app-host.sh"
 
-# Model-spend records from every harness, now that gcloud acts as the box identity, which reads the collector's token,
-# with the host name as theorem.lane (see installers/agent-spend.sh).
-AGENT_SPEND_LANE="$(hostname -s)" bash "${DOTFILES_DIR}/installers/agent-spend.sh"
-
 # Swap, reclaim settings, a ceiling on this user's slice and one on each login session scope,
 # so neither the sessions together nor a single unbounded login can wedge the box (see
 # installers/omp-box-memory-guard.sh).
 bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
 
 # The box's seven disk cleaners run from one timer, box-cleanup.timer, every 15 minutes, each at
-# its own minimum interval and with one log, and so does the leak check's hook sweep
-# (devbox/box-cleanup.md says what each step does): tmp-empty-prune, tmp-stale-reap,
-# session-scratch-reap, session-tmp-reap, gocache-cap, nvme-cache-cap and docker-cap. This
-# installer used to arm each cleaner's own timer and never box-cleanup.timer, which sami-devbox had
-# linked by hand on 2026-11-04, so a re-run would have run every cleaner twice. A box that still
-# has one of those timers loses it here.
+# its own minimum interval and with one log (devbox/box-cleanup.md says what each step does):
+# tmp-empty-prune, tmp-stale-reap, session-scratch-reap, session-tmp-reap, gocache-cap,
+# nvme-cache-cap and docker-cap. This installer used to arm each cleaner's own timer and never
+# box-cleanup.timer, which sami-devbox had linked by hand on 2026-11-04, so a re-run would have
+# run every cleaner twice. A box that still has one of those timers loses it here.
 arm_user_timer devbox box-cleanup
 for cleaner in tmp-empty-prune tmp-stale-reap session-scratch-reap session-tmp-reap gocache-cap \
     nvme-cache-cap docker-cap; do

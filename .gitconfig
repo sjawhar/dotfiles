@@ -67,8 +67,8 @@
 # one wins, so a checkout with a remote in both organizations commits as
 # cybermonk. git has no condition on a remote's pushurl, so a checkout that
 # fetches from theorem-labs and pushes to cybermonklabs commits as
-# sami@theorem.dev; the leak check's scan of author and committer lines
-# (dispatch://INFRA-4943) is what refuses its push.
+# sami@theorem.dev; on a machine with the leak check installed, its scan of
+# author and committer lines is what refuses that push.
 [includeIf "hasconfig:remote.*.url:https://github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
 	path = ~/.dotfiles/cybermonk-identity.gitconfig
 [includeIf "hasconfig:remote.*.url:https://*@github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
@@ -133,12 +133,11 @@
 	postBuffer = 524288000
 	lowSpeedLimit = 0
 	lowSpeedTime = 999999
-# The shared public leak check on every push (dispatch://BET-706 R6): this file, written last by
-# the leak check's install-global-hooks.sh (devbox/sami-devbox-provision, step prepush), sets
-# core.hooksPath to its global hooks dispatcher. That runs the check on a pre-push to any URL with
-# a host, then the repository's own hook of every name. A repository's own core.hooksPath still
-# wins (shims/git checks a push through it from one: an agent's, and a person's where the check is
-# installed). git ignores a missing include, so a machine without the install is unchanged;
-# `install-global-hooks.sh --remove` turns it off.
+# The shared public leak check on every push, where it is installed: the check's
+# install-global-hooks.sh writes this file last, and it sets core.hooksPath to the check's global
+# hooks dispatcher. That runs the check on a pre-push to any URL with a host, then the
+# repository's own hook of every name. A repository's own core.hooksPath still wins. git ignores a
+# missing include, so a machine without the install is unchanged; `install-global-hooks.sh
+# --remove` turns it off.
 [include]
 	path = ~/.local/share/public-leak-check-hooks/global.gitconfig

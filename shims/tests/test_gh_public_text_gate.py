@@ -2,7 +2,7 @@
 """scripts/public-text-gate gives a gh command line to the shared public text check, and shims/gh
 refuses the call when the check refuses it. A stub check records the argv it was given and returns
 the code the test asks for, so these tests need no network and no real check on the machine. The
-last pair of Gate tests covers a machine with no check at all: a read runs, a write is refused. The
+last Gate test covers a machine with no check at all: every call runs, a write included. The
 Stdin tests cover the check's exit 4 (the call reads text from stdin): the shim reads stdin into an
 unlinked private file, hands it to the check again as PUBLIC_LEAK_CHECK_STDIN=/dev/fd/N, and gives gh
 the same bytes only when that second check passes."""
@@ -77,6 +77,11 @@ class Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
+    def pin_no_check(self):
+        """No check anywhere the gate and the shim look: a check this machine has on PATH would change the case."""
+        self.env["PATH"] = os.pathsep.join([str(self.bin), "/usr/bin", "/bin"])
+        self.assertIsNone(shutil.which("public-leak-check.sh", path=self.env["PATH"]))
+
     def run_gate(self, *argv, rc="0", check_path=None):
         env = {**self.env, "STUB_RC": rc}
         if check_path is not None:
@@ -122,14 +127,14 @@ class Gate(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("gh-guard issue comment", self.stub_log.read_text())
 
-    def test_without_a_check_a_read_runs_and_a_write_is_refused(self):
+    def test_without_a_check_every_call_runs(self):
+        self.pin_no_check()
         read = self.run_gate("pr", "view", "9", "-R", "o/r")
         self.assertEqual(read.returncode, 0, read.stderr)
         write = self.run_gate("pr", "comment", "9", "-R", "o/r", "--body", "x")
-        self.assertEqual(write.returncode, 1)
-        self.assertIn("no public text check", write.stderr)
+        self.assertEqual(write.returncode, 0, write.stderr)
         api = self.run_gate("api", "-X", "POST", "repos/o/r/issues/1/comments", "-f", "body=x")
-        self.assertEqual(api.returncode, 1)
+        self.assertEqual(api.returncode, 0, api.stderr)
         self.assertEqual(self.stub_log.read_text(), "")
 
 
@@ -154,6 +159,23 @@ class Shim(Base):
         result = self.run_shim("pr", "view", "9", "-R", "o/r", check_path=str(self.stub))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pr view 9 -R o/r", self.gh_log.read_text())
+
+    def test_an_unreadable_pointer_names_no_check(self):
+        # The gate reads such a pointer as no check, so the shim must too: under set -e its failed read stopped gh.
+        self.pin_no_check()
+        pointer = Path(self.env["XDG_CONFIG_HOME"]) / "public-leak-check" / "path"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(str(self.stub))
+        pointer.chmod(0)
+        try:
+            if os.access(pointer, os.R_OK):
+                self.skipTest("this user reads a mode-000 file (root), so the case cannot be made")
+            result = self.run_shim("pr", "comment", "9", "-R", "o/r", "--body", "x")
+        finally:
+            pointer.chmod(0o600)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
+        self.assertEqual(self.stub_log.read_text(), "")
 
 
 class Stdin(Base):
@@ -202,6 +224,20 @@ class Stdin(Base):
         self.assertEqual(self.gh_log.read_text(), "")
         self.assertEqual(len(runs), 1, "the check was run on stdin it cannot read whole")
         self.assertEqual(left, [])
+
+    def test_without_a_check_a_descriptor_goes_to_gh_unbuffered(self):
+        # With no check installed the shim buffers no descriptor, so text over the check's 64 MiB limit, named as
+        # /dev/stdin, still reaches gh.
+        self.pin_no_check()
+        data = b"a" * (64 * 1024 * 1024 + 1)
+        (self.tmp / "t").mkdir(exist_ok=True)
+        env = {**self.env, "GH_STDIN": str(self.tmp / "gh-stdin"), "TMPDIR": str(self.tmp / "t")}
+        result = subprocess.run([str(GH), "api", "--method", "POST", "repos/o/r/releases/1/assets",
+                                 "--input", "/dev/stdin"], env=env, input=data, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "gh-stdin").stat().st_size, len(data))
+        self.assertEqual(self.stub_log.read_text(), "")
+        self.assertEqual(sorted((self.tmp / "t").iterdir()), [])
 
 
 if __name__ == "__main__":

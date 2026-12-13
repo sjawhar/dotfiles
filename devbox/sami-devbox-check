@@ -25,11 +25,10 @@
 # box, Google Cloud as the box's account, ACCOUNT below (also through a gcloud config dir a session brought from an
 # Azure box), the build pool, the grade pool, Artifact Registry through docker's credential
 # helper, the secrets broker, Envoy, Dispatch, MLflow,
-# the model gateway with a dev-box@ token and Azure; and that no person's login file is on any
+# the model gateway with a dev-box@ token; and that no person's login file is on any
 # mounted disk. Both halves also clone-check private theorem-labs repositories over https
 # (github_check) and read the transcript store with `tq` (tq_check). The host half also asks the
-# store whether it holds this machine's own sessions (tq_own_sessions_check) and runs
-# agent-infra's guard.sh check (host_guard). The box half is run through
+# store whether it holds this machine's own sessions (tq_own_sessions_check). The box half is run through
 # `agentbox new`, the same launcher a session goes through, so a check passes only with what a
 # real box gets: its mounts, its relays, its env.
 #
@@ -95,13 +94,12 @@ metadata_account_check() {
         || fail "metadata account $where: want $ACCOUNT from the metadata server at $md, got: $(tail -1 <<<"$got")"
 }
 
-# What the plain dev box may not do and may do: mint no token of infra-applier@ (the box's token,
+# What the plain dev box may not do: mint no token of infra-applier@ (the box's token,
 # on curl's stdin, to testIamPermissions, which answers the permissions the caller holds), read no
-# Envoy Secret, exec into no Envoy pod, and list every agent session (`list --all`: a bare
-# `theorem-session list` shows only the caller's own agents). An answer that is an error says
+# Envoy Secret, and exec into no Envoy pod. An answer that is an error says
 # nothing about a grant, so it fails the line.
 identity_limits_check() {
-    local where="$1" tok out got session
+    local where="$1" tok out got
     if tok="$(gcloud auth print-access-token 2>&1)"; then
         if out="$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -fsS -m 20 -K - -X POST \
             -H 'Content-Type: application/json' -d '{"permissions":["iam.serviceAccounts.getAccessToken"]}' \
@@ -120,16 +118,6 @@ identity_limits_check() {
     got="$(kubectl --context "$KUBE_CONTEXT" -n envoy auth can-i create pods/exec 2>&1)"
     refused "$got" && ok "no envoy exec $where: kubectl -n envoy auth can-i create pods/exec: no" \
         || fail "no envoy exec $where: kubectl -n envoy auth can-i create pods/exec: $(tail -1 <<<"$got")"
-    # Looked up as a login shell does: ~/.local/bin, where installers/theorem-session.sh puts it and
-    # which ~/.profile adds to a login shell's PATH, then the caller's PATH, which in an agent session
-    # on the host or a command sshd runs lacks ~/.local/bin.
-    if ! session="$(PATH="$HOME/.local/bin:$PATH" command -v theorem-session)"; then
-        fail "sessions $where: no theorem-session in $HOME/.local/bin or on PATH (installers/theorem-session.sh installs it)"
-    elif out="$(timeout 120 "$session" list --all 2>&1)"; then
-        ok "sessions $where: $session list --all exits 0 ($(wc -l <<<"$out") lines)"
-    else
-        fail "sessions $where: $session list --all: $(tail -1 <<<"$out")"
-    fi
 }
 
 # --- the box half ----------------------------------------------------------------------------
@@ -202,7 +190,6 @@ in_box() {
     [[ "$got" == OK ]] && ok "MLflow: http://mlflow.$TAILNET/health OK" || fail "MLflow: /health answered: $got"
 
     gateway_check
-    azure_check
     tools_check
     github_check "in the box"
     tq_check "in the box"
@@ -351,7 +338,7 @@ n6_check() {
     n6_box_signer_check "$where"
     n6_routes_check "$where"
     # 4. A release asset through shims/gh, as an agent session's call (the App's token; the marker
-    #    only for these calls, as azure_check does): the newest published release's smallest asset.
+    #    only for these calls): the newest published release's smallest asset.
     local -a agent=(env "AGENTBOX_SESSION=${AGENTBOX_SESSION:-sami-devbox-check}")
     tag="$("${agent[@]}" gh release list --repo "$OVPI_REPO" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null)"
     read -r asset size < <("${agent[@]}" gh release view "$tag" --repo "$OVPI_REPO" --json assets -q '.assets | sort_by(.size) | .[0] | "\(.name) \(.size)"' 2>/dev/null)
@@ -480,11 +467,6 @@ mise_check() {
 # Pinned tools, Docker's configured GHCR route, and the session's Slack MCP credential.
 tools_check() {
     local got live model rc
-    # The public-text leak check shims/gh requires before gh pr create/edit/comment: the pointer
-    # and the script it names, both in the box.
-    got="$(cat "$HOME/.config/public-leak-check/path" 2>&1)"
-    [[ -x "$got" ]] && ok "public-leak-check: $got is in the box" || fail "public-leak-check: the pointer names '$got', which this box does not have; shims/gh refuses gh pr create/edit/comment"
-
     knives_check
 
     rc=0
@@ -565,23 +547,6 @@ gateway_check() {
     # And a token it cannot verify is refused, so the 200 above was the token's doing.
     code="$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer x.y.z' "$url/v1/models" 2>&1)"
     [[ "$code" == 401 ]] && ok "model gateway: a forged token answers 401" || fail "model gateway: a forged token answered $code, want 401"
-}
-
-# Azure reads go through az-reader, as the Azure legion-reader (move census row D10): agent-azure's
-# federated credential (shims/az) trusts the identity tokens of dev-sjawhar@, which the box's
-# metadata relay no longer serves, and a write takes a one-hour AZURE_ADMIN grant.
-# az's answer is stdout alone: the broker prints a notice on stderr on every grant.
-azure_check() {
-    local out err
-    err="$(mktemp)"
-    out="$(AZ_READER_REASON="INFRA-1433: sami-devbox-check, az account show (the Azure reader's own sign-in)" \
-        timeout 180 az-reader account show --query '{user:user.name,type:user.type,subscription:id}' -o json 2>"$err")"
-    if [[ "$(jq -r '.type // empty' <<<"$out" 2>/dev/null)" == servicePrincipal ]]; then
-        ok "Azure: az-reader account show as service principal $(jq -r .user <<<"$out") on subscription $(jq -r .subscription <<<"$out")"
-    else
-        fail "Azure: az-reader account show: want a servicePrincipal, got: $(tail -1 <<<"${out:-$(cat "$err")}")"
-    fi
-    rm -f "$err"
 }
 
 # The transcript store, as a session reads it: `tq` through the front door
@@ -1112,36 +1077,6 @@ host_identity() {
         || fail "host: a credential file is configured: ${GOOGLE_APPLICATION_CREDENTIALS:-$HOME/.config/gcloud/box_credential_config.json}"
 }
 
-# The host profile: agent-infra monitoring/host/guard.sh, the revision OS Config applies (the object
-# its policy reads), run as OS Config's validate runs it, with cloud=gcp and the full profile. Left
-# without cloud=, guard.sh checks the Azure profile and fails datadog_config and fail2ban_ignoreip on
-# this VM (2026-11-03 23:18Z, dispatch://INFRA-993). Any failed check is a FAIL. On a timed box
-# check waits for the timing gate, so it is bounded.
-# The object is read as legion-reader@, through gcloud-reader --as legion: that account holds
-# roles/storage.objectViewer on this one object alone (agent-infra monitoring/gcp_baseline.go,
-# gcpProfileReader; theorem-labs/agent-infra#5201), and dev-box@, which the box's agents act as
-# after dispatch://INFRA-1433's switch, holds no read on the bucket (census row U47).
-GUARD_OBJECT=gs://theorem-agent-infra-monitoring-profile/host/guard.sh
-host_guard() {
-    local script out rc=0
-    script="$(mktemp)"
-    if ! out="$(GCLOUD_READER_REASON='sami-devbox-check: the host profile host/guard.sh' \
-            "$HOME/.dotfiles/scripts/gcloud-reader" --as legion -- gcloud storage cp "$GUARD_OBJECT" "$script" 2>&1)"; then
-        fail "guard: gcloud storage cp $GUARD_OBJECT: $(tail -1 <<<"$out")"
-        rm -f "$script"
-        return
-    fi
-    out="$(timeout 900 sudo -n bash "$script" check cloud=gcp profile=full 2>&1)" || rc=$?
-    rm -f "$script"
-    if (( rc == 0 )) && grep -qx 'guard: 0 failed' <<<"$out"; then
-        ok "guard: guard.sh check cloud=gcp profile=full: $(grep -c '^check .*=ok$' <<<"$out") checks ok, 0 failed"
-    else
-        local failed
-        failed="$(grep -E '^check .*=FAIL|^guard: ' <<<"$out" | tr '\n' ';')"
-        fail "guard: guard.sh check cloud=gcp profile=full exited $rc: ${failed:-$(tail -1 <<<"$out")}"
-    fi
-}
-
 # failed_units MANAGER: the units `systemctl MANAGER --failed` lists (MANAGER --user or --system),
 # one `<kind> <unit>` per line; on an error, the error, and a non-zero exit. Kind `session` is
 # logind's session-*.scope, a login session (an ssh session killed by a client timeout leaves one
@@ -1248,8 +1183,8 @@ host_nofile() {
 # bwrap makes its network namespace as sami: the AppArmor profile devbox/gce-host.sh installs
 # (Ubuntu 24.04 denies unprivileged user namespaces without it) is byte for byte the dotfiles'
 # copy, and a bwrap sandbox with its own network namespace and / read-only runs `true`. That
-# command line is in the private repository theorem-labs/sami, cloned at .secrets, one line of
-# arguments: the public-text leak check refuses bubblewrap options in this public repository.
+# command line is in the private repository theorem-labs/sami, cloned at .secrets, as one line of
+# arguments.
 BWRAP_SMOKE_FILE="$DOTFILES_DIR/.secrets/dotfiles/devbox/bwrap-smoke"
 host_bwrap() {
     local want got out rc=0
@@ -1265,118 +1200,6 @@ host_bwrap() {
     (( ${#args[@]} )) || { fail "bwrap sandbox: no command line in $BWRAP_SMOKE_FILE (git -C $DOTFILES_DIR/.secrets pull)"; return; }
     out="$(bwrap "${args[@]}" 2>&1)" || rc=$?
     (( rc == 0 )) && ok "bwrap ${args[*]}: exit 0" || fail "bwrap ${args[*]}: exit $rc: $(tail -1 <<<"$out")"
-}
-
-# The public-text leak check: ~/.local/share/public-leak-check holds the tag of agent-infra's
-# leak-check/ that devbox/leak-check-tag.env names (sami-devbox-provision's step leakcheck installs
-# it), so its launcher, Python module, README and must-pass fixture must have that file's sha256.
-# Where that tag's launcher has `--check-bytecode`, the bytecode an install built beside the module
-# (agent-infra leak-check/README.md, "The bytecode") must also be the one that launcher builds from
-# the module, byte for byte: a bytecode and hash file someone wrote together pass every sha256.
-leak_check_host_check() {
-    local here d out rc=0
-    # shellcheck source=leak-check-tag.env
-    . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/leak-check-tag.env"
-    here="$(cat "$HOME/.config/public-leak-check/path" 2>&1)"
-    [[ -x "$here" ]] || { fail "public-leak-check: the pointer names '$here', which is not an executable file here"; return; }
-    d="$(dirname "$here")"
-    out="$(cd "$d" && sha256sum -c <<<"$LEAK_CHECK_HOME_SHA256" 2>&1)" || rc=$?
-    (( rc == 0 )) || { fail "public-leak-check: $d is not $LEAK_CHECK_TAG (sha256sum -c exit $rc): $(grep -v ': OK$' <<<"$out" | tr '\n' ' ')install it: sami-devbox-provision --only leakcheck"; return; }
-    ok "public-leak-check: $d holds $LEAK_CHECK_TAG (${LEAK_CHECK_COMMIT:0:12}): $(tr '\n' ' ' <<<"$out")"
-    # A pair a check moved aside keeps this check red until a person reviews and deletes it, so
-    # forged code someone left stays visible (agent-infra leak-check/INSTALL.md, "The bytecode").
-    local refused
-    if refused="$(compgen -G "$d/__pycache__/*.refused.*")"; then
-        fail "public-leak-check bytecode: $d/__pycache__ holds files a bytecode check moved aside: $(tr '\n' ' ' <<<"$refused")a person reviews and deletes them, finds the cause, then runs sami-devbox-provision --only leakcheck"
-    fi
-    # Only now: the launcher run here is the one whose sha256 just passed. A tag from before the
-    # bytecode has no such mode, builds no bytecode and reads none.
-    grep -q -- --check-bytecode "$d/public-leak-check.sh" || return 0
-    local sums pyc f to at i moved=
-    rc=0
-    out="$(bash "$d/public-leak-check.sh" --check-bytecode 2>&1)" || rc=$?
-    (( rc == 0 )) && { ok "public-leak-check bytecode: $(tr '\n' ' ' <<<"$out")"; return; }
-    # As the install blocks do: a pair that does not pass is moved aside under names of its own, so
-    # runs compile the module from source, the code in it runs no more, and no evidence is replaced.
-    sums="$d/__pycache__/public_leak_check.$(/usr/bin/python3 -I -c 'import sys; print(sys.implementation.cache_tag)').sha256"
-    pyc="${sums%.sha256}.pyc"
-    at="$(date -u +%Y%m%dT%H%M%SZ)"
-    for f in "$sums" "$pyc"; do
-        to="$f.refused.$at"; i=0
-        while [[ -e "$to" ]]; do i=$((i + 1)); to="$f.refused.$at.$i"; done
-        [[ ! -e "$f" ]] || { mv -- "$f" "$to" && moved="$moved $to"; }
-    done
-    fail "public-leak-check bytecode: --check-bytecode exit $rc: $(tr '\n' ' ' <<<"$out")Moved aside what existed:$moved. Runs compile the module from source; a person reviews and deletes those files, finds the cause, then runs sami-devbox-provision --only leakcheck"
-}
-
-# The leak check's pre-push hook: every checkout under ~/src that pushes to a public repository has
-# it. Which checkouts are public is decided by the sweep's own code (sweep-hooks.sh up to its loop,
-# as sami-devbox-provision's step prepush runs it), with an installer that installs nothing and
-# fails, so each checkout without the hook is one FAILED line and nothing on disk changes. A
-# checkout the sweep left for a later pass (`DEFERRED <path>`: its per-pass cap on visibility
-# lookups, dispatch://BET-706) is not known to have the hook, so it fails the line as well.
-prepush_hook_host_check() {
-    local d="$HOME/.local/share/public-leak-check-hooks" t out rc=0 summary missing deferred
-    # shellcheck source=leak-check-tag.env
-    . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/leak-check-tag.env"
-    out="$(cd "$d" && sha256sum --strict -c <<<"$LEAK_CHECK_HOOK_SHA256" 2>&1)" || rc=$?
-    (( rc == 0 )) || { fail "pre-push hook: $d is not $LEAK_CHECK_TAG's hook files (sha256sum -c exit $rc): $(tr '\n' ' ' <<<"$out")install them: sami-devbox-provision --only prepush"; return; }
-    t="$(mktemp -d)"
-    printf '#!/bin/sh\nexit 1\n' > "$t/install-prepush-hook.sh" && chmod +x "$t/install-prepush-hook.sh"
-    bash -c "$(sed '/^i=0$/,$d' "$d/sweep-hooks.sh")
-        here=$t; log=$t/log; sweep \"\$HOME/src\"" </dev/null >/dev/null 2>&1
-    summary="$(grep ' sweep \[' "$t/log" 2>/dev/null | tail -n 1)"
-    missing="$(sed -n 's/^[^ ]* FAILED //p' "$t/log" 2>/dev/null | tr '\n' ' ')"
-    deferred="$(sed -n 's/^[^ ]* DEFERRED //p' "$t/log" 2>/dev/null | tr '\n' ' ')"
-    rm -rf "$t"
-    # The summary's `<D> deferred` decides too, should a deferred checkout have no line of its own.
-    if [[ -z "$deferred" && "$summary" =~ ,\ ([1-9][0-9]*)\ deferred, ]]; then
-        deferred="${BASH_REMATCH[1]} checkout(s) the summary counts "
-    fi
-    if [[ -n "$summary" && -z "$missing" && -z "$deferred" ]]; then
-        ok "pre-push hook: every public checkout under ~/src has it (${summary#* sweep })"
-    else
-        local nosum=""
-        [[ -n "$summary" ]] || nosum=" the sweep pass wrote no summary;"
-        fail "pre-push hook:${missing:+ missing in $missing;}${deferred:+ not verified (the sweep deferred their visibility lookups to a later pass) in $deferred;}$nosum install: sami-devbox-provision --only prepush"
-    fi
-}
-
-# The global hooks dispatcher of dispatch://BET-706 R6, which step prepush installs: global/ holds every
-# entry of the tag's global-hooks/ (whose sha256 prepush_hook_host_check compares), executable and byte
-# for byte, and nothing else; global.gitconfig, which install-global-hooks.sh writes last, is there; and
-# git's global config includes it (.gitconfig's [include]), so git's hooks directory is global/. A
-# global.gitconfig over an incomplete global/ is the worst case: git looks for every hook there, so a
-# name global/ lacks runs no repository's own hook of that name anywhere.
-global_hooks_host_check() {
-    local d="$HOME/.local/share/public-leak-check-hooks" f name n=0 wrong="" got
-    [[ -f "$d/global.gitconfig" ]] || {
-        fail "global hooks: $d/global.gitconfig is missing, so git runs no leak check on a push from a checkout without the pre-push hook; install: sami-devbox-provision --only prepush"
-        return
-    }
-    for f in "$d"/global-hooks/*; do
-        [[ -f "$f" ]] || continue
-        name="${f##*/}" n=$((n + 1))
-        { [[ -x "$d/global/$name" ]] && cmp -s "$f" "$d/global/$name"; } || wrong+="$name "
-    done
-    ((n > 0)) || {
-        fail "global hooks: $d/global-hooks/ has no entries, so whether $d/global/ is complete is unknown; install: sami-devbox-provision --only prepush"
-        return
-    }
-    for f in "$d"/global/*; do
-        [[ -e "$f" || -L "$f" ]] || continue
-        [[ -f "$d/global-hooks/${f##*/}" ]] || wrong+="${f##*/} (not the tag's) "
-    done
-    [[ -z "$wrong" ]] || {
-        fail "global hooks: $d/global.gitconfig is there but $d/global/ is incomplete or not the tag's: ${wrong}; git runs no repository's own hook of a missing name. Install: sami-devbox-provision --only prepush, or turn it off: $d/install-global-hooks.sh --remove $d"
-        return
-    }
-    got="$(git config --global --includes --type=path --get core.hooksPath 2>/dev/null)" || got=""
-    [[ "$got" == "$d/global" ]] || {
-        fail "global hooks: installed in $d but not switched on: git's global core.hooksPath is '$got', not $d/global (the [include] in ~/.dotfiles/.gitconfig)"
-        return
-    }
-    ok "global hooks: git runs $d/global/ for every repository without a hooks path of its own ($n entries)"
 }
 
 # kubectl as a non-interactive ssh command gets it, through the kubeconfig the ossv-job-farm uses.
@@ -1468,13 +1291,9 @@ host() {
         host_omp_logins
     fi
     host_owners
-    host_guard
     github_check "on the host"
     tq_check "on the host"
     tq_own_sessions_check
-    leak_check_host_check
-    prepush_hook_host_check
-    global_hooks_host_check
     n6_disk_host_check
     n6_check "on the host"
     echo "-- agentbox doctor (host and a throwaway box), for the record; A2 is decided by the lines above and the box half"

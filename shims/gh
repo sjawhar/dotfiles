@@ -279,23 +279,36 @@ if agent_context; then
         } >&2
         exit 1
     fi
-    # Public repository text: refuse an internal reference before gh posts it.
+    # Public repository text: refuse an internal reference before gh posts it, where the shared leak check is
+    # installed. It is found as scripts/public-text-gate finds it: $PUBLIC_LEAK_CHECK, then public-leak-check.sh on
+    # PATH, then the machine pointer. Where none of them names an executable file, nothing below runs, and the call
+    # reaches gh unchanged: no descriptor or stdin is buffered, so no size limit applies.
     # A call that reads text from stdin (`--input -`, `--body-file -`, `-F name=@-`, …) makes the check exit 4: it
     # cannot read those bytes without taking them from gh. The shim then buffers stdin (gh_shim_buffer_stdin) and runs
     # the check again on the buffer; which forms read stdin is the check's decision (gh-guard), not a list kept here.
     # PUBLIC_LEAK_CHECK_STDIN_BUFFERS tells it this caller buffers, so its exit 4 prints nothing.
     # PUBLIC_LEAK_CHECK_STDIN is this block's alone: a value the caller set made gh send stdin the check never read
     # (re-check, 2026-11-02), so it is cleared first. The call's descriptors are read first (gh_shim_buffer_fds).
-    gh_shim_buffer_fds "$@"
-    unset PUBLIC_LEAK_CHECK_STDIN
-    _gate_rc=0
-    PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_dotfiles/scripts/public-text-gate" "$@" || _gate_rc=$?
-    if ((_gate_rc == 4)); then
-        gh_shim_buffer_stdin
-        PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
-    elif ((_gate_rc != 0)); then
-        exit 1
+    _leak_check="${PUBLIC_LEAK_CHECK:-}"
+    [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
+    _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
+    # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
+    if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
+        _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
     fi
+    if [[ -x "$_leak_check" ]]; then
+        gh_shim_buffer_fds "$@"
+        unset PUBLIC_LEAK_CHECK_STDIN
+        _gate_rc=0
+        PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_dotfiles/scripts/public-text-gate" "$@" || _gate_rc=$?
+        if ((_gate_rc == 4)); then
+            gh_shim_buffer_stdin
+            PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
+        elif ((_gate_rc != 0)); then
+            exit 1
+        fi
+    fi
+    unset _leak_check _leak_pointer
 fi
 
 # Outside an agent session, git's `gh auth git-credential` (the user's helper in ~/.gitconfig)
@@ -313,10 +326,9 @@ if [[ "${1:-}" == auth && "${2:-}" == git-credential ]] &&
     exit 0
 fi
 
-# The same machine's other gh calls from a host shell (an ssh command, a user unit, a pre-push hook)
-# had no token at all: no person's login exists there, and the App routing above is an agent
-# session's. installers/agent-spend.sh's `gh api` fetch failed, and a hooked push was refused because
-# the leak check could not read the repository's visibility (2026-11-04). So outside an agent session,
+# The same machine's other gh calls from a host shell (an ssh command, a user unit, a git hook)
+# have no token of their own: no person's login exists there, and the App routing above is an
+# agent session's. So outside an agent session,
 # when the caller gives no GH_TOKEN or GITHUB_TOKEN, the call gets an installation token of the same
 # profile for its target owner, minted through the broker's machine login, as the git helper above
 # does. The owner comes from -R/--repo, GH_REPO, a `repos/OWNER/…` path of `gh api`, or this

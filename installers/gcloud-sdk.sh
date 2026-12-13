@@ -20,8 +20,8 @@
 # current context wins, and renamed over it. A file with no current context gets dispatch's
 # (KUBE_DEFAULT_CONTEXT says why it is not the manager's). A third field names one more
 # standalone file, ~/.kube/<name>.config, for a path tools name: sami-rocqperf had
-# ~/.kube/grade-us-west1.config, which agent-infra's spend/sizejob/README.md exports, and a box
-# without it made a private kubeconfig instead (dispatch://INFRA-993).
+# ~/.kube/grade-us-west1.config, and a box without it made a private kubeconfig instead
+# (dispatch://INFRA-993).
 #
 # Idempotent: installs only when the pinned version is not there, and writes a kubeconfig or a
 # context only when it lacks the cluster's context.

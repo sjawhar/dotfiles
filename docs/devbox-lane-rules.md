@@ -100,8 +100,8 @@ the most when missed.
 - **A GraphQL mutation such as `resolveReviewThread` names no repository, so the `gh` shim cannot
   tell which GitHub App installation to use and may pick one that cannot see the pull request: the
   call fails `NOT_FOUND` while a query on the same thread works.** Run it with
-  `GH_REPO=<owner>/<repo>` set; it carries no text, so the leak check lets it go. Two lanes and the coordinator
-  read that `NOT_FOUND` as a permission they lacked on agent-c#20732 (2026-10-01).
+  `GH_REPO=<owner>/<repo>` set. Two lanes and the coordinator read that `NOT_FOUND` as a
+  permission they lacked on agent-c#20732 (2026-10-01).
 
 ## Shipping
 

@@ -22,17 +22,14 @@ tick too, or move its wake and its readings somewhere that is not a timer on my 
 his approves this timer. There `~/.dotfiles` moves onto main when `scripts/dotfiles-publish` runs
 from it, or by `scripts/dotfiles-sync local`; other machines are moved by `scripts/dotfiles-sync`.
 
-On oryx, the drop-in `oryx/dotfiles-follow.service.d/oryx.conf` runs
-`dotfiles-follow --no-hook-sweep`: oryx never had the leak check's hook sweep installed, so the
-sweep is off there. Until oryx's user manager reloads its units (`oryx/install.sh` runs
-`systemctl --user daemon-reload`), it still runs the drop-in's old command line, which also passes
-`--box-health-role legion-home-controller`; the follower accepts that flag and ignores it.
+On oryx the unit has no drop-in. Until oryx's user manager reloads its units
+(`systemctl --user daemon-reload`), it still runs the command line of the drop-in it loaded
+before, `dotfiles-follow --no-hook-sweep`.
 
 ```sh
 dotfiles-follow                  # one run, as the timer does it; its reports go to stdout
 journalctl --user -u dotfiles-follow.service -n 50
 jq . /mnt/nvme/$USER/tmp/dotfiles-follow/state.json   # open conditions, last run, last outcome
-ls /mnt/nvme/$USER/tmp/dotfiles-follow/killed-sweeps/  # the logs of the last 5 killed sweep passes
 ```
 
 That is `~/.dotfiles`' state file, by any spelling of its path. Where `/mnt/nvme/$USER/tmp` is not
@@ -44,13 +41,12 @@ in. A run of any other checkout with no `--state` keeps a file of its own beside
 `state-<key>.json`, whose key is the first 16 hex digits of the sha256 of the checkout's resolved
 path, its bytes as they are, UTF-8 or not
 (`printf %s "$(realpath <checkout>)" | sha256sum | cut -c1-16`), so nothing that run judges or
-records reaches `~/.dotfiles`' state. The `killed-sweeps/` directory beside the state files is
-one directory for both: every checkout's run keeps its killed passes' logs there, as before.
+records reaches `~/.dotfiles`' state.
 `--state` names any file, for any checkout; the rule below says what a run of another checkout
 records there.
 
-`--no-hook-sweep` skips the hook sweep. It logs that configuration and opens no hook condition.
-The default runs the sweep.
+`--no-hook-sweep` is accepted and ignored, because oryx's user manager passes it until its next
+`daemon-reload`.
 
 `dotfiles-follow --team-catalog [--installer] [--repo DIR]` runs only the team catalog step of
 step 7 for the checkout, and exits 1 after a failure, else 0. It takes no state lock, writes no
@@ -85,8 +81,7 @@ of a checkout other than `~/.dotfiles` does:
   writes are the knives registry copy (step 6), and the omp rule links and the marketplace
   plugins, the team catalog's fetch and move included (step 7). Another checkout logs each one it
   skips and goes on. The additive writes are `mise install` of the checkout's own pins into the
-  shared `MISE_DATA_DIR`, under the install lock (step 7); Bun's cache (step 7); and the fast-root
-  pass of the hook sweep (step 8, rule C).
+  shared `MISE_DATA_DIR`, under the install lock (step 7); and Bun's cache (step 7).
 - **(B) Judgments and records go to the state file the run uses.** On a file other than
   `~/.dotfiles`' (its own, by default) another checkout opens and clears its own conditions,
   `TOOLS NOT INSTALLED` included, as `~/.dotfiles` does on its file. It records its own tools pass
@@ -95,14 +90,12 @@ of a checkout other than `~/.dotfiles` does:
   named by `--state` (by any spelling of its path), records nothing: it takes that file's lock,
   so it never runs beside the timer's run, and reads the file, but commits nothing to it.
   `~/.dotfiles`' conditions, `tools_ok_head`, `head`, `target`, `last_outcome`,
-  `last_run`, `fetch_failures` and slow-sweep times stay byte for byte as they were, commits made
+  `last_run` and `fetch_failures` stay byte for byte as they were, commits made
   mid-run included. That run opens and clears no condition, so it writes no report: each problem
   it found is a line of its output that starts `not recorded: <repo> is not ~/.dotfiles, and <file>
   is ~/.dotfiles's state file, which only a ~/.dotfiles run writes. This run found <headline>: `.
   Since it records nothing, it runs its tools step every run until `~/.dotfiles` passes at that
   HEAD; after that it skips the step.
-- **(C) Another checkout makes fast-root sweep passes only (step 8).** It makes no slow-root pass,
-  and never leaves its tools step to the next run for one.
 
 ## Colocated jj checkouts
 
@@ -248,60 +241,6 @@ Follow restores the managed marketplace lock before it calls the sync.
    whether or not each had work: it names the frozen Bun install when `omp/plugins/package.json` is
    missing and no Bun command ran, and the marketplace pins when there is no lock, so no omp
    command ran, or no plugin was below its entry.
-8. Unless `--no-hook-sweep` is set, every run makes one pass of the leak check's hook sweep,
-   `sweep-hooks.sh` of the leak-check tag in `~/.local/share/public-leak-check-hooks`
-   (`devbox/sami-devbox-provision --only prepush` installs it; `--hooks-dir`). It installs the
-   pre-push hook in each checkout of a public repository under the sweep's roots that lacks one
-   (dispatch://INFRA-993, dispatch://BET-589). A checkout it could not hook, or one it deferred to
-   a later pass because the pass had spent its GitHub visibility lookups (dispatch://BET-706), is a
-   condition; a deferral clears when a pass defers none. The script loops for ever, so its code up to the
-   loop is loaded and `sweep` runs once, and its whole process group is killed past the pass's
-   bound. A killed pass's log, and what it printed, are kept in `killed-sweeps/` beside the state
-   file, the newest five only (`KILLED_SWEEP_LOGS`), and the report names the file: the pass's own
-   log is in a temporary directory, and journald may drop the unit's lines (on 2026-11-20 it
-   dropped them for the hour around a killed slow-root pass). Two kinds of pass:
-   - **fast-root pass**, every run: the script's `fast_roots` only, bounded by `--sweep-timeout`
-     (420 s).
-   - **slow-root pass**, only in a run of `~/.dotfiles` (rule C, above) and at most once per
-     `--slow-sweep-interval` (3600 s): `fast_roots` and `slow_roots` together, bounded by
-     `--slow-sweep-timeout` (1000 s). The state file's `slow_sweep_at` records when the last one
-     ended with its summary line, and only such an end writes it, so a killed or broken slow-root
-     pass is tried again on the next run. A value that
-     is not a number no later than now (missing, text, a bool, `NaN`, `Infinity`, negative, an
-     integer past a float's range such as `10**400` either way, or ahead of a clock set back since)
-     counts as no slow-root pass: one is due. `slow_sweep_priority_at` (below) is read the same way.
-
-   **The run's deadline.** systemd kills the unit at `TimeoutStartSec=1170` (`--run-limit`). The
-   run keeps a monotonic deadline from its start: 1170 s less 12 s (`STATE_RESERVE`) for the state
-   write and the interpreter's start. No pass runs past the deadline:
-   - a slow-root pass starts only when the time left holds its whole 1000 s, so it is never a
-     shortened walk; otherwise the run makes a fast-root pass and the slow-root pass stays due;
-   - a fast-root pass is bounded by the smaller of 420 s and the time left;
-   - with under 30 s left no pass starts, and `PRE-PUSH HOOK NOT INSTALLED` says no pass ran.
-
-   So a run that spent 119 s on the fetch and 119 s on a refused merge (920 s left) makes a
-   fast-root pass, and a later run with its time makes the slow-root pass whole.
-
-   **The tools step and the slow-root pass.** A run whose tools step (7) ran makes no slow-root
-   pass: that step's own limits (merge 120 s, the rule links 180 s, the `.bashrc` read 180 s, mise
-   600 s, Bun 600 s, marketplace 300 s, pin check 180 s) leave no room for 1000 s. In a run of
-   `~/.dotfiles`, a slow-root pass that is overdue (none ended in twice the interval, or none ever)
-   is decided before the tools step: when the time left holds it, and no run has done this in the
-   last `--slow-sweep-interval`, that run leaves the tools step to the next run (which retries it at
-   the same HEAD) and makes the slow-root pass. Another checkout makes no slow-root pass (rule C),
-   so it never leaves its tools step for one. The `~/.dotfiles` run writes `slow_sweep_priority_at`
-   to the state file before the pass starts, so even a run killed during the pass counts. So a
-   tools step that keeps failing, or runs after every fast-forward, delays the slow roots by two
-   hours at most, never for good; and a slow-root pass that never completes (killed, broken,
-   without its summary line, its script missing) takes one run's tools step an interval, never
-   every run's: the runs between run the tools step and a fast-root pass.
-
-   Why: on sami-devbox the slow roots, `/mnt/nvme/sami` and `/mnt/durable/sami`, hold about
-   20,000 checkouts and millions of directories. On 2026-11-06 the old sweep's cold walk of all
-   roots took 434.7 s at load 191; passes over all roots were killed at the 420 s cap and at a
-   raised 870 s cap; and at 11:48Z the walk sat in uninterruptible IO wait in a disk stall that
-   wedged other sessions' shells. With the timer's back-to-back runs the walk of all roots ran
-   almost without a break.
 
 Git mode never stashes, resets, rebases, or abandons. jj mode leaves `@` as the working copy;
 dotfiles-sync rebases it and abandons commits whose changes main already has. dotfiles-follow
@@ -347,17 +286,17 @@ modified here, it refuses with `MAIN CHANGES A KEPT FILE` and names the diff to 
 | managed-lock restoration or `git merge --ff-only` failed | `FAST-FORWARD FAILED` | the managed lock is clean and HEAD is origin/main |
 | the rule link, a marketplace upgrade or version check, or the team catalog step's list, fetch, uninstall, install or remove (each in `~/.dotfiles` only), mise, Bun or the pin lines failed | `TOOLS NOT INSTALLED` | all pass at the current HEAD, in a run that records in that state file (rule B) |
 | `scripts/knives-registry-render --if-changed` failed or ran past `--check-timeout`; the report holds its output and says whether the copy kept what it held | `KNIVES REGISTRY NOT WRITTEN` | a later `~/.dotfiles` run on main renders, or finds nothing to write |
-| the hook sweep is missing, ran past its bound, exited without its summary line, could not hook a public checkout, or deferred one, or the run had no time left for a pass; the report names the kind of pass | `PRE-PUSH HOOK NOT INSTALLED` | a pass ends with 0 failed and 0 deferred; a condition a slow-root pass found clears only on a slow-root pass |
 | `git fetch`, or `jj git fetch` in a colocated checkout, failed on 3 runs in a row (`--fetch-grace`) | `CANNOT FETCH origin/main` | a fetch passes |
 
 All of one run's new conditions go in one report. Its headline considers **all open conditions**:
-if only tools, registry or hooks conditions remain open and HEAD is at origin/main, it says
+if only tools or registry conditions remain open and HEAD is at origin/main, it says
 `<host> is on main, but a post-update step failed`. Any open fetch, dirty-checkout, sync,
 ancestry, kept-file, or merge condition keeps `DOTFILES NOT FOLLOWING MAIN on <host>`. A
 condition that still holds is not reported again; a cleared one is reported once
 (`DOTFILES FOLLOWING MAIN AGAIN`). A report goes to the run's own output, which the unit's journal
 keeps, and nowhere else: the follower sends no Envoy message and no alert. The state file holds
-the conditions still open.
+the conditions still open. A run drops a `hooks` incident, a kind that an older version wrote and
+that nothing judges now, and reports nothing about it.
 
 The run exits 0 after a refusal: the refusal is a condition it reports, not a failed run.
 
@@ -482,8 +421,6 @@ another clone the pass line names the skipped rules and marketplace plugins.
 no `shims/omp` call and logs
 `plugins: <repo> is not ~/.dotfiles; marketplace plugins not upgraded`; its control, the run of
 `~/.dotfiles`, fetches each catalog once and upgrades each plugin below its entry.
-`test_a_run_of_another_checkout_whose_tools_step_ran_sweeps_fast_roots_only` (`SlowRoots`): a
-run of another clone whose tools step ran makes no slow-root pass.
 `test_a_home_dotfiles_symlinked_out_of_home_keeps_secrets_env_moves_and_renders` keeps
 `secrets.env`, fast-forwards and renders with `~/.dotfiles` a symlink out of `$HOME`, named either
 way, and the plain `~/.dotfiles` as before.
@@ -502,28 +439,26 @@ is not UTF-8, and a UTF-8 control, the file's key is the one the shell command a
 that file.
 `OneRule.test_the_one_rule` is the rule as one table. Its rows are `~/.dotfiles` and another clone
 at `~/.dotfiles`' HEAD, each on its own state file and on `DEFAULT_STATE` by `--state` (spelled
-through `..`); each row runs `main()` with the hook sweep on: a failing tools step on a fresh
-state file, a dirty checkout, a failing tools step, a passing one, two more runs, then
-`~/.dotfiles`' pass at that HEAD on its file and two more runs. Its cells: (A) whether a run
-wrote the registry copy, linked the rules or called `shims/omp`; (B) which of
-`UNCOMMITTED CHANGES` and `TOOLS NOT INSTALLED` its reports opened and cleared and which it
-logged as not recorded, whether `tools_ok_head` and `last_run` were recorded, whether the state
-file kept its bytes through every run of the row's checkout, which of `~/.dotfiles`' conditions,
-opened on its file between those runs, its own next pass cleared, and how many of two runs ran
-the tools step after the checkout's own pass and then after `~/.dotfiles`' pass; (C) the kind of
-sweep pass of the first run, whether its tools step ran, and how many slow-root passes the
-checkout made. Another clone on its own file opens and clears both conditions, records its pass
-and skips its tools step after it (review 20's first case), and its first run on a fresh file
-makes a fast-root pass and runs its tools step (review 20's second case), where `~/.dotfiles`
-makes the slow-root pass and leaves its tools step. Another clone on `DEFAULT_STATE` leaves that
-file byte-identical, opens and clears nothing, logs both problems as not recorded, runs its tools
-step on both runs before `~/.dotfiles`' pass and on neither after it.
+through `..`); each row runs `main()`: a failing tools step on a fresh state file, a dirty
+checkout, a failing tools step, a passing one, two more runs, then `~/.dotfiles`' pass at that
+HEAD on its file and two more runs. Its cells: (A) whether a run wrote the registry copy, linked
+the rules or called `shims/omp`; (B) which of `UNCOMMITTED CHANGES` and `TOOLS NOT INSTALLED` its
+reports opened and cleared and which it logged as not recorded, whether `tools_ok_head` and
+`last_run` were recorded, whether the state file kept its bytes through every run of the row's
+checkout, which of `~/.dotfiles`' conditions, opened on its file between those runs, its own next
+pass cleared, and how many of two runs ran the tools step after the checkout's own pass and then
+after `~/.dotfiles`' pass. Another clone on its own file opens and clears both conditions, records
+its pass and skips its tools step after it (review 20's first case). Another clone on
+`DEFAULT_STATE` leaves that file byte-identical, opens and clears nothing, logs both problems as
+not recorded, runs its tools step on both runs before `~/.dotfiles`' pass and on neither after it.
 `OneRule.test_another_checkout_on_a_shared_state_file_leaves_the_registry_condition_open`:
 `~/.dotfiles` opens `KNIVES REGISTRY NOT WRITTEN` on a `--state` file that is not `DEFAULT_STATE`,
 a run of another clone on that file, which records its run there (rule B), leaves it open
 (review 21), and its control, a `~/.dotfiles` run that renders, clears it.
+`test_a_hooks_incident_an_older_version_wrote_is_dropped`: one run of `main()` on a state file
+that holds a `hooks` incident leaves no incident and `last_outcome` `ok`.
 `SendsNothing` runs the follower as each unit runs it (`main()` in a child): the dev box's unit with
-a `BOX_HEALTH_OWNER`, and oryx's drop-in as loaded before this change, with `--box-health-role`.
+a `BOX_HEALTH_OWNER`, and oryx's unit as its user manager still runs it, with `--no-hook-sweep`.
 With `ENVOY_URL` at a local listener and an `ENVOY_TOKEN` set, each opens a condition, and the
 listener must receive no request and the report must be in the run's output.
 The install-lock cases run follow's `install_tools`, `dotfiles-sync --tools`, `agent-session`, the
