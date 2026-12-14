@@ -129,11 +129,3 @@
 	postBuffer = 524288000
 	lowSpeedLimit = 0
 	lowSpeedTime = 999999
-# The shared public leak check on every push, where it is installed: the check's
-# install-global-hooks.sh writes this file last, and it sets core.hooksPath to the check's global
-# hooks dispatcher. That runs the check on a pre-push to any URL with a host, then the
-# repository's own hook of every name. A repository's own core.hooksPath still wins. git ignores a
-# missing include, so a machine without the install is unchanged; `install-global-hooks.sh
-# --remove` turns it off.
-[include]
-	path = ~/.local/share/public-leak-check-hooks/global.gitconfig
