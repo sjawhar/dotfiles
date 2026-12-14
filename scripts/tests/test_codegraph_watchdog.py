@@ -217,32 +217,42 @@ class WhenTheFlushRuns(unittest.TestCase):
 
 
 class AWriterThatDiesIsFlushed(unittest.TestCase):
-    """End to end on this machine: a process holding the database dies by SIGKILL, and two passes
-    later the log is empty and every row is there."""
+    """End to end on this machine, through the watch's own pass: a process holding the database,
+    listed as a `sync` run, dies by SIGKILL, and two passes later the log is empty and every row is
+    there."""
 
     def test_dead_writer_is_flushed(self) -> None:
         tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         db = tmp / "codegraph.db"
         killed_writer(db)
         self.assertGreater(watch.wal_bytes(str(db)), 4 << 20)
-        # A process that holds the database open and is "a write run" for the watch.
         holder = subprocess.Popen([sys.executable, "-c",
                                    "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); "
-                                   "c.execute('SELECT 1').fetchone(); time.sleep(60)", str(db)])
+                                   + "c.execute('SELECT 1').fetchone(); time.sleep(60)", str(db)])
         self.addCleanup(holder.kill)
         time.sleep(0.5)
         pid = str(holder.pid)
-        ticks = watch.stat_fields(pid)[19]
+        reads: list[str] = []
+        real_databases_of = watch.databases_of
+
+        def counted(p: str):
+            reads.append(p)
+            return real_databases_of(p)
+
         f = watch.Flusher(str(tmp / "pending.json"))
-        with unittest.mock.patch.object(watch, "LOG", str(tmp / "log.jsonl")):
-            f.saw_writer(pid, ticks, watch.databases_of(pid))
-            self.assertEqual(list(f.writers[(pid, ticks)]), [str(db)])
-            os.kill(holder.pid, signal.SIGKILL)
-            holder.wait()
-            f.flush()
-            proc = f.running[str(db)]
-            proc.wait(timeout=60)
-            f.flush()
+        for name, value in (("LOG", str(tmp / "log.jsonl")), ("databases_of", counted),
+                            ("codegraph_runs", lambda: iter([(pid, "sync", sys.executable)])),
+                            ("owning_omp", lambda p: None)):
+            self.enterContext(unittest.mock.patch.object(watch, name, value))
+        watch.one_pass(f)
+        watch.one_pass(f)
+        self.assertEqual(reads, [pid], "a run's descriptors are read until its database is found, not every pass")
+        os.kill(holder.pid, signal.SIGKILL)
+        _ = holder.wait()
+        self.enterContext(unittest.mock.patch.object(watch, "codegraph_runs", lambda: iter([])))
+        watch.one_pass(f)
+        _ = f.running[str(db)].wait(timeout=60)
+        watch.one_pass(f)
         self.assertEqual(f.pending, {})
         self.assertEqual(watch.wal_bytes(str(db)), 0)
         self.assertEqual(rows(db), 2000)
