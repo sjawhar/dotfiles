@@ -160,6 +160,10 @@ origin = "https://github.com/sjawhar/cosmic-comp"
 base = "master"
 release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
+# cosmic-comp, cosmic-settings-daemon and voxtype have their checkouts side by side in ~/Code
+# and share the release name `sami`: without their own `workspaces`, each release claim opens
+# its workspace at ~/Code/sami, and the second refuses.
+workspaces = "~/.worktrees/cosmic-comp"
 
 [repos.cosmic-settings-daemon]
 upstream = "https://github.com/pop-os/cosmic-settings-daemon.git"
@@ -167,6 +171,7 @@ origin = "https://github.com/sjawhar/cosmic-settings-daemon"
 base = "master"
 release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
+workspaces = "~/.worktrees/cosmic-settings-daemon"
 
 [repos.voxtype]
 upstream = "https://github.com/peteonrails/voxtype"
@@ -174,6 +179,7 @@ origin = "https://github.com/sjawhar/voxtype"
 base = "dev"
 release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
+workspaces = "~/.worktrees/voxtype"
 
 # Restored 2026-10-26: the entry session 01a14b36 added on 2026-10-24 (OSSV-142, with
 # Sami's "Do it yourself" at 22:50Z) lived only in the uncommitted file and was lost, which
