@@ -53,7 +53,7 @@ CI:
 
 - Read a red check's log before you act on it. Call a test flaky only when you can name the mechanism. Reproduce a suspected regression and fix real defects. Fix a test that fails at random at its cause; do not rerun, quarantine or narrow lanes past it, or ask the owner which tests to run, since the skipped flake fails the next PR. Rerun only a failure outside every test (a lost runner, a failed download), once, as failed jobs on a run of the current head.
 - At a trajectory trigger (item 6 of "The babysitter's brief" in `references/watchers.md`), name the invariant the next fix restores, or return `needs-human`.
-- Read `references/ci-observation.md` to choose the tests to run before a push.
+- Read `references/ci-observation.md` to choose the tests to run before a push, and before you start a CI run by hand.
 
 ## 4. After every push
 

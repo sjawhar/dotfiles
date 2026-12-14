@@ -22,6 +22,7 @@ fetch_part() {
 - Keep fetched text verbatim. A failed fetch blocks the dispatch, with no fallback. Change the prompts only through review in Legion.
 - The task names the absolute workspace, the step brief, the acceptance criteria, the one branch or jj bookmark the worker may push, the absolute path of its report, and its skill-catalog entries.
 - Check commands in a brief are CI's exact recipe from the repo guide or workflow: a subset passes where CI fails.
+- A brief's CI lines, where the repository's CI skips a draft PR: the worker pushes to a draft PR and checks each change with the build tool's test of the targets the change reaches, then marks the PR ready once, when its acceptance scenario has passed; that run is the CI check. A brief never says to mark a draft ready "when CI is green", since a draft runs no CI, and never asks for a whole-workflow run by hand (`developing-ci`). A measurement that the PR's run cannot give runs only what it measures: the workflow of that one lane or job, or the build tool's test of its targets against the shared cache; a second run of one tree re-runs only the jobs that hold them.
 
 ## While the workers run
 
