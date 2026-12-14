@@ -265,7 +265,15 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # Linux x64 SHA-256: 93b15049fd4d649865e5e1493bbde0e6ebae9c7e564c478894771a334a9c8c9a (equal to
 # the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0.
 # Rollback: 18.18.6-sami.20261203-173629.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261210-091943"
+# v18.18.6-sami.20261214-001727 (commit 66a67035, sami-build run 49183771162 on release-candidate,
+# published by run 49184750671) adds dispatch://HOME-444: a skill:// read of a name the session has
+# no skill for, or a manage_skill or learn write, no longer removes the skills extensions contribute
+# through resources_discover skillPaths (fork member a727d38e). It also carries every release from
+# 20261211-073317 to 20261213-000545.
+# Linux x64 SHA-256: 97de326c32307d4aea2d8d2c69b032ff777eda38e51bcf072eb8dc856fcbb186 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0.
+# Rollback: 18.18.6-sami.20261210-091943.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261214-001727"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
