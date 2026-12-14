@@ -104,9 +104,10 @@ check_aws() {
 }
 
 # GitHub is never a personal login in an agent session (shims/gh refuses
-# `gh auth login/logout/switch`; pushes go through the GitHub App per repo
-# owner). Read gh-app-token's own installation cache instead of minting a
-# fresh token just to report status.
+# `gh auth login/logout/switch`). git and gh in an agent session use the
+# GitHub App of the repository's owner, and an owner the App has never
+# covered gets the person's fallback token. Read gh-app-token's own
+# installation cache instead of minting a fresh token just to report status.
 check_github_app() {
     local f owners nvme="/mnt/nvme/${USER:-}" dir="$HOME/.cache/gh-app-token"
     # The cache default_cache_dir in shims/gh-app-token chooses: /mnt/nvme/$USER/gh-app-token when USER is set and not

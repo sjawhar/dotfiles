@@ -6,7 +6,8 @@
 # shims/omp and scripts/cld exec their agent through this; every hop is an exec, so the pid the
 # secrets broker's helper registers is the agent's. It
 #   - includes gh-app-routes.gitconfig once (GIT_CONFIG_*), so git and gh in the session act as
-#     the repo owner's GitHub App, never the user's own login;
+#     the repo owner's GitHub App, or with the person's fallback token for an owner the App has
+#     never covered, never with the user's own gh login;
 #   - puts this checkout's shims/ first on PATH: a session keeps the PATH it started with, and a
 #     launching shell's mise hook may have put the real gh ahead of shims/gh;
 #   - points GH_CONFIG_DIR at the gh config directory with no login of the user's
