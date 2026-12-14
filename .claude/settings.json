@@ -100,7 +100,7 @@
       "source": {
         "source": "github",
         "repo": "sjawhar/ctx-memory",
-        "ref": "v0.2.1"
+        "ref": "v0.4.14"
       }
     }
   },
