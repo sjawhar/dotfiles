@@ -2,7 +2,7 @@
   "name": "omp-plugins",
   "private": true,
   "dependencies": {
-    "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#f1b809366d890c4411e0424b174e958a9915ce9b",
+    "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#84e3ed853fbcc6927e09145ed131301ac99a7902",
     "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.2.1",
     "@sjawhar/pi-envoy": "21.119.1",
     "@sjawhar/pi-legion": "23.12.2",
