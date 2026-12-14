@@ -315,7 +315,9 @@ def one_pass(flusher):
         if not f:
             continue
         ticks = f[19]
-        if action in WRITE_ACTIONS:
+        # A run opens its database once, so its descriptors are read only until it is found: a run
+        # in an agent box needs sudo to read them.
+        if action in WRITE_ACTIONS and not flusher.writers.get((pid, ticks)):
             flusher.saw_writer(pid, ticks, databases_of(pid))
         age = uptime - int(ticks) / HZ
         limit = WRITE_LIMIT if action in WRITE_ACTIONS else READ_LIMIT
