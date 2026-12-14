@@ -6,6 +6,9 @@ Its op step, alone or first in a full run, links oryx's mise pin of op into
 systemctl or loginctl.
 """
 
+# unittest runs setUp, not __init__, before each test, and setUp sets every instance attribute.
+# pyright: reportUninitializedInstanceVariable=false
+
 from __future__ import annotations
 
 import shutil
@@ -92,6 +95,16 @@ def write_mise_stub(tree: Path) -> None:
 
 
 class OryxInstall(unittest.TestCase):
+    temp_dir: tempfile.TemporaryDirectory[str]
+    home: Path
+    dotfiles: Path
+    installer: Path
+    log: Path
+    forward_log: Path
+    env: dict[str, str]
+    forward_config: Path
+    forward_bytes: bytes
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         root = Path(self.temp_dir.name)
