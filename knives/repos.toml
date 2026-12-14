@@ -184,6 +184,10 @@ ledger = "sjawhar/.knives-ledger"
 [repos.litellm]
 upstream = "https://github.com/BerriAI/litellm.git"
 origin = "https://github.com/sjawhar/litellm.git"
+# Releases publish to theorem-labs/litellm; fix branches and their pull requests stay on origin.
+# Without this key knives reads and publishes the 1.106 releases on origin, which stopped
+# receiving them after release/1.106/2026-12-01.2.
+release = "https://github.com/theorem-labs/litellm.git"
 ledger = "sjawhar/.knives-ledger"
 
 [repos.litellm.series."1.106"]
