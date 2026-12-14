@@ -74,6 +74,13 @@ done
 ensure_box_health_owner unit-health-watch
 arm_user_timer devbox unit-health-watch
 
+# Stop a CodeGraph call that runs past its limit (10 min a read, 30 min a write) and flush the
+# write-ahead log a stopped or crashed write leaves, which otherwise every later call on that
+# checkout must read first: on 2026-12-04 one stopped sync left 456 GB, and that checkout's calls
+# stalled for ten days (scripts/codegraph-watchdog.md, dispatch://INFRA-7470). It acts rather than
+# monitors. Before 2026-12-14 it ran by hand from ~/.local/share/codegraph-watchdog.
+arm_user_service devbox codegraph-watchdog
+
 # dotfiles-follow is NOT armed on this box. Sami's test for a timer on his dev box
 # (dispatch://INFRA-2022/ask/b5ddab54-8ba0-40e8-b4ba-c2dcb291ca5c): a unit living in these dotfiles
 # is not authorization for it, and "we don't need custom timer units"; on two timers that watched
