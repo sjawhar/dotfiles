@@ -17,6 +17,18 @@ from pathlib import Path
 
 
 DOTFILES = Path(__file__).resolve().parents[2]
+# The checkout files oryx/install.sh reads: itself, the helpers it sources, the mise pin its op step
+# links and the units arm_user_timer links. setUp copies these alone. It copied the whole checkout
+# before, .jj and omp/plugins/node_modules too, which other sessions' jj and Bun write while the
+# test runs; a file they removed between copytree's listing and its copy failed setUp with
+# "No such file or directory" (2026-12-14). A file the installer comes to read goes here.
+INSTALLER_FILES = (
+    "oryx/install.sh",
+    "oryx/mise-op.toml",
+    "installers/lib.sh",
+    "devbox/dotfiles-follow.service",
+    "devbox/dotfiles-follow.timer",
+)
 INSTALL_COMMAND = 'rc=0; mise install op || rc=$?; [ "$rc" != 75 ] || rc=1; exit "$rc"'
 
 
@@ -86,12 +98,9 @@ class OryxInstall(unittest.TestCase):
         self.home = root / "home"
         self.dotfiles = self.home / ".dotfiles"
         self.home.mkdir()
-        shutil.copytree(
-            DOTFILES,
-            self.dotfiles,
-            symlinks=True,
-            ignore=shutil.ignore_patterns(".git", "__pycache__"),
-        )
+        for name in INSTALLER_FILES:
+            (self.dotfiles / name).parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copy2(DOTFILES / name, self.dotfiles / name)
         write_mise_stub(self.dotfiles)
         self.installer = self.dotfiles / "oryx/install.sh"
         self.log = root / "systemctl.log"
