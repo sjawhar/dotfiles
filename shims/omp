@@ -723,18 +723,23 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
     mem_max="$OMP_MEMORY_MAX"
     unset OMP_MEMORY_MAX
     export OMP_MEMORY_SCOPE="$mem_max"
-    # The scope also gets a task ceiling, threads included: the 32768 an agent box gets
-    # (scripts/agentbox, BOX_PIDS), and OMP_TASKS_MAX=<n> for one launch, as AGENTBOX_PIDS is for
-    # a box. Without one a scope takes systemd's DefaultTasksMax, 15% of pid_max, which is 629,145
-    # on sami-devbox. On 2026-11-25 a host session's scope there filled with thousands of
+    # The scope also gets a task ceiling, threads included, and OMP_TASKS_MAX=<n> for one launch.
+    # Without one a scope takes systemd's DefaultTasksMax, 15% of pid_max, which is 629,145 on
+    # sami-devbox. On 2026-11-25 a host session's scope there filled with thousands of
     # clitest.test processes, each sizing its Go runtime to the host's 288 CPUs; the box counted
     # 669,042 tasks at 12:36Z, and nothing on it answered until a reset at 15:56Z
     # (dispatch://INFRA-5874). At the ceiling a fork inside the scope fails, and the box goes on.
-    tasks_max=${OMP_TASKS_MAX:-32768}
+    # 131072, not the 32768 an agent box gets (scripts/agentbox, BOX_PIDS): every program here
+    # sizes its thread pools to the 288 CPUs (omp about 1,500 threads, each bazel server about 260,
+    # each go tool about 145), and by 2026-12-15 the scopes of 15 sessions had reached 32768, with
+    # up to 72,537 forks refused in one. A refused thread start aborts omp itself: JavaScriptCore's
+    # RELEASE_ASSERT after a failed pthread_create, which ended one session three times in two days
+    # (dispatch://INFRA-3530). The user slice peaked at 173,748 tasks with every scope at 32768.
+    tasks_max=${OMP_TASKS_MAX:-131072}
     unset OMP_TASKS_MAX
     if [[ ! $tasks_max =~ ^[1-9][0-9]*$ ]]; then
-        echo "omp: OMP_TASKS_MAX=$tasks_max is not a number of tasks; using 32768." >&2
-        tasks_max=32768
+        echo "omp: OMP_TASKS_MAX=$tasks_max is not a number of tasks; using 131072." >&2
+        tasks_max=131072
     fi
     # Under load the systemd user manager waits on the kernel's cgroup lock and a scope request
     # times out ("Failed to start transient scope unit: Connection timed out"): 5 of 7 tries did

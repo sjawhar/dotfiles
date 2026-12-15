@@ -125,15 +125,17 @@ class OmpMemoryCeiling(unittest.TestCase):
                   for call in calls]
         return values, result.stderr
 
-    def test_every_scope_has_the_task_ceiling_of_an_agent_box(self) -> None:
+    def test_every_scope_has_a_task_ceiling(self) -> None:
         """With no TasksMax a scope takes systemd's DefaultTasksMax, 629,145 on sami-devbox: on
-        2026-11-25 one session's scope filled the box until a reset (dispatch://INFRA-5874)."""
+        2026-11-25 one session's scope filled the box until a reset (dispatch://INFRA-5874). At
+        32768 the scopes of 15 sessions refused forks and omp aborted on a failed thread start
+        (dispatch://INFRA-3530), so the default is 131072."""
         values, _ = self.task_ceilings()
-        self.assertEqual(set(values), {"32768"}, "the probe and the launch must both carry it")
+        self.assertEqual(set(values), {"131072"}, "the probe and the launch must both carry it")
         values, _ = self.task_ceilings(OMP_TASKS_MAX="65536")
         self.assertEqual(set(values), {"65536"})
         values, stderr = self.task_ceilings(OMP_TASKS_MAX="infinity")
-        self.assertEqual(set(values), {"32768"})
+        self.assertEqual(set(values), {"131072"})
         self.assertIn("not a number of tasks", stderr)
 
     def machine_says(self, text: str) -> None:
