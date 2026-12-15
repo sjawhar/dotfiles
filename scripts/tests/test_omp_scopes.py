@@ -130,11 +130,14 @@ class OmpScopes(unittest.TestCase):
     def generated(self, profile: str | None, fields: dict[str, str], local: Path | None = None,
                   caller: tuple[str, ...] = ()) -> Path:
         """omp's overlay list is omp/config.yml, LOCAL when given, one overlay the shim built in the
-        profile's agent directory, then CALLER's entries; that overlay."""
+        profile's agent directory, omp/config.transcript.yml, then CALLER's entries; that overlay.
+        The shim names the transcript overlay right after omp/config.yml (71127fae), and the local
+        and scope overlays go in between."""
         entries = fields["CONFIG"].split(":")
         head = [str(self.dot / "config.yml"), *([str(local)] if local else [])]
         self.assertEqual(entries[:len(head)], head, fields["CONFIG"])
-        self.assertEqual(entries[len(head) + 1:], list(caller), fields["CONFIG"])
+        self.assertEqual(entries[len(head) + 1:], [str(self.dot / "config.transcript.yml"), *caller],
+                         fields["CONFIG"])
         overlay = Path(entries[len(head)])
         self.assertEqual(overlay.parent, self.agent(profile), fields["CONFIG"])
         return overlay
@@ -296,7 +299,8 @@ class OmpScopes(unittest.TestCase):
         (self.scratch.omp / "profiles" / "m").mkdir(parents=True)
         (self.scratch.omp / "profiles" / "m" / ".no-shared-setup").touch()
         marked = self.omp("--profile", "m", PI_CONFIG_FILES=parent["CONFIG"])
-        self.assertEqual(marked["CONFIG"].split(":"), [str(self.dot / "config.yml"), str(self.caller)])
+        self.assertEqual(marked["CONFIG"].split(":"), [str(self.dot / "config.yml"),
+                                                       str(self.dot / "config.transcript.yml"), str(self.caller)])
 
     def test_claude_config_dir_is_dropped_for_every_profile_the_shim_sets_up(self) -> None:
         """With CLAUDE_CONFIG_DIR set, omp reads Claude Code's plugin registry and loads its stale
@@ -376,7 +380,8 @@ class OmpScopes(unittest.TestCase):
                 result = self.scratch.run(*(("--profile", profile) if profile else ()))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("yq", result.stderr)
-                self.assertEqual(fields_of(result.stdout)["CONFIG"], str(self.dot / "config.yml"))
+                self.assertEqual(fields_of(result.stdout)["CONFIG"].split(":"),
+                                 [str(self.dot / "config.yml"), str(self.dot / "config.transcript.yml")])
                 self.assertEqual((self.agent(profile) / "mcp.json").read_bytes(), (self.dot / "mcp.json").read_bytes())
 
     def test_concurrent_launches_never_meet_a_partial_file(self) -> None:
