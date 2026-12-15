@@ -14,6 +14,8 @@ set -euo pipefail
 #   kms-surface-waits     5 s bound on the main thread's waits for KMS surface threads
 #                         (DisplayLink dock freezes, pop-os/cosmic-comp#2693).
 #   fix-active-num-panic  pop-os/cosmic-comp#2784 (panic when an output is removed).
+#   fix-finish-resize-panic  pop-os/cosmic-comp#3123 (panic when a keyboard resize
+#                         ends after its output was removed or its workspace pruned).
 # Pop does not accept AI-written PRs, so these live in the fork; drop a branch once
 # Pop ships an equivalent.
 # Stock binary backed up at /usr/bin/cosmic-comp.stock; rollback from a TTY:
