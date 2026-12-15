@@ -347,6 +347,11 @@ def main() -> int:
     except Unknown as problem:
         verdict, unknown = "UNKNOWN", str(problem)
         report["unknown"] = unknown
+    except OSError as problem:
+        # An unreadable provider file enumerates nothing: UNKNOWN, never a traceback that
+        # a caller could read as a crash rather than a missing verdict.
+        verdict, unknown = "UNKNOWN", f"cannot read {args.models}: {problem}"
+        report["unknown"] = unknown
     finally:
         shutil.rmtree(work, ignore_errors=True)
     report["verdict"] = verdict

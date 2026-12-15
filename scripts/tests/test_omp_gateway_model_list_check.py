@@ -167,3 +167,16 @@ def test_restart_that_drops_a_warm_row_fails_even_when_listed_equals_served(tmp_
     assert report['listed_not_served'] == [] and report['served_not_listed'] == []
     assert report['warm_not_restarted'] == ['extra-model']
     assert run.returncode == 1 and report['verdict'] == 'FAIL'
+
+
+def test_unreadable_models_file_is_unknown_not_a_traceback(tmp_path):
+    server, gateway, models, omp, trace, env = prepare(tmp_path)
+    try:
+        run = subprocess.run([sys.executable, str(CHECK), '--provider', 'openai', '--omp', str(omp),
+                              '--models', str(tmp_path / 'does-not-exist.yml'), '--gateway', gateway,
+                              '--no-token', '--json'], capture_output=True, text=True, env=env)
+    finally:
+        server.shutdown()
+    report = json.loads(run.stdout)
+    assert run.returncode == 2 and report['verdict'] == 'UNKNOWN'
+    assert 'cannot read' in report['unknown'] and 'Traceback' not in run.stderr
