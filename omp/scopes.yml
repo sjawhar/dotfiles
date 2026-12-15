@@ -15,7 +15,9 @@ mcp:
   # The slack@claude-plugins-official plugin (installers/omp.sh) brings the same server; omp/mcp.json's
   # `slack` shadows it only where that one loads.
   "slack:slack": {context: theorem}
-  retell: {context: personal}
+  # RETELL_API_KEY is Sami's own key, and the broker holds it for no agent session. A session whose
+  # context is UNKNOWN loads every context-scoped entry, so the host keeps Retell off them.
+  retell: {context: personal, host: oryx}
 skills:
   chat-hub: {host: oryx}
   skiplagged: {context: personal}
