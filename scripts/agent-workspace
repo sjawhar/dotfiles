@@ -30,6 +30,12 @@ The three shapes, and when each is right:
                            the caller who genuinely needs the source to be irrelevant; it prints
                            what the copy cost.
 
+SIZE REPORTS. `new` reports checkout files separately from object storage; source growth is the
+change in the source's objects directory, not changes to refs or worktree registrations. `list`
+reports that directory's disk use for a full clone. Alternates are pointers, not followed stores.
+The sizes include object-store metadata such as pack indexes, but not other repository metadata.
+Other processes can change the source while `new` runs, so the growth is not attributed to it.
+
 BRANCH AND BASE. Every shape honors --branch and --base or refuses them; none drops one. A
 worktree and --separate-repo resolve --base in the source, --independent in the new clone (a full
 sha origin did not send is fetched). A jj workspace takes --base as its revision and refuses
@@ -126,11 +132,20 @@ def human(n: int) -> str:
     return f"{n} B"
 
 
+def object_bytes(gitdir: Path) -> int:
+    """Disk usage of this repository's object directory, not its alternates."""
+    objects = (gitdir / "objects").absolute()
+    return int(out(["du", "-sk", str(objects) + "/"]).split()[0]) * 1024
+
+
+
 def tree_size(path: Path) -> int:
-    """Bytes the tree occupies, each inode counted once (as `du` counts it)."""
+    """Checkout bytes, excluding repository metadata; hard-linked files count once."""
     seen: set[tuple[int, int]] = set()
     total = 0
     for root, dirs, files in os.walk(path, onerror=lambda e: None):
+        if Path(root) == path:
+            dirs[:] = [name for name in dirs if name not in (".git", ".jj")]
         for name in dirs + files:
             try:
                 st = os.lstat(os.path.join(root, name))
@@ -279,13 +294,18 @@ def git_dir(source: Path) -> Path:
 def not_on_a_remote(cwd: Path, rev: str) -> str:
     """Why no remote may hold every commit of `rev`, as one line; empty when a remote does.
 
-    The remote-tracking refs are this checkout's memory of each remote, read first because they
-    cost nothing. When none of them holds `rev`, no remote is known to have it, and that answer
-    stands. When one does, the memory can be stale: the remote deleted the branch and nothing has
-    pruned the tracking ref. So the remotes themselves are asked, and `rev` counts as held only when
-    a ref a remote advertises now contains it. On 2026-12-07 rm deleted a branch that only a stale
-    tracking ref held, and the next `fetch --prune` left its commit on no ref anywhere.
+    A fresh advertised origin HEAD equal to `rev` proves the remote holds it without an ancestry
+    walk. Otherwise check the local remote-tracking refs first, then confirm against live remote
+    refs: tracking refs can be stale after a remote branch is deleted. Never use them alone as
+    proof that a commit is safe to remove.
     """
+    tip = commit_of(cwd, rev)
+    if tip:
+        head = run(["git", "ls-remote", "origin", "HEAD"], cwd=cwd, check=False)
+        if head.returncode == 0 and any(
+            line.split("\t", 1) == [tip, "HEAD"] for line in head.stdout.splitlines()
+        ):
+            return ""
     local = run(["git", "rev-list", "-1", rev, "--not", "--remotes"], cwd=cwd, check=False)
     if local.returncode != 0:
         return (local.stderr.strip().splitlines() or ["git rev-list failed"])[0]
@@ -398,7 +418,6 @@ def classify(child: Path) -> dict[str, Any]:
         # A local jj store can still use a git clone that borrows its objects.
         if not alt.is_file():
             info["kind"] = "jj-clone"
-            info["git_bytes"] = tree_size(child / ".jj") + (tree_size(dot) if dot.is_dir() else 0)
             return info
     if dot.is_file():
         info["kind"] = "worktree"
@@ -421,7 +440,6 @@ def classify(child: Path) -> dict[str, Any]:
             missing = [t for t in targets if not t.exists()]
             if missing:
                 info["broken"] = f"the borrowed object store {missing[0]} is gone"
-        info["git_bytes"] = tree_size(dot)
         return info
     info["kind"] = "not-a-repository"
     return info
@@ -521,7 +539,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     jj = is_jj(source)
-    before_source = tree_size(git_dir(source))
+    before_source = object_bytes(git_dir(source))
 
     if args.independent:
         url = out(["git", "remote", "get-url", "origin"], cwd=source)
@@ -627,16 +645,17 @@ def cmd_new(args: argparse.Namespace) -> int:
         made = f"worktree on branch {branch}"
 
     files = tree_size(dest)
-    after_source = tree_size(git_dir(source))
+    after_source = object_bytes(git_dir(source))
     grew = after_source - before_source
     print(f"agent-workspace: {dest}")
     print(f"  {made}, from {source}")
-    print(f"  this tree: {human(files)}   source grew by: {human(max(grew, 0))}")
+    print(f"  checkout files: {human(files)}   source objects grew by: {human(max(grew, 0))}")
     if args.independent:
-        print("  its objects are its own: nothing is shared, and nothing breaks if the source goes.")
+        print(f"  its objects are its own: {human(object_bytes(dest / '.git'))}; nothing is shared,")
+        print("  and nothing breaks if the source goes.")
     else:
         print(
-            f"  objects stay in {git_dir(source)} ({human(after_source)}); this tree holds none of them.\n"
+            f"  objects stay in {git_dir(source)} ({human(after_source)} of objects); this tree holds none of them.\n"
             f"  Remove or move that checkout and this tree stops working — `agent-workspace list` says so.\n"
             f"  When the work ends: agent-workspace rm {Path(args.repo).name} {name}"
         )
@@ -668,7 +687,18 @@ def cmd_list(args: argparse.Namespace) -> int:
             info = classify(child)
             extra = ""
             if info["kind"] in ("clone", "jj-clone"):
-                extra = f"  own object store {human(info.get('git_bytes', 0))}"
+                dot = child / ".git"
+                gitdir = dot
+                if not dot.is_dir():
+                    target_file = child / ".jj" / "repo" / "store" / "git_target"
+                    if target_file.is_file():
+                        target = Path(target_file.read_text().strip())
+                        gitdir = (target_file.parent / target).resolve()
+                try:
+                    size = human(object_bytes(gitdir))
+                except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+                    size = "unknown"
+                extra = f"  own object store {size}"
                 bad += 1
             elif info["kind"] == "shared-clone":
                 source = info["source"] or info.get("store") or "an unspecified object store"

@@ -116,6 +116,14 @@ class WorkspaceCase(unittest.TestCase):
         """Does this tree carry an object store of its own?"""
         return (tree / ".git").is_dir() and not (tree / ".git" / "objects" / "info" / "alternates").is_file()
 
+    def object_disk_bytes(self, gitdir: Path) -> int:
+        objects = gitdir / "objects"
+        inodes = {}
+        for path in [objects, *objects.rglob("*")]:
+            st = path.lstat()
+            inodes[(st.st_dev, st.st_ino)] = st.st_blocks * 512
+        return sum(inodes.values())
+
 
 class AgentWorkspaceTest(WorkspaceCase):
     # ------------------------------------------------------------------ the default
@@ -128,15 +136,90 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertTrue((tree / ".git").is_file(), "a worktree's .git must be a pointer file")
         self.assertFalse(self.object_dirs(tree))
 
+    def assert_new_does_not_copy_objects(self, name: str) -> None:
+        before = git("count-objects", "-v", cwd=self.source).stdout
+        code, output = self.run_aw("new", "proj", name)
+        self.assertEqual(code, 0, output)
+        after = git("count-objects", "-v", cwd=self.source).stdout
+        self.assertEqual(before, after, "new copied objects into the source")
+        self.assertFalse(self.object_dirs(self.wt / "proj" / name))
+
     def test_a_second_workspace_adds_no_second_object_store(self) -> None:
-        self.run_aw("new", "proj", "alpha")
-        before = AW.tree_size(self.source / ".git")
-        self.run_aw("new", "proj", "beta")
-        after = AW.tree_size(self.source / ".git")
-        # The source grows by the new branch's refs and the worktree's own small gitdir, never
-        # by a copy of the history.
-        self.assertLess(after - before, 256 * 1024)
-        self.assertFalse(self.object_dirs(self.wt / "proj" / "beta"))
+        self.assertEqual(self.run_aw("new", "proj", "alpha")[0], 0)
+        self.assert_new_does_not_copy_objects("beta")
+
+    def test_object_copy_control_fails_no_copy_assertion(self) -> None:
+        real_run = AW.run
+
+        def copy_object(args, cwd=None, check=True, input=None):
+            result = real_run(args, cwd=cwd, check=check, input=input)
+            if args[:3] == ["git", "worktree", "add"]:
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"], cwd=self.source,
+                    env=GIT_ENV, input="a copied object\n", text=True,
+                    check=True, capture_output=True,
+                )
+            return result
+
+        with mock.patch.object(AW, "run", side_effect=copy_object):
+            with self.assertRaisesRegex(AssertionError, "new copied objects into the source"):
+                self.assert_new_does_not_copy_objects("copied")
+
+    def test_new_reports_object_store_growth_and_not_worktree_metadata(self) -> None:
+        code, output = self.run_aw("new", "proj", "plain")
+        self.assertEqual(code, 0, output)
+        self.assertIn("source objects grew by: 0 B", output)
+
+        real_run = AW.run
+
+        def add_object_on_worktree_add(args, cwd=None, check=True, input=None):
+            result = real_run(args, cwd=cwd, check=check, input=input)
+            if args[:3] == ["git", "worktree", "add"]:
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"], cwd=self.source,
+                    env=GIT_ENV, input="a newly copied object\n", text=True,
+                    check=True, capture_output=True,
+                )
+            return result
+
+        with mock.patch.object(AW, "run", side_effect=add_object_on_worktree_add):
+            code, output = self.run_aw("new", "proj", "copied")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("source objects grew by: 0 B", output)
+        self.assertRegex(output, r"source objects grew by: [1-9]")
+
+    def test_list_reports_clone_own_objects_without_walking_metadata(self) -> None:
+        code, output = self.run_aw("new", "proj", "solo", "--independent")
+        self.assertEqual(code, 0, output)
+        tree = self.wt / "proj" / "solo"
+        expected = self.object_disk_bytes(tree / ".git")
+        self.assertGreater(expected, 0)
+        with mock.patch.object(AW, "tree_size", side_effect=AssertionError("walked metadata")):
+            code, output = self.run_aw("list", "proj")
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"own object store {AW.human(expected)}", output)
+
+    @unittest.skipUnless(HAVE_JJ, "jj not installed")
+    def test_list_reports_non_colocated_jj_git_objects(self) -> None:
+        tree = self.wt / "proj" / "jj-private"
+        tree.parent.mkdir(parents=True)
+        subprocess.run(["jj", "git", "init", "--no-colocate", str(tree)],
+                       check=True, capture_output=True, env=GIT_ENV)
+        store = tree / ".jj" / "repo" / "store" / "git"
+        subprocess.run(["git", f"--git-dir={store}", "hash-object", "-w", "--stdin"],
+                       input="private object\n", text=True, check=True, capture_output=True, env=GIT_ENV)
+        expected = self.object_disk_bytes(store)
+        self.assertGreater(expected, 0)
+        code, output = self.run_aw("list", "proj")
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"own object store {AW.human(expected)}", output)
+
+    def test_rm_does_not_measure_clone_object_store(self) -> None:
+        code, output = self.run_aw("new", "proj", "solo", "--independent")
+        self.assertEqual(code, 0, output)
+        with mock.patch.object(AW, "object_bytes", side_effect=AssertionError("measured objects")):
+            code, output = self.run_aw("rm", str(self.wt / "proj" / "solo"))
+        self.assertEqual(code, 0, output)
 
     def test_the_independent_flag_is_what_costs_a_second_object_store(self) -> None:
         code, _ = self.run_aw("new", "proj", "solo", "--independent")
@@ -253,6 +336,21 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertFalse((self.wt / "proj" / "alpha").exists())
         listing = git("worktree", "list", "--porcelain", cwd=self.source).stdout
         self.assertNotIn(str(self.wt / "proj" / "alpha"), listing)
+
+    def test_rm_uses_fresh_remote_head_without_scanning_all_tracking_refs(self) -> None:
+        git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.origin)
+        self.assertEqual(self.run_aw("new", "proj", "quick")[0], 0)
+        real_run = AW.run
+
+        def no_expensive_walk(args, cwd=None, check=True, input=None):
+            if args[:2] == ["git", "rev-list"]:
+                raise AssertionError("walked all remote-tracking refs")
+            return real_run(args, cwd=cwd, check=check, input=input)
+
+        with mock.patch.object(AW, "run", side_effect=no_expensive_walk):
+            code, output = self.run_aw("rm", "proj", "quick")
+        self.assertEqual(code, 0, output)
+        self.assertFalse((self.wt / "proj" / "quick").exists())
 
     def test_rm_refuses_a_tree_holding_work_no_remote_has(self) -> None:
         self.run_aw("new", "proj", "alpha")
