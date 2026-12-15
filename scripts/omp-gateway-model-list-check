@@ -21,9 +21,11 @@ carries that prefix is compared without it, because omp sends the bare catalog i
 A part that enumerated nothing prints UNKNOWN and never a pass: no served row, no
 listed row, a gateway answer that is not 200, or an omp run that fails.
 
-A start that reads no roster is `--no-discovery`: the entry is pointed at an address
-where nothing answers, the private HOME carries no model cache, and the served side is
-still read from the real gateway, so only the listing side starts blind.
+For `--no-discovery`, first start omp with the real endpoint, then restart in the
+same private HOME with that URL and key unchanged and network access blocked by a
+dead local proxy. The served side is still read from the real gateway. The restart
+must list exactly what the online start listed, else it lost or changed the cached
+roster and the run fails even when the restart list happens to equal the served set.
 
 Usage:
   omp-gateway-model-list-check --provider openai [--no-discovery]
@@ -40,6 +42,8 @@ import argparse
 import json
 import os
 import shutil
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -52,8 +56,8 @@ HOME = os.path.expanduser("~")
 DEFAULT_TOKEN_COMMAND = f"{HOME}/.dotfiles/scripts/gateway-token"
 DEFAULT_MODELS = f"{HOME}/.omp/agent/models.yml"
 DEFAULT_OMP = f"{HOME}/.dotfiles/shims/omp"
-# Nothing listens on port 9, so a run pointed here reads no roster at all.
-DEAD_ENDPOINT = "http://127.0.0.1:9"
+# Closed local proxy: the original endpoint and its cache namespace remain unchanged.
+DEAD_PROXY = "http://127.0.0.1:9"
 # The gateway's backing-model prefix for each omp provider id.
 VENDOR_PREFIXES = {
     "openai": ("openai",),
@@ -202,8 +206,10 @@ def planted_models_file(source: str, target: str, provider: str, planted_id: str
     open(target, "w", encoding="utf-8").write("\n".join([*lines[:start], *entry, *lines[end:]]) + "\n")
 
 
-def listed_ids(omp: str, models_file: str, provider: str, extra_env: dict[str, str]) -> tuple[set[str], str]:
-    """`omp models <provider> --json` in a private HOME whose only provider file is this one."""
+def listed_ids(
+    omp: str, models_file: str, provider: str, extra_env: dict[str, str], no_discovery: bool
+) -> tuple[set[str], str, set[str] | None]:
+    """List in a private HOME, optionally restarting it with discovery unreachable."""
     home = tempfile.mkdtemp(prefix="omp-list-check.")
     agent = os.path.join(home, ".omp", "agent")
     os.makedirs(agent, exist_ok=True)
@@ -221,25 +227,54 @@ def listed_ids(omp: str, models_file: str, provider: str, extra_env: dict[str, s
     }
     for key in ("TMPDIR", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
         os.makedirs(env[key], exist_ok=True)
-    command = [
-        "systemd-run", "--user", "--scope", "--quiet",
-        "-p", "TasksMax=4096", "-p", "MemoryMax=8G",
-        "env", "-i", *[f"{key}={value}" for key, value in env.items()],
-        omp, "models", provider, "--json", "--no-extensions",
-    ]
-    run = subprocess.run(command, capture_output=True, text=True, timeout=600)
-    if run.returncode != 0:
-        raise Unknown(f"omp models {provider} failed ({run.returncode}): {run.stderr.strip()[:300]}")
+
+    def run_listing(child_env: dict[str, str]) -> set[str]:
+        command = [
+            "systemd-run", "--user", "--scope", "--quiet",
+            "-p", "TasksMax=4096", "-p", "MemoryMax=8G",
+            "env", "-i", *[f"{key}={value}" for key, value in child_env.items()],
+            omp, "models", provider, "--json", "--no-extensions",
+        ]
+        run = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        if run.returncode != 0:
+            raise Unknown(f"omp models {provider} failed ({run.returncode}): {run.stderr.strip()[:300]}")
+        try:
+            rows = json.loads(run.stdout)
+        except json.JSONDecodeError as error:
+            raise Unknown(f"omp models {provider} printed no JSON to read ({error})") from error
+        if isinstance(rows, dict):
+            rows = rows.get("models") or rows.get("data") or []
+        ids = {row["id"] for row in rows if isinstance(row, dict) and row.get("id")}
+        if not ids:
+            raise Unknown(f"omp models {provider} listed no row")
+        return ids
+
+    warm = run_listing(env)
+    if not no_discovery:
+        return warm, home, None
+    cache_path = os.path.join(env["PI_CODING_AGENT_DIR"], "models.db")
     try:
-        rows = json.loads(run.stdout)
-    except json.JSONDecodeError as error:
-        raise Unknown(f"omp models {provider} printed no JSON to read ({error})") from error
-    if isinstance(rows, dict):
-        rows = rows.get("models") or rows.get("data") or []
-    ids = {row["id"] for row in rows if isinstance(row, dict) and row.get("id")}
-    if not ids:
-        raise Unknown(f"omp models {provider} listed no row")
-    return ids, home
+        with sqlite3.connect(f"file:{cache_path}?mode=ro", uri=True) as db:
+            cached = db.execute(
+                "SELECT models FROM model_cache WHERE provider_id LIKE ? AND authoritative = 1",
+                (f"{provider}:%endpoint-v2:%",),
+            ).fetchall()
+        if not any(
+            isinstance(roster := json.loads(row[0]), list) and roster for row in cached
+        ):
+            raise Unknown(f"no authoritative endpoint roster cache for {provider} in {cache_path}")
+    except (sqlite3.Error, OSError, json.JSONDecodeError) as error:
+        raise Unknown(f"cannot read authoritative endpoint roster cache for {provider}: {error}") from error
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        if probe.connect_ex(("127.0.0.1", 9)) == 0:
+            raise Unknown("dead proxy 127.0.0.1:9 is accepting connections")
+    offline_env = dict(env)
+    for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        offline_env[key] = DEAD_PROXY
+    # The token helper needs the VM metadata server; do not send that call to the proxy.
+    offline_env["NO_PROXY"] = offline_env["no_proxy"] = "metadata.google.internal,169.254.169.254"
+    return run_listing(offline_env), home, warm
 
 
 def main() -> int:
@@ -251,7 +286,7 @@ def main() -> int:
     parser.add_argument("--models", default=DEFAULT_MODELS)
     parser.add_argument("--omp", default=DEFAULT_OMP)
     parser.add_argument("--no-discovery", action="store_true",
-                        help="point the entry at an address that answers nothing, with no cache (a start that reads no roster)")
+                        help="warm the roster, then restart in the same HOME with a dead proxy")
     parser.add_argument("--plant-served", default=None, metavar="ID")
     parser.add_argument("--plant-listed", default=None, metavar="ID")
     parser.add_argument("--env", action="append", default=[], metavar="K=V",
@@ -284,17 +319,11 @@ def main() -> int:
         planted_models_file(args.models, models_file, provider, args.plant_listed)
         if args.plant_listed:
             report["planted_listed"] = args.plant_listed
-        if args.no_discovery:
-            # A first start that reaches no endpoint: nothing answers at this address, and the
-            # private HOME the run makes carries no model cache. The served side is still read
-            # from the real gateway, so only the listing side starts blind.
-            copy = open(models_file, encoding="utf-8").read()
-            if gateway not in copy:
-                raise Unknown(f"{args.models} does not name {gateway}, so --no-discovery changed nothing")
-            open(models_file, "w", encoding="utf-8").write(copy.replace(gateway, DEAD_ENDPOINT))
-            report["no_discovery_endpoint"] = DEAD_ENDPOINT
-        listed, home = listed_ids(args.omp, models_file, provider, extra_env)
+        listed, home, warm = listed_ids(args.omp, models_file, provider, extra_env, args.no_discovery)
         report["omp_home"] = home
+        if warm is not None:
+            report["warm_listed"] = sorted(warm)
+            report["no_discovery_proxy"] = DEAD_PROXY
 
         served_sorted = sorted(served)
         listed_sorted = sorted(listed)
@@ -305,6 +334,16 @@ def main() -> int:
         report["listed"] = listed_sorted
         report["listed_not_served"] = listed_not_served
         report["served_not_listed"] = served_not_listed
+        if warm is not None:
+            # A restart that reads the cache must list exactly what it listed online; a
+            # restart that lost or changed rows but happened to equal the served set would
+            # otherwise pass while the cached roster was not the one served online.
+            warm_not_restarted = sorted(warm - listed)
+            restarted_not_warm = sorted(listed - warm)
+            report["warm_not_restarted"] = warm_not_restarted
+            report["restarted_not_warm"] = restarted_not_warm
+            if warm_not_restarted or restarted_not_warm:
+                verdict = "FAIL"
     except Unknown as problem:
         verdict, unknown = "UNKNOWN", str(problem)
         report["unknown"] = unknown
