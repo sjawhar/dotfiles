@@ -576,6 +576,65 @@ if [[ -z "$profile" || ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
     fi
 fi
 
+# When omp ends by a signal, the wrapper below stops every process it left in its scope (scope_cleanup)
+# and records each one in crash_dir/<session id>.log. A resume of that session then gets the record
+# as a note on its system prompt, so it can start again the servers and watchers it still needs:
+# dispatch://INFRA-3530/ask/a83043d2-afcf-43b8-8a2b-301325fe0eb5, Sami's choice on 2026-12-15. On
+# 2026-12-14 and -15 one session crashed twice at its memory ceiling, and its children went on in its
+# scope for 8.5 and 32 hours, holding 94 GiB, until another session stopped them by hand.
+crash_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omp/crash-cleanup"
+
+# crash_note ARGS...: when ARGS resume one named session (-r, --resume, --restore or --session-id with
+# its id, an id prefix or a path holding its id) whose record of stopped processes is not delivered
+# yet, write the note for --append-system-prompt and print its path; the record is then kept as
+# delivered. A caller's own --append-system-prompt wins: the note is not added, and the shim says where
+# the record is.
+crash_note() {
+    local want="" arg next=0 own=0 note prefix
+    local -a records=()
+    for arg in "$@"; do
+        if ((next)); then
+            want=$arg next=0
+            continue
+        fi
+        case $arg in
+            -r | --resume | --restore | --session-id) next=1 ;;
+            --resume=* | --restore=* | --session-id=*) want=${arg#*=} ;;
+            --append-system-prompt | --append-system-prompt=*) own=1 ;;
+        esac
+    done
+    if [[ $want =~ ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ]]; then
+        prefix=${BASH_REMATCH[1]}
+    elif [[ $want =~ ^[0-9a-f-]{4,}$ ]]; then
+        prefix=$want
+    else
+        return 0
+    fi
+    shopt -s nullglob
+    records=("$crash_dir/$prefix"*.log)
+    shopt -u nullglob
+    records=("${records[@]/*.delivered.log/}")
+    mapfile -t records < <(printf '%s\n' "${records[@]}" | sed '/^$/d')
+    ((${#records[@]} == 1)) || return 0
+    if ((own)); then
+        echo "omp: processes this session left after a crash were stopped; they are listed in ${records[0]} (not given to the session: --append-system-prompt is the caller's)." >&2 || true
+        return 0
+    fi
+    note="${records[0]%.log}.note.md"
+    {
+        echo "# Processes the omp launcher stopped after this session crashed"
+        echo
+        echo "This session's previous omp process ended by a signal. The launcher (shims/omp) then stopped every process it had left in its memory scope, so their memory is free again. Each stopped process is below, with its pid, working directory and command line. Start again the servers and watchers you still need. Test runs and other finished work need nothing."
+        echo
+        cat "${records[0]}"
+    } >"$note"
+    mv -f "${records[0]}" "${records[0]%.log}.$(date +%s).delivered.log"
+    echo "$note"
+}
+if note=$(crash_note "$@") && [[ -n $note ]]; then
+    set -- "--append-system-prompt=$note" "$@"
+fi
+
 # OMP_MEMORY_MAX=<systemd size, e.g. 32G> runs this session in a transient systemd user scope with
 # that hard memory cap and swap off. A session that runs away is then killed inside its own cgroup
 # instead of the kernel picking a victim anywhere on the box: on 2026-10-26 at 05:47Z one omp
@@ -707,6 +766,43 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
         done
         if [[ -n $lines ]]; then echo none; else echo unknown; fi
     }
+    # scope_cleanup SCOPE STATUS: omp ended by a signal (STATUS is 128 plus its number), so stop every
+    # process it left in SCOPE, as systemd does for a unit whose main process ends. Each is recorded first
+    # in crash_dir/<id>.log, keyed by the session id its children carry (omp sets OMP_SESSION_ID for each
+    # tool process); crash_note above hands that record to a resume. SIGTERM, then cgroup.kill for what
+    # is left after 10 s. A scope another session already emptied with cgroup.kill records nothing.
+    scope_cleanup() {
+        local cg="/sys/fs/cgroup$1" status=$2 sid log pid cmd i n=0
+        local -a pids=()
+        [[ -n $1 && -d $cg ]] || return 0
+        mapfile -t pids < <(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true)
+        ((${#pids[@]} > 0)) || return 0
+        sid=$(for pid in "${pids[@]}"; do
+            tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^OMP_SESSION_ID=//p' || true
+        done | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}' || true)
+        [[ $sid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || sid="unknown-${1##*/}"
+        mkdir -p "$crash_dir"
+        log="$crash_dir/$sid.log"
+        {
+            printf '## %s: omp ended by signal %d; its scope %s held these processes\n' \
+                "$(date -u +%FT%TZ)" $((status - 128)) "${1##*/}"
+            for pid in "${pids[@]}"; do
+                cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || continue
+                [[ -n $cmd ]] || continue
+                printf 'pid=%s cwd=%s cmd=%s\n' "$pid" "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" "${cmd:0:400}"
+                n=$((n + 1))
+            done
+        } >>"$log"
+        kill -TERM "${pids[@]}" 2>/dev/null || true
+        for ((i = 0; i < 20; i++)); do
+            [[ -z $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true) ]] && break
+            sleep 0.5
+        done
+        if [[ -n $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true) ]]; then
+            echo 1 >"$cg/cgroup.kill" 2>/dev/null || true
+        fi
+        echo "omp: the session ended by signal $((status - 128)), and its scope ${1##*/} still held $n processes; the shim stopped them. They are listed in $log, and 'omp --resume $sid' gives the list to the session." >&2 || true
+    }
     if scope_probe || { sleep 10 && scope_probe; }; then
         # A non-interactive shell gives a background job /dev/null as stdin unless the job names
         # its own, and interactive omp then refuses to start ("stdin is not a TTY"). So hand the
@@ -744,6 +840,9 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
                     echo "omp: this session was killed by SIGKILL; whether at its $mem_max memory ceiling could not be read (scope ${omp_scope:-unknown})." >&2
                     echo "omp: resume it with 'omp --resume <session-id>'." >&2 ;;
             esac
+        fi
+        if ((omp_status > 128)); then
+            scope_cleanup "$omp_scope" "$omp_status"
         fi
         exit "$omp_status"
     fi
