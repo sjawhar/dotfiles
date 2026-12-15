@@ -258,11 +258,11 @@ install_marketplace_plugin theorem-labs/core-ops core-ops@core-ops
 install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugins-official
 
 # Skills: pools are declared once in skills-sources.json. shims/omp's scope step lists them in
-# skills.customDirectories of each profile's agent/config.scopes.yml, which omp reads at every skill
-# discovery. omp/extensions/dotfiles-skills.ts fed them through resources_discover until 2026-11-28,
-# and omp's rediscovery for an unknown skill:// name drops those directories (dispatch://HOME-380);
-# scripts/omp-link-rules (below, and after every pull) removes its leftover link. The old
-# flat symlink farm (scripts/omp-sync-skills -> ~/.omp/agent/skills) is
+# skills.customDirectories of each profile's agent/config.scopes.<context>.yml, which omp reads at
+# every skill discovery. omp/extensions/dotfiles-skills.ts fed them through resources_discover
+# until 2026-11-28, and omp's rediscovery for an unknown skill:// name drops those directories
+# (dispatch://HOME-380); scripts/omp-link-rules (below, and after every pull) removes its leftover
+# link. The old flat symlink farm (scripts/omp-sync-skills -> ~/.omp/agent/skills) is
 # retired: live sessions snapshotted farm paths, so every re-sync prune broke
 # them mid-flight.
 # Convergence: prune leftover farm symlinks on machines that predate the

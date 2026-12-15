@@ -2722,6 +2722,11 @@ session_env() {
     # ~/.codegraph is its own, so no `codegraph telemetry off` on the host reaches it. The
     # launcher's own value wins.
     e+=(-e "CODEGRAPH_TELEMETRY=${CODEGRAPH_TELEMETRY:-0}")
+    # The box session's omp context (omp/scopes.yml): theorem, as scripts/agent-session exports it
+    # for each omp a host session starts, so a box loads no MCP server or skill scoped to Sami's
+    # personal context. Without it the box reads its machine's ~/.config/omp/context, which it mounts
+    # (agentbox/mounts), and oryx's says `personal`.
+    e+=(-e OMP_CONTEXT=theorem)
     # Machine-local session environment (dispatch://BET-765), the same file scripts/agent-session
     # sources for a host session. A box builds its variables from scratch and never runs
     # agent-session, so without this the file is visible in the box (agentbox/mounts has
