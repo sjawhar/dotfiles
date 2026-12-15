@@ -41,22 +41,22 @@
       "enabled": true
     },
     "dev-infra": {
-      "version": "0.8.0",
+      "version": "0.9.5",
       "enabledFeatures": null,
       "enabled": true
     },
     "tasks": {
-      "version": "0.5.1",
+      "version": "0.8.2",
       "enabledFeatures": null,
       "enabled": true
     },
     "engineering": {
-      "version": "0.15.1",
+      "version": "0.15.7",
       "enabledFeatures": null,
       "enabled": true
     },
     "verification": {
-      "version": "0.25.1",
+      "version": "0.26.0",
       "enabledFeatures": null,
       "enabled": true
     }
