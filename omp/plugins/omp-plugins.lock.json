@@ -41,7 +41,7 @@
       "enabled": true
     },
     "dev-infra": {
-      "version": "0.9.5",
+      "version": "0.10.0",
       "enabledFeatures": null,
       "enabled": true
     },
@@ -51,7 +51,7 @@
       "enabled": true
     },
     "engineering": {
-      "version": "0.15.7",
+      "version": "0.16.0",
       "enabledFeatures": null,
       "enabled": true
     },
