@@ -128,7 +128,7 @@ class OmpMemoryCeiling(unittest.TestCase):
     def test_every_scope_has_a_task_ceiling(self) -> None:
         """With no TasksMax a scope takes systemd's DefaultTasksMax, 629,145 on sami-devbox: on
         2026-11-25 one session's scope filled the box until a reset (dispatch://INFRA-5874). At
-        32768 the scopes of 15 sessions refused forks and omp aborted on a failed thread start
+        32768, 16 of 60 session scopes refused forks and omp aborted on a failed thread start
         (dispatch://INFRA-3530), so the default is 131072."""
         values, _ = self.task_ceilings()
         self.assertEqual(set(values), {"131072"}, "the probe and the launch must both carry it")
