@@ -14,6 +14,7 @@
   gh pr list --head <name>     # read the URL here, not from the create output
   ```
 
+- Where the repository's CI skips a draft and you will still push before the PR is ready, add `--draft` and check each push with the build tool's test of the targets it reaches. Run `gh pr ready <N>` once, when step 4's proof and the review pass: each push to a ready PR starts its CI again.
 - From a jj workspace git's HEAD is detached, so `gh pr create` needs `--head <bookmark>`.
 - In a box or worktree that is not your shell's own, use `gh -R <owner>/<repo>`. Never export `GIT_DIR` or `GIT_WORK_TREE`.
 
