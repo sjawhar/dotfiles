@@ -460,20 +460,24 @@ fi
 # `host: <short hostname>` or both; what it does not name loads everywhere. A session's context is
 # its profile when that is `personal` or `theorem`, else OMP_CONTEXT when that is one of the two,
 # else the word in the machine's own ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context (outside this
-# repo, like omp/profile above). With none of them it is UNKNOWN, which loads no context-scoped
-# entry. A `host:` entry applies in every context.
+# repo, like omp/profile above; installers/omp.sh writes `theorem` there on a dev box that has none).
+# With none of them it is UNKNOWN, which loads no context-scoped entry. A `host:` entry applies in
+# every context.
 # The two places that build an agent session's environment (the root AGENTS.md) set
 # OMP_CONTEXT=theorem, so an agent's session loads no entry scoped to Sami's personal context:
 # session_env in scripts/agentbox, for a box's session, and scripts/agent-session, which this shim
 # execs after it has read the context. On a host the variable is therefore the context of each omp
 # the session starts (an `omp -p` that its tools or a script run), not of the session itself; its
-# task subagents run in its own process, with its servers and skills. An omp started with neither
-# launcher's environment has no OMP_CONTEXT, and its profile or the machine's file decides: a launch
-# from a person's terminal, a host pane that `agent-new --host` opens or that tmux-resurrect
-# restores (tmux gives a new pane its server's environment, not the caller's), an
-# `ssh <host> omp …`. Agents' sessions are among those, so UNKNOWN loads no context-scoped entry
-# rather than every one. On 2026-12-15 one agent session loaded the Retell server and asked the
-# secrets broker for Sami's own RETELL_API_KEY 61 times in an hour.
+# task subagents run in its own process, with its servers and skills. tmux gives a new pane its
+# server's environment, not the caller's, so the host panes that start sessions set it themselves:
+# a pane `agent-new --host` opens exports OMP_CONTEXT=theorem, and a pane tmux-resurrect restores
+# runs `OMP_CONTEXT=<context> omp --resume <id>` with the context the session ran in
+# (scripts/tmux-resurrect-omp). An omp started with none of these has no OMP_CONTEXT, and its
+# profile or the machine's file decides: a launch from a person's terminal, a pane opened with
+# plain tmux, `ssh <host> omp …`, and a restored session whose context could not be read. Agents'
+# sessions can be among those, so UNKNOWN loads no context-scoped entry rather than every one. On
+# 2026-12-15 one agent session loaded the Retell server and asked the secrets broker for Sami's own
+# RETELL_API_KEY 61 times in an hour.
 # The host is the machine's short name, as ENVOY_MACHINE_ID takes it (scripts/agent-session):
 # AGENTBOX_HOST in an agent box, which shares its machine's ~/.omp and so these files, else
 # `hostname -s`, each cut at its first dot.

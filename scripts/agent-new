@@ -28,8 +28,11 @@
 #
 # The pane runs through the user's interactive bash, so shims/omp and scripts/agent-session give
 # the session its usual environment (gh-app routing, shims-first PATH, secrets-broker identity),
-# and a box gets its own from scripts/agentbox. When omp exits, the pane keeps a shell; a box
-# closes with it. Why this exists: a request folded into a running session is done only where it
+# and a box gets its own from scripts/agentbox. The pane exports OMP_CONTEXT=theorem before omp
+# starts: tmux gives a new pane its server's environment, not the caller's, so a host session would
+# otherwise take the machine's omp context file, and oryx's says `personal` (shims/omp, "Where each
+# MCP server and skill loads"). When omp exits, the pane keeps a shell; a box closes with it.
+# Why this exists: a request folded into a running session is done only where it
 # overlaps (dispatch://INFRA-897), and the taking-a-new-request skill offers a fresh agent "with
 # the command that starts it".
 set -euo pipefail
@@ -108,7 +111,7 @@ if ((box)); then
 else
     run=(omp "$msg")
 fi
-pane_cmd="$(printf '%q ' "${run[@]}"); exec bash"
+pane_cmd="export OMP_CONTEXT=theorem; $(printf '%q ' "${run[@]}"); exec bash"
 
 in_tmux=0
 [[ -n "${TMUX_PANE:-}" ]] && in_tmux=1

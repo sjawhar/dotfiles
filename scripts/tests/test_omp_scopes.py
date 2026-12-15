@@ -191,9 +191,8 @@ class OmpScopes(unittest.TestCase):
                     self.assert_scoped(profile, self.omp(*args), word)
 
     def test_an_unknown_context_loads_no_context_entry(self) -> None:
-        """A launch with neither launcher's environment (a person's terminal, an `agent-new --host`
-        pane, a pane tmux-resurrect restores) on a machine without the file: agents' sessions are
-        among them."""
+        """A launch with no OMP_CONTEXT (a person's terminal, a pane opened with plain tmux, an
+        `ssh <host> omp`) on a machine without the file: agents' sessions can be among them."""
         for text in (None, "", "work\n"):
             for profile in (None, "other"):
                 with self.subTest(file=text, profile=profile):

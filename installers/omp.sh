@@ -41,6 +41,21 @@ env DOTFILES_DIR="$DOTFILES_DIR" "${DOTFILES_DIR}/scripts/omp-models-build" "$MO
 # mcp.json is not linked: shims/omp builds each profile's own from omp/mcp.json at every launch,
 # without the servers omp/scopes.yml leaves out there. A machine set up earlier keeps its link
 # until the default profile's next launch replaces it with the built file.
+# A dev box's omp context (omp/scopes.yml) is `theorem`: on a machine with /etc/dev-box (the
+# directory Theorem's dev-box set-up keeps the secrets broker's sign-in secret in) and no
+# ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context, this writes `theorem` there. Without the file, a
+# session there that starts outside the launchers (a person's terminal, `ssh <host> omp`) has an
+# unknown context, which loads no context-scoped MCP server or skill, Slack among them; sami-devbox
+# had none on 2026-12-15. A file that exists stays as it is, whatever it says, and so does a link.
+# dev_box_omp_context MARKER: write the file when MARKER exists.
+dev_box_omp_context() {
+    local file="${XDG_CONFIG_HOME:-$HOME/.config}/omp/context"
+    [ -e "$1" ] || return 0
+    if [ -e "$file" ] || [ -L "$file" ]; then return 0; fi
+    mkdir -p "${file%/*}"
+    printf 'theorem\n' >"$file.new.$$" && mv -f "$file.new.$$" "$file"
+}
+dev_box_omp_context /etc/dev-box
 # SAMI-RULES.md holds Sami's rules, .claude/CLAUDE.md, for every omp session in every directory and
 # its task subagents: omp/config.yml names it in contextFiles.extra, a user-level file omp also gives
 # subagents (it gives them no file named AGENTS.md). omp read the rules through CLAUDE_CONFIG_DIR
