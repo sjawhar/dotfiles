@@ -56,3 +56,9 @@ background = #0a0a0a
 # Enter (CR). tmux doesn't support the Kitty keyboard protocol, so without
 # this, Shift+Enter is indistinguishable from Enter through SSH+tmux.
 keybind = shift+enter=text:\n
+
+# epoll, not io_uring: the kernel counts a thread waiting in io_uring as IO wait,
+# so with io_uring Ghostty's idle io/renderer threads added about 16 points to
+# /proc/pressure/io with the disk idle (dispatch://INFRA-9185, 2026-12-15).
+# Needs a full Ghostty restart to take effect.
+async-backend = epoll
