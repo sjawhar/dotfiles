@@ -72,12 +72,16 @@ class ProfileSurvivesRestore(unittest.TestCase):
         _ = self.fake_omp.write_bytes(Path("/bin/sleep").read_bytes())
         self.fake_omp.chmod(0o755)
 
-    def pane_running_omp(self, session_dir: str) -> int:
-        """A shell (the pane) whose child, named omp, holds a session file open, as omp's writer does."""
+    def pane_running_omp(self, session_dir: str, config_files: str | None = None) -> int:
+        """A shell (the pane) whose child, named omp, holds a session file open, as omp's writer does,
+        with CONFIG_FILES as its PI_CONFIG_FILES (none when None)."""
         session = self.root / session_dir / f"2026-11-25T15-00-00-000Z_{self.SID}.jsonl"
         session.parent.mkdir(parents=True)
         session.touch()
-        shell = Popen(["bash", "-c", f'exec 3<"{session}"; "{self.fake_omp}" 30 & wait'])
+        env = {name: value for name, value in os.environ.items() if name != "PI_CONFIG_FILES"}
+        if config_files is not None:
+            env["PI_CONFIG_FILES"] = config_files
+        shell = Popen(["bash", "-c", f'exec 3<"{session}"; "{self.fake_omp}" 30 & wait'], env=env)
         self.addCleanup(shell.wait)
         self.addCleanup(lambda: Popen(["pkill", "-P", str(shell.pid)]).wait())
         for _ in range(100):
@@ -118,6 +122,33 @@ class ProfileSurvivesRestore(unittest.TestCase):
         self.addCleanup(shell.wait)
         self.addCleanup(shell.kill)
         self.assertEqual(self.restored_command(shell.pid, "bash", "nvim notes.md"), "nvim notes.md")
+
+    def test_a_host_session_comes_back_in_the_context_it_ran_in(self) -> None:
+        """A restored pane runs in the tmux server's environment, not the session's, so without the
+        variable an agent's `theorem` session on oryx, whose file says `personal`, would come back
+        `personal` and load Sami's personal MCP servers. The context is the scope overlay its
+        PI_CONFIG_FILES names (shims/omp); Sami's own `personal` session keeps its own."""
+        for context in ("theorem", "personal"):
+            with self.subTest(context=context):
+                overlays = f"/home/u/.dotfiles/omp/config.yml:/home/u/.omp/agent/config.scopes.{context}.yml"
+                pid = self.pane_running_omp(f"{context}/.omp/agent/sessions/-src", overlays)
+                restored = self.restored_command(pid, "omp", "omp")
+                self.assertEqual(restored, f"OMP_CONTEXT={context} omp --resume {self.SID}")
+                self.assertIn(self.RESTORE_LIST, restored)
+
+    def test_a_session_with_no_readable_context_gets_no_variable(self) -> None:
+        """An omp an older shim started names config.scopes.yml, and one whose context was unknown
+        names config.scopes.unknown.yml: the profile or the machine's file decides, as at its start."""
+        for index, overlays in enumerate((None, "/home/u/.omp/agent/config.scopes.yml",
+                                          "/home/u/.omp/agent/config.scopes.unknown.yml")):
+            with self.subTest(overlays=overlays):
+                pid = self.pane_running_omp(f"{index}/.omp/agent/sessions/-src", overlays)
+                self.assertEqual(self.restored_command(pid, "omp", "omp"), f"omp --resume {self.SID}")
+
+    def test_a_box_line_sets_no_context(self) -> None:
+        """session_env in scripts/agentbox gives a box's session its context."""
+        self.assertEqual(resurrect.resume_command("--dir /src", self.SID, None, "theorem"),
+                         f"agentbox new --drop-gone-dirs --dir /src -- omp --resume {self.SID}")
 
 
 class MovedAway(unittest.TestCase):

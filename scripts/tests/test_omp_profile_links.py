@@ -99,12 +99,14 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
     # `mise env -s bash` puts the pinned release's install dir on PATH.
     tool = home / ".mise" / "installs" / "github-sjawhar-oh-my-pi" / "1.0.0" / "bin"
     tool.mkdir(parents=True)
-    # The stub omp prints its arguments and the profile, overlay and Claude variables it was started with.
+    # The stub omp prints its arguments and the profile, overlay, Claude and context variables it was
+    # started with.
     write_stub(
         tool,
         "omp",
         'echo "AGENT omp $*"\necho "PROFILE ${OMP_PROFILE-unset} ${OMP_IN_DEFAULT_PROFILE-unset}"\n'
-        'echo "PI ${PI_PROFILE-unset}"\necho "CONFIG ${PI_CONFIG_FILES-unset}"\necho "CLAUDE ${CLAUDE_CONFIG_DIR-unset}"',
+        'echo "PI ${PI_PROFILE-unset}"\necho "CONFIG ${PI_CONFIG_FILES-unset}"\n'
+        'echo "CLAUDE ${CLAUDE_CONFIG_DIR-unset}"\necho "CONTEXT ${OMP_CONTEXT-unset}"',
     )
     write_stub(stubs, "mise", f"echo 'export PATH=\"{tool}:$PATH\"'")
     dotfiles = dotfiles_tree(root)

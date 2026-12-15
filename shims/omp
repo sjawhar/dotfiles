@@ -225,14 +225,14 @@ fi
 # Sami, 2026-11-03 14:31Z, dispatch://INFRA-481/ask/2a5a0149: "Just move our agents."). Without that file a named
 # profile keeps config.yml's direct `anthropic/...` roles. A nested launch inherits PI_CONFIG_FILES from its parent,
 # so a launch drops every local overlay the parent added before adding its own, and the parent's scope overlay
-# (config.scopes.yml, below) too.
+# (config.scopes.<context>.yml, below; config.scopes.yml from an older shim's launch) too.
 local_overlay="$DOTFILES_DIR/omp/config.local.yml"
 [[ -n "$profile" ]] && local_overlay="$DOTFILES_DIR/omp/config.$profile.local.yml"
 pi_files=""
 IFS=: read -ra pi_entries <<<"${PI_CONFIG_FILES:-}"
 for entry in "${pi_entries[@]}"; do
     [[ "$entry" == "$DOTFILES_DIR"/omp/config.*local.yml && "$entry" != "$local_overlay" ]] && continue
-    [[ "$entry" == */agent/config.scopes.yml ]] && continue
+    [[ "$entry" == */agent/config.scopes*.yml ]] && continue
     pi_files="${pi_files:+$pi_files:}$entry"
 done
 export PI_CONFIG_FILES="$pi_files"
@@ -307,8 +307,8 @@ mirror_links() { # mirror_links SRC DST [copy-files]
 # agent/, profiles/, run/ and .no-shared-setup, since an old shim moved one there and a link to it
 # would opt the profile out) and of ~/.omp/agent (but models.yml, models.overlay.yml, SQLite's
 # -wal/-shm, which SQLite places beside the link's target, and what the scope step below builds for
-# each profile: mcp.json, config.scopes.yml, their temporary files and .mirror-src) is a link to the
-# default's, re-made on every launch, so an entry a newer omp adds is shared too; dotfiles
+# each profile: mcp.json, config.scopes.<context>.yml, their temporary files and .mirror-src) is a
+# link to the default's, re-made on every launch, so an entry a newer omp adds is shared too; dotfiles
 # included, since omp reads an agent/.env. An entry omp created in the profile first, with no
 # default counterpart, is moved into the default and linked. One that exists on both sides as a
 # real entry stops the launch: it means divergent state, and a human decides which copy is real.
@@ -430,7 +430,7 @@ if [[ -n "$profile" && ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
         share_links "$root" "$root/profiles/$profile" agent profiles run .share.lock .no-shared-setup
         share_links "$root/agent" "$root/profiles/$profile/agent" \
             models.yml models.overlay.yml 'models.yml.new.*' '*-wal' '*-shm' \
-            mcp.json 'mcp.json.*' config.scopes.yml 'config.scopes.yml.*' .mirror-src '.SAMI-RULES.md.new.*'
+            mcp.json 'mcp.json.*' 'config.scopes.*' .mirror-src '.SAMI-RULES.md.new.*'
         # pi-envoy reads a named profile's agent/envoy.json instead of ~/.config/legion/envoy.json.
         # A link to a missing file counts too: `ln` would refuse every later launch.
         envoy_json="$root/profiles/$profile/agent/envoy.json"
@@ -458,13 +458,29 @@ fi
 # Where each MCP server and skill loads. omp/scopes.yml names an MCP server, or a skill by a name or
 # a glob as skills.ignoredSkills takes them, each with `context: personal|theorem`,
 # `host: <short hostname>` or both; what it does not name loads everywhere. A session's context is
-# its profile when that is `personal` or `theorem`, else the word in the machine's own
-# ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context (outside this repo, like omp/profile above). No
-# file, or any other word, is UNKNOWN: every context-scoped entry loads, so a machine or an agent
-# box that never declared a context loses nothing, and a `host:` entry still applies. The host is
-# the machine's short name, as ENVOY_MACHINE_ID takes it (scripts/agent-session): AGENTBOX_HOST in
-# an agent box, which shares its machine's ~/.omp and so these files, else `hostname -s`, each cut
-# at its first dot.
+# its profile when that is `personal` or `theorem`, else OMP_CONTEXT when that is one of the two,
+# else the word in the machine's own ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context (outside this
+# repo, like omp/profile above; installers/omp.sh writes `theorem` there on a dev box that has none).
+# With none of them it is UNKNOWN, which loads no context-scoped entry. A `host:` entry applies in
+# every context.
+# The two places that build an agent session's environment (the root AGENTS.md) set
+# OMP_CONTEXT=theorem, so an agent's session loads no entry scoped to Sami's personal context:
+# session_env in scripts/agentbox, for a box's session, and scripts/agent-session, which this shim
+# execs after it has read the context. On a host the variable is therefore the context of each omp
+# the session starts (an `omp -p` that its tools or a script run), not of the session itself; its
+# task subagents run in its own process, with its servers and skills. tmux gives a new pane its
+# server's environment, not the caller's, so the host panes that start sessions set it themselves:
+# a pane `agent-new --host` opens exports OMP_CONTEXT=theorem, and a pane tmux-resurrect restores
+# runs `OMP_CONTEXT=<context> omp --resume <id>` with the context the session ran in
+# (scripts/tmux-resurrect-omp). An omp started with none of these has no OMP_CONTEXT, and its
+# profile or the machine's file decides: a launch from a person's terminal, a pane opened with
+# plain tmux, `ssh <host> omp …`, and a restored session whose context could not be read. Agents'
+# sessions can be among those, so UNKNOWN loads no context-scoped entry rather than every one. On
+# 2026-12-15 one agent session loaded the Retell server and asked the secrets broker for Sami's own
+# RETELL_API_KEY 61 times in an hour.
+# The host is the machine's short name, as ENVOY_MACHINE_ID takes it (scripts/agent-session):
+# AGENTBOX_HOST in an agent box, which shares its machine's ~/.omp and so these files, else
+# `hostname -s`, each cut at its first dot.
 # For each profile the shim sets up (the default, and a named profile without .no-shared-setup),
 # each launch builds two files in the profile's agent directory. mcp.json is omp/mcp.json without
 # the servers the context and host exclude, and with each of them in its disabledServers, which
@@ -472,9 +488,14 @@ fi
 # `<plugin>:<server>` (the slack plugin's `slack:slack`), which a server of omp/mcp.json shadows
 # only while it loads. mcp.json follows mirror_copy's rule: a profile that wrote its own mcp.json,
 # or changed the built one (omp's /mcp disable writes it), keeps that file, unscoped from then on.
-# config.scopes.yml is a settings overlay whose skills.ignoredSkills is omp/config.yml's
-# list, the local overlay's when it sets one, and every skill the context and host exclude: a
-# later overlay's list replaces an earlier one's, so it must carry all three. Its
+# Launches of one profile can differ in context (on oryx a person's launch is `personal`, and an omp
+# its session starts, or a box's, is `theorem`), and each builds mcp.json for its own, so two such
+# launches at one moment can start one of them with the other's servers.
+# config.scopes.<context>.yml (config.scopes.unknown.yml for UNKNOWN) is a settings overlay, one per
+# context: a running session watches each file its PI_CONFIG_FILES names (scripts/agent-session),
+# and a launch in another context must not change its skills. Its skills.ignoredSkills is
+# omp/config.yml's list, the local overlay's when it sets one, and every skill the context and host
+# exclude: a later overlay's list replaces an earlier one's, so it must carry all three. Its
 # skills.customDirectories holds, in this order, the directories the local overlay, omp/config.yml
 # and the profile's own agent/config.yml list (oryx's names ~/src/dojo/skills), then the skill pools
 # skills-sources.json names: <root>/skills under this checkout, or the pool's ompSkillsDir. A pool
@@ -498,14 +519,15 @@ fi
 # rules arrive, so the launch keeps it and says so. A marked profile's owner manages its setup, and
 # it keeps the variable.
 # scope_excluded SECTION: a yq expression for the keys of omp/scopes.yml's SECTION (mcp or skills)
-# that SCOPE_CONTEXT and SCOPE_HOST exclude; an empty SCOPE_CONTEXT is UNKNOWN.
+# that SCOPE_CONTEXT and SCOPE_HOST exclude; an empty SCOPE_CONTEXT is UNKNOWN, which excludes every
+# context-scoped key.
 scope_excluded() {
-    printf '(.%s // {}) | to_entries | map(select(((.value.context // "") != "" and strenv(SCOPE_CONTEXT) != "" and .value.context != strenv(SCOPE_CONTEXT)) or ((.value.host // "") != "" and .value.host != strenv(SCOPE_HOST)))) | map(.key)' "$1"
+    printf '(.%s // {}) | to_entries | map(select(((.value.context // "") != "" and .value.context != strenv(SCOPE_CONTEXT)) or ((.value.host // "") != "" and .value.host != strenv(SCOPE_HOST)))) | map(.key)' "$1"
 }
-scope_build() { # scope_build AGENT_DIR CONTEXT HOST
+scope_build() { # scope_build AGENT_DIR CONTEXT HOST OVERLAY
     local dir="$1" lists='(load(strenv(SCOPE_CONFIG)).skills.ignoredSkills // [])'
     local dirs='(load(strenv(SCOPE_CONFIG)).skills.customDirectories // [])'
-    local built="$1/mcp.json.built.$$" settings="$1/config.scopes.yml"
+    local built="$1/mcp.json.built.$$" settings="$4"
     local -x SCOPE_MANIFEST="$DOTFILES_DIR/omp/scopes.yml" SCOPE_CONTEXT="$2" SCOPE_HOST="$3" \
         SCOPE_CONFIG="$overlay" SCOPE_LOCAL="$local_overlay" SCOPE_PROFILE="$1/config.yml" \
         SCOPE_POOLS="$DOTFILES_DIR/skills-sources.json" SCOPE_DOTFILES="$DOTFILES_DIR" SCOPE_SKIPPED=""
@@ -553,17 +575,21 @@ if [[ -z "$profile" || ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
     case "$profile" in
         personal | theorem) context="$profile" ;;
         *)
+            context="${OMP_CONTEXT:-}"
             context_file="${XDG_CONFIG_HOME:-$HOME/.config}/omp/context"
-            [[ ! -r "$context_file" ]] || context=$(tr -d '[:space:]' <"$context_file")
+            if [[ "$context" != personal && "$context" != theorem && -r "$context_file" ]]; then
+                context=$(tr -d '[:space:]' <"$context_file")
+            fi
             [[ "$context" == personal || "$context" == theorem ]] || context=""
             ;;
     esac
+    scope_overlay="$agent_dir/config.scopes.${context:-unknown}.yml"
     host="${AGENTBOX_HOST:-$(hostname -s)}"
     mkdir -p "$agent_dir"
     scope_failed=""
     if ! command -v yq >/dev/null 2>&1; then
         scope_failed="yq is not on PATH"
-    elif ! scope_build "$agent_dir" "$context" "${host%%.*}"; then
+    elif ! scope_build "$agent_dir" "$context" "${host%%.*}" "$scope_overlay"; then
         scope_failed="yq could not read omp/scopes.yml, omp/mcp.json or a config overlay (above)"
     fi
     if [[ -n "$scope_failed" ]]; then
@@ -578,7 +604,7 @@ if [[ -z "$profile" || ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
         for entry in "${pi_entries[@]}"; do
             pi_files="${pi_files:+$pi_files:}$entry"
             if [[ "$entry" == "$anchor" ]]; then
-                pi_files+=":$agent_dir/config.scopes.yml"
+                pi_files+=":$scope_overlay"
                 anchor=""
             fi
         done

@@ -8,14 +8,16 @@
 # the team's: a search there would send a contact's name over company infrastructure, and a write
 # would commit a personal fact into the company tree under his login. The personal one is chosen
 # when the session runs in the `personal` omp profile; when the caller names it with
-# CTX_PERSONAL_ROOT (the personal deployment's scripts do); and when the session's context is
-# `personal`, as omp/scopes.yml reads it (no profile, or one other than `personal` and `theorem`,
-# on a machine whose ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context holds `personal`) on a machine
-# that has the personal deployment's server-url. oryx's default profile is chosen that way, and so is
-# the laptop's, whose server-url and ctx-version installers/forward.sh writes (oryx's server, through
-# the tunnel's port 47820). A machine whose context is `personal` but that has no server-url gets the
-# team server. Naming the personal server in a skill or a habit is not enough, because the shared
-# `ctx-memory` skill tells every session to run plain `ctx`. Every other call gets the team server.
+# CTX_PERSONAL_ROOT (the personal deployment's scripts do); and when the machine's context is
+# `personal` (no profile, or one other than `personal` and `theorem`, on a machine whose
+# ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context holds `personal`) on a machine that has the personal
+# deployment's server-url. oryx's default profile is chosen that way, and so is the laptop's, whose
+# server-url and ctx-version installers/forward.sh writes (oryx's server, through the tunnel's port
+# 47820). OMP_CONTEXT, which omp/scopes.yml also reads, does not count here: scripts/agent-session
+# exports it as `theorem` into the environment of every session, Sami's own on oryx included. A
+# machine whose context is `personal` but that has no server-url gets the team server. Naming the
+# personal server in a skill or a habit is not enough, because the shared `ctx-memory` skill tells
+# every session to run plain `ctx`. Every other call gets the team server.
 #
 # The personal deployment describes itself in its root directory (CTX_PERSONAL_ROOT, else
 # $XDG_DATA_HOME/ctx-personal): `server-url` names its server, `ctx-version` the release it runs,

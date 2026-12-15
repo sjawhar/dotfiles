@@ -2,11 +2,14 @@
 """shims/omp loads an MCP server or a skill only where omp/scopes.yml says it is used, and starts omp
 without CLAUDE_CONFIG_DIR for every profile it sets up.
 
-A session's context is its profile when that is `personal` or `theorem`, else the word in the
-machine's $XDG_CONFIG_HOME/omp/context. No file, or a word that is neither, is UNKNOWN, which loads
-every context-scoped entry. A `host:` entry loads only on that short hostname, in every context. The
-shim builds the profile's mcp.json from omp/mcp.json without the servers excluded here, and names a
-settings overlay right after the dotfiles overlays whose skills.ignoredSkills is omp/config.yml's
+A session's context is its profile when that is `personal` or `theorem`, else OMP_CONTEXT when it is
+one of the two, else the word in the machine's $XDG_CONFIG_HOME/omp/context. None of them, or a word
+that is neither, is UNKNOWN, which loads no context-scoped entry. scripts/agent-session exports
+OMP_CONTEXT=theorem into a session's environment after the shim has read the session's own context,
+so each omp the session starts is `theorem`; session_env in scripts/agentbox sets it for a box's
+session. A `host:` entry loads only on that short hostname, in every context. The shim builds the
+profile's mcp.json from omp/mcp.json without the servers excluded here, and names a settings overlay
+of the context's own right after the dotfiles overlays whose skills.ignoredSkills is omp/config.yml's
 list, the machine's local overlay's, and every skill excluded here, and whose
 skills.customDirectories is every directory those overlays and the profile's own config.yml list,
 then each skill pool of skills-sources.json."""
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import time
@@ -26,6 +30,7 @@ from scripts.tests import test_omp_profile_links as links
 
 DOTFILES = links.DOTFILES
 REAL_YQ = links.REAL_YQ
+AGENTBOX = DOTFILES / "scripts" / "agentbox"
 # The short hostname, as the shim reads it (`hostname -s`), and one that is not this machine's.
 HOST = os.uname().nodename.split(".")[0]
 ELSEWHERE = f"not-{HOST}"
@@ -61,7 +66,8 @@ UNKNOWN = "UNKNOWN"
 LOADS: dict[str, tuple[set[str], list[str], list[str]]] = {
     "personal": ({"everywhere", "here", "home"}, ["elsewhere", "work", "plugin:work"], ["elsewhere-skill", "work-*"]),
     "theorem": ({"everywhere", "here", "work"}, ["elsewhere", "home"], ["elsewhere-skill", "home-skill"]),
-    UNKNOWN: ({"everywhere", "here", "work", "home"}, ["elsewhere"], ["elsewhere-skill"]),
+    UNKNOWN: ({"everywhere", "here"}, ["elsewhere", "work", "home", "plugin:work"],
+              ["elsewhere-skill", "work-*", "home-skill"]),
 }
 # The test's skills-sources.json: a pool under the dotfiles root, one elsewhere, one turned off.
 POOL_SOURCES = {"sources": [{"root": "plugins/a"}, {"root": "../elsewhere", "ompSkillsDir": "~/elsewhere/skills"},
@@ -130,11 +136,14 @@ class OmpScopes(unittest.TestCase):
     def generated(self, profile: str | None, fields: dict[str, str], local: Path | None = None,
                   caller: tuple[str, ...] = ()) -> Path:
         """omp's overlay list is omp/config.yml, LOCAL when given, one overlay the shim built in the
-        profile's agent directory, then CALLER's entries; that overlay."""
+        profile's agent directory, omp/config.transcript.yml, then CALLER's entries; that overlay.
+        The shim names the transcript overlay right after omp/config.yml (71127fae), and the local
+        and scope overlays go in between."""
         entries = fields["CONFIG"].split(":")
         head = [str(self.dot / "config.yml"), *([str(local)] if local else [])]
         self.assertEqual(entries[:len(head)], head, fields["CONFIG"])
-        self.assertEqual(entries[len(head) + 1:], list(caller), fields["CONFIG"])
+        self.assertEqual(entries[len(head) + 1:], [str(self.dot / "config.transcript.yml"), *caller],
+                         fields["CONFIG"])
         overlay = Path(entries[len(head)])
         self.assertEqual(overlay.parent, self.agent(profile), fields["CONFIG"])
         return overlay
@@ -181,13 +190,75 @@ class OmpScopes(unittest.TestCase):
                     args = ("--profile", profile) if profile else ()
                     self.assert_scoped(profile, self.omp(*args), word)
 
-    def test_an_unknown_context_loads_every_context_entry(self) -> None:
+    def test_an_unknown_context_loads_no_context_entry(self) -> None:
+        """A launch with no OMP_CONTEXT (a person's terminal, a pane opened with plain tmux, an
+        `ssh <host> omp`) on a machine without the file: agents' sessions can be among them."""
         for text in (None, "", "work\n"):
             for profile in (None, "other"):
                 with self.subTest(file=text, profile=profile):
                     self.context_file(text)
                     args = ("--profile", profile) if profile else ()
                     self.assert_scoped(profile, self.omp(*args), UNKNOWN)
+
+    def test_omp_context_comes_after_the_profile_and_before_the_machine_file(self) -> None:
+        """A word that is neither `personal` nor `theorem` leaves the context to the file."""
+        for profile, variable, machine, context in (
+            (None, "theorem", "personal\n", "theorem"),
+            ("other", "theorem", "personal\n", "theorem"),
+            (None, "personal", None, "personal"),
+            ("personal", "theorem", None, "personal"),
+            ("theorem", "personal", "personal\n", "theorem"),
+            (None, "work", "personal\n", "personal"),
+            (None, "", None, UNKNOWN),
+        ):
+            with self.subTest(profile=profile, variable=variable, machine=machine):
+                self.context_file(machine)
+                args = ("--profile", profile) if profile else ()
+                self.assert_scoped(profile, self.omp(*args, OMP_CONTEXT=variable), context)
+
+    def test_each_omp_a_session_starts_is_theorem(self) -> None:
+        """scripts/agent-session exports OMP_CONTEXT=theorem, in place of a caller's value, after the
+        shim has read the session's own context: a session the machine's file makes `personal` keeps
+        its entries, and an omp started from its environment (an `omp -p` its tools run) loads no
+        `personal` entry. Each context has an overlay of its own, so that launch leaves the session's
+        overlay, which the running session watches, as it was."""
+        self.context_file("personal\n")
+        self.assertEqual(self.omp(OMP_CONTEXT="personal")["CONTEXT"], "theorem")
+        parent = self.omp()
+        self.assert_scoped(None, parent, "personal")
+        self.assertEqual(parent["CONTEXT"], "theorem")
+        overlay = self.generated(None, parent)
+        before = overlay.read_bytes()
+        child = self.omp(OMP_CONTEXT=parent["CONTEXT"], PI_CONFIG_FILES=parent["CONFIG"])
+        self.assert_scoped(None, child, "theorem")
+        self.assertNotEqual(self.generated(None, child), overlay)
+        self.assertEqual(overlay.read_bytes(), before)
+
+    def box_session_env(self) -> dict[str, str]:
+        """The variables session_env in scripts/agentbox gives a box, from its `-e NAME=VALUE` lines."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        env = {**os.environ, "AGENTBOX_IDENTITY_FILE": str(root / "not-a-box"), "AGENTBOX_BOX": "",
+               "AGENTBOX_HOST": HOST, "AGENTBOX_BOXES": str(root / "boxes"), "AGENTBOX_DISKS": str(root / "disks"),
+               "AGENTBOX_CACHE_ROOT": str(root / "box-cache"), "XDG_CONFIG_HOME": str(root / "config"),
+               "DOTFILES_DIR": str(DOTFILES)}
+        body = ("NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; "
+                "session_env agentbox-scopestest")
+        result = subprocess.run(["bash", "-c", f"source {shlex.quote(str(AGENTBOX))}\n{body}"], env=env, text=True,
+                                capture_output=True, timeout=60, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        return dict(lines[i + 1].split("=", 1) for i, line in enumerate(lines[:-1]) if line == "-e")
+
+    def test_a_box_session_is_theorem(self) -> None:
+        """session_env in scripts/agentbox gives a box OMP_CONTEXT=theorem. A box mounts its machine's
+        ~/.config/omp, so without it oryx's file would make each box session there `personal`."""
+        box = self.box_session_env()
+        self.assertEqual(box.get("OMP_CONTEXT"), "theorem")
+        self.context_file("personal\n")
+        self.assert_scoped(None, self.omp(OMP_CONTEXT=box["OMP_CONTEXT"], AGENTBOX_HOST=box["AGENTBOX_HOST"]),
+                           "theorem")
 
     def test_a_host_entry_loads_only_on_its_host_in_every_context(self) -> None:
         for profile, text in (("personal", None), ("theorem", None), (None, None), (None, "personal")):
@@ -296,7 +367,8 @@ class OmpScopes(unittest.TestCase):
         (self.scratch.omp / "profiles" / "m").mkdir(parents=True)
         (self.scratch.omp / "profiles" / "m" / ".no-shared-setup").touch()
         marked = self.omp("--profile", "m", PI_CONFIG_FILES=parent["CONFIG"])
-        self.assertEqual(marked["CONFIG"].split(":"), [str(self.dot / "config.yml"), str(self.caller)])
+        self.assertEqual(marked["CONFIG"].split(":"), [str(self.dot / "config.yml"),
+                                                       str(self.dot / "config.transcript.yml"), str(self.caller)])
 
     def test_claude_config_dir_is_dropped_for_every_profile_the_shim_sets_up(self) -> None:
         """With CLAUDE_CONFIG_DIR set, omp reads Claude Code's plugin registry and loads its stale
@@ -376,7 +448,8 @@ class OmpScopes(unittest.TestCase):
                 result = self.scratch.run(*(("--profile", profile) if profile else ()))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("yq", result.stderr)
-                self.assertEqual(fields_of(result.stdout)["CONFIG"], str(self.dot / "config.yml"))
+                self.assertEqual(fields_of(result.stdout)["CONFIG"].split(":"),
+                                 [str(self.dot / "config.yml"), str(self.dot / "config.transcript.yml")])
                 self.assertEqual((self.agent(profile) / "mcp.json").read_bytes(), (self.dot / "mcp.json").read_bytes())
 
     def test_concurrent_launches_never_meet_a_partial_file(self) -> None:
@@ -457,6 +530,29 @@ class CommittedScopes(unittest.TestCase):
         assert isinstance(servers, dict)
         self.assertIn("chathub", servers["mcpServers"])
         self.assertFalse(os.path.lexists(DOTFILES / ".omp" / "mcp.json"))
+
+    def test_a_theorem_session_loads_no_personal_server(self) -> None:
+        """With the committed omp/mcp.json and omp/scopes.yml, a launch whose OMP_CONTEXT is theorem
+        (an omp a session starts, or a box's session) keeps no `context: personal` server and denies
+        each one, Retell's among them, also on a machine whose file says `personal`."""
+        manifest = yaml_json(DOTFILES / "omp" / "scopes.yml")
+        assert isinstance(manifest, dict)
+        personal = [name for name, entry in manifest["mcp"].items() if entry.get("context") == "personal"]
+        self.assertTrue(personal)
+        with tempfile.TemporaryDirectory() as temp:
+            scratch = links.default_layout(Path(temp))
+            for name in ("mcp.json", "scopes.yml"):
+                (scratch.dotfiles / "omp" / name).write_bytes((DOTFILES / "omp" / name).read_bytes())
+            (scratch.home / ".config" / "omp").mkdir(parents=True)
+            (scratch.home / ".config" / "omp" / "context").write_text("personal\n", encoding="utf-8")
+            result = scratch.run(OMP_CONTEXT="theorem")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            built = links.read_json(scratch.omp / "agent" / "mcp.json")
+        assert isinstance(built, dict)
+        for name in personal:
+            with self.subTest(server=name):
+                self.assertNotIn(name, built["mcpServers"])
+                self.assertIn(name, built["disabledServers"])
 
 
 if __name__ == "__main__":
