@@ -1,0 +1,13 @@
+# Full transcript on screen, for sessions that run omp 18.18.6-sami.20261215-204018 or newer. That release
+# builds the history before a compaction on demand: the normal screen prints it once in batches and frees each
+# batch, and the fullscreen viewport builds it when scrolled to. Before it, false kept every message's display
+# object in memory: about 3.6 GiB of a 7.3 GiB session on 2026-12-14
+# (dispatch://INFRA-3530/ask/9cfed36c-0733-4ebc-849f-d7d6fa952d07).
+#
+# This lives in its own file, which shims/omp adds to each new launch, and not in omp/config.yml: every running
+# session watches config.yml and rebuilds its transcript when this key changes there, so a session still on an
+# older release would rebuild its whole history with the old code (for the owner proxy, minutes of scrollback and
+# about 3.6 GiB). Once no running session predates that release, this key moves into config.yml and this file
+# and the shim's lines for it go.
+display:
+  collapseCompacted: false
