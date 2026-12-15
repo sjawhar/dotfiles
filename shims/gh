@@ -269,10 +269,11 @@ if agent_context; then
         } >&2
         exit 1
     fi
-    # Public repository text: refuse an internal reference before gh posts it, where the shared leak check is
-    # installed. It is found as scripts/public-text-gate finds it: $PUBLIC_LEAK_CHECK, then public-leak-check.sh on
-    # PATH, then the machine pointer. Where none of them names an executable file, nothing below runs, and the call
-    # reaches gh unchanged: no descriptor or stdin is buffered, so no size limit applies.
+    # Refuse a credential in any gh call, and the customer's name or private code in a write to a repository that is
+    # not private or internal, before gh sends it, where the shared leak check is installed. It is found as
+    # scripts/public-text-gate finds it: $PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the machine
+    # pointer. Where none of them names an executable file, nothing below runs, and the call reaches gh unchanged: no
+    # descriptor or stdin is buffered, so no size limit applies.
     # A call that reads text from stdin (`--input -`, `--body-file -`, `-F name=@-`, …) makes the check exit 4: it
     # cannot read those bytes without taking them from gh. The shim then buffers stdin (gh_shim_buffer_stdin) and runs
     # the check again on the buffer; which forms read stdin is the check's decision (gh-guard), not a list kept here.

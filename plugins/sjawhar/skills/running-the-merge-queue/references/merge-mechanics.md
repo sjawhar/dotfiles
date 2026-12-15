@@ -8,7 +8,7 @@ Read before you post evidence or merge. Write as the current approved identity, 
 - CI: the required aggregate and required lanes are green at the head. Identify superseded cancelled runs by run ID. "Expected red" and in-progress are not green.
 - Check mergeability, declared holds and the intended base separately; one green result says nothing about the others.
 - Scope: compare the packet's files and count with the paginated PR files API, and its commits with the PR commits API, not local `HEAD`. Return an unexplained scope increase or decrease to the owner. The remote branch tip must match the PR's head association; until the intended head is clear, do not merge.
-- The PR names its Dispatch issue in its title, body, branch or a commit message, also when it merges under a one-time exemption granted for an outage ("Credentials and borrowed terminals" below). In a public repository use the bare key, never an internal link. Fix a missing key in the body, without a push.
+- The PR names its Dispatch issue in its title, body, branch or a commit message, also when it merges under a one-time exemption granted for an outage ("Credentials and borrowed terminals" below). Fix a missing key in the body, without a push.
 - The gate-and-merge path re-reads checks and unresolved findings and refuses on failure. Never run a census and a merge unconditionally and read the output after: a check that prints DIFFERS and exits 0 is not a gate. Chain dependent commands with `&&`, never with a semicolon or a newline.
 - Use the repository's protected merge tool if it has one. The ordinary CLI form, as the final operation:
 
