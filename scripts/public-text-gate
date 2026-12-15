@@ -1,11 +1,13 @@
 #!/bin/bash
-# public-text-gate <gh argv…>: refuse gh text that would publish an internal reference.
+# public-text-gate <gh argv…>: refuse a gh call that carries a credential, or that would publish
+# the customer's name or private code.
 #
 # shims/gh calls this in an agent session, before it hands the call on. The decision is not here:
-# this finds the shared leak check and gives it the whole command line in its `gh-guard` mode,
-# which acts only on a call that posts or changes text, and only when the target repository is
-# public. One implementation of the patterns serves the pre-push hook of every public fork and
-# this gate.
+# this finds the shared leak check and gives it the whole command line in its `gh-guard` mode.
+# That mode refuses a credential in every gh call, reads and private repositories included, and
+# the customer's name or private code in a call that posts or changes text unless every target is
+# private or internal. One implementation of the patterns serves the pre-push hook of every public
+# fork and this gate.
 #
 # Finding the check, in order: $PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the
 # path written in ~/.config/public-leak-check/path. That file is per machine and is never
