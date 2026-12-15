@@ -287,7 +287,23 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # from 66a67035 to 60c09c1f (`git diff --name-only` lists no file; its control, b40fd3c3 to
 # 34021711, lists 11), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Rollback: 18.18.6-sami.20261214-001727.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261215-002434"
+# v18.18.6-sami.20261215-204018 (commit afe40511, sami-build run 49641859292 on release-candidate,
+# published by run 49644992573) adds four fork members on 20261215-002434:
+# - dispatch://INFRA-9170 (no-cyber-policy-hold, 66511bc3): the cyber_policy tree-wide hold is gone.
+#   An OpenAI cyber_policy refusal skips only its own operation's remaining OpenAI and unknown-family
+#   candidates; the next request, in this session or any other, goes to the model it asks for.
+# - INFRA-9143/catalog-refetch-2h-backport (4af7bca0, backport of can1357/oh-my-pi#21441):
+#   models.yml `discovery:` and extension provider catalogs refetch after 2 hours instead of 24.
+# - INFRA-3530/on-demand-transcript (94ea1906): with display.collapseCompacted false, the terminal
+#   UI writes older transcript history to scrollback in pages and releases each page's components.
+# - INFRA-4192/dispatch-request-id (51e43254): a workflow dispatch's request_id titles its run (CI).
+# Linux x64 SHA-256: 97dff383d2077d6435cf0907c4c75deaeff750cb209dbc7f801d37c5f67d21d3 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi/src changes from
+# 60c09c1f to afe40511 only in two doc comments (guard-model.ts, remote-dispatch.ts), and no
+# schema line, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Rollback: 18.18.6-sami.20261215-002434.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261215-204018"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
