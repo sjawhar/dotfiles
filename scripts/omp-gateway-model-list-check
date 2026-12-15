@@ -21,11 +21,14 @@ carries that prefix is compared without it, because omp sends the bare catalog i
 A part that enumerated nothing prints UNKNOWN and never a pass: no served row, no
 listed row, a gateway answer that is not 200, or an omp run that fails.
 
-For `--no-discovery`, first start omp with the real endpoint, then restart in the
-same private HOME with that URL and key unchanged and network access blocked by a
-dead local proxy. The served side is still read from the real gateway. The restart
-must list exactly what the online start listed, else it lost or changed the cached
-roster and the run fails even when the restart list happens to equal the served set.
+For `--no-discovery`, first start omp with the real endpoint, then age the warm
+roster cache past omp's 30-minute TTL and restart in the same private HOME with that
+URL and key unchanged and network access blocked by a dead local proxy. Aging forces
+omp to attempt a refresh the proxy blocks, so the restart falls back to the cached
+list rather than serving a still-fresh cache without any gateway request. The served
+side is still read from the real gateway. The restart must list exactly what the
+online start listed, else it lost or changed the cached roster and the run fails even
+when the restart list happens to equal the served set.
 
 Usage:
   omp-gateway-model-list-check --provider openai [--no-discovery]
@@ -39,6 +42,7 @@ Exit: 0 both directions empty, 1 a difference, 2 UNKNOWN, 3 usage.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -47,6 +51,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -58,6 +63,11 @@ DEFAULT_MODELS = f"{HOME}/.omp/agent/models.yml"
 DEFAULT_OMP = f"{HOME}/.dotfiles/shims/omp"
 # Closed local proxy: the original endpoint and its cache namespace remain unchanged.
 DEAD_PROXY = "http://127.0.0.1:9"
+# omp keeps a redirected-endpoint roster fresh for 30 minutes (ENDPOINT_ROSTER_CACHE_TTL_MS);
+# aging the warm cache past that makes the restart attempt a refresh the dead proxy blocks,
+# so the run exercises R2's failed-fetch fallback, not omp's fresh-cache fast path.
+CACHE_TTL_MS = 30 * 60 * 1000
+STALE_AGE_MS = CACHE_TTL_MS + 60 * 1000
 # The gateway's backing-model prefix for each omp provider id.
 VENDOR_PREFIXES = {
     "openai": ("openai",),
@@ -210,6 +220,10 @@ def listed_ids(
     omp: str, models_file: str, provider: str, extra_env: dict[str, str], no_discovery: bool
 ) -> tuple[set[str], str, set[str] | None]:
     """List in a private HOME, optionally restarting it with discovery unreachable."""
+    protected = {"HOME", "PI_CODING_AGENT_DIR", "TMPDIR", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"}
+    overridden = sorted(protected.intersection(extra_env))
+    if overridden:
+        raise Unknown(f"--env cannot override private paths: {', '.join(overridden)}")
     home = tempfile.mkdtemp(prefix="omp-list-check.")
     agent = os.path.join(home, ".omp", "agent")
     os.makedirs(agent, exist_ok=True)
@@ -253,16 +267,36 @@ def listed_ids(
     if not no_discovery:
         return warm, home, None
     cache_path = os.path.join(env["PI_CODING_AGENT_DIR"], "models.db")
+    namespace = f"{provider}:%endpoint-v2:%"
+    stale_ms = int(time.time() * 1000) - STALE_AGE_MS
     try:
-        with sqlite3.connect(f"file:{cache_path}?mode=ro", uri=True) as db:
+        with contextlib.closing(sqlite3.connect(cache_path)) as db:
             cached = db.execute(
                 "SELECT models FROM model_cache WHERE provider_id LIKE ? AND authoritative = 1",
-                (f"{provider}:%endpoint-v2:%",),
+                (namespace,),
             ).fetchall()
-        if not any(
-            isinstance(roster := json.loads(row[0]), list) and roster for row in cached
-        ):
-            raise Unknown(f"no authoritative endpoint roster cache for {provider} in {cache_path}")
+            if not any(
+                isinstance(roster := json.loads(row[0]), list) and roster for row in cached
+            ):
+                raise Unknown(f"no authoritative endpoint roster cache for {provider} in {cache_path}")
+            # Age the warm roster past omp's TTL so the restart attempts a refresh the dead proxy
+            # blocks and then falls back to this cached list, exercising R2's failed-fetch clause
+            # instead of omp's fresh-cache fast path (which makes no gateway request at all).
+            aged = db.execute(
+                "UPDATE model_cache SET updated_at = ? WHERE provider_id LIKE ? AND authoritative = 1",
+                (stale_ms, namespace),
+            ).rowcount
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_cache_refresh'"
+            ).fetchone():
+                db.execute(
+                    "UPDATE model_cache_refresh SET payload_updated_at = ?, updated_at = ? "
+                    "WHERE provider_id LIKE ?",
+                    (stale_ms, stale_ms, namespace),
+                )
+            db.commit()
+        if aged < 1:
+            raise Unknown(f"could not age the endpoint roster cache for {provider} in {cache_path}")
     except (sqlite3.Error, OSError, json.JSONDecodeError) as error:
         raise Unknown(f"cannot read authoritative endpoint roster cache for {provider}: {error}") from error
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:

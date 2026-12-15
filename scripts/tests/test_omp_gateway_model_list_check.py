@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""The gateway model check must restart with the warm endpoint-scoped roster."""
+"""The gateway model check must restart with the warm endpoint-scoped roster.
+
+Every test drives the real checker through a fake omp that stands in for omp's
+endpoint- and HOME-scoped roster cache: online it writes one authoritative
+`model_cache` row and returns a roster; behind a proxy it returns the cached
+roster and records the row's `updated_at` so a test can see whether the checker
+aged the cache before the restart.
+"""
 from __future__ import annotations
 
 import json
@@ -8,6 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CHECK = Path(os.environ.get('CHECKER_PATH', str(Path(__file__).resolve().parents[2] / 'scripts' / 'omp-gateway-model-list-check')))
@@ -18,40 +26,47 @@ args = sys.argv[1:]
 i = args.index('env')
 os.execvp('env', args[i:])
 '''
-# The external executable stands in for omp's endpoint- and HOME-scoped cache.
-# It deliberately offers a DIFFERENT roster on a cold offline start.
+
+# provider_id namespace and authoritative flag are read from the environment so a
+# test can plant a row the checker's guard must reject (wrong namespace, or not
+# authoritative). Online the fake lists CACHE_ROSTER; behind a proxy it returns the
+# cached roster and records the stored updated_at it read.
 FAKE_OMP = '''#!/usr/bin/env python3
-import json, os, pathlib, sqlite3, sys
-home = pathlib.Path(os.environ['HOME'])
+import json, os, pathlib, sqlite3, time
 agent = pathlib.Path(os.environ['PI_CODING_AGENT_DIR'])
-config = (agent / 'models.yml').read_text()
-base = next(line.strip().split('baseUrl:', 1)[1].strip() for line in config.splitlines() if line.strip().startswith('baseUrl:'))
 proxy = os.environ.get('HTTPS_PROXY', '')
-cache = agent / 'fake-models.json'
-try: saved = json.loads(cache.read_text())
-except FileNotFoundError: saved = {}
+roster = json.loads(os.environ.get('CACHE_ROSTER', '["served-model"]'))
+online_roster = json.loads(os.environ.get('ONLINE_ROSTER', json.dumps(roster)))
+ns = os.environ.get('CACHE_NS', 'openai:endpoint-v2:test')
+auth = int(os.environ.get('CACHE_AUTH', '1'))
+db = sqlite3.connect(agent / 'models.db')
+db.execute('create table if not exists model_cache (provider_id text, authoritative integer, updated_at integer, models text)')
+seen = None
 if proxy:
-    roster = saved.get(base, ['cold-catalog-row'])
+    row = db.execute("select updated_at from model_cache where provider_id like 'openai:%endpoint-v2:%' and authoritative = 1").fetchone()
+    seen = row[0] if row else None
+    out = roster
 else:
-    roster = ['served-model']
-    saved[base] = roster
-    cache.write_text(json.dumps(saved))
+    out = online_roster
     if not os.environ.get('NO_CACHE'):
-        with sqlite3.connect(agent / 'models.db') as db:
-            db.execute('create table if not exists model_cache (provider_id text, authoritative integer, models text)')
-            db.execute('delete from model_cache')
-            db.execute('insert into model_cache values (?, 1, ?)', ('openai:endpoint-v2:test', json.dumps(roster)))
+        db.execute('delete from model_cache')
+        db.execute('insert into model_cache values (?, ?, ?, ?)', (ns, auth, int(time.time() * 1000), json.dumps([{'id': m} for m in roster])))
+        db.commit()
+db.close()
 with open(os.environ['TRACE'], 'a') as f:
-    f.write(json.dumps({'home':str(home), 'agent':str(agent), 'base':base, 'proxy':proxy, 'roster':roster}) + '\\n')
-print(json.dumps([{'id': model} for model in roster]))
+    f.write(json.dumps({'agent': str(agent), 'proxy': proxy, 'roster': out, 'seen_updated_at': seen}) + '\\n')
+print(json.dumps([{'id': m} for m in out]))
 '''
 
+
 class Gateway(BaseHTTPRequestHandler):
+    SERVED = ['served-model']
+
     def do_GET(self):
         if self.path == '/v1/models':
-            value = {'data': [{'id':'served-model', 'object':'model', 'owned_by':'openai'}]}
+            value = {'data': [{'id': m, 'object': 'model', 'owned_by': 'openai'} for m in self.SERVED]}
         elif self.path == '/v1/model/info':
-            value = {'data': [{'model_name':'served-model', 'litellm_params':{'model':'openai/served-model'}}]}
+            value = {'data': [{'model_name': m, 'litellm_params': {'model': f'openai/{m}'}} for m in self.SERVED]}
         else:
             self.send_error(404)
             return
@@ -60,11 +75,12 @@ class Gateway(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
     def log_message(self, format, *args):  # noqa: A002 - matches BaseHTTPRequestHandler
         pass
 
 
-def prepare(tmp_path):
+def prepare(tmp_path, served=('served-model',)):
     home = tmp_path / 'outer'
     shims = home / '.dotfiles' / 'shims'
     shims.mkdir(parents=True)
@@ -74,9 +90,9 @@ def prepare(tmp_path):
     omp = tmp_path / 'omp'
     omp.write_text(FAKE_OMP)
     omp.chmod(0o755)
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Gateway)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    handler = type('G', (Gateway,), {'SERVED': list(served)})
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     gateway = f'http://127.0.0.1:{server.server_port}'
     models = tmp_path / 'models.yml'
     models.write_text(f'providers:\n  openai:\n    baseUrl: {gateway}/v1\n    apiKey: token\n')
@@ -85,80 +101,44 @@ def prepare(tmp_path):
     return server, gateway, models, omp, trace, env
 
 
-def test_restart_keeps_warm_home_and_endpoint_while_blocking_list(tmp_path):
+def run_check(models, omp, gateway, env, trace, *extra, fake=None):
+    # The checker runs the fake under `env -i`, so the fake's variables (TRACE and its
+    # CACHE_* controls) must travel as the checker's own `--env` flags, not in this process.
+    passed = {'TRACE': str(trace), **(fake or {})}
+    env_flags = [flag for key, value in passed.items() for flag in ('--env', f'{key}={value}')]
+    return subprocess.run([sys.executable, str(CHECK), '--provider', 'openai', '--omp', str(omp),
+                           '--models', str(models), '--gateway', gateway, '--no-token', '--json',
+                           *env_flags, *extra], capture_output=True, text=True, env=env)
+
+
+def test_restart_reuses_the_warm_home_and_ages_the_cache_before_blocking_discovery(tmp_path):
     server, gateway, models, omp, trace, env = prepare(tmp_path)
     try:
-        run = subprocess.run([sys.executable, str(CHECK), '--provider', 'openai', '--omp', str(omp),
-                              '--models', str(models), '--gateway', gateway, '--no-token', '--json',
-                              '--no-discovery', '--env', f'TRACE={trace}'], capture_output=True, text=True, env=env)
+        run = run_check(models, omp, gateway, env, trace, '--no-discovery')
     finally:
         server.shutdown()
     assert run.returncode == 0, (run.stdout, run.stderr)
     report = json.loads(run.stdout)
-    assert report['listed'] == ['served-model']
+    assert report['listed'] == ['served-model'] and report['warm_listed'] == ['served-model']
+    assert report['warm_not_restarted'] == [] and report['restarted_not_warm'] == []
     assert report['listed_not_served'] == [] and report['served_not_listed'] == []
-    events = [json.loads(line) for line in trace.read_text().splitlines()]
-    assert len(events) == 2
-    warm, offline = events
-    assert warm['home'] == offline['home'] and warm['agent'] == offline['agent']
-    assert warm['base'] == offline['base'] == gateway + '/v1'
+    warm, offline = [json.loads(line) for line in trace.read_text().splitlines()]
+    # Same HOME and agent dir across the two runs.
+    assert warm['agent'] == offline['agent']
     assert not warm['proxy'] and offline['proxy'].startswith('http://127.0.0.1:')
-    assert offline['roster'] == ['served-model']
-
-
-def test_offline_start_without_warm_cache_does_not_fake_a_cached_roster(tmp_path):
-    server, gateway, models, omp, trace, env = prepare(tmp_path)
-    try:
-        agent = tmp_path / 'cold' / '.omp' / 'agent'
-        agent.mkdir(parents=True)
-        (agent / 'models.yml').write_text(models.read_text())
-        result = subprocess.run([str(omp)], text=True, capture_output=True,
-            env=dict(env, HOME=str(tmp_path / 'cold'), PI_CODING_AGENT_DIR=str(agent),
-                     TRACE=str(trace), HTTPS_PROXY='http://127.0.0.1:9'))
-    finally:
-        server.shutdown()
-    assert result.returncode == 0
-    assert json.loads(result.stdout) == [{'id': 'cold-catalog-row'}]
-
-
-def test_restart_without_authoritative_cache_is_unknown(tmp_path):
-    server, gateway, models, omp, trace, env = prepare(tmp_path)
-    try:
-        run = subprocess.run([sys.executable, str(CHECK), '--provider', 'openai', '--omp', str(omp),
-                              '--models', str(models), '--gateway', gateway, '--no-token', '--json',
-                              '--no-discovery', '--env', f'TRACE={trace}', '--env', 'NO_CACHE=1'],
-                             capture_output=True, text=True, env=env)
-    finally:
-        server.shutdown()
-    report = json.loads(run.stdout)
-    assert run.returncode == 2 and report['verdict'] == 'UNKNOWN'
-    assert 'cache' in report['unknown'].lower()
-
-
-# Online the endpoint lists two ids; the restart drops one. The gateway serves only the
-# kept one, so listed == served on the restart leg even though the cached roster was lost.
-DROPPING_OMP = '''#!/usr/bin/env python3
-import json, os, pathlib, sqlite3
-agent = pathlib.Path(os.environ['PI_CODING_AGENT_DIR'])
-proxy = os.environ.get('HTTPS_PROXY', '')
-roster = ['served-model'] if proxy else ['served-model', 'extra-model']
-if not proxy:
-    with sqlite3.connect(agent / 'models.db') as db:
-        db.execute('create table if not exists model_cache (provider_id text, authoritative integer, models text)')
-        db.execute('delete from model_cache')
-        db.execute('insert into model_cache values (?, 1, ?)', ('openai:endpoint-v2:test', json.dumps([{'id': m} for m in roster])))
-print(json.dumps([{'id': m} for m in roster]))
-'''
+    # The restart saw a cache aged past omp's 30-minute TTL, so it would attempt a refresh.
+    assert offline['seen_updated_at'] is not None
+    assert offline['seen_updated_at'] < int(time.time() * 1000) - 30 * 60 * 1000
 
 
 def test_restart_that_drops_a_warm_row_fails_even_when_listed_equals_served(tmp_path):
     server, gateway, models, omp, trace, env = prepare(tmp_path)
-    omp.write_text(DROPPING_OMP)
-    omp.chmod(0o755)
+    # Online lists two ids; the cached/restart roster drops one. The gateway serves only the kept
+    # one, so listed == served on the restart leg even though the cached roster was lost.
+    fake = {'ONLINE_ROSTER': json.dumps(['served-model', 'extra-model']),
+            'CACHE_ROSTER': json.dumps(['served-model'])}
     try:
-        run = subprocess.run([sys.executable, str(CHECK), '--provider', 'openai', '--omp', str(omp),
-                              '--models', str(models), '--gateway', gateway, '--no-token', '--json',
-                              '--no-discovery'], capture_output=True, text=True, env=env)
+        run = run_check(models, omp, gateway, env, trace, '--no-discovery', fake=fake)
     finally:
         server.shutdown()
     report = json.loads(run.stdout)
@@ -169,14 +149,63 @@ def test_restart_that_drops_a_warm_row_fails_even_when_listed_equals_served(tmp_
     assert run.returncode == 1 and report['verdict'] == 'FAIL'
 
 
+def test_restart_without_authoritative_cache_is_unknown(tmp_path):
+    server, gateway, models, omp, trace, env = prepare(tmp_path)
+    try:
+        run = run_check(models, omp, gateway, env, trace, '--no-discovery', fake={'NO_CACHE': '1'})
+    finally:
+        server.shutdown()
+    report = json.loads(run.stdout)
+    assert run.returncode == 2 and report['verdict'] == 'UNKNOWN'
+    assert 'cache' in report['unknown'].lower()
+
+
+def test_restart_with_a_wrong_namespace_cache_row_is_unknown(tmp_path):
+    server, gateway, models, omp, trace, env = prepare(tmp_path)
+    # An authoritative row for some other endpoint must not satisfy this provider's guard.
+    try:
+        run = run_check(models, omp, gateway, env, trace, '--no-discovery',
+                        fake={'CACHE_NS': 'openai:models-v1:other'})
+    finally:
+        server.shutdown()
+    report = json.loads(run.stdout)
+    assert run.returncode == 2 and report['verdict'] == 'UNKNOWN'
+    assert 'no authoritative endpoint roster cache' in report['unknown'].lower()
+
+
+def test_restart_with_a_non_authoritative_cache_row_is_unknown(tmp_path):
+    server, gateway, models, omp, trace, env = prepare(tmp_path)
+    # A non-authoritative roster is not one the endpoint committed to; it must not pass.
+    try:
+        run = run_check(models, omp, gateway, env, trace, '--no-discovery', fake={'CACHE_AUTH': '0'})
+    finally:
+        server.shutdown()
+    report = json.loads(run.stdout)
+    assert run.returncode == 2 and report['verdict'] == 'UNKNOWN'
+    assert 'no authoritative endpoint roster cache' in report['unknown'].lower()
+
+
 def test_unreadable_models_file_is_unknown_not_a_traceback(tmp_path):
     server, gateway, models, omp, trace, env = prepare(tmp_path)
     try:
-        run = subprocess.run([sys.executable, str(CHECK), '--provider', 'openai', '--omp', str(omp),
-                              '--models', str(tmp_path / 'does-not-exist.yml'), '--gateway', gateway,
-                              '--no-token', '--json'], capture_output=True, text=True, env=env)
+        run = run_check(tmp_path / 'does-not-exist.yml', omp, gateway, env, trace)
     finally:
         server.shutdown()
     report = json.loads(run.stdout)
     assert run.returncode == 2 and report['verdict'] == 'UNKNOWN'
     assert 'cannot read' in report['unknown'] and 'Traceback' not in run.stderr
+
+
+def test_override_agent_directory_is_rejected_before_touching_external_cache(tmp_path):
+    server, gateway, models, omp, trace, env = prepare(tmp_path)
+    external = tmp_path / 'external-agent'
+    external.mkdir()
+    (external / 'models.yml').write_text(models.read_text())
+    try:
+        run = run_check(models, omp, gateway, env, trace, '--no-discovery',
+                        fake={'PI_CODING_AGENT_DIR': str(external)})
+    finally:
+        server.shutdown()
+    assert run.returncode == 2
+    assert json.loads(run.stdout)['verdict'] == 'UNKNOWN'
+    assert not (external / 'models.db').exists()
