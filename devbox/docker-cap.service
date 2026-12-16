@@ -21,8 +21,12 @@ Description=Hold Docker's build cache under 50 GB and remove unusable Docker dat
 # grown 66 GB in that hour. So a last pass asks BuildKit for the cap itself with --all, which
 # does remove shared records: 61.3 GB at 13:52Z, then 30.5 GB more at 13:58Z. It stops at the
 # records a running build holds, so the line it logs says how much of the rest could still go.
-# Tagged images and containers are never removed: an eval image can take hours to rebuild, and
-# Docker's age filter dates an image by when it was built, not by when it was last pulled or used.
+# Containers are never removed. A tag is removed only when its repository names a registry host,
+# its image holds a digest from that repository (it was pulled from or pushed to there), no
+# container, running or stopped, uses its image, and the image is over 7 days old; so a local build,
+# which can take hours to rebuild, stays. The one risk left: the registry may have deleted the image
+# since, and then it cannot be pulled again. Docker dates an image by when it was built, not by when
+# it was pulled or last used, so no image pass runs while a pull does.
 ConditionPathExists=/var/run/docker.sock
 
 [Service]

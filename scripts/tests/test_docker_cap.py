@@ -13,18 +13,33 @@ The last age is a floor that protects a build running now.
 
 Technique: `docker` and `df` are stubs first on PATH. The docker stub holds the cache size in a
 file, answers `builder du` from it, and lets each test say how many bytes each `until=` age
-removes; it logs every prune so a test can assert which ones ran, and in which order.
+removes; it logs every prune so a test can assert which ones ran, and in which order. It also
+answers `ps -a`, `images` and `image rm` from files a test writes beside its state: the
+containers' images, the tags, and the image size `system df` reports.
 """
 
 import os
+import re
 import subprocess
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "docker-cap"
 GB = 1000000000
+
+
+def iid(number):
+    """The full image id the stub gives image NUMBER."""
+    return f"sha256:{number:064x}"
+
+
+def cid(name):
+    """The full container id the stub gives container NAME, as `docker ps -aq --no-trunc` prints one."""
+    return name.encode().hex().ljust(64, "0")
+
 
 DOCKER_STUB = r"""#!/bin/bash
 set -euo pipefail
@@ -78,8 +93,95 @@ case "$1 ${2:-}" in
         echo "stub docker: system df failed" >&2
         exit 42
     fi
+    # With $STUB_STATE.sizes ("<image id>|<bytes>|<shared group>" lines), the image size is the bytes
+    # of every image that still has a tag, and each shared group's bytes ($STUB_STATE.shared,
+    # "<group>|<bytes>") once if any such image is in it; else the reclaimable size.
+    size="${STUB_IMAGES_RECLAIMABLE:-0B}"
+    if [[ -f "$STUB_STATE.sizes" ]]; then
+        size="$(awk -F'|' -v images="$STUB_STATE.images" -v shared="$STUB_STATE.shared" '
+            BEGIN {
+                while ((getline line < images) > 0) { split(line, f, "|"); live[f[2]] = 1 }
+                while ((getline line < shared) > 0) { split(line, f, "|"); group[f[1]] = f[2] }
+            }
+            ($1 in live) { total += $2; if ($3 != "") used[$3] = 1 }
+            END { for (g in used) total += group[g]; printf "%.0fB\n", total }' "$STUB_STATE.sizes")"
+    fi
     printf 'TYPE\tTOTAL\tACTIVE\tSIZE\tRECLAIMABLE\nImages\t5\t2\t%s\t%s (50%%)\n' \
-        "${STUB_IMAGES_RECLAIMABLE:-0B}" "${STUB_IMAGES_RECLAIMABLE:-0B}"
+        "$size" "${STUB_IMAGES_RECLAIMABLE:-0B}"
+    ;;
+"ps -aq")
+    # Every container, running or stopped ($STUB_STATE.containers, "<container id>|<image id>").
+    if [[ "${STUB_PS_FAIL:-}" == 1 ]]; then
+        echo "stub docker: ps failed" >&2
+        exit 42
+    fi
+    cut -d'|' -f1 "$STUB_STATE.containers" 2>/dev/null || true
+    ;;
+"container inspect" | "image inspect")
+    # STUB_<KIND>_INSPECT_FAIL=1 refuses the call with a message; STUB_<KIND>_INSPECT_SILENT=N exits N
+    # with no output; STUB_<KIND>_INSPECT_PARTIAL=1 answers for the first object, then exits 42.
+    kind="${1^^}"
+    fail="STUB_${kind}_INSPECT_FAIL" silent="STUB_${kind}_INSPECT_SILENT" partial="STUB_${kind}_INSPECT_PARTIAL"
+    if [[ "${!fail:-}" == 1 ]]; then
+        echo "Error response from daemon: permission denied" >&2
+        exit 1
+    fi
+    [[ -z "${!silent:-}" ]] || exit "${!silent}"
+    shift 4
+    rc=0 n=0
+    for object in "$@"; do
+        n=$((n + 1))
+        if [[ "${!partial:-}" == 1 && "$n" -gt 1 ]]; then exit 42; fi
+        if [[ "$kind" == CONTAINER ]]; then
+            # The container's id and image; STUB_CONTAINER_GONE names one removed since the listing.
+            image="$(grep "^$object|" "$STUB_STATE.containers" | cut -d'|' -f2 || true)"
+            if [[ -n "$image" && "$object" != "${STUB_CONTAINER_GONE:-}" ]]; then
+                echo "$object $image"
+            else
+                echo "Error response from daemon: No such container: $object" >&2
+                rc=1
+            fi
+        else
+            # The image's id and RepoDigests ($STUB_STATE.digests, "<image id>|<repository>@sha256:...").
+            printf '%s' "$object"
+            { grep "^$object|" "$STUB_STATE.digests" 2>/dev/null || true; } | cut -d'|' -f2 | while read -r digest; do printf ' %s' "$digest"; done
+            printf '\n'
+        fi
+    done
+    exit "$rc"
+    ;;
+"images --no-trunc")
+    # Every tag as "<repository>:<tag>|<image id>|<created>" ($STUB_STATE.images).
+    if [[ "${STUB_IMAGES_FAIL:-}" == 1 ]]; then
+        echo "stub docker: images failed" >&2
+        exit 42
+    fi
+    cat "$STUB_STATE.images" 2>/dev/null || true
+    ;;
+"image rm")
+    # A ref named in $STUB_STATE.rmerr ("<ref>|<message>") is refused with that message.
+    printf '%s\n' "$*" >>"$STUB_LOG"
+    shift 2
+    rc=0
+    for ref in "$@"; do
+        sleep "${STUB_RM_SECONDS:-0}"
+        message="$(grep -F "$ref|" "$STUB_STATE.rmerr" 2>/dev/null | cut -d'|' -f2- || true)"
+        line="$(grep -F "$ref|" "$STUB_STATE.images" | head -1 || true)"
+        if [[ -n "$message" ]]; then
+            echo "$message" >&2
+            rc=1
+        elif [[ "$line" == "$ref|"* ]]; then
+            image="$(cut -d'|' -f2 <<<"$line")"
+            grep -vF "$ref|" "$STUB_STATE.images" >"$STUB_STATE.images.new" || true
+            mv "$STUB_STATE.images.new" "$STUB_STATE.images"
+            echo "Untagged: $ref"
+            grep -qF "|$image|" "$STUB_STATE.images" || echo "Deleted: $image"
+        else
+            echo "Error response from daemon: No such image: $ref" >&2
+            rc=1
+        fi
+    done
+    exit "$rc"
     ;;
 *)
     echo "stub docker: unexpected args: $*" >&2
@@ -255,8 +357,8 @@ class DockerCapTest(unittest.TestCase):
         out = self.run_cap(65.1 * GB, 97, removes=f"48:{10 * GB},24:{20 * GB}", STUB_IMAGES_FREED="3GB",
                            STUB_VOLUMES_FREED="2MB")
         self.assertIn(f"docker-cap: reclaimed-bytes: {30 * GB + 3 * GB + 2000000}\n", out)
-        self.assertIn(f"docker-cap: reclaimed-by-phase: builder-cache={30 * GB} images={3 * GB} volumes=2000000\n",
-                      out)
+        self.assertIn(f"docker-cap: reclaimed-by-phase: builder-cache={30 * GB} images={3 * GB} registry-images=0 "
+                      "volumes=2000000\n", out)
 
     def test_a_failed_first_system_df_still_runs_the_24_hour_pass_and_exits_1(self):
         """Sol's probe of 2026-12-16: the first `docker system df` exited 42 after 0.32 s of a 30 s
@@ -268,6 +370,154 @@ class DockerCapTest(unittest.TestCase):
         self.assertIn("image prune --force --filter until=24h", log)
         self.assertIn("volume prune --force", log)
         self.assertIn("docker-cap: reclaimed-bytes: 0\n", out)
+
+    def created(self, days):
+        """`docker images`' CreatedAt for an image built DAYS ago."""
+        return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
+
+    def registry(self, images, containers=(), shared=None, refused=None):
+        """The stub's tags, containers, digests and sizes. Each image is (ref, image number, age in days,
+        digest, bytes, shared group): digest True holds one from the ref's own repository, a string one
+        from that repository instead, False none. CONTAINERS are (container id, image number); SHARED
+        maps a group to the bytes its images share; REFUSED maps a ref to the error `image rm` gives."""
+        lines, digests, sizes, seen = [], [], [], set()
+        for ref, number, days, digest, size, group in images:
+            image = iid(number)
+            lines.append(f"{ref}|{image}|{self.created(days)}\n")
+            if digest:
+                repo = digest if isinstance(digest, str) else ref.rsplit(":", 1)[0]
+                digests.append(f"{image}|{repo}@sha256:{'0' * 64}\n")
+            if image not in seen:
+                seen.add(image)
+                sizes.append(f"{image}|{size}|{group}\n")
+        Path(f"{self.state}.images").write_text("".join(lines))
+        Path(f"{self.state}.digests").write_text("".join(digests))
+        Path(f"{self.state}.sizes").write_text("".join(sizes))
+        Path(f"{self.state}.containers").write_text("".join(f"{cid(c)}|{iid(n)}\n" for c, n in containers))
+        Path(f"{self.state}.shared").write_text("".join(f"{g}|{b}\n" for g, b in (shared or {}).items()))
+        Path(f"{self.state}.rmerr").write_text("".join(f"{r}|{m}\n" for r, m in (refused or {}).items()))
+
+    def run_full(self, expect_rc=0, **extra):
+        self.state.write_text(f"{10 * GB}\n")
+        self.log.write_text("")
+        result = subprocess.run([str(SCRIPT)], capture_output=True, text=True,
+                                env={**self.env, "STUB_PCT": "97", "STUB_REMOVES": "", **extra})
+        self.assertEqual(result.returncode, expect_rc, result.stdout + result.stderr)
+        return result
+
+    def removals(self):
+        return [line for line in self.log.read_text().splitlines() if line.startswith("image rm")]
+
+    def test_an_unused_pulled_registry_image_past_the_age_is_removed_and_no_other(self):
+        self.registry([
+            ("ghcr.io/acme/old:1", 1, 10, True, 5 * GB, ""),  # removed
+            ("localhost:5000/cached:2", 2, 30, True, 9 * GB, ""),  # removed: localhost: names a registry
+            ("ghcr.io/acme/running:1", 3, 10, True, GB, ""),  # a running container's
+            ("ghcr.io/acme/running:alias", 3, 10, True, GB, ""),  # another tag of that image
+            ("gcr.io/proj/stopped:2", 4, 10, True, GB, ""),  # a stopped container's
+            ("ghcr.io/acme/by-digest:1", 5, 10, True, GB, ""),  # a container made from its digest
+            ("evalimage:v3", 6, 40, False, GB, ""),  # local-only
+            ("localhost/podman-built:1", 7, 40, False, GB, ""),  # local-only: bare localhost
+            ("ghcr.io/acme/young:1", 8, 2, True, GB, ""),  # built 2 days ago
+            ("ghcr.io/acme/never-pushed:1", 9, 10, False, GB, ""),  # a local build with a registry's name
+            ("ghcr.io/acme/retagged:1", 10, 10, "ghcr.io/other/base", GB, ""),  # pulled under another name
+        ], containers=[("c1", 3), ("c2", 4), ("c3", 5)])
+        out = self.run_full().stdout
+        self.assertEqual(self.removals(), ["image rm ghcr.io/acme/old:1 localhost:5000/cached:2"])
+        self.assertIn("registry images: removed 2 of 2 tags pulled from or pushed to their registry that no container "
+                      f"uses, created more than 7 days ago, freeing {14 * GB} bytes; kept 4 in use by a container, 2 "
+                      "with a local-only name, 1 created in the last 7 days, 2 with no digest from their repository; 0 "
+                      "gone already, 0 refused\n", out)
+        self.assertIn(f"registry-images={14 * GB} ", out)
+        self.assertIn(f"docker-cap: reclaimed-bytes: {14 * GB}\n", out)
+
+    def test_bytes_images_share_count_once_the_last_of_them_goes(self):
+        # 1 GB each of their own; "base" (4 GB) goes with both of its images, "common" (5 GB) stays with
+        # the image in use: 1 + 1 + 4 + 1 GB.
+        self.registry([
+            ("ghcr.io/acme/a:1", 1, 10, True, GB, "base"),
+            ("ghcr.io/acme/b:1", 2, 10, True, GB, "base"),
+            ("ghcr.io/acme/h:1", 3, 10, True, GB, "common"),
+            ("ghcr.io/acme/kept:1", 4, 10, True, GB, "common"),
+        ], containers=[("c1", 4)], shared={"base": 4 * GB, "common": 5 * GB})
+        out = self.run_full().stdout
+        self.assertIn(f"removed 3 of 3 tags pulled from or pushed to their registry that no container uses, created "
+                      f"more than 7 days ago, freeing {7 * GB} bytes", out)
+
+    def test_a_tag_docker_refuses_is_said_and_only_a_container_taking_it_is_forgiven(self):
+        taken = ('Error response from daemon: conflict: unable to remove repository reference "ghcr.io/acme/taken:1" '
+                 "(must force) - container 4d1e is using its referenced image 0002")
+        locked = 'Error response from daemon: unable to remove "ghcr.io/acme/locked:1": permission denied'
+        images = [("ghcr.io/acme/old:1", 1, 10, True, GB, ""), ("ghcr.io/acme/taken:1", 2, 10, True, GB, ""),
+                  ("ghcr.io/acme/locked:1", 3, 10, True, GB, "")]
+        for refused, rc, tail in (({"ghcr.io/acme/taken:1": taken}, 0, "0 refused"),
+                                  ({"ghcr.io/acme/taken:1": taken, "ghcr.io/acme/locked:1": locked}, 1, "1 refused")):
+            with self.subTest(refused=sorted(refused)):
+                self.registry(images, refused=refused)
+                result = self.run_full(expect_rc=rc)
+                self.assertIn(f"registry images: kept ghcr.io/acme/taken:1, which a container took since the listing: "
+                              f"{taken}\n", result.stdout)
+                self.assertIn("kept 1 in use by a container", result.stdout)
+                self.assertIn(tail + "\n", result.stdout)
+                if rc:
+                    self.assertIn(f"docker-cap: could not remove ghcr.io/acme/locked:1: {locked}\n", result.stderr)
+        # A conflict over the image's child images is not a container taking it: a refusal like any other.
+        child = ('Error response from daemon: conflict: unable to remove repository reference "ghcr.io/acme/old:1" '
+                 "(must force) - image has dependent child images")
+        self.registry(images, refused={"ghcr.io/acme/old:1": child})
+        result = self.run_full(expect_rc=1)
+        self.assertIn(f"docker-cap: could not remove ghcr.io/acme/old:1: {child}\n", result.stderr)
+        self.assertNotIn("kept ghcr.io/acme/old:1", result.stdout)
+
+    def test_a_listing_it_cannot_read_removes_nothing(self):
+        # Two containers, one of them using an image with two tags, and two images to judge, so a read
+        # cut short after its first object is a read of part of them.
+        self.registry([("ghcr.io/acme/old:1", 1, 10, True, GB, ""), ("ghcr.io/acme/old2:1", 2, 10, True, GB, ""),
+                       ("ghcr.io/acme/used:1", 3, 10, True, GB, ""), ("ghcr.io/acme/used:alias", 3, 10, True, GB, "")],
+                      containers=[("c1", 4), ("c2", 3)])
+        for failing, value in (("STUB_PS_FAIL", "1"), ("STUB_CONTAINER_INSPECT_FAIL", "1"), ("STUB_IMAGES_FAIL", "1"),
+                               ("STUB_IMAGE_INSPECT_FAIL", "1"), ("STUB_CONTAINER_INSPECT_SILENT", "42"),
+                               ("STUB_CONTAINER_INSPECT_PARTIAL", "1"), ("STUB_IMAGE_INSPECT_SILENT", "42"),
+                               ("STUB_IMAGE_INSPECT_PARTIAL", "1")):
+            with self.subTest(failing=failing):
+                result = self.run_full(expect_rc=1, **{failing: value})
+                self.assertEqual(self.removals(), [])
+                self.assertIn("the registry rule removed nothing, and the run exits 1", result.stderr)
+
+    def test_a_container_gone_since_the_listing_holds_nothing(self):
+        # docker says "No such container" for it, which accounts for it: its image may go.
+        self.registry([("ghcr.io/acme/old:1", 1, 10, True, GB, ""), ("ghcr.io/acme/kept:1", 2, 10, True, GB, "")],
+                      containers=[("gone", 1), ("here", 2)])
+        result = self.run_full(STUB_CONTAINER_GONE=cid("gone"))
+        self.assertEqual(self.removals(), ["image rm ghcr.io/acme/old:1"])
+        self.assertIn("kept 1 in use by a container", result.stdout)
+
+    def test_tags_go_twenty_a_call(self):
+        self.registry([(f"ghcr.io/acme/n{i:02d}:1", 100 + i, 10, True, GB, "") for i in range(25)])
+        out = self.run_full().stdout
+        self.assertEqual([len(line.split()) - 2 for line in self.removals()], [20, 5])
+        self.assertIn(f"removed 25 of 25 tags pulled from or pushed to their registry that no container uses, created "
+                      f"more than 7 days ago, freeing {25 * GB} bytes", out)
+
+    def test_a_budget_that_runs_out_mid_removal_counts_what_went(self):
+        # 30 s of a 34 s budget are kept to measure, so the removals get about 3 s at 1 s a tag.
+        self.registry([(f"ghcr.io/acme/slow{i}:1", 200 + i, 10, True, GB, "") for i in range(6)])
+        out = self.run_full(DOCKER_CAP_BUDGET_SECONDS="34", STUB_RM_SECONDS="1").stdout
+        went = re.search(r"registry images: removed (\d) of 6 tags .* freeing (\d+) bytes", out)
+        if went is None:
+            self.fail(out)
+        self.assertIn(int(went.group(1)), range(1, 6), out)
+        self.assertEqual(int(went.group(2)), int(went.group(1)) * GB, out)
+        self.assertIn("ran out during the registry rule; stopping here and keeping what was freed", out)
+
+    def test_an_unknown_argument_exits_2_and_does_nothing(self):
+        """`docker-cap --help` started a real run on 2026-12-16."""
+        result = subprocess.run([str(SCRIPT), "--help"], capture_output=True, text=True,
+                                env={**self.env, "STUB_PCT": "97"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("usage: docker-cap", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.log.exists() and self.log.read_text(), self.log)
 
 
 if __name__ == "__main__":
