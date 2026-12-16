@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import time
+import unittest
 from pathlib import Path
 
-from scripts.tests.test_gocache_cap_guard import BOX_UID, HOUR, MIN, SELF, Harness, go
+from scripts.tests.test_gocache_cap_guard import BOX_UID, DEVBOX, HOUR, MIN, SELF, Harness, go
 from scripts.tests.test_gocache_cap_low_space import HALF_FULL, NEARLY_FULL, OVER_THE_CAP
+from scripts.tests.test_session_scratch_reap import unshare_works
 
 # This namespace's mount table: one filesystem at /, mount id 21.
 HOST_MOUNTS = "21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
@@ -536,3 +539,79 @@ exec {real} "$@"
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(source.exists(), r.stdout)
         self.assertTrue(kept.exists(), r.stdout)
+
+    def archive(self, cache: Path, prefix: str = "cd") -> Path:
+        """A 100-minute-old entry in CACHE/PREFIX, as an archive `go list -export` reuses."""
+        path = cache / prefix / f"{prefix}{'1' * 62}-d"
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+        then = time.time() - 100 * MIN
+        os.utime(path, (then, then))
+        return path
+
+    def assert_held_everywhere(self, r: subprocess.CompletedProcess[str], archive: Path, why: str) -> None:
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(archive.exists(), r.stdout)
+        self.assertIn(why, r.stdout)
+        self.assertIn(", so every go command holds every cache\n", r.stdout)
+        self.assertIn(HELD_EVERYWHERE, r.stdout)
+
+    def test_an_entry_directory_linked_from_another_cache_holds_every_cache(self) -> None:
+        # Sol's probe at 19d9d1da: B/cd linked to A/cd, a build with GOCACHE=B reused an archive by its
+        # B path, and the cleaner removed the file through A, which B's line did not hold.
+        archive = self.archive(self.lane_a)
+        (self.lane_b / "cd").symlink_to(self.lane_a / "cd")
+        r = self.run_cap(SELF + self.host_go(4242, LONG, GOCACHE=str(self.lane_b)), STUB_DF_TABLE=self.df,
+                         **OVER_THE_CAP)
+        self.assert_held_everywhere(r, archive, f"the entry directory {self.lane_b}/cd is not a directory")
+
+    def test_a_mount_inside_a_cache_holds_every_cache(self) -> None:
+        archive = self.archive(self.lane_a)
+        with (self.root / "mountinfo").open("a", encoding="utf-8") as table:
+            _ = table.write(f"30 21 8:1 /elsewhere {self.lane_a}/cd rw,relatime - ext4 /dev/sda1 rw\n")
+        r = self.run_cap(SELF + self.host_go(4242, LONG, GOCACHE=str(self.lane_b)), STUB_DF_TABLE=self.df,
+                         **OVER_THE_CAP)
+        self.assert_held_everywhere(r, archive, f"a filesystem is mounted at {self.lane_a}/cd, in the cache {self.lane_a}")
+
+    @unittest.skipUnless(unshare_works(), "needs `unshare -rm` to bind a directory without root")
+    def test_two_caches_whose_entry_directories_are_one_directory_hold_every_cache(self) -> None:
+        # A bind mount of A/cd over B/cd, in a mount namespace of its own; this process's mount table
+        # (MOUNTINFO) does not show it, so only the shared device and inode can tell.
+        archive = self.archive(self.lane_a)
+        (self.lane_b / "cd").mkdir()
+        env = dict(self.env, STUB_PS_TABLE=SELF + self.host_go(4242, LONG, GOCACHE=str(self.lane_b)),
+                   STUB_PS_RC="0", STUB_DF_TABLE=self.df, A=str(self.lane_a / "cd"), B=str(self.lane_b / "cd"),
+                   CAP=str(DEVBOX / "gocache-cap"), **OVER_THE_CAP)
+        r = subprocess.run(["unshare", "-rm", "sh", "-c", 'mount --bind "$A" "$B" && exec "$CAP"'],
+                           capture_output=True, text=True, env=env, check=False, timeout=60)
+        self.assert_held_everywhere(r, archive, "/cd are one directory")
+
+    def test_an_entry_that_is_a_link_holds_every_cache(self) -> None:
+        archive = self.archive(self.lane_a)
+        (self.lane_b / "cd").mkdir()
+        (self.lane_b / "cd" / archive.name).symlink_to(archive)
+        r = self.run_cap(SELF + self.host_go(4242, LONG, GOCACHE=str(self.lane_b)), STUB_DF_TABLE=self.df,
+                         **OVER_THE_CAP)
+        self.assert_held_everywhere(r, archive, f"the entry {self.lane_b}/cd/{archive.name} is neither a file nor a directory")
+
+    def test_an_overlay_layer_in_a_cache_reaches_it(self) -> None:
+        # A container whose overlay reads lane B as a layer can open lane B's entries through its root.
+        held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
+        overlay = f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={self.lane_b}:/x,upperdir=/u,workdir=/w\n"
+        self.process(777, overlay + "902 900 0:5 / /proc rw - proc proc rw\n")
+        r = self.run_cap(SELF + go(LONG, pid=777, uid=BOX_UID), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(held.exists(), r.stdout)
+        self.assertIn(" in the one cache it can reach", r.stdout)
+
+    def test_an_overlay_whose_layers_cannot_be_read_holds_every_cache(self) -> None:
+        held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
+        for options in ("rw,upperdir=/u,workdir=/w", r"rw,lowerdir=/x\:y,upperdir=/u,workdir=/w"):
+            with self.subTest(options=options):
+                self.process(777, f"900 800 0:300 / / rw - overlay overlay {options}\n")
+                r = self.run_cap(SELF + go(LONG, pid=777, uid=BOX_UID), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(held.exists(), r.stdout)
+                self.assertIn("the oldest running go command (pid 777, 7200s old) kept everything newer than ", r.stdout)
+                self.assertNotIn("it can reach, and the other caches", r.stdout)
+                shutil.rmtree(self.proc / "777")

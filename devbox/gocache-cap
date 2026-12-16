@@ -357,8 +357,17 @@ fi
 # Each cache as "<major:minor>\t<path within its filesystem>\t<path>" in $cache_table, from the
 # mount whose point is the longest that holds it (the later of two on one point, which covers the
 # first); "?" for a cache no mount holds, which every foreign namespace then reaches. mountinfo
-# writes a space, tab, newline and backslash in a path as \040, \011, \012 and \134.
-unescape_awk='function unesc(s) { gsub(/\\040/, " ", s); gsub(/\\011/, "\t", s); gsub(/\\012/, "\n", s); gsub(/\\134/, "\\", s); return s }'
+# writes a space, tab, newline and backslash in a path as \040, \011, \012 and \134, and the options
+# of a filesystem (an overlay's layers) with more such three-digit octal escapes: unesc decodes any.
+unescape_awk='function unesc(s,   out, o) {
+    out = ""
+    while (match(s, /\\[0-7][0-7][0-7]/)) {
+        o = substr(s, RSTART + 1, 3)
+        out = out substr(s, 1, RSTART - 1) sprintf("%c", substr(o, 1, 1) * 64 + substr(o, 2, 1) * 8 + substr(o, 3, 1))
+        s = substr(s, RSTART + 4)
+    }
+    return out s
+}'
 if [[ -n "$own_root_mount" ]]; then
     printf '%s\n' "${caches[@]}" | TABLE="$mountinfo" awk "$unescape_awk"'
         BEGIN {
@@ -385,7 +394,9 @@ virtual_fs="proc sysfs tmpfs devtmpfs devpts mqueue cgroup cgroup2 securityfs de
 # foreign_reach: the caches a process in another mount namespace can reach, one a line, or ALL; its
 # mount table on stdin, never in an argument or the environment, where a table of a few thousand
 # mounts is longer than one string may be. It exits nonzero when it could not read a table, which
-# the caller takes as ALL.
+# the caller takes as ALL. An overlay's layers (lowerdir, upperdir, workdir in its options, paths of
+# the namespace that made it) reach the caches they are in or hold, and an overlay whose layers
+# cannot be read reaches every cache.
 foreign_reach() {
     TABLE="$cache_table" awk -v owndevs="$own_devs" -v virtual="$virtual_fs" "$unescape_awk"'
         BEGIN {
@@ -399,16 +410,34 @@ foreign_reach() {
             if (!sep || sep == NF) { all = 1; next }
             if ($3 in own) { roots[$3]++; root[$3, roots[$3]] = unesc($4) }
             else if (!($(sep + 1) in virt)) all = 1
+            if ($(sep + 1) != "overlay") next
+            m = split($(sep + 3), opts, ",")
+            found = 0
+            for (j = 1; j <= m; j++) {
+                if (opts[j] !~ /^(lowerdir|upperdir|workdir)=/) continue
+                value = substr(opts[j], index(opts[j], "=") + 1)
+                if (opts[j] ~ /^lowerdir=/) found = 1
+                if (value ~ /\\:/) all = 1
+                k = split(value, layers, ":")
+                for (l = 1; l <= k; l++) layer[++layers_n] = unesc(layers[l])
+            }
+            if (!found) all = 1
         }
         END {
             if (all) { print "ALL"; exit }
             while ((rc = (getline line < ENVIRON["TABLE"])) > 0) {
                 split(line, c, "\t")
                 if (c[1] == "?") { print c[3]; continue }
+                hit = 0
                 for (j = 1; j <= roots[c[1]]; j++) {
                     r = root[c[1], j]
-                    if (r == "/" || c[2] == r || index(c[2], r "/") == 1 || index(r, c[2] "/") == 1) { print c[3]; break }
+                    if (r == "/" || c[2] == r || index(c[2], r "/") == 1 || index(r, c[2] "/") == 1) { hit = 1; break }
                 }
+                for (j = 1; !hit && j <= layers_n; j++) {
+                    p = layer[j]
+                    if (p == c[3] || index(p, c[3] "/") == 1 || index(c[3], p "/") == 1) hit = 1
+                }
+                if (hit) print c[3]
             }
             if (rc < 0) exit 1
         }'
@@ -653,9 +682,61 @@ read_holds() {
     done <<<"$out"
 }
 
+# storage_shared: why two caches may share entry storage, or nothing. A per-cache line holds only if a
+# file a go command reads through one cache cannot be deleted through another, so each cache's entry
+# directories must be its own: real directories (not links) on its own filesystem, with no mount at
+# or under the cache, and no two caches' entry directories one directory. Entry files are never
+# links or anything but regular files either. (Two names linked to one entry file are harmless:
+# deleting one leaves the other.)
+storage_shared() {
+    local id errs
+    [[ -r "$mountinfo" ]] || { echo "this process's mount table cannot be read"; return 0; }
+    printf '%s\n' "${caches[@]}" | TABLE="$mountinfo" awk "$unescape_awk"'
+        { cache[$0] = 1 }
+        END {
+            while ((getline line < ENVIRON["TABLE"]) > 0) {
+                split(line, f, " ")
+                point = unesc(f[5])
+                for (p = point; p != ""; sub(/\/[^\/]*$/, "", p)) {
+                    if (p in cache) { print "a filesystem is mounted at " point ", in the cache " p; exit }
+                }
+            }
+        }'
+    # A cache a lane removed meanwhile shares nothing; any other error leaves what it hid unknown.
+    errs="$(mktemp)"
+    {
+        for id in "${ids[@]}"; do printf '%s\t%s\n' "${id_real[$id]}" "${id%%:*}"; done
+        echo --
+        find "${caches[@]}" -mindepth 1 -maxdepth 1 -name '[0-9a-f][0-9a-f]' -printf '%H\t%f\t%y\t%D\t%i\n' 2>>"$errs"
+    } | awk -F'\t' '
+        $0 == "--" { listing = 1; next }
+        !listing { dev[$1] = $2; next }
+        $3 != "d" { print "the entry directory " $1 "/" $2 " is not a directory"; exit }
+        $4 != dev[$1] { print "the entry directory " $1 "/" $2 " is on another filesystem"; exit }
+        ($4 ":" $5) in seen { print "the entry directories " seen[$4 ":" $5] " and " $1 "/" $2 " are one directory"; exit }
+        { seen[$4 ":" $5] = $1 "/" $2 }'
+    find "${caches[@]}" -xdev -mindepth 2 -maxdepth 2 -regextype posix-basic -regex '.*/[0-9a-f][0-9a-f]/[^/]*' \
+        ! -type f ! -type d -printf 'the entry %p is neither a file nor a directory\n' -quit 2>>"$errs" || true
+    if grep -qv ': No such file or directory$' "$errs"; then echo "the caches' entry directories could not all be read"; fi
+    rm -f "$errs"
+}
+
 read_toolchains
 now="$(date +%s)"
 read_holds || exit 1
+if ((${#hold_pid[@]})); then
+    shared="$(storage_shared)" || shared="the caches' entry directories could not be checked"
+    shared="${shared%%$'\n'*}"
+    if [[ -n "$shared" ]]; then
+        echo "gocache-cap: $shared, so every go command holds every cache"
+        for cache in "${!hold_pid[@]}"; do
+            if ((${hold_age[$cache]} > all_age)); then
+                all_age="${hold_age[$cache]}" all_pid="${hold_pid[$cache]}" all_uid="${hold_uid[$cache]}"
+            fi
+        done
+        hold_age=() hold_pid=() hold_uid=()
+    fi
+fi
 # guard_at: each cache's line, and holder_* the command that drew it ("-" for none). With no go
 # command reaching a cache, the line keeps the hour and margin every line keeps.
 declare -A guard_at=() holder_pid=() holder_uid=() holder_age=()
