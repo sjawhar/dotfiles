@@ -67,9 +67,10 @@
 #
 # Internal modes: --here OLD is the move alone, which dotfiles-follow calls and follows with its
 # own render and tools steps (it reports a failed install as TOOLS NOT INSTALLED, not as a failed
-# move); --here-tools OLD is the move and then the step; --tools DIR is the step alone, which
-# dotfiles-publish runs after a rebase that moved the files; --python-check PYTHON is the step's
-# interpreter check alone, on PYTHON.
+# move); --here-tools OLD is the move and then the step, the moved checkout's own (its
+# scripts/dotfiles-sync --tools), so a move that changes the step runs the new one; --tools DIR is
+# the step alone, which dotfiles-publish runs after a rebase that moved the files; --python-check
+# PYTHON is the step's interpreter check alone, on PYTHON.
 #
 # A jj checkout keeps its working-copy change: it is rebased onto main, and the run refuses a
 # conflict instead of resolving it. The refusal comes before the rebase: a duplicate of the
@@ -501,7 +502,20 @@ fi
 if [ "${1:-}" = --here-tools ]; then
   sync_here "${2:-}"
   exec 8>&-
-  # sync_here ends in the checkout it moved; $PWD names it absolutely, whatever HOME holds.
+  # sync_here ends in the checkout it moved; $PWD names it absolutely, whatever HOME holds. The
+  # step is the moved checkout's own, run as a new process: this one parsed tools_step from the
+  # script as it was before the move (for `local` the file on disk then, for a remote host the
+  # caller's copy), so a move that changes the step would otherwise run the old one. On 2026-12-16
+  # at 08:06Z `dotfiles-sync local` moved sami-devbox onto #474, whose step first runs
+  # installers/expected-timers.sh, ran the step of the commit before it, and armed nothing.
+  # Only a script with the --tools mode can take the step: one from before it (#56, 2026-11-14)
+  # reads --tools as a host name and syncs over ssh. Its dispatch line, unchanged since #56, is the
+  # test; a script without it gets this script's step instead.
+  moved="$PWD/scripts/dotfiles-sync"
+  # shellcheck disable=SC2016 # the dispatch line, literally
+  if [[ -x "$moved" ]] && grep -qxF 'if [ "${1:-}" = --tools ]; then' "$moved"; then
+    exec "$moved" --tools "$PWD"
+  fi
   tools_step "$PWD"
   exit
 fi
