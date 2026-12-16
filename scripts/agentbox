@@ -1977,9 +1977,14 @@ ensure_network() {
 ensure_box_dns() {
     "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null || return 0
     [[ "$(awk '$1 == "nameserver" { print $2 }' "$HOST_RESOLV_CONF" 2>/dev/null)" == 127.0.0.53 ]] || return 0
-    local want="# Written by scripts/agentbox (ensure_box_dns).
+    local lock want="# Written by scripts/agentbox (ensure_box_dns).
 [Resolve]
 DNSStubListenerExtra=$NETWORK_GATEWAY"
+    # One launch at a time compares, writes and restarts: two boxes that start together would
+    # each find the old drop-in, and each restart resolved.
+    mkdir -p "$RUN_BASE"
+    exec {lock}>>"$RUN_BASE/box-dns.lock" || die "cannot open $RUN_BASE/box-dns.lock; no box was started"
+    flock -w 120 "$lock" || die "another launch held $RUN_BASE/box-dns.lock for 120 s; no box was started"
     if [[ "$(cat "$BOX_DNS_DROP_IN" 2>/dev/null)" != "$want" ]]; then
         # Written beside its path and renamed over it, so a resolved that something else restarts
         # meanwhile never reads half a file.
@@ -1991,6 +1996,7 @@ DNSStubListenerExtra=$NETWORK_GATEWAY"
             || die "systemd-resolved did not restart after $BOX_DNS_DROP_IN changed (journalctl -u systemd-resolved); no box was started"
         echo "agentbox: systemd-resolved answers boxes on $NETWORK_GATEWAY ($BOX_DNS_DROP_IN)" >&2
     fi
+    exec {lock}>&-
     wait_for bash -c "ss -Hlnu 'sport = :53' | grep -qF ' $NETWORK_GATEWAY:53 '" \
         || die "systemd-resolved does not answer on $NETWORK_GATEWAY:53, which $BOX_DNS_DROP_IN asks of it (journalctl -u systemd-resolved); no box was started"
     BOX_DNS_ARGS=(--dns "$NETWORK_GATEWAY")
