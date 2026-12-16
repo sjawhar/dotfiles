@@ -101,12 +101,11 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # since 2026-12-16, when the one pass ran over an hour and gocache-cap waited from 03:37Z to 04:29Z
 # (devbox/box-cleanup.md). Each cleaner keeps its own script, caps, ages, refusals and
 # ConditionPath*.
-# max_run is each unit's own TimeoutStartSec: the daily pass's three steps, each killed at 30 min
-# (session-tmp-reap alone took 409-828 s on 2026-11-04); the caps pass's bound if every step ran to
-# its kill (the two caps at 30 min; docker-cap and the reaper are killed at what is left of the
-# pass's 14 minutes), though a normal pass ends inside 14 minutes.
+# max_run is each unit's own TimeoutStartSec: the daily pass's three steps, one after another, each
+# killed at 30 min (session-tmp-reap alone took 409-828 s on 2026-11-04); the caps pass's steps, all
+# at once, each killed at the end of its 14 minutes.
 box-cleanup.timer         max_run=2h     # owner: box-health lead. Daily: the temporary-file sweeps.
-box-cleanup-caps.timer    max_run=75m    # owner: box-health lead. Every 15 min: the cache caps, Docker hourly, dead sessions' scratch; judges the disks' floors.
+box-cleanup-caps.timer    max_run=20m    # owner: box-health lead. Every 15 min: the cache caps, Docker hourly, dead sessions' scratch; judges the disks' floors.
 
 # --- model routes ---
 # No timer. Every gateway provider mints this machine's own Google identity token when omp asks

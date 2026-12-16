@@ -2,18 +2,16 @@
 # box-cleanup: the box's disk cleaners in two passes, one systemd timer each, with one log.
 #
 # Each step of STEPS names its pass, and each pass has its own user unit and timer:
-#   caps    box-cleanup-caps.service, every 15 minutes: gocache-cap and nvme-cache-cap first, then
-#           docker-cap in the first pass of each UTC hour, then session-scratch-reap last
-#   daily   box-cleanup.service, daily: tmp-empty-prune, tmp-stale-reap, session-tmp-reap
-# systemd starts no run of a unit while one is active, so with every cleaner in one unit a long one
-# held back the rest: on 2026-12-16 the single pass that started at 03:30Z ran over an hour, and
-# gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled. The daily walks now have
-# a unit of their own, and the caps pass keeps to its 15 minutes: the caps run first, and docker-cap
-# and the reaper, which stop themselves at a budget, get what is left of the pass's 14 minutes
-# (PASS_SECONDS) and wait for the next pass when under a minute is left. INFRA-993 folded the box's
-# timers into about four (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b): these two,
-# unit-health-watch and the distribution's launchpadlib timer. Both passes are this script, write
-# the journal as box-cleanup, and append to one log.
+#   caps    box-cleanup-caps.service, every 15 minutes: gocache-cap, nvme-cache-cap, docker-cap (in
+#           the first pass of each UTC hour) and session-scratch-reap, all at once
+#   daily   box-cleanup.service, daily: tmp-empty-prune, tmp-stale-reap, session-tmp-reap, in turn
+# systemd starts no run of a unit while one is active, so a long daily walk cannot hold back the caps,
+# which have a unit of their own. The caps pass keeps to its 15 minutes: its steps start together,
+# each is killed at the end of the pass's 14 minutes (PASS_SECONDS), and docker-cap and the reaper
+# stop themselves at a budget just before it. INFRA-993 folded the box's timers into about four
+# (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b): these two, unit-health-watch and
+# the distribution's launchpadlib timer. Both passes are this script, write the journal as
+# box-cleanup, and append to one log.
 #
 # THIS IS A SCHEDULE AND A LOG, NOT A NEW DELETION POLICY. Each cleaner is run as it stands,
 # unchanged, with its own caps, its own ages and its own refusals. Nothing here decides what to
@@ -22,10 +20,11 @@
 #
 # What one run of a pass does:
 #   1. reads the free bytes of every local filesystem;
-#   2. runs each cleaner of its pass in turn, re-reading those filesystems after each one, so the
-#      log says what each cleaner gave back; records as skipped, with the reason, a step whose
-#      target is not on this machine, docker-cap in a later pass of an hour a run of it worked in,
-#      and a budgeted step the pass has no minute left for;
+#   2. runs the cleaners of its pass: the daily pass one after another, re-reading those
+#      filesystems after each one, so the log says what each cleaner gave back; the caps pass all
+#      at once, reading them again once all have ended. It records as skipped, with the reason, a
+#      step whose target is not on this machine, docker-cap in a later pass of an hour a run of it
+#      worked in, and a budgeted step the pass has no minute left for;
 #   3. writes one human line to the journal and one JSON object, naming its pass, to the log;
 #   4. alerts the box-health lead over Envoy when a cleaner of its pass has failed three runs in a
 #      row, and in two more cases, each judged by one pass, and in no others:
@@ -41,9 +40,10 @@
 # A step that fails is counted, said, and does not stop the rest: a broken tmp-empty-prune must
 # not keep /tmp from being swept. unit-health-watch reports a unit itself if a run never ends.
 #
-# The free-bytes figures are what the filesystem gained across that step, not a measurement of
-# what the cleaner deleted: 80 agent sessions write to these disks throughout, the other passes
-# among them. A step can therefore read as negative, which the log prints as it is.
+# The free-bytes figures are what the filesystem gained across that step (across the whole pass in
+# the caps pass), not a measurement of what the cleaner deleted: 80 agent sessions write to these
+# disks throughout, the other passes among them. A step can therefore read as negative, which the
+# log prints as it is.
 #
 #   box-cleanup [--pass PASS]   run the pass (daily or caps; daily by default)
 #   box-cleanup --dry-run       print the pass's steps and the filesystems, run nothing
@@ -74,20 +74,16 @@ log_file="${BOX_CLEANUP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/l
 _envoy_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/legion/envoy.json"
 envoy_url="${BOX_CLEANUP_ENVOY_URL:-$([[ -r "$_envoy_cfg" ]] && python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("envoy",{}).get("url",""))' "$_envoy_cfg" 2>/dev/null)}"
 envoy_url="${envoy_url:-http://envoy-hub.tail12ec1c.ts.net:9020}"
+# A daily step is killed at this. The caps pass kills each of its steps at the pass's end instead
+# (PASS_SECONDS below): docker-cap, killed at the 30m default on seven consecutive runs in
+# 2026-11-11/12 (exit 124, reclaimed nothing), now has its own budget, which bounds each docker call
+# it makes.
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
-# One global timeout does not fit every cleaner. `docker-cap` was killed at the 30m default on
-# seven consecutive runs (exit 124, reclaimed nothing, 2026-11-11/12) while `nvme-cache-cap`
-# finished in 4s. The step's own lock stops attempts overlapping; this is the hard bound for the run
-# that goes ahead. 2h is what the same prune is given by hand. In the caps pass docker-cap is
-# instead killed at what is left of PASS_SECONDS, and given 30 s less as its own budget, which bounds
-# each docker call it makes, so it ends inside the pass (STEP_BUDGET_VAR below).
-declare -A STEP_TIMEOUTS=(
-    [docker-cap]="${BOX_CLEANUP_DOCKER_CAP_TIMEOUT:-2h}"
-)
-# The caps pass's time, 14 minutes, so one pass ends before the timer's next one. A step named in
-# STEP_BUDGET_VAR gets what is left of it: in the variable named, less BUDGET_GRACE_SECONDS, as the
-# budget it stops itself at, and whole as its own kill (its timeout), so it ends within the pass
-# even when it does not stop itself. A step left less than MIN_STEP_SECONDS waits for the next pass.
+# The caps pass's time, 14 minutes, so one pass ends before the timer's next one. Its steps run at
+# once (see "The caps pass runs its steps at once" below), and each is killed at what is left of
+# it; a step named in STEP_BUDGET_VAR also gets that, less BUDGET_GRACE_SECONDS, in the variable
+# named, as the budget it stops itself at. A budgeted step left less than MIN_STEP_SECONDS waits
+# for the next pass.
 PASS_SECONDS="${BOX_CLEANUP_PASS_SECONDS:-840}"
 if [[ ! "$PASS_SECONDS" =~ ^[1-9][0-9]{0,5}$ ]]; then
     echo "box-cleanup: BOX_CLEANUP_PASS_SECONDS must be a whole number of seconds from 1 to 999999, not '$PASS_SECONDS'" >&2
@@ -144,7 +140,8 @@ floor_for() { # floor_for MOUNT TOTAL_BYTES
     echo "$floor"
 }
 
-# The cleaners, and the pass each runs in; a pass runs its cleaners in this order.
+# The cleaners, and the pass each runs in; the daily pass runs its cleaners in this order, and the
+# caps pass starts all of its at once.
 #
 #   <name>|<pass>|<paths one of which must exist>|<command>
 #
@@ -169,11 +166,11 @@ STEPS=(
     # tmp-stale-reap does: the script keeps every entry whose walk it could not finish, so a cut
     # walk reports less and removes nothing extra, while a SIGKILL at 30m reports nothing.
     "session-tmp-reap|daily|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|TMP_REAP_WALK_SECONDS=1500 $here/session-scratch-reap --tmp"
-    # The cache caps, first in their pass: cheap while their caches are under their caps, and they
-    # hold back a disk that fills by the hour. Running one beside the daily pass is safe: each
-    # deletes only inside its own caches, behind its own guards (no entry a running go command may
-    # hold; no cache a process holds or one of its readers uses), and builds write those caches and
-    # lanes remove them all the time; gocache-cap takes a cache gone under it as gone (#468).
+    # The cache caps: cheap while their caches are under their caps, and they hold back a disk that
+    # fills by the hour. Running one beside another step or the daily pass is safe: each deletes
+    # only inside its own caches, behind its own guards (no entry a running go command may hold; no
+    # cache a process holds or one of its readers uses), and builds write those caches and lanes
+    # remove them all the time; gocache-cap and nvme-cache-cap take an entry gone under them as gone.
     "gocache-cap|caps|/mnt/scratch/$user /mnt/nvme/$user $HOME/.cache|$here/gocache-cap"
     "nvme-cache-cap|caps|/mnt/nvme/$user|$here/nvme-cache-cap"
     # Docker checks its filesystem against DOCKER_CAP_HIGH_PCT (default 80%) before acting, so on
@@ -184,12 +181,13 @@ STEPS=(
     # that matters -- the 388 GB that accumulated inside ONE daily window is now caught within an
     # hour, 24x sooner -- at 12% duty instead of 50%.
     "docker-cap|caps|/var/run/docker.sock|$here/docker-cap"
-    # Each agent session's own scratch directory, removed once the session is gone: every pass, last,
+    # Each agent session's own scratch directory, removed once the session is gone: every pass,
     # with what is left of the pass as its deadline. Once a day it met a whole day of dead sessions
     # at once (449 directories in the run that started 2026-11-20T23:36Z), and the first run of the
     # day ran into the 30-minute step limit on 2026-11-18, 11-19 and 11-20 (log.jsonl), where a pass
     # with little to remove took 3-15 s (every pass from 02:30Z to 06:01Z on 2026-11-21). Its deadline
-    # ends a long removal inside the pass, and the next pass carries it on.
+    # ends a long removal inside the pass, and the next pass carries it on. It removes only a dead
+    # session's directory; a Go build cache inside one, which gocache-cap may be walking, goes with it.
     "session-scratch-reap|caps|/mnt/nvme/$user/session-tmp /mnt/scratch/$user/session-tmp|$here/session-scratch-reap"
 )
 PASSES=(daily caps)
@@ -218,7 +216,7 @@ while (($#)); do
         --report) report=yes ;;
         --only)
             shift
-            [[ $# -gt 0 ]] || usage
+            [[ $# -gt 0 && -n "$1" ]] || usage
             only+=("$1")
             ;;
         -h | --help) usage ;;
@@ -500,19 +498,18 @@ if [[ "$report" == yes ]]; then
     exit 0
 fi
 
-# What runs this pass.
+# What runs this pass. A step named twice with --only runs once: two runs of one step would share
+# its output files and count its bytes twice.
+declare -A wanted_names=()
+for wanted in "${only[@]}"; do wanted_names["$wanted"]=1; done
 run_steps=()
 for entry in "${pass_steps[@]}"; do
     name="${entry%%|*}"
-    if ((${#only[@]})); then
-        for wanted in "${only[@]}"; do
-            [[ "$wanted" == "$name" ]] && run_steps+=("$entry")
-        done
-    else
+    if ((${#only[@]} == 0)) || [[ -n "${wanted_names[$name]:-}" ]]; then
         run_steps+=("$entry")
     fi
 done
-if ((${#only[@]})) && ((${#run_steps[@]} != ${#only[@]})); then
+if ((${#only[@]})) && ((${#run_steps[@]} != ${#wanted_names[@]})); then
     echo "box-cleanup: --only named a step the $pass pass does not have; its steps are:" >&2
     for entry in "${pass_steps[@]}"; do echo "  ${entry%%|*}" >&2; done
     for wanted in "${only[@]}"; do
@@ -595,46 +592,99 @@ fi
 
 read_free
 
-declare -A BEFORE
-summary=() json_steps=() failed_steps=() unmeasured=() failed=0 total_freed=0 total_gained=0 attempted=0
-for entry in "${run_steps[@]}"; do
-    IFS='|' read -r name _ needs command <<<"$entry"
+# The caps pass runs its steps at once; the daily pass runs them one after another.
+#   caps   Each step starts with the pass and is killed at its end (a budgeted one stops itself
+#          BUDGET_GRACE_SECONDS before), so the pass lasts as long as its longest step and no step
+#          waits for another. They delete in different places: no two caps share a cache, the reaper
+#          removes only dead sessions' directories, and gocache-cap and nvme-cache-cap take a cache
+#          gone under them as gone. Each step writes its output to files of its own, and only this
+#          script, after every step has ended, reads those files and writes the journal, the state
+#          and the log. What the filesystems did can then only be said for the whole pass, so a
+#          step's "moved" and "gained" are null and the run's "gained" is the pass's.
+#   daily  The walks share the temporary directories and the disk's IO, and take up to 28 minutes
+#          each. Each is killed at BOX_CLEANUP_STEP_TIMEOUT, and the filesystems are read again
+#          after each one, so the log says what each gave back.
+concurrent=no
+if [[ "$pass" == caps ]]; then concurrent=yes; fi
+if ! step_dir="$(mktemp -d "${TMPDIR:-/tmp}/box-cleanup.XXXXXX")"; then
+    echo "box-cleanup: could not make a directory for the steps' output" >&2
+    exit 1
+fi
+trap 'rm -rf "$step_dir"' EXIT
 
-    step_skip_reason "$name" "$needs"
-    if [[ -n "$skip_reason" ]]; then
-        say "$name: skipped, $skip_reason"
-        summary+=("$name skipped")
-        json_steps+=("{\"step\": \"$name\", \"reclaimed\": 0, \"moved\": 0, \"gained\": 0, \"seconds\": 0, \"exit\": null, \"skipped\": true, \"reason\": \"$(json_string "$skip_reason")\"}")
-        continue
-    fi
-    attempted=$((attempted + 1))
-
-    BEFORE=()
-    for mount in "${!AVAIL[@]}"; do BEFORE["$mount"]="${AVAIL[$mount]}"; done
-
-    step_start="$(date -u +%s)"
-    this_timeout="${STEP_TIMEOUTS[$name]:-$step_timeout}"
-    if [[ -n "$step_budget" ]]; then
-        say "$name: ${step_budget}s of the pass left: it stops itself at $((step_budget - BUDGET_GRACE_SECONDS))s (${STEP_BUDGET_VAR[$name]}) and is killed at ${step_budget}s"
-        command="export ${STEP_BUDGET_VAR[$name]}=$((step_budget - BUDGET_GRACE_SECONDS)); $command"
-        this_timeout="${step_budget}s"
-    fi
-    output="$(timeout "$this_timeout" bash -c "$command" 2>&1)"
-    rc=$?
-    step_seconds=$(($(date -u +%s) - step_start))
-    [[ -n "$output" ]] && printf '%s\n' "$output" | sed "s/^/  $name: /"
-
-    read_free
-    moved=0 gained_here=0 where=""
-    for mount in "${!AVAIL[@]}"; do
-        before="${BEFORE[$mount]:-${AVAIL[$mount]}}"
-        delta=$((AVAIL[$mount] - before))
-        if ((delta != 0)); then
-            moved=$((moved + delta))
-            ((delta > 0)) && gained_here=$((gained_here + delta))
-            where+="${where:+, }$mount $(human "$delta")"
-        fi
+# run_step NAME LIMIT COMMAND: COMMAND in a session of its own, killed at LIMIT (with KILL 10 s
+# later), its output to $step_dir/NAME.out, then "<exit> <seconds>" to $step_dir/NAME.rc. A cleaner
+# that runs its own `timeout` puts that command in a process group of its own, which a kill of the
+# step's group misses (nvme-cache-cap's timeout, xargs and grep went on under PID 1). So once the
+# step has ended, whatever is left of its session gets TERM, and KILL 10 s later (end_session).
+#
+# The session is named by its leader's pid, and a pid is free for reuse once its process is gone,
+# so the leader (STEP_LEADER) outlives the step: it runs the step as its child, writes the step's
+# exit status to NAME.exit, and waits on the FIFO NAME.release, starting no process, until the pass
+# has ended the rest of its session and writes to it, so no other session can take its id
+# meanwhile. It leaves by itself 60 s after the step if the pass never releases it.
+# shellcheck disable=SC2016 # the leader's own $$, $!, $? and arguments
+STEP_LEADER='
+exec 3<>"$3"
+echo "$$" >"$1"
+timeout -k 10 "$4" bash -c "$5" 3<&- &
+wait "$!"
+echo "$?" >"$2.tmp" && mv "$2.tmp" "$2"
+read -r -t 60 _ <&3
+'
+run_step() {
+    local name="$1" limit="$2" command="$3" start rc sid="" leader
+    local base="$step_dir/$name"
+    start="$(date -u +%s)"
+    mkfifo "$base.release"
+    setsid bash -c "$STEP_LEADER" step-leader "$base.sid" "$base.exit" "$base.release" "$limit" "$command" \
+        >"$base.out" 2>&1 &
+    leader=$!
+    # Until the step's exit status is written, or its leader is gone without writing one.
+    until [[ -e "$base.exit" ]]; do
+        [[ -n "$sid" ]] || read -r sid 2>/dev/null <"$base.sid" || sid=""
+        kill -0 "${sid:-$leader}" 2>/dev/null || break
+        sleep 0.2
     done
+    read -r rc 2>/dev/null <"$base.exit" || rc=1
+    [[ -n "$sid" ]] || read -r sid 2>/dev/null <"$base.sid" || sid=""
+    end_session "$sid"
+    # Opened read-write, so the release never waits for a reader, even a leader already gone.
+    echo release 1<>"$base.release"
+    wait "$leader" 2>/dev/null
+    echo "$rc $(($(date -u +%s) - start))" >"$base.rc"
+}
+
+# end_session SID: TERM to every process of session SID but its leader, which holds the id until it is
+# released, then KILL to any still there 10 s later.
+end_session() {
+    local sid="$1" i
+    local -a others=()
+    [[ "$sid" =~ ^[1-9][0-9]*$ ]] || return 0
+    mapfile -t others < <(pgrep -s "$sid" 2>/dev/null | grep -vx "$sid")
+    ((${#others[@]})) || return 0
+    kill -TERM "${others[@]}" 2>/dev/null
+    for ((i = 0; i < 20; i++)); do
+        mapfile -t others < <(pgrep -s "$sid" 2>/dev/null | grep -vx "$sid")
+        ((${#others[@]})) || return 0
+        sleep 0.5
+    done
+    kill -KILL "${others[@]}" 2>/dev/null || true
+}
+
+# collect_step NAME LIMIT MOVED GAINED WHERE: what step NAME did, from its files, into the journal,
+# the state, the run's totals, STEP_SUMMARY and STEP_JSON. MOVED and GAINED are the JSON the log
+# keeps for the filesystem's movement across the step (null in the caps pass); WHERE says it.
+declare -A STEP_SUMMARY=() STEP_JSON=() STEP_LIMIT=() STEP_PID=()
+collect_step() {
+    local name="$1" limit="$2" moved="$3" gained="$4" where="$5"
+    local output rc step_seconds reclaimed state_word said_freed phases_json="" pair
+    local -a phase_pairs=()
+    output="$(cat "$step_dir/$name.out" 2>/dev/null)"
+    if ! read -r rc step_seconds 2>/dev/null <"$step_dir/$name.rc"; then
+        rc=1 step_seconds=$(($(date -u +%s) - pass_started))
+    fi
+    [[ -n "$output" ]] && printf '%s\n' "$output" | sed "s/^/  $name: /"
 
     # What this step REMOVED is what the step says it removed. A df delta measured around it is
     # what the FILESYSTEM did while it ran, which on this box is seventy other lanes' writes:
@@ -651,12 +701,11 @@ for entry in "${run_steps[@]}"; do
     else
         unmeasured+=("$name")
     fi
-    total_gained=$((total_gained + gained_here))
 
     STEP_LAST_EXIT["$name"]="$rc"
     state_word=ok
     if ((rc == 124)); then
-        state_word="TIMED OUT after $this_timeout"
+        state_word="TIMED OUT after $limit"
         failed=$((failed + 1))
         failed_steps+=("$name")
         STEP_FAILS["$name"]=$((${STEP_FAILS[$name]:-0} + 1))
@@ -678,17 +727,84 @@ for entry in "${run_steps[@]}"; do
         said_freed="removed an unreported amount"
     fi
     say "$name: ${said_freed}${where:+; the filesystem moved ${where} while it ran} in ${step_seconds}s, $state_word"
-    if [[ -n "$reclaimed" ]]; then summary+=("$name $(human "$reclaimed")"); else summary+=("$name unreported"); fi
+    if [[ -n "$reclaimed" ]]; then STEP_SUMMARY["$name"]="$name $(human "$reclaimed")"; else STEP_SUMMARY["$name"]="$name unreported"; fi
     # A cleaner may also say what held those bytes, `reclaimed-by-phase: KEY=N ...` (docker-cap:
     # build cache, images, volumes); the log keeps that as the step's "phases".
-    phases_json=""
     read -ra phase_pairs <<<"$(printf '%s\n' "$output" | sed -n 's/.*reclaimed-by-phase:[[:space:]]*//p' | tail -1)"
     for pair in "${phase_pairs[@]}"; do
         [[ "$pair" =~ ^([a-z][a-z-]*)=([0-9]+)$ ]] || continue
         phases_json+="${phases_json:+, }\"${BASH_REMATCH[1]}\": ${BASH_REMATCH[2]}"
     done
     [[ -z "$phases_json" ]] || phases_json=", \"phases\": {$phases_json}"
-    json_steps+=("{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained_here, \"seconds\": $step_seconds, \"exit\": $rc$phases_json}")
+    STEP_JSON["$name"]="{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained, \"seconds\": $step_seconds, \"exit\": $rc$phases_json}"
+}
+
+declare -A BEFORE=() PASS_BEFORE=()
+for mount in "${!AVAIL[@]}"; do PASS_BEFORE["$mount"]="${AVAIL[$mount]}"; done
+failed_steps=() unmeasured=() launched=() failed=0 total_freed=0 total_gained=0 attempted=0
+for entry in "${run_steps[@]}"; do
+    IFS='|' read -r name _ needs command <<<"$entry"
+
+    step_skip_reason "$name" "$needs"
+    if [[ -n "$skip_reason" ]]; then
+        say "$name: skipped, $skip_reason"
+        STEP_SUMMARY["$name"]="$name skipped"
+        STEP_JSON["$name"]="{\"step\": \"$name\", \"reclaimed\": 0, \"moved\": 0, \"gained\": 0, \"seconds\": 0, \"exit\": null, \"skipped\": true, \"reason\": \"$(json_string "$skip_reason")\"}"
+        continue
+    fi
+    attempted=$((attempted + 1))
+
+    limit="$step_timeout"
+    if [[ "$concurrent" == yes ]]; then
+        left=$((PASS_SECONDS - ($(date -u +%s) - pass_started)))
+        ((left > 0)) || left=1
+        limit="${left}s"
+    fi
+    if [[ -n "$step_budget" ]]; then
+        say "$name: ${step_budget}s of the pass left: it stops itself at $((step_budget - BUDGET_GRACE_SECONDS))s (${STEP_BUDGET_VAR[$name]}) and is killed at ${step_budget}s"
+        command="export ${STEP_BUDGET_VAR[$name]}=$((step_budget - BUDGET_GRACE_SECONDS)); $command"
+        limit="${step_budget}s"
+    fi
+    STEP_LIMIT["$name"]="$limit"
+    if [[ "$concurrent" == yes ]]; then
+        run_step "$name" "$limit" "$command" &
+        STEP_PID["$name"]=$!
+        launched+=("$name")
+        continue
+    fi
+
+    BEFORE=()
+    for mount in "${!AVAIL[@]}"; do BEFORE["$mount"]="${AVAIL[$mount]}"; done
+    run_step "$name" "$limit" "$command"
+    read_free
+    moved=0 gained_here=0 where=""
+    for mount in "${!AVAIL[@]}"; do
+        before="${BEFORE[$mount]:-${AVAIL[$mount]}}"
+        delta=$((AVAIL[$mount] - before))
+        if ((delta != 0)); then
+            moved=$((moved + delta))
+            ((delta > 0)) && gained_here=$((gained_here + delta))
+            where+="${where:+, }$mount $(human "$delta")"
+        fi
+    done
+    total_gained=$((total_gained + gained_here))
+    collect_step "$name" "$limit" "$moved" "$gained_here" "$where"
+done
+if ((${#launched[@]})); then
+    for name in "${launched[@]}"; do wait "${STEP_PID[$name]}"; done
+    read_free
+    for mount in "${!AVAIL[@]}"; do
+        delta=$((AVAIL[$mount] - ${PASS_BEFORE[$mount]:-${AVAIL[$mount]}}))
+        ((delta > 0)) && total_gained=$((total_gained + delta))
+    done
+    for name in "${launched[@]}"; do collect_step "$name" "${STEP_LIMIT[$name]}" null null ""; done
+fi
+# The journal's summary and the log's steps in the pass's order, whatever order the steps ended in.
+summary=() json_steps=()
+for entry in "${run_steps[@]}"; do
+    name="${entry%%|*}"
+    summary+=("${STEP_SUMMARY[$name]}")
+    json_steps+=("${STEP_JSON[$name]}")
 done
 
 # The floors, judged on what is left after the run.
@@ -789,7 +905,7 @@ json_line="$(
 } 9>>"$log_file"
 
 # What it speaks about, and nothing else. The floors are the caps pass's to judge: it runs every 15
-# minutes, and after the caps, which hold back the disks that fill fastest.
+# minutes, and judges them once its caps, which hold back the disks that fill fastest, have ended.
 if [[ "$no_alert" == no && "$pass" == caps ]] && ((${#low[@]})); then
     tell "DISK UNDER ITS FLOOR AFTER THE CLEANUP on $(hostname -s): $(join_with '; ' "${low[@]}"). Due cleaners ran; $(human "$total_gained") came back. Read $log_file for skipped steps, and disk-fill-watch's report for the writers."
 fi
