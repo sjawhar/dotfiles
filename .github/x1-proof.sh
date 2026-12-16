@@ -24,7 +24,9 @@ ls -la /etc/systemd/resolved.conf.d/ 2>&1 || true
 
 step "a name only this host's resolver knows: /etc/hosts, which systemd-resolved answers from"
 echo '10.9.9.9 x1-host-only.test' | sudo tee -a /etc/hosts >/dev/null
-resolvectl query x1-host-only.test
+# resolved reads /etc/hosts again at most every few seconds; a restart reads it now.
+sudo systemctl restart systemd-resolved
+resolvectl query x1-host-only.test || { tail -3 /etc/hosts; journalctl -u systemd-resolved -n 20 --no-pager; exit 1; }
 
 step "a Google VM, as scripts/on-google-vm decides it, against scripts/tests/gce_metadata_stub.py"
 python3 scripts/tests/gce_metadata_stub.py 8790 2>/dev/null &
