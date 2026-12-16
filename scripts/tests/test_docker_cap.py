@@ -13,7 +13,9 @@ The last age is a floor that protects a build running now.
 
 Technique: `docker` and `df` are stubs first on PATH. The docker stub holds the cache size in a
 file, answers `builder du` from it, and lets each test say how many bytes each `until=` age
-removes; it logs every prune so a test can assert which ones ran, and in which order.
+removes; it logs every prune so a test can assert which ones ran, and in which order. It also
+answers `ps -a`, `images` and `image rm` from files a test writes beside its state: the
+containers' images, the tags, and the image size `system df` reports.
 """
 
 import os
@@ -21,6 +23,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "docker-cap"
@@ -78,8 +81,33 @@ case "$1 ${2:-}" in
         echo "stub docker: system df failed" >&2
         exit 42
     fi
+    # The image size is $STUB_STATE.isize's bytes where a test keeps one, else the reclaimable size.
+    size="${STUB_IMAGES_RECLAIMABLE:-0B}"
+    [[ ! -f "$STUB_STATE.isize" ]] || size="$(cat "$STUB_STATE.isize")B"
     printf 'TYPE\tTOTAL\tACTIVE\tSIZE\tRECLAIMABLE\nImages\t5\t2\t%s\t%s (50%%)\n' \
-        "${STUB_IMAGES_RECLAIMABLE:-0B}" "${STUB_IMAGES_RECLAIMABLE:-0B}"
+        "$size" "${STUB_IMAGES_RECLAIMABLE:-0B}"
+    ;;
+"ps -a")
+    # The image of every container, running or stopped, one a line ($STUB_STATE.containers).
+    cat "$STUB_STATE.containers" 2>/dev/null || true
+    ;;
+"images --no-trunc")
+    # Every tag as "<repository>:<tag>|<image id>|<created>" ($STUB_STATE.images).
+    cat "$STUB_STATE.images" 2>/dev/null || true
+    ;;
+"image rm")
+    printf '%s\n' "$*" >>"$STUB_LOG"
+    shift 2
+    for ref in "$@"; do
+        if grep -q "^$ref|" "$STUB_STATE.images"; then
+            grep -v "^$ref|" "$STUB_STATE.images" >"$STUB_STATE.images.new" || true
+            mv "$STUB_STATE.images.new" "$STUB_STATE.images"
+            echo "$(($(cat "$STUB_STATE.isize") - ${STUB_RM_BYTES:-0}))" >"$STUB_STATE.isize"
+            echo "Untagged: $ref"
+        else
+            echo "Error response from daemon: No such image: $ref" >&2
+        fi
+    done
     ;;
 *)
     echo "stub docker: unexpected args: $*" >&2
@@ -255,8 +283,8 @@ class DockerCapTest(unittest.TestCase):
         out = self.run_cap(65.1 * GB, 97, removes=f"48:{10 * GB},24:{20 * GB}", STUB_IMAGES_FREED="3GB",
                            STUB_VOLUMES_FREED="2MB")
         self.assertIn(f"docker-cap: reclaimed-bytes: {30 * GB + 3 * GB + 2000000}\n", out)
-        self.assertIn(f"docker-cap: reclaimed-by-phase: builder-cache={30 * GB} images={3 * GB} volumes=2000000\n",
-                      out)
+        self.assertIn(f"docker-cap: reclaimed-by-phase: builder-cache={30 * GB} images={3 * GB} registry-images=0 "
+                      "volumes=2000000\n", out)
 
     def test_a_failed_first_system_df_still_runs_the_24_hour_pass_and_exits_1(self):
         """Sol's probe of 2026-12-16: the first `docker system df` exited 42 after 0.32 s of a 30 s
@@ -268,6 +296,45 @@ class DockerCapTest(unittest.TestCase):
         self.assertIn("image prune --force --filter until=24h", log)
         self.assertIn("volume prune --force", log)
         self.assertIn("docker-cap: reclaimed-bytes: 0\n", out)
+
+    def created(self, days):
+        """`docker images`' CreatedAt for an image built DAYS ago."""
+        return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
+
+    def test_an_unused_registry_image_past_the_age_is_removed_and_no_other(self):
+        """A tag from a registry that no container uses and that was built over 7 days ago can be pulled
+        again, so it goes; a tag a container uses (running or stopped), a local-only name and a younger
+        tag stay."""
+        images = {
+            "ghcr.io/acme/old:1": ("sha256:" + "a" * 64, 10),  # removed
+            "localhost:5000/cached:2": ("sha256:" + "f" * 64, 30),  # removed: localhost: names a registry
+            "ghcr.io/acme/running:1": ("sha256:" + "b" * 64, 10),  # a running container's
+            "gcr.io/proj/stopped:2": ("sha256:" + "e" * 64, 10),  # a stopped container's, by short id
+            "evalimage:v3": ("sha256:" + "c" * 64, 40),  # local-only
+            "localhost/podman-built:1": ("sha256:" + "9" * 64, 40),  # local-only: bare localhost
+            "ghcr.io/acme/young:1": ("sha256:" + "d" * 64, 2),  # created 2 days ago
+        }
+        Path(f"{self.state}.images").write_text(
+            "".join(f"{ref}|{image_id}|{self.created(days)}\n" for ref, (image_id, days) in images.items()))
+        Path(f"{self.state}.containers").write_text("ghcr.io/acme/running:1\n" + "e" * 12 + "\n")
+        Path(f"{self.state}.isize").write_text(f"{300 * GB}\n")
+        out = self.run_cap(10 * GB, 97, STUB_RM_BYTES=str(7 * GB))
+        removals = [line for line in self.log.read_text().splitlines() if line.startswith("image rm")]
+        self.assertEqual(removals, ["image rm ghcr.io/acme/old:1 localhost:5000/cached:2"])
+        self.assertIn("registry images: removed 2 of 2 tags from a registry that no container uses, created more "
+                      f"than 7 days ago, freeing {14 * GB} bytes; kept 2 in use by a container, 2 with a local-only "
+                      "name, 1 created in the last 7 days\n", out)
+        self.assertIn(f"registry-images={14 * GB} ", out)
+        self.assertIn(f"docker-cap: reclaimed-bytes: {14 * GB}\n", out)
+
+    def test_an_unknown_argument_exits_2_and_does_nothing(self):
+        """`docker-cap --help` started a real run on 2026-12-16."""
+        result = subprocess.run([str(SCRIPT), "--help"], capture_output=True, text=True,
+                                env={**self.env, "STUB_PCT": "97"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("usage: docker-cap", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.log.exists() and self.log.read_text(), self.log)
 
 
 if __name__ == "__main__":
