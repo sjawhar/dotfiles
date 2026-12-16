@@ -4,7 +4,7 @@ One script, two roots on `/mnt/nvme/<user>`, two rules:
 
 | Root | Run by | Rule |
 |---|---|---|
-| `session-tmp/` | `devbox/box-cleanup`'s reap pass, every 15 minutes (`box-cleanup-reap.timer`) | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
+| `session-tmp/` | `devbox/box-cleanup`'s caps pass, last, every 15 minutes (`box-cleanup-caps.timer`) | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
 | `tmp/` | `devbox/box-cleanup`'s `session-tmp-reap` step, in its daily pass, **report-only** | the working directories agents make by hand; an entry is removed only when its `OWNER` file names a session that is gone, nothing holds it, and nothing in it was written for 7 days |
 
 Everything down to "The tmp root" is about `session-tmp/`.
@@ -20,7 +20,7 @@ this reaper removes it when the session is gone. Two halves, two files:
 | Half | File | What it does |
 |---|---|---|
 | Create | `scripts/agent-session` | `mktemp -d /mnt/nvme/<user>/session-tmp/$$-XXXXXXXX`, exported as `TMPDIR` **and** `AGENT_SESSION_SCRATCH`, before it execs the agent |
-| Remove | `devbox/session-scratch-reap` | in every run of `box-cleanup`'s reap pass, every 15 minutes, removes a directory there that no live process holds |
+| Remove | `devbox/session-scratch-reap` | last in every run of `box-cleanup`'s caps pass, every 15 minutes, removes a directory there that no live process holds |
 
 ## Why it exists
 
@@ -51,10 +51,10 @@ There is no per-session end hook on this box to hang the removal on:
 - **`envoy-role-holder-watch` sees role holders and tmux panes**, not every session, and it
   alerts rather than deleting.
 
-So the reaper is the mechanism, and `devbox/box-cleanup`'s reap pass runs it every 15 minutes, on
-a timer of its own, so removal follows the session's end closely. Run once a day, it met a whole
-day of dead sessions at once: the first run of the day ran into box-cleanup's 30-minute step limit
-on 2026-11-18, 11-19 and 11-20, and the run that started at 23:36Z on 11-20 had removed 449
+So the reaper is the mechanism, and `devbox/box-cleanup`'s caps pass runs it last, every 15
+minutes, so removal follows the session's end closely. Run once a day, it met a whole day of dead
+sessions at once: the first run of the day ran into box-cleanup's 30-minute step limit on
+2026-11-18, 11-19 and 11-20, and the run that started at 23:36Z on 11-20 had removed 449
 directories when it was killed. A run with little to remove takes seconds (3-15 s on 2026-11-21).
 
 ## The liveness test — never age
@@ -97,12 +97,14 @@ pass is 15 minutes away.
 
 ## A deadline, and what a run reports
 
-`box-cleanup` gives the reaper `SESSION_SCRATCH_RUN_SECONDS=1500`, inside its 30-minute step
-limit. At the deadline the run stops before the next directory, or ends the walk or the `rm -rf`
-in progress, and says so (`stopped at its deadline during the removal of <dir>, …; N of M
-directories left for the next run`). It exits 0 unless a removal failed: the next pass judges a
-half-removed directory again and carries on. A walk the deadline ends before the run removed
-anything is a failure, since the next pass would get no further. A hand run has no deadline.
+`box-cleanup`'s caps pass gives the reaper what is left of the pass's 14 minutes as
+`SESSION_SCRATCH_RUN_SECONDS`, after the cache caps and docker-cap, and holds it for the next pass
+when under a minute is left. At the deadline the run stops before the next directory, or ends the
+walk or the `rm -rf` in progress, and says so (`stopped at its deadline during the removal of
+<dir>, …; N of M directories left for the next run`). It exits 0 unless a removal failed: the next
+pass judges a half-removed directory again and carries on. A walk the deadline ends before the run
+removed anything is a failure, since the next pass would get no further. A hand run has no
+deadline.
 
 The same walk gives each directory's bytes, so every run ends with `reclaimed-bytes: N`: the
 bytes of the directories it removed, which box-cleanup records as the step's `reclaimed`.
@@ -124,7 +126,7 @@ session-scratch-reap: removed /mnt/nvme/sami/session-tmp/2537981-u9kDJDdQ (no li
 
 ```sh
 devbox/session-scratch-reap --dry-run    # decide and print, remove nothing
-journalctl --user -u box-cleanup-reap.service | grep '  session-scratch-reap: '
+journalctl --user -u box-cleanup-caps.service | grep '  session-scratch-reap: '
 ```
 
 `SESSION_SCRATCH_ROOT`, `SESSION_SCRATCH_GRACE_SECONDS`, `SESSION_SCRATCH_IO_PRESSURE_MAX` and

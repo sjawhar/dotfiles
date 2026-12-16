@@ -49,7 +49,7 @@ esac
 exit 0
 """
 
-NEW_TIMERS = ("box-cleanup-hourly.timer", "box-cleanup-reap.timer", "box-cleanup-caps.timer")
+NEW_TIMERS = ("box-cleanup-caps.timer",)
 
 
 def write_stub(directory: Path, name: str, text: str) -> None:

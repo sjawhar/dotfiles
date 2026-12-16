@@ -1,23 +1,26 @@
 [Unit]
-Description=box-cleanup's caps pass: the box's cache caps (gocache-cap, nvme-cache-cap) every 15 minutes, with one log and its alerts
+Description=box-cleanup's caps pass every 15 minutes: the cache caps, Docker hourly and dead sessions' scratch, with one log and its alerts
 Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
-# gocache-cap and nvme-cache-cap, every 15 minutes (box-cleanup-caps.timer). A unit of its own so
-# that no other cleaner holds the caps back: on 2026-12-16 one pass that ran every cleaner ran over
-# an hour, and gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled
-# (devbox/box-cleanup.md). This pass also judges the disks' floors after it runs. No
-# ConditionPath* here: each cap carries its own, which devbox/box-cleanup checks per step.
+# gocache-cap and nvme-cache-cap first, then docker-cap in the first pass of each UTC hour, then
+# session-scratch-reap last (box-cleanup-caps.timer). docker-cap and the reaper get what is left of
+# the pass's 14 minutes as their own budget, so a pass ends before the next one starts unless one of
+# docker-cap's prune phases runs long. A unit of its own, so no daily sweep holds the caps back: on
+# 2026-12-16 one pass that ran every cleaner ran over an hour, and gocache-cap did not run from
+# 03:37Z to 04:29Z while /mnt/scratch filled (devbox/box-cleanup.md). This pass also judges the
+# disks' floors. No ConditionPath* here: each step carries its own, which devbox/box-cleanup checks.
 
 [Service]
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-# The PATH every pass's unit gives its cleaners; nvme-cache-cap needs mise's shims for `uv`.
+# The PATH both passes' units give their cleaners; nvme-cache-cap needs mise's shims for `uv`.
 Environment=PATH=%h/.dotfiles/shims:%h/.dotfiles/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
 Environment=MISE_DATA_DIR=%h/.mise
-# Every pass writes the journal as box-cleanup, so `journalctl --user -t box-cleanup` shows them
-# all; they also share one log, ~/.local/state/box-cleanup/log.jsonl.
+# Both passes write the journal as box-cleanup, so `journalctl --user -t box-cleanup` shows them
+# both; they also share one log, ~/.local/state/box-cleanup/log.jsonl.
 SyslogIdentifier=box-cleanup
-# Two steps, each killed at 30 minutes by the script (BOX_CLEANUP_STEP_TIMEOUT); 75 minutes leaves
-# it room to write its log and alert after the last one.
-TimeoutStartSec=75min
+# The hard bound if every step ran to its own kill: the two caps and the reaper at 30 minutes each
+# (BOX_CLEANUP_STEP_TIMEOUT) and docker-cap at 2 hours (BOX_CLEANUP_DOCKER_CAP_TIMEOUT), 3.5 hours;
+# 4 hours leaves the script room to write its log and alert. A normal pass ends inside 14 minutes.
+TimeoutStartSec=4h
 ExecStart=%h/.dotfiles/devbox/box-cleanup --pass caps

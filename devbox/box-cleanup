@@ -1,21 +1,19 @@
 #!/bin/bash
-# box-cleanup: the box's disk cleaners in four passes, one systemd timer each, with one log.
+# box-cleanup: the box's disk cleaners in two passes, one systemd timer each, with one log.
 #
-# Each step of STEPS names its pass, and each pass has its own user unit and timer, which alone say
-# when it runs; nothing here gates a step by time:
+# Each step of STEPS names its pass, and each pass has its own user unit and timer:
+#   caps    box-cleanup-caps.service, every 15 minutes: gocache-cap and nvme-cache-cap first, then
+#           docker-cap in the first pass of each UTC hour, then session-scratch-reap last
 #   daily   box-cleanup.service, daily: tmp-empty-prune, tmp-stale-reap, session-tmp-reap
-#   hourly  box-cleanup-hourly.service, hourly: docker-cap
-#   reap    box-cleanup-reap.service, every 15 minutes: session-scratch-reap
-#   caps    box-cleanup-caps.service, every 15 minutes: gocache-cap, nvme-cache-cap
-# systemd starts no run of a unit while one is active, so one unit for every cleaner let a long one
-# hold back the rest: on 2026-12-16 the single pass that started at 03:30Z ran over an hour, and
-# gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled. INFRA-993 folded the
-# seven cleaners' timers into one (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b);
-# a timer per cadence is the standard way to keep a 15-minute job running beside hourly and daily
-# ones, and it replaces the minimum intervals this script used to check against each step's last
-# success. The reaper has a timer of its own rather than the caps', since its 25-minute deadline
-# would hold the caps back, as docker-cap's two hours would hold it. Every pass is this script,
-# writes the journal as box-cleanup, and appends to one log.
+# systemd starts no run of a unit while one is active, so with every cleaner in one unit a long one
+# held back the rest: on 2026-12-16 the single pass that started at 03:30Z ran over an hour, and
+# gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled. The daily walks now have
+# a unit of their own, and the caps pass keeps to its 15 minutes: the caps run first, and docker-cap
+# and the reaper, which stop themselves at a budget, get what is left of the pass's 14 minutes
+# (PASS_SECONDS) and wait for the next pass when under a minute is left. INFRA-993 folded the box's
+# timers into about four (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b): these two,
+# unit-health-watch and the distribution's launchpadlib timer. Both passes are this script, write
+# the journal as box-cleanup, and append to one log.
 #
 # THIS IS A SCHEDULE AND A LOG, NOT A NEW DELETION POLICY. Each cleaner is run as it stands,
 # unchanged, with its own caps, its own ages and its own refusals. Nothing here decides what to
@@ -25,17 +23,18 @@
 # What one run of a pass does:
 #   1. reads the free bytes of every local filesystem;
 #   2. runs each cleaner of its pass in turn, re-reading those filesystems after each one, so the
-#      log says what each cleaner gave back; records a step whose target is not on this machine as
-#      skipped, with the reason;
+#      log says what each cleaner gave back; records as skipped, with the reason, a step whose
+#      target is not on this machine, docker-cap in a later pass of an hour it already ran in, and
+#      a budgeted step the pass has no minute left for;
 #   3. writes one human line to the journal and one JSON object, naming its pass, to the log;
 #   4. alerts the box-health lead over Envoy when a cleaner of its pass has failed three runs in a
 #      row, and in two more cases, each judged by one pass, and in no others:
 #        - a filesystem is under its floor AFTER the run (the floors disk-fill-watch alerts at:
 #          18 GiB on /, 84 GB on /mnt/nvme, 20 GiB elsewhere, each held to a tenth of its own
 #          filesystem as disk-fill-watch holds them, so a small partition is not floored at a
-#          size it never has): the caps pass, which runs every 15 minutes, after the caps;
+#          size it never has): the caps pass, which runs every 15 minutes;
 #        - the run freed nothing at all on three days running, which is what a cleaner that has
-#          quietly stopped working looks like from outside: the daily pass. The other passes free
+#          quietly stopped working looks like from outside: the daily pass. The caps pass frees
 #          nothing for days when that is right (caches under their caps, Docker under its mark,
 #          no session gone).
 #
@@ -46,19 +45,19 @@
 # what the cleaner deleted: 80 agent sessions write to these disks throughout, the other passes
 # among them. A step can therefore read as negative, which the log prints as it is.
 #
-#   box-cleanup [--pass PASS]   run the pass (daily, hourly, reap or caps; daily by default)
+#   box-cleanup [--pass PASS]   run the pass (daily or caps; daily by default)
 #   box-cleanup --dry-run       print the pass's steps and the filesystems, run nothing
 #   box-cleanup --only NAME     select one cleaner of the pass (repeatable)
 #   box-cleanup --no-alert      run and log, send nothing
 #   box-cleanup --report        print the log's last runs and the pass's state, run nothing
 #
 # Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the state file of the pass that
-# runs; by default state.json for the daily pass and <pass>-state.json for the others, in
+# runs; by default state.json for the daily pass and caps-state.json for the caps pass, in
 # $XDG_STATE_HOME/box-cleanup), BOX_CLEANUP_LOG, BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT,
 # BOX_CLEANUP_DF (a command printing df's output, so a test can feed it filesystems that are not
 # this machine's), BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can
 # run stand-in cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run
-# days apart).
+# days apart), BOX_CLEANUP_PASS_SECONDS (PASS_SECONDS).
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
@@ -78,11 +77,30 @@ envoy_url="${envoy_url:-http://envoy-hub.tail12ec1c.ts.net:9020}"
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 # One global timeout does not fit every cleaner. `docker-cap` was killed at the 30m default on
 # seven consecutive runs (exit 124, reclaimed nothing, 2026-11-11/12) while `nvme-cache-cap`
-# finished in 4s. The step's own lock stops attempts overlapping; this gives the one that runs a
-# bound that fits the job. 2h is what the same prune is given by hand, and the hourly pass, which
-# runs it alone, has 2 h 15 min (box-cleanup-hourly.service).
+# finished in 4s. The step's own lock stops attempts overlapping; this is the hard bound for the run
+# that goes ahead. 2h is what the same prune is given by hand. In the caps pass docker-cap also gets
+# what is left of PASS_SECONDS as its own budget, which it checks between its prune phases, so it
+# runs past the pass only while one phase lasts.
 declare -A STEP_TIMEOUTS=(
     [docker-cap]="${BOX_CLEANUP_DOCKER_CAP_TIMEOUT:-2h}"
+)
+# The caps pass's time, 14 minutes, so one pass ends before the timer's next one: the steps named in
+# STEP_BUDGET_VAR stop themselves at a budget, and get, in the variable named, what is left of it.
+# A step left less than MIN_STEP_SECONDS waits for the next pass.
+PASS_SECONDS="${BOX_CLEANUP_PASS_SECONDS:-840}"
+if [[ ! "$PASS_SECONDS" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    echo "box-cleanup: BOX_CLEANUP_PASS_SECONDS must be a whole number of seconds from 1 to 999999, not '$PASS_SECONDS'" >&2
+    exit 2
+fi
+MIN_STEP_SECONDS=120
+declare -A STEP_BUDGET_VAR=(
+    [docker-cap]=DOCKER_CAP_BUDGET_SECONDS
+    [session-scratch-reap]=SESSION_SCRATCH_RUN_SECONDS
+)
+# The steps that run once per UTC hour: in the first pass of the hour that reaches them. A calendar
+# hour, not 3600 s since the last run, so the timer's minute of jitter skips no hour.
+declare -A STEP_HOURLY=(
+    [docker-cap]=1
 )
 
 # Where a box-health notice goes. `lead-box-health` is an Envoy TOPIC NAME, not a standing lead:
@@ -133,7 +151,8 @@ floor_for() { # floor_for MOUNT TOTAL_BYTES
 # whose target is not on this machine is recorded as skipped, not run and not failed.
 # devbox/session-scratch-reap is listed twice because it is two jobs: the reaper, and --tmp,
 # which only reports. tmp-stale-reap carries TMP_REAP_RUN_SECONDS from its own unit, which is
-# the budget it stops its walk at; the reaper's SESSION_SCRATCH_RUN_SECONDS is the same thing.
+# the budget it stops its walk at; the reaper's SESSION_SCRATCH_RUN_SECONDS, which the caps pass
+# sets, is the same thing.
 user="$(id -un)"
 STEPS=(
     # Walks over many temporary entries: keep the daily empty-directory sweep.
@@ -147,32 +166,30 @@ STEPS=(
     # tmp-stale-reap does: the script keeps every entry whose walk it could not finish, so a cut
     # walk reports less and removes nothing extra, while a SIGKILL at 30m reports nothing.
     "session-tmp-reap|daily|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|TMP_REAP_WALK_SECONDS=1500 $here/session-scratch-reap --tmp"
+    # The cache caps, first in their pass: cheap while their caches are under their caps, and they
+    # hold back a disk that fills by the hour. Running one beside the daily pass is safe: each
+    # deletes only inside its own caches, behind its own guards (no entry a running go command may
+    # hold; no cache a process holds or one of its readers uses), and builds write those caches and
+    # lanes remove them all the time; gocache-cap takes a cache gone under it as gone (#468).
+    "gocache-cap|caps|/mnt/scratch/$user /mnt/nvme/$user $HOME/.cache|$here/gocache-cap"
+    "nvme-cache-cap|caps|/mnt/nvme/$user|$here/nvme-cache-cap"
     # Docker checks its filesystem against DOCKER_CAP_HIGH_PCT (default 80%) before acting, so on
     # a box UNDER that mark this costs one df. On a box over it, it does the whole job: measured
     # 2026-11-05 at 439 s, freeing 30.0 GB, with /mnt/nvme at 92%. Every 15 minutes that would be
     # a 50% duty cycle of pruning on a Docker daemon 74 agent boxes share, and a prune racing a
-    # lane's pull is how four digest pulls died that afternoon. Hourly keeps the fix that matters
-    # -- the 388 GB that accumulated inside ONE daily window is now caught within an hour, 24x
-    # sooner -- at 12% duty instead of 50%.
-    "docker-cap|hourly|/var/run/docker.sock|$here/docker-cap"
-    # Each agent session's own scratch directory, removed once the session is gone: every 15
-    # minutes, not daily. Once a day it met a whole day of dead sessions at once (449 directories
-    # in the run that started 2026-11-20T23:36Z), and the first run of the day ran into the
-    # 30-minute step limit on 2026-11-18, 11-19 and 11-20 (log.jsonl), where a pass with little to
-    # remove took 3-15 s (every pass from 02:30Z to 06:01Z on 2026-11-21). Its deadline ends a long
-    # removal inside that limit, and the next pass carries it on.
-    "session-scratch-reap|reap|/mnt/nvme/$user/session-tmp /mnt/scratch/$user/session-tmp|SESSION_SCRATCH_RUN_SECONDS=1500 $here/session-scratch-reap"
-    # The cache caps: cheap while their caches are under their caps, and they hold back a disk that
-    # fills by the hour, so they have a pass and a timer of their own. Running one beside another
-    # pass is safe: each deletes only inside its own caches, behind its own guards (no entry a
-    # running go command may hold; no cache a process holds or one of its readers uses). Builds
-    # write those caches and lanes remove them all the time, and the one other step that deletes
-    # there, session-scratch-reap, removes a dead session's whole directory, a cache inside it
-    # included; gocache-cap takes a cache gone under it as gone (#468).
-    "gocache-cap|caps|/mnt/scratch/$user /mnt/nvme/$user $HOME/.cache|$here/gocache-cap"
-    "nvme-cache-cap|caps|/mnt/nvme/$user|$here/nvme-cache-cap"
+    # lane's pull is how four digest pulls died that afternoon. Hourly (STEP_HOURLY) keeps the fix
+    # that matters -- the 388 GB that accumulated inside ONE daily window is now caught within an
+    # hour, 24x sooner -- at 12% duty instead of 50%.
+    "docker-cap|caps|/var/run/docker.sock|$here/docker-cap"
+    # Each agent session's own scratch directory, removed once the session is gone: every pass, last,
+    # with what is left of the pass as its deadline. Once a day it met a whole day of dead sessions
+    # at once (449 directories in the run that started 2026-11-20T23:36Z), and the first run of the
+    # day ran into the 30-minute step limit on 2026-11-18, 11-19 and 11-20 (log.jsonl), where a pass
+    # with little to remove took 3-15 s (every pass from 02:30Z to 06:01Z on 2026-11-21). Its deadline
+    # ends a long removal inside the pass, and the next pass carries it on.
+    "session-scratch-reap|caps|/mnt/nvme/$user/session-tmp /mnt/scratch/$user/session-tmp|$here/session-scratch-reap"
 )
-PASSES=(daily hourly reap caps)
+PASSES=(daily caps)
 
 # A test supplies its own cleaners; see the overrides above.
 if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
@@ -180,7 +197,7 @@ if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
 fi
 
 usage() {
-    echo "usage: box-cleanup [--pass daily|hourly|reap|caps] [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
+    echo "usage: box-cleanup [--pass daily|caps] [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
     exit 2
 }
 
@@ -344,8 +361,9 @@ json_string() { # minimal JSON escaping for the strings this writes
 #   step_fails         per step, how many attempted runs in a row it has failed
 #   step_last_exit     per step, the exit of its last attempted run, for the message
 #   step_alerted       per step, the streak its alert last went out at
+#   step_last_run      per step in STEP_HOURLY, epoch seconds of the pass it last ran in
 # No step's last success: its timer says when it runs, so nothing here measures from it.
-declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED
+declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED STEP_LAST_RUN
 zero_days=0 alerted_at=0 zero_checked_at=0
 
 load_state() {
@@ -363,6 +381,7 @@ load_state() {
             fail) STEP_FAILS["$name"]="$value" ;;
             exit) STEP_LAST_EXIT["$name"]="$value" ;;
             alerted) STEP_ALERTED["$name"]="$value" ;;
+            ran) STEP_LAST_RUN["$name"]="$value" ;;
         esac
     done < <(
         python3 - "$state_file" "${steps[@]}" <<'PY' 2>/dev/null
@@ -384,7 +403,8 @@ if checked_at is None:
     except (KeyError, TypeError, ValueError):
         checked_at = 0
 print("zero_checked_at", int(checked_at))
-for key, prefix in (("step_fails", "fail"), ("step_last_exit", "exit"), ("step_alerted", "alerted")):
+for key, prefix in (("step_fails", "fail"), ("step_last_exit", "exit"), ("step_alerted", "alerted"),
+                    ("step_last_run", "ran")):
     for name, value in (data.get(key) or {}).items():
         if name and " " not in name and name in steps:
             print(prefix, name, int(value))
@@ -400,11 +420,11 @@ write_state() {
     mkdir -p "$(dirname "$state_file")" 2>/dev/null
     local name steps
     local -A names=()
-    for name in "${!STEP_FAILS[@]}"; do names["$name"]=1; done
+    for name in "${!STEP_FAILS[@]}" "${!STEP_LAST_RUN[@]}"; do names["$name"]=1; done
     steps="$(mktemp)" || return 1
     for name in "${!names[@]}"; do
-        printf '%s\t%d\t%d\t%d\n' "$name" "${STEP_FAILS[$name]:-0}" \
-            "${STEP_LAST_EXIT[$name]:-0}" "${STEP_ALERTED[$name]:-0}"
+        printf '%s\t%d\t%d\t%d\t%d\n' "$name" "${STEP_FAILS[$name]:-0}" \
+            "${STEP_LAST_EXIT[$name]:-0}" "${STEP_ALERTED[$name]:-0}" "${STEP_LAST_RUN[$name]:-0}"
     done >"$steps"
     python3 -c "$WRITE_STATE_PY" "$state_file" "$(stamp)" "$zero_days" "$alerted_at" "$zero_checked_at" "$steps"
     rm -f "$steps"
@@ -413,13 +433,15 @@ write_state() {
 read -r -d '' WRITE_STATE_PY <<'PY' || true
 import json, sys
 path, at, zero_days, alerted_at, zero_checked_at, steps = sys.argv[1:7]
-fails, exits, alerted = {}, {}, {}
+fails, exits, alerted, ran = {}, {}, {}, {}
 for line in open(steps):
     parts = line.rstrip("\n").split("\t")
-    if len(parts) != 4:
+    if len(parts) != 5:
         continue
-    name, fail, code, said = parts
+    name, fail, code, said, last_run = parts
     fails[name], exits[name], alerted[name] = int(fail), int(code), int(said)
+    if int(last_run):
+        ran[name] = int(last_run)
 json.dump({
     "at": at,
     "zero_days": int(zero_days),
@@ -428,6 +450,7 @@ json.dump({
     "step_fails": fails,
     "step_last_exit": exits,
     "step_alerted": alerted,
+    "step_last_run": ran,
 }, open(path, "w"), indent=1, sort_keys=True)
 open(path, "a").write("\n")
 PY
@@ -500,14 +523,30 @@ if ((${#only[@]})) && ((${#run_steps[@]} != ${#only[@]})); then
     exit 2
 fi
 
-# Same decision for a preview and a real run: a step runs whenever its pass runs, unless none of
-# its paths is on this machine.
-step_skip_reason() { # NEEDS; sets skip_reason
-    local needs="$1" path present=no
-    skip_reason=""
+# Same decision for a preview and a real run. A step runs whenever its pass runs, unless none of its
+# paths is on this machine, it is hourly and already ran in this UTC hour, or it takes a budget and
+# the pass has less than MIN_STEP_SECONDS left; step_budget is then what is left.
+step_skip_reason() { # NAME NEEDS; sets skip_reason and step_budget
+    local name="$1" needs="$2" path present=no last left
+    skip_reason="" step_budget=""
     for path in $needs; do [[ -e "$path" ]] && present=yes; done
     if [[ "$present" == no ]]; then
         skip_reason="none of its paths is on this machine ($needs)"
+        return
+    fi
+    last="${STEP_LAST_RUN[$name]:-0}"
+    if [[ -n "${STEP_HOURLY[$name]:-}" ]] && ((last > 0)) &&
+        [[ "$(date -u -d "@$last" +%FT%H)" == "$(date -u -d "@$started_epoch" +%FT%H)" ]]; then
+        skip_reason="hourly, and it ran in the pass of $(date -u -d "@$last" +%H:%MZ); the next hour's first pass runs it"
+        return
+    fi
+    if [[ -n "${STEP_BUDGET_VAR[$name]:-}" ]]; then
+        left=$((PASS_SECONDS - ($(date -u +%s) - pass_started)))
+        if ((left < MIN_STEP_SECONDS)); then
+            skip_reason="${left}s of the pass's ${PASS_SECONDS}s left, under ${MIN_STEP_SECONDS}s; the next pass runs it"
+            return
+        fi
+        step_budget="$left"
     fi
 }
 
@@ -519,13 +558,15 @@ if [[ ! "$started_epoch" =~ ^[0-9]{1,12}$ ]]; then
     exit 2
 fi
 started="$(date -u -d "@$started_epoch" +%Y-%m-%dT%H:%M:%SZ)"
+# The real clock at the pass's start, which PASS_SECONDS is counted from.
+pass_started="$(date -u +%s)"
 
 if [[ "$dry_run" == yes ]]; then
     echo "box-cleanup --dry-run: nothing is run."
     echo "steps of the $pass pass:"
     for entry in "${run_steps[@]}"; do
         IFS='|' read -r name _ needs command <<<"$entry"
-        step_skip_reason "$needs"
+        step_skip_reason "$name" "$needs"
         printf '  %-22s %s\n' "$name" "$command"
         if [[ -n "$skip_reason" ]]; then
             printf '  %-22s skipped: %s\n' "" "$skip_reason"
@@ -556,7 +597,7 @@ summary=() json_steps=() failed_steps=() unmeasured=() failed=0 total_freed=0 to
 for entry in "${run_steps[@]}"; do
     IFS='|' read -r name _ needs command <<<"$entry"
 
-    step_skip_reason "$needs"
+    step_skip_reason "$name" "$needs"
     if [[ -n "$skip_reason" ]]; then
         say "$name: skipped, $skip_reason"
         summary+=("$name skipped")
@@ -570,6 +611,11 @@ for entry in "${run_steps[@]}"; do
 
     step_start="$(date -u +%s)"
     this_timeout="${STEP_TIMEOUTS[$name]:-$step_timeout}"
+    if [[ -n "${STEP_HOURLY[$name]:-}" ]]; then STEP_LAST_RUN["$name"]="$started_epoch"; fi
+    if [[ -n "$step_budget" ]]; then
+        say "$name: ${step_budget}s of the pass left, its budget (${STEP_BUDGET_VAR[$name]})"
+        command="export ${STEP_BUDGET_VAR[$name]}=$step_budget; $command"
+    fi
     output="$(timeout "$this_timeout" bash -c "$command" 2>&1)"
     rc=$?
     step_seconds=$(($(date -u +%s) - step_start))
