@@ -1,0 +1,20 @@
+name: x1-proof
+
+# Scratch branch only (dispatch://INFRA-7414, slice X1): .github/x1-proof.sh runs
+# scripts/agentbox's ensure_box_dns against a real systemd-resolved and Docker.
+on:
+  push:
+    branches: [INFRA-7414/x1-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: bash .github/x1-proof.sh
