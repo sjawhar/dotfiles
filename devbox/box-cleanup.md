@@ -190,17 +190,22 @@ applied: 2 h, or the line in minutes. A cache whose filesystem `df` does not rep
 floor.
 
 Each cache has its own line, drawn only where it is certain which caches a running `go` command
-uses. A `go` command in the box's own mount namespace, with its environment, working directory and
-executable readable, uses the cache named by `GOCACHE` in its environment or, with none there, by
-the one `GOCACHE` line of its go env file. That file is read once and must be unchanged since the
-command started. The path must be absolute with no symlink in it, and `GOCACHEPROG` must be shown
-absent from the environment, the go env file, the `go.env` of its `GOROOT` and of the toolchain
-beside its executable, and every toolchain's `go.env` on the box. A `go` command in an agent box or
-another container uses the caches below the directories its mounts show it, read from its
-`/proc/<pid>/mountinfo`. Anything else (an unreadable environment, working directory, executable or
-mount table, a relative or symlinked path, a changed env file, one with a `GOROOT` line or without
-exactly one `GOCACHE` line where the toolchain's `go.env` or Go's default would decide) is not
-worked out, and that command holds every cache, as every command did before. A `go` command
+uses. A `go` command in the box's own mount namespace, with its environment and working directory
+readable, uses the cache named by `GOCACHE` in its environment or, with none there, by the one
+`GOCACHE` line of its go env file, and only when all of these hold:
+
+- its executable is `<root>/bin/go` of a toolchain listed at the start of the pass (`/usr/local/go`,
+  `/usr/lib/go*`, `~/sdk/*`, downloaded toolchains in the module caches, mise's Go installs;
+  `GOCACHE_CAP_TOOLCHAINS`), and `GOROOT`, if set, is that root;
+- that root's `go.env` is there, unchanged since the command started, and names no `GOCACHEPROG`;
+- its go env file is unchanged since the command started, or was not there then, and has no
+  `GOCACHEPROG` or `GOROOT` line, and `GOCACHEPROG` is not in its environment;
+- the cache's path is absolute with no symlink in it.
+
+Each config file is read once, and must have the same device, inode and mtime after the read as
+before. A `go` command in an agent box or another container uses the caches below the directories
+its mounts show it, read from its `/proc/<pid>/mountinfo`. Anything else is not worked out, and
+that command holds every cache, as every command did before. A `go` command
 that starts while the cleaner walks the caches needs nothing of this: what it writes is new, and an
 entry it uses that is over an hour old gets a new mtime first, so all of it is newer than any line.
 

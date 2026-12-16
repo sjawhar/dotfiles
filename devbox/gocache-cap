@@ -87,10 +87,11 @@
 # GOCACHE_CAP_ROOTS (space-separated directories to search instead of the three above),
 # GOCACHE_CAP_DEPTH (default 4; 0 for no limit), GOCACHE_TRIM_BYTES (default 25 GB),
 # GOCACHE_TRIM_AGE_MIN (default 180), GOCACHE_CAP_BYTES (default 50 GB), GOCACHE_CAP_AGE_MIN
-# (default 120), GOCACHE_LOW_USED_PCT (default 90), GOCACHE_CAP_TOOLCHAINS (the GOROOT patterns
-# whose go.env is read; read_toolchains has the default), PROC_ROOT (a scratch /proc) and MOUNTINFO
-# (this process's mount table) can be set to override the defaults, so that a test can run the unit
-# against a scratch tree. No setting moves the line the running builds draw.
+# (default 120), GOCACHE_LOW_USED_PCT (default 90), GOCACHE_CAP_TOOLCHAINS (the toolchain roots a
+# go command must run from to get a line of its own; read_toolchains has the default), PROC_ROOT (a
+# scratch /proc) and MOUNTINFO (this process's mount table) can be set to override the defaults, so
+# that a test can run the unit against a scratch tree. No setting moves the line the running builds
+# draw.
 set -euo pipefail
 
 user="$(id -un)"
@@ -405,13 +406,15 @@ plain_path() {
     [[ "$real" == "$(realpath -m -s -- "$1")" ]]
 }
 
-# read_env_file FILE START: print FILE as a go command that started at START read it, read once;
-# exit 1 when that cannot be told. A FILE there is read whole, then its device, inode and mtime
-# must be what they were before the read, and they and its directory's mtime older than START, so a
-# rewrite or a replacement during or after the read is seen. A FILE that is not there prints
-# nothing, but only when the nearest directory above it that is there is one this user may search
-# and has not changed since START: making or removing it would have changed that directory.
-read_env_file() {
+# read_config FILE START [MAY_BE_MISSING]: print FILE, a config file a go command that started at
+# START read as it started (its go env file, or its toolchain's go.env), read once; exit 1 when what
+# it read cannot be told. A FILE there must be a regular file this user can read; it is read whole,
+# then its device, inode and mtime must be what they were before the read, and its mtime and its
+# directory's older than START, so a rewrite, a replacement or a removal during or after the read is
+# seen. A FILE that is not there is an error, unless MAY_BE_MISSING is given: then it prints nothing,
+# but only when the nearest directory above it that is there is one this user may search and has not
+# changed since START, since making or removing it would have changed that directory.
+read_config() {
     local before after content dir
     if [[ -e "$1" ]]; then
         [[ -f "$1" && -r "$1" ]] || return 1
@@ -422,62 +425,61 @@ read_env_file() {
         printf '%s\n' "$content"
         return 0
     fi
+    [[ -n "${3:-}" ]] || return 1
     dir="$(dirname -- "$1")"
     while [[ ! -e "$dir" ]]; do dir="$(dirname -- "$dir")"; done
     [[ -x "$dir" ]] && ! changed_since "$dir/." "$2"
 }
 
-# Each toolchain's go.env on this box (GOCACHE_CAP_TOOLCHAINS, its GOROOT patterns): cmd/go reads it
-# after the user's env file (cfg.go, initEnvCache), so one that names GOCACHEPROG makes the go
-# commands of that toolchain put their outputs where its program says, which no cache here bounds.
-# Read once a pass; one that names it, or that this user cannot read, makes every go command in this
-# namespace hold every cache.
+# The toolchains a go command may run from for its cache to be certain: the directories
+# GOCACHE_CAP_TOOLCHAINS names, by their real paths, read once a pass. cmd/go finds its GOROOT more
+# ways than this script follows (the directory above bin/go, bin/GOOS_GOARCH/go, a compiled-in
+# root), and its GOROOT's go.env can set GOCACHEPROG, which makes it put outputs where that program
+# says and no cache here bounds. So a go command gets a line of its own only when its executable is
+# <root>/bin/go of a root listed here, and that root's go.env shows no GOCACHEPROG.
 toolchain_globs="${GOCACHE_CAP_TOOLCHAINS:-/usr/local/go /usr/local/go[0-9]* /usr/lib/go /usr/lib/go-* $HOME/sdk/* $HOME/go/pkg/mod/golang.org/toolchain@* /mnt/nvme/$user/gomodcache/golang.org/toolchain@* /mnt/scratch/$user/gomodcache/golang.org/toolchain@* $HOME/.mise/installs/go/* $HOME/.local/share/mise/installs/go/*}"
-toolchain_prog=""
+declare -A toolchain_root=()
 read_toolchains() {
-    local dir
+    local dir real
     local -a dirs=()
     shopt -s nullglob
     # shellcheck disable=SC2206  # each word is a glob, expanded here on purpose
     dirs=($toolchain_globs)
     shopt -u nullglob
     for dir in "${dirs[@]}"; do
-        [[ -e "$dir/go.env" ]] || continue
-        if [[ ! -r "$dir/go.env" ]] || grep -q '^GOCACHEPROG=' "$dir/go.env"; then
-            toolchain_prog="$dir/go.env"
-            echo "gocache-cap: $toolchain_prog names GOCACHEPROG or cannot be read, so every go command in this namespace holds every cache"
-            return 0
-        fi
+        if [[ -d "$dir" ]] && real="$(realpath -e -- "$dir" 2>/dev/null)"; then toolchain_root["$real"]=1; fi
     done
-}
-
-# clean_go_env FILE START: true when the go.env FILE names no GOCACHEPROG as a go command that started
-# at START read it: it is not there, or this user can read it and it has not changed since.
-clean_go_env() {
-    [[ -e "$1" ]] || return 0
-    [[ -r "$1" ]] && ! changed_since "$1" "$2" && ! grep -q '^GOCACHEPROG=' "$1" 2>/dev/null
 }
 
 # gocache_of PID START: the build cache directory of go command PID, started at START, when it is
 # certain, else nothing. cmd/go takes GOCACHE from its environment first, then from its go env file
 # (cmd/go/internal/cache/default.go, DefaultDir; cmd/go/internal/cfg/cfg.go, Getenv, EnvFile and
-# initEnvCache). Two cases are certain: GOCACHE in its environment; or, with none there, the one
-# GOCACHE line of its go env file (GOENV, else $XDG_CONFIG_HOME/go/env, else $HOME/.config/go/env).
-# Either way the directory must be an absolute path with no symlink in it, the variables it rests on
-# each set once, and GOCACHEPROG shown absent from every place cmd/go takes it: the environment, the
-# go env file (read once by read_env_file, also when GOCACHE is in the environment), the go.env of
-# the GOROOT in its environment and of the toolchain beside its executable, and every toolchain's
-# go.env on the box (read_toolchains). Everything else is not emulated, and the command then reaches
-# every cache: GOENV=off without GOCACHE, a relative or symlinked path, an env file that changed or
-# cannot be read, one with a GOROOT line, with no GOCACHE line (where the toolchain's go.env or Go's
-# default would decide) or more than one, or an empty one, and an unreadable executable.
+# initEnvCache). It is certain when all of these hold, and the command reaches every cache when any
+# does not:
+#   - its executable's real path is <root>/bin/go for a root read_toolchains listed, and GOROOT in
+#     its environment, if set, is that root;
+#   - <root>/go.env is there, read_config reads it, and it names no GOCACHEPROG;
+#   - its go env file (GOENV, else $XDG_CONFIG_HOME/go/env, else $HOME/.config/go/env; none with
+#     GOENV=off or with none of the three set) is a path with no symlink in it, read_config reads it
+#     or shows it was not there when the command started, and it has no GOCACHEPROG or GOROOT line;
+#   - GOCACHEPROG is not in its environment, and GOCACHE, GOCACHEPROG, GOENV, GOROOT,
+#     XDG_CONFIG_HOME and HOME are each set at most once there;
+#   - GOCACHE is in its environment, or else the go env file has exactly one GOCACHE line;
+#   - that directory is an absolute path with no symlink in it.
 gocache_of() {
-    local pid="$1" start="$2" envs value file base content="" lines goroot exe
-    [[ -z "$toolchain_prog" ]] || return 0
+    local pid="$1" start="$2" envs value file base content="" lines goroot exe root toolenv
     envs="$(tr '\0' '\n' 2>/dev/null <"$proc/$pid/environ")" || return 0
     [[ -n "$envs" ]] || return 0
     awk -F= '$1 ~ /^(GOCACHE|GOCACHEPROG|GOENV|GOROOT|XDG_CONFIG_HOME|HOME)$/ && seen[$1]++ { exit 1 }' <<<"$envs" || return 0
     ! grep -q '^GOCACHEPROG=' <<<"$envs" || return 0
+    exe="$(readlink "$proc/$pid/exe" 2>/dev/null)" || return 0
+    exe="$(realpath -e -- "$exe" 2>/dev/null)" || return 0
+    root="${exe%/bin/go}"
+    [[ "$exe" == "$root/bin/go" && -n "${toolchain_root[$root]:-}" ]] || return 0
+    goroot="$(env_value GOROOT <<<"$envs")"
+    [[ -z "$goroot" || "$goroot" == "$root" ]] || return 0
+    toolenv="$(read_config "$root/go.env" "$start")" || return 0
+    ! grep -q '^GOCACHEPROG=' <<<"$toolenv" || return 0
     value="$(env_value GOCACHE <<<"$envs")"
     file="$(env_value GOENV <<<"$envs")"
     if [[ "$file" != off ]]; then
@@ -489,7 +491,7 @@ gocache_of() {
         # With no GOENV, XDG_CONFIG_HOME or HOME, cmd/go finds no env file either.
         if [[ -n "$file" ]]; then
             plain_path "$file" || return 0
-            content="$(read_env_file "$file" "$start")" || return 0
+            content="$(read_config "$file" "$start" may-be-missing)" || return 0
             ! grep -qE '^(GOCACHEPROG|GOROOT)=' <<<"$content" || return 0
         fi
     fi
@@ -498,13 +500,6 @@ gocache_of() {
         ((lines == 1)) || return 0
         value="$(grep '^GOCACHE=' <<<"$content" | cut -d= -f2-)" || return 0
     fi
-    goroot="$(env_value GOROOT <<<"$envs")"
-    if [[ -n "$goroot" ]]; then
-        plain_path "$goroot" && clean_go_env "$goroot/go.env" "$start" || return 0
-    fi
-    exe="$(readlink "$proc/$pid/exe" 2>/dev/null)" || return 0
-    exe="${exe% (deleted)}"
-    clean_go_env "$(dirname -- "$(dirname -- "$exe")")/go.env" "$start" || return 0
     plain_path "$value" || return 0
     printf '%s\n' "$value"
 }

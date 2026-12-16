@@ -43,15 +43,30 @@ class GocacheCapReach(Harness):
         self.home.mkdir()
         mounts = self.root / "mountinfo"
         _ = mounts.write_text(HOST_MOUNTS, encoding="utf-8")
-        # No toolchain's go.env unless a test makes one under toolchains/.
+        # The toolchains listed for this pass: those under toolchains/. Every go command runs from
+        # go1.27.3's bin/go unless a test says otherwise.
         self.env.update(GOCACHE_CAP_ROOTS=str(self.scratch), MOUNTINFO=str(mounts),
                         GOCACHE_CAP_TOOLCHAINS=f"{self.root}/toolchains/*")
+        self.toolchain = self.make_toolchain(self.root / "toolchains" / "go1.27.3")
         self.df = f"{self.scratch} {NEARLY_FULL}\n"
+
+    def make_toolchain(self, root: Path, go_env: str | None = "GOPROXY=https://proxy.golang.org,direct\n",
+                       layout: str = "bin/go") -> Path:
+        """A Go root with an executable at LAYOUT and, unless GO_ENV is None, a go.env, dated before the
+        go command started. Returns the executable."""
+        exe = root / layout
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        if go_env is not None:
+            _ = (root / "go.env").write_text(go_env, encoding="utf-8")
+            self.settle(root / "go.env")
+        self.settle(root)
+        return exe
 
     def process(self, pid: int, mounts: str, root: str = "/", cwd: bool = True, exe: Path | None = None,
                 environ: dict[str, str] | None = None) -> None:
         """Give stubbed process PID a mount table, a root, a working directory unless CWD is false, an
-        executable (EXE, else a go with no go.env beside it), and, if ENVIRON is given, an environment."""
+        executable (EXE, else the listed go1.27.3), and, if ENVIRON is given, an environment."""
         directory = self.proc / str(pid)
         directory.mkdir(exist_ok=True)
         _ = (directory / "mountinfo").write_text(mounts, encoding="utf-8")
@@ -59,7 +74,7 @@ class GocacheCapReach(Harness):
         if cwd:
             (directory / "cwd").symlink_to(self.root)
         if not os.path.lexists(directory / "exe"):
-            (directory / "exe").symlink_to(exe or self.root / "toolchain" / "bin" / "go")
+            (directory / "exe").symlink_to(exe or self.toolchain)
         if environ is not None:
             _ = (directory / "environ").write_bytes(b"".join(f"{k}={v}\0".encode() for k, v in environ.items()))
 
@@ -122,6 +137,8 @@ class GocacheCapReach(Harness):
         """A go command's environment for one certain way it names its cache, and that cache."""
         if case == "GOCACHE":
             return {"GOCACHE": str(self.lane_b)}, self.lane_b
+        if case == "GOCACHE, and GOROOT its toolchain's root":
+            return {"GOCACHE": str(self.lane_b), "GOROOT": str(self.toolchain.parent.parent)}, self.lane_b
         if case == "GOCACHE, beside a go env file without GOCACHEPROG":
             _ = self.env_file(self.home / ".config" / "go" / "env", "GOPRIVATE=x\n")
             return {"GOCACHE": str(self.lane_b), "HOME": str(self.home)}, self.lane_b
@@ -136,7 +153,8 @@ class GocacheCapReach(Harness):
 
     def test_the_cache_a_running_go_command_names_keeps_its_line(self) -> None:
         for case in ("GOCACHE", "GOCACHE, beside a go env file without GOCACHEPROG",
-                     "GOCACHE, with no go env file since before it started", "the go env file", "GOENV"):
+                     "GOCACHE, with no go env file since before it started", "GOCACHE, and GOROOT its toolchain's root",
+                     "the go env file", "GOENV"):
             with self.subTest(case=case):
                 environ, kept = self.named(case)
                 held = self.entry("held-d", 100 * MIN, cache=kept)
@@ -240,21 +258,32 @@ class GocacheCapReach(Harness):
         elif case == "GOCACHE in the environment, GOCACHEPROG in the go env file":
             _ = self.env_file(env_file, "GOCACHEPROG=/usr/local/bin/cacheprog\n")
             return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), **home)
-        elif case == "a toolchain's go.env names GOCACHEPROG":
-            _ = self.env_file(self.root / "toolchains" / "go1.27.3" / "go.env", "GOCACHEPROG=/usr/local/bin/cacheprog\n")
+        elif case == "its toolchain's go.env names GOCACHEPROG":
+            _ = self.env_file(self.toolchain.parent.parent / "go.env", "GOCACHEPROG=/usr/local/bin/cacheprog\n")
             return self.host_go(4242, LONG, GOCACHE=str(self.lane_a))
-        elif case == "the go.env beside its executable names GOCACHEPROG":
-            _ = self.env_file(sdk / "go.env", "GOCACHEPROG=/usr/local/bin/cacheprog\n")
-            self.process(4242, HOST_MOUNTS, exe=sdk / "bin" / "go", environ={"GOCACHE": str(self.lane_a)})
+        elif case == "its toolchain's go.env removed since it started":
+            # What it read there, a GOCACHEPROG perhaps, cannot be told: a missing go.env is not "none".
+            (self.toolchain.parent.parent / "go.env").unlink()
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a))
+        elif case == "its toolchain's go.env changed since it started":
+            _ = (self.toolchain.parent.parent / "go.env").write_text("GOTOOLCHAIN=auto\n", encoding="utf-8")
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a))
+        elif case == "a toolchain laid out as bin/GOOS_GOARCH/go":
+            exe = self.make_toolchain(self.root / "toolchains" / "cross", layout="bin/linux_amd64/go")
+            self.process(4242, HOST_MOUNTS, exe=exe, environ={"GOCACHE": str(self.lane_a)})
             return go(LONG)
-        elif case == "the go.env in GOROOT names GOCACHEPROG":
-            _ = self.env_file(sdk / "go.env", "GOCACHEPROG=/usr/local/bin/cacheprog\n")
-            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT=str(sdk))
+        elif case == "a toolchain not in the list":
+            exe = self.make_toolchain(self.root / "custom-sdk")
+            self.process(4242, HOST_MOUNTS, exe=exe, environ={"GOCACHE": str(self.lane_a)})
+            return go(LONG)
+        elif case == "GOROOT in the environment is another toolchain":
+            other = self.make_toolchain(self.root / "toolchains" / "go1.26.0").parent.parent
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT=str(other))
         elif case == "a GOROOT line in the go env file":
-            _ = self.env_file(env_file, f"GOROOT={sdk}\n")
+            _ = self.env_file(env_file, f"GOROOT={self.toolchain.parent.parent}\n")
             return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), **home)
         elif case == "a relative GOROOT in the environment":
-            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT="sdk")
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT="toolchains/go1.27.3")
         return go(LONG)
 
     def swap(self, path: Path, text: str) -> None:
@@ -283,9 +312,10 @@ exec {real} "$@"
                      "GOROOT in the environment and the go env file differ", "two GOCACHE lines",
                      "an empty GOCACHE line", "an unreadable executable", "a go env file rewritten while it is read",
                      "GOCACHE in the environment, GOCACHEPROG in the go env file",
-                     "a toolchain's go.env names GOCACHEPROG", "the go.env beside its executable names GOCACHEPROG",
-                     "the go.env in GOROOT names GOCACHEPROG", "a GOROOT line in the go env file",
-                     "a relative GOROOT in the environment"):
+                     "its toolchain's go.env names GOCACHEPROG", "its toolchain's go.env removed since it started",
+                     "its toolchain's go.env changed since it started", "a toolchain laid out as bin/GOOS_GOARCH/go",
+                     "a toolchain not in the list", "GOROOT in the environment is another toolchain",
+                     "a GOROOT line in the go env file", "a relative GOROOT in the environment"):
             with self.subTest(case=case):
                 held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
                 r = self.run_cap(SELF + self.uncertain(case), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
