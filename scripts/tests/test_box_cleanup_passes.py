@@ -215,7 +215,16 @@ class TwoPasses(unittest.TestCase):
         started = time.monotonic()
         r = self.run_pass("--pass", "caps", steps=self.steps(body=body), now=START + 30, BOX_CLEANUP_PASS_SECONDS="3")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertRegex(r.stdout, r"box-cleanup: gocache-cap: removed an unreported amount in [34]s, TIMED OUT after 3s")
+        # Killed at what was left of the pass when it started: up to 3 s, less the second boundaries the
+        # setup crossed.
+        killed = re.search(r"box-cleanup: gocache-cap: removed an unreported amount in \d+s, TIMED OUT after (\d+)s",
+                           r.stdout)
+        if killed is None:
+            self.fail(r.stdout)
+        self.assertIn(int(killed.group(1)), (1, 2, 3), r.stdout)
+        [run] = self.logged()
+        steps = {cast(str, s["step"]): s for s in cast(list[dict[str, object]], run["steps"])}
+        self.assertEqual(steps["gocache-cap"]["exit"], 124)
         self.assertLess(time.monotonic() - started, 20, r.stdout)
         for command in (left, hung):
             found = subprocess.run(["pgrep", "-f", f"^{command}$"], capture_output=True, text=True, check=False)
