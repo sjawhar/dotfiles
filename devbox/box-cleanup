@@ -24,8 +24,8 @@
 #   1. reads the free bytes of every local filesystem;
 #   2. runs each cleaner of its pass in turn, re-reading those filesystems after each one, so the
 #      log says what each cleaner gave back; records as skipped, with the reason, a step whose
-#      target is not on this machine, docker-cap in a later pass of an hour it already ran in, and
-#      a budgeted step the pass has no minute left for;
+#      target is not on this machine, docker-cap in a later pass of an hour a run of it worked in,
+#      and a budgeted step the pass has no minute left for;
 #   3. writes one human line to the journal and one JSON object, naming its pass, to the log;
 #   4. alerts the box-health lead over Envoy when a cleaner of its pass has failed three runs in a
 #      row, and in two more cases, each judged by one pass, and in no others:
@@ -78,27 +78,30 @@ step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 # One global timeout does not fit every cleaner. `docker-cap` was killed at the 30m default on
 # seven consecutive runs (exit 124, reclaimed nothing, 2026-11-11/12) while `nvme-cache-cap`
 # finished in 4s. The step's own lock stops attempts overlapping; this is the hard bound for the run
-# that goes ahead. 2h is what the same prune is given by hand. In the caps pass docker-cap also gets
-# what is left of PASS_SECONDS as its own budget, which it checks between its prune phases, so it
-# runs past the pass only while one phase lasts.
+# that goes ahead. 2h is what the same prune is given by hand. In the caps pass docker-cap is
+# instead killed at what is left of PASS_SECONDS, and given 30 s less as its own budget, which bounds
+# each docker call it makes, so it ends inside the pass (STEP_BUDGET_VAR below).
 declare -A STEP_TIMEOUTS=(
     [docker-cap]="${BOX_CLEANUP_DOCKER_CAP_TIMEOUT:-2h}"
 )
-# The caps pass's time, 14 minutes, so one pass ends before the timer's next one: the steps named in
-# STEP_BUDGET_VAR stop themselves at a budget, and get, in the variable named, what is left of it.
-# A step left less than MIN_STEP_SECONDS waits for the next pass.
+# The caps pass's time, 14 minutes, so one pass ends before the timer's next one. A step named in
+# STEP_BUDGET_VAR gets what is left of it: in the variable named, less BUDGET_GRACE_SECONDS, as the
+# budget it stops itself at, and whole as its own kill (its timeout), so it ends within the pass
+# even when it does not stop itself. A step left less than MIN_STEP_SECONDS waits for the next pass.
 PASS_SECONDS="${BOX_CLEANUP_PASS_SECONDS:-840}"
 if [[ ! "$PASS_SECONDS" =~ ^[1-9][0-9]{0,5}$ ]]; then
     echo "box-cleanup: BOX_CLEANUP_PASS_SECONDS must be a whole number of seconds from 1 to 999999, not '$PASS_SECONDS'" >&2
     exit 2
 fi
 MIN_STEP_SECONDS=120
+BUDGET_GRACE_SECONDS=30
 declare -A STEP_BUDGET_VAR=(
     [docker-cap]=DOCKER_CAP_BUDGET_SECONDS
     [session-scratch-reap]=SESSION_SCRATCH_RUN_SECONDS
 )
-# The steps that run once per UTC hour: in the first pass of the hour that reaches them. A calendar
-# hour, not 3600 s since the last run, so the timer's minute of jitter skips no hour.
+# The steps that run once per UTC hour: in the first pass of the hour that reaches them, and in each
+# later pass of that hour until a run of them works, so a failed run is tried again 15 minutes on. A
+# calendar hour, not 3600 s since the last run, so the timer's minute of jitter skips no hour.
 declare -A STEP_HOURLY=(
     [docker-cap]=1
 )
@@ -361,8 +364,8 @@ json_string() { # minimal JSON escaping for the strings this writes
 #   step_fails         per step, how many attempted runs in a row it has failed
 #   step_last_exit     per step, the exit of its last attempted run, for the message
 #   step_alerted       per step, the streak its alert last went out at
-#   step_last_run      per step in STEP_HOURLY, epoch seconds of the pass it last ran in
-# No step's last success: its timer says when it runs, so nothing here measures from it.
+#   step_last_run      per step in STEP_HOURLY, epoch seconds of the pass of its last run that worked
+# No other step's last success: its timer says when it runs, so nothing here measures from it.
 declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED STEP_LAST_RUN
 zero_days=0 alerted_at=0 zero_checked_at=0
 
@@ -524,8 +527,8 @@ if ((${#only[@]})) && ((${#run_steps[@]} != ${#only[@]})); then
 fi
 
 # Same decision for a preview and a real run. A step runs whenever its pass runs, unless none of its
-# paths is on this machine, it is hourly and already ran in this UTC hour, or it takes a budget and
-# the pass has less than MIN_STEP_SECONDS left; step_budget is then what is left.
+# paths is on this machine, it is hourly and a run of it already worked in this UTC hour, or it
+# takes a budget and the pass has less than MIN_STEP_SECONDS left; step_budget is then what is left.
 step_skip_reason() { # NAME NEEDS; sets skip_reason and step_budget
     local name="$1" needs="$2" path present=no last left
     skip_reason="" step_budget=""
@@ -537,7 +540,7 @@ step_skip_reason() { # NAME NEEDS; sets skip_reason and step_budget
     last="${STEP_LAST_RUN[$name]:-0}"
     if [[ -n "${STEP_HOURLY[$name]:-}" ]] && ((last > 0)) &&
         [[ "$(date -u -d "@$last" +%FT%H)" == "$(date -u -d "@$started_epoch" +%FT%H)" ]]; then
-        skip_reason="hourly, and it ran in the pass of $(date -u -d "@$last" +%H:%MZ); the next hour's first pass runs it"
+        skip_reason="hourly, and its run in the pass of $(date -u -d "@$last" +%H:%MZ) worked; the next hour's first pass runs it"
         return
     fi
     if [[ -n "${STEP_BUDGET_VAR[$name]:-}" ]]; then
@@ -611,10 +614,10 @@ for entry in "${run_steps[@]}"; do
 
     step_start="$(date -u +%s)"
     this_timeout="${STEP_TIMEOUTS[$name]:-$step_timeout}"
-    if [[ -n "${STEP_HOURLY[$name]:-}" ]]; then STEP_LAST_RUN["$name"]="$started_epoch"; fi
     if [[ -n "$step_budget" ]]; then
-        say "$name: ${step_budget}s of the pass left, its budget (${STEP_BUDGET_VAR[$name]})"
-        command="export ${STEP_BUDGET_VAR[$name]}=$step_budget; $command"
+        say "$name: ${step_budget}s of the pass left: it stops itself at $((step_budget - BUDGET_GRACE_SECONDS))s (${STEP_BUDGET_VAR[$name]}) and is killed at ${step_budget}s"
+        command="export ${STEP_BUDGET_VAR[$name]}=$((step_budget - BUDGET_GRACE_SECONDS)); $command"
+        this_timeout="${step_budget}s"
     fi
     output="$(timeout "$this_timeout" bash -c "$command" 2>&1)"
     rc=$?
@@ -663,9 +666,11 @@ for entry in "${run_steps[@]}"; do
         failed_steps+=("$name")
         STEP_FAILS["$name"]=$((${STEP_FAILS[$name]:-0} + 1))
     else
-        # The first run that works clears both the streak and the fact that it was said.
+        # The first run that works clears both the streak and the fact that it was said. An hourly
+        # step's hour is spent only by a run that works: a failed one runs again in the next pass.
         STEP_FAILS["$name"]=0
         STEP_ALERTED["$name"]=0
+        if [[ -n "${STEP_HOURLY[$name]:-}" ]]; then STEP_LAST_RUN["$name"]="$started_epoch"; fi
     fi
     if [[ -n "$reclaimed" ]]; then
         said_freed="removed $(human "$reclaimed")"

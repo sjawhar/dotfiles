@@ -120,8 +120,27 @@ class TwoPasses(unittest.TestCase):
         skipped = [s for run in self.logged() for s in cast(list[dict[str, object]], run["steps"])
                    if s["step"] == "docker-cap" and s.get("skipped")]
         self.assertEqual(len(skipped), 5, skipped)
-        self.assertIn("hourly, and it ran in the pass of 00:00Z; the next hour's first pass runs it",
+        self.assertIn("hourly, and its run in the pass of 00:00Z worked; the next hour's first pass runs it",
                       cast(str, skipped[0]["reason"]))
+
+    def test_a_failed_docker_cap_runs_again_in_the_next_pass_of_the_hour(self) -> None:
+        # Sol's probe of 2026-12-16: docker-cap exiting 3 still spent its hour, and the next pass
+        # skipped it. Only a run that works spends the hour.
+        failing = self.steps(body={"docker-cap": "exit 3;"})
+        r = self.run_pass("--pass", "caps", steps=failing, now=START + 30)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("docker-cap", self.called())
+        self.assertEqual(self.state("caps")["step_last_run"], {})
+        self.assertEqual(cast(dict[str, int], self.state("caps")["step_fails"])["docker-cap"], 1)
+        ran: list[bool] = []
+        for now in (START + 15 * 60 + 20, START + 30 * 60 + 5):
+            self.calls.unlink()
+            r = self.run_pass("--pass", "caps", now=now)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            ran.append("docker-cap" in self.called())
+        self.assertEqual(ran, [True, False])
+        self.assertEqual(self.state("caps")["step_last_run"], {"docker-cap": START + 15 * 60 + 20})
+        self.assertEqual(cast(dict[str, int], self.state("caps")["step_fails"])["docker-cap"], 0)
 
     def test_docker_cap_and_the_reaper_get_what_is_left_of_the_pass(self) -> None:
         body = {"docker-cap": f"echo docker=$DOCKER_CAP_BUDGET_SECONDS >>{self.calls};",
@@ -131,9 +150,9 @@ class TwoPasses(unittest.TestCase):
         budgets = dict(c.split("=") for c in self.called() if "=" in c)
         self.assertEqual(sorted(budgets), ["docker", "reap"])
         for name, value in budgets.items():
-            self.assertTrue(800 <= int(value) <= 840, (name, value))
-        self.assertRegex(r.stdout, r"box-cleanup: docker-cap: \d+s of the pass left, its budget "
-                                   r"\(DOCKER_CAP_BUDGET_SECONDS\)")
+            self.assertTrue(770 <= int(value) <= 810, (name, value))
+        self.assertRegex(r.stdout, r"box-cleanup: docker-cap: (\d+)s of the pass left: it stops itself at \d+s "
+                                   r"\(DOCKER_CAP_BUDGET_SECONDS\) and is killed at \1s")
 
     def test_a_pass_the_caps_used_up_holds_docker_cap_and_the_reaper_for_the_next(self) -> None:
         # A 125-second pass whose caps take 6 s leaves under 2 minutes: docker-cap and the reaper wait,

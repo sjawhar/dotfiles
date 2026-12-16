@@ -90,10 +90,33 @@ image_ages="${DOCKER_CAP_IMAGE_AGES:-24h 12h 6h 2h}"
 # measured from the last SUCCESS, so the step restarted every tick and never finished: the
 # budget breaks that loop even when the job outgrows its bound again. 75 min, not 58: a budget
 # equal to the last measurement turns the next slightly-worse run straight back into a kill,
-# and the figure grows with the backlog. The caller's own timeout stays above it (2h).
+# and the figure grows with the backlog. box-cleanup's caps pass sets it to what is left of its own
+# 14 minutes. Every docker call runs under it (docker_bounded): a phase that would start once the
+# budget is spent does not start, and one still running when it runs out is stopped there, so the
+# script ends within the budget, not merely checks it between phases.
 budget_seconds="${DOCKER_CAP_BUDGET_SECONDS:-4500}"
 _start_epoch="$(date -u +%s)"
 over_budget() { (( $(date -u +%s) - _start_epoch >= budget_seconds )); }
+# docker_bounded ARGS...: `docker ARGS...`, killed when the budget runs out (10 s after TERM, KILL);
+# exits 124 without starting when it already has.
+docker_bounded() {
+    local left=$((budget_seconds - ($(date -u +%s) - _start_epoch)))
+    ((left > 0)) || return 124
+    timeout -k 10 "$left" docker "$@"
+}
+# bounded_out ARGS...: the last line of `docker ARGS...` under docker_bounded. A call the budget
+# stops, or never starts, prints nothing, says so on stderr and is not an error; any other failure
+# is.
+bounded_out() {
+    local out rc=0
+    out="$(docker_bounded "$@" | tail -1)" || rc=$?
+    if ((rc == 124 || rc == 137)); then
+        echo "docker-cap: the budget of ${budget_seconds}s ran out at docker $*; stopped there" >&2
+        return 0
+    fi
+    ((rc == 0)) || return "$rc"
+    printf '%s\n' "$out"
+}
 
 # What this run gave back, summed from each prune's own "Total reclaimed space:" line. Docker's
 # figure, not the filesystem's: other writers share this disk, so a df difference across an hour
@@ -134,12 +157,12 @@ to_bytes() {
 
 cache_bytes() {
     local total
-    total="$(docker builder du | awk -F'\t' '$1 == "Total:" { print $NF }')"
+    total="$(docker_bounded builder du | awk -F'\t' '$1 == "Total:" { print $NF }')" || return 1
     [[ -n "$total" ]] || return 1
     to_bytes "$total"
 }
 
-if ! root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)" || [[ -z "$root" ]]; then
+if ! root="$(docker_bounded info --format '{{.DockerRootDir}}' 2>/dev/null)" || [[ -z "$root" ]]; then
     echo "docker-cap: the Docker daemon does not answer; nothing to do"
     exit 0
 fi
@@ -157,7 +180,12 @@ before="$(free_bytes)"
 echo "docker-cap: $root is ${pct}% used, over ${high}%"
 
 cap_bytes="$(to_bytes "$cache_cap")"
-cache="$(cache_bytes)"
+# cache is -1 once the budget stops a `docker builder du`: not measured, so no cache pass runs on it.
+if ! cache="$(cache_bytes)"; then
+    over_budget || exit 1
+    echo "docker-cap: budget of ${budget_seconds}s reached before the cache passes; skipping them"
+    cache=-1
+fi
 for age in $cache_ages; do
     if ((cache <= cap_bytes)); then
         break
@@ -166,10 +194,10 @@ for age in $cache_ages; do
         echo "docker-cap: budget of ${budget_seconds}s reached during the cache passes; stopping here and keeping what was freed"
         break
     fi
-    _out="$(docker builder prune --force --all --filter "until=$age" | tail -1)"
+    _out="$(bounded_out builder prune --force --all --filter "until=$age")"
     note_reclaimed "$_out"
     echo "build cache is $((cache / 1000000000)) GB, over $cache_cap: records unused for $age: $_out"
-    cache="$(cache_bytes)"
+    cache="$(cache_bytes)" || { cache=-1; break; }
 done
 # A record no build has used inside the shortest age still counts against the cap, and on a box
 # that builds all day most of the cache is that young: on 2026-11-02 at 13:03Z the four ages
@@ -179,22 +207,26 @@ done
 # It stops at the records a running build holds, so the cache can stay above the cap; the line
 # below says how much of what is left could still go.
 if ((cache > cap_bytes)) && ! over_budget; then
-    _out="$(docker builder prune --force --all --max-used-space "$cache_cap" | tail -1)"
+    _out="$(bounded_out builder prune --force --all --max-used-space "$cache_cap")"
     note_reclaimed "$_out"
     echo "build cache is $((cache / 1000000000)) GB after the age passes: asking BuildKit for $cache_cap: $_out"
-    cache="$(cache_bytes)"
+    cache="$(cache_bytes)" || cache=-1
 fi
 left=""
-if ((cache > cap_bytes)); then
-    left=", of which $(docker builder du 2> /dev/null | awk '/^Reclaimable:/{print $2}') could still go once its builds end"
+if ((cache > cap_bytes)) && ! over_budget; then
+    left=", of which $(docker_bounded builder du 2>/dev/null | awk '/^Reclaimable:/{print $2}' || true) could still go once its builds end"
 fi
-echo "build cache is now $((cache / 1000000000)) GB, cap $cache_cap$left"
+if ((cache < 0)); then
+    echo "build cache size not read after the cache passes: the budget ran out or docker builder du failed; cap $cache_cap"
+else
+    echo "build cache is now $((cache / 1000000000)) GB, cap $cache_cap$left"
+fi
 
 # `docker system df` prints the Images row as "TOTAL ACTIVE SIZE RECLAIMABLE", the last as
 # "332.2GB (85%)"; take the size and drop the share.
 images_reclaimable() {
     local r
-    r="$(docker system df | awk '$1 == "Images" { print $(NF-1) }')"
+    r="$(docker_bounded system df | awk '$1 == "Images" { print $(NF-1) }')" || return 1
     [[ -n "$r" ]] || return 1
     to_bytes "$r"
 }
@@ -220,9 +252,14 @@ pull_in_flight() {
 }
 if pull_in_flight; then
     echo "a docker pull is in flight: skipping every image pass this run, since an image pulled by digest is untagged the moment it lands and pruning one mid-pull breaks it"
-    _out="$(docker volume prune --force | tail -1)"
-    note_reclaimed "$_out"
-    echo "unused anonymous volumes: $_out"
+    _out=""
+    if over_budget; then
+        echo "docker-cap: budget of ${budget_seconds}s reached before the volume pass; skipping it"
+    else
+        _out="$(bounded_out volume prune --force)"
+        note_reclaimed "$_out"
+        echo "unused anonymous volumes: $_out"
+    fi
     after="$(free_bytes)"
     echo "docker-cap: free space on $root went from $((before / 1000000000)) GB to $((after / 1000000000)) GB; now $(used_pct)% used"
     echo "docker-cap: reclaimed-bytes: $reclaimed_total"
@@ -232,11 +269,11 @@ images_cap_bytes="$(to_bytes "$images_cap")"
 if over_budget; then
     echo "docker-cap: budget of ${budget_seconds}s reached before the image passes; skipping them and keeping what was freed"
 elif ! reclaimable="$(images_reclaimable)"; then
-    _out="$(docker image prune --force --filter until=24h | tail -1)"
+    _out="$(bounded_out image prune --force --filter until=24h)"
     note_reclaimed "$_out"
     echo "untagged images: cannot read the reclaimable image total; running the 24 h pass only: $_out"
 elif ((reclaimable <= images_cap_bytes)); then
-    _out="$(docker image prune --force --filter until=24h | tail -1)"
+    _out="$(bounded_out image prune --force --filter until=24h)"
     note_reclaimed "$_out"
     echo "reclaimable images are $((reclaimable / 1000000000)) GB, at or under $images_cap: untagged images older than 24 h: $_out"
 else
@@ -248,7 +285,7 @@ else
             echo "docker-cap: budget of ${budget_seconds}s reached during the image passes; stopping here and keeping what was freed"
             break
         fi
-        _out="$(docker image prune --force --filter "until=$age" | tail -1)"
+        _out="$(bounded_out image prune --force --filter "until=$age")"
         note_reclaimed "$_out"
         echo "reclaimable images are $((reclaimable / 1000000000)) GB, over $images_cap: untagged images older than $age: $_out"
         reclaimable="$(images_reclaimable)" || break
@@ -257,9 +294,14 @@ else
     # in use by somebody; the next hourly run takes whatever has aged past it since.
     echo "reclaimable images are now $((reclaimable / 1000000000)) GB, cap $images_cap"
 fi
-_out="$(docker volume prune --force | tail -1)"
-note_reclaimed "$_out"
-echo "unused anonymous volumes: $_out"
+_out=""
+if over_budget; then
+    echo "docker-cap: budget of ${budget_seconds}s reached before the volume pass; skipping it"
+else
+    _out="$(bounded_out volume prune --force)"
+    note_reclaimed "$_out"
+    echo "unused anonymous volumes: $_out"
+fi
 after="$(free_bytes)"
 # Other writers share this filesystem, so the change in free space is not only these prunes.
 echo "docker-cap: free space on $root went from $((before / 1000000000)) GB to $((after / 1000000000)) GB; now $(used_pct)% used"

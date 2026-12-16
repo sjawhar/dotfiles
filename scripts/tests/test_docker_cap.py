@@ -19,6 +19,7 @@ removes; it logs every prune so a test can assert which ones ran, and in which o
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -39,6 +40,7 @@ case "$1 ${2:-}" in
     ;;
 "builder prune")
     printf '%s\n' "$*" >>"$STUB_LOG"
+    sleep "${STUB_PRUNE_SECONDS:-0}"
     age=""
     for arg in "$@"; do [[ $arg == until=* ]] && age="${arg#until=}"; done
     freed="$(awk -v a="${age%h}" -v s="$(cat "$STUB_STATE")" -v r="${STUB_REMOVES:-}" '
@@ -55,6 +57,7 @@ case "$1 ${2:-}" in
     ;;
 "image prune" | "volume prune")
     printf '%s\n' "$*" >>"$STUB_LOG"
+    sleep "${STUB_PRUNE_SECONDS:-0}"
     echo "Total reclaimed space: 0B"
     ;;
 *)
@@ -192,6 +195,21 @@ class DockerCapTest(unittest.TestCase):
         log = self.log.read_text()
         self.assertIn("image prune --force --filter until=24h", log)
         self.assertIn("volume prune --force", log)
+
+    def test_a_prune_that_outruns_the_budget_is_stopped_and_nothing_starts_after_it(self):
+        """Sol's probe of 2026-12-16: with DOCKER_CAP_BUDGET_SECONDS=1 a 2 s builder prune used
+        the budget up, a 2 s volume prune still ran, and the step ended after 4.23 s. Every docker
+        call now runs under what is left of the budget, so the prune is stopped at it and no
+        later phase starts."""
+        started = time.monotonic()
+        out = self.run_cap(65.1 * GB, 97, removes=f"48:{GB}", DOCKER_CAP_BUDGET_SECONDS="2",
+                           STUB_PRUNE_SECONDS="30")
+        took = time.monotonic() - started
+        self.assertLess(took, 6, out)
+        self.assertEqual(self.log.read_text().splitlines(), ["builder prune --force --all --filter until=48h"])
+        self.assertIn("reached before the image passes; skipping them", out)
+        self.assertIn("reached before the volume pass; skipping it", out)
+        self.assertIn("docker-cap: reclaimed-bytes: 0\n", out)
 
 
 if __name__ == "__main__":

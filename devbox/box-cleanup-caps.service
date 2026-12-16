@@ -1,13 +1,14 @@
 [Unit]
 Description=box-cleanup's caps pass every 15 minutes: the cache caps, Docker hourly and dead sessions' scratch, with one log and its alerts
 Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
-# gocache-cap and nvme-cache-cap first, then docker-cap in the first pass of each UTC hour, then
-# session-scratch-reap last (box-cleanup-caps.timer). docker-cap and the reaper get what is left of
-# the pass's 14 minutes as their own budget, so a pass ends before the next one starts unless one of
-# docker-cap's prune phases runs long. A unit of its own, so no daily sweep holds the caps back: on
-# 2026-12-16 one pass that ran every cleaner ran over an hour, and gocache-cap did not run from
-# 03:37Z to 04:29Z while /mnt/scratch filled (devbox/box-cleanup.md). This pass also judges the
-# disks' floors. No ConditionPath* here: each step carries its own, which devbox/box-cleanup checks.
+# gocache-cap and nvme-cache-cap first, then docker-cap in the first pass of each UTC hour (and the
+# later ones of that hour until a run of it works), then session-scratch-reap last
+# (box-cleanup-caps.timer). docker-cap and the reaper are killed at what is left of the pass's 14
+# minutes, and stop themselves 30 s earlier, so they end before the next pass starts. A unit of its
+# own, so no daily sweep holds the caps back: on 2026-12-16 one pass that ran every cleaner ran over
+# an hour, and gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled
+# (devbox/box-cleanup.md). This pass also judges the disks' floors. No ConditionPath* here: each
+# step carries its own, which devbox/box-cleanup checks.
 
 [Service]
 Type=oneshot
@@ -19,8 +20,9 @@ Environment=MISE_DATA_DIR=%h/.mise
 # Both passes write the journal as box-cleanup, so `journalctl --user -t box-cleanup` shows them
 # both; they also share one log, ~/.local/state/box-cleanup/log.jsonl.
 SyslogIdentifier=box-cleanup
-# The hard bound if every step ran to its own kill: the two caps and the reaper at 30 minutes each
-# (BOX_CLEANUP_STEP_TIMEOUT) and docker-cap at 2 hours (BOX_CLEANUP_DOCKER_CAP_TIMEOUT), 3.5 hours;
-# 4 hours leaves the script room to write its log and alert. A normal pass ends inside 14 minutes.
-TimeoutStartSec=4h
+# The hard bound if every step ran to its own kill: the two caps at 30 minutes each
+# (BOX_CLEANUP_STEP_TIMEOUT), after which docker-cap and the reaper find under 2 minutes of the
+# pass left and wait for the next; 75 minutes leaves the script room to write its log and alert. A
+# normal pass ends inside 14 minutes.
+TimeoutStartSec=75min
 ExecStart=%h/.dotfiles/devbox/box-cleanup --pass caps

@@ -12,13 +12,14 @@ Both timers catch up a run missed while the box was down. Both passes write the 
 `box-cleanup` and append to one log.
 
 **The caps pass keeps to its 15 minutes.** The two cache caps run first. `docker-cap` and the
-reaper come after them, and each gets what is left of the pass's 14 minutes (`PASS_SECONDS`) as
-its own budget (`DOCKER_CAP_BUDGET_SECONDS`, `SESSION_SCRATCH_RUN_SECONDS`), at which it stops by
-itself and keeps what it freed. A step left less than 2 minutes waits for the next pass. The
-reaper resumes where it stopped. So a pass ends before the timer's next one, with one exception:
-`docker-cap` checks its budget between its prune phases, so a single long phase can run past the
-14 minutes, and the next caps pass waits for it. `docker-cap` runs once per UTC hour, in the first
-caps pass of the hour that reaches it.
+reaper come after them, and each is killed at what is left of the pass's 14 minutes
+(`PASS_SECONDS`) and gets 30 s less as its own budget (`DOCKER_CAP_BUDGET_SECONDS`,
+`SESSION_SCRATCH_RUN_SECONDS`), at which it stops by itself and keeps what it freed. `docker-cap`
+runs each `docker` call under what is left of its budget, so a phase that would start after the
+budget does not start, and a phase still running at the budget is stopped there. A step left less
+than 2 minutes waits for the next pass. The reaper resumes where it stopped. So a pass ends before
+the timer's next one. `docker-cap` runs once per UTC hour: in the first caps pass of the hour that
+reaches it, and again in each later pass of that hour until a run of it works.
 
 INFRA-993 folded the box's timers into about four
 (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). These two timers, with
@@ -38,20 +39,21 @@ recorded, and that something speaks when the cleaning stops working.
 | `session-tmp-reap` | daily | costly TMPDIR census (409-828 s measured); still report only |
 | `gocache-cap` | caps, first | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, and, past 50 GB in a cache on a filesystem more than 90% used, unused for as little as 70 min (see "`gocache-cap` on a nearly full disk" below); never one the oldest running `go` command of any user may hold |
 | `nvme-cache-cap` | caps | cheap usage checks; uv, cargo, Go module, Hugging Face, Playwright, mise, Puppeteer, pip and bun caches under their own caps; over a cap, a cache goes by a rename to a sibling, and only when no process holds it (`devbox/proc-holds.sh`) and none of its tool's reading commands runs |
-| `docker-cap` | caps, once per UTC hour, with what is left of the pass as its budget, killed at 2 h | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal |
+| `docker-cap` | caps, once per UTC hour until a run works, with what is left of the pass as its budget and its kill | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal |
 | `session-scratch-reap` | caps, last, with what is left of the pass as its deadline | only scratch directories whose session is gone; never one a process of this user holds, nor one holding another user's entry. Every 15 minutes because daily it met a whole day of dead sessions at once and ran into the 30-minute limit (2026-11-18 to 11-20), where a run with little to remove takes 3-15 s |
 
 The commands and environments are unchanged. A pass runs its steps in this order every time its
-timer fires, except that `docker-cap` runs once per UTC hour and a budgeted step with under 2
-minutes left waits for the next pass. Each step keeps the `ConditionPath*` its own unit had: a step
-whose target is not on this machine is recorded as `skipped`, with a reason and a null exit, and
-keeps its failure streak and last exit. A failure or 30-minute timeout is counted and the rest run.
+timer fires, except that `docker-cap` runs only until a run of it works in that UTC hour and a
+budgeted step with under 2 minutes left waits for the next pass. Each step keeps the
+`ConditionPath*` its own unit had: a step whose target is not on this machine is recorded as
+`skipped`, with a reason and a null exit, and keeps its failure streak and last exit. A failure or
+30-minute timeout is counted and the rest run.
 
 Each pass keeps its own state, so passes running at once never write over each other's:
 `~/.local/state/box-cleanup/state.json` for the daily pass and `caps-state.json` beside it for the
 caps pass. The state holds each step's failure streak, last exit and alert, the daily pass's
-freed-nothing count, and when `docker-cap` last ran. The state of a step the pass no longer has is
-dropped at its next run, so its old failure streak holds back no alert.
+freed-nothing count, and when a run of `docker-cap` last worked. The state of a step the pass no
+longer has is dropped at its next run, so its old failure streak holds back no alert.
 
 ## What one run records
 
@@ -146,8 +148,9 @@ That makes two timers for the cleaners where INFRA-993 had one, and four on the 
 "about 4" Sami chose.
 
 Each unit's `TimeoutStartSec` is the bound if every step ran to its own kill: 2 hours for the daily
-pass (three steps, each killed at 30 minutes), and 4 hours for the caps pass (three at 30 minutes,
-`docker-cap` at 2 hours), though a normal caps pass ends inside 14 minutes.
+pass (three steps, each killed at 30 minutes), and 75 minutes for the caps pass (the two caps at 30
+minutes each, after which `docker-cap` and the reaper find under 2 minutes left and wait), though a
+normal caps pass ends inside 14 minutes.
 
 A cap running beside the daily pass is safe. Each cap deletes only inside its own caches, behind
 its own guards: no Go build cache entry a running `go` command may hold, and no cache a process
