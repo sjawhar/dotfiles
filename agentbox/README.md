@@ -45,8 +45,8 @@ before `install.sh`.) The commands that test a change to a box, and the rules fo
 | --- | --- | --- |
 | Ubuntu 24.04, x86-64, kernel 6.8 or later | the Sysbox `installers/sysbox.sh` pins supports it | the OS |
 | Host user with uid 1000 | the session in the box runs as uid 1000 (`ubuntu`), and bind mounts keep the host's owners, so another uid likely cannot write its mounted home paths (not tested) | the OS |
-| Passwordless `sudo` for `mount`/`umount` | each box's disk image is loop-mounted with `sudo -n mount -o loop`; without it, start boxes with `--disk 0` (no disk limit), and run `doctor` with `AGENTBOX_DISK=0` | your sudoers |
-| Tailscale, joined to your tailnet | boxes resolve names through Tailscale's resolver first | Tailscale's own install; `installers/tailscale.sh` works only on Sami's devbox |
+| Passwordless `sudo` for `mount`/`umount`, and on a Google Cloud VM for writing and loading a systemd-resolved drop-in | each box's disk image is loop-mounted with `sudo -n mount -o loop`; without it, start boxes with `--disk 0` (no disk limit), and run `doctor` with `AGENTBOX_DISK=0`. On a Google Cloud VM whose host resolves through systemd-resolved, no box starts until the drop-in is written (**DNS**, below) | your sudoers |
+| Tailscale, joined to your tailnet | boxes resolve names through Tailscale's resolver first, or through the host's own resolver on a Google Cloud VM (**DNS**, below) | Tailscale's own install; `installers/tailscale.sh` works only on Sami's devbox |
 | Docker Engine, and your user in the `docker` group | runs the boxes | `installers/docker.sh`; log in again after it adds you to the group |
 | Sysbox CE at `installers/sysbox.sh`'s pin, registered as the Docker runtime `sysbox-runc` | every box runs under it | `installers/sysbox.sh` |
 | The dotfiles at `~/.dotfiles` (boxes always mount that path) | the launcher reads the image source, the mounts list and `agent-secrets/` from there | `git clone https://github.com/sjawhar/dotfiles ~/.dotfiles`, then `~/.dotfiles/install.sh` |
@@ -162,6 +162,12 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   libraries act as the VM's service account, or as the account `~/.config/agent-identity/account` names, whose
   tokens the relay mints (`installers/agent-identity.sh`). Elsewhere it is a plain relay for the AWS metadata
   service (`AWS_EC2_METADATA_SERVICE_ENDPOINT`). AgentBox adds no metadata firewall to nested workloads.
+- **DNS.** A box asks Tailscale's resolver, 100.100.100.100, then Cloudflare's, 1.1.1.1. On a Google Cloud VM
+  (`scripts/on-google-vm`) whose `/etc/resolv.conf` names systemd-resolved's stub, 127.0.0.53, and no other
+  server, a box asks that resolver instead, on the box network's gateway, so it resolves every name as the host
+  does, the tailnet's names included. The launcher writes `/etc/systemd/resolved.conf.d/agentbox-dns.conf`
+  (`DNSStubListenerExtra=<gateway>`) with `sudo -n`, restarts systemd-resolved when that file changes, and
+  starts no box while systemd-resolved does not listen on the gateway.
 - **Broker route.** A new box on a Google Cloud VM with the metadata relay gets the `metadata` route from
   `~/.config/agent-secrets/env.local` (`AGENT_SECRETS_MACHINE_IDENTITY` and `AGENT_SECRETS_MACHINE_AUDIENCE`).
   A session there can trade the relay's identity at the secrets broker. A box gets no route if the host has

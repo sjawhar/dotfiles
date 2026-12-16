@@ -180,6 +180,13 @@ declare -A CLONE_SPARSE=([agent-c]='/* !/tasks/ /tasks/*/basic_info.json')
 APP_GIT=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path "GIT_CONFIG_VALUE_0=$DOTFILES_DIR/gh-app-routes.gitconfig" git)
 RUNTIME=sysbox-runc
 NETWORK=agentbox
+# The servers a box asks for names (`docker run --dns`): Tailscale's resolver, then Cloudflare's,
+# unless ensure_box_dns points the box at its host's own resolver.
+BOX_DNS_ARGS=(--dns 100.100.100.100 --dns 1.1.1.1)
+# The systemd-resolved drop-in ensure_box_dns writes, and the resolv.conf it reads; a test points
+# both at files of its own.
+BOX_DNS_DROP_IN="${AGENTBOX_DNS_DROP_IN:-/etc/systemd/resolved.conf.d/agentbox-dns.conf}"
+HOST_RESOLV_CONF="${AGENTBOX_RESOLV_CONF:-/etc/resolv.conf}"
 # Resource limits per box (dispatch://INFRA-702). A box that runs away is stopped by its own
 # cgroup, and no other box is touched. Measured on sami-rocqperf 2026-10-31 over 44 live agent
 # sessions (RSS+swap of each session's process tree; RSS overcounts shared pages): memory p50
@@ -1948,6 +1955,45 @@ ensure_network() {
     NETWORK_GATEWAY="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$NETWORK")"
     NETWORK_SUBNET="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NETWORK")"
     [[ -n "$NETWORK_GATEWAY" && -n "$NETWORK_SUBNET" ]] || die "network $NETWORK has no IPv4 gateway/subnet"
+    ensure_box_dns
+}
+
+# On a Google VM (scripts/on-google-vm) whose resolv.conf names systemd-resolved's stub,
+# 127.0.0.53, and no other server, a box asks that resolver too, so it resolves every name as its
+# host does (dispatch://INFRA-7414). A box that asked Tailscale's resolver would get the tailnet's
+# answers for the names of the services on Theorem's VPC network, and reach them over the tailnet's
+# subnet routers, while a host that resolves those names through its own VPC network reaches them
+# there. `docker run --dns` takes servers, not routes per domain, so resolved answers on the
+# box network's gateway as well (DNSStubListenerExtra in BOX_DNS_DROP_IN), and the box gets that
+# address alone. resolved answers any sender on such a listener, and binds its address before
+# docker makes the bridge at boot (systemd v255, src/resolve/resolved-dns-stub.c: the localhost
+# check is the main stub's alone, and the extra listener sets IP_FREEBIND). resolved reads a
+# drop-in only when it starts, so it is restarted when the drop-in changes, and only then: a
+# restart drops the questions in flight.
+#
+# Anywhere else BOX_DNS_ARGS stays as it is: on a laptop, on an Azure VM, and on a Google VM whose
+# resolv.conf names another server, such as the file tailscaled writes when it manages DNS itself,
+# in which case resolved does not hold the tailnet's names.
+ensure_box_dns() {
+    "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null || return 0
+    [[ "$(awk '$1 == "nameserver" { print $2 }' "$HOST_RESOLV_CONF" 2>/dev/null)" == 127.0.0.53 ]] || return 0
+    local want="# Written by scripts/agentbox (ensure_box_dns).
+[Resolve]
+DNSStubListenerExtra=$NETWORK_GATEWAY"
+    if [[ "$(cat "$BOX_DNS_DROP_IN" 2>/dev/null)" != "$want" ]]; then
+        # Written beside its path and renamed over it, so a resolved that something else restarts
+        # meanwhile never reads half a file.
+        # shellcheck disable=SC2016 # the inner sh expands $1 and $t
+        printf '%s\n' "$want" \
+            | sudo -n sh -c 'umask 022 && mkdir -p "${1%/*}" && t="$(mktemp "$1.XXXXXX")" && cat >"$t" && chmod 0644 "$t" && mv -f "$t" "$1"' sh "$BOX_DNS_DROP_IN" \
+            || die "could not write $BOX_DNS_DROP_IN with 'sudo -n', so systemd-resolved cannot answer boxes on $NETWORK_GATEWAY; no box was started"
+        sudo -n systemctl restart systemd-resolved \
+            || die "systemd-resolved did not restart after $BOX_DNS_DROP_IN changed (journalctl -u systemd-resolved); no box was started"
+        echo "agentbox: systemd-resolved answers boxes on $NETWORK_GATEWAY ($BOX_DNS_DROP_IN)" >&2
+    fi
+    wait_for bash -c "ss -Hlnu 'sport = :53' | grep -qF ' $NETWORK_GATEWAY:53 '" \
+        || die "systemd-resolved does not answer on $NETWORK_GATEWAY:53, which $BOX_DNS_DROP_IN asks of it (journalctl -u systemd-resolved); no box was started"
+    BOX_DNS_ARGS=(--dns "$NETWORK_GATEWAY")
 }
 
 # Host forwarders as transient user units, restarted if socat dies. TCP ones
@@ -4164,7 +4210,7 @@ cmd_new() {
     # --log-driver none: stdout is the omp TUI's redraw stream, gigabytes a day
     # per box that nothing reads (the transcript is in ~/.omp; attach is live).
     box_run "$box" "$use_broker" "$1" docker run --init --runtime "$RUNTIME" --name "$box" --hostname "$box" --log-driver none \
-        --network "$NETWORK" --dns 100.100.100.100 --dns 1.1.1.1 \
+        --network "$NETWORK" "${BOX_DNS_ARGS[@]}" \
         "${RESOURCE_ARGS[@]}" \
         -w "$workdir" "${tty[@]}" ${add_hosts[@]+"${add_hosts[@]}"} \
         "${mounts[@]}" "${env[@]}" "${user_env[@]}" "$tag" "${cmd[@]}"
@@ -11229,7 +11275,7 @@ cmd_doctor() {
     # entrypoint has finished — inner dockerd up, ghcr login done — once that sleep exists. It
     # carries the same limits a session's box does, so doctor tests what `new` actually starts.
     set_resource_args
-    if docker run -d --init --runtime "$RUNTIME" --name "$box" --network "$NETWORK" --dns 100.100.100.100 --dns 1.1.1.1 \
+    if docker run -d --init --runtime "$RUNTIME" --name "$box" --network "$NETWORK" "${BOX_DNS_ARGS[@]}" \
         "${RESOURCE_ARGS[@]}" \
         -w "$ws" "${mounts[@]}" "${env[@]}" "$tag" sleep 1800 >/dev/null; then
         until docker exec "$box" pgrep -x sleep >/dev/null 2>&1 || (( --tries == 0 )); do sleep 1; done
