@@ -1,17 +1,21 @@
 #!/bin/bash
-# box-cleanup: the box's disk cleaners in two passes, on two timers, with one log.
+# box-cleanup: the box's disk cleaners in four passes, one systemd timer each, with one log.
 #
-# The seven cleaners' minimum intervals live beside their commands. Two user timers fire every 15
-# minutes: box-cleanup.timer runs the sweeps pass (the temp-file sweeps, session-scratch-reap and
-# docker-cap, each when its interval is due), and box-cleanup-caps.timer runs the caps pass,
-# `box-cleanup --caps` (the cache caps in CAP_STEPS, every time). INFRA-993 folded the seven
-# cleaners' timers into one (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b), but a
-# pass is one sequential run, systemd starts no run of a unit while one is active, and the sweeps
-# take up to 28 minutes each (the daily walks) or 2 hours (docker-cap): on 2026-12-16 the pass that
-# started at 03:30Z ran over an hour, and gocache-cap did not run from 03:37Z to 04:29Z while
-# /mnt/scratch filled. A timer of its own is the standard way to keep a 15-minute job running
-# beside a long one. Both passes are this script, write the journal as box-cleanup, and append to
-# one log.
+# Each step of STEPS names its pass, and each pass has its own user unit and timer, which alone say
+# when it runs; nothing here gates a step by time:
+#   daily   box-cleanup.service, daily: tmp-empty-prune, tmp-stale-reap, session-tmp-reap
+#   hourly  box-cleanup-hourly.service, hourly: docker-cap
+#   reap    box-cleanup-reap.service, every 15 minutes: session-scratch-reap
+#   caps    box-cleanup-caps.service, every 15 minutes: gocache-cap, nvme-cache-cap
+# systemd starts no run of a unit while one is active, so one unit for every cleaner let a long one
+# hold back the rest: on 2026-12-16 the single pass that started at 03:30Z ran over an hour, and
+# gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled. INFRA-993 folded the
+# seven cleaners' timers into one (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b);
+# a timer per cadence is the standard way to keep a 15-minute job running beside hourly and daily
+# ones, and it replaces the minimum intervals this script used to check against each step's last
+# success. The reaper has a timer of its own rather than the caps', since its 25-minute deadline
+# would hold the caps back, as docker-cap's two hours would hold it. Every pass is this script,
+# writes the journal as box-cleanup, and appends to one log.
 #
 # THIS IS A SCHEDULE AND A LOG, NOT A NEW DELETION POLICY. Each cleaner is run as it stands,
 # unchanged, with its own caps, its own ages and its own refusals. Nothing here decides what to
@@ -20,44 +24,44 @@
 #
 # What one run of a pass does:
 #   1. reads the free bytes of every local filesystem;
-#   2. runs each due cleaner of its pass in turn, re-reading those filesystems after each one, so
-#      the log says what each cleaner gave back; records deliberate skips with their reason;
+#   2. runs each cleaner of its pass in turn, re-reading those filesystems after each one, so the
+#      log says what each cleaner gave back; records a step whose target is not on this machine as
+#      skipped, with the reason;
 #   3. writes one human line to the journal and one JSON object, naming its pass, to the log;
 #   4. alerts the box-health lead over Envoy when a cleaner of its pass has failed three runs in a
-#      row, and, in the sweeps pass only, in two more cases, and in no others:
+#      row, and in two more cases, each judged by one pass, and in no others:
 #        - a filesystem is under its floor AFTER the run (the floors disk-fill-watch alerts at:
 #          18 GiB on /, 84 GB on /mnt/nvme, 20 GiB elsewhere, each held to a tenth of its own
 #          filesystem as disk-fill-watch holds them, so a small partition is not floored at a
-#          size it never has);
+#          size it never has): the caps pass, which runs every 15 minutes, after the caps;
 #        - the run freed nothing at all on three days running, which is what a cleaner that has
-#          quietly stopped working looks like from outside.
-#      The caps pass leaves both to the sweeps pass: it runs as often, so a floor would be said
-#      twice, and a cache cap whose caches are under their caps is right to free nothing for days.
+#          quietly stopped working looks like from outside: the daily pass. The other passes free
+#          nothing for days when that is right (caches under their caps, Docker under its mark,
+#          no session gone).
 #
-# A step that fails is counted, said, and does not stop the rest: a broken docker-cap must not
-# keep /tmp from being swept. unit-health-watch reports a unit itself if a run never ends.
+# A step that fails is counted, said, and does not stop the rest: a broken tmp-empty-prune must
+# not keep /tmp from being swept. unit-health-watch reports a unit itself if a run never ends.
 #
 # The free-bytes figures are what the filesystem gained across that step, not a measurement of
-# what the cleaner deleted: 80 agent sessions write to these disks throughout, the other pass
+# what the cleaner deleted: 80 agent sessions write to these disks throughout, the other passes
 # among them. A step can therefore read as negative, which the log prints as it is.
 #
-#   box-cleanup                 the sweeps pass: run due cleaners, log, alert if a rule says so
-#   box-cleanup --caps          the caps pass instead; combines with every option below
-#   box-cleanup --dry-run       print due/skipped steps and the filesystems, run nothing
-#   box-cleanup --only NAME     select one cleaner of the pass (repeatable); its interval still holds
+#   box-cleanup [--pass PASS]   run the pass (daily, hourly, reap or caps; daily by default)
+#   box-cleanup --dry-run       print the pass's steps and the filesystems, run nothing
+#   box-cleanup --only NAME     select one cleaner of the pass (repeatable)
 #   box-cleanup --no-alert      run and log, send nothing
 #   box-cleanup --report        print the log's last runs and the pass's state, run nothing
 #
-# Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the sweeps pass's state),
-# BOX_CLEANUP_CAPS_STATE (the caps pass's; caps-state.json beside the other by default),
-# BOX_CLEANUP_LOG, BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF (a command
-# printing df's output, so a test can feed it filesystems that are not this machine's),
-# BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can run stand-in
-# cleaners).
+# Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the state file of the pass that
+# runs; by default state.json for the daily pass and <pass>-state.json for the others, in
+# $XDG_STATE_HOME/box-cleanup), BOX_CLEANUP_LOG, BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT,
+# BOX_CLEANUP_DF (a command printing df's output, so a test can feed it filesystems that are not
+# this machine's), BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can
+# run stand-in cleaners).
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
-state_file="${BOX_CLEANUP_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/state.json}"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup"
 log_file="${BOX_CLEANUP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/log.jsonl}"
 # Where Envoy actually is, read from the same file the `envoy` CLI reads, so the two cannot drift.
 # The old default, http://127.0.0.1:9020, has nothing listening on it: measured 2026-11-12, curl
@@ -73,11 +77,9 @@ envoy_url="${envoy_url:-http://envoy-hub.tail12ec1c.ts.net:9020}"
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 # One global timeout does not fit every cleaner. `docker-cap` was killed at the 30m default on
 # seven consecutive runs (exit 124, reclaimed nothing, 2026-11-11/12) while `nvme-cache-cap`
-# finished in 4s, and a SIGKILL leaves no success recorded, so its hourly gate -- which measures
-# from the last SUCCESS -- never advances and the step starts again on the next tick. The step's
-# own lock now stops those attempts overlapping; this gives the one that runs a bound that fits
-# the job. 2h is what the same prune is given by hand; the service's TimeoutStartSec is 4h, and
-# docker-cap is the last step, so it cannot crowd the others out.
+# finished in 4s. The step's own lock stops attempts overlapping; this gives the one that runs a
+# bound that fits the job. 2h is what the same prune is given by hand, and the hourly pass, which
+# runs it alone, has 2 h 15 min (box-cleanup-hourly.service).
 declare -A STEP_TIMEOUTS=(
     [docker-cap]="${BOX_CLEANUP_DOCKER_CAP_TIMEOUT:-2h}"
 )
@@ -94,11 +96,11 @@ BOX_HEALTH_TOPIC="notifications.role.lead-box-health"
 BOX_HEALTH_FALLBACK_SESSION="01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
 # One Envoy notice, and the detail is in the log this names. The sibling watches use 600.
 MESSAGE_LIMIT=600
-# Days of freeing nothing before the second rule speaks. Three, not one: a box whose caches are
-# already under their caps and whose sessions all still live frees nothing on a quiet day, and
-# that is not a fault. Three such days in a row is.
+# Days of freeing nothing before the second rule speaks. Three, not one: a box whose temporary
+# directories are all young frees nothing on a quiet day, and that is not a fault. Three such
+# days in a row is.
 ZERO_DAYS=3
-# Keep the freed-nothing observation daily even for repeated --only cache-cap passes.
+# Keep the freed-nothing observation daily even for repeated --only passes run by hand.
 ZERO_INTERVAL=86400
 # Runs in a row one cleaner may fail before it is said. The same three, for the same reason: a
 # single failure is a busy box or a lock held, three is a cleaner that has stopped working.
@@ -122,11 +124,9 @@ floor_for() { # floor_for MOUNT TOTAL_BYTES
     echo "$floor"
 }
 
-# The cleaners, in the order they run. Cheapest and most self-contained first, so a long
-# docker-cap cannot keep the small sweeps from happening at all. The cache caps in CAP_STEPS
-# below run in the caps pass, the rest in the sweeps pass.
+# The cleaners, and the pass each runs in; a pass runs its cleaners in this order.
 #
-#   <name>|<minimum interval in seconds>|<paths one of which must exist>|<command>
+#   <name>|<pass>|<paths one of which must exist>|<command>
 #
 # Each is run exactly as its own timer ran it, with the same environment and the same condition.
 # The paths are that unit's own `ConditionPathIsDirectory`/`ConditionPathExists` lines, which
@@ -138,26 +138,16 @@ floor_for() { # floor_for MOUNT TOTAL_BYTES
 user="$(id -un)"
 STEPS=(
     # Walks over many temporary entries: keep the daily empty-directory sweep.
-    "tmp-empty-prune|86400|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|$here/tmp-empty-prune"
+    "tmp-empty-prune|daily|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|$here/tmp-empty-prune"
     # A /tmp walk with a 1680-second budget is daily work, not a cheap usage check.
-    "tmp-stale-reap|86400|/tmp|TMP_REAP_RUN_SECONDS=1680 $here/tmp-stale-reap --apply"
-    # Each agent session's own scratch directory, removed once the session is gone: every pass,
-    # not daily. Once a day it met a whole day of dead sessions at once (449 directories in the
-    # run that started 2026-11-20T23:36Z), and the first run of the day ran into the 30-minute
-    # step limit on 2026-11-18, 11-19 and 11-20 (log.jsonl), where a pass with little to remove
-    # took 3-15 s (every pass from 02:30Z to 06:01Z on 2026-11-21). Its deadline ends a long
-    # removal inside that limit, and the next pass carries it on.
-    "session-scratch-reap|0|/mnt/nvme/$user/session-tmp /mnt/scratch/$user/session-tmp|SESSION_SCRATCH_RUN_SECONDS=1500 $here/session-scratch-reap"
+    "tmp-stale-reap|daily|/tmp|TMP_REAP_RUN_SECONDS=1680 $here/tmp-stale-reap --apply"
     # The report-only TMPDIR census took 409-828 seconds when that comment was written; on
     # 2026-11-06 it ran past the 30-minute step timeout on every pass, so box-cleanup exited 1
     # daily and unit-health-watch alarmed on a unit whose cleaners had all worked. Its own walk
     # budget defaults to 7200s, longer than the step it runs inside. Give it one that fits, as
     # tmp-stale-reap does: the script keeps every entry whose walk it could not finish, so a cut
     # walk reports less and removes nothing extra, while a SIGKILL at 30m reports nothing.
-    "session-tmp-reap|86400|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|TMP_REAP_WALK_SECONDS=1500 $here/session-scratch-reap --tmp"
-    # Cheap cap checks; their own usage thresholds decide whether trimming is needed.
-    "gocache-cap|0|/mnt/scratch/$user /mnt/nvme/$user $HOME/.cache|$here/gocache-cap"
-    "nvme-cache-cap|0|/mnt/nvme/$user|$here/nvme-cache-cap"
+    "session-tmp-reap|daily|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|TMP_REAP_WALK_SECONDS=1500 $here/session-scratch-reap --tmp"
     # Docker checks its filesystem against DOCKER_CAP_HIGH_PCT (default 80%) before acting, so on
     # a box UNDER that mark this costs one df. On a box over it, it does the whole job: measured
     # 2026-11-05 at 439 s, freeing 30.0 GB, with /mnt/nvme at 92%. Every 15 minutes that would be
@@ -165,40 +155,45 @@ STEPS=(
     # lane's pull is how four digest pulls died that afternoon. Hourly keeps the fix that matters
     # -- the 388 GB that accumulated inside ONE daily window is now caught within an hour, 24x
     # sooner -- at 12% duty instead of 50%.
-    "docker-cap|3600|/var/run/docker.sock|$here/docker-cap"
+    "docker-cap|hourly|/var/run/docker.sock|$here/docker-cap"
+    # Each agent session's own scratch directory, removed once the session is gone: every 15
+    # minutes, not daily. Once a day it met a whole day of dead sessions at once (449 directories
+    # in the run that started 2026-11-20T23:36Z), and the first run of the day ran into the
+    # 30-minute step limit on 2026-11-18, 11-19 and 11-20 (log.jsonl), where a pass with little to
+    # remove took 3-15 s (every pass from 02:30Z to 06:01Z on 2026-11-21). Its deadline ends a long
+    # removal inside that limit, and the next pass carries it on.
+    "session-scratch-reap|reap|/mnt/nvme/$user/session-tmp /mnt/scratch/$user/session-tmp|SESSION_SCRATCH_RUN_SECONDS=1500 $here/session-scratch-reap"
+    # The cache caps: cheap while their caches are under their caps, and they hold back a disk that
+    # fills by the hour, so they have a pass and a timer of their own. Running one beside another
+    # pass is safe: each deletes only inside its own caches, behind its own guards (no entry a
+    # running go command may hold; no cache a process holds or one of its readers uses). Builds
+    # write those caches and lanes remove them all the time, and the one other step that deletes
+    # there, session-scratch-reap, removes a dead session's whole directory, a cache inside it
+    # included; gocache-cap takes a cache gone under it as gone (#468).
+    "gocache-cap|caps|/mnt/scratch/$user /mnt/nvme/$user $HOME/.cache|$here/gocache-cap"
+    "nvme-cache-cap|caps|/mnt/nvme/$user|$here/nvme-cache-cap"
 )
+PASSES=(daily hourly reap caps)
 
 # A test supplies its own cleaners; see the overrides above.
 if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
     mapfile -t STEPS <<<"$BOX_CLEANUP_STEPS"
 fi
 
-# The cache caps: the caps pass runs these, and the sweeps pass all the others. They are cheap
-# while their caches are under their caps, and they hold back a disk that fills by the hour, so
-# they must not wait for a sweep. Running one beside a sweep is safe: each deletes only inside its
-# own caches, behind its own guards (no entry a running go command may hold; no cache a process
-# holds or one of its readers uses). Builds write those caches and lanes remove them all the time,
-# and the one sweep that deletes there, session-scratch-reap, removes a dead session's whole
-# directory, a cache inside it included; gocache-cap takes a cache gone under it as gone (#468).
-CAP_STEPS=(gocache-cap nvme-cache-cap)
-
-# is_cap NAME: whether NAME is one of CAP_STEPS.
-is_cap() {
-    local cap
-    for cap in "${CAP_STEPS[@]}"; do [[ "$cap" == "$1" ]] && return 0; done
-    return 1
-}
-
 usage() {
-    echo "usage: box-cleanup [--caps] [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
+    echo "usage: box-cleanup [--pass daily|hourly|reap|caps] [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
     exit 2
 }
 
-dry_run=no no_alert=no report=no caps=no
+dry_run=no no_alert=no report=no pass=daily
 only=()
 while (($#)); do
     case "$1" in
-        --caps) caps=yes ;;
+        --pass)
+            shift
+            [[ $# -gt 0 ]] || usage
+            pass="$1"
+            ;;
         --dry-run) dry_run=yes ;;
         --no-alert) no_alert=yes ;;
         --report) report=yes ;;
@@ -216,21 +211,23 @@ while (($#)); do
     shift
 done
 
-# The pass this run is, and its own state: each pass keeps its own steps' streaks and successes,
-# so two passes running at once never write over each other's.
-if [[ "$caps" == yes ]]; then
-    pass=caps
-    state_file="${BOX_CLEANUP_CAPS_STATE:-$(dirname "$state_file")/caps-state.json}"
+if [[ " ${PASSES[*]} " != *" $pass "* ]]; then
+    echo "box-cleanup: no pass '$pass'; the passes are ${PASSES[*]}" >&2
+    usage
+fi
+
+# The pass's own state: each pass keeps its own steps' streaks, so two passes running at once never
+# write over each other's. The daily pass keeps the file all seven cleaners shared before the
+# passes were split.
+if [[ "$pass" == daily ]]; then
+    state_file="${BOX_CLEANUP_STATE:-$state_dir/state.json}"
 else
-    pass=sweeps
+    state_file="${BOX_CLEANUP_STATE:-$state_dir/$pass-state.json}"
 fi
 pass_steps=()
 for entry in "${STEPS[@]}"; do
-    if is_cap "${entry%%|*}"; then
-        if [[ "$pass" == caps ]]; then pass_steps+=("$entry"); fi
-    elif [[ "$pass" == sweeps ]]; then
-        pass_steps+=("$entry")
-    fi
+    IFS='|' read -r _ step_pass _ <<<"$entry"
+    if [[ "$step_pass" == "$pass" ]]; then pass_steps+=("$entry"); fi
 done
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -341,23 +338,23 @@ json_string() { # minimal JSON escaping for the strings this writes
     printf '%s' "$text"
 }
 
-# The state this job keeps between runs, in one small JSON file:
+# The state each pass keeps between its runs, in one small JSON file:
 #   zero_days          consecutive eligible daily observations that gained nothing anywhere
 #   zero_checked_at    epoch seconds of the last observation or gain; no faster than daily
 #   alerted_at_days    the zero_days the second alert last went out at, so it says it once
 #   step_fails         per step, how many attempted runs in a row it has failed
 #   step_last_exit     per step, the exit of its last attempted run, for the message
 #   step_alerted       per step, the streak its alert last went out at
-#   step_last_success  per step, epoch seconds when its last successful run finished
-declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED STEP_LAST_SUCCESS
+# No step's last success: its timer says when it runs, so nothing here measures from it.
+declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED
 zero_days=0 alerted_at=0 zero_checked_at=0
 
 load_state() {
     [[ -r "$state_file" ]] || return 0
     local kind name value steps=()
-    # Only the steps of this pass keep their state: a step this script no longer has, or one the
-    # other pass now runs, would stay in every failing-step alert with its old streak, and so keep
-    # the zero-reclaim alert from ever going out.
+    # Only the steps of this pass keep their state: a step this script no longer has, or one
+    # another pass now runs, would stay in every failing-step alert with its old streak, and so
+    # keep the zero-reclaim alert from ever going out.
     steps=("${pass_steps[@]%%|*}")
     while read -r kind name value; do
         case "$kind" in
@@ -367,7 +364,6 @@ load_state() {
             fail) STEP_FAILS["$name"]="$value" ;;
             exit) STEP_LAST_EXIT["$name"]="$value" ;;
             alerted) STEP_ALERTED["$name"]="$value" ;;
-            success) STEP_LAST_SUCCESS["$name"]="$value" ;;
         esac
     done < <(
         python3 - "$state_file" "${steps[@]}" <<'PY' 2>/dev/null
@@ -389,8 +385,7 @@ if checked_at is None:
     except (KeyError, TypeError, ValueError):
         checked_at = 0
 print("zero_checked_at", int(checked_at))
-for key, prefix in (("step_fails", "fail"), ("step_last_exit", "exit"), ("step_alerted", "alerted"),
-                    ("step_last_success", "success")):
+for key, prefix in (("step_fails", "fail"), ("step_last_exit", "exit"), ("step_alerted", "alerted")):
     for name, value in (data.get(key) or {}).items():
         if name and " " not in name and name in steps:
             print(prefix, name, int(value))
@@ -406,11 +401,11 @@ write_state() {
     mkdir -p "$(dirname "$state_file")" 2>/dev/null
     local name steps
     local -A names=()
-    for name in "${!STEP_FAILS[@]}" "${!STEP_LAST_SUCCESS[@]}"; do names["$name"]=1; done
+    for name in "${!STEP_FAILS[@]}"; do names["$name"]=1; done
     steps="$(mktemp)" || return 1
     for name in "${!names[@]}"; do
-        printf '%s\t%d\t%d\t%d\t%d\n' "$name" "${STEP_FAILS[$name]:-0}" \
-            "${STEP_LAST_EXIT[$name]:-0}" "${STEP_ALERTED[$name]:-0}" "${STEP_LAST_SUCCESS[$name]:-0}"
+        printf '%s\t%d\t%d\t%d\n' "$name" "${STEP_FAILS[$name]:-0}" \
+            "${STEP_LAST_EXIT[$name]:-0}" "${STEP_ALERTED[$name]:-0}"
     done >"$steps"
     python3 -c "$WRITE_STATE_PY" "$state_file" "$(stamp)" "$zero_days" "$alerted_at" "$zero_checked_at" "$steps"
     rm -f "$steps"
@@ -419,13 +414,13 @@ write_state() {
 read -r -d '' WRITE_STATE_PY <<'PY' || true
 import json, sys
 path, at, zero_days, alerted_at, zero_checked_at, steps = sys.argv[1:7]
-fails, exits, alerted, successes = {}, {}, {}, {}
+fails, exits, alerted = {}, {}, {}
 for line in open(steps):
     parts = line.rstrip("\n").split("\t")
-    if len(parts) != 5:
+    if len(parts) != 4:
         continue
-    name, fail, code, said, success = parts
-    fails[name], exits[name], alerted[name], successes[name] = int(fail), int(code), int(said), int(success)
+    name, fail, code, said = parts
+    fails[name], exits[name], alerted[name] = int(fail), int(code), int(said)
 json.dump({
     "at": at,
     "zero_days": int(zero_days),
@@ -434,7 +429,6 @@ json.dump({
     "step_fails": fails,
     "step_last_exit": exits,
     "step_alerted": alerted,
-    "step_last_success": successes,
 }, open(path, "w"), indent=1, sort_keys=True)
 open(path, "a").write("\n")
 PY
@@ -496,28 +490,25 @@ done
 if ((${#only[@]})) && ((${#run_steps[@]} != ${#only[@]})); then
     echo "box-cleanup: --only named a step the $pass pass does not have; its steps are:" >&2
     for entry in "${pass_steps[@]}"; do echo "  ${entry%%|*}" >&2; done
-    if [[ "$pass" == sweeps ]]; then
-        echo "box-cleanup: the cache caps (${CAP_STEPS[*]}) are the caps pass's: add --caps" >&2
-    else
-        echo "box-cleanup: the other steps are the sweeps pass's: leave out --caps" >&2
-    fi
+    for wanted in "${only[@]}"; do
+        for entry in "${STEPS[@]}"; do
+            IFS='|' read -r name step_pass _ <<<"$entry"
+            if [[ "$name" == "$wanted" && "$step_pass" != "$pass" ]]; then
+                echo "box-cleanup: $name is the $step_pass pass's: add --pass $step_pass" >&2
+            fi
+        done
+    done
     exit 2
 fi
 
-# Same decision for a preview and a real run. Missing state means the step is due; failures
-# never postpone a retry, since only a successful completion advances the interval.
-step_skip_reason() { # NAME INTERVAL NEEDS NOW; sets skip_reason
-    local name="$1" interval="$2" needs="$3" now="$4" path present=no last elapsed
+# Same decision for a preview and a real run: a step runs whenever its pass runs, unless none of
+# its paths is on this machine.
+step_skip_reason() { # NEEDS; sets skip_reason
+    local needs="$1" path present=no
     skip_reason=""
     for path in $needs; do [[ -e "$path" ]] && present=yes; done
     if [[ "$present" == no ]]; then
         skip_reason="none of its paths is on this machine ($needs)"
-        return
-    fi
-    last="${STEP_LAST_SUCCESS[$name]:-0}"
-    elapsed=$((now - last))
-    if ((interval > 0 && last > 0 && elapsed < interval)); then
-        skip_reason="minimum interval ${interval}s not elapsed (${elapsed}s since last success; $((interval - elapsed))s remaining)"
     fi
 }
 
@@ -529,19 +520,19 @@ if [[ "$dry_run" == yes ]]; then
     echo "box-cleanup --dry-run: nothing is run."
     echo "steps of the $pass pass:"
     for entry in "${run_steps[@]}"; do
-        IFS='|' read -r name interval needs command <<<"$entry"
-        step_skip_reason "$name" "$interval" "$needs" "$started_epoch"
+        IFS='|' read -r name _ needs command <<<"$entry"
+        step_skip_reason "$needs"
         printf '  %-22s %s\n' "$name" "$command"
-        printf '  %-22s minimum interval %ss; %s\n' "" "$interval" "${skip_reason:+skipped: $skip_reason}"
-        [[ -n "$skip_reason" ]] || printf '  %-22s due; one of these exists: %s\n' "" "$needs"
+        if [[ -n "$skip_reason" ]]; then
+            printf '  %-22s skipped: %s\n' "" "$skip_reason"
+        else
+            printf '  %-22s runs; one of these exists: %s\n' "" "$needs"
+        fi
     done
-    if [[ "$pass" == sweeps ]]; then
-        echo "the cache caps (${CAP_STEPS[*]}) run in the caps pass: box-cleanup --caps, from box-cleanup-caps.timer"
-    fi
-    if [[ "$pass" == sweeps ]]; then
+    if [[ "$pass" == caps ]]; then
         echo "filesystems, and the floor each is judged against after the run:"
     else
-        echo "filesystems (the sweeps pass judges their floors):"
+        echo "filesystems (the caps pass judges their floors):"
     fi
     read_free
     for mount in $(mounts_sorted); do
@@ -559,9 +550,9 @@ read_free
 declare -A BEFORE
 summary=() json_steps=() failed_steps=() unmeasured=() failed=0 total_freed=0 total_gained=0 attempted=0
 for entry in "${run_steps[@]}"; do
-    IFS='|' read -r name interval needs command <<<"$entry"
+    IFS='|' read -r name _ needs command <<<"$entry"
 
-    step_skip_reason "$name" "$interval" "$needs" "$started_epoch"
+    step_skip_reason "$needs"
     if [[ -n "$skip_reason" ]]; then
         say "$name: skipped, $skip_reason"
         summary+=("$name skipped")
@@ -625,7 +616,6 @@ for entry in "${run_steps[@]}"; do
         # The first run that works clears both the streak and the fact that it was said.
         STEP_FAILS["$name"]=0
         STEP_ALERTED["$name"]=0
-        STEP_LAST_SUCCESS["$name"]=$((step_start + step_seconds))
     fi
     if [[ -n "$reclaimed" ]]; then
         said_freed="removed $(human "$reclaimed")"
@@ -662,10 +652,10 @@ done
 # alert about the wrong thing. Skipped steps are not evidence: a pass must attempt work.
 # Observations stay at least a day apart, and the first run that reclaims anything clears the
 # streak. That errs towards silence, so the failing-step rule below carries the sharper signal.
-# The caps pass never counts: a cache cap whose caches are under their caps frees nothing for days,
-# and that is right.
+# Only the daily pass counts: the others free nothing for days when that is right (caches under
+# their caps, Docker under its mark, no session gone).
 zero_counted=no
-if [[ "$pass" == caps ]]; then
+if [[ "$pass" != daily ]]; then
     :
 elif ((total_freed > 0)); then
     zero_days=0
@@ -730,8 +720,9 @@ json_line="$(
     printf '%s\n' "$json_line" >&9
 } 9>>"$log_file"
 
-# What it speaks about, and nothing else. The floors are the sweeps pass's to judge.
-if [[ "$no_alert" == no && "$pass" == sweeps ]] && ((${#low[@]})); then
+# What it speaks about, and nothing else. The floors are the caps pass's to judge: it runs every 15
+# minutes, and after the caps, which hold back the disks that fill fastest.
+if [[ "$no_alert" == no && "$pass" == caps ]] && ((${#low[@]})); then
     tell "DISK UNDER ITS FLOOR AFTER THE CLEANUP on $(hostname -s): $(join_with '; ' "${low[@]}"). Due cleaners ran; $(human "$total_gained") came back. Read $log_file for skipped steps, and disk-fill-watch's report for the writers."
 fi
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Every 15 minutes: box-cleanup's session-scratch reaper (box-cleanup-reap.service)
+
+[Timer]
+# Every 15 minutes: once a day the reaper met a whole day of dead sessions at once and ran into its
+# 30-minute limit (2026-11-18 to 11-20). Keep the jitter within a minute, and catch a missed run
+# after downtime.
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

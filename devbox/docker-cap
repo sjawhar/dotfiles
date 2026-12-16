@@ -86,8 +86,8 @@ image_ages="${DOCKER_CAP_IMAGE_AGES:-24h 12h 6h 2h}"
 # A BUDGET THE SCRIPT KEEPS ITSELF, so a long run ends as a success with what it freed rather
 # than as a SIGKILL with nothing. Measured 2026-11-12: this job took 3460s (57.7 min) on its
 # first completed run, after seven consecutive runs died at box-cleanup's 1800s step timeout
-# with `exit 124, reclaimed nothing`. A kill records no success, and docker-cap's hourly gate
-# measures from the last SUCCESS, so the step restarted every tick and never finished: the
+# with `exit 124, reclaimed nothing`. A kill recorded no success, and docker-cap's hourly gate then
+# measured from the last SUCCESS, so the step restarted every tick and never finished: the
 # budget breaks that loop even when the job outgrows its bound again. 75 min, not 58: a budget
 # equal to the last measurement turns the next slightly-worse run straight back into a kill,
 # and the figure grows with the backlog. The caller's own timeout stays above it (2h).

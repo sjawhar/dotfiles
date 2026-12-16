@@ -8,7 +8,8 @@
 #
 # Standalone installer, not sourced by install.sh. Run it on the host (never inside an
 # agentbox, which has its own ~/.config/systemd that the host manager never reads) after a
-# reset, after adding a name to the list, or whenever you want to be sure.
+# reset, after adding a name to the list, or whenever you want to be sure. scripts/dotfiles-sync
+# runs it after every update of a dev box's ~/.dotfiles.
 #
 #   installers/expected-timers.sh            arm every timer in the list
 #   installers/expected-timers.sh --check    say what is wrong, change nothing
@@ -27,6 +28,13 @@ if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]];
     echo "expected-timers: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
     echo "  Run $0 from a host shell instead." >&2
     exit 1
+fi
+
+# A unit file an update changed in place takes effect only once the manager reads it again, and a
+# timer already enabled and running is counted below without being touched, so reload first: a
+# timer whose schedule changed, or a service whose command did, then runs as its file now says.
+if [[ "$check" == no ]]; then
+    systemctl --user daemon-reload
 fi
 
 armed=0 already=0 left=0 failed=0

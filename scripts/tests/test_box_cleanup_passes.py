@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""devbox/box-cleanup runs in two passes on two timers: the sweeps, and the cache caps beside them.
+"""devbox/box-cleanup runs in four passes, one systemd timer each: daily, hourly, reap and caps.
 
 A pass is one sequential run, and systemd starts no run of a unit while one is active. On 2026-12-16
-the single pass that started at 03:30Z ran over an hour, so gocache-cap, which ran every pass, did not
-run from 03:37Z to 04:29Z while /mnt/scratch filled. The cache caps (gocache-cap, nvme-cache-cap) now
-run as `box-cleanup --caps` from box-cleanup-caps.timer, and box-cleanup.timer runs the other steps.
-Each pass keeps its own state, both append to one log, and the floor and freed-nothing alerts stay
-with the sweeps pass.
+the single pass that ran every cleaner started at 03:30Z and ran over an hour, so gocache-cap did not
+run from 03:37Z to 04:29Z while /mnt/scratch filled. Each cadence now has its own unit and timer, the
+script gates nothing by time, each pass keeps its own state, all append to one log, the floor alert is
+the caps pass's and the freed-nothing rule the daily pass's.
 
-Technique: the real script, with BOX_CLEANUP_STEPS set to stand-in steps named as the real ones that
-append their name to a calls file, and the state, log, df, HOME and TMPDIR in a temporary directory;
-Envoy is a closed local port, so an alert shows as COULD NOT SEND on stderr and reaches nobody.
+Technique: the real script, with BOX_CLEANUP_STEPS set to stand-in steps named and passed as the real
+ones, each appending its name to a calls file, and the state, log, df, HOME and TMPDIR in a temporary
+directory; Envoy is a closed local port, so an alert shows as COULD NOT SEND on stderr and reaches
+nobody.
 """
 
 from __future__ import annotations
@@ -25,16 +25,22 @@ from pathlib import Path
 from typing import cast, final, override
 
 DOTFILES = Path(__file__).resolve().parents[2]
-SCRIPT = DOTFILES / "devbox" / "box-cleanup"
-SWEEPS = ["tmp-empty-prune", "tmp-stale-reap", "session-scratch-reap", "session-tmp-reap", "docker-cap"]
-CAPS = ["gocache-cap", "nvme-cache-cap"]
+DEVBOX = DOTFILES / "devbox"
+SCRIPT = DEVBOX / "box-cleanup"
+# The real steps' passes, in STEPS order.
+PASSES = {"daily": ["tmp-empty-prune", "tmp-stale-reap", "session-tmp-reap"], "hourly": ["docker-cap"],
+          "reap": ["session-scratch-reap"], "caps": ["gocache-cap", "nvme-cache-cap"]}
+UNITS = {"daily": "box-cleanup", "hourly": "box-cleanup-hourly", "reap": "box-cleanup-reap",
+         "caps": "box-cleanup-caps"}
+SCHEDULES = {"daily": "daily", "hourly": "hourly", "reap": "*:0/15", "caps": "*:0/15"}
 
 
 @final
-class TwoPasses(unittest.TestCase):
+class FourPasses(unittest.TestCase):
     root: Path = Path()
     calls: Path = Path()
     log: Path = Path()
+    state_dir: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -43,25 +49,26 @@ class TwoPasses(unittest.TestCase):
         self.root = Path(tmp.name)
         self.calls = self.root / "calls"
         self.log = self.root / "log.jsonl"
+        self.state_dir = self.root / "xdg-state" / "box-cleanup"
 
     def steps(self, reclaimed: int = 1, body: dict[str, str] | None = None) -> list[str]:
-        """Every real step's name, in the real order, as a stand-in that records its run."""
+        """Every real step, in its real pass, as a stand-in that records its run."""
         body = body or {}
-        return [f"{name}|0|{self.root}|echo {name} >>{self.calls}; {body.get(name, '')} echo reclaimed-bytes: {reclaimed}"
-                for name in ["tmp-empty-prune", "tmp-stale-reap", "session-scratch-reap", "session-tmp-reap",
-                             "gocache-cap", "nvme-cache-cap", "docker-cap"]]
+        return [f"{name}|{pass_}|{self.root}|echo {name} >>{self.calls}; {body.get(name, '')} "
+                f"echo reclaimed-bytes: {reclaimed}" for pass_, names in PASSES.items() for name in names]
+
+    def env(self, steps: list[str] | None = None, df: str = "") -> dict[str, str]:
+        return {"PATH": os.environ["PATH"], "HOME": str(self.root), "TMPDIR": str(self.root),
+                "XDG_STATE_HOME": str(self.root / "xdg-state"), "XDG_CONFIG_HOME": str(self.root / "xdg-config"),
+                "BOX_CLEANUP_LOG": str(self.log), "BOX_CLEANUP_DF": df or f"echo {self.root} 500000000000 1000000000000",
+                "BOX_CLEANUP_ENVOY_URL": "http://127.0.0.1:9",
+                "BOX_CLEANUP_STEPS": "\n".join(steps if steps is not None else self.steps())}
 
     def run_pass(self, *args: str, steps: list[str] | None = None, df: str = "",
                  alert: bool = False) -> subprocess.CompletedProcess[str]:
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "TMPDIR": str(self.root),
-               "XDG_STATE_HOME": str(self.root / "xdg-state"), "XDG_CONFIG_HOME": str(self.root / "xdg-config"),
-               "BOX_CLEANUP_STATE": str(self.root / "state.json"), "BOX_CLEANUP_LOG": str(self.log),
-               "BOX_CLEANUP_DF": df or f"echo {self.root} 500000000000 1000000000000",
-               "BOX_CLEANUP_ENVOY_URL": "http://127.0.0.1:9",
-               "BOX_CLEANUP_STEPS": "\n".join(steps if steps is not None else self.steps())}
         flags = [] if alert else ["--no-alert"]
-        return subprocess.run(["bash", str(SCRIPT), *flags, *args], env=env, capture_output=True, text=True,
-                              timeout=120, check=False)
+        return subprocess.run(["bash", str(SCRIPT), *flags, *args], env=self.env(steps, df), capture_output=True,
+                              text=True, timeout=120, check=False)
 
     def called(self) -> list[str]:
         return self.calls.read_text(encoding="utf-8").split() if self.calls.exists() else []
@@ -70,133 +77,125 @@ class TwoPasses(unittest.TestCase):
         return [cast(dict[str, object], json.loads(line))
                 for line in self.log.read_text(encoding="utf-8").splitlines()]
 
-    def state(self, name: str) -> dict[str, object]:
-        return cast(dict[str, object], json.loads((self.root / name).read_text(encoding="utf-8")))
+    def state(self, pass_: str) -> dict[str, object]:
+        name = "state.json" if pass_ == "daily" else f"{pass_}-state.json"
+        return cast(dict[str, object], json.loads((self.state_dir / name).read_text(encoding="utf-8")))
 
-    def test_the_caps_pass_runs_the_cache_caps_and_nothing_else(self) -> None:
-        r = self.run_pass("--caps")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.called(), CAPS)
-        [run] = self.logged()
-        self.assertEqual(run["pass"], "caps", run)
-        self.assertEqual([cast(dict[str, object], s)["step"] for s in cast(list[object], run["steps"])], CAPS)
-        self.assertIn("box-cleanup: caps pass: gocache-cap 1 B, nvme-cache-cap 1 B; reclaimed 2 B", r.stdout)
+    def test_each_pass_runs_its_own_steps_every_time(self) -> None:
+        # Two runs in a row: no step waits for an interval, its timer is what says when.
+        for pass_, names in PASSES.items():
+            for _ in range(2):
+                r = self.run_pass("--pass", pass_)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.called(), names * 2, pass_)
+            self.calls.unlink()
+        self.assertEqual([run["pass"] for run in self.logged()], [p for p in PASSES for _ in range(2)])
 
-    def test_the_sweeps_pass_runs_every_other_step(self) -> None:
+    def test_the_default_pass_is_the_daily_one(self) -> None:
         r = self.run_pass()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.called(), SWEEPS)
-        [run] = self.logged()
-        self.assertEqual(run["pass"], "sweeps", run)
+        self.assertEqual(self.called(), PASSES["daily"])
+        self.assertIn("box-cleanup: daily pass: tmp-empty-prune 1 B, tmp-stale-reap 1 B, session-tmp-reap 1 B", r.stdout)
+
+    def test_an_unknown_pass_is_refused(self) -> None:
+        r = self.run_pass("--pass", "weekly")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("no pass 'weekly'; the passes are daily hourly reap caps", r.stderr)
+        self.assertEqual(self.called(), [])
 
     def test_each_pass_keeps_its_own_state(self) -> None:
-        # The single pass's state still holds the caps' old streak; the sweeps pass drops it, and the
-        # caps pass starts its own file.
-        _ = (self.root / "state.json").write_text(json.dumps(
+        # The file every cleaner shared still holds the caps' streak and a last success; the daily pass
+        # drops both, and the caps pass starts its own file.
+        self.state_dir.mkdir(parents=True)
+        _ = (self.state_dir / "state.json").write_text(json.dumps(
             {"zero_days": 0, "alerted_at_days": 0, "zero_checked_at": 0, "step_fails": {"gocache-cap": 5},
-             "step_last_exit": {"gocache-cap": 1}, "step_alerted": {}, "step_last_success": {}}), encoding="utf-8")
-        for args in ((), ("--caps",)):
-            r = self.run_pass(*args)
+             "step_last_exit": {"gocache-cap": 1}, "step_alerted": {}, "step_last_success": {"tmp-stale-reap": 1}}),
+            encoding="utf-8")
+        for pass_ in PASSES:
+            r = self.run_pass("--pass", pass_)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        sweeps = cast(dict[str, int], self.state("state.json")["step_last_success"])
-        caps = cast(dict[str, int], self.state("caps-state.json")["step_last_success"])
-        self.assertEqual(sorted(sweeps), sorted(SWEEPS))
-        self.assertEqual(sorted(caps), sorted(CAPS))
-        self.assertNotIn("gocache-cap", cast(dict[str, int], self.state("state.json")["step_fails"]))
+        for pass_, names in PASSES.items():
+            state = self.state(pass_)
+            self.assertEqual(sorted(cast(dict[str, int], state["step_fails"])), sorted(names), pass_)
+            self.assertNotIn("step_last_success", state, pass_)
 
     def test_two_passes_at_once_each_write_one_whole_log_line(self) -> None:
-        # The sweeps pass is still running when the caps pass starts and ends.
-        slow = self.steps(body={"tmp-stale-reap": "sleep 3;"})
-        env_steps = self.steps()
-        sweeps = subprocess.Popen(["bash", str(SCRIPT), "--no-alert"], env={
-            "PATH": os.environ["PATH"], "HOME": str(self.root), "TMPDIR": str(self.root),
-            "XDG_STATE_HOME": str(self.root / "xdg-state"), "XDG_CONFIG_HOME": str(self.root / "xdg-config"),
-            "BOX_CLEANUP_STATE": str(self.root / "state.json"), "BOX_CLEANUP_LOG": str(self.log),
-            "BOX_CLEANUP_DF": f"echo {self.root} 500000000000 1000000000000",
-            "BOX_CLEANUP_ENVOY_URL": "http://127.0.0.1:9", "BOX_CLEANUP_STEPS": "\n".join(slow)},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        caps = self.run_pass("--caps", steps=env_steps)
-        out, err = sweeps.communicate(timeout=120)
+        # The daily pass is still running when the caps pass starts and ends.
+        daily = subprocess.Popen(["bash", str(SCRIPT), "--no-alert", "--pass", "daily"],
+                                 env=self.env(self.steps(body={"tmp-stale-reap": "sleep 3;"})),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        caps = self.run_pass("--pass", "caps")
+        out, err = daily.communicate(timeout=120)
         self.assertEqual(caps.returncode, 0, caps.stdout + caps.stderr)
-        self.assertEqual(sweeps.returncode, 0, out + err)
-        runs = self.logged()
-        self.assertEqual(sorted(cast(str, run["pass"]) for run in runs), ["caps", "sweeps"])
-        self.assertEqual(runs[0]["pass"], "caps", runs)
-        self.assertEqual(sorted(cast(dict[str, int], self.state("caps-state.json")["step_last_success"])),
-                         sorted(CAPS))
-        self.assertEqual(sorted(cast(dict[str, int], self.state("state.json")["step_last_success"])),
-                         sorted(SWEEPS))
+        self.assertEqual(daily.returncode, 0, out + err)
+        self.assertEqual([run["pass"] for run in self.logged()], ["caps", "daily"])
+        self.assertEqual(sorted(cast(dict[str, int], self.state("caps")["step_fails"])), sorted(PASSES["caps"]))
+        self.assertEqual(sorted(cast(dict[str, int], self.state("daily")["step_fails"])), sorted(PASSES["daily"]))
 
     def test_only_names_a_step_of_its_pass(self) -> None:
         r = self.run_pass("--only", "gocache-cap")
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("--only named a step the sweeps pass does not have", r.stderr)
-        self.assertIn("are the caps pass's: add --caps", r.stderr)
-        r = self.run_pass("--caps", "--only", "docker-cap")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("the other steps are the sweeps pass's: leave out --caps", r.stderr)
-        r = self.run_pass("--caps", "--only", "gocache-cap")
+        self.assertIn("--only named a step the daily pass does not have", r.stderr)
+        self.assertIn("gocache-cap is the caps pass's: add --pass caps", r.stderr)
+        r = self.run_pass("--pass", "caps", "--only", "gocache-cap")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.called(), ["gocache-cap"])
 
-    def test_only_the_sweeps_pass_says_a_filesystem_is_under_its_floor(self) -> None:
+    def test_only_the_caps_pass_says_a_filesystem_is_under_its_floor(self) -> None:
         full = f"echo {self.root} 1 1000000000000"
-        r = self.run_pass("--caps", df=full, alert=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("UNDER ITS FLOOR", r.stdout + r.stderr)
-        r = self.run_pass(df=full, alert=True)
+        for pass_ in ("daily", "hourly", "reap"):
+            r = self.run_pass("--pass", pass_, df=full, alert=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("UNDER ITS FLOOR", r.stdout + r.stderr, pass_)
+        r = self.run_pass("--pass", "caps", df=full, alert=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("COULD NOT SEND over Envoy at http://127.0.0.1:9: DISK UNDER ITS FLOOR AFTER THE CLEANUP", r.stderr)
 
-    def test_the_caps_pass_never_counts_a_day_of_freeing_nothing(self) -> None:
-        r = self.run_pass("--caps", steps=self.steps(reclaimed=0))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.state("caps-state.json")["zero_days"], 0)
-        r = self.run_pass(steps=self.steps(reclaimed=0))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.state("state.json")["zero_days"], 1)
+    def test_only_the_daily_pass_counts_a_day_of_freeing_nothing(self) -> None:
+        for pass_ in PASSES:
+            r = self.run_pass("--pass", pass_, steps=self.steps(reclaimed=0))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.state(pass_)["zero_days"], 1 if pass_ == "daily" else 0, pass_)
+
+    def test_a_failing_step_is_counted_in_its_own_pass(self) -> None:
+        r = self.run_pass("--pass", "reap", steps=self.steps(body={"session-scratch-reap": "exit 3;"}))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(cast(dict[str, int], self.state("reap")["step_fails"]), {"session-scratch-reap": 1})
+        self.assertEqual(cast(dict[str, int], self.state("reap")["step_last_exit"]), {"session-scratch-reap": 3})
 
     def test_a_dry_run_lists_the_steps_of_its_pass(self) -> None:
-        r = self.run_pass("--dry-run")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(re.findall(r"^  ([a-z-]+) ", r.stdout, re.M), SWEEPS)
-        self.assertIn("the cache caps (gocache-cap nvme-cache-cap) run in the caps pass: box-cleanup --caps, from "
-                      "box-cleanup-caps.timer", r.stdout)
-        r = self.run_pass("--caps", "--dry-run")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(re.findall(r"^  ([a-z-]+) ", r.stdout, re.M), CAPS)
-        self.assertIn("filesystems (the sweeps pass judges their floors):", r.stdout)
+        for pass_, names in PASSES.items():
+            r = self.run_pass("--pass", pass_, "--dry-run")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(re.findall(r"^  ([a-z-]+) ", r.stdout, re.M), names, pass_)
         self.assertEqual(self.called(), [])
 
 
 @final
-class CapsUnit(unittest.TestCase):
-    """The units, the installer and the expected timers agree on the caps pass."""
+class PassUnits(unittest.TestCase):
+    """The script, its units, the installer and the expected timers agree on the four passes."""
 
-    def test_the_caps_steps_are_every_pass_steps_of_the_script(self) -> None:
-        text = SCRIPT.read_text(encoding="utf-8")
-        found = re.search(r"^CAP_STEPS=\(([^)]*)\)$", text, re.M)
-        assert found is not None, "no CAP_STEPS"
-        self.assertEqual(found.group(1).split(), CAPS)
-        intervals = dict(re.findall(r'^\s*"([a-z0-9-]+)\|(\d+)\|', text, re.M))
-        self.assertEqual({cap: intervals.get(cap) for cap in CAPS}, {cap: "0" for cap in CAPS})
-        self.assertEqual(sorted(intervals), sorted(SWEEPS + CAPS))
+    def test_the_real_steps_are_in_these_passes(self) -> None:
+        found = re.findall(r'^\s*"([a-z0-9-]+)\|([a-z]+)\|', SCRIPT.read_text(encoding="utf-8"), re.M)
+        self.assertEqual(found, [(name, pass_) for pass_, names in PASSES.items() for name in names])
+        self.assertRegex(SCRIPT.read_text(encoding="utf-8"), r"(?m)^PASSES=\(daily hourly reap caps\)$")
 
-    def test_the_caps_unit_runs_the_caps_pass_every_15_minutes_and_logs_as_box_cleanup(self) -> None:
-        devbox = DOTFILES / "devbox"
-        service = (devbox / "box-cleanup-caps.service").read_text(encoding="utf-8")
-        self.assertRegex(service, r"(?m)^ExecStart=%h/\.dotfiles/devbox/box-cleanup --caps$")
-        for unit in ("box-cleanup.service", "box-cleanup-caps.service"):
-            self.assertRegex((devbox / unit).read_text(encoding="utf-8"), r"(?m)^SyslogIdentifier=box-cleanup$", unit)
-        self.assertRegex((devbox / "box-cleanup-caps.timer").read_text(encoding="utf-8"), r"(?m)^OnCalendar=\*:0/15$")
-        install = (devbox / "install.sh").read_text(encoding="utf-8")
-        self.assertRegex(install, r"(?m)^arm_user_timer devbox box-cleanup-caps$")
-        # unit-health-watch's limit for one run is the unit's own.
-        timeout = re.search(r"(?m)^TimeoutStartSec=(\d+)min$", service)
-        expected = re.search(r"(?m)^box-cleanup-caps\.timer\s+max_run=(\d+)m\b",
-                             (devbox / "expected-timers.txt").read_text(encoding="utf-8"))
-        assert timeout is not None and expected is not None
-        self.assertEqual(timeout.group(1), expected.group(1))
+    def test_each_pass_has_a_unit_and_a_timer_of_its_cadence(self) -> None:
+        install = (DEVBOX / "install.sh").read_text(encoding="utf-8")
+        expected = (DEVBOX / "expected-timers.txt").read_text(encoding="utf-8")
+        for pass_, unit in UNITS.items():
+            service = (DEVBOX / f"{unit}.service").read_text(encoding="utf-8")
+            timer = (DEVBOX / f"{unit}.timer").read_text(encoding="utf-8")
+            self.assertRegex(service, rf"(?m)^ExecStart=%h/\.dotfiles/devbox/box-cleanup --pass {pass_}$", unit)
+            self.assertRegex(service, r"(?m)^SyslogIdentifier=box-cleanup$", unit)
+            self.assertRegex(timer, rf"(?m)^OnCalendar={re.escape(SCHEDULES[pass_])}$", unit)
+            self.assertRegex(install, rf"(?m)^arm_user_timer devbox {unit}$", unit)
+            # unit-health-watch's limit for one run is the unit's own.
+            timeout = re.search(r"(?m)^TimeoutStartSec=(\d+)(min|h)$", service)
+            listed = re.search(rf"(?m)^{re.escape(unit)}\.timer\s+max_run=(\d+)(m|h)\b", expected)
+            assert timeout is not None and listed is not None, unit
+            minutes = int(timeout.group(1)) * (60 if timeout.group(2) == "h" else 1)
+            self.assertEqual(minutes, int(listed.group(1)) * (60 if listed.group(2) == "h" else 1), unit)
 
 
 if __name__ == "__main__":

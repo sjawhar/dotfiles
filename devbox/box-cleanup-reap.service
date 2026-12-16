@@ -1,0 +1,21 @@
+[Unit]
+Description=box-cleanup's reap pass: dead sessions' scratch directories every 15 minutes, with one log and its alerts
+Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
+# session-scratch-reap, every 15 minutes (box-cleanup-reap.timer). A unit of its own rather than the
+# cache caps': its 25-minute deadline would hold the caps back. No ConditionPath* here: the step
+# carries its own, which devbox/box-cleanup checks.
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+# The PATH every pass's unit gives its cleaners.
+Environment=PATH=%h/.dotfiles/shims:%h/.dotfiles/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=MISE_DATA_DIR=%h/.mise
+# Every pass writes the journal as box-cleanup, so `journalctl --user -t box-cleanup` shows them
+# all; they also share one log, ~/.local/state/box-cleanup/log.jsonl.
+SyslogIdentifier=box-cleanup
+# One step, killed at 30 minutes by the script (BOX_CLEANUP_STEP_TIMEOUT) and stopping itself at
+# 25 (SESSION_SCRATCH_RUN_SECONDS); 45 minutes leaves it room to write its log and alert.
+TimeoutStartSec=45min
+ExecStart=%h/.dotfiles/devbox/box-cleanup --pass reap

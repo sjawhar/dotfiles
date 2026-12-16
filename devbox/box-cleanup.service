@@ -1,23 +1,23 @@
 [Unit]
-Description=box-cleanup's sweeps (temp files, session scratch, Docker) every 15 minutes, each at its own interval, with one log and its alerts
+Description=box-cleanup's daily pass: the temporary-file sweeps, with one log and its alerts
 Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
-# No ConditionPath* here. Each cleaner carries its own, which devbox/box-cleanup checks per step
-# and records as "skipped" — a box without Docker must still get its /tmp swept. The cache caps
-# run in box-cleanup-caps.service, on a timer of their own.
+# tmp-empty-prune, tmp-stale-reap and session-tmp-reap, once a day (box-cleanup.timer). The other
+# passes have units and timers of their own, so no long step holds another back:
+# box-cleanup-hourly (docker-cap), box-cleanup-reap (session-scratch-reap) and box-cleanup-caps
+# (gocache-cap, nvme-cache-cap). No ConditionPath* here: each cleaner carries its own, which
+# devbox/box-cleanup checks per step and records as "skipped".
 
 [Service]
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-# The union of what the five sweeps' units set; they run with the plain system PATH, which this
-# contains.
+# The PATH every pass's unit gives its cleaners; nvme-cache-cap needs mise's shims for `uv`.
 Environment=PATH=%h/.dotfiles/shims:%h/.dotfiles/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
 Environment=MISE_DATA_DIR=%h/.mise
-# The caps pass writes the journal as box-cleanup too, so `journalctl --user -t box-cleanup`
-# shows both passes.
+# Every pass writes the journal as box-cleanup, so `journalctl --user -t box-cleanup` shows them
+# all; they also share one log, ~/.local/state/box-cleanup/log.jsonl.
 SyslogIdentifier=box-cleanup
-# Five steps: four killed at 30 minutes by the script (BOX_CLEANUP_STEP_TIMEOUT) and docker-cap
-# at 2 hours (BOX_CLEANUP_DOCKER_CAP_TIMEOUT), so 4 hours together if every one ran to its limit.
-# Moving the two cache caps out took an hour off that sum; the limit is unchanged.
-TimeoutStartSec=4h
-ExecStart=%h/.dotfiles/devbox/box-cleanup
+# Three steps, each killed at 30 minutes by the script (BOX_CLEANUP_STEP_TIMEOUT); 2 hours leaves it
+# room to write its log and alert after the last one.
+TimeoutStartSec=2h
+ExecStart=%h/.dotfiles/devbox/box-cleanup --pass daily

@@ -2,10 +2,10 @@
 Description=Every 15 minutes: the box's cache caps (box-cleanup-caps.service)
 
 [Timer]
-# The cache caps' own schedule, beside box-cleanup.timer's sweeps: systemd starts no run of a unit
-# while one is active, so a long sweep could keep the caps waiting for hours on one timer. Fifteen
-# minutes leaves several passes inside a 1 h 37 min fill horizon. Keep the jitter within a minute,
-# and catch a missed pass after downtime.
+# The cache caps' own schedule: systemd starts no run of a unit while one is active, so with every
+# cleaner on one timer a long one kept the caps waiting. Fifteen minutes leaves several passes
+# inside a 1 h 37 min fill horizon. Keep the jitter within a minute, and catch a missed pass after
+# downtime.
 OnCalendar=*:0/15
 Persistent=true
 RandomizedDelaySec=60

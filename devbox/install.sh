@@ -56,14 +56,18 @@ bash "${DOTFILES_DIR}/installers/gh-app-host.sh"
 # installers/omp-box-memory-guard.sh).
 bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
 
-# The box's seven disk cleaners run from two timers every 15 minutes, with one log
-# (devbox/box-cleanup.md says what each step does): box-cleanup.timer runs the sweeps,
-# tmp-empty-prune, tmp-stale-reap, session-scratch-reap, session-tmp-reap and docker-cap, each at
-# its own minimum interval, and box-cleanup-caps.timer the cache caps, gocache-cap and
-# nvme-cache-cap, so a long sweep cannot hold them back. This installer used to arm each cleaner's
-# own timer and never box-cleanup.timer, which sami-devbox had linked by hand on 2026-11-04, so a
-# re-run would have run every cleaner twice. A box that still has one of those timers loses it here.
+# The box's seven disk cleaners run in four passes of devbox/box-cleanup, one unit and timer each,
+# with one log (devbox/box-cleanup.md says what each step does): box-cleanup.timer daily
+# (tmp-empty-prune, tmp-stale-reap, session-tmp-reap), box-cleanup-hourly.timer (docker-cap),
+# box-cleanup-reap.timer every 15 minutes (session-scratch-reap) and box-cleanup-caps.timer every
+# 15 minutes (gocache-cap, nvme-cache-cap), so no long step holds another back. This installer used
+# to arm each cleaner's own timer and never box-cleanup.timer, which sami-devbox had linked by hand
+# on 2026-11-04, so a re-run would have run every cleaner twice. A box that still has one of those
+# timers loses it here. scripts/dotfiles-sync arms the four again after every update
+# (installers/expected-timers.sh), so a change to them takes effect without this installer.
 arm_user_timer devbox box-cleanup
+arm_user_timer devbox box-cleanup-hourly
+arm_user_timer devbox box-cleanup-reap
 arm_user_timer devbox box-cleanup-caps
 for cleaner in tmp-empty-prune tmp-stale-reap session-scratch-reap session-tmp-reap gocache-cap \
     nvme-cache-cap docker-cap; do
