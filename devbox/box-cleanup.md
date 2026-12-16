@@ -16,11 +16,13 @@ and each is killed, with whatever it left running, at the end of the pass's 14 m
 (`PASS_SECONDS`): TERM, then KILL 10 s later. So the pass lasts as long as its longest step and no
 step waits for another. `docker-cap` and the reaper also get 30 s less as their own budget
 (`DOCKER_CAP_BUDGET_SECONDS`, `SESSION_SCRATCH_RUN_SECONDS`), at which each stops by itself and
-keeps what it freed. `docker-cap` runs each `docker` call under what is left of its budget, so a
-phase that would start after the budget does not start, and a phase still running at the budget
-is stopped there. The reaper resumes where it stopped. `docker-cap` runs once per UTC hour: in the
-first caps pass of the hour that reaches it, and again in each later pass of that hour until a run
-of it works.
+keeps what it freed. `docker-cap` splits its budget among its four phases, in the order of the
+bytes each is expected to free per second (registry images, untagged images, volumes, build cache),
+and runs each `docker` call under what is left of its phase's share, so a slow phase is stopped at
+its share and the next phase still starts. It logs each phase's seconds beside its bytes, and each
+`docker` call's seconds. The reaper resumes where it stopped. `docker-cap` runs once per UTC hour:
+in the first caps pass of the hour that reaches it, and again in each later pass of that hour until
+a run of it works.
 
 The steps delete in different places, so they can run at once: no two caps share a cache, the
 reaper removes only dead sessions' directories, and `gocache-cap` and `nvme-cache-cap` take an

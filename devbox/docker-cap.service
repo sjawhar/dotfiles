@@ -14,13 +14,17 @@ Description=Hold Docker's build cache under 50 GB and remove unusable Docker dat
 # against the cap and removed nothing in four hourly runs while the disk stood at 97% used
 # (INFRA-586, /mnt/nvme/sami/scratch/eng-ops-sysbox/buildkit/report.md).
 # The script removes the records no build has used for 48h, then 24h, 12h and 6h, stopping
-# as soon as the cache is under the cap. 6 h is the floor: a lane building now keeps every record
-# its build touches, and the records under it, since BuildKit frees a parent only after its
-# children. On a box that builds all day those four ages free almost nothing, because most of the
-# cache is younger than 6 h: at 13:03Z on 2026-11-02 they freed 0.3 GB of a 147 GB cache that had
-# grown 66 GB in that hour. So a last pass asks BuildKit for the cap itself with --all, which
-# does remove shared records: 61.3 GB at 13:52Z, then 30.5 GB more at 13:58Z. It stops at the
-# records a running build holds, so the line it logs says how much of the rest could still go.
+# as soon as the cache is under the cap, or at the first age that removes nothing, since each pass
+# takes about 40 s whatever it frees and the last pass below reaches every age. 6 h is the floor
+# of the age passes: a lane building now keeps every record its build touches, and the records
+# under it, since BuildKit frees a parent only after its children. On a box that builds all day
+# those four ages free almost nothing, because most of the cache is younger than 6 h: at 13:03Z on
+# 2026-11-02 they freed 0.3 GB of a 147 GB cache that had grown 66 GB in that hour. So a last pass
+# asks BuildKit for the cap itself with --all, which does remove shared records: 61.3 GB at
+# 13:52Z, then 30.5 GB more at 13:58Z. It stops at the records a running build holds, so the line it
+# logs says how much of the rest could still go.
+# The build cache goes last of the script's four phases, each held to its own share of the run's
+# budget, so passes that free nothing cannot spend the time the image phases need.
 # Containers are never removed. A tag is removed only when its repository names a registry host,
 # its image holds a digest from that repository (it was pulled from or pushed to there), no
 # container, running or stopped, uses its image, and the image is over 7 days old; so a local build,
