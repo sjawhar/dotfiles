@@ -315,15 +315,28 @@ registry_unread() {
         echo "docker-cap: cannot read $2; the registry rule removed nothing, and the run exits 1" >&2
     fi
 }
-# registry_read_ok OUTPUT: true when every line of an inspect's OUTPUT starts with an id (sha256:)
-# or says that an object the call named is gone (No such container, image or object): the box's own
-# churn between two calls, not a failed read.
-registry_read_ok() {
-    local line
+# registry_read_all OUTPUT ID...: true when an inspect's OUTPUT accounts for every ID it was asked
+# about, and says nothing else: a line that starts with the ID (the object, read), or one that ends
+# "No such container|image|object: ID" (gone since the listing, the box's own churn). The caller
+# takes a nonzero exit as a read only when this holds, so a silent or cut-short failure, or one for
+# another reason, is a failed read.
+registry_read_all() {
+    local out="$1" line id
+    local -A accounted=()
+    shift
     while IFS= read -r line; do
-        [[ -z "$line" || "$line" == sha256:* || "$line" == *"No such container"* ||
-            "$line" == *"No such image"* || "$line" == *"No such object"* ]] || return 1
-    done <<<"$1"
+        [[ -n "$line" ]] || continue
+        if [[ "$line" =~ No\ such\ (container|image|object):\ ([^[:space:]]+)$ ]]; then
+            accounted["${BASH_REMATCH[2]}"]=1
+        elif [[ "$line" =~ ^((sha256:)?[0-9a-f]{64})([[:space:]]|$) ]]; then
+            accounted["${BASH_REMATCH[1]}"]=1
+        else
+            return 1
+        fi
+    done <<<"$out"
+    for id in "$@"; do
+        [[ -n "${accounted[$id]:-}" ]] || return 1
+    done
 }
 # remove_registry_images: the registry rule. It reads the image id every container, running or
 # stopped, was created from (a name or a digest it was made from can since name another image), and
@@ -333,10 +346,11 @@ registry_read_ok() {
 # repository, so a local build tagged with a registry's name and never pushed has none and stays.
 # A listing it cannot read stops it before it removes anything. It removes twenty tags a call, each
 # call bounded by the budget less REGISTRY_MEASURE_SECONDS, and judges each tag by Docker's answer:
-# untagged; refused because a container took the image since the listing (`docker image rm` without
-# --force refuses that), which keeps it; gone already; or refused for any other reason, which it
-# says and which makes the run exit 1. What it freed is Docker's own figure: the drop in `docker
-# system df`'s image size across the removals, read in the budget it kept back.
+# untagged; refused because a container uses the image, taken since the listing (`docker image rm`
+# without --force refuses that), which keeps it; gone already; or refused for any other reason, a
+# conflict over child images among them, which it says and which makes the run exit 1. What it
+# freed is Docker's own figure: the drop in `docker system df`'s image size across the removals,
+# read in the budget it kept back.
 remove_registry_images() {
     local out rc=0 line entry ref repo id created epoch cutoff before_size="" after_size freed=0 left reason
     local removed=0 used=0 taken=0 local_only=0 young=0 unpulled=0 gone=0 failed=0 stopped=no i
@@ -350,13 +364,13 @@ remove_registry_images() {
     fi
     mapfile -t containers < <(grep -v '^$' <<<"$out" || true)
     if ((${#containers[@]})); then
-        out="$(docker_bounded container inspect --format '{{.Image}}' "${containers[@]}" 2>&1)" || rc=$?
-        if budget_stop "$rc" || ! registry_read_ok "$out"; then
+        out="$(docker_bounded container inspect --format '{{.Id}} {{.Image}}' "${containers[@]}" 2>&1)" || rc=$?
+        if budget_stop "$rc" || ! registry_read_all "$out" "${containers[@]}"; then
             registry_unread "$rc" "the containers' images (docker container inspect)"
             return 0
         fi
         rc=0
-        while IFS= read -r line; do
+        while read -r id line; do
             if [[ "$line" == sha256:* ]]; then in_use["$line"]=1; fi
         done <<<"$out"
     fi
@@ -384,7 +398,7 @@ remove_registry_images() {
     done <<<"$out"
     if ((${#candidate_ids[@]})); then
         out="$(docker_bounded image inspect --format '{{.Id}}{{range .RepoDigests}} {{.}}{{end}}' "${candidate_ids[@]}" 2>&1)" || rc=$?
-        if budget_stop "$rc" || ! registry_read_ok "$out"; then
+        if budget_stop "$rc" || ! registry_read_all "$out" "${candidate_ids[@]}"; then
             registry_unread "$rc" "the images' repository digests (docker image inspect)"
             return 0
         fi
@@ -434,7 +448,11 @@ remove_registry_images() {
                     break
                 fi
             done <<<"$out"
-            if [[ "$reason" == *conflict* ]]; then
+            # Docker's own words when a container uses the image: "container <id> is using its
+            # referenced image <id>", or "image is being used by running|stopped container <id>".
+            # Any other conflict (dependent child images, for one) is a refusal like the rest.
+            if [[ "$reason" == *conflict* && ("$reason" == *"is using its referenced image"* ||
+                "$reason" =~ image\ is\ being\ used\ by\ (running|stopped)\ container) ]]; then
                 taken=$((taken + 1))
                 echo "registry images: kept $ref, which a container took since the listing: $reason"
             elif [[ "$reason" == *"No such image"* ]]; then

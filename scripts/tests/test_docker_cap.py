@@ -36,6 +36,11 @@ def iid(number):
     return f"sha256:{number:064x}"
 
 
+def cid(name):
+    """The full container id the stub gives container NAME, as `docker ps -aq --no-trunc` prints one."""
+    return name.encode().hex().ljust(64, "0")
+
+
 DOCKER_STUB = r"""#!/bin/bash
 set -euo pipefail
 human() { awk -v n="$1" 'BEGIN { printf "%.4gGB\n", n / 1000000000 }'; }
@@ -112,16 +117,36 @@ case "$1 ${2:-}" in
     fi
     cut -d'|' -f1 "$STUB_STATE.containers" 2>/dev/null || true
     ;;
-"container inspect")
-    if [[ "${STUB_CONTAINER_INSPECT_FAIL:-}" == 1 ]]; then
+"container inspect" | "image inspect")
+    # STUB_<KIND>_INSPECT_FAIL=1 refuses the call with a message; STUB_<KIND>_INSPECT_SILENT=N exits N
+    # with no output; STUB_<KIND>_INSPECT_PARTIAL=1 answers for the first object, then exits 42.
+    kind="${1^^}"
+    fail="STUB_${kind}_INSPECT_FAIL" silent="STUB_${kind}_INSPECT_SILENT" partial="STUB_${kind}_INSPECT_PARTIAL"
+    if [[ "${!fail:-}" == 1 ]]; then
         echo "Error response from daemon: permission denied" >&2
         exit 1
     fi
+    [[ -z "${!silent:-}" ]] || exit "${!silent}"
     shift 4
-    rc=0
-    for container in "$@"; do
-        image="$(grep "^$container|" "$STUB_STATE.containers" | cut -d'|' -f2 || true)"
-        if [[ -n "$image" ]]; then echo "$image"; else echo "Error response from daemon: No such container: $container" >&2; rc=1; fi
+    rc=0 n=0
+    for object in "$@"; do
+        n=$((n + 1))
+        if [[ "${!partial:-}" == 1 && "$n" -gt 1 ]]; then exit 42; fi
+        if [[ "$kind" == CONTAINER ]]; then
+            # The container's id and image; STUB_CONTAINER_GONE names one removed since the listing.
+            image="$(grep "^$object|" "$STUB_STATE.containers" | cut -d'|' -f2 || true)"
+            if [[ -n "$image" && "$object" != "${STUB_CONTAINER_GONE:-}" ]]; then
+                echo "$object $image"
+            else
+                echo "Error response from daemon: No such container: $object" >&2
+                rc=1
+            fi
+        else
+            # The image's id and RepoDigests ($STUB_STATE.digests, "<image id>|<repository>@sha256:...").
+            printf '%s' "$object"
+            { grep "^$object|" "$STUB_STATE.digests" 2>/dev/null || true; } | cut -d'|' -f2 | while read -r digest; do printf ' %s' "$digest"; done
+            printf '\n'
+        fi
     done
     exit "$rc"
     ;;
@@ -132,19 +157,6 @@ case "$1 ${2:-}" in
         exit 42
     fi
     cat "$STUB_STATE.images" 2>/dev/null || true
-    ;;
-"image inspect")
-    # Each image's id and RepoDigests ($STUB_STATE.digests, "<image id>|<repository>@sha256:...").
-    if [[ "${STUB_IMAGE_INSPECT_FAIL:-}" == 1 ]]; then
-        echo "Error response from daemon: permission denied" >&2
-        exit 1
-    fi
-    shift 4
-    for image in "$@"; do
-        printf '%s' "$image"
-        { grep "^$image|" "$STUB_STATE.digests" 2>/dev/null || true; } | cut -d'|' -f2 | while read -r digest; do printf ' %s' "$digest"; done
-        printf '\n'
-    done
     ;;
 "image rm")
     # A ref named in $STUB_STATE.rmerr ("<ref>|<message>") is refused with that message.
@@ -381,7 +393,7 @@ class DockerCapTest(unittest.TestCase):
         Path(f"{self.state}.images").write_text("".join(lines))
         Path(f"{self.state}.digests").write_text("".join(digests))
         Path(f"{self.state}.sizes").write_text("".join(sizes))
-        Path(f"{self.state}.containers").write_text("".join(f"{c}|{iid(n)}\n" for c, n in containers))
+        Path(f"{self.state}.containers").write_text("".join(f"{cid(c)}|{iid(n)}\n" for c, n in containers))
         Path(f"{self.state}.shared").write_text("".join(f"{g}|{b}\n" for g, b in (shared or {}).items()))
         Path(f"{self.state}.rmerr").write_text("".join(f"{r}|{m}\n" for r, m in (refused or {}).items()))
 
@@ -449,14 +461,36 @@ class DockerCapTest(unittest.TestCase):
                 self.assertIn(tail + "\n", result.stdout)
                 if rc:
                     self.assertIn(f"docker-cap: could not remove ghcr.io/acme/locked:1: {locked}\n", result.stderr)
+        # A conflict over the image's child images is not a container taking it: a refusal like any other.
+        child = ('Error response from daemon: conflict: unable to remove repository reference "ghcr.io/acme/old:1" '
+                 "(must force) - image has dependent child images")
+        self.registry(images, refused={"ghcr.io/acme/old:1": child})
+        result = self.run_full(expect_rc=1)
+        self.assertIn(f"docker-cap: could not remove ghcr.io/acme/old:1: {child}\n", result.stderr)
+        self.assertNotIn("kept ghcr.io/acme/old:1", result.stdout)
 
     def test_a_listing_it_cannot_read_removes_nothing(self):
-        self.registry([("ghcr.io/acme/old:1", 1, 10, True, GB, "")], containers=[("c1", 2)])
-        for failing in ("STUB_PS_FAIL", "STUB_CONTAINER_INSPECT_FAIL", "STUB_IMAGES_FAIL", "STUB_IMAGE_INSPECT_FAIL"):
+        # Two containers, one of them using an image with two tags, and two images to judge, so a read
+        # cut short after its first object is a read of part of them.
+        self.registry([("ghcr.io/acme/old:1", 1, 10, True, GB, ""), ("ghcr.io/acme/old2:1", 2, 10, True, GB, ""),
+                       ("ghcr.io/acme/used:1", 3, 10, True, GB, ""), ("ghcr.io/acme/used:alias", 3, 10, True, GB, "")],
+                      containers=[("c1", 4), ("c2", 3)])
+        for failing, value in (("STUB_PS_FAIL", "1"), ("STUB_CONTAINER_INSPECT_FAIL", "1"), ("STUB_IMAGES_FAIL", "1"),
+                               ("STUB_IMAGE_INSPECT_FAIL", "1"), ("STUB_CONTAINER_INSPECT_SILENT", "42"),
+                               ("STUB_CONTAINER_INSPECT_PARTIAL", "1"), ("STUB_IMAGE_INSPECT_SILENT", "42"),
+                               ("STUB_IMAGE_INSPECT_PARTIAL", "1")):
             with self.subTest(failing=failing):
-                result = self.run_full(expect_rc=1, **{failing: "1"})
+                result = self.run_full(expect_rc=1, **{failing: value})
                 self.assertEqual(self.removals(), [])
                 self.assertIn("the registry rule removed nothing, and the run exits 1", result.stderr)
+
+    def test_a_container_gone_since_the_listing_holds_nothing(self):
+        # docker says "No such container" for it, which accounts for it: its image may go.
+        self.registry([("ghcr.io/acme/old:1", 1, 10, True, GB, ""), ("ghcr.io/acme/kept:1", 2, 10, True, GB, "")],
+                      containers=[("gone", 1), ("here", 2)])
+        result = self.run_full(STUB_CONTAINER_GONE=cid("gone"))
+        self.assertEqual(self.removals(), ["image rm ghcr.io/acme/old:1"])
+        self.assertIn("kept 1 in use by a container", result.stdout)
 
     def test_tags_go_twenty_a_call(self):
         self.registry([(f"ghcr.io/acme/n{i:02d}:1", 100 + i, 10, True, GB, "") for i in range(25)])
