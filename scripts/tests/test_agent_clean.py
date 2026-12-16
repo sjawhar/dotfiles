@@ -103,11 +103,17 @@ class AgentClean(unittest.TestCase):
         self.fail(f"the holder never held {path}")
 
     def fake_proc(self, pid: int, state: str = "S", comm: str = "x", cmdline: bytes = b"x\0",
-                  readable: bool = True) -> Path:
-        """A process of this user in a scratch /proc; not READABLE means its fd directory cannot be listed."""
+                  fd: str = "dir") -> Path:
+        """A process of this user in a scratch /proc. FD "protected" makes its fd directory one this
+        user may not list, as the kernel makes it for a process this user may not inspect; "broken"
+        makes it a file, a read that fails for any other reason."""
         proc = self.root / "proc"
         d = proc / str(pid)
-        (d / "fd").mkdir(parents=True)
+        d.mkdir(parents=True)
+        if fd == "broken":
+            _ = (d / "fd").write_text("", encoding="utf-8")
+        else:
+            (d / "fd").mkdir()
         _ = (d / "stat").write_text(f"{pid} ({comm}) {state} 1 1 1\n", encoding="utf-8")
         _ = (d / "comm").write_text(comm + "\n", encoding="utf-8")
         _ = (d / "cmdline").write_bytes(cmdline)
@@ -115,7 +121,7 @@ class AgentClean(unittest.TestCase):
         _ = (d / "maps").write_text("", encoding="utf-8")
         for name in ("cwd", "exe", "root"):
             (d / name).symlink_to("/")
-        if not readable:
+        if fd == "protected":
             (d / "fd").chmod(0)
             self.addCleanup((d / "fd").chmod, 0o755)
         return proc
@@ -242,12 +248,11 @@ class AgentClean(unittest.TestCase):
 
     # --- the process scans fail closed ---------------------------------------------------------
 
-    @unittest.skipIf(IS_ROOT, "root reads every directory")
     def test_a_live_process_of_this_user_that_cannot_be_read_keeps_everything(self) -> None:
         # Sol's review of b21d8881: failed scan streams were accepted as a finished scan.
         tmp = self.temp_root()
         (tmp / "old").mkdir()
-        proc = self.fake_proc(4242, readable=False)
+        proc = self.fake_proc(4242, fd="broken")
         r = self.clean("--apply", "temp", AGENT_CLEAN_PROC=str(proc), **self.aged())
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertTrue((tmp / "old").exists(), r.stdout)
@@ -255,10 +260,24 @@ class AgentClean(unittest.TestCase):
         self.assertIn("the scan of what processes hold is not complete", r.stdout)
 
     @unittest.skipIf(IS_ROOT, "root reads every directory")
+    def test_a_process_the_kernel_keeps_from_this_user_is_named_and_its_arguments_held(self) -> None:
+        # A process of this user with capabilities it lacks, or one that is not dumpable: the kernel
+        # refuses its /proc entries to this user, as it does another user's. GitHub's runner has one.
+        tmp = self.temp_root()
+        for name in ("named", "free"):
+            (tmp / name).mkdir()
+        proc = self.fake_proc(4242, comm="capped", cmdline=f"capped\0--dir={tmp}/named\0".encode(), fd="protected")
+        r = self.clean("--apply", "temp", AGENT_CLEAN_PROC=str(proc), **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the kernel does not let this user read what these processes of its own hold, "
+                      "beyond their arguments: 4242 (capped)", r.stdout)
+        self.assertTrue((tmp / "named").exists(), r.stdout)
+        self.assertFalse((tmp / "free").exists(), r.stdout)
+
     def test_a_process_that_exited_while_it_was_read_is_not_a_failure(self) -> None:
         tmp = self.temp_root()
         (tmp / "old").mkdir()
-        proc = self.fake_proc(4242, state="Z", readable=False)
+        proc = self.fake_proc(4242, state="Z", fd="broken")
         r = self.clean("--apply", "temp", AGENT_CLEAN_PROC=str(proc), **self.aged())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((tmp / "old").exists(), r.stdout)

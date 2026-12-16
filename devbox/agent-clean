@@ -11,8 +11,10 @@ thing it was about; a scan of the processes that is not complete keeps everythin
 remove. What a process holds is read from /proc for this user's processes (working directory,
 executable, root, open files, mapped files, paths in its arguments and environment) and, inside
 each running container (every agent box is one), for every process there, as root in that
-container. A process of another user outside a container is not read: the kernel shows this user
-nothing it holds. A path is in use when a held path is that path or under it.
+container. Of a process the kernel does not let this user inspect (another user's outside a
+container, or one of this user's that holds capabilities or is not dumpable) only the paths in its
+arguments are read, and the run names this user's such processes. A path is in use when a held
+path is that path or under it.
 
 The steps, biggest first:
   go-caches  each Go build cache (a directory holding trim.txt and Go's README) goes whole, renamed
@@ -157,6 +159,7 @@ class Scan:
     def __init__(self) -> None:
         self.held: set[str] = set()
         self.problems: list[str] = []
+        self.unread: list[str] = []
         self.ordered: list[str] = []
 
     def add(self, path: str) -> None:
@@ -179,8 +182,22 @@ class Scan:
         return None
 
 
+def add_cmdline(scan: Scan, pid_dir: str) -> None:
+    """The paths in a process's arguments, which every user may read. OSError when they cannot be."""
+    with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
+        for word in f.read().split(b"\0"):
+            for path in paths_in(word.decode(errors="replace")):
+                scan.add(path)
+
+
 def scan_host(scan: Scan) -> None:
-    """This user's processes; another user's cannot be read and are skipped."""
+    """This user's processes, read whole; of the rest, only their arguments.
+
+    The kernel shows this user nothing else of a process it may not inspect: another user's, or one
+    of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
+    its /proc entries). Such a process is named, and the paths in its arguments are held; any other
+    error on a live process makes the scan incomplete. A process that exits while it is read is
+    skipped."""
     me = os.getuid()
     seen_self = False
     try:
@@ -191,14 +208,19 @@ def scan_host(scan: Scan) -> None:
     for pid in pids:
         d = os.path.join(PROC, pid)
         try:
-            if os.stat(d).st_uid != me:
-                continue
+            mine = os.stat(d).st_uid == me
         except FileNotFoundError:
             continue
         except OSError as e:
             scan.problems.append(f"cannot stat process {pid}: {e}")
             continue
         if exited(d):
+            continue
+        if not mine:
+            try:
+                add_cmdline(scan, d)
+            except OSError:
+                pass  # under hidepid another user's arguments are hidden too
             continue
         try:
             for name in ("cwd", "exe", "root"):
@@ -214,11 +236,24 @@ def scan_host(scan: Scan) -> None:
                     parts = line.split(None, 5)
                     if len(parts) == 6:
                         scan.add(parts[5])
-            for name in ("cmdline", "environ"):
-                with open(os.path.join(d, name), "rb") as f:
-                    for word in f.read().split(b"\0"):
-                        for path in paths_in(word.decode(errors="replace")):
-                            scan.add(path)
+            add_cmdline(scan, d)
+            with open(os.path.join(d, "environ"), "rb") as f:
+                for word in f.read().split(b"\0"):
+                    for path in paths_in(word.decode(errors="replace")):
+                        scan.add(path)
+        except PermissionError:
+            if exited(d):
+                continue
+            try:
+                add_cmdline(scan, d)
+                with open(os.path.join(d, "comm"), "rb") as f:
+                    comm = f.read().decode(errors="replace").strip()
+            except OSError as e:
+                if not exited(d):
+                    scan.problems.append(f"process {pid}, this user's, could not be read: {e}")
+                continue
+            scan.unread.append(f"{pid} ({comm})")
+            continue
         except OSError as e:
             if not exited(d):
                 scan.problems.append(f"process {pid}, this user's, could not be read whole: {e}")
@@ -264,6 +299,8 @@ def scan_processes() -> Scan:
     scan_host(scan)
     scan_boxes(scan)
     scan.finish()
+    if scan.unread:
+        say(f"the kernel does not let this user read what these processes of its own hold, beyond their arguments: {', '.join(scan.unread)}")
     for problem in scan.problems:
         say(f"cannot tell what holds what: {problem}")
     return scan

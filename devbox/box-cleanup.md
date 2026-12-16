@@ -34,10 +34,14 @@ Whatever its age, it keeps:
 **Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
 it was about, and the run exits 1. What processes hold is read for this user's processes from
 `/proc`, and for every process in each running container from inside that container, as root there.
-A process that exits while it is read is skipped. A live one that cannot be read whole, a container
-whose scan fails or does not finish, or a tool the container lacks makes the scan incomplete, and an
-incomplete scan keeps everything its step would remove. A process of another user outside a
-container is not read: the kernel shows this user nothing it holds.
+A process that exits while it is read is skipped. A live one whose read fails, a container whose
+scan fails or does not finish, or a tool the container lacks makes the scan incomplete, and an
+incomplete scan keeps everything its step would remove.
+
+The kernel does not let this user inspect some processes: another user's outside a container, and
+one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
+paths in their arguments are read and held. The run names each such process of this user, so you
+can stop it or leave what it may hold.
 
 ## What it removes, biggest first
 
