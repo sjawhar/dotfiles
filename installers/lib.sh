@@ -372,10 +372,13 @@ arm_user_service() {
 # disable and stop the timer (a run under way ends by itself), remove the timer's and the
 # service's links from ~/.config/systemd/user, and reload. Only a link that points at this
 # repository's unit is touched: a unit of the same name from anywhere else is not this one. A
-# machine that never armed the timer changes nothing and prints nothing. Same refusal as
-# arm_user_timer inside an agentbox, for the same reason. Returns 1 on any failure.
+# timer whose unit file this repository has since removed is taken back too: `disable` needs the
+# file's [Install] section, so the timer is stopped and the links `enable` made in the .wants
+# directories are removed by hand. A machine that never armed the timer changes nothing and prints
+# nothing. Same refusal as arm_user_timer inside an agentbox, for the same reason. Returns 1 on any
+# failure.
 disarm_user_timer() {
-    local dir="$1" name="$2" suffix link removed=0
+    local dir="$1" name="$2" suffix link wants removed=0
     local links="$HOME/.config/systemd/user"
     if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
         echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
@@ -385,7 +388,18 @@ disarm_user_timer() {
     link="$links/$name.timer"
     if [[ -L "$link" && "$(readlink -- "$link")" == "$HOME/.dotfiles/$dir/$name.timer" ]]; then
         echo "$name: timer was $(systemctl --user is-enabled "$name.timer" 2>&1 || true)/$(systemctl --user is-active "$name.timer" 2>&1 || true); disarming it"
-        systemctl --user disable --now "$name.timer" || return 1
+        if [[ -e "$link" ]]; then
+            systemctl --user disable --now "$name.timer" || return 1
+        else
+            if systemctl --user is-active --quiet "$name.timer"; then
+                systemctl --user stop "$name.timer" || return 1
+            fi
+            for wants in "$links"/*.wants/"$name.timer"; do
+                [[ -L "$wants" ]] || continue
+                rm -- "$wants" || return 1
+                echo "$name: removed $wants"
+            done
+        fi
     fi
     for suffix in timer service; do
         link="$links/$name.$suffix"

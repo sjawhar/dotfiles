@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """installers/expected-timers.sh: arm every timer devbox/expected-timers.txt names, except one someone
-stopped on purpose, which it names, leaves alone and counts.
+stopped on purpose, which it names, leaves alone and counts; and disarm every timer still linked to a
+unit file ~/.dotfiles no longer has, so an update that deletes a timer turns it off.
 
 Technique: the stubs of test_arm_user_timer (`systemctl` logs each call and answers the unit's state
 from $STUB_ENABLED and $STUB_ACTIVE until an `enable --now` succeeds); HOME is a scratch directory
@@ -44,9 +45,22 @@ class ExpectedTimers(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def install(self, **extra: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", str(INSTALLER)], capture_output=True, text=True,
+    def install(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(INSTALLER), *args], capture_output=True, text=True,
                               env={**self.env, **extra}, check=False, timeout=30)
+
+    def link_retired(self) -> list[Path]:
+        """The links devbox/install.sh made for a timer whose units this repository has since deleted."""
+        self.user_units.mkdir(parents=True, exist_ok=True)
+        links: list[Path] = []
+        for suffix in ("service", "timer"):
+            link = self.user_units / f"gone.{suffix}"
+            link.symlink_to(self.home / ".dotfiles" / "devbox" / f"gone.{suffix}")
+            links.append(link)
+        wants = self.user_units / "timers.target.wants"
+        wants.mkdir()
+        (wants / "gone.timer").symlink_to(links[1])
+        return [*links, wants / "gone.timer"]
 
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -79,6 +93,33 @@ class ExpectedTimers(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--user enable --now demo.timer", self.calls())
         self.assertIn("0 already armed, 1 armed now, 0 left alone, 0 could not be armed", result.stdout)
+
+    def test_a_timer_whose_units_were_deleted_is_disarmed(self) -> None:
+        links = self.link_retired()
+        result = self.install(STUB_ACTIVE="active")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--user stop gone.timer", self.calls())
+        for link in links:
+            self.assertFalse(link.is_symlink(), link)
+        self.assertIn(", 1 retired timers disarmed", result.stdout)
+
+    def test_check_names_a_retired_timer_and_changes_nothing(self) -> None:
+        links = self.link_retired()
+        result = self.install("--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("gone.timer: ARMED, BUT ~/.dotfiles/devbox NO LONGER HAS ITS UNIT", result.stdout)
+        for link in links:
+            self.assertTrue(link.is_symlink(), link)
+        self.assertNotIn("--user stop gone.timer", self.calls())
+
+    def test_a_link_to_a_unit_outside_the_dotfiles_is_left_alone(self) -> None:
+        self.user_units.mkdir(parents=True)
+        link = self.user_units / "lane.timer"
+        link.symlink_to(self.home / "elsewhere" / "lane.timer")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertIn(", 0 retired timers disarmed", result.stdout)
 
 
 if __name__ == "__main__":

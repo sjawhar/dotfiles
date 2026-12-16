@@ -4,7 +4,7 @@ One script, two roots on `/mnt/nvme/<user>`, two rules:
 
 | Root | Run by | Rule |
 |---|---|---|
-| `session-tmp/` | `devbox/box-cleanup`'s caps pass, every 15 minutes (`box-cleanup-caps.timer`) | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
+| `session-tmp/` | an agent, by hand, as `devbox/box-cleanup.md`'s cleanup playbook says | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
 | `tmp/` | `devbox/box-cleanup`'s `session-tmp-reap` step, in its daily pass, **report-only** | the working directories agents make by hand; an entry is removed only when its `OWNER` file names a session that is gone, nothing holds it, and nothing in it was written for 7 days |
 
 Everything down to "The tmp root" is about `session-tmp/`.
@@ -15,12 +15,12 @@ On sami-devbox, where `devbox/gce-disks` mounts the local SSDs at `/mnt/scratch`
 `scripts/work-dir` makes directories meant to outlive a session, stays on `/mnt/nvme/<user>`.
 
 Every agent session on a machine with `/mnt/nvme/<user>` gets a **TMPDIR of its own** there, and
-this reaper removes it when the session is gone. Two halves, two files:
+this reaper removes it once the session is gone, when an agent runs it. Two halves, two files:
 
 | Half | File | What it does |
 |---|---|---|
 | Create | `scripts/agent-session` | `mktemp -d /mnt/nvme/<user>/session-tmp/$$-XXXXXXXX`, exported as `TMPDIR` **and** `AGENT_SESSION_SCRATCH`, before it execs the agent |
-| Remove | `devbox/session-scratch-reap` | in every run of `box-cleanup`'s caps pass, every 15 minutes, beside the cache caps, removes a directory there that no live process holds |
+| Remove | `devbox/session-scratch-reap` | run by hand, removes a directory there that no live process holds |
 
 ## Why it exists
 
@@ -35,7 +35,7 @@ also where every session's transcript lives, so a full root stops every session 
 which is also what the secrets broker's helper relies on. So the directory name carries its
 owner.
 
-## Why a timer and not an exit hook
+## Why a reaper and not an exit hook
 
 There is no per-session end hook on this box to hang the removal on:
 
@@ -51,11 +51,9 @@ There is no per-session end hook on this box to hang the removal on:
 - **`envoy-role-holder-watch` sees role holders and tmux panes**, not every session, and it
   alerts rather than deleting.
 
-So the reaper is the mechanism, and `devbox/box-cleanup`'s caps pass runs it every 15 minutes, so
-removal follows the session's end closely. Run once a day, it met a whole day of dead
-sessions at once: the first run of the day ran into box-cleanup's 30-minute step limit on
-2026-11-18, 11-19 and 11-20, and the run that started at 23:36Z on 11-20 had removed 449
-directories when it was killed. A run with little to remove takes seconds (3-15 s on 2026-11-21).
+So the reaper is the mechanism. No timer runs it: an agent runs it when it cleans the box
+(`devbox/box-cleanup.md`). A run with little to remove takes seconds; one that meets many dead
+sessions at once can take many minutes, which `SESSION_SCRATCH_RUN_SECONDS` bounds.
 
 ## The liveness test — never age
 
@@ -92,23 +90,20 @@ Everything else is removed, **except**:
   same filesystem too (`devbox/mounts-below.sh`), and the removal is `rm -rf --one-file-system`
   besides, so a mount the check misses is skipped and that removal fails and is said.
 
-A run that finds `/proc/pressure/io` `full avg10` above 20 removes nothing and says so; the next
-pass is 15 minutes away.
+A run that finds `/proc/pressure/io` `full avg10` above 20 removes nothing and says so; run it
+again once the disk is quieter.
 
 ## A deadline, and what a run reports
 
-`box-cleanup`'s caps pass starts the reaper with its other steps and gives it what is left of the
-pass's 14 minutes, less 30 s, as `SESSION_SCRATCH_RUN_SECONDS`, and holds it for the next pass when
-under 2 minutes is left. At the deadline the run stops before the next directory, or ends the
-walk or the `rm -rf` in progress, and says so (`stopped at its deadline during the removal of
-<dir>, …; N of M directories left for the next run`). It exits 0 unless a removal failed: the next
-pass judges a half-removed directory again and carries on. A walk the deadline ends before the run
-removed anything is a failure, since the next pass would get no further. A hand run has no
-deadline.
+`SESSION_SCRATCH_RUN_SECONDS` gives a run a deadline. At it the run stops before the next
+directory, or ends the walk or the `rm -rf` in progress, and says so (`stopped at its deadline
+during the removal of <dir>, …; N of M directories left for the next run`). It exits 0 unless a
+removal failed: the next run judges a half-removed directory again and carries on. A walk the
+deadline ends before the run removed anything is a failure, since the next run would get no
+further. Without it a run has no deadline.
 
 The same walk gives each directory's bytes, so every run ends with `reclaimed-bytes: N`: the
-bytes of the directories it removed, which box-cleanup records as the step's `reclaimed`.
-`--dry-run` removes nothing and says `reclaimed-bytes: 0`.
+bytes of the directories it removed. `--dry-run` removes nothing and says `reclaimed-bytes: 0`.
 
 ## Proof
 
@@ -126,7 +121,7 @@ session-scratch-reap: removed /mnt/nvme/sami/session-tmp/2537981-u9kDJDdQ (no li
 
 ```sh
 devbox/session-scratch-reap --dry-run    # decide and print, remove nothing
-journalctl --user -u box-cleanup-caps.service | grep '  session-scratch-reap: '
+devbox/session-scratch-reap              # remove what the dry run said
 ```
 
 `SESSION_SCRATCH_ROOT`, `SESSION_SCRATCH_GRACE_SECONDS`, `SESSION_SCRATCH_IO_PRESSURE_MAX` and
@@ -135,8 +130,7 @@ journalctl --user -u box-cleanup-caps.service | grep '  session-scratch-reap: '
 
 ## Rollback
 
-One line turns the removal off: the `session-scratch-reap` entry of `STEPS` in
-`devbox/box-cleanup`. Remove it through a pull request, as any change to `~/.dotfiles`.
+Nothing runs the `session-tmp` removal on its own; not running the reaper turns it off.
 
 One command turns the per-session TMPDIR off for every session started after it (sessions keep
 the environment they started with), by giving `agent-session` a directory it will not use:
@@ -228,6 +222,5 @@ journalctl --user -u box-cleanup.service | grep '  session-tmp-reap: '
 `scripts/tests/test_session_tmp_reap.py` runs every rule above against a scratch root and a fake
 Envoy. Removing its entry from `STEPS` in `devbox/box-cleanup` turns the whole root off.
 
-It runs **daily**, not every 15 minutes like the `session-tmp` root: one run walks the metadata of
-the whole root to find the newest write inside each entry, and nothing there appears or
-disappears in fifteen minutes.
+It runs **daily**: one run walks the metadata of the whole root to find the newest write inside
+each entry, and nothing there appears or disappears faster than that.

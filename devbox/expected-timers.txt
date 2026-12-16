@@ -9,7 +9,8 @@
 #     own interval.
 #   - installers/expected-timers.sh. It links and `enable --now`s every timer named here, which
 #     is idempotent: run it as often as you like, and after every reset of the box. A timer
-#     someone disabled and stopped it leaves alone, and names.
+#     someone disabled and stopped it leaves alone, and names. It also disarms every timer still
+#     linked to a unit file ~/.dotfiles/omp or ~/.dotfiles/devbox no longer has.
 #
 # How to add one: one timer name per line, with a comment saying who owns it. A name with no
 # `.timer` suffix gets one. `#` starts a comment anywhere in a line. Blank lines are ignored.
@@ -27,8 +28,9 @@
 #                   limit (two periods, or twice the unit's p99 run time), which knows nothing
 #                   about what the unit does. Only the unit's owner should set it.
 #
-# Removing a name is how you retire a timer: disable it, then delete its line. A name left here
-# for a timer nobody wants makes an alert every 5 minutes.
+# Removing a name is how you retire a timer: delete its line and, when this repository has them,
+# its unit files; installers/expected-timers.sh then disarms it on each box at its next update. A
+# name left here for a timer nobody wants makes an alert every 5 minutes.
 
 # --- box health: the watches the box-health lead (the SRE) owns ---
 # disk-fill-watch.timer was retired on 2026-11-09, with the four below. Same decision as
@@ -93,19 +95,11 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # dispatch://INFRA-2022/ask/4badbed6-a78d-4405-adcb-cbe2679e12d3 for a timer that watches
 # nothing): no answer of Sami's approves it, and devbox/install.sh no longer arms it. ~/.dotfiles
 # moves onto main when scripts/dotfiles-publish runs from it, or by `scripts/dotfiles-sync local`.
-# box-cleanup folds docker-cap, gocache-cap, nvme-cache-cap, session-scratch-reap,
-# session-tmp-reap, tmp-empty-prune and tmp-stale-reap into two passes of one script, a timer each,
-# with one log: four timers on this box in all, with unit-health-watch above and
-# launchpadlib-cache-clean below, which is the "about 4"
-# dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b chose. The caps pass has its own
-# since 2026-12-16, when the one pass ran over an hour and gocache-cap waited from 03:37Z to 04:29Z
-# (devbox/box-cleanup.md). Each cleaner keeps its own script, caps, ages, refusals and
-# ConditionPath*.
-# max_run is each unit's own TimeoutStartSec: the daily pass's three steps, one after another, each
-# killed at 30 min (session-tmp-reap alone took 409-828 s on 2026-11-04); the caps pass's steps, all
-# at once, each killed at the end of its 14 minutes.
+# box-cleanup runs the daily temporary-file sweeps (tmp-empty-prune, tmp-stale-reap and the
+# report-only session-tmp-reap) one after another, with one log. Caches, worktrees, build outputs
+# and Docker are an agent's to clean by hand (devbox/box-cleanup.md). max_run is the unit's own
+# TimeoutStartSec: three steps, one after another, each killed at 30 min.
 box-cleanup.timer         max_run=2h     # owner: box-health lead. Daily: the temporary-file sweeps.
-box-cleanup-caps.timer    max_run=20m    # owner: box-health lead. Every 15 min: the cache caps, Docker hourly, dead sessions' scratch; judges the disks' floors.
 
 # --- model routes ---
 # No timer. Every gateway provider mints this machine's own Google identity token when omp asks

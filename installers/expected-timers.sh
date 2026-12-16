@@ -1,17 +1,23 @@
 #!/bin/bash
-# Arm every timer in devbox/expected-timers.txt: link its units, then `enable --now`.
+# Arm every timer in devbox/expected-timers.txt: link its units, then `enable --now`. Disarm every
+# timer whose unit file this repository has removed.
 #
 # A linked .service is not an armed timer. This installer asks systemd to enable and start
 # each timer in the list. It is idempotent: enabling an enabled timer and starting a running
 # one change nothing. A timer someone disabled and stopped stays stopped, and the run names
 # it and counts it as left alone; take its line out of the list to retire it.
 #
+# A timer this repository retired by deleting its unit files is still armed on a box that linked
+# it: its link in ~/.config/systemd/user points at ~/.dotfiles/omp/<name>.timer or
+# ~/.dotfiles/devbox/<name>.timer, which is gone. Each such timer is stopped, and its links are
+# removed (disarm_user_timer), so an update that deletes a timer turns it off on the box.
+#
 # Standalone installer, not sourced by install.sh. Run it on the host (never inside an
 # agentbox, which has its own ~/.config/systemd that the host manager never reads) after a
 # reset, after adding a name to the list, or whenever you want to be sure. scripts/dotfiles-sync
 # runs it after every update of a dev box's ~/.dotfiles.
 #
-#   installers/expected-timers.sh            arm every timer in the list
+#   installers/expected-timers.sh            arm every listed timer, disarm every retired one
 #   installers/expected-timers.sh --check    say what is wrong, change nothing
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -37,7 +43,26 @@ if [[ "$check" == no ]]; then
     systemctl --user daemon-reload
 fi
 
-armed=0 already=0 left=0 failed=0
+armed=0 already=0 left=0 failed=0 retired=0
+
+# The retired timers first: a link to a unit file ~/.dotfiles no longer has.
+for link in "$HOME/.config/systemd/user"/*.timer; do
+    [[ -L "$link" && ! -e "$link" ]] || continue
+    name="${link##*/}"
+    target="$(readlink -- "$link")"
+    for candidate in omp devbox; do
+        [[ "$target" == "$HOME/.dotfiles/$candidate/$name" ]] || continue
+        if [[ "$check" == yes ]]; then
+            echo "$name: ARMED, BUT ~/.dotfiles/$candidate NO LONGER HAS ITS UNIT"
+            failed=$((failed + 1))
+        elif disarm_user_timer "$candidate" "${name%.timer}"; then
+            retired=$((retired + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    done
+done
+
 while read -r line; do
     # A line is a timer name, then optional key=value fields, then an optional # comment. Only
     # the name matters here; unit-health-watch reads the fields.
@@ -88,5 +113,5 @@ while read -r line; do
     fi
 done < "$list"
 
-echo "expected-timers: $already already armed, $armed armed now, $left left alone, $failed could not be armed"
+echo "expected-timers: $already already armed, $armed armed now, $left left alone, $failed could not be armed, $retired retired timers disarmed"
 [[ "$failed" -eq 0 ]]

@@ -4,11 +4,11 @@
 The state file holds each step's failure streak, last exit and alert. A step the script no longer has
 would keep its old streak there for good: every failing-step alert would name it, and the zero-reclaim
 alert, which goes out only while no streak has reached three runs, could never go out again. So
-load_state reads only the entries of a step its pass runs, and write_state leaves the others out. No
-step's last success is kept: each pass's timer says when its steps run.
+load_state reads only the entries of a step the script runs, and write_state leaves the others out. No
+step's last success is kept: the timer says when the steps run.
 
-Technique: the real script, run with --no-alert, BOX_CLEANUP_STEPS set to one stand-in step of the
-daily pass that succeeds, and BOX_CLEANUP_STATE, BOX_CLEANUP_LOG, BOX_CLEANUP_DF, HOME and TMPDIR in a
+Technique: the real script, run with --no-alert, BOX_CLEANUP_STEPS set to one stand-in step that
+succeeds, and BOX_CLEANUP_STATE, BOX_CLEANUP_LOG, BOX_CLEANUP_DF, HOME and TMPDIR in a
 temporary directory, so the run writes nothing outside it and sends nothing.
 """
 
@@ -33,8 +33,8 @@ StepState = dict[str, dict[str, int]]
 @final
 class StateOfSteps(unittest.TestCase):
     def run_cleanup(self, needs: str, seeded: StepState) -> tuple[dict[str, object], bool]:
-        """One daily pass with the state `seeded` and the one stand-in step, whose path is `needs`
-        (relative to the run's scratch directory): the state it wrote, and whether the step ran."""
+        """One run with the state `seeded` and the one stand-in step, whose path is `needs` (relative to
+        the run's scratch directory): the state it wrote, and whether the step ran."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -46,7 +46,7 @@ class StateOfSteps(unittest.TestCase):
                "BOX_CLEANUP_STATE": str(state), "BOX_CLEANUP_LOG": str(root / "log.jsonl"),
                "BOX_CLEANUP_DF": f"echo {root} 500000000000 1000000000000",
                "BOX_CLEANUP_ENVOY_URL": "http://127.0.0.1:9",
-               "BOX_CLEANUP_STEPS": f"{STEP}|daily|{root / needs}|touch {ran}; echo reclaimed-bytes: 1"}
+               "BOX_CLEANUP_STEPS": f"{STEP}|{root / needs}|touch {ran}; echo reclaimed-bytes: 1"}
         result = subprocess.run(["bash", str(SCRIPT), "--no-alert"], env=env, capture_output=True, text=True,
                                 timeout=120, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

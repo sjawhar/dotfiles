@@ -10,7 +10,7 @@
 # packages/coding-agent/src/eval/py/runtime.ts in oh-my-pi). On sami-devbox on 2026-11-21 at 03:4xZ
 # three `go test` runs under an eval kernel had no GOCACHE, ~/.cache/go-build held 475 GB and
 # ~/go/pkg/mod 11 GB. Every go command reads this file for a variable its environment does not
-# have, so those commands now use the caches devbox/gocache-cap and devbox/nvme-cache-cap hold. A
+# have, so those commands now use the shared caches on the big disk. A
 # variable a process has still wins, so the shells, the agent sessions and an agent box (whose
 # ~/.config is its own) keep theirs.
 #

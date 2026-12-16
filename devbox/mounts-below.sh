@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # mounts-below.sh: is a filesystem mounted inside a tree a cleaner is about to remove? Sourced, never
-# run, by devbox/session-scratch-reap, devbox/tmp-stale-reap and devbox/nvme-cache-cap, the
-# cleaners here that remove whole trees.
+# run, by devbox/session-scratch-reap and devbox/tmp-stale-reap, the cleaners here that remove whole
+# trees.
 #
 # `rm -rf` removes everything it reaches, a filesystem mounted below the tree included: the files of
 # another disk or tmpfs, or, through a bind mount, of another directory. Each of those cleaners

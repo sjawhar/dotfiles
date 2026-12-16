@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """installers/lib.sh disarm_user_timer: take back a user timer that arm_user_timer armed.
 
-devbox/install.sh armed the seven disk cleaners' own timers and never box-cleanup.timer, which with
-box-cleanup-caps.timer now runs all seven; a re-run would have run each cleaner twice. It now arms
-box-cleanup and box-cleanup-caps and disarms the seven, so a box that still has one loses it.
+devbox/install.sh arms box-cleanup.timer, which runs the daily sweeps, and disarms the timers it no
+longer arms: the daily cleaners' own and the timers whose units this repository removed, the 15-minute
+caps pass and the cleaners it ran. A timer whose unit file is gone can no longer be `disable`d, so its
+.wants link goes by hand.
 
 Technique: the stubs of test_arm_user_timer (`systemctl` logs each call, `systemd-detect-virt`
 answers $STUB_VIRT); HOME is a scratch directory with the ~/.dotfiles units and the links
@@ -103,25 +104,55 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.calls(), [])
 
+    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
+    def test_a_timer_whose_unit_file_is_gone_is_stopped_and_unlinked(self) -> None:
+        timer, service = self.link("timer"), self.link("service")
+        wants = self.user_units / "timers.target.wants"
+        wants.mkdir()
+        (wants / "demo.timer").symlink_to(timer)
+        for suffix in ("service", "timer"):
+            (self.units / f"demo.{suffix}").unlink()
+        result = self.disarm(STUB_ACTIVE="active")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--user stop demo.timer", self.calls())
+        self.assertNotIn("--user disable --now demo.timer", self.calls())
+        self.assertEqual(self.calls()[-1], "--user daemon-reload")
+        for link in (timer, service, wants / "demo.timer"):
+            self.assertFalse(link.is_symlink(), link)
+
+    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
+    def test_a_stopped_timer_whose_unit_file_is_gone_is_only_unlinked(self) -> None:
+        timer = self.link("timer")
+        (self.units / "demo.timer").unlink()
+        result = self.disarm()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--user stop demo.timer", self.calls())
+        self.assertFalse(timer.is_symlink())
+
 
 class DevboxInstallCleaners(unittest.TestCase):
-    """devbox/install.sh arms box-cleanup's two pass timers, and disarms the timer of every cleaner it runs."""
+    """devbox/install.sh arms box-cleanup's timer, and disarms every cleaner's own and every retired one."""
 
-    def test_arms_box_cleanup_and_disarms_each_cleaner_it_runs(self) -> None:
+    def test_arms_box_cleanup_and_disarms_the_rest(self) -> None:
         install = (DOTFILES / "devbox" / "install.sh").read_text()
-        steps = re.findall(r'^\s*"([a-z0-9-]+)\|[a-z]+\|', (DOTFILES / "devbox" / "box-cleanup").read_text(), re.M)
+        steps = re.findall(r'^\s*"([a-z0-9-]+)\|/', (DOTFILES / "devbox" / "box-cleanup").read_text(), re.M)
         # The steps that once ran from a timer of their own.
         timed = [s for s in steps if (DOTFILES / "devbox" / f"{s}.timer").exists()]
-        self.assertEqual(len(timed), 7, timed)
+        self.assertEqual(len(timed), 3, timed)
         armed = re.findall(r"^\s*arm_user_timer devbox ([a-z0-9-]+)\s*$", install, re.M)
-        for unit in ("box-cleanup", "box-cleanup-caps"):
-            self.assertIn(unit, armed)
+        self.assertIn("box-cleanup", armed)
         self.assertEqual([s for s in steps if s in armed], [], "a step box-cleanup runs has its own timer armed")
-        loop = re.search(r"^for cleaner in (.*?); do\n\s*disarm_user_timer devbox \"\$cleaner\"\ndone$",
+        loop = re.search(r"^for retired in (.*?); do\n\s*disarm_user_timer devbox \"\$retired\"\ndone$",
                          install, re.M | re.S)
-        self.assertIsNotNone(loop, "no disarm loop over the cleaners")
+        self.assertIsNotNone(loop, "no disarm loop over the retired timers")
         assert loop is not None
-        self.assertEqual(sorted(loop.group(1).replace("\\\n", " ").split()), sorted(timed))
+        retired = loop.group(1).replace("\\\n", " ").split()
+        for name in timed:
+            self.assertIn(name, retired)
+        for name in ("box-cleanup-caps", "gocache-cap", "nvme-cache-cap", "docker-cap", "session-scratch-reap"):
+            self.assertIn(name, retired)
+            self.assertFalse((DOTFILES / "devbox" / f"{name}.timer").exists(), name)
+        self.assertEqual([name for name in retired if name in armed], [])
 
 
 if __name__ == "__main__":

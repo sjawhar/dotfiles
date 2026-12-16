@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2154  # $deadline is the caller's, and every function here reads it
 # proc-holds.sh: which processes hold a path, read from /proc. Sourced, never run, by
-# devbox/tmp-stale-reap and devbox/nvme-cache-cap, so the cleaners here share one rule for "a
-# running process may still read this".
+# devbox/tmp-stale-reap, and by the holder check devbox/box-cleanup.md gives an agent, so both
+# share one rule for "a running process may still read this".
 #
 # A process holds a path when the path, or a path under it, is one of its open files, its cwd, exe
 # or root, a file it has mapped, one of its command-line arguments, or the value of an environment

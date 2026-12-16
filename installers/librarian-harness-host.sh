@@ -14,8 +14,8 @@
 #      it the install takes no lock.
 #   2. Playwright's Chromium for the D2 scoring check (`uv run --no-project --with playwright`), in
 #      the browsers directory .bashrc names. The libraries it loads are devbox/gce-host.sh's
-#      "Chrome libraries". devbox/nvme-cache-cap empties that directory when it passes its cap;
-#      run this installer again then.
+#      "Chrome libraries". An agent cleaning the box may remove that directory
+#      (devbox/box-cleanup.md); run this installer again then.
 #
 # The rest of the harnesses' list is elsewhere: bun 1.4.4 and uv in mise.toml; bwrap, socat and the
 # Postgres 16 server binaries in devbox/gce-host.sh; linger in gce-host.sh; tq, bq and the gateway
