@@ -12,6 +12,10 @@
 # ~/.dotfiles/devbox/<name>.timer, which is gone. Each such timer is stopped, and its links are
 # removed (disarm_user_timer), so an update that deletes a timer turns it off on the box.
 #
+# The box's one root timer, agent-clean.timer, is not in the list: its own installer,
+# installers/agent-clean-timer.sh, run last, copies the script and units an update changed and arms
+# it (with --check, says what differs).
+#
 # Standalone installer, not sourced by install.sh. Run it on the host (never inside an
 # agentbox, which has its own ~/.config/systemd that the host manager never reads) after a
 # reset, after adding a name to the list, or whenever you want to be sure. scripts/dotfiles-sync
@@ -118,6 +122,15 @@ while read -r line; do
         failed=$((failed + 1))
     fi
 done < "$list"
+
+root_timer="$(dirname "${BASH_SOURCE[0]}")/agent-clean-timer.sh"
+if [[ -f "$root_timer" ]]; then
+    if [[ "$check" == yes ]]; then
+        bash "$root_timer" --check || failed=$((failed + 1))
+    else
+        bash "$root_timer" || failed=$((failed + 1))
+    fi
+fi
 
 echo "expected-timers: $already already armed, $armed armed now, $left left alone, $failed could not be armed, $retired retired timers disarmed"
 [[ "$failed" -eq 0 ]]

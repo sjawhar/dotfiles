@@ -40,7 +40,10 @@ class ExpectedTimers(unittest.TestCase):
         write_stub(stub_dir, "systemd-detect-virt", "echo none")
         self.log = root / "systemctl.log"
         self.user_units = self.home / ".config" / "systemd" / "user"
+        # INSTALL_ROOT holds no mnt/scratch/<user>, so installers/agent-clean-timer.sh, which this
+        # installer runs last, installs nothing (test_agent_clean_timer.py covers it).
         self.env = {"PATH": f"{stub_dir}:/usr/bin:/bin", "HOME": str(self.home), "STUB_LOG": str(self.log),
+                    "INSTALL_ROOT": str(root / "install-root"),
                     "STUB_LISTED": "NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - demo.timer demo.service\n"}
 
     def tearDown(self) -> None:
