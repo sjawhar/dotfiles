@@ -133,7 +133,7 @@ held 392 GiB at 04:14Z, and every entry in it had been used within 6 hours: 180 
 earlier and 149 GiB within the hour. `gocache-cap` deleted 25.5 GB at 03:23Z and 17.7 GB at
 03:37Z and still could not reach its cap, because that night's builds kept about 330 GiB used
 within 2 hours. At 03:18:54Z that day Sami wrote in #fleet-alerts: "Can we please stop deferring
-cleanup on the devbox? It's kind of a joke. We are obviously not actively using all of that disk
+cleanup on the devbox? It’s kind of a joke. We are obviously not actively using all of that disk
 space, but nobody is willing to cleanup files that nobody else is claiming". Go rebuilds any
 entry it cannot find in its cache, so a deleted entry costs only the time to rebuild it. The
 line the running builds draw still keeps a build from losing an entry it has already looked up,
