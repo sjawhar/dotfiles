@@ -303,7 +303,29 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # 60c09c1f to afe40511 only in two doc comments (guard-model.ts, remote-dispatch.ts), and no
 # schema line, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Rollback: 18.18.6-sami.20261215-002434.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261215-204018"
+# v18.18.6-sami.20261216-034156 (commit 9ae88b95, sami-build run 49711649774 on release-candidate,
+# published by run 49727516146) adds on 20261215-204018:
+# - INFRA-3530/native-thread-caps (3ce99abd): Linux native pools are capped at 64 scheduler and
+#   64 pi-fs-worker threads and 16 Rayon threads (or the CPU count when lower), where each omp
+#   process on this 288-CPU box started about 870-1,180 threads; an explicit TOKIO_WORKER_THREADS
+#   or RAYON_NUM_THREADS still wins.
+# - INFRA-3530/walk-stops-on-timeout (8e27743f): a timed-out or dropped glob, grep, fuzzyFind or
+#   astGrep call stops its native walk and frees what it collected (a runaway walk grew one omp to
+#   80 GiB on 12-15 and another by about 24 GiB an hour on 12-16).
+# - INFRA-5923/served-roster-base (8339cf47): a gateway's own model descriptions survive catalog
+#   corrections, and five cache and wire fixes.
+# - fix/extended-context-shadowed-toggle (56246fcf): /extended-context off names the layer that
+#   keeps the old value.
+# - INFRA-9112/codex-client-version-runtime (1c0cdd0b): the Codex client version is read at runtime.
+# - fix/rate-limit-failover-side-callers-on-afe4 (9db8cb4b): side callers hand a 429 to a usable
+#   next model after one request; INFRA-3530/on-demand-transcript (e09ac694) is a test-only fix.
+# Linux x64 SHA-256: 95c1dacd763c7ed1746c96ec668f45e4354b0f912189f63974eb0b740476adc2 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi does not change
+# from afe40511 to 9ae88b95 (`git diff --name-only` lists no file; its control, 60c09c1f to
+# afe40511, lists 5), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Rollback: 18.18.6-sami.20261215-204018.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261216-034156"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
