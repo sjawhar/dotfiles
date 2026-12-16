@@ -15,12 +15,16 @@
 #     turn, stopping at the first that brings the total under the cap. With the total already
 #     under it, only the 24 h pass runs, as it always did;
 #   - tagged images that can be pulled again: each tag whose repository names a registry host,
-#     whose image no container, running or stopped, was created from, and whose image was created
-#     more than REGISTRY_IMAGE_DAYS (7) days ago, removed by `docker image rm` of that tag;
+#     whose image holds a digest from that same repository (RepoDigests, which Docker records when
+#     the image is pulled from or pushed to it), whose image no container, running or stopped, was
+#     created from, and whose image was created more than REGISTRY_IMAGE_DAYS (7) days ago,
+#     removed by `docker image rm` of that tag. The one risk left: the registry may have deleted
+#     the image since it was pulled, and then it cannot be pulled again;
 #   - anonymous volumes that no container, running or stopped, uses. Docker 23 and later prune
 #     only anonymous volumes, so named volumes stay.
-# It never removes a container, nor a tag with a local-only name: a local name can be an eval image
-# that takes hours to rebuild, so its owner decides when it goes.
+# It never removes a container, nor a tag with a local-only name or with no digest from its
+# repository: a local build can be an eval image that takes hours to rebuild, so its owner decides
+# when it goes.
 #
 # Why age comes before BuildKit's own --max-used-space cap: without --all, BuildKit compares
 # that cap against the sum of the *private* bytes of its records only. A record whose layer
@@ -55,9 +59,11 @@
 #
 # Why the ladder takes untagged images only: an image pulled by digest is re-pullable from the
 # registry it came from, and shortening the age does not widen what may go; it only stops a
-# day-long floor from outliving the disk. A tagged image is taken only by the registry rule: its
-# name says where it can be pulled again from, and a tag no container uses has no reader to break.
-# Without that rule unused tagged images stay forever, since no untagged pass can take them.
+# day-long floor from outliving the disk. A tagged image is taken only by the registry rule. A name
+# alone does not say an image can be pulled again: a local build can carry a registry's name and
+# never have been pushed. A digest from that repository says Docker pulled it from there or pushed
+# it there, and a tag no container uses has no reader to break. Without that rule unused tagged
+# images stay forever, since no untagged pass can take them.
 #
 # DOCKER_CAP_HIGH_PCT, DOCKER_CAP_BUILD_CACHE, DOCKER_CAP_CACHE_AGES, DOCKER_CAP_IMAGES and
 # DOCKER_CAP_IMAGE_AGES override the defaults. It takes no arguments.
@@ -133,6 +139,9 @@ bounded_out() {
 # run: the phases it does not hold back still run, and the run then exits 1, so box-cleanup counts
 # it as failed and runs it again in its next pass rather than spending the hour.
 measure_failed=no
+# The same for a tag the registry rule asked Docker to remove and Docker refused for a reason other
+# than a container using its image.
+remove_failed=no
 
 # What this run gave back, summed from each prune's own last line. Docker's figure, not the
 # filesystem's: other writers share this disk, so a df difference across an hour measures the box
@@ -286,6 +295,8 @@ images_reclaimable() { images_df 1; }
 
 # The registry rule (header): a tag older than this, by its image's creation, may go.
 REGISTRY_IMAGE_DAYS=7
+# Seconds of the budget the rule keeps back from its removals, so it can still measure what they freed.
+REGISTRY_MEASURE_SECONDS=30
 # registry_repo REPOSITORY: true when its first path part names a registry host, as Docker reads a
 # reference: a `.` or a `:` in it (gcr.io/..., ghcr.io/..., localhost:5000/...). A name with no `/`
 # (ubuntu) or under a bare localhost/ is local-only to this rule, wherever it came from.
@@ -304,33 +315,51 @@ registry_unread() {
         echo "docker-cap: cannot read $2; the registry rule removed nothing, and the run exits 1" >&2
     fi
 }
-# remove_registry_images: the registry rule. It reads the image every container, running or
-# stopped, was created from, then every tag, and removes, twenty at a time while the budget lasts,
-# each tag of a registry repository whose image no container uses and was created more than
-# REGISTRY_IMAGE_DAYS days ago. A listing it cannot read stops it before it removes anything.
-# `docker image rm` without --force also refuses an image a container uses, so a container created
-# after the listing keeps its image. What it freed is Docker's own figure: the drop in `docker
-# system df`'s image size across the removals.
+# registry_read_ok OUTPUT: true when every line of an inspect's OUTPUT starts with an id (sha256:)
+# or says that an object the call named is gone (No such container, image or object): the box's own
+# churn between two calls, not a failed read.
+registry_read_ok() {
+    local line
+    while IFS= read -r line; do
+        [[ -z "$line" || "$line" == sha256:* || "$line" == *"No such container"* ||
+            "$line" == *"No such image"* || "$line" == *"No such object"* ]] || return 1
+    done <<<"$1"
+}
+# remove_registry_images: the registry rule. It reads the image id every container, running or
+# stopped, was created from (a name or a digest it was made from can since name another image), and
+# keeps every tag of those images. Of the other tags, it removes each of a registry repository whose
+# image was created more than REGISTRY_IMAGE_DAYS days ago and holds a digest from that same
+# repository (RepoDigests): Docker records one when the image is pulled from or pushed to that
+# repository, so a local build tagged with a registry's name and never pushed has none and stays.
+# A listing it cannot read stops it before it removes anything. It removes twenty tags a call, each
+# call bounded by the budget less REGISTRY_MEASURE_SECONDS, and judges each tag by Docker's answer:
+# untagged; refused because a container took the image since the listing (`docker image rm` without
+# --force refuses that), which keeps it; gone already; or refused for any other reason, which it
+# says and which makes the run exit 1. What it freed is Docker's own figure: the drop in `docker
+# system df`'s image size across the removals, read in the budget it kept back.
 remove_registry_images() {
-    local out rc=0 value ref repo id hex created epoch cutoff before_size="" after_size freed=0
-    local removed=0 used=0 local_only=0 young=0 i
-    local -A in_use=()
-    local -a refs=() batch=()
+    local out rc=0 line entry ref repo id created epoch cutoff before_size="" after_size freed=0 left reason
+    local removed=0 used=0 taken=0 local_only=0 young=0 unpulled=0 gone=0 failed=0 stopped=no i
+    local -A in_use=() digests=() seen=()
+    local -a containers=() candidates=() candidate_ids=() refs=() batch=()
     cutoff=$(($(date -u +%s) - REGISTRY_IMAGE_DAYS * 86400))
-    out="$(docker_bounded ps -a --no-trunc --format '{{.Image}}')" || rc=$?
+    out="$(docker_bounded ps -aq --no-trunc)" || rc=$?
     if ((rc != 0)); then
-        registry_unread "$rc" "the containers' images (docker ps -a)"
+        registry_unread "$rc" "the containers (docker ps -aq)"
         return 0
     fi
-    while IFS= read -r value; do
-        [[ -n "$value" ]] || continue
-        # ps names an image by the name the container was made from, or by its id once that name
-        # has gone or moved. A name without a tag is its :latest.
-        if [[ ! "$value" =~ ^(sha256:)?[0-9a-f]{12,64}$ && "${value##*/}" != *:* && "$value" != *@* ]]; then
-            value+=":latest"
+    mapfile -t containers < <(grep -v '^$' <<<"$out" || true)
+    if ((${#containers[@]})); then
+        out="$(docker_bounded container inspect --format '{{.Image}}' "${containers[@]}" 2>&1)" || rc=$?
+        if budget_stop "$rc" || ! registry_read_ok "$out"; then
+            registry_unread "$rc" "the containers' images (docker container inspect)"
+            return 0
         fi
-        in_use["$value"]=1
-    done <<<"$out"
+        rc=0
+        while IFS= read -r line; do
+            if [[ "$line" == sha256:* ]]; then in_use["$line"]=1; fi
+        done <<<"$out"
+    fi
     out="$(docker_bounded images --no-trunc --format '{{.Repository}}:{{.Tag}}|{{.ID}}|{{.CreatedAt}}')" || rc=$?
     if ((rc != 0)); then
         registry_unread "$rc" "the tags (docker images)"
@@ -338,18 +367,41 @@ remove_registry_images() {
     fi
     while IFS='|' read -r ref id created; do
         [[ -n "$ref" && -n "$id" && "$ref" != *"<none>"* ]] || continue
-        repo="${ref%:*}" hex="${id#sha256:}"
-        if [[ -n "${in_use[$ref]:-}${in_use[$id]:-}${in_use[$hex]:-}${in_use[${hex:0:12}]:-}" ]]; then
+        if [[ -n "${in_use[$id]:-}" ]]; then
             used=$((used + 1))
-        elif ! registry_repo "$repo"; then
+        elif ! registry_repo "${ref%:*}"; then
             local_only=$((local_only + 1))
         # CreatedAt reads "2026-02-13 10:00:00 +0000 UTC"; date takes it without the zone's name.
         elif ! epoch="$(date -u -d "${created% *}" +%s 2>/dev/null)" || ((epoch > cutoff)); then
             young=$((young + 1))
         else
-            refs+=("$ref")
+            candidates+=("$ref|$id")
+            if [[ -z "${seen[$id]:-}" ]]; then
+                seen["$id"]=1
+                candidate_ids+=("$id")
+            fi
         fi
     done <<<"$out"
+    if ((${#candidate_ids[@]})); then
+        out="$(docker_bounded image inspect --format '{{.Id}}{{range .RepoDigests}} {{.}}{{end}}' "${candidate_ids[@]}" 2>&1)" || rc=$?
+        if budget_stop "$rc" || ! registry_read_ok "$out"; then
+            registry_unread "$rc" "the images' repository digests (docker image inspect)"
+            return 0
+        fi
+        rc=0
+        while read -r id line; do
+            if [[ "$id" == sha256:* ]]; then digests["$id"]=" $line "; fi
+        done <<<"$out"
+    fi
+    for entry in "${candidates[@]}"; do
+        ref="${entry%|*}" id="${entry##*|}"
+        repo="${ref%:*}"
+        if [[ "${digests[$id]:-}" == *" $repo@sha256:"* ]]; then
+            refs+=("$ref")
+        else
+            unpulled=$((unpulled + 1))
+        fi
+    done
     if ((${#refs[@]})); then
         rc=0
         before_size="$(images_df 2)" || rc=$?
@@ -362,20 +414,48 @@ remove_registry_images() {
         fi
     fi
     for ((i = 0; i < ${#refs[@]}; i += 20)); do
-        if over_budget; then
-            echo "docker-cap: budget of ${budget_seconds}s reached during the registry rule; stopping here and keeping what was freed"
+        left=$((budget_seconds - ($(date -u +%s) - _start_epoch) - REGISTRY_MEASURE_SECONDS))
+        if ((left <= 0)); then
+            stopped=yes
             break
         fi
         batch=("${refs[@]:i:20}")
         rc=0
-        out="$(docker_bounded image rm "${batch[@]}" 2>&1)" || rc=$?
-        removed=$((removed + $(grep -cxF -f <(printf 'Untagged: %s\n' "${batch[@]}") <<<"$out" || true)))
-        # Any other failure is a tag Docker kept, a container having taken its image since the listing.
-        if budget_stop "$rc"; then
-            echo "docker-cap: the budget of ${budget_seconds}s ran out during the registry rule; stopped there"
+        out="$(timeout -k 5 "$left" docker image rm "${batch[@]}" 2>&1)" || rc=$?
+        for ref in "${batch[@]}"; do
+            if grep -qxF "Untagged: $ref" <<<"$out"; then
+                removed=$((removed + 1))
+                continue
+            fi
+            reason=""
+            while IFS= read -r line; do
+                if [[ "$line" == *"\"$ref\""* || "$line" == *": $ref" ]]; then
+                    reason="$line"
+                    break
+                fi
+            done <<<"$out"
+            if [[ "$reason" == *conflict* ]]; then
+                taken=$((taken + 1))
+                echo "registry images: kept $ref, which a container took since the listing: $reason"
+            elif [[ "$reason" == *"No such image"* ]]; then
+                gone=$((gone + 1))
+            elif ((rc == 124 || rc == 137)) && [[ -z "$reason" ]]; then
+                stopped=yes
+            else
+                failed=$((failed + 1))
+                [[ -n "$reason" ]] || reason="$(grep -v -e '^Untagged: ' -e '^Deleted: ' <<<"$out" | head -1 || true)"
+                echo "docker-cap: could not remove $ref: ${reason:-docker image rm exited $rc}" >&2
+            fi
+        done
+        if ((rc == 124 || rc == 137)); then
+            stopped=yes
             break
         fi
     done
+    if [[ "$stopped" == yes ]]; then
+        echo "docker-cap: the budget of ${budget_seconds}s, less the ${REGISTRY_MEASURE_SECONDS}s kept to measure, ran out during the registry rule; stopping here and keeping what was freed"
+    fi
+    ((failed == 0)) || remove_failed=yes
     if [[ -n "$before_size" ]]; then
         rc=0
         after_size="$(images_df 2)" || rc=$?
@@ -388,10 +468,10 @@ remove_registry_images() {
     fi
     reclaimed_total=$((reclaimed_total + freed))
     reclaimed_by[registry-images]=$((${reclaimed_by[registry-images]} + freed))
-    echo "registry images: removed $removed of ${#refs[@]} tags from a registry that no container uses, created more than $REGISTRY_IMAGE_DAYS days ago, freeing $freed bytes; kept $used in use by a container, $local_only with a local-only name, $young created in the last $REGISTRY_IMAGE_DAYS days"
+    echo "registry images: removed $removed of ${#refs[@]} tags pulled from or pushed to their registry that no container uses, created more than $REGISTRY_IMAGE_DAYS days ago, freeing $freed bytes; kept $((used + taken)) in use by a container, $local_only with a local-only name, $young created in the last $REGISTRY_IMAGE_DAYS days, $unpulled with no digest from their repository; $gone gone already, $failed refused"
 }
 
-# finish: the closing lines, then exit 1 if a measurement failed, else 0.
+# finish: the closing lines, then exit 1 if a measurement or a removal failed, else 0.
 finish() {
     after="$(free_bytes)"
     # Other writers share this filesystem, so the change in free space is not only these prunes.
@@ -402,7 +482,7 @@ finish() {
     # 13.6. Without this line the step is recorded as unmeasured and its contribution is invisible.
     echo "docker-cap: reclaimed-bytes: $reclaimed_total"
     echo "docker-cap: reclaimed-by-phase: builder-cache=${reclaimed_by[builder-cache]} images=${reclaimed_by[images]} registry-images=${reclaimed_by[registry-images]} volumes=${reclaimed_by[volumes]}"
-    [[ "$measure_failed" == no ]] || exit 1
+    [[ "$measure_failed" == no && "$remove_failed" == no ]] || exit 1
     exit 0
 }
 
