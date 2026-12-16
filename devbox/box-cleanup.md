@@ -215,11 +215,13 @@ is not a regular file, or a cache is on a filesystem other than ext2/3/4, XFS, B
 or F2FS (an overlay or a FUSE filesystem can show one file at two devices and inodes), every `go`
 command holds every cache. A `go` command in an agent box or another container uses the caches
 below the directories its mounts show it, and those in or under its overlay's layers, read from
-its `/proc/<pid>/mountinfo`. A layer is resolved with `realpath` as a path of the cleaner's own
-namespace, where the container runtime made the overlay, then placed on a filesystem by the
-cleaner's mount table; one that is relative, holds an escaped character or a quote, or cannot be
-resolved means every cache. Anything else is not worked out, and that command holds every cache,
-as every command did before. A `go` command
+its `/proc/<pid>/mountinfo`. A layer counts only when its path, as mountinfo shows it, is its own
+real path in the cleaner's namespace, where the container runtime made the overlay: the kernel
+keeps the directory a path named at the mount, so a link in it may name another directory now.
+It is then placed on a filesystem by the cleaner's mount table. A layer that is relative, holds an
+escaped character or a quote, is not its own real path, or cannot be placed means every cache.
+Anything else is not worked out, and that command holds every cache, as every command did before.
+A `go` command
 that starts while the cleaner walks the caches needs nothing of this: what it writes is new, and an
 entry it uses that is over an hour old gets a new mtime first, so all of it is newer than any line.
 

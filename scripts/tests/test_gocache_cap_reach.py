@@ -90,7 +90,7 @@ class GocacheCapReach(Harness):
         """A go command in an agent box: its own root, on an overlay of a directory that holds no cache,
         the box's cache directory bound in, and no environment this user can read."""
         (self.root / "image").mkdir(exist_ok=True)
-        self.process(pid, f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={self.root}/image\n"
+        self.process(pid, f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={self.root.resolve()}/image\n"
                           f"901 900 8:1 {self.box.parent} /home/ubuntu/.cache rw - ext4 /dev/sda1 rw\n"
                           "902 900 0:5 / /proc rw - proc proc rw\n" + extra)
         return go(age, pid=pid, uid=BOX_UID)
@@ -607,17 +607,19 @@ exec {real} "$@"
         self.assert_held_everywhere(r, archive, f"the entry {self.lane_b}/cd/{archive.name} is neither a file nor a directory")
 
     def overlay(self, lowerdir: str) -> str:
-        """A container root on an overlay of LOWERDIR, whose upper and work directories hold no cache."""
+        """A container root on an overlay of LOWERDIR, whose upper and work directories hold no cache.
+        Layers are written as their real paths, as the script requires."""
         for name in ("u", "w"):
             (self.root / name).mkdir(exist_ok=True)
-        return (f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={lowerdir},upperdir={self.root}/u,"
-                f"workdir={self.root}/w\n902 900 0:5 / /proc rw - proc proc rw\n")
+        root = self.root.resolve()
+        return (f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={lowerdir},upperdir={root}/u,"
+                f"workdir={root}/w\n902 900 0:5 / /proc rw - proc proc rw\n")
 
     def test_an_overlay_layer_reaches_the_caches_in_or_under_it(self) -> None:
         # A container whose overlay reads lane B as a layer can open lane B's entries through its root.
-        (self.root / "alias").symlink_to(self.lane_b)
+        lane_b = self.lane_b.resolve()
         (self.root / "x").mkdir()
-        for lowerdir in (f"{self.lane_b}:{self.root}/x", f"{self.root}/alias", str(self.lane_b.parent)):
+        for lowerdir in (f"{lane_b}:{self.root.resolve()}/x", str(lane_b.parent)):
             with self.subTest(lowerdir=lowerdir):
                 shutil.rmtree(self.proc / "777", ignore_errors=True)
                 held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
@@ -639,16 +641,24 @@ exec {real} "$@"
 
     def test_an_overlay_whose_layers_cannot_be_read_holds_every_cache(self) -> None:
         held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
-        for name in ("u", "w", "it's"):
+        root = self.root.resolve()
+        for name in ("u", "w", "it's", "x"):
             (self.root / name).mkdir()
-        tail = f"upperdir={self.root}/u,workdir={self.root}/w"
+        (self.root / "alias").symlink_to(self.lane_b)
+        # Sol's probe at bd33083a: the kernel keeps the directory a link named when the overlay was
+        # mounted, and shows the link's name; retargeted since, it names another directory now.
+        (self.root / "moved").symlink_to(self.root / "x")
+        tail = f"upperdir={root}/u,workdir={root}/w"
         for options in (f"rw,{tail}",  # no lowerdir
-                        rf"rw,lowerdir={self.root}/wt\:b/gocache,{tail}",
+                        rf"rw,lowerdir={root}/wt\:b/gocache,{tail}",
                         # Sol's probe at 4d621711: the kernel shows a lowerdir typed as wt\:b like this.
-                        rf"rw,lowerdir={self.root}/scratch/wt\134:b/gocache,{tail}",
+                        rf"rw,lowerdir={root}/scratch/wt\134:b/gocache,{tail}",
                         f"rw,lowerdir=scratch/wt-b,{tail}",  # relative, to a directory not known here
-                        f"rw,lowerdir={self.root}/missing,{tail}",
-                        f"rw,lowerdir={self.root}/it's,{tail}"):  # it exists, but a quote is refused
+                        f"rw,lowerdir={root}/missing,{tail}",
+                        f"rw,lowerdir={root}/it's,{tail}",  # it exists, but a quote is refused
+                        f"rw,lowerdir={root}/alias,{tail}",
+                        f"rw,lowerdir={root}/moved,{tail}",
+                        f"rw,lowerdir={root}/x/../x,{tail}"):
             with self.subTest(options=options):
                 shutil.rmtree(self.proc / "777", ignore_errors=True)
                 self.process(777, f"900 800 0:300 / / rw - overlay overlay {options}\n")

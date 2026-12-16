@@ -395,11 +395,14 @@ virtual_fs="proc sysfs tmpfs devtmpfs devpts mqueue cgroup cgroup2 securityfs de
 # mount table on stdin, never in an argument or the environment, where a table of a few thousand
 # mounts is longer than one string may be. It exits nonzero when it could not read a table, which
 # the caller takes as ALL. An overlay reaches the caches in or under its layers (lowerdir, upperdir,
-# workdir in its options). A layer is a path of the namespace that made the overlay, read here as
-# one of this namespace: resolved with realpath, then placed by this namespace's mount table on a
-# filesystem and a path within it, as a bind mount is. An overlay with no lowerdir, or a layer
-# that is not an absolute path, holds a backslash (an escaped character) or a quote, or cannot be
-# resolved or placed, reaches every cache. An overlay does not show what is mounted below a layer.
+# workdir in its options). A layer is the directory its path named when the overlay was mounted,
+# and mountinfo shows that path as it was typed. So a layer counts only when the path is its own
+# real path here (no link, ".", ".." or doubled "/" in it): a link retargeted since the mount
+# cannot then make it name another directory. It is then placed by this namespace's mount table on
+# a filesystem and a path within it, as a bind mount is. An overlay with no lowerdir, or a layer
+# that is not an absolute path, holds a backslash (an escaped character) or a quote, is not its own
+# real path, or cannot be placed, reaches every cache. An overlay does not show what is mounted
+# below a layer.
 foreign_reach() {
     TABLE="$cache_table" MI="$mountinfo" awk -v owndevs="$own_devs" -v virtual="$virtual_fs" "$unescape_awk"'
         function place(path,   i, best, len, rest, fs) {
@@ -443,7 +446,7 @@ foreign_reach() {
                     if (layers[l] !~ /^\//) { all = 1; next }
                     cmd = "realpath -e -- \047" layers[l] "\047 2>/dev/null"
                     real = ""
-                    if ((cmd | getline real) <= 0 || real !~ /^\// || !place(real)) all = 1
+                    if ((cmd | getline real) <= 0 || real != layers[l] || !place(real)) all = 1
                     close(cmd)
                     if (all) next
                 }
