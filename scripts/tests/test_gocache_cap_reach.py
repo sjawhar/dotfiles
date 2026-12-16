@@ -282,6 +282,19 @@ class GocacheCapReach(Harness):
         elif case == "a GOROOT line in the go env file":
             _ = self.env_file(env_file, f"GOROOT={self.toolchain.parent.parent}\n")
             return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), **home)
+        elif case == "its toolchain's go.env is a symlink":
+            # The link is older than the command; what it points at was rewritten since. A stat of the
+            # link would pass, while the go command read whatever the link pointed at then.
+            real = self.root / "elsewhere" / "go.env"
+            real.parent.mkdir()
+            _ = real.write_text("GOPROXY=off\n", encoding="utf-8")
+            go_env = self.toolchain.parent.parent / "go.env"
+            go_env.unlink()
+            go_env.symlink_to(real)
+            then = time.time() - 3 * HOUR
+            os.utime(go_env, (then, then), follow_symlinks=False)
+            self.settle(go_env.parent)
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a))
         elif case == "a relative GOROOT in the environment":
             return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT="toolchains/go1.27.3")
         return go(LONG)
@@ -315,7 +328,8 @@ exec {real} "$@"
                      "its toolchain's go.env names GOCACHEPROG", "its toolchain's go.env removed since it started",
                      "its toolchain's go.env changed since it started", "a toolchain laid out as bin/GOOS_GOARCH/go",
                      "a toolchain not in the list", "GOROOT in the environment is another toolchain",
-                     "a GOROOT line in the go env file", "a relative GOROOT in the environment"):
+                     "a GOROOT line in the go env file", "a relative GOROOT in the environment",
+                     "its toolchain's go.env is a symlink"):
             with self.subTest(case=case):
                 held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
                 r = self.run_cap(SELF + self.uncertain(case), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
@@ -325,6 +339,57 @@ exec {real} "$@"
                 self.assertNotIn("it can reach, and the other caches", r.stdout)
                 if case == "a go env file rewritten while it is read":
                     self.assertTrue((self.root / "swapped").exists(), r.stdout)
+                self.tearDown()
+                self.setUp()
+
+    def slow_proc_scans(self) -> Path:
+        """Make the second walk of the scratch /proc, the one read_holds makes, take 6 s; returns the
+        file that counts the walks."""
+        real = shutil.which("find")
+        assert real is not None
+        scans = self.root / "proc-scans"
+        stub = self.root / "bin" / "find"
+        _ = stub.write_text(f"""#!/bin/bash
+if [[ "$1" == "{self.proc}" ]]; then
+    n=1
+    [[ -e "{scans}" ]] && n=$(($(<"{scans}") + 1))
+    echo "$n" >"{scans}"
+    [[ "$n" != 2 ]] || sleep 6
+fi
+exec {real} "$@"
+""", encoding="utf-8")
+        stub.chmod(0o755)
+        return scans
+
+    def test_a_slow_scan_does_not_move_a_start_later(self) -> None:
+        """Sol's probe at baa72115: the start was the clock less ps's age, with the clock read after the
+        scan of /proc, so a 6 s scan put it 6 s late, and a go env file changed 3 s after the command
+        started passed as older. The start now comes from /proc/PID/stat, or else from the clock read
+        before ps."""
+        age = 40 * MIN
+        for source in ("the clock read before ps", "/proc/PID/stat"):
+            with self.subTest(source=source):
+                scans = self.slow_proc_scans()
+                started = time.time() - age
+                env_file = self.home / ".config" / "go" / "env"
+                env_file.parent.mkdir(parents=True)
+                _ = env_file.write_text(f"GOCACHE={self.lane_a}\n", encoding="utf-8")
+                for path in (env_file, env_file.parent):
+                    os.utime(path, (started + 3, started + 3))
+                held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
+                row = self.host_go(4242, age, HOME=str(self.home))
+                if source == "/proc/PID/stat":
+                    ticks = os.sysconf("SC_CLK_TCK")
+                    boot = int(time.time()) - 100000
+                    _ = (self.proc / "stat").write_text(f"cpu  0 0 0 0\nbtime {boot}\n", encoding="utf-8")
+                    fields = ["S"] + ["0"] * 18 + [str((int(started) - boot) * ticks)] + ["0"] * 10
+                    _ = (self.proc / "4242" / "stat").write_text(f"4242 (go) {' '.join(fields)}\n", encoding="utf-8")
+                r = self.run_cap(SELF + row, STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(scans.read_text(encoding="utf-8").strip(), "2", r.stdout)
+                self.assertTrue(held.exists(), r.stdout)
+                self.assertIn("the oldest running go command (pid 4242, 2400s old) kept everything newer than ", r.stdout)
+                self.assertNotIn("it can reach, and the other caches", r.stdout)
                 self.tearDown()
                 self.setUp()
 

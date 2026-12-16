@@ -408,14 +408,17 @@ plain_path() {
 
 # read_config FILE START [MAY_BE_MISSING]: print FILE, a config file a go command that started at
 # START read as it started (its go env file, or its toolchain's go.env), read once; exit 1 when what
-# it read cannot be told. A FILE there must be a regular file this user can read; it is read whole,
-# then its device, inode and mtime must be what they were before the read, and its mtime and its
-# directory's older than START, so a rewrite, a replacement or a removal during or after the read is
-# seen. A FILE that is not there is an error, unless MAY_BE_MISSING is given: then it prints nothing,
-# but only when the nearest directory above it that is there is one this user may search and has not
-# changed since START, since making or removing it would have changed that directory.
+# it read cannot be told. FILE must be an absolute path with no symlink in it, since a stat would
+# then see the link while the go command read whatever it pointed at. A FILE there must be a regular
+# file this user can read; it is read whole, then its device, inode and mtime must be what they were
+# before the read, and its mtime and its directory's older than START, so a rewrite, a replacement
+# or a removal during or after the read is seen. A FILE that is not there is an error, unless
+# MAY_BE_MISSING is given: then it prints nothing, but only when the nearest directory above it that
+# is there is one this user may search and has not changed since START, since making or removing it
+# would have changed that directory.
 read_config() {
     local before after content dir
+    plain_path "$1" || return 1
     if [[ -e "$1" ]]; then
         [[ -f "$1" && -r "$1" ]] || return 1
         before="$(stat -c '%d:%i %Y' -- "$1" 2>/dev/null)" || return 1
@@ -546,6 +549,22 @@ caches_reached() {
     fi
 }
 
+# proc_start PID: the epoch second process PID started, from its starttime in /proc/PID/stat (field
+# 22, clock ticks since boot) and the boot time in /proc/stat, so it does not move with how long this
+# scan takes; fails when either cannot be read.
+boot_time="$(awk '$1 == "btime" { print $2 }' "$proc/stat" 2>/dev/null)" || boot_time=""
+clock_ticks="$(getconf CLK_TCK 2>/dev/null)" || clock_ticks=""
+proc_start() {
+    local stat
+    local -a fields=()
+    [[ "$boot_time" =~ ^[0-9]+$ && "$clock_ticks" =~ ^[1-9][0-9]*$ ]] || return 1
+    stat="$(cat "$proc/$1/stat" 2>/dev/null)" || return 1
+    # Fields after the name, which is in parentheses and may hold spaces: field 3 first.
+    read -ra fields <<<"${stat##*) }"
+    [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+    echo $((boot_time + fields[19] / clock_ticks))
+}
+
 # read_holds: the running go commands of every user, and which caches each can reach. all_age,
 # all_pid and all_uid are the oldest whose caches are not certain, which holds every cache; hold_age,
 # hold_pid and hold_uid are, for each cache, the oldest that reaches it. A command younger than the
@@ -557,16 +576,17 @@ caches_reached() {
 declare -A hold_age=() hold_pid=() hold_uid=()
 all_age=0 all_pid=- all_uid=-
 read_holds() {
-    local up out age pid uid stat comm reach cache clock
+    local up out age pid uid stat comm reach cache clock start
     up="$(cut -d. -f1 "$proc/uptime")" || return 1
     [[ "$up" =~ ^[0-9]+$ ]] || return 1
+    # Read before ps, so a slow scan after it cannot move a start built from it later.
+    clock="$(date +%s)"
     out="$(ps -e -o etimes=,pid=,uid=,stat=,comm=)" || return 1
     if [[ -z "$out" ]]; then
         echo "gocache-cap: ps listed no process, not even this one; deleting nothing" >&2
         return 1
     fi
     read_exes
-    clock="$(date +%s)"
     while read -r age pid uid stat comm; do
         if [[ ! "$age" =~ ^[0-9]+$ ]]; then
             echo "gocache-cap: cannot read the age in ps's line '$age $pid $uid $stat $comm'; deleting nothing" >&2
@@ -577,8 +597,9 @@ read_holds() {
         [[ "$stat" == Z* && "$stat" != *l* ]] && continue
         # A process that started after ps read the clock gets a wrapped, huge age: it is new.
         ((age <= up)) || age=0
-        # When it started, less 2 s for ps's whole-second ages.
-        reach="$(caches_reached "$pid" $((clock - age - 2)))"
+        # When it started, from /proc, else from the clock read before ps; less 2 s for whole seconds.
+        start="$(proc_start "$pid")" || start=$((clock - age))
+        reach="$(caches_reached "$pid" $((start - 2)))"
         if [[ "$reach" == ALL ]]; then
             if ((age > all_age)); then all_age="$age" all_pid="$pid" all_uid="$uid"; fi
             continue
