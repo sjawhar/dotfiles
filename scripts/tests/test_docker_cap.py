@@ -13,9 +13,10 @@ The last age is a floor that protects a build running now.
 
 Technique: `docker` and `df` are stubs first on PATH. The docker stub holds the cache size in a
 file, answers `builder du` from it, and lets each test say how many bytes each `until=` age
-removes; it logs every prune so a test can assert which ones ran, and in which order. It also
-answers `ps -a`, `images` and `image rm` from files a test writes beside its state: the
-containers' images, the tags, and the image size `system df` reports.
+removes; it logs every prune so a test can assert which ones ran, and in which order, and counts its
+`builder du` and `system df` calls. It also answers `ps -a`, `images` and `image rm` from files a
+test writes beside its state: the containers' images, the tags, and the image size `system df`
+reports. A `pgrep` stub says whether a `docker pull` runs.
 """
 
 import os
@@ -62,7 +63,7 @@ case "$1 ${2:-}" in
     ;;
 "builder prune")
     printf '%s\n' "$*" >>"$STUB_LOG"
-    sleep "${STUB_PRUNE_SECONDS:-0}"
+    sleep "${STUB_BUILDER_PRUNE_SECONDS:-${STUB_PRUNE_SECONDS:-0}}"
     age=""
     for arg in "$@"; do [[ $arg == until=* ]] && age="${arg#until=}"; done
     freed="$(awk -v a="${age%h}" -v s="$(cat "$STUB_STATE")" -v r="${STUB_REMOVES:-}" '
@@ -88,6 +89,7 @@ case "$1 ${2:-}" in
     echo "Total reclaimed space: ${STUB_VOLUMES_FREED:-0B}"
     ;;
 "system df")
+    echo $(($(cat "$STUB_STATE.df" 2>/dev/null || echo 0) + 1)) >"$STUB_STATE.df"
     # STUB_SYSTEM_DF_FAIL=1: it exits 42, as a daemon error would.
     if [[ "${STUB_SYSTEM_DF_FAIL:-}" == 1 ]]; then
         echo "stub docker: system df failed" >&2
@@ -210,10 +212,11 @@ class DockerCapTest(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         binned = root / "bin"
         binned.mkdir()
-        # pgrep answers "no docker pull is running": the script skips every image pass while one
-        # is, and on a host where a lane pulls an image beside the test the image passes below
-        # never ran.
-        for name, body in (("docker", DOCKER_STUB), ("df", DF_STUB), ("pgrep", "#!/bin/bash\nexit 1\n")):
+        # pgrep answers "no docker pull is running" unless STUB_PULL is 1: the script skips every image
+        # phase while one is, and on a host where a lane pulls an image beside the test the image
+        # phases below never ran.
+        pgrep = '#!/bin/bash\n[[ "${STUB_PULL:-}" == 1 ]]\n'
+        for name, body in (("docker", DOCKER_STUB), ("df", DF_STUB), ("pgrep", pgrep)):
             path = binned / name
             path.write_text(body)
             path.chmod(0o755)
@@ -234,6 +237,7 @@ class DockerCapTest(unittest.TestCase):
     def run_cap(self, cache_bytes, pct, removes="", expect_rc=0, **extra):
         self.state.write_text(f"{cache_bytes}\n")
         Path(f"{self.state}.du").unlink(missing_ok=True)
+        Path(f"{self.state}.df").unlink(missing_ok=True)
         self.log.write_text("")
         result = subprocess.run(
             [str(SCRIPT)],
@@ -243,6 +247,11 @@ class DockerCapTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expect_rc, result.stdout + result.stderr)
         return result.stdout
+
+    def calls(self, kind):
+        """How many times the run asked for `docker builder du` ("du") or `docker system df` ("df")."""
+        counter = Path(f"{self.state}.{kind}")
+        return int(counter.read_text()) if counter.exists() else 0
 
     def builder_prunes(self):
         return [l for l in self.log.read_text().splitlines() if l.startswith("builder prune")]
@@ -321,19 +330,22 @@ class DockerCapTest(unittest.TestCase):
         self.assertIn("image prune --force --filter until=24h", log)
         self.assertIn("volume prune --force", log)
 
-    def test_a_prune_that_outruns_the_budget_is_stopped_and_nothing_starts_after_it(self):
+    def test_every_phase_is_stopped_at_its_bound_and_the_run_ends_within_the_budget(self):
         """Sol's probe of 2026-12-16: with DOCKER_CAP_BUDGET_SECONDS=1 a 2 s builder prune used
-        the budget up, a 2 s volume prune still ran, and the step ended after 4.23 s. Every docker
-        call now runs under what is left of the budget, so the prune is stopped at it and no
-        later phase starts."""
+        the budget up, a 2 s volume prune still ran, and the step ended after 4.23 s. Each phase now
+        has its own share of the budget, so a prune that would take 30 s is stopped at its phase's
+        bound and the next phase still starts: the untagged images get 3 s of 9, the volumes 2 s of
+        the 6 left, the build cache the rest."""
         started = time.monotonic()
-        out = self.run_cap(65.1 * GB, 97, removes=f"48:{GB}", DOCKER_CAP_BUDGET_SECONDS="2",
+        out = self.run_cap(65.1 * GB, 97, removes=f"48:{GB}", DOCKER_CAP_BUDGET_SECONDS="9",
                            STUB_PRUNE_SECONDS="30")
         took = time.monotonic() - started
-        self.assertLess(took, 6, out)
-        self.assertEqual(self.log.read_text().splitlines(), ["builder prune --force --all --filter until=48h"])
-        self.assertIn("reached before the image passes; skipping them", out)
-        self.assertIn("reached before the volume pass; skipping it", out)
+        self.assertLess(took, 12, out)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "image prune --force --filter until=24h", "volume prune --force",
+            "builder prune --force --all --filter until=48h"])
+        for phase in ("images", "volumes", "builder-cache"):
+            self.assertRegex(out, rf"docker-cap: {phase}: \d+s of its [1-9]\d*s bound, freed 0 bytes\n")
         self.assertIn("docker-cap: reclaimed-bytes: 0\n", out)
 
     def test_a_failed_measurement_inside_the_budget_finishes_the_run_and_exits_1(self):
@@ -399,6 +411,8 @@ class DockerCapTest(unittest.TestCase):
 
     def run_full(self, expect_rc=0, **extra):
         self.state.write_text(f"{10 * GB}\n")
+        Path(f"{self.state}.du").unlink(missing_ok=True)
+        Path(f"{self.state}.df").unlink(missing_ok=True)
         self.log.write_text("")
         result = subprocess.run([str(SCRIPT)], capture_output=True, text=True,
                                 env={**self.env, "STUB_PCT": "97", "STUB_REMOVES": "", **extra})
@@ -407,6 +421,83 @@ class DockerCapTest(unittest.TestCase):
 
     def removals(self):
         return [line for line in self.log.read_text().splitlines() if line.startswith("image rm")]
+
+    def test_a_build_cache_that_frees_nothing_slowly_leaves_the_registry_rule_its_time(self):
+        """The caps pass of 2026-12-16 12:00Z: the build cache passes, each `builder prune` about 40 s
+        and freeing nothing, ran first and spent the step's budget, and the registry rule never
+        started. It now runs first, within its own bound, and the build cache gets what is left."""
+        self.registry([("ghcr.io/acme/old:1", 1, 10, True, 5 * GB, ""), ("ghcr.io/acme/old2:1", 2, 10, True, 4 * GB, "")])
+        self.state.write_text(f"{int(65.1 * GB)}\n")
+        self.log.write_text("")
+        started = time.monotonic()
+        result = subprocess.run([str(SCRIPT)], capture_output=True, text=True, env={
+            **self.env, "STUB_PCT": "97", "STUB_REMOVES": "", "DOCKER_CAP_BUDGET_SECONDS": "12",
+            "STUB_BUILDER_PRUNE_SECONDS": "30"})
+        took = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(took, 15, result.stdout)
+        self.assertEqual(self.removals(), ["image rm ghcr.io/acme/old:1 ghcr.io/acme/old2:1"])
+        self.assertEqual(self.builder_prunes(), ["builder prune --force --all --filter until=48h"])
+        self.assertIn("ran out at docker builder prune --force --all --filter until=48h; stopped there",
+                      result.stderr)
+        self.assertRegex(result.stdout, rf"docker-cap: registry-images: \d+s of its \d+s bound, freed {9 * GB} bytes\n")
+        self.assertRegex(result.stdout, r"docker-cap: builder-cache: \d+s of its \d+s bound, freed 0 bytes\n")
+        self.assertRegex(result.stdout, r"docker-cap: seconds-by-phase: builder-cache=\d+ images=\d+ "
+                                        r"registry-images=\d+ volumes=\d+\n")
+        self.assertIn(f"docker-cap: reclaimed-bytes: {9 * GB}\n", result.stdout)
+
+    def test_an_age_that_frees_nothing_ends_the_age_passes(self):
+        """Each age pass is a `builder prune` of about 40 s; once one frees nothing the cap pass, which
+        reaches every age, runs next, and the cache that did not change is not measured again."""
+        out = self.run_cap(65.1 * GB, 97, removes=f"24:{20 * GB}")
+        self.assertEqual(self.prunes(), ["48h"])
+        self.assertEqual(len(self.cap_passes()), 1, self.builder_prunes())
+        self.assertIn("build cache: records unused for 48h freed nothing; skipping the younger ages", out)
+        # The first reading, and the one that says how much of what is left could still go.
+        self.assertEqual(self.calls("du"), 2)
+
+    def test_between_the_two_caps_an_age_that_frees_nothing_does_not_end_the_age_passes(self):
+        """The age passes read 50GB as Docker prints sizes, 50e9 bytes; --max-used-space reads it as
+        53.7e9. A 52 GB cache is over the first and under the second, so the cap pass would remove
+        nothing, and the younger ages still run after a 48h pass that freed nothing."""
+        out = self.run_cap(52 * GB, 97, removes=f"24:{3 * GB}")
+        self.assertEqual(self.prunes(), ["48h", "24h"])
+        self.assertEqual(self.cap_passes(), [])
+        self.assertEqual(self.cache(), 49 * GB)
+        self.assertNotIn("skipping the younger ages", out)
+
+    def test_an_image_pass_that_frees_nothing_does_not_read_the_total_again(self):
+        """A `docker system df` took about a minute on sami-devbox, and the untagged passes cannot
+        lower a reclaimable total that tagged images hold, so they ran all four ages and read it after
+        each one for nothing."""
+        out = self.run_cap(10 * GB, 97, STUB_IMAGES_RECLAIMABLE="300GB")
+        self.assertEqual([l.split("until=")[1] for l in self.log.read_text().splitlines() if l.startswith("image prune")],
+                         ["24h", "12h", "6h", "2h"])
+        self.assertEqual(self.calls("df"), 1)
+        self.assertIn("reclaimable images are now 300 GB, cap 100GB", out)
+
+    def test_the_untagged_passes_read_the_total_the_registry_rule_left(self):
+        self.registry([("ghcr.io/acme/old:1", 1, 10, True, 5 * GB, "")])
+        out = self.run_full().stdout
+        self.assertEqual(self.removals(), ["image rm ghcr.io/acme/old:1"])
+        # Before and after the removals; the untagged passes use the second.
+        self.assertEqual(self.calls("df"), 2)
+        self.assertIn("reclaimable images are 0 GB, at or under 100GB: untagged images older than 24 h", out)
+
+    def test_every_docker_call_logs_its_seconds(self):
+        out = self.run_cap(65.1 * GB, 97, removes=f"48:{20 * GB}")
+        for call in ("builder du", "builder prune --force --all --filter until=48h", "system df",
+                     "image prune --force --filter until=24h", "volume prune --force"):
+            self.assertRegex(out, rf"docker-cap: \d+s for docker {re.escape(call)}\n")
+
+    def test_a_pull_in_flight_skips_both_image_phases_only(self):
+        self.registry([("ghcr.io/acme/old:1", 1, 10, True, 5 * GB, "")])
+        out = self.run_full(STUB_PULL="1").stdout
+        self.assertEqual(self.removals(), [])
+        self.assertNotIn("image prune", self.log.read_text())
+        self.assertIn("volume prune --force", self.log.read_text())
+        for phase in ("registry-images", "images"):
+            self.assertIn(f"a docker pull is in flight: skipping the {phase} phase this run", out)
 
     def test_an_unused_pulled_registry_image_past_the_age_is_removed_and_no_other(self):
         self.registry([
@@ -492,6 +583,17 @@ class DockerCapTest(unittest.TestCase):
         self.assertEqual(self.removals(), ["image rm ghcr.io/acme/old:1"])
         self.assertIn("kept 1 in use by a container", result.stdout)
 
+    def test_judging_thousands_of_tags_stops_at_the_registry_rule_bound(self):
+        """Sol's probe of 2026-12-16: 4,000 tags and a 2 s budget took 29 s, all of it judging the tags
+        one `date` at a time, and every later phase was skipped. The bound holds inside that loop."""
+        self.registry([(f"ghcr.io/acme/t{i:05d}:1", 1000 + i, 10, True, GB, "") for i in range(20000)])
+        started = time.monotonic()
+        result = self.run_full(DOCKER_CAP_BUDGET_SECONDS="2")
+        took = time.monotonic() - started
+        self.assertLess(took, 10, result.stdout)
+        self.assertEqual(self.removals(), [])
+        self.assertIn("ran out while judging the tags; the registry rule removed nothing\n", result.stdout)
+
     def test_tags_go_twenty_a_call(self):
         self.registry([(f"ghcr.io/acme/n{i:02d}:1", 100 + i, 10, True, GB, "") for i in range(25)])
         out = self.run_full().stdout
@@ -500,9 +602,10 @@ class DockerCapTest(unittest.TestCase):
                       f"more than 7 days ago, freeing {25 * GB} bytes", out)
 
     def test_a_budget_that_runs_out_mid_removal_counts_what_went(self):
-        # 30 s of a 34 s budget are kept to measure, so the removals get about 3 s at 1 s a tag.
+        # The registry rule's bound is 4/9 of a 14 s budget, 6 s, and it keeps half of that to
+        # measure, so the removals get about 3 s at 1 s a tag.
         self.registry([(f"ghcr.io/acme/slow{i}:1", 200 + i, 10, True, GB, "") for i in range(6)])
-        out = self.run_full(DOCKER_CAP_BUDGET_SECONDS="34", STUB_RM_SECONDS="1").stdout
+        out = self.run_full(DOCKER_CAP_BUDGET_SECONDS="14", STUB_RM_SECONDS="1").stdout
         went = re.search(r"registry images: removed (\d) of 6 tags .* freeing (\d+) bytes", out)
         if went is None:
             self.fail(out)

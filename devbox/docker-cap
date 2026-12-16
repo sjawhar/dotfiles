@@ -4,27 +4,37 @@
 # comment says why each bound is what it is.
 #
 # It acts only when the filesystem of Docker's data root is more than DOCKER_CAP_HIGH_PCT
-# (default 80) per cent used. Then it:
-#   - build cache: while the cache is bigger than DOCKER_CAP_BUILD_CACHE (default 50GB), removes
+# (default 80) per cent used. Then it runs four phases, in this order, each within its own share of
+# the budget (start_phase says how the shares are cut):
+#   - registry-images, tagged images that can be pulled again: each tag whose repository names a
+#     registry host, whose image holds a digest from that same repository (RepoDigests, which Docker
+#     records when the image is pulled from or pushed to it), whose image no container, running or
+#     stopped, was created from, and whose image was created more than REGISTRY_IMAGE_DAYS (7) days
+#     ago, removed by `docker image rm` of that tag. The one risk left: the registry may have
+#     deleted the image since it was pulled, and then it cannot be pulled again;
+#   - images, untagged images, while the reclaimable image total is over DOCKER_CAP_IMAGES (default
+#     100GB), by a ladder: each age in DOCKER_CAP_IMAGE_AGES (default 24h 12h 6h 2h) in turn,
+#     stopping at the first that brings the total under the cap. With the total already under it,
+#     only the 24 h pass runs;
+#   - volumes, anonymous volumes that no container, running or stopped, uses. Docker 23 and later
+#     prune only anonymous volumes, so named volumes stay;
+#   - builder-cache: while the cache is bigger than DOCKER_CAP_BUILD_CACHE (default 50GB), removes
 #     every record that no build has used for DOCKER_CAP_CACHE_AGES, each threshold in turn
 #     (default 48h 24h 12h 6h). It stops at the first threshold that brings the cache under the
-#     cap, and never removes a record used inside the last threshold, so a build running now
-#     keeps its cache;
-#   - untagged images, while the reclaimable image total is over DOCKER_CAP_IMAGES (default
-#     100GB), by the same ladder: each age in DOCKER_CAP_IMAGE_AGES (default 24h 12h 6h 2h) in
-#     turn, stopping at the first that brings the total under the cap. With the total already
-#     under it, only the 24 h pass runs, as it always did;
-#   - tagged images that can be pulled again: each tag whose repository names a registry host,
-#     whose image holds a digest from that same repository (RepoDigests, which Docker records when
-#     the image is pulled from or pushed to it), whose image no container, running or stopped, was
-#     created from, and whose image was created more than REGISTRY_IMAGE_DAYS (7) days ago,
-#     removed by `docker image rm` of that tag. The one risk left: the registry may have deleted
-#     the image since it was pulled, and then it cannot be pulled again;
-#   - anonymous volumes that no container, running or stopped, uses. Docker 23 and later prune
-#     only anonymous volumes, so named volumes stay.
-# It never removes a container, nor a tag with a local-only name or with no digest from its
-# repository: a local build can be an eval image that takes hours to rebuild, so its owner decides
-# when it goes.
+#     cap, or at the first that removes nothing while the cache is over the cap the last pass asks
+#     BuildKit for (53.7e9 bytes for 50GB, which Docker reads in binary units), and never removes a
+#     record used inside the last threshold it ran; a last pass then asks BuildKit for the cap
+#     itself (below).
+#
+# Why this order: it is the bytes each phase can be expected to free for each second it takes. A
+# `docker builder prune` takes about 40 s on sami-devbox whatever it frees, and the build cache
+# passes can take minutes and free nothing, while the registry rule can take back tagged images no
+# other phase may touch. An untagged image prune takes about a second. The registry rule also goes
+# before the untagged ladder because it lowers the reclaimable total that ladder reads, so the
+# ladder then reaches less far down its ages.
+#
+# Every phase logs its seconds beside the bytes it freed, and every docker call its own seconds, so
+# a slow call shows in the log of the run that made it.
 #
 # Why age comes before BuildKit's own --max-used-space cap: without --all, BuildKit compares
 # that cap against the sum of the *private* bytes of its records only. A record whose layer
@@ -106,38 +116,105 @@ image_ages="${DOCKER_CAP_IMAGE_AGES:-24h 12h 6h 2h}"
 # budget breaks that loop even when the job outgrows its bound again. 75 min, not 58: a budget
 # equal to the last measurement turns the next slightly-worse run straight back into a kill,
 # and the figure grows with the backlog. box-cleanup's caps pass sets it to what is left of its own
-# 14 minutes. Every docker call runs under it (docker_bounded): a phase that would start once the
-# budget is spent does not start, and one still running when it runs out is stopped there, so the
-# script ends within the budget, not merely checks it between phases.
+# 14 minutes. Every docker call runs under the bound of the phase that makes it (docker_bounded),
+# and no bound runs past the budget: a call that would start once its phase's bound is spent does
+# not start, and one still running when the bound runs out is stopped there, so the script ends
+# within the budget, not merely checks it between phases.
 budget_seconds="${DOCKER_CAP_BUDGET_SECONDS:-4500}"
 _start_epoch="$(date -u +%s)"
-over_budget() { (( $(date -u +%s) - _start_epoch >= budget_seconds )); }
-# docker_bounded ARGS...: `docker ARGS...`, killed when the budget runs out (10 s after TERM, KILL);
-# exits 124 without starting when it already has.
-docker_bounded() {
-    local left=$((budget_seconds - ($(date -u +%s) - _start_epoch)))
-    ((left > 0)) || return 124
-    timeout -k 10 "$left" docker "$@"
+_budget_end=$((_start_epoch + budget_seconds))
+
+# EACH PHASE ITS OWN BOUND, so one slow phase cannot starve the others. When the build cache and
+# untagged image passes ran first, they spent the whole of a 797 s budget freeing nothing, and the
+# registry rule, the one phase that had hundreds of gigabytes to take back, never started. The
+# phases run in this order (the header says why), and start_phase gives each its weight's share of
+# what is left of the budget when it starts: with all of a 797 s budget left, 354 s for the registry
+# rule, which needs two `docker system df` reads of about a minute each beside its removals, then
+# two fifths of what is left for the untagged images, a third of what is left then for the volumes,
+# and the rest for the build cache. Time a phase does not use goes to the phases after it.
+phases=(registry-images images volumes builder-cache)
+declare -A phase_weight=([registry-images]=4 [images]=2 [volumes]=1 [builder-cache]=2)
+declare -A phase_seconds=([builder-cache]=0 [images]=0 [registry-images]=0 [volumes]=0)
+# The phase running now, its bound in seconds, and when it started and must end. Outside a phase the
+# end is the budget's.
+phase="" phase_bound=0 phase_started=0 phase_end=$_budget_end
+# start_phase NAME: NAME runs now, bounded by its weight's share of what is left of the budget: its
+# weight over the weights of every phase from it to the last, so the last phase gets all that is
+# left. A bound of 0 means the budget is spent.
+start_phase() {
+    local p weights=0 seen=no now left
+    phase="$1"
+    for p in "${phases[@]}"; do
+        if [[ "$p" == "$phase" ]]; then seen=yes; fi
+        if [[ "$seen" == yes ]]; then weights=$((weights + ${phase_weight[$p]})); fi
+    done
+    now="$(date -u +%s)"
+    left=$((_budget_end - now))
+    phase_bound=0
+    if ((left > 0)); then
+        phase_bound=$((left * ${phase_weight[$phase]} / weights))
+        ((phase_bound > 0)) || phase_bound=1
+    fi
+    phase_started="$now"
+    phase_end=$((now + phase_bound))
 }
-# budget_stop RC: true when RC is timeout's (124, or 137 after the KILL) and the budget is spent, the
+# end_phase: log the phase's seconds beside the bytes it freed.
+end_phase() {
+    phase_seconds["$phase"]=$(($(date -u +%s) - phase_started))
+    echo "docker-cap: $phase: ${phase_seconds[$phase]}s of its ${phase_bound}s bound, freed ${reclaimed_by[$phase]} bytes"
+    phase="" phase_end=$_budget_end
+}
+# over_bound: the running phase's bound is spent (outside a phase, the budget).
+over_bound() { (($(date -u +%s) >= phase_end)); }
+# bound_said: what over_bound measures, for a message.
+bound_said() {
+    if [[ -n "$phase" ]]; then
+        echo "the $phase phase's bound of ${phase_bound}s"
+    else
+        echo "the budget of ${budget_seconds}s"
+    fi
+}
+# docker_timed GRACE SECONDS ARGS...: `docker ARGS...`, sent TERM after SECONDS and KILL GRACE
+# seconds later. It logs the call's seconds (on fd 8, the script's own stdout, so a caller capturing
+# the call's output does not read the line as Docker's), and the exit when it is not 0.
+exec 8>&1
+docker_timed() {
+    local grace="$1" limit="$2" started rc=0 call said=""
+    shift 2
+    call="docker $*"
+    ((${#call} <= 100)) || call="${call:0:97}..."
+    started="$(date -u +%s)"
+    timeout -k "$grace" "$limit" docker "$@" 8>&- || rc=$?
+    ((rc == 0)) || said=", exit $rc"
+    echo "docker-cap: $(($(date -u +%s) - started))s for $call$said" >&8
+    return "$rc"
+}
+# docker_bounded ARGS...: `docker ARGS...` under docker_timed, stopped when the running phase's
+# bound runs out; exits 124 without starting when it already has.
+docker_bounded() {
+    local left=$((phase_end - $(date -u +%s)))
+    ((left > 0)) || return 124
+    docker_timed 10 "$left" "$@"
+}
+# bound_stop RC: true when RC is timeout's (124, or 137 after the KILL) and the bound is spent, the
 # one failure of a docker call that is not an error.
-budget_stop() { (($1 == 124 || $1 == 137)) && over_budget; }
-# bounded_out ARGS...: the last line of `docker ARGS...` under docker_bounded. A call the budget
+bound_stop() { (($1 == 124 || $1 == 137)) && over_bound; }
+# bounded_out ARGS...: the last line of `docker ARGS...` under docker_bounded. A call the bound
 # stops, or never starts, prints nothing, says so on stderr and is not an error; any other failure
 # is.
 bounded_out() {
     local out rc=0
     out="$(docker_bounded "$@" | tail -1)" || rc=$?
-    if budget_stop "$rc"; then
-        echo "docker-cap: the budget of ${budget_seconds}s ran out at docker $*; stopped there" >&2
+    if bound_stop "$rc"; then
+        echo "docker-cap: $(bound_said) ran out at docker $*; stopped there" >&2
         return 0
     fi
     ((rc == 0)) || return "$rc"
     printf '%s\n' "$out"
 }
-# A measurement that fails other than by the budget (`builder du`, `system df`) does not stop the
-# run: the phases it does not hold back still run, and the run then exits 1, so box-cleanup counts
-# it as failed and runs it again in its next pass rather than spending the hour.
+# A measurement that fails other than by its phase's bound (`builder du`, `system df`) does not stop
+# the run: the phases it does not hold back still run, and the run then exits 1, so box-cleanup
+# counts it as failed and runs it again in its next pass rather than spending the hour.
 measure_failed=no
 # The same for a tag the registry rule asked Docker to remove and Docker refused for a reason other
 # than a container using its image.
@@ -153,29 +230,35 @@ remove_failed=no
 reclaimed_total=0
 declare -A reclaimed_by=([builder-cache]=0 [images]=0 [registry-images]=0 [volumes]=0)
 # note_reclaimed PHASE LINE: add what one prune's LINE says it freed to the total and to PHASE's
-# share. `docker image prune` and `docker volume prune` end with "Total reclaimed space: X";
-# `docker builder prune` ends with "Total:<tab>X", which this did not read until 2026-12-16, so
-# the totals logged before then leave the build cache out.
+# share, and set last_freed to it (-1 when LINE says nothing it can read). `docker image prune` and
+# `docker volume prune` end with "Total reclaimed space: X"; `docker builder prune` ends with
+# "Total:<tab>X", which this did not read until 2026-12-16, so the totals logged before then leave
+# the build cache out.
+last_freed=-1
 note_reclaimed() {
-    local phase="$1" amount bytes
+    local key="$1" amount
+    last_freed=-1
     amount="$(printf '%s' "$2" | sed -n -E 's/.*Total( reclaimed space)?:[[:space:]]*([0-9.]+[A-Za-z]*).*/\2/p')"
     [[ -n "$amount" ]] || return 0
-    bytes="$(to_bytes "$amount")"
-    reclaimed_total=$((reclaimed_total + bytes))
-    reclaimed_by["$phase"]=$((${reclaimed_by[$phase]} + bytes))
+    last_freed="$(to_bytes "$amount")"
+    reclaimed_total=$((reclaimed_total + last_freed))
+    reclaimed_by["$key"]=$((${reclaimed_by[$key]} + last_freed))
 }
 
-# Docker prints sizes in SI units ("65.1GB"), so 1 GB is 1000^3 bytes here.
+# to_bytes SIZE [binary]: SIZE in bytes. Docker prints sizes in SI units ("65.1GB"), so 1 GB is
+# 1000^3 bytes here; with "binary", as Docker's --max-used-space reads a size (go-units
+# RAMInBytes), KB to TB are powers of 1024 instead.
 to_bytes() {
-    local size="${1//[[:space:]]/}" num unit mult
+    local size="${1//[[:space:]]/}" num unit mult k=1000
+    [[ "${2:-}" != binary ]] || k=1024
     num="${size%%[!0-9.]*}"
     unit="${size#"$num"}"
     case "${unit^^}" in
     "" | B) mult=1 ;;
-    KB) mult=1000 ;;
-    MB) mult=1000000 ;;
-    GB) mult=1000000000 ;;
-    TB) mult=1000000000000 ;;
+    KB) mult=$k ;;
+    MB) mult=$((k * k)) ;;
+    GB) mult=$((k * k * k)) ;;
+    TB) mult=$((k * k * k * k)) ;;
     KIB) mult=1024 ;;
     MIB) mult=1048576 ;;
     GIB) mult=1073741824 ;;
@@ -188,13 +271,13 @@ to_bytes() {
     awk -v n="$num" -v m="$mult" 'BEGIN { printf "%.0f\n", n * m }'
 }
 
-# cache_bytes: the build cache's total. Exits 124 when the budget stopped `docker builder du`, 1 on
+# cache_bytes: the build cache's total. Exits 124 when the bound stopped `docker builder du`, 1 on
 # any other failure.
 cache_bytes() {
     local out rc=0 total
     out="$(docker_bounded builder du)" || rc=$?
     if ((rc != 0)); then
-        budget_stop "$rc" && return 124
+        bound_stop "$rc" && return 124
         return 1
     fi
     total="$(awk -F'\t' '$1 == "Total:" { print $NF }' <<<"$out")"
@@ -202,7 +285,7 @@ cache_bytes() {
     to_bytes "$total"
 }
 # read_cache: cache is the build cache's total, or -1 when it was not read, with the reason in
-# cache_unread: the budget stopped `builder du`, or it failed, which sets measure_failed.
+# cache_unread: the bound stopped `builder du`, or it failed, which sets measure_failed.
 cache_unread=""
 read_cache() {
     local rc=0
@@ -210,7 +293,7 @@ read_cache() {
     ((rc != 0)) || return 0
     cache=-1
     if ((rc == 124)); then
-        cache_unread="the budget of ${budget_seconds}s ran out"
+        cache_unread="$(bound_said) ran out"
     else
         cache_unread="docker builder du failed"
         measure_failed=yes
@@ -235,67 +318,91 @@ fi
 before="$(free_bytes)"
 echo "docker-cap: $root is ${pct}% used, over ${high}%"
 
-cap_bytes="$(to_bytes "$cache_cap")"
-# cache is -1 when it was not read: no cache pass runs on it.
-read_cache
-if ((cache < 0)); then
-    echo "docker-cap: build cache size not read ($cache_unread); skipping the cache passes"
-fi
-for age in $cache_ages; do
-    if ((cache <= cap_bytes)); then
-        break
-    fi
-    if over_budget; then
-        echo "docker-cap: budget of ${budget_seconds}s reached during the cache passes; stopping here and keeping what was freed"
-        break
-    fi
-    _out="$(bounded_out builder prune --force --all --filter "until=$age")"
-    note_reclaimed builder-cache "$_out"
-    echo "build cache is $((cache / 1000000000)) GB, over $cache_cap: records unused for $age: $_out"
+# builder_phase: the build cache passes (header).
+builder_phase() {
+    local age out left="" cap_bytes cap_pass_bytes
+    cap_bytes="$(to_bytes "$cache_cap")"
+    # What the last pass asks BuildKit for, read as Docker reads it: 50GB is 53.7e9 bytes there.
+    cap_pass_bytes="$(to_bytes "$cache_cap" binary)"
+    # cache is -1 when it was not read: no cache pass runs on it.
     read_cache
-done
-# A record no build has used inside the shortest age still counts against the cap, and on a box
-# that builds all day most of the cache is that young: on 2026-11-02 at 13:03Z the four ages
-# together removed 0.3 GB of a 147 GB cache, and the cache had grown 66 GB in the hour. So when
-# the ages leave the cache over the cap, ask BuildKit for the cap itself. With --all that pass
-# does remove shared records: the same cache went 197.8 GB -> 136.8 GB (61.3 GB freed) at 13:52Z.
-# It stops at the records a running build holds, so the cache can stay above the cap; the line
-# below says how much of what is left could still go.
-if ((cache > cap_bytes)) && ! over_budget; then
-    _out="$(bounded_out builder prune --force --all --max-used-space "$cache_cap")"
-    note_reclaimed builder-cache "$_out"
-    echo "build cache is $((cache / 1000000000)) GB after the age passes: asking BuildKit for $cache_cap: $_out"
-    read_cache
-fi
-left=""
-if ((cache > cap_bytes)) && ! over_budget; then
-    left=", of which $(docker_bounded builder du 2>/dev/null | awk '/^Reclaimable:/{print $2}' || true) could still go once its builds end"
-fi
-if ((cache < 0)); then
-    echo "build cache size not read after the cache passes ($cache_unread); cap $cache_cap"
-else
-    echo "build cache is now $((cache / 1000000000)) GB, cap $cache_cap$left"
-fi
+    if ((cache < 0)); then
+        echo "docker-cap: build cache size not read ($cache_unread); skipping the cache passes"
+    fi
+    for age in $cache_ages; do
+        if ((cache <= cap_bytes)); then
+            break
+        fi
+        if over_bound; then
+            echo "docker-cap: $(bound_said) reached during the cache passes; stopping here and keeping what was freed"
+            break
+        fi
+        out="$(bounded_out builder prune --force --all --filter "until=$age")"
+        note_reclaimed builder-cache "$out"
+        echo "build cache is $((cache / 1000000000)) GB, over $cache_cap: records unused for $age: $out"
+        # An age that removes nothing ends the age passes, and the cache, unchanged, is not read
+        # again, when the cache is over what the cap pass below asks for. Each `builder prune` takes
+        # about 40 s on sami-devbox whatever it frees. A younger age could still find records, but
+        # the cap pass reaches records of every age, least recently used first as BuildKit ranks
+        # them, and stops at its cap; so the younger ages would each cost a call for records that
+        # pass takes anyway. It has no age floor of its own either way. Between the two caps (50 and
+        # 53.7 GB by default) the cap pass removes nothing, so the younger ages still run.
+        if ((last_freed == 0 && cache > cap_pass_bytes)); then
+            echo "build cache: records unused for $age freed nothing; skipping the younger ages"
+            break
+        fi
+        read_cache
+    done
+    # A record no build has used inside the shortest age still counts against the cap, and on a box
+    # that builds all day most of the cache is that young: on 2026-11-02 at 13:03Z the four ages
+    # together removed 0.3 GB of a 147 GB cache, and the cache had grown 66 GB in the hour. So when
+    # the ages leave the cache over the cap, ask BuildKit for the cap itself. With --all that pass
+    # does remove shared records: the same cache went 197.8 GB -> 136.8 GB (61.3 GB freed) at 13:52Z.
+    # It stops at the records a running build holds, so the cache can stay above the cap; the line
+    # below says how much of what is left could still go.
+    if ((cache > cap_bytes)) && ! over_bound; then
+        out="$(bounded_out builder prune --force --all --max-used-space "$cache_cap")"
+        note_reclaimed builder-cache "$out"
+        echo "build cache is $((cache / 1000000000)) GB after the age passes: asking BuildKit for $cache_cap: $out"
+        # Freed nothing: the cache is as it was read.
+        ((last_freed == 0)) || read_cache
+    fi
+    if ((cache > cap_bytes)) && ! over_bound; then
+        left=", of which $(docker_bounded builder du 2>/dev/null | awk '/^Reclaimable:/{print $2}' || true) could still go once its builds end"
+    fi
+    if ((cache < 0)); then
+        echo "build cache size not read after the cache passes ($cache_unread); cap $cache_cap"
+    else
+        echo "build cache is now $((cache / 1000000000)) GB, cap $cache_cap$left"
+    fi
+}
 
-# images_df BACK: a byte count from `docker system df`'s Images row, "TOTAL ACTIVE SIZE RECLAIMABLE",
-# the last as "332.2GB (85%)": BACK 1 is the reclaimable size (the share dropped), BACK 2 the size.
-# Exits 124 when the budget stopped it, 1 on any other failure.
-images_df() {
-    local out rc=0 r
+# read_images_df: img_size and img_reclaimable, from one `docker system df`'s Images row, "TOTAL
+# ACTIVE SIZE RECLAIMABLE", the last as "332.2GB (85%)" (the share dropped). A `system df` also
+# sizes every container's writable layer and every volume, and takes about a minute on sami-devbox,
+# so each reading is used for all it can answer: img_df_fresh says nothing has happened to the
+# images since it was taken. Exits 124 when the bound stopped it, 1 on any other failure.
+img_size=-1 img_reclaimable=-1 img_df_fresh=no
+read_images_df() {
+    local out rc=0 size reclaim
+    img_df_fresh=no
     out="$(docker_bounded system df)" || rc=$?
     if ((rc != 0)); then
-        budget_stop "$rc" && return 124
+        bound_stop "$rc" && return 124
         return 1
     fi
-    r="$(awk -v back="$1" '$1 == "Images" { print $(NF - back) }' <<<"$out")"
-    [[ -n "$r" ]] || return 1
-    to_bytes "$r"
+    read -r size reclaim <<<"$(awk '$1 == "Images" { print $(NF - 2), $(NF - 1) }' <<<"$out")"
+    [[ -n "$size" && -n "$reclaim" ]] || return 1
+    img_size="$(to_bytes "$size")" || return 1
+    img_reclaimable="$(to_bytes "$reclaim")" || return 1
+    img_df_fresh=yes
 }
-images_reclaimable() { images_df 1; }
 
 # The registry rule (header): a tag older than this, by its image's creation, may go.
 REGISTRY_IMAGE_DAYS=7
-# Seconds of the budget the rule keeps back from its removals, so it can still measure what they freed.
+# Seconds of the phase's bound the rule keeps back from its removals, so it can still measure what
+# they freed: this many, or twice what its first `docker system df` took when that is longer, but
+# never more than half the bound, so a short bound still leaves time to remove.
 REGISTRY_MEASURE_SECONDS=30
 # registry_repo REPOSITORY: true when its first path part names a registry host, as Docker reads a
 # reference: a `.` or a `:` in it (gcr.io/..., ghcr.io/..., localhost:5000/...). A name with no `/`
@@ -306,10 +413,10 @@ registry_repo() {
     [[ "$first" == *.* || "$first" == *:* ]]
 }
 # registry_unread RC WHAT: the registry rule could not read WHAT, so it removes nothing: said, and,
-# unless the budget stopped the read, a failed measurement (the run exits 1).
+# unless its bound stopped the read, a failed measurement (the run exits 1).
 registry_unread() {
-    if budget_stop "$1"; then
-        echo "docker-cap: the budget of ${budget_seconds}s ran out at $2; the registry rule removed nothing"
+    if bound_stop "$1"; then
+        echo "docker-cap: $(bound_said) ran out at $2; the registry rule removed nothing"
     else
         measure_failed=yes
         echo "docker-cap: cannot read $2; the registry rule removed nothing, and the run exits 1" >&2
@@ -345,15 +452,17 @@ registry_read_all() {
 # repository (RepoDigests): Docker records one when the image is pulled from or pushed to that
 # repository, so a local build tagged with a registry's name and never pushed has none and stays.
 # A listing it cannot read stops it before it removes anything. It removes twenty tags a call, each
-# call bounded by the budget less REGISTRY_MEASURE_SECONDS, and judges each tag by Docker's answer:
-# untagged; refused because a container uses the image, taken since the listing (`docker image rm`
-# without --force refuses that), which keeps it; gone already; or refused for any other reason, a
-# conflict over child images among them, which it says and which makes the run exit 1. What it
-# freed is Docker's own figure: the drop in `docker system df`'s image size across the removals,
-# read in the budget it kept back.
+# call bounded by the phase's bound less what it keeps back to measure (REGISTRY_MEASURE_SECONDS),
+# and judges each tag by Docker's answer: untagged; refused because a container uses the image,
+# taken since the listing (`docker image rm` without --force refuses that), which keeps it; gone
+# already; or refused for any other reason, a conflict over child images among them, which it says
+# and which makes the run exit 1. What it freed is Docker's own figure: the drop in `docker system
+# df`'s image size across the removals, read in the time it kept back. That last reading also gives
+# the untagged image passes their reclaimable total; with no removal made, the first one does.
 remove_registry_images() {
-    local out rc=0 line entry ref repo id created epoch cutoff before_size="" after_size freed=0 left reason
+    local out rc=0 line entry ref repo id created epoch cutoff before_size="" freed=0 left reason
     local removed=0 used=0 taken=0 local_only=0 young=0 unpulled=0 gone=0 failed=0 stopped=no i
+    local keep="$REGISTRY_MEASURE_SECONDS" calls=0 started
     local -A in_use=() digests=() seen=()
     local -a containers=() candidates=() candidate_ids=() refs=() batch=()
     cutoff=$(($(date -u +%s) - REGISTRY_IMAGE_DAYS * 86400))
@@ -365,7 +474,7 @@ remove_registry_images() {
     mapfile -t containers < <(grep -v '^$' <<<"$out" || true)
     if ((${#containers[@]})); then
         out="$(docker_bounded container inspect --format '{{.Id}} {{.Image}}' "${containers[@]}" 2>&1)" || rc=$?
-        if budget_stop "$rc" || ! registry_read_all "$out" "${containers[@]}"; then
+        if bound_stop "$rc" || ! registry_read_all "$out" "${containers[@]}"; then
             registry_unread "$rc" "the containers' images (docker container inspect)"
             return 0
         fi
@@ -380,6 +489,11 @@ remove_registry_images() {
         return 0
     fi
     while IFS='|' read -r ref id created; do
+        # Judging a tag can run date, so thousands of tags take seconds: the bound holds here too.
+        if ((EPOCHSECONDS >= phase_end)); then
+            echo "docker-cap: $(bound_said) ran out while judging the tags; the registry rule removed nothing"
+            return 0
+        fi
         [[ -n "$ref" && -n "$id" && "$ref" != *"<none>"* ]] || continue
         if [[ -n "${in_use[$id]:-}" ]]; then
             used=$((used + 1))
@@ -398,7 +512,7 @@ remove_registry_images() {
     done <<<"$out"
     if ((${#candidate_ids[@]})); then
         out="$(docker_bounded image inspect --format '{{.Id}}{{range .RepoDigests}} {{.}}{{end}}' "${candidate_ids[@]}" 2>&1)" || rc=$?
-        if budget_stop "$rc" || ! registry_read_all "$out" "${candidate_ids[@]}"; then
+        if bound_stop "$rc" || ! registry_read_all "$out" "${candidate_ids[@]}"; then
             registry_unread "$rc" "the images' repository digests (docker image inspect)"
             return 0
         fi
@@ -418,24 +532,28 @@ remove_registry_images() {
     done
     if ((${#refs[@]})); then
         rc=0
-        before_size="$(images_df 2)" || rc=$?
-        if ((rc != 0)); then
-            before_size=""
-            if ((rc != 124)); then
-                measure_failed=yes
-                echo "docker-cap: cannot read the image size before the registry rule: docker system df failed; the run exits 1" >&2
-            fi
+        started="$(date -u +%s)"
+        read_images_df || rc=$?
+        if ((rc == 0)); then
+            before_size="$img_size"
+            ((keep >= 2 * ($(date -u +%s) - started))) || keep=$((2 * ($(date -u +%s) - started)))
+        elif ((rc != 124)); then
+            measure_failed=yes
+            echo "docker-cap: cannot read the image size before the registry rule: docker system df failed; the run exits 1" >&2
         fi
+        ((keep <= phase_bound / 2)) || keep=$((phase_bound / 2))
     fi
     for ((i = 0; i < ${#refs[@]}; i += 20)); do
-        left=$((budget_seconds - ($(date -u +%s) - _start_epoch) - REGISTRY_MEASURE_SECONDS))
+        left=$((phase_end - $(date -u +%s) - keep))
         if ((left <= 0)); then
             stopped=yes
             break
         fi
         batch=("${refs[@]:i:20}")
         rc=0
-        out="$(timeout -k 5 "$left" docker image rm "${batch[@]}" 2>&1)" || rc=$?
+        calls=$((calls + 1))
+        # KILL 5 s after TERM, as before the phases had bounds: the time kept to measure follows.
+        out="$(docker_timed 5 "$left" image rm "${batch[@]}" 2>&1)" || rc=$?
         for ref in "${batch[@]}"; do
             if grep -qxF "Untagged: $ref" <<<"$out"; then
                 removed=$((removed + 1))
@@ -471,14 +589,16 @@ remove_registry_images() {
         fi
     done
     if [[ "$stopped" == yes ]]; then
-        echo "docker-cap: the budget of ${budget_seconds}s, less the ${REGISTRY_MEASURE_SECONDS}s kept to measure, ran out during the registry rule; stopping here and keeping what was freed"
+        echo "docker-cap: $(bound_said), less the ${keep}s kept to measure, ran out during the registry rule; stopping here and keeping what was freed"
     fi
     ((failed == 0)) || remove_failed=yes
-    if [[ -n "$before_size" ]]; then
+    # With no `image rm` made, the images are as the first reading found them, which stays fresh for
+    # the untagged passes; else the drop across the removals is what they freed.
+    if [[ -n "$before_size" ]] && ((calls > 0)); then
         rc=0
-        after_size="$(images_df 2)" || rc=$?
+        read_images_df || rc=$?
         if ((rc == 0)); then
-            ((before_size <= after_size)) || freed=$((before_size - after_size))
+            ((before_size <= img_size)) || freed=$((before_size - img_size))
         elif ((rc != 124)); then
             measure_failed=yes
             echo "docker-cap: cannot read the image size after the registry rule: docker system df failed; the run exits 1" >&2
@@ -500,6 +620,7 @@ finish() {
     # 13.6. Without this line the step is recorded as unmeasured and its contribution is invisible.
     echo "docker-cap: reclaimed-bytes: $reclaimed_total"
     echo "docker-cap: reclaimed-by-phase: builder-cache=${reclaimed_by[builder-cache]} images=${reclaimed_by[images]} registry-images=${reclaimed_by[registry-images]} volumes=${reclaimed_by[volumes]}"
+    echo "docker-cap: seconds-by-phase: builder-cache=${phase_seconds[builder-cache]} images=${phase_seconds[images]} registry-images=${phase_seconds[registry-images]} volumes=${phase_seconds[volumes]}"
     [[ "$measure_failed" == no && "$remove_failed" == no ]] || exit 1
     exit 0
 }
@@ -513,7 +634,8 @@ finish() {
 # image no container uses, and which this script never runs; but an image pulled BY DIGEST carries
 # no tag, so it is untagged from the moment it lands and this script's own pass could race one the
 # same way, and the registry rule judges a tag by when its image was built, not pulled. Hence: no
-# image pass at all, the registry rule's included, while a pull is running.
+# image phase at all, the registry rule's included, while a pull is running. Each image phase asks
+# as it starts, since the phase before it can take minutes.
 #
 # `docker pull` only, deliberately. `docker run` pulls an image it does not have, so matching it
 # looks more careful -- and makes this check useless here: every agent box IS a long-lived
@@ -524,56 +646,60 @@ finish() {
 pull_in_flight() {
     pgrep -f '^(/[^ ]*/)?docker( .*)? pull( |$)' >/dev/null 2>&1
 }
-if pull_in_flight; then
-    echo "a docker pull is in flight: skipping every image pass this run, since an image pulled by digest is untagged the moment it lands and pruning one mid-pull breaks it"
-    _out=""
-    if over_budget; then
-        echo "docker-cap: budget of ${budget_seconds}s reached before the volume pass; skipping it"
-    else
-        _out="$(bounded_out volume prune --force)"
-        note_reclaimed volumes "$_out"
-        echo "unused anonymous volumes: $_out"
+# pull_blocks: a docker pull is in flight, said, so the running image phase does not run.
+pull_blocks() {
+    pull_in_flight || return 1
+    echo "a docker pull is in flight: skipping the $phase phase this run, since an image pulled by digest is untagged the moment it lands and pruning one mid-pull breaks it"
+}
+
+registry_phase() {
+    pull_blocks && return 0
+    remove_registry_images
+}
+
+# images_phase: the untagged image passes. Their reclaimable total is the registry rule's last
+# reading when nothing has happened to the images since, else one read here. A read the bound stops
+# skips the passes; any other failed read still runs the 24 h pass, and the run then exits 1. A pass
+# that freed nothing leaves the total as it was read, so it is not read again.
+images_phase() {
+    local age out rc=0 reclaimable images_cap_bytes
+    pull_blocks && return 0
+    images_cap_bytes="$(to_bytes "$images_cap")"
+    [[ "$img_df_fresh" == yes ]] || read_images_df || rc=$?
+    if ((rc == 124)); then
+        echo "docker-cap: $(bound_said) ran out before the image passes; skipping them and keeping what was freed"
+        return 0
     fi
-    finish
-fi
-images_cap_bytes="$(to_bytes "$images_cap")"
-# The reclaimable image total, read once before the image passes. A read the budget stops skips
-# them; any other failed read still runs the 24 h pass, and the run then exits 1.
-images_read=no
-if ! over_budget; then
-    rc=0
-    reclaimable="$(images_reclaimable)" || rc=$?
-    if ((rc == 0)); then
-        images_read=yes
-    elif ((rc != 124)); then
+    if ((rc != 0)); then
         measure_failed=yes
         echo "docker-cap: cannot read the reclaimable image total: docker system df failed; the other phases still run, and the run exits 1" >&2
+        out="$(bounded_out image prune --force --filter until=24h)"
+        note_reclaimed images "$out"
+        echo "untagged images: cannot read the reclaimable image total; running the 24 h pass only: $out"
+        return 0
     fi
-fi
-if [[ "$images_read" == no ]] && over_budget; then
-    echo "docker-cap: budget of ${budget_seconds}s reached before the image passes; skipping them and keeping what was freed"
-elif [[ "$images_read" == no ]]; then
-    _out="$(bounded_out image prune --force --filter until=24h)"
-    note_reclaimed images "$_out"
-    echo "untagged images: cannot read the reclaimable image total; running the 24 h pass only: $_out"
-elif ((reclaimable <= images_cap_bytes)); then
-    _out="$(bounded_out image prune --force --filter until=24h)"
-    note_reclaimed images "$_out"
-    echo "reclaimable images are $((reclaimable / 1000000000)) GB, at or under $images_cap: untagged images older than 24 h: $_out"
-else
+    reclaimable="$img_reclaimable"
+    img_df_fresh=no
+    if ((reclaimable <= images_cap_bytes)); then
+        out="$(bounded_out image prune --force --filter until=24h)"
+        note_reclaimed images "$out"
+        echo "reclaimable images are $((reclaimable / 1000000000)) GB, at or under $images_cap: untagged images older than 24 h: $out"
+        return 0
+    fi
     for age in $image_ages; do
         if ((reclaimable <= images_cap_bytes)); then
             break
         fi
-        if over_budget; then
-            echo "docker-cap: budget of ${budget_seconds}s reached during the image passes; stopping here and keeping what was freed"
+        if over_bound; then
+            echo "docker-cap: $(bound_said) reached during the image passes; stopping here and keeping what was freed"
             break
         fi
-        _out="$(bounded_out image prune --force --filter "until=$age")"
-        note_reclaimed images "$_out"
-        echo "reclaimable images are $((reclaimable / 1000000000)) GB, over $images_cap: untagged images older than $age: $_out"
+        out="$(bounded_out image prune --force --filter "until=$age")"
+        note_reclaimed images "$out"
+        echo "reclaimable images are $((reclaimable / 1000000000)) GB, over $images_cap: untagged images older than $age: $out"
+        ((last_freed != 0)) || continue
         rc=0
-        reclaimable="$(images_reclaimable)" || rc=$?
+        read_images_df || rc=$?
         if ((rc != 0)); then
             reclaimable=-1
             if ((rc != 124)); then
@@ -582,6 +708,8 @@ else
             fi
             break
         fi
+        reclaimable="$img_reclaimable"
+        img_df_fresh=no
     done
     # What is left is held by a running container, or is younger than the shortest age. Both are
     # in use by somebody; the next hourly run takes whatever has aged past it since.
@@ -590,18 +718,27 @@ else
     else
         echo "reclaimable images are now $((reclaimable / 1000000000)) GB, cap $images_cap"
     fi
-fi
-if over_budget; then
-    echo "docker-cap: budget of ${budget_seconds}s reached before the registry rule; skipping it"
-else
-    remove_registry_images
-fi
-_out=""
-if over_budget; then
-    echo "docker-cap: budget of ${budget_seconds}s reached before the volume pass; skipping it"
-else
-    _out="$(bounded_out volume prune --force)"
-    note_reclaimed volumes "$_out"
-    echo "unused anonymous volumes: $_out"
-fi
+}
+
+volumes_phase() {
+    local out
+    out="$(bounded_out volume prune --force)"
+    note_reclaimed volumes "$out"
+    echo "unused anonymous volumes: $out"
+}
+
+for p in "${phases[@]}"; do
+    start_phase "$p"
+    if ((phase_bound == 0)); then
+        echo "docker-cap: the budget of ${budget_seconds}s ran out before the $p phase; skipping it"
+    else
+        case "$p" in
+        registry-images) registry_phase ;;
+        images) images_phase ;;
+        volumes) volumes_phase ;;
+        builder-cache) builder_phase ;;
+        esac
+    fi
+    end_phase
+done
 finish
