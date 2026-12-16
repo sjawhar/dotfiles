@@ -368,11 +368,18 @@ arm_user_service() {
     echo "$name: armed (running, $(systemctl --user show -p MainPID --value "$name.service"))"
 }
 
-# links_to LINK TARGET: true when LINK is a symlink that leads to TARGET: both resolved as far as
-# they go (a relative link from its own directory, every alias on the way), whether or not TARGET
-# is still there.
+# links_to LINK TARGET: status 0 when LINK is a symlink that leads to TARGET: both resolved as far
+# as they go (a relative link from its own directory, every alias on the way), whether or not TARGET
+# is still there; 1 when it does not; 2, said, when either cannot be resolved, which keeps the link
+# and fails the caller.
 links_to() {
-    [[ -L "$1" && "$(realpath -m -- "$1")" == "$(realpath -m -- "$2")" ]]
+    local link target
+    [[ -L "$1" ]] || return 1
+    if ! link="$(realpath -m -- "$1")" || ! target="$(realpath -m -- "$2")" || [[ -z "$link" || -z "$target" ]]; then
+        echo "links_to: cannot resolve $1 or $2; the link stays" >&2
+        return 2
+    fi
+    [[ "$link" == "$target" ]]
 }
 
 # Disarm the systemd user timer <name> that arm_user_timer armed from <unit-dir> in ~/.dotfiles:
@@ -385,7 +392,7 @@ links_to() {
 # timer changes nothing and prints nothing. Same refusal as arm_user_timer inside an agentbox, for
 # the same reason. Returns 1 on any failure.
 disarm_user_timer() {
-    local dir="$1" name="$2" suffix link wants state removed=0
+    local dir="$1" name="$2" suffix link wants state removed=0 hit
     local links="$HOME/.config/systemd/user" unit="$HOME/.dotfiles/$1/$2"
     if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
         echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
@@ -393,7 +400,10 @@ disarm_user_timer() {
         return 1
     fi
     link="$links/$name.timer"
-    if links_to "$link" "$unit.timer"; then
+    hit=0
+    links_to "$link" "$unit.timer" || hit=$?
+    ((hit != 2)) || return 1
+    if ((hit == 0)); then
         echo "$name: timer was $(systemctl --user is-enabled "$name.timer" 2>&1 || true)/$(systemctl --user is-active "$name.timer" 2>&1 || true); disarming it"
         if [[ -e "$link" ]]; then
             systemctl --user disable --now "$name.timer" || return 1
@@ -410,7 +420,10 @@ disarm_user_timer() {
                     return 1 ;;
             esac
             for wants in "$links"/*.wants/"$name.timer"; do
-                links_to "$wants" "$unit.timer" || continue
+                hit=0
+                links_to "$wants" "$unit.timer" || hit=$?
+                ((hit != 2)) || return 1
+                ((hit == 0)) || continue
                 rm -- "$wants" || return 1
                 echo "$name: removed $wants"
             done
@@ -418,7 +431,10 @@ disarm_user_timer() {
     fi
     for suffix in timer service; do
         link="$links/$name.$suffix"
-        if links_to "$link" "$unit.$suffix"; then
+        hit=0
+        links_to "$link" "$unit.$suffix" || hit=$?
+        ((hit != 2)) || return 1
+        if ((hit == 0)); then
             rm -- "$link" || return 1
             echo "$name: removed $link"
             removed=1

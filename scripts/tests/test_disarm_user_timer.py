@@ -99,6 +99,21 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(timer.is_symlink())
 
+    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
+    def test_a_link_that_cannot_be_resolved_stays_and_fails_it(self) -> None:
+        # Sol's review of 2461c423: with both realpath calls failing, two empty answers matched and a
+        # foreign link was removed.
+        other = self.home / "elsewhere"
+        other.mkdir()
+        (other / "demo.timer").write_text("[Unit]\n")
+        timer = self.link("timer", other / "demo.timer")
+        write_stub(Path(self.env["PATH"].split(":")[0]), "realpath", "exit 1")
+        result = self.disarm()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot resolve", result.stderr)
+        self.assertTrue(timer.is_symlink())
+        self.assertEqual(self.calls(), [])
+
     def test_refuses_inside_an_agentbox(self) -> None:
         self.link("timer")
         result = self.disarm(STUB_VIRT="docker")

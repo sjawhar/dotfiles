@@ -51,7 +51,13 @@ for link in "$HOME/.config/systemd/user"/*.timer; do
     [[ -L "$link" && ! -e "$link" ]] || continue
     name="${link##*/}"
     for candidate in omp devbox; do
-        links_to "$link" "$HOME/.dotfiles/$candidate/$name" || continue
+        hit=0
+        links_to "$link" "$HOME/.dotfiles/$candidate/$name" || hit=$?
+        if ((hit == 2)); then
+            failed=$((failed + 1))
+            continue
+        fi
+        ((hit == 0)) || continue
         if [[ "$check" == yes ]]; then
             echo "$name: ARMED, BUT ~/.dotfiles/$candidate NO LONGER HAS ITS UNIT"
             failed=$((failed + 1))
