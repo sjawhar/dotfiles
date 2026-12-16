@@ -43,19 +43,23 @@ class GocacheCapReach(Harness):
         self.home.mkdir()
         mounts = self.root / "mountinfo"
         _ = mounts.write_text(HOST_MOUNTS, encoding="utf-8")
-        self.env.update(GOCACHE_CAP_ROOTS=str(self.scratch), MOUNTINFO=str(mounts))
+        # No toolchain's go.env unless a test makes one under toolchains/.
+        self.env.update(GOCACHE_CAP_ROOTS=str(self.scratch), MOUNTINFO=str(mounts),
+                        GOCACHE_CAP_TOOLCHAINS=f"{self.root}/toolchains/*")
         self.df = f"{self.scratch} {NEARLY_FULL}\n"
 
-    def process(self, pid: int, mounts: str, root: str = "/", cwd: bool = True,
+    def process(self, pid: int, mounts: str, root: str = "/", cwd: bool = True, exe: Path | None = None,
                 environ: dict[str, str] | None = None) -> None:
-        """Give stubbed process PID a mount table, a root, a working directory unless CWD is false,
-        and, if ENVIRON is given, an environment."""
+        """Give stubbed process PID a mount table, a root, a working directory unless CWD is false, an
+        executable (EXE, else a go with no go.env beside it), and, if ENVIRON is given, an environment."""
         directory = self.proc / str(pid)
         directory.mkdir(exist_ok=True)
         _ = (directory / "mountinfo").write_text(mounts, encoding="utf-8")
         (directory / "root").symlink_to(root)
         if cwd:
             (directory / "cwd").symlink_to(self.root)
+        if not os.path.lexists(directory / "exe"):
+            (directory / "exe").symlink_to(exe or self.root / "toolchain" / "bin" / "go")
         if environ is not None:
             _ = (directory / "environ").write_bytes(b"".join(f"{k}={v}\0".encode() for k, v in environ.items()))
 
@@ -118,6 +122,12 @@ class GocacheCapReach(Harness):
         """A go command's environment for one certain way it names its cache, and that cache."""
         if case == "GOCACHE":
             return {"GOCACHE": str(self.lane_b)}, self.lane_b
+        if case == "GOCACHE, beside a go env file without GOCACHEPROG":
+            _ = self.env_file(self.home / ".config" / "go" / "env", "GOPRIVATE=x\n")
+            return {"GOCACHE": str(self.lane_b), "HOME": str(self.home)}, self.lane_b
+        if case == "GOCACHE, with no go env file since before it started":
+            self.settle(self.home)
+            return {"GOCACHE": str(self.lane_b), "HOME": str(self.home)}, self.lane_b
         if case == "the go env file":
             _ = self.env_file(self.home / ".config" / "go" / "env", f"GOPRIVATE=x\nGOCACHE={self.lane_b}\n")
             return {"HOME": str(self.home)}, self.lane_b
@@ -125,7 +135,8 @@ class GocacheCapReach(Harness):
         return {"GOENV": str(path), "HOME": "/nowhere"}, self.lane_b
 
     def test_the_cache_a_running_go_command_names_keeps_its_line(self) -> None:
-        for case in ("GOCACHE", "the go env file", "GOENV"):
+        for case in ("GOCACHE", "GOCACHE, beside a go env file without GOCACHEPROG",
+                     "GOCACHE, with no go env file since before it started", "the go env file", "GOENV"):
             with self.subTest(case=case):
                 environ, kept = self.named(case)
                 held = self.entry("held-d", 100 * MIN, cache=kept)
@@ -218,7 +229,49 @@ class GocacheCapReach(Harness):
         elif case == "an empty GOCACHE line":
             _ = self.env_file(env_file, "GOCACHE=\n")
             return self.host_go(4242, LONG, **home)
+        elif case == "an unreadable executable":
+            (self.proc / "4242").mkdir()
+            (self.proc / "4242" / "exe").touch()  # not a link: readlink fails, as for another user's
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a))
+        elif case == "a go env file rewritten while it is read":
+            # It said lane B when the command started; it says lane A by the time it is read.
+            self.swap(self.env_file(env_file, f"GOCACHE={self.lane_b}\n"), f"GOCACHE={self.lane_a}\n")
+            return self.host_go(4242, LONG, **home)
+        elif case == "GOCACHE in the environment, GOCACHEPROG in the go env file":
+            _ = self.env_file(env_file, "GOCACHEPROG=/usr/local/bin/cacheprog\n")
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), **home)
+        elif case == "a toolchain's go.env names GOCACHEPROG":
+            _ = self.env_file(self.root / "toolchains" / "go1.27.3" / "go.env", "GOCACHEPROG=/usr/local/bin/cacheprog\n")
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a))
+        elif case == "the go.env beside its executable names GOCACHEPROG":
+            _ = self.env_file(sdk / "go.env", "GOCACHEPROG=/usr/local/bin/cacheprog\n")
+            self.process(4242, HOST_MOUNTS, exe=sdk / "bin" / "go", environ={"GOCACHE": str(self.lane_a)})
+            return go(LONG)
+        elif case == "the go.env in GOROOT names GOCACHEPROG":
+            _ = self.env_file(sdk / "go.env", "GOCACHEPROG=/usr/local/bin/cacheprog\n")
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT=str(sdk))
+        elif case == "a GOROOT line in the go env file":
+            _ = self.env_file(env_file, f"GOROOT={sdk}\n")
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), **home)
+        elif case == "a relative GOROOT in the environment":
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT="sdk")
         return go(LONG)
+
+    def swap(self, path: Path, text: str) -> None:
+        """Make `cat` put TEXT in PATH, as a new file, just before it reads it, once."""
+        real = shutil.which("cat")
+        assert real is not None
+        stub = self.root / "bin" / "cat"
+        _ = stub.write_text(f"""#!/bin/bash
+[[ "$1" == -- ]] && shift
+if [[ "$1" == "{path}" && ! -e "{self.root}/swapped" ]]; then
+    : >"{self.root}/swapped"
+    printf '%s' '{text}' >"$1.new"
+    mv "$1.new" "$1"
+fi
+exec {real} "$@"
+""", encoding="utf-8")
+        stub.chmod(0o755)
 
     def test_whatever_is_not_certain_holds_every_cache(self) -> None:
         for case in ("an unreadable environment", "an unreadable working directory", "another root",
@@ -228,7 +281,11 @@ class GocacheCapReach(Harness):
                      "a go env file changed since the command started",
                      "no GOCACHE line, so the toolchain's go.env decides", "a missing go.env", "a relative GOROOT",
                      "GOROOT in the environment and the go env file differ", "two GOCACHE lines",
-                     "an empty GOCACHE line"):
+                     "an empty GOCACHE line", "an unreadable executable", "a go env file rewritten while it is read",
+                     "GOCACHE in the environment, GOCACHEPROG in the go env file",
+                     "a toolchain's go.env names GOCACHEPROG", "the go.env beside its executable names GOCACHEPROG",
+                     "the go.env in GOROOT names GOCACHEPROG", "a GOROOT line in the go env file",
+                     "a relative GOROOT in the environment"):
             with self.subTest(case=case):
                 held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
                 r = self.run_cap(SELF + self.uncertain(case), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
@@ -236,6 +293,8 @@ class GocacheCapReach(Harness):
                 self.assertTrue(held.exists(), r.stdout)
                 self.assertIn(HELD_EVERYWHERE, r.stdout)
                 self.assertNotIn("it can reach, and the other caches", r.stdout)
+                if case == "a go env file rewritten while it is read":
+                    self.assertTrue((self.root / "swapped").exists(), r.stdout)
                 self.tearDown()
                 self.setUp()
 

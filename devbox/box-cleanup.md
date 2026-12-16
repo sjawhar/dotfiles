@@ -190,14 +190,17 @@ applied: 2 h, or the line in minutes. A cache whose filesystem `df` does not rep
 floor.
 
 Each cache has its own line, drawn only where it is certain which caches a running `go` command
-uses. A `go` command in the box's own mount namespace, with its environment and working directory
-readable, uses the cache named by `GOCACHE` in its environment or, with none there, by the one
-`GOCACHE` line of an unchanged go env file; the path must be absolute with no symlink in it. A `go`
-command in an agent box or another container uses the caches below the directories its mounts show
-it, read from its `/proc/<pid>/mountinfo`. Anything else (an unreadable environment, working
-directory or mount table, `GOCACHEPROG`, a relative or symlinked path, a missing or changed env file,
-one without exactly one `GOCACHE` line, where the toolchain's `go.env` or Go's default would decide)
-is not worked out, and that command holds every cache, as every command did before. A `go` command
+uses. A `go` command in the box's own mount namespace, with its environment, working directory and
+executable readable, uses the cache named by `GOCACHE` in its environment or, with none there, by
+the one `GOCACHE` line of its go env file. That file is read once and must be unchanged since the
+command started. The path must be absolute with no symlink in it, and `GOCACHEPROG` must be shown
+absent from the environment, the go env file, the `go.env` of its `GOROOT` and of the toolchain
+beside its executable, and every toolchain's `go.env` on the box. A `go` command in an agent box or
+another container uses the caches below the directories its mounts show it, read from its
+`/proc/<pid>/mountinfo`. Anything else (an unreadable environment, working directory, executable or
+mount table, a relative or symlinked path, a changed env file, one with a `GOROOT` line or without
+exactly one `GOCACHE` line where the toolchain's `go.env` or Go's default would decide) is not
+worked out, and that command holds every cache, as every command did before. A `go` command
 that starts while the cleaner walks the caches needs nothing of this: what it writes is new, and an
 entry it uses that is over an hour old gets a new mtime first, so all of it is newer than any line.
 
