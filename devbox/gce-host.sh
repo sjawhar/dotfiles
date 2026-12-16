@@ -55,6 +55,8 @@ devbox_user="$(getent passwd "$DEVBOX_UID" | cut -d: -f1)"
 # rsync, sqlite3, zstd, git-lfs: the /home and data copies of the cutover, and lanes' everyday use;
 # python3-pip, python3-venv: the N6 farm's `python3 -m pip install --target` (oss-verifier
 #   bin/ossv-n6-farm) and lanes' venvs; Ubuntu's python3 has neither;
+# python-is-python3: `python` outside a project that pins one, as Sami's pod image has it. A global
+#   mise python pin would also take `python3` off this python3 and its apt packages;
 # opam, m4, bubblewrap, libgmp-dev: lanes that build Rocq and OCaml with opam (m4 and libgmp-dev
 #   for its packages, bwrap for its sandbox), as on sami-rocqperf;
 # gdb, stress-ng, keyutils, libuv1-dev, postgresql-client: lanes' debugging, load runs, kernel
@@ -75,7 +77,7 @@ packages=(
     socat e2fsprogs
     build-essential pkg-config libssl-dev
     rsync sqlite3 zstd git-lfs
-    python3-pip python3-venv
+    python3-pip python3-venv python-is-python3
     opam m4 bubblewrap libgmp-dev
     gdb stress-ng keyutils libuv1-dev postgresql-client postgresql-16
     xvfb qemu-utils qemu-system-x86

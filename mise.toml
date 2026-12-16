@@ -428,6 +428,16 @@ k9s = "0.51.0"  # was "latest"
 gitleaks = "8.30.1"
 opam = { version = "2.5.1", asset_pattern = "opam-*-{gnu_arch}-{os}" }
 pulumi = "3.268.0"
+crane = "0.22.1"
+zizmor = "1.33.1"
+# Tools that sessions run outside any project that pins them. One pin each, so this machine and
+# Sami's pod image (theorem-labs/sami devpods/) install the same release.
+ruff = "0.17.3"
+shfmt = "3.14.1"
+"go:golang.org/x/tools/cmd/goimports" = "0.53.0"
+"pipx:pytest" = { version = "9.2.0", uvx = "true" }
+# The version the team session image and the Envoy hubs run.
+"github:nats-io/nats-server" = "2.15.3"
 
 # `forward` has one release asset, but its alias supplies the short name used by
 # the installer guard and `mise exec -- forward`.
