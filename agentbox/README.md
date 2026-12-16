@@ -5,8 +5,13 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
 
 - The box gets a git clone of its own of each repository you name, and works in the first one. The clone is
   made over the network from the `origin` URL of `~/src/<repo>`, so commits you have not pushed are not in it.
-- It mounts an allow-list of your home directory (`agentbox/mounts`): omp state, the mise tool store, cloud
+- It mounts an allow-list of your home directory (`agentbox/mounts`): omp state, language caches, cloud
   configs and similar. A home path that is not on the list is writable in the box but is lost with it.
+- Its tools are its image's: Sami's pod image (theorem-labs/sami `devpods/`), which `agentbox/Dockerfile`
+  names in `POD_IMAGE`, so a session has the same tools in a box as in a pod. A mise pin the image leaves
+  out installs in the box at its first call and is lost with the box. The host's mise store (`~/.mise`,
+  `~/.cache/mise`, `~/.config/mise`) and mise's rust homes (`~/.cargo`, `~/.rustup`) are not mounted, so a
+  write there stays in the box. The host's own tools in `~/.local/bin` come last on the box's `PATH`.
 - Host services come in through relays: the session bus (so the GNOME keyring, and every tool that keeps its
   login there, work unchanged), the cloud metadata service, the Envoy API, the host's tmux server, and the
   [forward](../forward/) channels, which carry the laptop's YubiKey (PC/SC) and browser. The secretsd socket is
@@ -50,6 +55,7 @@ before `install.sh`.) The commands that test a change to a box, and the rules fo
 | Docker Engine, and your user in the `docker` group | runs the boxes | `installers/docker.sh`; log in again after it adds you to the group |
 | Sysbox CE at `installers/sysbox.sh`'s pin, registered as the Docker runtime `sysbox-runc` | every box runs under it | `installers/sysbox.sh` |
 | The dotfiles at `~/.dotfiles` (boxes always mount that path) | the launcher reads the image source, the mounts list and `agent-secrets/` from there | `git clone https://github.com/sjawhar/dotfiles ~/.dotfiles`, then `~/.dotfiles/install.sh` |
+| Pull access to the registry of `agentbox/Dockerfile`'s `POD_IMAGE` | the first build of the image pulls it | Docker's credential helper for that registry (`gcloud` for Artifact Registry) |
 | Repository checkouts under `~/src` (or `AGENTBOX_SRC`) | `agentbox new <repo>` reads the `origin` URL of `~/src/<repo>` and clones that remote; a checkout with no `origin` is refused | you |
 | A systemd user manager, with lingering on | the relays run as transient user units (`systemd-run --user`) | `loginctl enable-linger $USER` |
 | A session bus at `/run/user/$UID/bus` | relayed into the box for the keyring | a login session or lingering |
@@ -118,8 +124,8 @@ Run `agentbox doctor` on the host, not in a box.
 ## Build the image
 
 You need not build by hand: `agentbox new` builds the image the first time. The tag is a hash of the image's
-source files (`image_tag` in `scripts/agentbox`), so an edit makes a new image on the next launch. To build now,
-and list the running boxes that use an older image:
+source files (`image_tag` in `scripts/agentbox`), so an edit makes a new image on the next launch, a new
+`POD_IMAGE` among them. To build now, and list the running boxes that use an older image:
 
 ```bash
 ~/.dotfiles/scripts/agentbox rebuild

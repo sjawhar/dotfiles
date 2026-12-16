@@ -47,6 +47,50 @@ class BoxStorage(unittest.TestCase):
             self.assertIn(f"{key}={cache / suffix}", args)
         self.assertFalse(any(x.startswith("CARGO_TARGET_DIR=") for x in args))
 
+    def test_environment_takes_the_images_tools_and_none_of_the_host_mise_store(self):
+        result = self.run_shell('NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; session_env agentbox-pathtest')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = result.stdout.splitlines()
+        path = next(x for x in args if x.startswith("PATH=")).removeprefix("PATH=").split(":")
+        dotfiles, home = self.env["DOTFILES_DIR"], self.env["HOME"]
+        self.assertEqual(path[0], f"{dotfiles}/shims")
+        for image_dir in ("/opt/legion/bin", "/opt/omp/bin", "/opt/codegraph/bin", "/opt/mise/shims"):
+            self.assertIn(image_dir, path)
+        # The image's copies of the dotfiles shims (/opt/sami/bin) and the host's own tools only fill
+        # gaps: shims/secrets would take an image copy ahead of mise's shims as its real binary.
+        self.assertEqual(path[path.index("/bin") + 1:], ["/opt/sami/bin", f"{home}/.local/bin", f"{home}/.pulumi/bin"])
+        self.assertFalse([d for d in path if "mise" in d and not d.startswith("/opt/")], path)
+        self.assertFalse([d for d in path if d.endswith("/.dotfiles/bin") or d == f"{dotfiles}/bin"], path)
+        # mise's variables are the image's: the launcher sets none of them.
+        self.assertFalse([x for x in args if x.startswith("MISE_")], args)
+        # A bare name: docker removes the image's OMP_PROFILE (legion) when it has none of its own.
+        self.assertEqual(args[args.index("OMP_PROFILE") - 1], "-e")
+
+    def test_the_checkout_defaults_to_the_one_this_script_is_in(self):
+        """The pod image runs the launcher through /opt/sami/bin/agentbox, a link into its checkout,
+        with no DOTFILES_DIR and no ~/.dotfiles: $HOME/.dotfiles as the default made it die sourcing
+        agent-secrets/broker-url.sh. A copy of the script that `new` re-execs gets the same checkout."""
+        link_dir = self.root / "bin"
+        link_dir.mkdir()
+        (link_dir / "agentbox").symlink_to(SCRIPT)
+        home = self.root / "home"
+        home.mkdir()
+        env = {k: v for k, v in self.env.items() if k != "DOTFILES_DIR"} | {"HOME": str(home)}
+        result = subprocess.run(
+            ["bash", "-c", f'source {shlex.quote(str(link_dir / "agentbox"))}\nbash -c \'printf "%s\\n" "$DOTFILES_DIR"\''],
+            env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(SCRIPT.parents[1]))
+        usage = subprocess.run([str(link_dir / "agentbox")], env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(usage.returncode, 2, usage.stderr)
+        self.assertIn("agentbox new", usage.stderr)
+        # A caller's checkout is kept as the caller spelled it, a link to the tree here.
+        tree = self.root / "dotfiles-link"
+        tree.symlink_to(SCRIPT.parents[1])
+        kept = self.run_shell('printf "%s\\n" "$DOTFILES_DIR"', DOTFILES_DIR=str(tree), HOME=str(home))
+        self.assertEqual(kept.returncode, 0, kept.stderr)
+        self.assertEqual(kept.stdout.strip(), str(tree))
+
     def test_cache_mounts_are_created_outside_the_image(self):
         # Other mount construction is covered by test_agentbox_dirs. Exercise the cache helper.
         result = self.run_shell('box_cache_mounts agentbox-cachetest')
@@ -55,8 +99,8 @@ class BoxStorage(unittest.TestCase):
         for child in ("go-build", "go-mod", "npm", "bun", "uv", "pip", "cargo-registry", "cargo-git"):
             self.assertTrue((cache / child).is_dir(), child)
         self.assertIn(f"{cache}:{cache}", result.stdout.splitlines())
-        self.assertIn(f"{cache}/cargo-registry:{Path.home()}/.cargo/registry", result.stdout.splitlines())
-        self.assertIn(f"{cache}/cargo-git:{Path.home()}/.cargo/git", result.stdout.splitlines())
+        self.assertIn(f"{cache}/cargo-registry:/opt/mise/cargo/registry", result.stdout.splitlines())
+        self.assertIn(f"{cache}/cargo-git:/opt/mise/cargo/git", result.stdout.splitlines())
 
     def test_closed_box_removes_only_its_own_host_cache(self):
         first = self.root / "box-cache/agentbox-one"
