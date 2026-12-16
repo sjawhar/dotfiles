@@ -3,7 +3,8 @@
 The seven disk cleaners share one timer and one log
 (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). The timer fires every
 15 minutes, with up to a minute of random delay. Costly sweeps remain daily; cheap cache caps
-check their own usage thresholds on every pass.
+check their own usage thresholds at the start of every pass, and again every 15 minutes while a
+pass lasts.
 
 **This is one schedule and one log, not a new deletion policy.** Each cleaner runs as it stands,
 with its own caps, ages, refusals and environment. What is new: when they run, that the run is
@@ -21,10 +22,12 @@ recorded, and that something speaks when the cleaning stops working.
 | `nvme-cache-cap` | 0 s (every pass) | cheap usage checks; uv, cargo, Go module, Hugging Face, Playwright, mise, Puppeteer, pip and bun caches under their own caps; over a cap, a cache goes by a rename to a sibling, and only when no process holds it (`devbox/proc-holds.sh`) and none of its tool's reading commands runs |
 | `docker-cap` | 3600 s (hourly), killed at 2 h | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal |
 
-The existing step order, commands and environments are unchanged. Each step keeps the
-`ConditionPath*` its own unit had. Missing targets and minimum intervals that have not elapsed
-are recorded as `skipped`, with a reason and a null exit. Neither changes its failure streak,
-last exit or last successful run. A failure or 30-minute timeout is counted and the rest run.
+The commands and environments are unchanged. The steps run in this order, except that
+`gocache-cap` and `nvme-cache-cap` run first, and again alongside a long step (see "The cache
+caps through a long pass" below). Each step keeps the `ConditionPath*` its own unit had.
+Missing targets and minimum intervals that have not elapsed are recorded as `skipped`, with a
+reason and a null exit. Neither changes its failure streak, last exit or last successful run. A
+failure or 30-minute timeout is counted and the rest run.
 
 `step_last_success` in `~/.local/state/box-cleanup/state.json` records each successful
 completion in epoch seconds. A daily step is due on the first pass at least 86400 seconds
@@ -38,7 +41,8 @@ dropped at the next run, so its old failure streak holds back no alert.
 A line per step and a summary line in the journal
 (`journalctl --user -u box-cleanup.service`), and one JSON object per run appended to
 `~/.local/state/box-cleanup/log.jsonl` with each step's `reclaimed` and `moved` bytes, seconds
-and exit, or its skip reason, and every watched filesystem's free, total and floor.
+and exit, or its skip reason, and every watched filesystem's free, total and floor. A cache cap
+that ran beside another step also names that step in `alongside`.
 
 **`reclaimed` is what the cleaner itself says it removed**, read from a `reclaimed-bytes: N`
 line in its own output. A cleaner that prints no such line is reported as not having said, and
@@ -99,9 +103,10 @@ clearing now rather than waiting for its next due pass.
 
 ## Overrides, for a test against a scratch tree
 
-`BOX_CLEANUP_STATE`, `BOX_CLEANUP_LOG`, `BOX_CLEANUP_ENVOY_URL`, `BOX_CLEANUP_STEP_TIMEOUT`, and
+`BOX_CLEANUP_STATE`, `BOX_CLEANUP_LOG`, `BOX_CLEANUP_ENVOY_URL`, `BOX_CLEANUP_STEP_TIMEOUT`,
 `BOX_CLEANUP_DF`, a command printing `<mount> <avail> <total>` lines, so a test can hand it
-filesystems that are not this machine's.
+filesystems that are not this machine's, and `BOX_CLEANUP_CAP_EVERY`, the seconds between the
+cache caps' runs alongside a long step (900 by default), so a test need not wait 15 minutes.
 
 ## Why one frequent schedule
 
@@ -112,5 +117,32 @@ nothing. The temporary-file walks still run no more often than daily; in particu
 409-828-second TMPDIR census is not repeated every quarter hour. The session-scratch reaper
 runs every pass: it walks only the directories whose session is gone.
 
-The service remains a single sequential run with its existing 4-hour timeout. systemd does
-not start another copy while it is active, so a slow daily pass can delay the next cap check.
+The service runs one pass at a time, with its existing 4-hour timeout: systemd does not start
+another copy while one is active. A slow pass therefore delays the next pass, but not the cache
+caps, which run alongside its long steps (next section).
+
+## The cache caps through a long pass
+
+On 2026-12-16 the pass that started at 03:30Z ran over an hour, and `gocache-cap` did not run
+from 03:37Z to 04:29Z while `/mnt/scratch` filled. The other steps of a pass can take up to
+28 minutes each (the daily walks) or 2 hours (`docker-cap`).
+
+So `gocache-cap` and `nvme-cache-cap` run first in each pass. While any other step runs, they
+run again whenever 15 minutes (`BOX_CLEANUP_CAP_EVERY`) have passed since they last started,
+alongside that step. Only the caps that ran at the start of the pass run again, so a cap skipped
+for a missing path is logged once. Running the caps only between steps would still leave them
+idle for as long as the longest step, up to 2 hours.
+
+A cap running beside another step is safe. Each cap deletes only inside its own caches, behind
+its own guards: no Go build cache entry a running `go` command may hold, and no cache a process
+holds or one of its readers uses. Builds write those caches and lanes remove them on every pass
+already, and a cap takes an entry or a cache that vanishes under it as gone, not as an error.
+The one other step that deletes there is `session-scratch-reap`, which removes a dead session's
+whole directory, a cache inside it included. `session-scratch-reap` also runs every pass, but it
+is a reaper with a 25-minute deadline, not a cap, so it keeps its place in the order.
+
+Each such run is a journal line of its own, such as `gocache-cap (alongside docker-cap): removed
+…`, and an entry of its own in the run's JSON object, with `"alongside": "docker-cap"`. The step
+it ran beside says how many times the caps ran. That step's `moved` figure includes what the
+caps freed meanwhile, as any df delta on a shared disk does. A cap run that starts just before
+the long step ends lengthens the pass by that cap's own run.

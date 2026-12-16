@@ -12,8 +12,10 @@
 #
 # What one run does:
 #   1. reads the free bytes of every local filesystem;
-#   2. runs each due cleaner in turn, re-reading those filesystems after each one, so the log
-#      says what each cleaner gave back; records deliberate skips with their reason;
+#   2. runs the cache caps (CAP_STEPS) first, then each other due cleaner in turn, and runs the
+#      caps again alongside that cleaner whenever CAP_EVERY (15 minutes) has passed since they
+#      last started; re-reads those filesystems after each step, so the log says what each
+#      cleaner gave back; records deliberate skips with their reason;
 #   3. writes one human line to the journal and one JSON object to the log;
 #   4. alerts the box-health lead over Envoy in two cases, and in no others:
 #        - a filesystem is under its floor AFTER the run (the floors disk-fill-watch alerts at:
@@ -39,7 +41,8 @@
 # Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE, BOX_CLEANUP_LOG,
 # BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF (a command printing df's
 # output, so a test can feed it filesystems that are not this machine's), BOX_CLEANUP_STEPS
-# (newline-separated step lines replacing STEPS, so a test can run stand-in cleaners).
+# (newline-separated step lines replacing STEPS, so a test can run stand-in cleaners),
+# BOX_CLEANUP_CAP_EVERY (CAP_EVERY in seconds, so a test need not wait 15 minutes).
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
@@ -108,8 +111,9 @@ floor_for() { # floor_for MOUNT TOTAL_BYTES
     echo "$floor"
 }
 
-# The cleaners, in the order they run. Cheapest and most self-contained first, so a long
-# docker-cap cannot keep the small sweeps from happening at all.
+# The cleaners, in the order they run, except that the cache caps in CAP_STEPS run first (see
+# there). Cheapest and most self-contained first, so a long docker-cap cannot keep the small
+# sweeps from happening at all.
 #
 #   <name>|<minimum interval in seconds>|<paths one of which must exist>|<command>
 #
@@ -157,6 +161,34 @@ STEPS=(
 if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
     mapfile -t STEPS <<<"$BOX_CLEANUP_STEPS"
 fi
+
+# The cache caps: cheap while their caches are under their caps, and the steps that hold back a
+# disk that fills by the hour. Each pass runs them first, and then, while the other steps run,
+# again whenever CAP_EVERY seconds have passed since they last started, alongside whatever step
+# runs then. A pass is one sequential run, which systemd does not start again while it lasts, and
+# its other steps take up to 28 minutes (the daily walks) or 2 hours (docker-cap): on 2026-12-16
+# the pass that started at 03:30Z ran over an hour, and gocache-cap did not run from 03:37Z to
+# 04:29Z while /mnt/scratch filled. Running the caps between steps alone would still leave them
+# idle for as long as the longest step. A cap running alongside another step is safe: each one
+# deletes only inside its own caches, behind its own guards (no entry a running go command may
+# hold; no cache a process holds or one of its readers uses). Builds write those caches and lanes
+# remove them on every pass already, and a cap takes an entry or a cache that vanishes under it as
+# gone, not as an error. The one other step that deletes there is session-scratch-reap, which
+# removes a dead session's whole directory, a cache inside it included. session-scratch-reap also
+# runs every pass, but it is a reaper with a 25-minute deadline, not a cap, so it keeps its place.
+CAP_STEPS=(gocache-cap nvme-cache-cap)
+CAP_EVERY="${BOX_CLEANUP_CAP_EVERY:-900}"
+if [[ ! "$CAP_EVERY" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "box-cleanup: BOX_CLEANUP_CAP_EVERY must be a whole number of seconds from 1 to 999999999, not '$CAP_EVERY'" >&2
+    exit 2
+fi
+
+# is_cap NAME: whether NAME is one of CAP_STEPS.
+is_cap() {
+    local cap
+    for cap in "${CAP_STEPS[@]}"; do [[ "$cap" == "$1" ]] && return 0; done
+    return 1
+}
 
 usage() {
     echo "usage: box-cleanup [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
@@ -450,6 +482,11 @@ if ((${#only[@]})) && ((${#run_steps[@]} != ${#only[@]})); then
     exit 2
 fi
 
+# The order a pass runs them in: the cache caps first, then the rest, each in its STEPS order.
+ordered=()
+for entry in "${run_steps[@]}"; do is_cap "${entry%%|*}" && ordered+=("$entry"); done
+for entry in "${run_steps[@]}"; do is_cap "${entry%%|*}" || ordered+=("$entry"); done
+
 # Same decision for a preview and a real run. Missing state means the step is due; failures
 # never postpone a retry, since only a successful completion advances the interval.
 step_skip_reason() { # NAME INTERVAL NEEDS NOW; sets skip_reason
@@ -474,13 +511,14 @@ started_epoch="$(date -u +%s)"
 if [[ "$dry_run" == yes ]]; then
     echo "box-cleanup --dry-run: nothing is run."
     echo "steps:"
-    for entry in "${run_steps[@]}"; do
+    for entry in "${ordered[@]}"; do
         IFS='|' read -r name interval needs command <<<"$entry"
         step_skip_reason "$name" "$interval" "$needs" "$started_epoch"
         printf '  %-22s %s\n' "$name" "$command"
         printf '  %-22s minimum interval %ss; %s\n' "" "$interval" "${skip_reason:+skipped: $skip_reason}"
         [[ -n "$skip_reason" ]] || printf '  %-22s due; one of these exists: %s\n' "" "$needs"
     done
+    echo "the cache caps that are due run again alongside a longer step every ${CAP_EVERY}s: ${CAP_STEPS[*]}"
     echo "filesystems, and the floor each is judged against after the run:"
     read_free
     for mount in $(mounts_sorted); do
@@ -495,34 +533,71 @@ fi
 
 read_free
 
-declare -A BEFORE
 summary=() json_steps=() failed_steps=() unmeasured=() failed=0 total_freed=0 total_gained=0 attempted=0
-for entry in "${run_steps[@]}"; do
+# The cache caps that ran at the start of this pass, which run again alongside the other steps, and
+# when a cache cap last started.
+beside_steps=() caps_started="$started_epoch"
+
+# run_step ENTRY [ALONGSIDE]: run one step and record it; returns 1 when it was skipped. A cache cap
+# runs in the foreground. Any other step runs in the background, and while it runs this shell runs
+# the cache caps in beside_steps each time CAP_EVERY seconds have passed since one last started.
+# ALONGSIDE names the step a cache cap runs beside, for the journal and the log.
+run_step() {
+    local entry="$1" alongside="${2:-}" name interval needs command skip_reason step_start this_timeout
+    local output rc step_seconds moved gained_here where mount before delta reclaimed state_word said_freed
+    local out_file pid now cap beside_runs=0 beside_said="" beside_json="" beside_line=""
+    local -A before_free=()
     IFS='|' read -r name interval needs command <<<"$entry"
+    if [[ -n "$alongside" ]]; then
+        beside_said=" (alongside $alongside)"
+        beside_json=", \"alongside\": \"$alongside\""
+    fi
 
     step_skip_reason "$name" "$interval" "$needs" "$started_epoch"
     if [[ -n "$skip_reason" ]]; then
         say "$name: skipped, $skip_reason"
         summary+=("$name skipped")
         json_steps+=("{\"step\": \"$name\", \"reclaimed\": 0, \"moved\": 0, \"gained\": 0, \"seconds\": 0, \"exit\": null, \"skipped\": true, \"reason\": \"$(json_string "$skip_reason")\"}")
-        continue
+        return 1
     fi
     attempted=$((attempted + 1))
 
-    BEFORE=()
-    for mount in "${!AVAIL[@]}"; do BEFORE["$mount"]="${AVAIL[$mount]}"; done
+    # This step's own copy: a cache cap run beside it re-reads AVAIL.
+    for mount in "${!AVAIL[@]}"; do before_free["$mount"]="${AVAIL[$mount]}"; done
 
     step_start="$(date -u +%s)"
     this_timeout="${STEP_TIMEOUTS[$name]:-$step_timeout}"
-    output="$(timeout "$this_timeout" bash -c "$command" 2>&1)"
-    rc=$?
+    if is_cap "$name"; then
+        caps_started="$step_start"
+        output="$(timeout "$this_timeout" bash -c "$command" 2>&1)"
+        rc=$?
+    else
+        out_file="$(mktemp)"
+        timeout "$this_timeout" bash -c "$command" >"$out_file" 2>&1 &
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            printf -v now '%(%s)T' -1
+            if ((${#beside_steps[@]} && now - caps_started >= CAP_EVERY)); then
+                # Set here too, so a pass whose caps are all skipped by now does not spin.
+                caps_started="$now"
+                beside_runs=$((beside_runs + 1))
+                for cap in "${beside_steps[@]}"; do run_step "$cap" "$name"; done
+            else
+                sleep 1
+            fi
+        done
+        wait "$pid"
+        rc=$?
+        output="$(<"$out_file")"
+        rm -f "$out_file"
+    fi
     step_seconds=$(($(date -u +%s) - step_start))
     [[ -n "$output" ]] && printf '%s\n' "$output" | sed "s/^/  $name: /"
 
     read_free
     moved=0 gained_here=0 where=""
     for mount in "${!AVAIL[@]}"; do
-        before="${BEFORE[$mount]:-${AVAIL[$mount]}}"
+        before="${before_free[$mount]:-${AVAIL[$mount]}}"
         delta=$((AVAIL[$mount] - before))
         if ((delta != 0)); then
             moved=$((moved + delta))
@@ -571,9 +646,20 @@ for entry in "${run_steps[@]}"; do
     else
         said_freed="removed an unreported amount"
     fi
-    say "$name: ${said_freed}${where:+; the filesystem moved ${where} while it ran} in ${step_seconds}s, $state_word"
-    if [[ -n "$reclaimed" ]]; then summary+=("$name $(human "$reclaimed")"); else summary+=("$name unreported"); fi
-    json_steps+=("{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained_here, \"seconds\": $step_seconds, \"exit\": $rc}")
+    if ((beside_runs == 1)); then
+        beside_line="; the cache caps ran once alongside it"
+    elif ((beside_runs > 1)); then
+        beside_line="; the cache caps ran $beside_runs times alongside it"
+    fi
+    say "$name${beside_said}: ${said_freed}${where:+; the filesystem moved ${where} while it ran} in ${step_seconds}s, $state_word$beside_line"
+    if [[ -n "$reclaimed" ]]; then summary+=("$name$beside_said $(human "$reclaimed")"); else summary+=("$name$beside_said unreported"); fi
+    json_steps+=("{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained_here, \"seconds\": $step_seconds, \"exit\": $rc$beside_json}")
+    return 0
+}
+
+# A cache cap that ran (not one skipped) runs again alongside the steps after it.
+for entry in "${ordered[@]}"; do
+    if run_step "$entry" && is_cap "${entry%%|*}"; then beside_steps+=("$entry"); fi
 done
 
 # The floors, judged on what is left after the run.
