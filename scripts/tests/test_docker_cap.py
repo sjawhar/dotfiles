@@ -72,6 +72,15 @@ case "$1 ${2:-}" in
     sleep "${STUB_PRUNE_SECONDS:-0}"
     echo "Total reclaimed space: ${STUB_VOLUMES_FREED:-0B}"
     ;;
+"system df")
+    # STUB_SYSTEM_DF_FAIL=1: it exits 42, as a daemon error would.
+    if [[ "${STUB_SYSTEM_DF_FAIL:-}" == 1 ]]; then
+        echo "stub docker: system df failed" >&2
+        exit 42
+    fi
+    printf 'TYPE\tTOTAL\tACTIVE\tSIZE\tRECLAIMABLE\nImages\t5\t2\t%s\t%s (50%%)\n' \
+        "${STUB_IMAGES_RECLAIMABLE:-0B}" "${STUB_IMAGES_RECLAIMABLE:-0B}"
+    ;;
 *)
     echo "stub docker: unexpected args: $*" >&2
     exit 1
@@ -204,7 +213,8 @@ class DockerCapTest(unittest.TestCase):
         self.assertEqual(self.cache(), int(5.1 * GB))
 
     def test_images_and_volumes_are_pruned_whatever_the_cache_does(self):
-        self.run_cap(10 * GB, 97)
+        out = self.run_cap(10 * GB, 97)
+        self.assertIn("reclaimable images are 0 GB, at or under 100GB: untagged images older than 24 h", out)
         log = self.log.read_text()
         self.assertIn("image prune --force --filter until=24h", log)
         self.assertIn("volume prune --force", log)
@@ -247,6 +257,17 @@ class DockerCapTest(unittest.TestCase):
         self.assertIn(f"docker-cap: reclaimed-bytes: {30 * GB + 3 * GB + 2000000}\n", out)
         self.assertIn(f"docker-cap: reclaimed-by-phase: builder-cache={30 * GB} images={3 * GB} volumes=2000000\n",
                       out)
+
+    def test_a_failed_first_system_df_still_runs_the_24_hour_pass_and_exits_1(self):
+        """Sol's probe of 2026-12-16: the first `docker system df` exited 42 after 0.32 s of a 30 s
+        budget; the 24 h image pass and the volume pass ran, and the run exited 0. They still run,
+        and the run exits 1."""
+        out = self.run_cap(10 * GB, 97, expect_rc=1, DOCKER_CAP_BUDGET_SECONDS="30", STUB_SYSTEM_DF_FAIL="1")
+        self.assertIn("untagged images: cannot read the reclaimable image total; running the 24 h pass only", out)
+        log = self.log.read_text()
+        self.assertIn("image prune --force --filter until=24h", log)
+        self.assertIn("volume prune --force", log)
+        self.assertIn("docker-cap: reclaimed-bytes: 0\n", out)
 
 
 if __name__ == "__main__":

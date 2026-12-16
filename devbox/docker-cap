@@ -321,9 +321,22 @@ if pull_in_flight; then
     finish
 fi
 images_cap_bytes="$(to_bytes "$images_cap")"
-if over_budget; then
+# The reclaimable image total, read once before the image passes. A read the budget stops skips
+# them; any other failed read still runs the 24 h pass, and the run then exits 1.
+images_read=no
+if ! over_budget; then
+    rc=0
+    reclaimable="$(images_reclaimable)" || rc=$?
+    if ((rc == 0)); then
+        images_read=yes
+    elif ((rc != 124)); then
+        measure_failed=yes
+        echo "docker-cap: cannot read the reclaimable image total: docker system df failed; the other phases still run, and the run exits 1" >&2
+    fi
+fi
+if [[ "$images_read" == no ]] && over_budget; then
     echo "docker-cap: budget of ${budget_seconds}s reached before the image passes; skipping them and keeping what was freed"
-elif ! reclaimable="$(images_reclaimable)"; then
+elif [[ "$images_read" == no ]]; then
     _out="$(bounded_out image prune --force --filter until=24h)"
     note_reclaimed images "$_out"
     echo "untagged images: cannot read the reclaimable image total; running the 24 h pass only: $_out"
