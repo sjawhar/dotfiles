@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""Reclaim stale space on sami-devbox's /mnt/scratch and /mnt/nvme.
+
+Sami, 2026-12-16 03:18Z (#fleet-alerts): stop deferring cleanup of files nobody claims.
+An entry (a child of one of ROOTS) is deleted only when all of these hold:
+  - no process in any mount namespace has it as cwd, root, exe, an open file, a mapped
+    file or a bound unix socket, and no mount uses it as its source or mountpoint;
+  - it is not, and does not contain, the directory of a live Envoy session on this box;
+  - nothing inside it changed (mtime or ctime) in the last 48 hours.
+Git work that exists nowhere else is saved first under SAVE_DIR: a bundle of commits no
+remote has, and a tar of uncommitted (modified or untracked, not ignored) files.
+A main clone whose registered linked worktree survives is kept.
+
+Docker: containers stopped over 48 h ago, unused volumes unchanged for 48 h, unused images
+and build cache older than 48 h are removed. Running containers and their volumes stay.
+
+Usage (as root): devbox-reclaim scan PLAN.json   # read-only: write the plan
+                 devbox-reclaim apply PLAN.json  # save git work, recheck, delete, log
+                 devbox-reclaim run              # scan then apply (the daily timer)
+Anything a check could not read is kept and logged as UNKNOWN.
+"""
+
+import concurrent.futures as cf
+import datetime as dt
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+AGE_MIN = 48 * 60
+SAVE_DIR = "/mnt/nvme/sami/reclaimed-git"
+LOG_DIR = "/home/sami/.local/state/devbox-reclaim"
+TAR_LIMIT = 2 * 1024**3
+ENVOY = "/home/sami/.dotfiles/scripts/envoy"
+OWNER = "sami"
+
+# root -> child names never considered
+ROOTS = {
+    "/mnt/scratch": {"sami", "tmp", "var-tmp", "lost+found"},
+    "/mnt/scratch/sami": {"session-tmp"},
+    "/mnt/scratch/sami/session-tmp": set(),
+    "/mnt/scratch/tmp": set(),
+    "/mnt/scratch/var-tmp": set(),
+    "/mnt/nvme": {"containerd", "docker", "home", "sami", "sysbox", "lost+found"},
+    "/mnt/nvme/sami": {"worktrees", "reclaimed-git", "agentbox"},
+    "/mnt/nvme/sami/worktrees": set(),
+    "/home/sami/src": {".workspaces"},
+    "/home/sami/.cache": set(),
+}
+ROOT_GLOBS = ["/home/sami/src/.workspaces/*", "/home/sami/src/*/.worktrees"]
+TMP_ROOTS = {"/mnt/scratch/tmp", "/mnt/scratch/var-tmp"}
+TMP_KEEP = re.compile(r"^(\.|systemd-private-|tmux-|snap-private-tmp|ssh-)")
+
+
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def unescape(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def parse_mountinfo(path):
+    mounts = []
+    with open(path) as f:
+        for line in f:
+            p = line.split()
+            mounts.append((unescape(p[4]), p[2], unescape(p[3])))  # mountpoint, maj:min, root
+    return mounts
+
+
+def devstr(path):
+    st = os.stat(path)
+    return f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+
+
+OUR_DEVS = {devstr("/mnt/scratch"), devstr("/mnt/nvme")}
+HOST_MOUNTS = parse_mountinfo("/proc/1/mountinfo")
+
+
+def translate(mounts, path):
+    """Map a path seen in a mount namespace to (dev, path relative to that filesystem)."""
+    if not path.startswith("/"):
+        return None
+    path = path.removesuffix(" (deleted)")
+    best = None
+    for mp, dev, root in mounts:
+        if path == mp or mp == "/" or path.startswith(mp.rstrip("/") + "/"):
+            if best is None or len(mp) >= len(best[0]):
+                best = (mp, dev, root)
+    if best is None or best[1] not in OUR_DEVS:
+        return None
+    mp, dev, root = best
+    sub = path if mp == "/" else path[len(mp):]
+    parts = [x for x in (root.strip("/"), sub.strip("/")) if x]
+    return dev, os.path.normpath("/" + "/".join(parts))
+
+
+def in_use_set(protect_paths):
+    used, ns_mounts, sock_ns = set(), {}, set()
+
+    def add(mounts, p):
+        t = translate(mounts, p)
+        if t:
+            used.add(t)
+
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        base = f"/proc/{pid}"
+        try:
+            ns = os.readlink(f"{base}/ns/mnt")
+            if ns not in ns_mounts:
+                ns_mounts[ns] = parse_mountinfo(f"{base}/mountinfo")
+            mounts = ns_mounts[ns]
+            for link in ("cwd", "root", "exe"):
+                try:
+                    add(mounts, os.readlink(f"{base}/{link}"))
+                except OSError:
+                    pass
+            try:
+                for fd in os.listdir(f"{base}/fd"):
+                    try:
+                        add(mounts, os.readlink(f"{base}/fd/{fd}"))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            try:
+                with open(f"{base}/maps") as f:
+                    for line in f:
+                        i = line.find(" /")
+                        if i >= 0:
+                            add(mounts, line[i + 1:].rstrip("\n"))
+            except OSError:
+                pass
+            netns = os.readlink(f"{base}/ns/net")
+            if (netns, ns) not in sock_ns:
+                sock_ns.add((netns, ns))
+                with open(f"{base}/net/unix") as f:
+                    next(f)
+                    for line in f:
+                        p = line.split()
+                        if len(p) >= 8 and p[7].startswith("/"):
+                            add(mounts, p[7])
+        except (OSError, StopIteration):
+            continue
+    # mount sources and mountpoints in every namespace
+    for mounts in ns_mounts.values():
+        for mp, dev, root in mounts:
+            if dev in OUR_DEVS and root != "/":
+                used.add((dev, os.path.normpath(root)))
+            add(mounts, mp)
+    with open("/proc/swaps") as f:
+        next(f)
+        for line in f:
+            add(HOST_MOUNTS, line.split()[0])
+    for bf in glob.glob("/sys/block/loop*/loop/backing_file"):
+        try:
+            add(HOST_MOUNTS, open(bf).read().strip())
+        except OSError:
+            pass
+    for p in protect_paths:
+        add(HOST_MOUNTS, p)
+    return used
+
+
+def envoy_dirs():
+    out = subprocess.run(["sudo", "-u", OWNER, "env", f"HOME=/home/{OWNER}",
+                          f"PATH=/home/{OWNER}/.local/bin:/home/{OWNER}/.mise/shims:/usr/local/bin:/usr/bin:/bin",
+                          ENVOY, "ps", "--json", "--local", "--sub-agents"],
+                         capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise RuntimeError(f"envoy ps failed rc={out.returncode}: {out.stderr[:300]}")
+    rows = json.loads(out.stdout)
+    rows = rows if isinstance(rows, list) else rows.get("sessions", [])
+    return sorted({r.get("dir") for r in rows if r.get("dir")})
+
+
+def candidates():
+    roots = dict(ROOTS)
+    for g in ROOT_GLOBS:
+        for r in glob.glob(g):
+            if os.path.isdir(r) and not os.path.islink(r):
+                roots.setdefault(r, set())
+    out = []
+    for root, skip in roots.items():
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for n in names:
+            if n in skip or (root in TMP_ROOTS and TMP_KEEP.match(n)):
+                continue
+            p = os.path.join(root, n)
+            if os.path.islink(p) or not (os.path.isdir(p) or os.path.isfile(p)):
+                continue
+            if p in roots:  # a root's own children are judged one by one
+                continue
+            out.append(p)
+    return sorted(set(out))
+
+
+def walk(path, timeout=1800):
+    """One pass: first recent entry quits; otherwise list git repos inside."""
+    if os.path.isfile(path):
+        st = os.lstat(path)
+        age = (time.time() - max(st.st_mtime, st.st_ctime)) / 60
+        return {"recent": path if age < AGE_MIN else None, "repos": [], "error": None}
+    cmd = ["find", path, "-xdev", "-mindepth", "1", "(", "(", "-mmin", f"-{AGE_MIN}", "-o", "-cmin", f"-{AGE_MIN}", ")",
+           "-printf", "R\t%p\n", "-quit", ")", "-o", "(", "-name", ".git", "-printf", "G\t%p\n", ")",
+           "-o", "(", "-type", "d", "-name", ".jj", "-printf", "J\t%p\n", ")",
+           "-o", "(", "-type", "f", "-name", "HEAD", "-printf", "H\t%p\n", ")"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"recent": None, "repos": [], "error": f"find timed out after {timeout}s"}
+    if r.returncode != 0:
+        return {"recent": None, "repos": [], "error": f"find rc={r.returncode}: {r.stderr[:200]}"}
+    recent, repos, jj = None, [], set()
+    for line in r.stdout.splitlines():
+        kind, _, p = line.partition("\t")
+        if kind == "R":
+            recent = p
+        elif kind == "G" and "/.git/" not in p:
+            repos.append(("work", os.path.dirname(p)))
+        elif kind == "J" and "/.git/" not in p:
+            jj.add(os.path.dirname(p))
+        elif kind == "H":
+            d = os.path.dirname(p)
+            if ("/.git/" not in d and not d.endswith("/.git") and "/.jj/" not in d
+                    and os.path.isdir(f"{d}/objects") and os.path.isdir(f"{d}/refs")):
+                repos.append(("bare", d))
+    work = {w for k, w in repos if k == "work"}
+    for j in jj - work:
+        repos.append(("jj-only", j))
+    return {"recent": recent, "repos": repos, "error": None}
+
+
+def scan(plan_path):
+    started = time.time()
+    dirs = envoy_dirs()
+    used = in_use_set(dirs)
+    cands = candidates()
+    plan = {"started": now_utc().isoformat(), "started_epoch": started, "envoy_dirs": dirs, "entries": []}
+
+    def protected(p):
+        t = translate(HOST_MOUNTS, os.path.realpath(p))
+        if t is None:
+            return "UNKNOWN: not on /mnt/scratch or /mnt/nvme"
+        dev, rel = t
+        for d, r in used:
+            if d == dev and (r == rel or r.startswith(rel + "/")):
+                return f"in use: {r}"
+        return None
+
+    pending = []
+    for p in cands:
+        why = protected(p)
+        if why:
+            plan["entries"].append({"path": p, "action": "keep", "reason": why})
+        else:
+            pending.append(p)
+    with cf.ThreadPoolExecutor(24) as ex:
+        for p, res in zip(pending, ex.map(walk, pending)):
+            if res["error"]:
+                plan["entries"].append({"path": p, "action": "keep", "reason": "UNKNOWN: " + res["error"]})
+            elif res["recent"]:
+                plan["entries"].append({"path": p, "action": "keep", "reason": f"changed in 48 h: {res['recent']}"})
+            else:
+                plan["entries"].append({"path": p, "action": "delete", "repos": res["repos"]})
+    # a main clone whose linked worktree survives stays
+    doomed = [e["path"] for e in plan["entries"] if e["action"] == "delete"]
+    def under_doomed(path):
+        return any(path == d or path.startswith(d + "/") for d in doomed)
+    for e in plan["entries"]:
+        if e["action"] != "delete":
+            continue
+        for kind, w in e["repos"]:
+            gd = os.path.join(w, ".git") if kind == "work" else w
+            for gf in glob.glob(os.path.join(gd, "worktrees", "*", "gitdir")):
+                try:
+                    target = open(gf).read().strip()
+                except OSError:
+                    continue
+                if os.path.exists(target) and not under_doomed(os.path.dirname(target)):
+                    e["action"], e["reason"] = "keep", f"main clone of live worktree {os.path.dirname(target)}"
+                    break
+            if e["action"] != "delete":
+                break
+    with open(plan_path, "w") as f:
+        json.dump(plan, f, indent=1)
+    n = sum(e["action"] == "delete" for e in plan["entries"])
+    unk = sum(e.get("reason", "").startswith("UNKNOWN") for e in plan["entries"])
+    print(f"scan: {len(cands)} entries, {n} to delete, {unk} UNKNOWN, {time.time()-started:.0f}s -> {plan_path}")
+    return plan
+
+
+def git(args, cwd=None, gitdir=None, timeout=900):
+    base = ["git", "-c", "safe.directory=*"]
+    if gitdir:
+        base += ["--git-dir", gitdir]
+    elif cwd:
+        base += ["-C", cwd]
+    return subprocess.run(base + args, capture_output=True, timeout=timeout)
+
+
+def save_git(entry, stamp):
+    """Save commits no remote has and uncommitted files. Returns (saved list, error or None)."""
+    saved, path = [], entry["path"]
+    for kind, w in entry["repos"]:
+        if kind == "jj-only":
+            return saved, f"UNKNOWN: jj repository without a git working copy: {w}"
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", w.strip("/")) + "." + stamp
+        if kind == "bare":
+            r = git(["rev-list", "-n1", "--all", "--not", "--remotes"], gitdir=w)
+            if r.returncode != 0:
+                return saved, f"UNKNOWN: rev-list failed in {w}: {r.stderr[:200]!r}"
+            if r.stdout.strip():
+                out = f"{SAVE_DIR}/{name}.bundle"
+                b = git(["bundle", "create", out, "--all", "--not", "--remotes"], gitdir=w)
+                if b.returncode != 0:
+                    return saved, f"UNKNOWN: bundle failed in {w}: {b.stderr[:200]!r}"
+                saved.append(out)
+            continue
+        cd = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=w)
+        if cd.returncode != 0:
+            return saved, f"UNKNOWN: not a readable git worktree: {w}: {cd.stderr[:200]!r}"
+        common = cd.stdout.decode().strip()
+        own = common == path or common.startswith(path + "/")
+        revs = ["--all", "--not", "--remotes"] if own else ["HEAD", "--not", "--remotes", "--branches"]
+        r = git(["rev-list", "-n1"] + revs, cwd=w)
+        st = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=w)
+        if r.returncode != 0 or st.returncode != 0:
+            err = (r.stderr if r.returncode else st.stderr)[:200]
+            if b"does not have any commits" in err or b"ambiguous argument 'HEAD'" in err:
+                r = subprocess.CompletedProcess([], 0, b"", b"")
+            else:
+                return saved, f"UNKNOWN: git failed in {w}: {err!r}"
+        if r.stdout.strip():
+            out = f"{SAVE_DIR}/{name}.bundle"
+            b = git(["bundle", "create", out] + revs, cwd=w)
+            if b.returncode != 0:
+                return saved, f"UNKNOWN: bundle failed in {w}: {b.stderr[:200]!r}"
+            saved.append(out)
+        files, items, i = [], st.stdout.split(b"\0"), 0
+        while i < len(items):
+            it = items[i]
+            if len(it) > 3:
+                xy, p = it[:2], it[3:]
+                if xy[:1] in (b"R", b"C"):
+                    i += 1  # skip the original path
+                if b"D" not in xy and not p.endswith(b"/"):  # a "dir/" entry is a nested repo, saved on its own
+                    files.append(p)
+            i += 1
+        if files:
+            total = 0
+            for p in files:
+                try:
+                    total += os.lstat(os.path.join(w.encode(), p)).st_size
+                except OSError:
+                    pass
+            if total > TAR_LIMIT:
+                return saved, f"UNKNOWN: {total/1024**3:.1f} GiB uncommitted in {w}, over the tar limit"
+            out = f"{SAVE_DIR}/{name}.uncommitted.tgz"
+            t = subprocess.run(["tar", "-C", w, "--null", "-T", "-", "-czf", out],
+                               input=b"\0".join(files), capture_output=True, timeout=1800)
+            if t.returncode != 0:
+                return saved, f"UNKNOWN: tar failed in {w}: {t.stderr[:200]!r}"
+            saved.append(out)
+    return saved, None
+
+
+def recheck_and_size(path, since):
+    """Return (bytes, None) if nothing changed since `since`, else (0, reason)."""
+    if os.path.isfile(path):
+        st = os.lstat(path)
+        return (st.st_blocks * 512, None) if max(st.st_mtime, st.st_ctime) < since else (0, "changed since scan")
+    p = subprocess.Popen(["find", path, "-xdev", "(", "-newermt", f"@{since:.0f}", "-printf", "N\n", "-quit", ")",
+                          "-o", "-printf", "%b\n"], stdout=subprocess.PIPE, text=True)
+    total = 0
+    for line in p.stdout:
+        if line == "N\n":
+            p.kill()
+            return 0, "changed since scan"
+        total += int(line)
+    if p.wait() != 0:
+        return 0, "UNKNOWN: recheck find failed"
+    return total * 512, None
+
+
+def apply(plan_path):
+    plan = json.load(open(plan_path))
+    stamp = now_utc().strftime("%Y%m%dT%H%M%SZ")
+    os.makedirs(SAVE_DIR, exist_ok=True)
+    os.makedirs(LOG_DIR, exist_ok=True)
+    used = in_use_set(envoy_dirs())
+    log, freed = [], 0
+    doomed = sorted(e["path"] for e in plan["entries"] if e["action"] == "delete")
+    covered = {p for p in doomed if any(p.startswith(d + "/") for d in doomed)}
+
+    def one(e):
+        p = e["path"]
+        if p in covered:
+            return ("covered", 0, p, "inside another deleted entry")
+        t = translate(HOST_MOUNTS, os.path.realpath(p)) if os.path.exists(p) else None
+        if t is None:
+            return ("gone", 0, p, "no longer present")
+        if any(d == t[0] and (r == t[1] or r.startswith(t[1] + "/")) for d, r in used):
+            return ("keep", 0, p, "in use at apply")
+        size, why = recheck_and_size(p, plan["started_epoch"])
+        if why:
+            return ("keep", 0, p, why)
+        saved, err = save_git(e, stamp)
+        if err:
+            return ("keep", size, p, err + (f"; saved {saved}" if saved else ""))
+        r = subprocess.run(["rm", "-rf", "--one-file-system", "--", p], capture_output=True, text=True)
+        if r.returncode != 0 and os.path.exists(p):
+            return ("partial", size, p, f"rm rc={r.returncode}: {r.stderr[:200]}")
+        return ("deleted", size, p, ("saved " + " ".join(saved)) if saved else "")
+
+    for e in plan["entries"]:
+        if e["action"] != "delete":
+            log.append(("keep", 0, e["path"], e["reason"]))
+    with cf.ThreadPoolExecutor(12) as ex:
+        for row in ex.map(one, [e for e in plan["entries"] if e["action"] == "delete"]):
+            log.append(row)
+            if row[0] == "deleted":
+                freed += row[1]
+    log += docker_reclaim()
+    for f in glob.glob(f"{SAVE_DIR}/*{stamp}*"):
+        shutil.chown(f, OWNER, OWNER)
+    out = f"{LOG_DIR}/{stamp}.tsv"
+    with open(out, "w") as f:
+        for a, s, p, why in log:
+            f.write(f"{a}\t{s/1024**2:.0f}\t{p}\t{why}\n")
+    shutil.chown(out, OWNER, OWNER)
+    counts = {}
+    for a, *_ in log:
+        counts[a] = counts.get(a, 0) + 1
+    print(f"apply: {counts}; files freed ~{freed/1024**3:.1f} GiB by du; log {out}")
+
+
+def docker_reclaim():
+    log, cutoff = [], now_utc() - dt.timedelta(minutes=AGE_MIN)
+
+    def d(*args, timeout=600):
+        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+
+    def ts(s):
+        s = re.sub(r"\.(\d{6})\d*", r".\1", s.strip()).replace("Z", "+00:00")
+        try:
+            return dt.datetime.fromisoformat(s)
+        except ValueError:
+            return None
+
+    ids = d("ps", "-aq", "--filter", "status=exited", "--filter", "status=created", "--filter", "status=dead").stdout.split()
+    for cid in ids:
+        r = d("inspect", "-f", "{{.State.Status}}|{{.State.FinishedAt}}|{{.Created}}|{{.Name}}", cid)
+        if r.returncode != 0:
+            continue
+        status, fin, created, name = r.stdout.strip().split("|", 3)
+        when = ts(created) if status == "created" or fin.startswith("0001") else ts(fin)
+        if when and when < cutoff:
+            rr = d("rm", cid)
+            log.append(("docker-container" if rr.returncode == 0 else "docker-keep", 0, name, f"{status} since {when:%Y-%m-%dT%H:%MZ}"))
+    def vol(v):
+        r = d("volume", "inspect", "-f", "{{.CreatedAt}}|{{.Mountpoint}}", v)
+        if r.returncode != 0:
+            return None
+        created, mp = r.stdout.strip().split("|", 1)
+        c = ts(created)
+        if not c or c >= cutoff:
+            return None
+        w = walk(mp, timeout=600) if os.path.isdir(mp) else {"recent": None, "error": None}
+        if w["error"] or w["recent"]:
+            return None
+        size = 0
+        if os.path.isdir(mp):
+            du = subprocess.run(["du", "-sx", "-B1", mp], capture_output=True, text=True, timeout=600)
+            size = int(du.stdout.split()[0]) if du.returncode == 0 and du.stdout else 0
+        rr = d("volume", "rm", v)
+        return ("docker-volume" if rr.returncode == 0 else "docker-keep", size, v, rr.stderr.strip()[:160])
+
+    vols = d("volume", "ls", "-q", "--filter", "dangling=true").stdout.split()
+    with cf.ThreadPoolExecutor(16) as ex:
+        log += [row for row in ex.map(vol, vols) if row]
+    for args, kind in ((("image", "prune", "-a", "-f", "--filter", "until=48h"), "docker-images"),
+                       (("builder", "prune", "-a", "-f", "--filter", "until=48h"), "docker-buildcache")):
+        r = d(*args, timeout=3600)
+        tail = (r.stdout.strip().splitlines() or [""])[-1]
+        log.append((kind, 0, " ".join(args[:2]), f"rc={r.returncode} {tail[:160]}"))
+    return log
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("run as root")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "scan" and len(sys.argv) == 3:
+        scan(sys.argv[2])
+    elif cmd == "apply" and len(sys.argv) == 3:
+        apply(sys.argv[2])
+    elif cmd == "run":
+        os.makedirs(LOG_DIR, exist_ok=True)
+        plan = f"{LOG_DIR}/plan-{now_utc():%Y%m%dT%H%M%SZ}.json"
+        scan(plan)
+        apply(plan)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
