@@ -16,7 +16,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from scripts.tests.test_gocache_cap_guard import HOUR, NO_AGES, SELF, Harness, go
+from scripts.tests.test_gocache_cap_guard import HOUR, NO_AGES, SELF, UID, Harness, go
 
 # A du that removes STUB_DU_REMOVE (space-separated paths) on its STUB_DU_REMOVE_AT-th call, then runs
 # the real du, as a reaper that removes a session's cache while gocache-cap measures it would.
@@ -165,6 +165,23 @@ class GocacheCapCaches(Harness):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("and 2 more a running go command builds in", r.stdout)
         self.assertEqual([p for p in old if p.exists()], [], r.stdout)
+
+    def test_a_cache_only_a_go_toolchain_names_is_capped(self) -> None:
+        # Outside the roots, named only by a process the guard counts as a go command: by its name
+        # (go1.27.3-acme), or by its executable's (a process named golang running go1.27.3).
+        for comm, exe in (("go1.27.3-acme", None), ("golang", "go1.27.3")):
+            with self.subTest(comm=comm, exe=exe):
+                outside = self.make_cache(self.root / "elsewhere" / "gocache")
+                old = self.entry("old-d", 4 * HOUR, cache=outside)
+                self.environ(4343, GOCACHE=str(outside))
+                if exe is not None:
+                    (self.proc / "4343" / "exe").symlink_to(self.root / "sdk" / exe)
+                r = self.run_cap(f"{SELF}60 4343 {UID} Sl {comm}\n", **NO_AGES)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("and 1 more a running go command builds in", r.stdout)
+                self.assertFalse(old.exists(), r.stdout)
+                self.tearDown()
+                self.setUp()
 
     def test_a_deeper_cache_is_capped_by_the_search_without_a_limit(self) -> None:
         # Four directories down: every pass leaves it, a sweep by hand at every depth caps it.

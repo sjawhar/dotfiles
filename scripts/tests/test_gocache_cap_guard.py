@@ -297,6 +297,49 @@ class GocacheCapGuard(Harness):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(gone.exists(), r.stdout)
 
+    def held_by(self, comm: str, exe: str | None = None) -> tuple[bool, bool]:
+        """Run with one 2-hour-old process named COMM (its /proc exe pointing at a file named EXE, if
+        given) and say whether its line kept a 3-hour-old entry, and whether a 4-hour-old one went."""
+        held = self.entry("held-d", 3 * HOUR)
+        free = self.entry("free-d", 4 * HOUR)
+        if exe is not None:
+            (self.proc / "4242").mkdir()
+            (self.proc / "4242" / "exe").symlink_to(self.root / "sdk" / exe)
+        r = self.run_cap(f"{SELF}7200 4242 {UID} Sl {comm}\n", **NO_AGES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return held.exists(), not free.exists()
+
+    def test_a_go_toolchain_named_for_its_version_holds_the_line(self) -> None:
+        # GOTOOLCHAIN=go1.27.3 finds a binary of that name on PATH and execs it, so it builds as go1.27.3
+        # (cmd/go/internal/toolchain/select.go, Exec). The names are gover.FromToolchain's: a custom
+        # suffix after -, as in go1.27.3-acme, is one.
+        for comm in ("go1.27.3", "go1.27", "go1.28rc1", "go1.28beta2", "go1.27.3-acme", "go1"):
+            with self.subTest(comm=comm):
+                self.assertEqual(self.held_by(comm), (True, True))
+                self.tearDown()
+                self.setUp()
+
+    def test_a_process_whose_executable_is_a_go_toolchain_holds_the_line(self) -> None:
+        # Exec through a link named otherwise names the process for the link; /proc/PID/exe names the file.
+        for exe in ("go1.27.3", "go1.27.3-acme"):
+            with self.subTest(exe=exe):
+                self.assertEqual(self.held_by("golang", exe=exe), (True, True))
+                self.tearDown()
+                self.setUp()
+
+    def test_a_name_cut_at_15_bytes_that_starts_as_a_toolchain_holds_the_line(self) -> None:
+        # The kernel keeps 15 bytes of a process name. go1.2345678901. is no toolchain's name as it
+        # stands, but go1.2345678901.0 is, so it may be one cut short.
+        self.assertEqual(self.held_by("go1.2345678901."), (True, True))
+
+    def test_a_program_merely_named_go_something_does_not_hold_the_line(self) -> None:
+        for comm, exe in (("gopher", None), ("gopls", "gopls"), ("go1.x", None), ("go1.27.3rc1", None),
+                          ("go01.27", None), ("gotest", "go1.27.3.bak")):
+            with self.subTest(comm=comm, exe=exe):
+                self.assertEqual(self.held_by(comm, exe), (False, True))
+                self.tearDown()
+                self.setUp()
+
 
 if __name__ == "__main__":
     unittest.main()
