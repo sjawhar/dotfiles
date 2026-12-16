@@ -20,6 +20,9 @@ set -euo pipefail
 # Pop ships an equivalent.
 # Stock binary backed up at /usr/bin/cosmic-comp.stock; rollback from a TTY:
 #   sudo install -m 755 /usr/bin/cosmic-comp.stock /usr/bin/cosmic-comp
+# Start a newly installed binary without logging out: kill -TERM <cosmic-comp pid>.
+# cosmic-session restarts the session when cosmic-comp dies by a signal; windows close,
+# tmux and ssh stay. A clean exit (code 0) would end the session instead.
 #
 # Moving the fork to a newer Pop revision: install that package version first so
 # its shipped defaults (shortcuts, window rules) match, refresh the .stock backup,
