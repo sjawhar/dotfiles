@@ -6,7 +6,7 @@
 # in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/legion/sami-devpod@sha256:29c9a3655b23bbd8730a0df7fd06d6ac5cd26b0e7505d001c14450369b2c703b
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/legion/sami-devpod@sha256:ed4b5ed14ecfc5c7fd7fa7c5f8a0647035d0f9fdca23629f8c1ee6d14119f312
 FROM ${POD_IMAGE}
 
 USER root
