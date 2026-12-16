@@ -172,17 +172,17 @@ bound_said() {
         echo "the budget of ${budget_seconds}s"
     fi
 }
-# docker_timed SECONDS ARGS...: `docker ARGS...`, sent TERM after SECONDS and KILL 10 s later. It logs
-# the call's seconds (on fd 8, the script's own stdout, so a caller capturing the call's output does
-# not read the line as Docker's), and the exit when it is not 0.
+# docker_timed GRACE SECONDS ARGS...: `docker ARGS...`, sent TERM after SECONDS and KILL GRACE
+# seconds later. It logs the call's seconds (on fd 8, the script's own stdout, so a caller capturing
+# the call's output does not read the line as Docker's), and the exit when it is not 0.
 exec 8>&1
 docker_timed() {
-    local limit="$1" started rc=0 call said=""
-    shift
+    local grace="$1" limit="$2" started rc=0 call said=""
+    shift 2
     call="docker $*"
     ((${#call} <= 100)) || call="${call:0:97}..."
     started="$(date -u +%s)"
-    timeout -k 10 "$limit" docker "$@" 8>&- || rc=$?
+    timeout -k "$grace" "$limit" docker "$@" 8>&- || rc=$?
     ((rc == 0)) || said=", exit $rc"
     echo "docker-cap: $(($(date -u +%s) - started))s for $call$said" >&8
     return "$rc"
@@ -192,7 +192,7 @@ docker_timed() {
 docker_bounded() {
     local left=$((phase_end - $(date -u +%s)))
     ((left > 0)) || return 124
-    docker_timed "$left" "$@"
+    docker_timed 10 "$left" "$@"
 }
 # bound_stop RC: true when RC is timeout's (124, or 137 after the KILL) and the bound is spent, the
 # one failure of a docker call that is not an error.
@@ -243,17 +243,20 @@ note_reclaimed() {
     reclaimed_by["$key"]=$((${reclaimed_by[$key]} + last_freed))
 }
 
-# Docker prints sizes in SI units ("65.1GB"), so 1 GB is 1000^3 bytes here.
+# to_bytes SIZE [binary]: SIZE in bytes. Docker prints sizes in SI units ("65.1GB"), so 1 GB is
+# 1000^3 bytes here; with "binary", as Docker's --max-used-space reads a size (go-units
+# RAMInBytes), KB to TB are powers of 1024 instead.
 to_bytes() {
-    local size="${1//[[:space:]]/}" num unit mult
+    local size="${1//[[:space:]]/}" num unit mult k=1000
+    [[ "${2:-}" != binary ]] || k=1024
     num="${size%%[!0-9.]*}"
     unit="${size#"$num"}"
     case "${unit^^}" in
     "" | B) mult=1 ;;
-    KB) mult=1000 ;;
-    MB) mult=1000000 ;;
-    GB) mult=1000000000 ;;
-    TB) mult=1000000000000 ;;
+    KB) mult=$k ;;
+    MB) mult=$((k * k)) ;;
+    GB) mult=$((k * k * k)) ;;
+    TB) mult=$((k * k * k * k)) ;;
     KIB) mult=1024 ;;
     MIB) mult=1048576 ;;
     GIB) mult=1073741824 ;;
@@ -315,8 +318,10 @@ echo "docker-cap: $root is ${pct}% used, over ${high}%"
 
 # builder_phase: the build cache passes (header).
 builder_phase() {
-    local age out left="" cap_bytes
+    local age out left="" cap_bytes cap_pass_bytes
     cap_bytes="$(to_bytes "$cache_cap")"
+    # What the last pass asks BuildKit for, read as Docker reads it: 50GB is 53.7e9 bytes there.
+    cap_pass_bytes="$(to_bytes "$cache_cap" binary)"
     # cache is -1 when it was not read: no cache pass runs on it.
     read_cache
     if ((cache < 0)); then
@@ -334,12 +339,13 @@ builder_phase() {
         note_reclaimed builder-cache "$out"
         echo "build cache is $((cache / 1000000000)) GB, over $cache_cap: records unused for $age: $out"
         # An age that removes nothing ends the age passes, and the cache, unchanged, is not read
-        # again. Each `builder prune` takes about 40 s on sami-devbox whatever it frees. A younger
-        # age could still find records, but the cap pass below already reaches records of every
-        # age, least recently used first as BuildKit ranks them, and stops at the cap; so the
-        # younger ages would each cost a call for records that pass takes anyway. It has no age
-        # floor of its own either way.
-        if ((last_freed == 0)); then
+        # again, when the cache is over what the cap pass below asks for. Each `builder prune` takes
+        # about 40 s on sami-devbox whatever it frees. A younger age could still find records, but
+        # the cap pass reaches records of every age, least recently used first as BuildKit ranks
+        # them, and stops at its cap; so the younger ages would each cost a call for records that
+        # pass takes anyway. It has no age floor of its own either way. Between the two caps (50 and
+        # 53.7 GB by default) the cap pass removes nothing, so the younger ages still run.
+        if ((last_freed == 0 && cache > cap_pass_bytes)); then
             echo "build cache: records unused for $age freed nothing; skipping the younger ages"
             break
         fi
@@ -481,6 +487,11 @@ remove_registry_images() {
         return 0
     fi
     while IFS='|' read -r ref id created; do
+        # Judging a tag can run date, so thousands of tags take seconds: the bound holds here too.
+        if ((EPOCHSECONDS >= phase_end)); then
+            echo "docker-cap: $(bound_said) ran out while judging the tags; the registry rule removed nothing"
+            return 0
+        fi
         [[ -n "$ref" && -n "$id" && "$ref" != *"<none>"* ]] || continue
         if [[ -n "${in_use[$id]:-}" ]]; then
             used=$((used + 1))
@@ -539,7 +550,8 @@ remove_registry_images() {
         batch=("${refs[@]:i:20}")
         rc=0
         calls=$((calls + 1))
-        out="$(docker_timed "$left" image rm "${batch[@]}" 2>&1)" || rc=$?
+        # KILL 5 s after TERM, as before the phases had bounds: the time kept to measure follows.
+        out="$(docker_timed 5 "$left" image rm "${batch[@]}" 2>&1)" || rc=$?
         for ref in "${batch[@]}"; do
             if grep -qxF "Untagged: $ref" <<<"$out"; then
                 removed=$((removed + 1))

@@ -456,6 +456,16 @@ class DockerCapTest(unittest.TestCase):
         # The first reading, and the one that says how much of what is left could still go.
         self.assertEqual(self.calls("du"), 2)
 
+    def test_between_the_two_caps_an_age_that_frees_nothing_does_not_end_the_age_passes(self):
+        """The age passes read 50GB as Docker prints sizes, 50e9 bytes; --max-used-space reads it as
+        53.7e9. A 52 GB cache is over the first and under the second, so the cap pass would remove
+        nothing, and the younger ages still run after a 48h pass that freed nothing."""
+        out = self.run_cap(52 * GB, 97, removes=f"24:{3 * GB}")
+        self.assertEqual(self.prunes(), ["48h", "24h"])
+        self.assertEqual(self.cap_passes(), [])
+        self.assertEqual(self.cache(), 49 * GB)
+        self.assertNotIn("skipping the younger ages", out)
+
     def test_an_image_pass_that_frees_nothing_does_not_read_the_total_again(self):
         """A `docker system df` took about a minute on sami-devbox, and the untagged passes cannot
         lower a reclaimable total that tagged images hold, so they ran all four ages and read it after
@@ -572,6 +582,17 @@ class DockerCapTest(unittest.TestCase):
         result = self.run_full(STUB_CONTAINER_GONE=cid("gone"))
         self.assertEqual(self.removals(), ["image rm ghcr.io/acme/old:1"])
         self.assertIn("kept 1 in use by a container", result.stdout)
+
+    def test_judging_thousands_of_tags_stops_at_the_registry_rule_bound(self):
+        """Sol's probe of 2026-12-16: 4,000 tags and a 2 s budget took 29 s, all of it judging the tags
+        one `date` at a time, and every later phase was skipped. The bound holds inside that loop."""
+        self.registry([(f"ghcr.io/acme/t{i:05d}:1", 1000 + i, 10, True, GB, "") for i in range(20000)])
+        started = time.monotonic()
+        result = self.run_full(DOCKER_CAP_BUDGET_SECONDS="2")
+        took = time.monotonic() - started
+        self.assertLess(took, 10, result.stdout)
+        self.assertEqual(self.removals(), [])
+        self.assertIn("ran out while judging the tags; the registry rule removed nothing\n", result.stdout)
 
     def test_tags_go_twenty_a_call(self):
         self.registry([(f"ghcr.io/acme/n{i:02d}:1", 100 + i, 10, True, GB, "") for i in range(25)])
