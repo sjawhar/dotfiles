@@ -118,11 +118,13 @@
 # exists and cannot be minted sends nothing and exits nonzero.
 set -euo pipefail
 
-# The caller's own stderr, kept open on a descriptor of its own. Every request runs inside
-# $(… 2>&1), where fd 2 is the capture that becomes the listener's answer, so a note about the
-# request itself - that it carries no credential - must go here, or it would be read back as
-# part of what the listener said and printed on stdout.
-exec {ENVOY_STDERR}>&2
+# The caller's own stderr, kept open as file descriptor 9. Every request runs inside $(… 2>&1),
+# where fd 2 is the capture that becomes the listener's answer, so a note about the request
+# itself - that it carries no credential - and whatever the credential command says must go
+# here, or they would be read back as part of what the listener said and printed on stdout.
+# Every command this script starts that may outlive it, or leave a child behind, gets `9>&-`:
+# a descriptor it still held would keep the caller's stderr open after this script has exited.
+exec 9>&2
 
 # Seconds any call to the listener may take before it fails. The listener's own
 # HTTP server times a request out after 10 s, so 30 s only ever cuts off one that
@@ -356,7 +358,7 @@ command_value() (
     trap 'rm -f -- "$out"' EXIT
     (
         cd -- "${resolved%/*}/" && exec timeout -k 2 "$COMMAND_TIMEOUT_S" /bin/sh -c "$command"
-    ) </dev/null >"$out" 2>/dev/null || status=$?
+    ) </dev/null >"$out" 2>/dev/null 9>&- || status=$?
     if [ "$status" -ne 0 ]; then
         if (( SECONDS - started >= COMMAND_TIMEOUT_S )); then
             die "$file: $field's command did not finish within $COMMAND_TIMEOUT_S s"
@@ -509,24 +511,19 @@ read_broker_route() {
 # what happened:
 #   0  the header lines are in CREDENTIAL_HEADERS;
 #   3  this machine holds no credential at all (no bearer, no broker route): the caller sends
-#      the request as it did before and says why once;
+#      the request as it did before and says so;
 #   anything else  a credential exists and could not be minted (1), or the command was called
 #      wrongly, Envoy is off, or the URL is not the listener the settings name (2): the caller
 #      sends nothing.
-# CREDENTIAL_WHY carries the command's first line of stderr for the caller's message. Neither
-# the headers nor that line is printed by this function: the headers hold a token.
+# Its stdout stays in this shell - the headers hold a token - and its stderr goes straight to
+# the caller's own (fd 9), so its reason is read where a person or a journal sees it and no
+# temporary file is needed for it.
 CREDENTIAL_HEADERS=""
-CREDENTIAL_WHY=""
 request_credential() {
-    local method="$1" url="$2" errfile status=0
+    local method="$1" url="$2" status=0
     local -a command=("$ENVOY_CREDENTIAL_COMMAND" envoy-credential --method "$method" --url "$url")
     [ -z "$CREDENTIAL_SESSION" ] || command+=(--session "$CREDENTIAL_SESSION")
-    errfile="$(mktemp)" || die "no temporary file for the credential command's errors"
-    # The headers hold a token, so they stay in this shell and reach curl through a file
-    # descriptor below; neither they nor the command's stderr are printed here.
-    CREDENTIAL_HEADERS="$("${command[@]}" 2>"$errfile")" || status=$?
-    CREDENTIAL_WHY="$(head -n 1 -- "$errfile")"
-    rm -f -- "$errfile"
+    CREDENTIAL_HEADERS="$("${command[@]}" 2>&9 9>&-)" || status=$?
     return "$status"
 }
 
@@ -552,11 +549,11 @@ listener_curl() {
             curl --request "$method" "$url" "$@" -H @<(printf '%s\n' "$CREDENTIAL_HEADERS")
             ;;
         3)
-            echo "envoy: $method $url carries no credential: ${CREDENTIAL_WHY:-this machine holds none}" >&"$ENVOY_STDERR"
+            echo "envoy: $method $url carries no credential: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited 3, and its reason is on stderr above" >&9
             curl --request "$method" "$url" "$@"
             ;;
         *)
-            die "the credential for $method $url could not be minted: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited $status${CREDENTIAL_WHY:+: $CREDENTIAL_WHY}; nothing was sent"
+            die "the credential for $method $url could not be minted: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited $status, with its reason on stderr; nothing was sent"
             ;;
     esac
 }
