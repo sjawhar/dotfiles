@@ -30,6 +30,21 @@ fi
 exec REAL_DU "$@"
 """
 
+# GNU `du -sbx -- PATH...` on a scratch tree whose filesystems the test chooses: each PATH's size is
+# its row of STUB_DU_TABLE ("<path> <bytes>" per line), the bytes du -x reads on PATH's own
+# filesystem, so a parent's row leaves out a cache mounted inside it.
+DU_MOUNTS_STUB = r"""#!/bin/bash
+while (($#)) && [[ "$1" != -- ]]; do shift; done
+shift
+for operand in "$@"; do
+    size=0
+    while read -r path bytes; do
+        if [[ "$path" == "$operand" ]]; then size="$bytes"; fi
+    done <<<"$STUB_DU_TABLE"
+    printf '%s\t%s\n' "$size" "$operand"
+done
+"""
+
 
 def sizes(stdout: str) -> tuple[int, int, int]:
     """The bytes gocache-cap says the caches held, held at the end, and it deleted."""
@@ -58,6 +73,23 @@ class GocacheCapCaches(Harness):
         stub.chmod(0o755)
         return {"STUB_DU_CALLS": str(self.root / "du-calls"), "STUB_DU_REMOVE_AT": str(at),
                 "STUB_DU_REMOVE": " ".join(str(p) for p in paths)}
+
+    def test_a_cache_inside_another_on_its_own_filesystem_is_measured(self) -> None:
+        # The lane's cache is a mount inside the box's GOCACHE: du -x on the parent stops at it, so
+        # measured over the parent alone the caches read 100 bytes, under the trim size, and its
+        # 1,000-byte old entry would never go.
+        parent = self.make_cache(self.scratch / "gocache")
+        lane = self.make_cache(parent / "INFRA")
+        old = self.entry("old-d", 4 * HOUR, size=1000, cache=lane)
+        stub = self.root / "bin" / "du"
+        stub.write_text(DU_MOUNTS_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+        r = self.run_cap(STUB_DU_TABLE=f"{parent} 100\n{lane} 1000\n", GOCACHE_TRIM_BYTES="500",
+                         GOCACHE_CAP_BYTES="1000000000")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"gocache-cap: 2 Go build caches under {self.scratch} {self.home_cache} (to depth 4) held 1100 "
+                      "bytes, over the trim size of 500; deleted 1000 bytes of entries unused for 180 min", r.stdout)
+        self.assertFalse(old.exists(), r.stdout)
 
     def test_a_cache_inside_another_and_one_reached_by_a_symlink_count_once(self) -> None:
         # The lane's go command names its cache through a symlink: the same directory as the lane

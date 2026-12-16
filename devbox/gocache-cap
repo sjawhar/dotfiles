@@ -193,24 +193,6 @@ if ((${#caches[@]} == 0)); then
     exit 0
 fi
 
-# The caches no other found cache contains: the sizes are taken over these, so a lane cache inside
-# the box's GOCACHE (gocache/INFRA) is counted once, inside its parent.
-declare -A is_cache=()
-for cache in "${caches[@]}"; do is_cache["$cache"]=1; done
-tops=()
-for cache in "${caches[@]}"; do
-    parent="$cache" nested=no
-    while [[ "$parent" == */* ]]; do
-        parent="${parent%/*}"
-        [[ -n "$parent" ]] || break
-        if [[ -n "${is_cache[$parent]:-}" ]]; then
-            nested=yes
-            break
-        fi
-    done
-    [[ "$nested" == yes ]] || tops+=("$cache")
-done
-
 # Builds add and remove entries while du walks a cache, and lanes remove whole caches. du still
 # prints the total of what it read, but exits 1 for each entry gone before it got there, which under
 # `set -e` ends the run (devbox/nvme-cache-cap failed this way on 2026-11-02 20:39Z). A vanished
@@ -219,7 +201,10 @@ done
 # vanished entry, although its message also ends in "No such file or directory": du stops there
 # and never measures the caches after it, so its total is short. That is measured again, up to
 # three times, and is an error if it persists; so is any other du error. -x keeps du on each
-# cache's own filesystem. Prints the sum over its arguments; du counts each file once across them.
+# cache's own filesystem. Every cache goes to one du call, a cache inside another included: du
+# counts each file once across its arguments, so a lane cache inside the box's GOCACHE
+# (gocache/INFRA) is counted once, and -x applies per argument, so a cache on a filesystem mounted
+# inside another cache is measured on its own. Prints the sum over its arguments.
 size_of() {
     local out="" errs rc=0 line total=0 attempt dir present
     errs="$(mktemp)"
@@ -250,7 +235,7 @@ size_of() {
 
 count="${#caches[@]} Go build cache" holds=holds
 if ((${#caches[@]} != 1)); then count+="s" holds=hold; fi
-size="$(size_of "${tops[@]}")"
+size="$(size_of "${caches[@]}")"
 if ((size <= trim_at)); then
     echo "gocache-cap: $count under $searched $holds $size bytes, at or under the trim size of $trim_at"
     echo "gocache-cap: reclaimed-bytes: 0"
@@ -350,7 +335,7 @@ read_low_space() {
 }
 
 removed="$(delete_older "$trim_age" "${caches[@]}")"
-trimmed="$(size_of "${tops[@]}")"
+trimmed="$(size_of "${caches[@]}")"
 if ((trimmed <= cap)); then
     echo "gocache-cap: $count under $searched held $size bytes, over the trim size of $trim_at; deleted $removed bytes of entries unused for $trim_age min ($held); now $trimmed bytes"
     echo "gocache-cap: reclaimed-bytes: $removed"
@@ -359,7 +344,7 @@ fi
 
 more="$(delete_older "$cap_age" "${caches[@]}")"
 removed=$((removed + more))
-final="$(size_of "${tops[@]}")"
+final="$(size_of "${caches[@]}")"
 deleted="deleted entries unused for $cap_age min too" kept="$cap_age min"
 if ((final > cap)); then
     read_low_space
@@ -379,7 +364,7 @@ if ((final > cap)); then
         echo "gocache-cap: $low_fs, over the low-space mark of ${low_mark}% used: past the cap the caches there lose every entry unused for $low_age min, the most the running go commands allow, not only those unused for $cap_age min"
         more="$(delete_older 0 "${low_caches[@]}")"
         removed=$((removed + more))
-        final="$(size_of "${tops[@]}")"
+        final="$(size_of "${caches[@]}")"
         deleted+=", and in the caches over the low-space mark every entry unused for $low_age min"
         kept="$cap_age min ($low_age min in the caches over the low-space mark)"
     fi
