@@ -295,6 +295,33 @@ class GocacheCapReach(Harness):
             os.utime(go_env, (then, then), follow_symlinks=False)
             self.settle(go_env.parent)
             return self.host_go(4242, LONG, GOCACHE=str(self.lane_a))
+        elif case == "a value in its environment holds a newline":
+            # Sol's probe at c0a53ab6: GOENV named a file whose path has a newline in it; cut at the
+            # newline, it named another file, which said lane A.
+            prefix = self.env_file(self.root / "goenv" / "env", f"GOCACHE={self.lane_a}\n")
+            return self.host_go(4242, LONG, GOENV=f"{prefix}\nrest")
+        elif case == "an executable whose path ends in a newline":
+            self.process(4242, HOST_MOUNTS, exe=Path(f"{self.toolchain}\n"), environ={"GOCACHE": str(self.lane_a)})
+            return go(LONG)
+        elif case == "a root of / and a newline":
+            self.process(4242, HOST_MOUNTS, root="/\n", environ={"GOCACHE": str(self.lane_a)})
+            return go(LONG)
+        elif case == "a carriage return in the go env file":
+            _ = self.env_file(env_file, f"GOCACHE={self.lane_a}\r\n")
+            return self.host_go(4242, LONG, **home)
+        elif case == "a NUL byte in the go env file":
+            env_file.parent.mkdir(parents=True)
+            _ = env_file.write_bytes(f"GOCACHE={self.lane_a}\0x\n".encode())
+            self.settle(env_file, env_file.parent)
+            return self.host_go(4242, LONG, **home)
+        elif case == "an export GOCACHE line in the go env file":
+            _ = self.env_file(env_file, f"export GOCACHE={self.lane_b}\nGOCACHE={self.lane_a}\n")
+            return self.host_go(4242, LONG, **home)
+        elif case == "a space before = on a GOCACHEPROG line":
+            _ = self.env_file(env_file, "GOCACHEPROG =/usr/local/bin/cacheprog\n")
+            return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), **home)
+        elif case == "a GOCACHE with a trailing space":
+            return self.host_go(4242, LONG, GOCACHE=f"{self.lane_a} ")
         elif case == "a relative GOROOT in the environment":
             return self.host_go(4242, LONG, GOCACHE=str(self.lane_a), GOROOT="toolchains/go1.27.3")
         return go(LONG)
@@ -329,7 +356,11 @@ exec {real} "$@"
                      "its toolchain's go.env changed since it started", "a toolchain laid out as bin/GOOS_GOARCH/go",
                      "a toolchain not in the list", "GOROOT in the environment is another toolchain",
                      "a GOROOT line in the go env file", "a relative GOROOT in the environment",
-                     "its toolchain's go.env is a symlink"):
+                     "its toolchain's go.env is a symlink", "a value in its environment holds a newline",
+                     "an executable whose path ends in a newline", "a root of / and a newline",
+                     "a carriage return in the go env file", "a NUL byte in the go env file",
+                     "an export GOCACHE line in the go env file", "a space before = on a GOCACHEPROG line",
+                     "a GOCACHE with a trailing space"):
             with self.subTest(case=case):
                 held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
                 r = self.run_cap(SELF + self.uncertain(case), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
@@ -341,6 +372,38 @@ exec {real} "$@"
                     self.assertTrue((self.root / "swapped").exists(), r.stdout)
                 self.tearDown()
                 self.setUp()
+
+    def test_a_ps_line_whose_pid_or_uid_is_not_a_number_deletes_nothing(self) -> None:
+        old = self.entry("old-d", 10 * HOUR, cache=self.lane_b)
+        for raw in (f"5 100 {os.getuid()} S bash\n7200 x4242 {os.getuid()} Sl go\n",
+                    f"5 100 {os.getuid()} S bash\n7200 4242 root Sl go\n"):
+            with self.subTest(raw=raw):
+                r = self.run_cap(raw=raw, STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("cannot read the age, pid or uid in ps's line", r.stderr)
+                self.assertTrue(old.exists(), r.stdout)
+
+    def test_a_cache_whose_path_holds_a_newline_is_left_alone(self) -> None:
+        # The search reads NUL-ended paths, so the path stays whole; the size and mount tables keep a
+        # path a line, so this capper leaves such a cache alone rather than cut its path.
+        odd = self.make_cache(self.scratch / "wt\nc" / "gocache")
+        kept = self.entry("old-d", 100 * MIN, cache=odd)
+        gone = self.entry("old-d", 100 * MIN, cache=self.lane_b)
+        r = self.run_cap(SELF, STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(kept.exists(), r.stdout)
+        self.assertFalse(gone.exists(), r.stdout)
+        self.assertIn("3 Go build caches under", r.stdout)
+
+    def test_a_mount_point_with_a_space_keeps_the_cap_age(self) -> None:
+        # df's line then has one field more, and its last is no cache: that cache counts as one df
+        # reported nothing for.
+        cool = self.entry("cool-d", 100 * MIN, cache=self.lane_b)
+        table = f"{self.scratch} {NEARLY_FULL.rsplit(' ', 1)[0]} /mnt/my scratch\n"
+        r = self.run_cap(SELF, STUB_DF_TABLE=table, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(cool.exists(), r.stdout)
+        self.assertIn("gocache-cap: df reported no filesystem for 3 Go build caches", r.stdout)
 
     def slow_proc_scans(self) -> Path:
         """Make the second walk of the scratch /proc, the one read_holds makes, take 6 s; returns the

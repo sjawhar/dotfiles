@@ -160,15 +160,36 @@ go_name() {
 }
 # exe_of[PID]: the file name of each executable this user can read, in one walk rather than a
 # readlink per process (another user's cannot be read). A binary replaced since it started reads
-# "<path> (deleted)".
+# "<path> (deleted)". Records end in NUL, so a target with a newline or a tab stays whole.
 declare -A exe_of=()
 read_exes() {
     local dir target
     exe_of=()
-    while read -r dir target; do
+    while IFS=$'\t' read -r -d '' dir target; do
         target="${target% (deleted)}"
         exe_of["${dir##*/}"]="${target##*/}"
-    done < <(find "$proc" -mindepth 2 -maxdepth 2 -path "$proc/[0-9]*/exe" -printf '%h %l\n' 2>/dev/null || true)
+    done < <(find "$proc" -mindepth 2 -maxdepth 2 -path "$proc/[0-9]*/exe" -printf '%h\t%l\0' 2>/dev/null || true)
+}
+# environ_of PID: PID's environment, one variable a line, read as the NUL-ended records it is; fails
+# when it cannot be read, or when a record holds a newline, which one a line could not keep whole.
+environ_of() {
+    local record
+    local -a records=()
+    { mapfile -d '' -t records <"$proc/$1/environ"; } 2>/dev/null || return 1
+    for record in "${records[@]}"; do
+        [[ "$record" != *$'\n'* ]] || return 1
+    done
+    ((${#records[@]} == 0)) || printf '%s\n' "${records[@]}"
+}
+# link_of LINK: LINK's target; fails when it cannot be read or holds a newline, which $(...) would
+# cut from its end.
+link_of() {
+    local target
+    target="$(readlink -- "$1" 2>/dev/null && echo x)" || return 1
+    target="${target%x}"
+    target="${target%$'\n'}"
+    [[ "$target" != *$'\n'* ]] || return 1
+    printf '%s\n' "$target"
 }
 # go_command PID COMM: true when the process is a go command, by its name (COMM) or its executable's
 # (exe_of, from the last read_exes): exec through a link names the process for the link, and exe
@@ -181,12 +202,14 @@ go_command() {
     [[ -n "$1" ]] && go_name "${exe_of[$1]:-}" && return 0
     [[ ${#2} -ge 15 && "$2" =~ ^go[0-9] ]]
 }
-mapfile -t found < <(
+# The search prints NUL-ended records, so a path with a newline stays whole; such a path, or one with
+# a tab, which the tables below keep a line or a field each, is no cache this capper touches.
+mapfile -d '' -t found < <(
     for root in "${roots[@]}"; do
         [[ -d "$root" ]] || continue
         find "$root" -xdev -mindepth 1 "${depth_args[@]}" \
             \( -type d \( -name '[0-9a-f][0-9a-f]' -o -name .git -o -name node_modules \) -prune \) \
-            -o \( -type f -name trim.txt -printf '%h\n' \) \
+            -o \( -type f -name trim.txt -printf '%h\0' \) \
             2>>"$find_errs" || true
     done
 )
@@ -196,17 +219,19 @@ mapfile -t found < <(
 named=()
 read_exes
 while read -r pid comm; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
     go_command "$pid" "$comm" || continue
-    value="$(tr '\0' '\n' 2>/dev/null <"$proc/$pid/environ" | grep -m 1 '^GOCACHE=')" || continue
+    envs="$(environ_of "$pid")" || continue
+    value="$(grep -m 1 '^GOCACHE=' <<<"$envs")" || continue
     value="${value#GOCACHE=}"
     if [[ "$value" == /* ]]; then named+=("${value%/}"); fi
 done < <(ps -e -o pid=,comm= 2>/dev/null || true)
-mapfile -t candidates < <(printf '%s\n' "${found[@]}" "${named[@]}" | LC_ALL=C sort -u)
+mapfile -d '' -t candidates < <(printf '%s\0' "${found[@]}" "${named[@]}" | LC_ALL=C sort -zu)
 declare -A walked=()
 for dir in "${found[@]}"; do walked["$dir"]=1; done
 caches=()
 for dir in "${candidates[@]}"; do
-    [[ -n "$dir" && -f "$dir/trim.txt" ]] || continue
+    [[ "$dir" == /* && "$dir" != *[$'\n\t']* && -f "$dir/trim.txt" ]] || continue
     first=""
     { IFS= read -r first <"$dir/README"; } 2>/dev/null || true
     [[ "$first" == "$go_readme" ]] || continue
@@ -415,13 +440,17 @@ plain_path() {
 # or a removal during or after the read is seen. A FILE that is not there is an error, unless
 # MAY_BE_MISSING is given: then it prints nothing, but only when the nearest directory above it that
 # is there is one this user may search and has not changed since START, since making or removing it
-# would have changed that directory.
+# would have changed that directory. cmd/go takes each line up to a newline, the key up to the first
+# "=", and the rest as the value with nothing trimmed (cfg.go, readEnvFile); a file with a NUL,
+# which $(...) would drop, or a carriage return, which would end up in a value, is an error too.
 read_config() {
     local before after content dir
     plain_path "$1" || return 1
     if [[ -e "$1" ]]; then
         [[ -f "$1" && -r "$1" ]] || return 1
         before="$(stat -c '%d:%i %Y' -- "$1" 2>/dev/null)" || return 1
+        # shellcheck disable=SC2094  # both read the file; neither writes it
+        LC_ALL=C tr -d '\000\r' <"$1" 2>/dev/null | cmp -s - "$1" || return 1
         content="$(cat -- "$1")" || return 1
         after="$(stat -c '%d:%i %Y' -- "$1" 2>/dev/null)" || return 1
         [[ "$before" == "$after" ]] && ! changed_since "$1" "$2" || return 1
@@ -471,18 +500,18 @@ read_toolchains() {
 #   - that directory is an absolute path with no symlink in it.
 gocache_of() {
     local pid="$1" start="$2" envs value file base content="" lines goroot exe root toolenv
-    envs="$(tr '\0' '\n' 2>/dev/null <"$proc/$pid/environ")" || return 0
+    envs="$(environ_of "$pid")" || return 0
     [[ -n "$envs" ]] || return 0
     awk -F= '$1 ~ /^(GOCACHE|GOCACHEPROG|GOENV|GOROOT|XDG_CONFIG_HOME|HOME)$/ && seen[$1]++ { exit 1 }' <<<"$envs" || return 0
     ! grep -q '^GOCACHEPROG=' <<<"$envs" || return 0
-    exe="$(readlink "$proc/$pid/exe" 2>/dev/null)" || return 0
+    exe="$(link_of "$proc/$pid/exe")" || return 0
     exe="$(realpath -e -- "$exe" 2>/dev/null)" || return 0
     root="${exe%/bin/go}"
     [[ "$exe" == "$root/bin/go" && -n "${toolchain_root[$root]:-}" ]] || return 0
     goroot="$(env_value GOROOT <<<"$envs")"
     [[ -z "$goroot" || "$goroot" == "$root" ]] || return 0
     toolenv="$(read_config "$root/go.env" "$start")" || return 0
-    ! grep -q '^GOCACHEPROG=' <<<"$toolenv" || return 0
+    ! grep -q '^GOCACHEPROG=' <<<"$toolenv" && odd_keys_absent "$toolenv" || return 0
     value="$(env_value GOCACHE <<<"$envs")"
     file="$(env_value GOENV <<<"$envs")"
     if [[ "$file" != off ]]; then
@@ -495,7 +524,7 @@ gocache_of() {
         if [[ -n "$file" ]]; then
             plain_path "$file" || return 0
             content="$(read_config "$file" "$start" may-be-missing)" || return 0
-            ! grep -qE '^(GOCACHEPROG|GOROOT)=' <<<"$content" || return 0
+            ! grep -qE '^(GOCACHEPROG|GOROOT)=' <<<"$content" && odd_keys_absent "$content" || return 0
         fi
     fi
     if [[ -z "$value" ]]; then
@@ -503,8 +532,17 @@ gocache_of() {
         ((lines == 1)) || return 0
         value="$(grep '^GOCACHE=' <<<"$content" | cut -d= -f2-)" || return 0
     fi
-    plain_path "$value" || return 0
+    # A value with white space or a quote is spelled as cmd/go keeps it, but is no path to trust.
+    [[ "$value" != *[[:space:]\"\']* ]] && plain_path "$value" || return 0
     printf '%s\n' "$value"
+}
+# odd_keys_absent CONTENT: true unless a line of CONTENT names GOCACHE, GOCACHEPROG or GOROOT in a
+# way cmd/go reads differently from how it looks: with white space or `export` before the key or
+# white space before the "=". cmd/go ignores those lines, and so would this script, but whoever
+# wrote one meant something by it.
+odd_keys_absent() {
+    awk '/^[[:space:]]*(export[[:space:]]+)?(GOCACHE|GOCACHEPROG|GOROOT)[[:space:]]*=/ && !/^(GOCACHE|GOCACHEPROG|GOROOT)=/ { odd = 1 }
+        END { exit odd }' <<<"$1"
 }
 # env_value NAME: the value of the NAME= line on stdin.
 env_value() { grep -m 1 "^$1=" | cut -d= -f2- || true; }
@@ -537,7 +575,7 @@ caches_reached() {
         echo ALL
     elif ! awk -v id="$own_root_mount" '$1 == id { found = 1; exit } END { exit !found }' <<<"$table"; then
         if out="$(foreign_reach <<<"$table")"; then printf '%s\n' "$out"; else echo ALL; fi
-    elif [[ "$(readlink "$proc/$pid/root" 2>/dev/null)" != / ]] || ! readlink "$proc/$pid/cwd" >/dev/null 2>&1; then
+    elif [[ "$(link_of "$proc/$pid/root")" != / ]] || ! readlink "$proc/$pid/cwd" >/dev/null 2>&1; then
         echo ALL
     else
         cache_dir="$(gocache_of "$pid" "$2")"
@@ -588,8 +626,8 @@ read_holds() {
     fi
     read_exes
     while read -r age pid uid stat comm; do
-        if [[ ! "$age" =~ ^[0-9]+$ ]]; then
-            echo "gocache-cap: cannot read the age in ps's line '$age $pid $uid $stat $comm'; deleting nothing" >&2
+        if [[ ! "$age" =~ ^[0-9]+$ || ! "$pid" =~ ^[0-9]+$ || ! "$uid" =~ ^[0-9]+$ ]]; then
+            echo "gocache-cap: cannot read the age, pid or uid in ps's line '$age $pid $uid $stat $comm'; deleting nothing" >&2
             return 1
         fi
         go_command "$pid" "$comm" || continue
@@ -672,10 +710,13 @@ delete_older() {
 low_caches=() low_fs="" every_fs="" unmeasured=0
 read_low_space() {
     local out used avail mount file total tenths said cache
-    local -A seen=() measured=()
+    local -A seen=() measured=() known=()
+    for cache in "${caches[@]}"; do known["$cache"]=1; done
     out="$(df -B1 --output=used,avail,target,file -- "${caches[@]}" 2>/dev/null)" || true
+    # A mount point with a space shifts the fields, and the last one is then no cache: such a line is
+    # left out, which keeps that cache at GOCACHE_CAP_AGE_MIN.
     while read -r used avail mount file; do
-        [[ "$used" =~ ^[0-9]+$ && "$avail" =~ ^-?[0-9]+$ && -n "$file" ]] || continue
+        [[ "$used" =~ ^[0-9]+$ && "$avail" =~ ^-?[0-9]+$ && -n "${known[$file]:-}" ]] || continue
         # GNU df prints available space signed: below zero once the blocks reserved for root are in
         # use, when nothing is left for anyone else. That is 100% used, over every mark but 100.
         ((avail >= 0)) || avail=0
