@@ -16,6 +16,8 @@
 #
 # A reservation expires after RESERVE_TTL_S (default 2 h), so a lane that dies
 # does not hold space for ever. `reserve` prints why it refused, with numbers.
+# With no --mount the mount is DISK_GATE_MOUNT, else /mnt/nvme; the ledgers are in
+# DISK_GATE_STATE. A machine whose disk is elsewhere sets both (Sami's pods: /work).
 #
 # What a reservation costs. `df` already shows the bytes a lane has written, so
 # the gate counts only the part of a reservation not yet written: <gib> minus
@@ -53,7 +55,7 @@
 # renewal keeps measuring the process it first recorded while that one lives.
 set -uo pipefail
 
-MOUNT=/mnt/nvme
+MOUNT="${DISK_GATE_MOUNT:-/mnt/nvme}"
 MOUNT_GIVEN=0
 WRITTEN=
 STATE_DIR="${DISK_GATE_STATE:-/mnt/nvme/sami/scratch/disk-gate}"
