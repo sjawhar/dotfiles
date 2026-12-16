@@ -6,7 +6,7 @@ with no GOCACHE (omp's Python eval kernel drops GOCACHE from the environment it 
 and lane caches named with GOCACHE=<a directory of the lane's own> under /mnt/scratch/<user>, at any
 depth. gocache-cap capped one directory, the box's GOCACHE, so none of them was capped.
 
-Technique: the ps and go stubs and the scratch /proc of test_gocache_cap_guard; the roots are a
+Technique: the ps, go and df stubs and the scratch /proc of test_gocache_cap_guard; the roots are a
 scratch tree's, set through GOCACHE_CAP_ROOTS, with caches made where the lanes and Go put them.
 """
 

@@ -17,7 +17,7 @@ recorded, and that something speaks when the cleaning stops working.
 | `tmp-stale-reap` | 86400 s (daily) | walks the root-resident `/tmp`, with its own `TMP_REAP_RUN_SECONDS=1680` budget; never an entry a process holds (open file, cwd, exe, root, mapped file, command-line argument, `TMPDIR`), read by `devbox/proc-holds.sh` |
 | `session-scratch-reap` | 0 s (every pass) | only scratch directories whose session is gone, with its own `SESSION_SCRATCH_RUN_SECONDS=1500` deadline; never one a process of this user holds, nor one holding another user's entry. Every pass because daily it met a whole day of dead sessions at once and ran into the 30-minute limit (2026-11-18 to 11-20), where a pass with little to remove takes 3-15 s |
 | `session-tmp-reap` | 86400 s (daily) | costly TMPDIR census (409-828 s measured); still report only |
-| `gocache-cap` | 0 s (every pass) | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, never one the oldest running `go` command of any user may hold |
+| `gocache-cap` | 0 s (every pass) | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, and, past 50 GB in a cache on a filesystem more than 90% used, unused for as little as 70 min (see "`gocache-cap` on a nearly full disk" below); never one the oldest running `go` command of any user may hold |
 | `nvme-cache-cap` | 0 s (every pass) | cheap usage checks; uv, cargo, Go module, Hugging Face, Playwright, mise, Puppeteer, pip and bun caches under their own caps; over a cap, a cache goes by a rename to a sibling, and only when no process holds it (`devbox/proc-holds.sh`) and none of its tool's reading commands runs |
 | `docker-cap` | 3600 s (hourly), killed at 2 h | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal |
 
@@ -114,3 +114,27 @@ runs every pass: it walks only the directories whose session is gone.
 
 The service remains a single sequential run with its existing 4-hour timeout. systemd does
 not start another copy while it is active, so a slow daily pass can delay the next cap check.
+
+## `gocache-cap` on a nearly full disk
+
+Past its 50 GB cap, `gocache-cap` deletes entries unused for 2 h. If the caches are still over
+the cap after that, it asks `df` how full each cache's filesystem is. In each cache on a
+filesystem more than 90% used (`GOCACHE_LOW_USED_PCT`; Datadog's disk alert fires at 90% used),
+it then deletes every entry that no running `go` command may hold, whatever its age. With no
+`go` command running, that is every entry unused for 70 minutes. A running `go` command moves
+that line back by as long as it has run. The line is never closer than 70 minutes: Go refreshes
+an entry's mtime only when it is over an hour old, so a build can be using an entry whose mtime
+is up to an hour old. The run logs each filesystem's use and which floor applied: 2 h, or the
+line in minutes. A cache whose filesystem `df` does not report keeps the 2 h floor.
+
+Why: on 2026-12-16, `/mnt/scratch` on sami-devbox, a disk of about 20 TB, fell from 990 to
+416 GiB free overnight, about 98% used. The shared Go build cache `/mnt/scratch/sami/gocache`
+held 392 GiB at 04:14Z, and every entry in it had been used within 6 hours: 180 GiB 1-6 h
+earlier and 149 GiB within the hour. `gocache-cap` deleted 25.5 GB at 03:23Z and 17.7 GB at
+03:37Z and still could not reach its cap, because that night's builds kept about 330 GiB used
+within 2 hours. At 03:18:54Z that day Sami wrote in #fleet-alerts: "Can we please stop deferring
+cleanup on the devbox? It's kind of a joke. We are obviously not actively using all of that disk
+space, but nobody is willing to cleanup files that nobody else is claiming". Go rebuilds any
+entry it cannot find in its cache, so a deleted entry costs only the time to rebuild it. The
+line the running builds draw still keeps a build from losing an entry it has already looked up,
+which is how `go clean -cache` broke builds on 2026-11-15 and 11-16 (dispatch://INFRA-3905).

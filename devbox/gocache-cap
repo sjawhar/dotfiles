@@ -51,6 +51,17 @@
 # line. A reader that is not a `go` command (a linter reading export data after `go list` exits)
 # keeps an entry for at least the age less an hour after it looked the entry up.
 #
+# On a nearly full disk the second age gives way. If the caches are still over GOCACHE_CAP_BYTES
+# after both passes, it asks df how full each cache's filesystem is. In every cache on a filesystem
+# more than GOCACHE_LOW_USED_PCT used (default 90, where Datadog's disk alert fires; 100 turns this
+# off) it then deletes every entry behind the line, whatever its age: each entry unused for 70 min
+# when no go command runs, and only older ones while one does. It uses no age shorter than the line,
+# because none would be safe: an entry a build uses now can carry an mtime up to an hour old. A cache
+# whose filesystem df does not report keeps GOCACHE_CAP_AGE_MIN. Why (devbox/box-cleanup.md has the
+# numbers): on 2026-12-16 the builds on sami-devbox kept about 330 GiB of the shared cache used
+# within 2 hours while /mnt/scratch fell to 416 GiB free, and Go rebuilds any entry it cannot find,
+# so a deleted entry costs only the time to rebuild it.
+#
 # It never runs `go clean -cache`. That removes every entry, the ones running builds have looked
 # up and not yet opened included, and its four runs here from 2026-11-15 08:17Z to 2026-11-16
 # 04:18Z broke concurrent builds with `link: cannot open file …/gocache/…-d` (dispatch://INFRA-3905).
@@ -63,9 +74,10 @@
 #
 # GOCACHE_CAP_ROOTS (space-separated directories to search instead of the three above),
 # GOCACHE_CAP_DEPTH (default 4; 0 for no limit), GOCACHE_TRIM_BYTES (default 25 GB),
-# GOCACHE_TRIM_AGE_MIN (default 180), GOCACHE_CAP_BYTES (default 50 GB) and GOCACHE_CAP_AGE_MIN
-# (default 120) can be set to override the defaults, so that a test can run the unit against a
-# scratch tree. No setting moves the line the running builds draw.
+# GOCACHE_TRIM_AGE_MIN (default 180), GOCACHE_CAP_BYTES (default 50 GB), GOCACHE_CAP_AGE_MIN
+# (default 120) and GOCACHE_LOW_USED_PCT (default 90) can be set to override the defaults, so that
+# a test can run the unit against a scratch tree. No setting moves the line the running builds
+# draw.
 set -euo pipefail
 
 user="$(id -un)"
@@ -85,6 +97,12 @@ trim_at="${GOCACHE_TRIM_BYTES:-25000000000}"
 trim_age="${GOCACHE_TRIM_AGE_MIN:-180}"
 cap="${GOCACHE_CAP_BYTES:-50000000000}"
 cap_age="${GOCACHE_CAP_AGE_MIN:-120}"
+low_mark="${GOCACHE_LOW_USED_PCT:-90}"
+if [[ ! "$low_mark" =~ ^[0-9]+$ ]] || ((10#$low_mark > 100)); then
+    echo "gocache-cap: GOCACHE_LOW_USED_PCT must be a whole number from 0 to 100, not '$low_mark'" >&2
+    exit 2
+fi
+low_mark=$((10#$low_mark))
 # Go refreshes an entry's mtime only when it is older than this (cmd/go/internal/cache).
 go_refresh_seconds=3600
 # Slack for ps's whole-second ages and for the time between reading the clock and listing processes.
@@ -237,15 +255,16 @@ else
     held="the oldest running go command (pid $go_pid, ${go_age}s old) kept everything newer than $(date -u -d "@$guard" +%FT%TZ)"
 fi
 
-# delete_older AGE_MIN: delete, in every cache, the entries older than AGE_MIN minutes and older
-# than the guard; print the bytes deleted. Entries live in the 00-ff directories; a build that runs
-# now may delete or replace one, so a file gone by the time find reaches it is not an error, and
-# neither is a cache a lane removed meanwhile. -printf follows -delete, so a file counts only once
-# it is gone.
+# delete_older AGE_MIN CACHE...: delete, in each CACHE, the entries older than AGE_MIN minutes and
+# older than the guard; print the bytes deleted. Entries live in the 00-ff directories; a build that
+# runs now may delete or replace one, so a file gone by the time find reaches it is not an error,
+# and neither is a cache a lane removed meanwhile. -printf follows -delete, so a file counts only
+# once it is gone.
 delete_older() {
     local cutoff=$((now - $1 * 60)) cache bytes=0 n
+    shift
     ((cutoff < guard)) || cutoff="$guard"
-    for cache in "${caches[@]}"; do
+    for cache in "$@"; do
         while read -r n; do
             bytes=$((bytes + n))
         done < <(find "$cache" -mindepth 2 -maxdepth 2 -path "$cache/[0-9a-f][0-9a-f]/*" -type f \
@@ -254,7 +273,37 @@ delete_older() {
     echo "$bytes"
 }
 
-removed="$(delete_older "$trim_age")"
+# read_low_space: which caches sit on a filesystem more than low_mark percent used, by df's used and
+# available bytes (the share df prints as Use%). Fills low_caches, low_fs (those filesystems and how
+# full each is), every_fs (every filesystem df reported) and unmeasured (how many caches df reported
+# none for). df prints a line for each cache it can read and an error for one a lane removed
+# meanwhile, and its exit status says only whether every cache had a line, so it is not checked: a
+# cache without a line is left out, which keeps it at GOCACHE_CAP_AGE_MIN.
+low_caches=() low_fs="" every_fs="" unmeasured=0
+read_low_space() {
+    local out used avail mount file total tenths said cache
+    local -A seen=() measured=()
+    out="$(df -B1 --output=used,avail,target,file -- "${caches[@]}" 2>/dev/null)" || true
+    while read -r used avail mount file; do
+        [[ "$used" =~ ^[0-9]+$ && "$avail" =~ ^[0-9]+$ && -n "$file" ]] || continue
+        total=$((used + avail))
+        ((total > 0)) || continue
+        measured["$file"]=1
+        if [[ -z "${seen[$mount]:-}" ]]; then
+            seen["$mount"]=1
+            tenths=$((used * 1000 / total))
+            said="$mount $((tenths / 10)).$((tenths % 10))% used"
+            every_fs+="${every_fs:+, }$said"
+            if ((used * 100 > low_mark * total)); then low_fs+="${low_fs:+, }$said"; fi
+        fi
+        if ((used * 100 > low_mark * total)); then low_caches+=("$file"); fi
+    done <<<"$out"
+    for cache in "${caches[@]}"; do
+        [[ -n "${measured[$cache]:-}" ]] || unmeasured=$((unmeasured + 1))
+    done
+}
+
+removed="$(delete_older "$trim_age" "${caches[@]}")"
 trimmed="$(size_of "${tops[@]}")"
 if ((trimmed <= cap)); then
     echo "gocache-cap: $count under $searched held $size bytes, over the trim size of $trim_at; deleted $removed bytes of entries unused for $trim_age min ($held); now $trimmed bytes"
@@ -262,13 +311,37 @@ if ((trimmed <= cap)); then
     exit 0
 fi
 
-more="$(delete_older "$cap_age")"
+more="$(delete_older "$cap_age" "${caches[@]}")"
 removed=$((removed + more))
 final="$(size_of "${tops[@]}")"
+deleted="deleted entries unused for $cap_age min too" kept="$cap_age min"
+if ((final > cap)); then
+    read_low_space
+    if ((unmeasured > 0)); then
+        noun="caches, so past the cap they keep"
+        if ((unmeasured == 1)); then noun="cache, so past the cap it keeps"; fi
+        echo "gocache-cap: df reported no filesystem for $unmeasured Go build $noun the $cap_age-min floor"
+    fi
+    low_age=$(((now - guard) / 60))
+    if ((${#low_caches[@]} == 0)); then
+        if [[ -n "$every_fs" ]]; then
+            echo "gocache-cap: $every_fs, at or under the low-space mark of ${low_mark}% used: past the cap the floor stays at $cap_age min"
+        fi
+    elif ((low_age >= cap_age)); then
+        echo "gocache-cap: $low_fs, over the low-space mark of ${low_mark}% used, but a running go command may hold any entry used in the last $low_age min, so past the cap the floor stays at $cap_age min"
+    else
+        echo "gocache-cap: $low_fs, over the low-space mark of ${low_mark}% used: past the cap the caches there lose every entry unused for $low_age min, the most the running go commands allow, not only those unused for $cap_age min"
+        more="$(delete_older 0 "${low_caches[@]}")"
+        removed=$((removed + more))
+        final="$(size_of "${tops[@]}")"
+        deleted+=", and in the caches over the low-space mark every entry unused for $low_age min"
+        kept="$cap_age min ($low_age min in the caches over the low-space mark)"
+    fi
+fi
 if ((final <= cap)); then
-    echo "gocache-cap: $count under $searched held $size bytes, $trimmed after deleting entries unused for $trim_age min, over the cap of $cap; deleted entries unused for $cap_age min too, $removed bytes in all ($held); now $final bytes"
+    echo "gocache-cap: $count under $searched held $size bytes, $trimmed after deleting entries unused for $trim_age min, over the cap of $cap; $deleted, $removed bytes in all ($held); now $final bytes"
 else
-    echo "gocache-cap: $count under $searched held $size bytes, $trimmed after deleting entries unused for $trim_age min, over the cap of $cap; deleted entries unused for $cap_age min too, $removed bytes in all ($held); now $final bytes, still over the cap: every entry left was used in the last $cap_age min or may be held by a running go command, so nothing more is safe to delete"
+    echo "gocache-cap: $count under $searched held $size bytes, $trimmed after deleting entries unused for $trim_age min, over the cap of $cap; $deleted, $removed bytes in all ($held); now $final bytes, still over the cap: every entry left was used in the last $kept or may be held by a running go command, so nothing more is safe to delete"
 fi
 # What a caller may count as reclaimed, for box-cleanup: the bytes of the entries this run deleted,
 # not a before-and-after of the caches, which counts the builds writing into them meanwhile.

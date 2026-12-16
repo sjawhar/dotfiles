@@ -15,8 +15,9 @@ the line at 22:06:36Z the day before, and every pass deleted nothing while the c
 
 Technique: a `ps` stub first on PATH prints the columns asked for of a process table the test gives
 it, all of them for `-e` and one user's for `-u`, so a test chooses which builds run and as whom; a
-`go` stub records any call, so a test sees whether the cleaner ran Go. Entries are real files in a
-scratch cache, aged with utime.
+`go` stub records any call, so a test sees whether the cleaner ran Go; a `df` stub reports each cache's
+filesystem as half full unless a test says otherwise, so no test reads how full the real disk is.
+Entries are real files in a scratch cache, aged with utime.
 """
 
 import os
@@ -70,6 +71,33 @@ echo "$*" >>"$STUB_GO_CALLS"
 exit 1
 """
 
+# GNU df, for `df -B1 --output=used,avail,target,file -- PATH...`: a header, then a line per PATH
+# from the first row of STUB_DF_TABLE ("<directory> <used> <avail> <mount>" per line) whose
+# directory PATH is or is under, or a half-full "/" when no row matches. STUB_DF_RAW, when set, is
+# printed as it is instead. Exits STUB_DF_RC.
+DF_STUB = r"""#!/bin/bash
+rc="${STUB_DF_RC:-0}"
+if [[ -n "${STUB_DF_RAW+set}" ]]; then
+    printf '%s' "$STUB_DF_RAW"
+    exit "$rc"
+fi
+while (($#)) && [[ "$1" != -- ]]; do shift; done
+(($#)) && shift
+echo "       Used       Avail Mounted on File"
+for path in "$@"; do
+    row="1000 1000 /"
+    while read -r dir used avail mount; do
+        [[ -n "$dir" ]] || continue
+        if [[ "$path" == "$dir" || "$path" == "$dir"/* ]]; then
+            row="$used $avail $mount"
+            break
+        fi
+    done <<<"${STUB_DF_TABLE:-}"
+    echo "$row $path"
+done
+exit "$rc"
+"""
+
 MIN = 60
 HOUR = 3600
 UID = os.getuid()
@@ -89,14 +117,14 @@ def go(age: int, pid: int = 4242, uid: int = UID, stat: str = "Sl") -> str:
 
 
 class Harness(unittest.TestCase):
-    """A scratch tree with the ps and go stubs, and one Go build cache in it; runs gocache-cap there."""
+    """A scratch tree with the ps, go and df stubs, and one Go build cache in it; runs gocache-cap there."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         stubs = self.root / "bin"
         stubs.mkdir()
-        for name, text in (("ps", PS_STUB), ("go", GO_STUB)):
+        for name, text in (("ps", PS_STUB), ("go", GO_STUB), ("df", DF_STUB)):
             stub = stubs / name
             stub.write_text(text, encoding="utf-8")
             stub.chmod(0o755)
