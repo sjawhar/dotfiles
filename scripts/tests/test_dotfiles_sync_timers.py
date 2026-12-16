@@ -170,5 +170,120 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
+# The line of the tools step that runs installers/expected-timers.sh. A checkout whose step lacks it
+# stands for the commit before #474, which sami-devbox ran when `dotfiles-sync local` moved it onto #474
+# at 08:06Z on 2026-12-16 and armed nothing.
+TIMERS_LINE = 'tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?'
+
+
+@final
+@unittest.skipIf(IN_AGENTBOX, "inside an agentbox the installer refuses by design")
+class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
+    """`dotfiles-sync local`, run from ~/.dotfiles as on the box, runs the tools step of the commit it moved
+    onto, not of the script that made the move.
+
+    Technique: a bare origin whose main is this checkout's dotfiles-sync, installers and devbox/ (commit B),
+    one commit after the same files with a tools step that arms no timer (commit A); a plain git ~/.dotfiles
+    cloned from it, on A or on B, with box-cleanup linked and armed as devbox/install.sh left it. The
+    systemctl and mise stubs are the ones above.
+    """
+
+    root: Path = Path()
+    home: Path = Path()
+    checkout: Path = Path()
+    log: Path = Path()
+    state: Path = Path()
+    env: dict[str, str] = {}
+    old: str = ""
+    new: str = ""
+
+    @override
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.checkout = self.home / ".dotfiles"
+        self.log = self.root / "systemctl.log"
+        self.state = self.root / "units"
+        self.state.mkdir()
+        stubs = self.root / "bin"
+        stubs.mkdir()
+        write_stub(stubs, "systemctl", SYSTEMCTL_STUB)
+        write_stub(stubs, "systemd-detect-virt", "#!/bin/sh\necho none\n")
+        write_stub(stubs, "mise", "#!/bin/sh\nexit 0\n")
+        self.env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.home), "STUB_LOG": str(self.log),
+                    "STUB_STATE": str(self.state), "MISE_DATA_DIR": str(self.root / "mise"),
+                    "DOTFILES_TOOLS_TIMEOUT": "60",
+                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+                    "STUB_PRE_ARMED": "box-cleanup.timer unit-health-watch.timer launchpadlib-cache-clean.timer"}
+        origin = self.root / "origin.git"
+        _ = self.git("init", "-q", "--bare", str(origin), cwd=self.root)
+        work = self.root / "work"
+        work.mkdir()
+        _ = self.git("init", "-q", cwd=work)
+        (work / "scripts").mkdir()
+        (work / "installers").mkdir()
+        for name in ("expected-timers.sh", "lib.sh"):
+            _ = shutil.copy2(DOTFILES / "installers" / name, work / "installers" / name)
+        _ = shutil.copytree(DOTFILES / "devbox", work / "devbox", symlinks=True)
+        text = SYNC.read_text(encoding="utf-8")
+        self.assertEqual(text.count(TIMERS_LINE), 1)
+        script = work / "scripts" / "dotfiles-sync"
+        _ = script.write_text(text.replace(TIMERS_LINE, "printf 'tools: this step arms no timer\\n'"), encoding="utf-8")
+        script.chmod(0o755)
+        _ = self.git("add", "-A", cwd=work)
+        _ = self.git("commit", "-q", "-m", "A: a tools step that arms no timer", cwd=work)
+        self.old = self.git("rev-parse", "HEAD", cwd=work)
+        _ = script.write_text(text, encoding="utf-8")
+        _ = self.git("commit", "-q", "-am", "B: the tools step arms the declared timers", cwd=work)
+        self.new = self.git("rev-parse", "HEAD", cwd=work)
+        _ = self.git("push", "-q", str(origin), "HEAD:refs/heads/main", cwd=work)
+        _ = self.git("clone", "-q", str(origin), str(self.checkout), cwd=self.root)
+
+    def git(self, *args: str, cwd: Path) -> str:
+        return subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", *args], cwd=cwd,
+                              env=self.env, capture_output=True, text=True, check=True).stdout.strip()
+
+    def box_on(self, commit: str) -> None:
+        """~/.dotfiles on COMMIT, its main tracking origin's, with the units devbox/install.sh linked."""
+        _ = self.git("checkout", "-q", "-B", "main", commit, cwd=self.checkout)
+        _ = self.git("branch", "-q", "--set-upstream-to=origin/main", "main", cwd=self.checkout)
+        units = self.home / ".config" / "systemd" / "user"
+        units.mkdir(parents=True)
+        for unit in ("box-cleanup.service", "box-cleanup.timer"):
+            (units / unit).symlink_to(self.checkout / "devbox" / unit)
+
+    def sync_local(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(self.checkout / "scripts" / "dotfiles-sync"), "local"], cwd=self.home, env=self.env,
+                              capture_output=True, text=True, timeout=300, check=False)
+
+    def is_active(self, unit: str) -> str:
+        return subprocess.run([str(self.root / "bin" / "systemctl"), "--user", "is-active", unit], env=self.env,
+                              capture_output=True, text=True, check=False).stdout.strip()
+
+    def assert_both_timers_armed(self, r: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.checkout), self.new)
+        self.assertIn("tools: `expected-timers.sh` passed", r.stdout)
+        calls = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--user daemon-reload", calls)
+        self.assertIn("--user enable --now box-cleanup-caps.timer", calls)
+        for timer in ("box-cleanup.timer", "box-cleanup-caps.timer"):
+            self.assertEqual(self.is_active(timer), "active", timer)
+
+    def test_a_move_onto_a_step_that_arms_the_timers_arms_them_in_the_same_run(self) -> None:
+        self.box_on(self.old)
+        r = self.sync_local()
+        self.assertNotIn("this step arms no timer", r.stdout)
+        self.assert_both_timers_armed(r)
+
+    def test_a_run_that_moves_nothing_arms_them_too(self) -> None:
+        self.box_on(self.new)
+        self.assert_both_timers_armed(self.sync_local())
+
+
 if __name__ == "__main__":
     _ = unittest.main()
