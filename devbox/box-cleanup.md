@@ -209,12 +209,12 @@ that is not a number) counts as unreadable too. A cache whose path, or real path
 or a control character is left alone, and a cache is checked to be one again just before its
 entries go. Only files named as Go names its entries (`<2 hex>/<64 hex>-a` or `-d`) are deleted,
 never through a symlink and never on another filesystem. Per-cache lines also need each cache's
-entry storage to be its own: if an entry directory is a link or on another filesystem, a filesystem
-is mounted in a cache, two caches' entry directories are one directory, or an entry is not a regular
-file, every `go` command holds every cache. A `go` command in an agent box or another container uses
-the caches below the directories its mounts show it, and those in or under its overlay's layers,
-read from its `/proc/<pid>/mountinfo`. Anything else is not worked out, and
-that command holds every cache, as every command did before. A `go` command
+entry storage to be its own: if an entry directory is a link or on another filesystem, a
+filesystem is mounted at or in a cache, two caches' entry directories are one directory, or an
+entry is not a regular file, every `go` command holds every cache. A `go` command in an agent box
+or another container uses the caches below the directories its mounts show it, and those in or
+under its overlay's layers, read from its `/proc/<pid>/mountinfo`. Anything else is not worked
+out, and that command holds every cache, as every command did before. A `go` command
 that starts while the cleaner walks the caches needs nothing of this: what it writes is new, and an
 entry it uses that is over an hour old gets a new mtime first, so all of it is newer than any line.
 

@@ -685,9 +685,9 @@ read_holds() {
 # storage_shared: why two caches may share entry storage, or nothing. A per-cache line holds only if a
 # file a go command reads through one cache cannot be deleted through another, so each cache's entry
 # directories must be its own: real directories (not links) on its own filesystem, with no mount at
-# or under the cache, and no two caches' entry directories one directory. Entry files are never
-# links or anything but regular files either. (Two names linked to one entry file are harmless:
-# deleting one leaves the other.)
+# or under the cache (one at its root may be an overlay over another cache), and no two caches'
+# entry directories one directory. Entry files are never links or anything but regular files
+# either. (Two names linked to one entry file are harmless: deleting one leaves the other.)
 storage_shared() {
     local id errs
     [[ -r "$mountinfo" ]] || { echo "this process's mount table cannot be read"; return 0; }

@@ -573,6 +573,17 @@ exec {real} "$@"
                          **OVER_THE_CAP)
         self.assert_held_everywhere(r, archive, f"a filesystem is mounted at {self.lane_a}/cd, in the cache {self.lane_a}")
 
+    def test_an_overlay_at_a_cache_root_holds_every_cache(self) -> None:
+        # Lane A seen through an overlay over lane B: a build naming A reads B's files, which the pass
+        # over B deletes, and the entry directories in A are on the overlay's own device.
+        archive = self.archive(self.lane_b)
+        with (self.root / "mountinfo").open("a", encoding="utf-8") as table:
+            _ = table.write(f"30 21 0:300 / {self.lane_a} rw - overlay overlay "
+                            f"rw,lowerdir={self.lane_b},upperdir=/u,workdir=/w\n")
+        r = self.run_cap(SELF + self.host_go(4242, LONG, GOCACHE=str(self.lane_a)), STUB_DF_TABLE=self.df,
+                         **OVER_THE_CAP)
+        self.assert_held_everywhere(r, archive, f"a filesystem is mounted at {self.lane_a}, in the cache {self.lane_a}")
+
     @unittest.skipUnless(unshare_works(), "needs `unshare -rm` to bind a directory without root")
     def test_two_caches_whose_entry_directories_are_one_directory_hold_every_cache(self) -> None:
         # A bind mount of A/cd over B/cd, in a mount namespace of its own; this process's mount table
