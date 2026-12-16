@@ -199,7 +199,8 @@ every command did before.
 
 Still over the cap after that, it removes whole caches on those filesystems, the longest idle
 first, until the caches would be under the cap: each that no running `go` command can reach, that
-holds no other cache, that no process of the user holds a path in (`devbox/proc-holds.sh`, as
+holds no other cache, that the user owns in a directory the user owns (so the next build there can
+make it again), that no process of the user holds a path in (`devbox/proc-holds.sh`, as
 `nvme-cache-cap` checks), and that has had no new entry for 30 minutes (`GOCACHE_IDLE_MIN`). It
 lists the `go` commands again just before, renames each cache to a sibling, so a build that starts
 afterwards makes a new cache, and removes the sibling once nothing holds it. A worktree idle for

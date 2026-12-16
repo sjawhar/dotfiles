@@ -66,11 +66,12 @@
 # costs only the time to rebuild it.
 #
 # Still over the cap there, whole caches go (evict_idle): each on such a filesystem that no running
-# go command can reach, that holds no other cache, that no process of this user holds a path in
-# (devbox/proc-holds.sh) and that has had no new entry for GOCACHE_IDLE_MIN (default 30) minutes,
-# the longest idle first, until the caches would be under the cap. It goes by a rename, as
-# devbox/nvme-cache-cap removes a cache, so a go command that starts afterwards finds no cache and
-# makes a new one, rather than finding some entries gone; the go commands are listed again just
+# go command can reach, that holds no other cache, that this user owns in a directory this user owns,
+# that no process of this user holds a path in (devbox/proc-holds.sh) and that has had no new entry
+# for GOCACHE_IDLE_MIN (default 30) minutes, the longest idle first, until the caches would be under
+# the cap. It goes by a rename, as devbox/nvme-cache-cap removes a cache, so a go command that starts
+# afterwards finds no cache and makes a new one (cmd/go's MkdirAll, which needs the directory above
+# to be writable), rather than finding some entries gone; the go commands are listed again just
 # before the renames. Entries one by one could not go this way: find deletes them over seconds to
 # minutes, inside which a build that starts would look up entries a moment before they go. At 12:00Z
 # on 2026-12-16 the 730 caches held 510 GB, one or more per worktree, against the 50 GB cap, and
@@ -382,25 +383,27 @@ fi
 # The filesystems a foreign namespace may mount that hold none of this namespace's files.
 virtual_fs="proc sysfs tmpfs devtmpfs devpts mqueue cgroup cgroup2 securityfs debugfs tracefs configfs fusectl binfmt_misc hugetlbfs pstore bpf autofs nsfs efivarfs ramfs rpc_pipefs overlay fuse.sysboxfs fuse.lxcfs"
 
-# foreign_reach MOUNTINFO_TEXT: the caches a process in another mount namespace can reach, one a
-# line, or ALL.
+# foreign_reach: the caches a process in another mount namespace can reach, one a line, or ALL; its
+# mount table on stdin, never in an argument or the environment, where a table of a few thousand
+# mounts is longer than one string may be. It exits nonzero when it could not read a table, which
+# the caller takes as ALL.
 foreign_reach() {
-    MI="$1" TABLE="$cache_table" awk -v owndevs="$own_devs" -v virtual="$virtual_fs" "$unescape_awk"'
+    TABLE="$cache_table" awk -v owndevs="$own_devs" -v virtual="$virtual_fs" "$unescape_awk"'
         BEGIN {
             n = split(owndevs, a, " "); for (i = 1; i <= n; i++) own[a[i]] = 1
             n = split(virtual, a, " "); for (i = 1; i <= n; i++) virt[a[i]] = 1
-            n = split(ENVIRON["MI"], lines, "\n")
-            for (i = 1; i <= n; i++) {
-                if (lines[i] == "") continue
-                m = split(lines[i], f, " ")
-                sep = 0
-                for (j = 7; j <= m; j++) if (f[j] == "-") { sep = j; break }
-                if (!sep || sep == m) { all = 1; break }
-                if (f[3] in own) { roots[f[3]]++; root[f[3], roots[f[3]]] = unesc(f[4]) }
-                else if (!(f[sep + 1] in virt)) { all = 1; break }
-            }
+        }
+        all || $0 == "" { next }
+        {
+            sep = 0
+            for (j = 7; j <= NF; j++) if ($j == "-") { sep = j; break }
+            if (!sep || sep == NF) { all = 1; next }
+            if ($3 in own) { roots[$3]++; root[$3, roots[$3]] = unesc($4) }
+            else if (!($(sep + 1) in virt)) all = 1
+        }
+        END {
             if (all) { print "ALL"; exit }
-            while ((getline line < ENVIRON["TABLE"]) > 0) {
+            while ((rc = (getline line < ENVIRON["TABLE"])) > 0) {
                 split(line, c, "\t")
                 if (c[1] == "?") { print c[3]; continue }
                 for (j = 1; j <= roots[c[1]]; j++) {
@@ -408,22 +411,38 @@ foreign_reach() {
                     if (r == "/" || c[2] == r || index(c[2], r "/") == 1 || index(r, c[2] "/") == 1) { print c[3]; break }
                 }
             }
+            if (rc < 0) exit 1
         }'
 }
 
-# gocache_of PID: where go command PID keeps its build cache, as cmd/go resolves it (cmd/go/internal/
-# cache/default.go, DefaultDir; cmd/go/internal/cfg/cfg.go, Getenv and EnvFile): GOCACHE from its
-# environment when not empty; else the last GOCACHE line of its go env file (GOENV, else
-# $XDG_CONFIG_HOME/go/env, else $HOME/.config/go/env; GOENV=off has none); else the first of its
-# toolchain's $GOROOT/go.env; else $XDG_CACHE_HOME/go-build, else $HOME/.cache/go-build. Prints the
-# directory, or "off"; prints nothing when that cannot be told: its environment unreadable, an env
-# file there that this user cannot read or cannot tell is missing, or a directory that is not
-# absolute.
+# changed_since FILE START: true when FILE, or the directory that holds it or would hold it, changed at
+# or after START (epoch seconds). A go command reads its env files once, as it starts, so what one
+# that started at START read from a file changed since then cannot be told now.
+changed_since() {
+    local dir t
+    dir="$(dirname -- "$1")"
+    while [[ ! -e "$dir" ]]; do dir="$(dirname -- "$dir")"; done
+    for t in $(stat -c %Y -- "$1" "$dir" 2>/dev/null); do
+        ((t < $2)) || return 0
+    done
+    return 1
+}
+
+# gocache_of PID START: where go command PID, started at START, keeps its build cache, as cmd/go
+# resolves it (cmd/go/internal/cache/default.go, DefaultDir; cmd/go/internal/cfg/cfg.go, Getenv,
+# EnvFile and initEnvCache): GOCACHE from its environment when not empty; else the last GOCACHE line
+# of its go env file (GOENV, else $XDG_CONFIG_HOME/go/env, else $HOME/.config/go/env; GOENV=off has
+# none); else, when that file has no GOCACHE line at all, the first of its toolchain's go.env (in
+# GOROOT from its environment or that file, else the directory above its executable's); else
+# $XDG_CACHE_HOME/go-build, else $HOME/.cache/go-build. Prints the directory, or "off"; prints
+# nothing when that cannot be told: its environment unreadable, an env file this user cannot read or
+# cannot tell is missing, one that changed since START, or a directory that is not absolute.
 gocache_of() {
-    local pid="$1" envs value="" file dir exe goroot base
+    local pid="$1" start="$2" envs value="" file dir exe goroot base in_file=no
     envs="$(tr '\0' '\n' 2>/dev/null <"$proc/$pid/environ")" || return 0
     [[ -n "$envs" ]] || return 0
     value="$(env_value GOCACHE <<<"$envs")"
+    goroot="$(env_value GOROOT <<<"$envs")"
     if [[ -z "$value" ]]; then
         file="$(env_value GOENV <<<"$envs")"
         if [[ -z "$file" ]]; then
@@ -434,8 +453,13 @@ gocache_of() {
         if [[ -n "$file" && "$file" != off && "$file" != /* ]]; then
             return 0
         elif [[ -n "$file" && "$file" != off ]]; then
+            ! changed_since "$file" "$start" || return 0
             if [[ -r "$file" ]]; then
-                value="$(grep '^GOCACHE=' "$file" 2>/dev/null | tail -1 | cut -d= -f2-)" || value=""
+                if grep -q '^GOCACHE=' "$file" 2>/dev/null; then
+                    in_file=yes
+                    value="$(grep '^GOCACHE=' "$file" | tail -1 | cut -d= -f2-)" || value=""
+                fi
+                [[ -n "$goroot" ]] || goroot="$(grep '^GOROOT=' "$file" 2>/dev/null | tail -1 | cut -d= -f2-)" || goroot=""
             else
                 # Missing, which go reads as empty, only when the nearest directory above it that
                 # this user can see is one this user may search; else it may be there, unread.
@@ -446,13 +470,13 @@ gocache_of() {
             fi
         fi
     fi
-    if [[ -z "$value" ]]; then
-        goroot="$(env_value GOROOT <<<"$envs")"
+    if [[ -z "$value" && "$in_file" == no ]]; then
         if [[ -z "$goroot" ]] && exe="$(readlink "$proc/$pid/exe" 2>/dev/null)"; then
             exe="${exe% (deleted)}"
             goroot="$(dirname -- "$(dirname -- "$exe")")"
         fi
-        if [[ -n "$goroot" && -r "$goroot/go.env" ]]; then
+        if [[ -n "$goroot" && -e "$goroot/go.env" ]]; then
+            [[ -r "$goroot/go.env" ]] && ! changed_since "$goroot/go.env" "$start" || return 0
             value="$(grep -m 1 '^GOCACHE=' "$goroot/go.env" 2>/dev/null | cut -d= -f2-)" || value=""
         fi
     fi
@@ -468,11 +492,14 @@ gocache_of() {
 env_value() { grep -m 1 "^$1=" | cut -d= -f2- || true; }
 
 # caches_at_or_above DIR: the caches DIR is, or is inside, matched by device and inode, so a symlink
-# or a bind mount names the same cache.
+# or a bind mount names the same cache; ALL when DIR cannot be resolved.
 caches_at_or_above() {
     local p id
     local -a dirs=()
-    p="$(realpath -m -- "$1")"
+    if ! p="$(realpath -m -- "$1")" || [[ "$p" != /* ]]; then
+        echo ALL
+        return 0
+    fi
     while [[ -n "$p" ]]; do
         dirs+=("$p")
         p="${p%/*}"
@@ -483,18 +510,19 @@ caches_at_or_above() {
     done < <(stat -L -c '%d:%i' -- "${dirs[@]}" 2>/dev/null)
 }
 
-# caches_reached PID: the caches go command PID can reach, one a line, or ALL (the rules above).
+# caches_reached PID START: the caches go command PID, started at START, can reach, one a line, or
+# ALL (the rules above). Any read that fails says ALL, never "none".
 caches_reached() {
-    local pid="$1" table cache_dir
+    local pid="$1" table cache_dir out
     table="$(cat "$proc/$pid/mountinfo" 2>/dev/null)" || table=""
     if [[ -z "$own_root_mount" || -z "$table" ]]; then
         echo ALL
     elif ! awk -v id="$own_root_mount" '$1 == id { found = 1; exit } END { exit !found }' <<<"$table"; then
-        foreign_reach "$table"
+        if out="$(foreign_reach <<<"$table")"; then printf '%s\n' "$out"; else echo ALL; fi
     elif [[ "$(readlink "$proc/$pid/root" 2>/dev/null)" != / ]]; then
         echo ALL
     else
-        cache_dir="$(gocache_of "$pid")"
+        cache_dir="$(gocache_of "$pid" "$2")"
         if [[ -z "$cache_dir" ]]; then
             echo ALL
         elif [[ "$cache_dir" != off ]]; then
@@ -515,7 +543,7 @@ caches_reached() {
 declare -A hold_age=() hold_pid=() hold_uid=() reached=()
 all_age=0 all_pid=- all_uid=- any_all=no
 read_holds() {
-    local up out age pid uid stat comm reach cache
+    local up out age pid uid stat comm reach cache clock
     hold_age=() hold_pid=() hold_uid=() reached=() all_age=0 all_pid=- all_uid=- any_all=no
     up="$(cut -d. -f1 "$proc/uptime")" || return 1
     [[ "$up" =~ ^[0-9]+$ ]] || return 1
@@ -525,6 +553,7 @@ read_holds() {
         return 1
     fi
     read_exes
+    clock="$(date +%s)"
     while read -r age pid uid stat comm; do
         if [[ ! "$age" =~ ^[0-9]+$ ]]; then
             echo "gocache-cap: cannot read the age in ps's line '$age $pid $uid $stat $comm'; deleting nothing" >&2
@@ -535,7 +564,8 @@ read_holds() {
         [[ "$stat" == Z* && "$stat" != *l* ]] && continue
         # A process that started after ps read the clock gets a wrapped, huge age: it is new.
         ((age <= up)) || age=0
-        reach="$(caches_reached "$pid")"
+        # When it started, less 2 s for ps's whole-second ages.
+        reach="$(caches_reached "$pid" $((clock - age - 2)))"
         if [[ "$reach" == ALL ]]; then
             any_all=yes
             if ((age > all_age)); then all_age="$age" all_pid="$pid" all_uid="$uid"; fi
@@ -670,14 +700,17 @@ name_blocker() {
 }
 
 # evict_idle: past the cap after every pass, remove whole caches (header): of the caches over the
-# low-space mark, each that no running go command can reach, that holds no other cache and that has
-# had no new entry for idle_min minutes, the longest idle first, until the caches would be under the
-# cap. Just before the renames it lists the go commands again and reads every path a process of this
-# user holds (devbox/proc-holds.sh), and checks that no filesystem is mounted inside; then each cache
-# goes by a rename to a sibling, <cache>.removing.<time>.<pid>, so a go command that starts later
-# finds no cache and makes a new one, and the sibling is removed once nothing holds it. A sibling
-# still held stays, and a later run, which finds it as a cache no go command reaches, removes it. Any
-# read that does not finish removes nothing. Sets evicted and evicted_bytes.
+# low-space mark, each that no running go command can reach, that holds no other cache, that this
+# user owns in a directory this user owns (so the next go command there, cmd/go's MkdirAll, makes it
+# again) and that has had no new entry for idle_min minutes, the longest idle first, until the caches
+# would be under the cap. Just before the renames it lists the go commands again and reads every path
+# a process of this user holds (devbox/proc-holds.sh), and checks that no filesystem is mounted
+# inside; a cache any of that keeps is passed over for the next. Then each cache goes by a rename to
+# a sibling, <cache>.removing.<time>.<pid>, so a go command that starts later finds no cache and
+# makes a new one, and the sibling is removed once nothing holds it. A sibling still held, or one a
+# removal could not finish (its entry directories go first, so trim.txt and the README stay until
+# they are empty), stays; a later run finds it as a cache, and removes it without renaming it again.
+# Any read that does not finish removes nothing. Sets evicted and evicted_bytes.
 evicted=0 evicted_bytes=0
 declare -A hold_set=() held_by=()
 # shellcheck disable=SC2329  # proc_holds calls it by name
@@ -713,8 +746,8 @@ scan_holds() {
 evict_idle() {
     local excess=$((final - cap)) cut=$((now - idle_min * 60)) cache p newest bytes sum=0 sibling who
     local kept_n=0 failed=0
-    local -A is_cache=() has_inside=() plan_bytes=() from=()
-    local -a cands=() picked=() moved=() free=()
+    local -A is_cache=() has_inside=() plan_bytes=() from=() leftover=()
+    local -a cands=() idle=() moved=() free=()
     for cache in "${caches[@]}"; do is_cache["$cache"]=1; done
     for cache in "${caches[@]}"; do
         p="${cache%/*}"
@@ -724,7 +757,14 @@ evict_idle() {
         done
     done
     for cache in "${low_caches[@]}"; do
-        if [[ -z "${reached[$cache]:-}" && -z "${has_inside[$cache]:-}" && -d "$cache" ]]; then cands+=("$cache"); fi
+        if [[ -z "${reached[$cache]:-}" && -z "${has_inside[$cache]:-}" && -d "$cache" && -O "$cache" && -O "${cache%/*}" ]]; then
+            cands+=("$cache")
+            # A sibling an earlier run renamed and could not remove goes first, whatever its age.
+            if [[ "$cache" =~ \.removing\.[0-9]+\.[0-9]+$ ]]; then
+                leftover["$cache"]=1 plan_bytes["$cache"]=0
+                idle+=("$cache")
+            fi
+        fi
     done
     if [[ "$any_all" == yes ]]; then
         who="pid $all_pid"
@@ -734,17 +774,16 @@ evict_idle() {
     fi
     # The newest entry and the bytes of each candidate, in one walk; the longest idle first.
     while IFS=$'\t' read -r newest bytes cache; do
-        ((sum < excess)) || break
-        ((newest < cut)) || continue
-        picked+=("$cache")
         plan_bytes["$cache"]="$bytes"
-        sum=$((sum + bytes))
+        [[ -z "${leftover[$cache]:-}" ]] || continue
+        ((newest < cut)) || continue
+        idle+=("$cache")
     done < <(((${#cands[@]})) && find "${cands[@]}" -mindepth 2 -maxdepth 2 -type f -printf '%H\t%P\t%T@\t%s\n' 2>/dev/null |
         awk -F'\t' '$2 ~ /^[0-9a-f][0-9a-f]\// {
                 t = int($3); if (!($1 in last) || t > last[$1]) last[$1] = t; b[$1] += $4
             }
             END { for (c in last) printf "%d\t%.0f\t%s\n", last[c], b[c], c }' | sort -n)
-    if ((${#picked[@]} == 0)); then
+    if ((${#idle[@]} == 0)); then
         echo "gocache-cap: no cache over the low-space mark that no running go command can reach has gone $idle_min min without a new entry, so no whole cache goes"
         return 0
     fi
@@ -752,22 +791,28 @@ evict_idle() {
         echo "gocache-cap: the go commands could not be told again just before removing whole caches, or one whose caches cannot be told has started; no whole cache goes"
         return 0
     fi
-    if ! scan_holds "${picked[@]}"; then
+    if ! scan_holds "${idle[@]}"; then
         echo "gocache-cap: the scan of $proc did not finish ($stream_end), so no idle cache is known to be free; no whole cache goes"
         return 0
     fi
-    for cache in "${picked[@]}"; do
+    for cache in "${idle[@]}"; do
+        [[ -n "${leftover[$cache]:-}" ]] || ((sum < excess)) || break
         if [[ -n "${reached[$cache]:-}" || -n "${held_by[$cache]:-}" ]] || mount_below "$cache" >/dev/null || (($? == 2)); then
             kept_n=$((kept_n + 1))
             continue
         fi
-        sibling="$cache.removing.$EPOCHSECONDS.$$"
-        if mv -T -- "$cache" "$sibling" 2>/dev/null; then
-            moved+=("$sibling")
-            from["$sibling"]="$cache"
-        elif [[ -e "$cache" ]]; then
-            failed=$((failed + 1))
+        if [[ "$cache" =~ \.removing\.[0-9]+\.[0-9]+$ ]]; then
+            sibling="$cache"
+        else
+            sibling="$cache.removing.$EPOCHSECONDS.$$"
+            if ! mv -T -- "$cache" "$sibling" 2>/dev/null; then
+                if [[ -e "$cache" ]]; then failed=$((failed + 1)); fi
+                continue
+            fi
         fi
+        moved+=("$sibling")
+        from["$sibling"]="$cache"
+        sum=$((sum + ${plan_bytes[$cache]}))
     done
     if ((${#moved[@]})) && scan_holds "${moved[@]}"; then
         for sibling in "${moved[@]}"; do
@@ -776,14 +821,15 @@ evict_idle() {
     elif ((${#moved[@]})); then
         echo "gocache-cap: the scan of $proc did not finish ($stream_end) after the renames; ${#moved[@]} renamed caches stay for a later run"
     fi
-    # What went is what the walk above measured in the cache: its entries' bytes, as delete_older counts.
-    # The entry directories go first and trim.txt and the README last, so a removal cut short leaves
-    # a sibling the next run still finds as a cache, and removes.
+    # What went is what the walk above measured in the cache: its entries' bytes, as delete_older
+    # counts. trim.txt and the README go only once every entry directory has.
     for sibling in "${free[@]}"; do
         rm -rf --one-file-system -- "$sibling"/[0-9a-f][0-9a-f] 2>/dev/null || true
-        rm -rf --one-file-system -- "$sibling" 2>/dev/null || true
+        if ! compgen -G "$sibling/[0-9a-f][0-9a-f]" >/dev/null; then
+            rm -rf --one-file-system -- "$sibling" 2>/dev/null || true
+        fi
         if [[ -e "$sibling" ]]; then
-            echo "gocache-cap: could not remove all of $sibling" >&2
+            echo "gocache-cap: could not remove all of $sibling; a later run tries again" >&2
             failed=$((failed + 1))
             continue
         fi

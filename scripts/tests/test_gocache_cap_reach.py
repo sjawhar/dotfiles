@@ -19,6 +19,8 @@ own in the scratch /proc.
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 from scripts.tests.test_gocache_cap_guard import BOX_UID, HOUR, MIN, SELF, Harness, go
@@ -47,7 +49,7 @@ class GocacheCapReach(Harness):
     def process(self, pid: int, mounts: str, root: str = "/", environ: dict[str, str] | None = None) -> None:
         """Give stubbed process PID a mount table, a root and, if ENVIRON is given, an environment."""
         directory = self.proc / str(pid)
-        directory.mkdir()
+        directory.mkdir(exist_ok=True)
         (directory / "mountinfo").write_text(mounts, encoding="utf-8")
         (directory / "root").symlink_to(root)
         if environ is not None:
@@ -98,6 +100,28 @@ class GocacheCapReach(Harness):
                       "reach and that had no new entry for 30 min, the longest idle first, 1000 bytes", r.stdout)
         self.assertIn("gocache-cap: reclaimed-bytes: 1011\n", r.stdout)
 
+    @staticmethod
+    def settle(*paths: Path) -> None:
+        """Date PATHS 3 hours back, before the 2-hour-old go command started: it reads its env files as it
+        starts, so one changed since then cannot say what it read."""
+        then = time.time() - 3 * HOUR
+        for path in paths:
+            os.utime(path, (then, then))
+
+    def env_file(self, path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(text, encoding="utf-8")
+        self.settle(path, path.parent)
+        return path
+
+    def toolchain(self, go_env: str) -> Path:
+        """A toolchain directory with bin/go and a go.env, dated before the go command started."""
+        sdk = self.root / "sdk"
+        (sdk / "bin").mkdir(parents=True)
+        (sdk / "bin" / "go").touch()
+        _ = self.env_file(sdk / "go.env", go_env)
+        return sdk
+
     def resolves_to(self, case: str) -> tuple[dict[str, str], Path]:
         """A go command's environment for one way cmd/go finds its cache, and the cache it finds."""
         if case == "GOCACHE":
@@ -106,20 +130,36 @@ class GocacheCapReach(Harness):
             link = self.root / "link-to-cache"
             link.symlink_to(self.lane_b)
             return {"GOCACHE": str(link)}, self.lane_b
-        if case in ("the go env file", "GOENV"):
-            path = self.home / ".config" / "go" / "env" if case == "the go env file" else self.root / "goenv"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f"GOPRIVATE=x\nGOCACHE=/stale\nGOCACHE={self.lane_b}\n", encoding="utf-8")
-            if case == "GOENV":
-                return {"GOENV": str(path), "HOME": "/nowhere"}, self.lane_b
+        if case == "the go env file":
+            _ = self.env_file(self.home / ".config" / "go" / "env", f"GOPRIVATE=x\nGOCACHE=/stale\nGOCACHE={self.lane_b}\n")
             return {"HOME": str(self.home)}, self.lane_b
+        if case == "GOENV":
+            path = self.env_file(self.root / "goenv" / "env", f"GOCACHE={self.lane_b}\n")
+            return {"GOENV": str(path), "HOME": "/nowhere"}, self.lane_b
+        if case == "the toolchain's go.env":
+            sdk = self.toolchain(f"GOCACHE={self.lane_b}\nGOCACHE=/second\n")
+            (self.proc / "4242").mkdir()
+            (self.proc / "4242" / "exe").symlink_to(sdk / "bin" / "go")
+            return {"GOENV": "off", "HOME": str(self.home)}, self.lane_b
+        if case == "GOROOT in the go env file":
+            sdk = self.toolchain(f"GOCACHE={self.lane_b}\n")
+            _ = self.env_file(self.home / ".config" / "go" / "env", f"GOROOT={sdk}\n")
+            return {"HOME": str(self.home)}, self.lane_b
+        if case == "an empty GOCACHE line in the go env file":
+            # cmd/go reads the user's env file first, and the toolchain's go.env sets nothing it set.
+            sdk = self.toolchain(f"GOCACHE={self.lane_a}\n")
+            _ = self.env_file(self.home / ".config" / "go" / "env", f"GOROOT={sdk}\nGOCACHE=\n")
+            return {"HOME": str(self.home)}, self.default
+        self.settle(self.home)  # no env file: the directory it would be in has not changed either
         if case == "XDG_CACHE_HOME":
             return ({"XDG_CACHE_HOME": str(self.lane_b.parent), "HOME": str(self.home)},
                     self.make_cache(self.lane_b.parent / "go-build"))
         return {"HOME": str(self.home)}, self.default
 
     def test_the_cache_a_running_go_command_resolves_to_is_kept(self) -> None:
-        for case in ("GOCACHE", "a symlink", "the go env file", "GOENV", "XDG_CACHE_HOME", "Go's default"):
+        for case in ("GOCACHE", "a symlink", "the go env file", "GOENV", "the toolchain's go.env",
+                     "GOROOT in the go env file", "an empty GOCACHE line in the go env file", "XDG_CACHE_HOME",
+                     "Go's default"):
             with self.subTest(case=case):
                 environ, kept = self.resolves_to(case)
                 held = self.entry("held-d", 100 * MIN, cache=kept)
@@ -145,6 +185,61 @@ class GocacheCapReach(Harness):
         self.assertFalse(lane.exists(), r.stdout)
         self.assertFalse(self.lane_b.exists(), r.stdout)
         self.assertTrue(self.box.exists(), r.stdout)
+
+    def test_a_go_env_file_changed_since_the_command_started_says_nothing_of_its_cache(self) -> None:
+        # The command read the file as it started, two hours ago; what it says now may not be what it read.
+        _ = (self.home / ".config" / "go").mkdir(parents=True)
+        _ = (self.home / ".config" / "go" / "env").write_text(f"GOCACHE={self.lane_b}\n", encoding="utf-8")
+        held = self.entry("held-d", 100 * MIN, cache=self.lane_a)
+        _ = self.entry("idle-d", 45 * MIN, cache=self.lane_a)
+        r = self.run_cap(SELF + self.host_go(4242, LONG, HOME=str(self.home)), STUB_DF_TABLE=self.df,
+                         **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(held.exists(), r.stdout)
+        self.assertTrue(self.lane_a.exists(), r.stdout)
+        self.assertIn("a running go command whose caches cannot be told (pid 4242)", r.stdout)
+
+    def test_a_mount_table_longer_than_one_environment_string_is_read_whole(self) -> None:
+        # Linux takes at most 128 KiB in one argument or environment string.
+        many = "".join(f"{1000 + i} 900 0:{2000 + i} / /m/{i:04d} rw,nosuid,nodev - tmpfs tmpfs rw,size=65536k\n"
+                       for i in range(3000))
+        self.assertGreater(len(many), 128 * 1024)
+        boxed = self.entry("held-d", 100 * MIN, cache=self.box)
+        _ = self.entry("idle-d", 45 * MIN, cache=self.lane_b)
+        r = self.run_cap(SELF + self.box_go(777, LONG, extra=many), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(boxed.exists(), r.stdout)
+        self.assertFalse(self.lane_b.exists(), r.stdout)
+
+    def test_an_idle_cache_something_holds_is_passed_over_for_the_next(self) -> None:
+        older = self.entry("idle-d", 50 * MIN, size=1000000, cache=self.lane_a)
+        newer = self.entry("idle-d", 40 * MIN, size=1000000, cache=self.lane_b)
+        (self.proc / "5555").mkdir()
+        (self.proc / "5555" / "cwd").symlink_to(self.lane_a)
+        r = self.run_cap(SELF, STUB_DF_TABLE=self.df, GOCACHE_TRIM_BYTES="0", GOCACHE_CAP_BYTES="1500000")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(older.exists(), r.stdout)
+        self.assertFalse(newer.exists(), r.stdout)
+        self.assertIn("removed 1 whole cache over", r.stdout)
+
+    def test_a_removal_that_cannot_finish_leaves_a_cache_the_next_run_finds(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root removes a file in a directory it may not write")
+        _ = self.entry("idle-d", 45 * MIN, cache=self.lane_b)
+        stuck = self.lane_b / "ab" / "stuck"
+        stuck.mkdir()
+        (stuck / "x").touch()
+        stuck.chmod(0o555)
+        self.addCleanup(lambda: [p.chmod(0o755) for p in self.scratch.rglob("stuck")])
+        r = self.run_cap(SELF, STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [sibling] = self.leftovers()
+        self.assertTrue((sibling / "trim.txt").exists() and (sibling / "README").exists(), r.stdout)
+        self.assertIn(f"gocache-cap: could not remove all of {sibling}; a later run tries again", r.stderr)
+        (sibling / "ab" / "stuck").chmod(0o755)
+        r = self.run_cap(SELF, STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.leftovers(), [], r.stdout + r.stderr)
 
     def untold(self, case: str) -> str:
         """The ps row of a 2-hour-old go command whose caches cannot be told, set up in the scratch /proc."""
