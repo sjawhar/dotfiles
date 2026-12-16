@@ -93,17 +93,39 @@ class GocacheCapLowSpace(Harness):
         self.assertTrue(cool.exists(), r.stdout)
         self.assertIn("/mnt/scratch 90.0% used, at or under the low-space mark of 90% used", r.stdout)
 
-    def test_the_mark_is_a_setting(self) -> None:
+    def test_a_full_disk_df_prints_negative_space_for_is_over_the_mark(self) -> None:
+        # GNU df prints available space below zero once root's reserved blocks are in use.
+        cool = self.entry("cool-d", 100 * MIN, size=29)
+        full = self.disk("9900 -100 /mnt/scratch")
+        r = self.run_cap(STUB_DF_TABLE=full, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(cool.exists(), r.stdout)
+        self.assertNotIn("df reported no filesystem", r.stdout)
+        self.assertIn("gocache-cap: /mnt/scratch 100.0% used, over the low-space mark of 90% used: past the cap",
+                      r.stdout)
+        self.assertIn("gocache-cap: reclaimed-bytes: 29\n", r.stdout)
+
+    def test_a_mark_of_100_is_off_even_on_a_full_disk(self) -> None:
         cool = self.entry("cool-d", 100 * MIN)
-        r = self.run_cap(STUB_DF_TABLE=self.disk(NEARLY_FULL), GOCACHE_LOW_USED_PCT="98", **OVER_THE_CAP)
+        r = self.run_cap(STUB_DF_TABLE=self.disk("9900 -100 /mnt/scratch"), GOCACHE_LOW_USED_PCT="100",
+                         **OVER_THE_CAP)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(cool.exists(), r.stdout)
-        self.assertIn("/mnt/scratch 97.7% used, at or under the low-space mark of 98% used", r.stdout)
+        self.assertIn("/mnt/scratch 100.0% used, at or under the low-space mark of 100% used", r.stdout)
+
+    def test_the_mark_is_a_setting(self) -> None:
+        cool = self.entry("cool-d", 100 * MIN)
+        for mark in ("98", "0098"):
+            r = self.run_cap(STUB_DF_TABLE=self.disk(NEARLY_FULL), GOCACHE_LOW_USED_PCT=mark, **OVER_THE_CAP)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(cool.exists(), r.stdout)
+            self.assertIn("/mnt/scratch 97.7% used, at or under the low-space mark of 98% used", r.stdout)
 
     def test_a_mark_that_is_not_a_percentage_is_refused(self) -> None:
         old = self.entry("old-d", 10 * 60 * MIN)
-        for mark in ("101", "ninety", "-5"):
-            r = self.run_cap(STUB_DF_TABLE=self.disk(NEARLY_FULL), GOCACHE_LOW_USED_PCT=mark, **OVER_THE_CAP)
+        # 18446744073709551616 is 2**64, which bash arithmetic wraps to 0, a mark every disk is over.
+        for mark in ("101", "1000", "18446744073709551616", "ninety", "-5"):
+            r = self.run_cap(STUB_DF_TABLE=self.disk(HALF_FULL), GOCACHE_LOW_USED_PCT=mark, **OVER_THE_CAP)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn("GOCACHE_LOW_USED_PCT must be a whole number from 0 to 100", r.stderr)
             self.assertTrue(old.exists(), r.stdout)

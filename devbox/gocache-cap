@@ -98,11 +98,14 @@ trim_age="${GOCACHE_TRIM_AGE_MIN:-180}"
 cap="${GOCACHE_CAP_BYTES:-50000000000}"
 cap_age="${GOCACHE_CAP_AGE_MIN:-120}"
 low_mark="${GOCACHE_LOW_USED_PCT:-90}"
-if [[ ! "$low_mark" =~ ^[0-9]+$ ]] || ((10#$low_mark > 100)); then
+# Checked as a string before any arithmetic, which wraps a longer number: 18446744073709551616 is 0
+# to bash, and a mark of 0 would put every filesystem over it.
+low_digits="${low_mark#"${low_mark%%[!0]*}"}"
+if [[ ! "$low_mark" =~ ^[0-9]+$ ]] || ((${#low_digits} > 3)) || ((10#${low_digits:-0} > 100)); then
     echo "gocache-cap: GOCACHE_LOW_USED_PCT must be a whole number from 0 to 100, not '$low_mark'" >&2
     exit 2
 fi
-low_mark=$((10#$low_mark))
+low_mark=$((10#${low_digits:-0}))
 # Go refreshes an entry's mtime only when it is older than this (cmd/go/internal/cache).
 go_refresh_seconds=3600
 # Slack for ps's whole-second ages and for the time between reading the clock and listing processes.
@@ -285,7 +288,10 @@ read_low_space() {
     local -A seen=() measured=()
     out="$(df -B1 --output=used,avail,target,file -- "${caches[@]}" 2>/dev/null)" || true
     while read -r used avail mount file; do
-        [[ "$used" =~ ^[0-9]+$ && "$avail" =~ ^[0-9]+$ && -n "$file" ]] || continue
+        [[ "$used" =~ ^[0-9]+$ && "$avail" =~ ^-?[0-9]+$ && -n "$file" ]] || continue
+        # GNU df prints available space signed: below zero once the blocks reserved for root are in
+        # use, when nothing is left for anyone else. That is 100% used, over every mark but 100.
+        ((avail >= 0)) || avail=0
         total=$((used + avail))
         ((total > 0)) || continue
         measured["$file"]=1
