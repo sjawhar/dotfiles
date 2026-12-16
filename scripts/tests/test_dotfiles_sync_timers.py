@@ -196,6 +196,8 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
     env: dict[str, str] = {}
     old: str = ""
     new: str = ""
+    work: Path = Path()
+    origin: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -242,6 +244,7 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
         self.new = self.git("rev-parse", "HEAD", cwd=work)
         _ = self.git("push", "-q", str(origin), "HEAD:refs/heads/main", cwd=work)
         _ = self.git("clone", "-q", str(origin), str(self.checkout), cwd=self.root)
+        self.work, self.origin = work, origin
 
     def git(self, *args: str, cwd: Path) -> str:
         return subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", *args], cwd=cwd,
@@ -264,9 +267,9 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
         return subprocess.run([str(self.root / "bin" / "systemctl"), "--user", "is-active", unit], env=self.env,
                               capture_output=True, text=True, check=False).stdout.strip()
 
-    def assert_both_timers_armed(self, r: subprocess.CompletedProcess[str]) -> None:
+    def assert_both_timers_armed(self, r: subprocess.CompletedProcess[str], head: str = "") -> None:
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.checkout), self.new)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.checkout), head or self.new)
         self.assertIn("tools: `expected-timers.sh` passed", r.stdout)
         calls = self.log.read_text(encoding="utf-8").splitlines()
         self.assertIn("--user daemon-reload", calls)
@@ -283,6 +286,20 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
     def test_a_run_that_moves_nothing_arms_them_too(self) -> None:
         self.box_on(self.new)
         self.assert_both_timers_armed(self.sync_local())
+
+    def test_a_move_onto_a_script_without_the_tools_mode_runs_the_running_scripts_step(self) -> None:
+        # Main goes back to a dotfiles-sync from before its --tools mode (#56), which would take --tools for
+        # a host name and sync over ssh. The script that made the move runs its own step instead.
+        self.box_on(self.new)
+        calls = self.root / "old-sync-calls"
+        _ = (self.work / "scripts" / "dotfiles-sync").write_text(f'#!/bin/bash\necho "$*" >>{calls}\nexit 1\n',
+                                                                 encoding="utf-8")
+        _ = self.git("commit", "-q", "-am", "C: a dotfiles-sync with no --tools mode", cwd=self.work)
+        older = self.git("rev-parse", "HEAD", cwd=self.work)
+        _ = self.git("push", "-q", str(self.origin), "HEAD:refs/heads/main", cwd=self.work)
+        r = self.sync_local()
+        self.assertFalse(calls.exists(), r.stdout + r.stderr)
+        self.assert_both_timers_armed(r, head=older)
 
 
 if __name__ == "__main__":

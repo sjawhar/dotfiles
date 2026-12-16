@@ -508,8 +508,13 @@ if [ "${1:-}" = --here-tools ]; then
   # caller's copy), so a move that changes the step would otherwise run the old one. On 2026-12-16
   # at 08:06Z `dotfiles-sync local` moved sami-devbox onto #474, whose step first runs
   # installers/expected-timers.sh, ran the step of the commit before it, and armed nothing.
-  if [[ -x "$PWD/scripts/dotfiles-sync" ]]; then
-    exec "$PWD/scripts/dotfiles-sync" --tools "$PWD"
+  # Only a script with the --tools mode can take the step: one from before it (#56, 2026-11-14)
+  # reads --tools as a host name and syncs over ssh. Its dispatch line, unchanged since #56, is the
+  # test; a script without it gets this script's step instead.
+  moved="$PWD/scripts/dotfiles-sync"
+  # shellcheck disable=SC2016 # the dispatch line, literally
+  if [[ -x "$moved" ]] && grep -qxF 'if [ "${1:-}" = --tools ]; then' "$moved"; then
+    exec "$moved" --tools "$PWD"
   fi
   tools_step "$PWD"
   exit
