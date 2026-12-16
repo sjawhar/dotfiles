@@ -88,11 +88,12 @@ class TwoPasses(unittest.TestCase):
         return cast(dict[str, object], json.loads((self.state_dir / name).read_text(encoding="utf-8")))
 
     def test_the_daily_pass_runs_its_steps_every_time_and_is_the_default(self) -> None:
-        for _ in range(2):
-            r = self.run_pass()
+        results = [self.run_pass() for _ in range(2)]
+        for r in results:
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.called(), PASSES["daily"] * 2)
-        self.assertIn("box-cleanup: daily pass: tmp-empty-prune 1 B, tmp-stale-reap 1 B, session-tmp-reap 1 B", r.stdout)
+        self.assertIn("box-cleanup: daily pass: tmp-empty-prune 1 B, tmp-stale-reap 1 B, session-tmp-reap 1 B",
+                      results[-1].stdout)
         self.assertEqual([run["pass"] for run in self.logged()], ["daily", "daily"])
 
     def test_the_caps_pass_runs_the_caps_first_and_the_reaper_last(self) -> None:
