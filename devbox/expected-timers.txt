@@ -93,16 +93,20 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # dispatch://INFRA-2022/ask/4badbed6-a78d-4405-adcb-cbe2679e12d3 for a timer that watches
 # nothing): no answer of Sami's approves it, and devbox/install.sh no longer arms it. ~/.dotfiles
 # moves onto main when scripts/dotfiles-publish runs from it, or by `scripts/dotfiles-sync local`.
-# One box-cleanup schedule folds docker-cap, gocache-cap, nvme-cache-cap,
-# session-scratch-reap, session-tmp-reap, tmp-empty-prune and tmp-stale-reap together
-# (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). Each keeps its own script,
-# caps, ages, refusals and ConditionPath*. Every 15 minutes the guarded cache caps and the
-# session-scratch reaper run; the temporary-file sweeps run only when their 86400-second interval
-# is due.
-# One timer and one log still cover all seven (devbox/box-cleanup.md).
-# max_run is its own 4h TimeoutStartSec: seven steps, each killed at 30 min, and session-tmp-reap
-# alone took 409-828 s on 2026-11-04.
-box-cleanup.timer  max_run=4h        # owner: box-health lead. Cache caps every 15 min; costly sweeps daily.
+# box-cleanup folds docker-cap, gocache-cap, nvme-cache-cap, session-scratch-reap,
+# session-tmp-reap, tmp-empty-prune and tmp-stale-reap into two passes of one script, a timer each,
+# with one log: four timers on this box in all, with unit-health-watch above and
+# launchpadlib-cache-clean below, which is the "about 4"
+# dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b chose. The caps pass has its own
+# since 2026-12-16, when the one pass ran over an hour and gocache-cap waited from 03:37Z to 04:29Z
+# (devbox/box-cleanup.md). Each cleaner keeps its own script, caps, ages, refusals and
+# ConditionPath*.
+# max_run is each unit's own TimeoutStartSec: the daily pass's three steps, each killed at 30 min
+# (session-tmp-reap alone took 409-828 s on 2026-11-04); the caps pass's bound if every step ran to
+# its kill (the two caps at 30 min; docker-cap and the reaper are killed at what is left of the
+# pass's 14 minutes), though a normal pass ends inside 14 minutes.
+box-cleanup.timer         max_run=2h     # owner: box-health lead. Daily: the temporary-file sweeps.
+box-cleanup-caps.timer    max_run=75m    # owner: box-health lead. Every 15 min: the cache caps, Docker hourly, dead sessions' scratch; judges the disks' floors.
 
 # --- model routes ---
 # No timer. Every gateway provider mints this machine's own Google identity token when omp asks

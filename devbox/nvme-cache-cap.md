@@ -160,7 +160,7 @@ renamed away and removed, so a kept cache is the reader's doing.
 
 ```sh
 devbox/nvme-cache-cap --dry-run    # every cache's size; for one over its cap, who holds it or what would go
-journalctl --user -u box-cleanup.service -n 50
+journalctl --user -u box-cleanup-caps.service -n 50
 ```
 
 `NVME_CACHE_ROOT` and `SCRATCH_CACHE_ROOT` override the roots, `NVME_CACHE_PROC` a scratch `/proc`,

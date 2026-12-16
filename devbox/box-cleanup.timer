@@ -1,14 +1,12 @@
 [Unit]
-Description=Every 15 minutes: guarded cache caps and due daily sweeps (box-cleanup.service)
+Description=Daily: box-cleanup's temporary-file sweeps (box-cleanup.service)
 
 [Timer]
-# One schedule for all seven cleaners. The script gates costly sweeps to once per day;
-# the cheap, self-guarding cache caps must not wait a day while images fill the disk in hours.
-# Fifteen minutes leaves several passes inside a 1 h 37 min fill horizon. Keep the jitter
-# within a minute, and catch a missed pass after downtime without adding another timer.
-OnCalendar=*:0/15
+# The daily pass's schedule. The walks are costly (the TMPDIR census took 409-828 s), so once a
+# day; catch a missed day after downtime, and spread the start over ten minutes.
+OnCalendar=daily
 Persistent=true
-RandomizedDelaySec=60
+RandomizedDelaySec=10min
 
 [Install]
 WantedBy=timers.target

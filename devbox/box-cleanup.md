@@ -1,44 +1,67 @@
-# box-cleanup: seven cleaners, one schedule, one log, two alerts
+# box-cleanup: seven cleaners, two passes, one timer each, one log
 
-The seven disk cleaners share one timer and one log
-(dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). The timer fires every
-15 minutes, with up to a minute of random delay. Costly sweeps remain daily; cheap cache caps
-check their own usage thresholds on every pass.
+The seven disk cleaners run in two passes of one script, `devbox/box-cleanup`. Each pass has its
+own systemd user unit and timer, so neither holds the other back:
 
-**This is one schedule and one log, not a new deletion policy.** Each cleaner runs as it stands,
+| pass | unit and timer | when | steps, in order |
+| --- | --- | --- | --- |
+| `caps` | `box-cleanup-caps` | every 15 minutes, up to a minute of random delay | `gocache-cap`, `nvme-cache-cap`, `docker-cap` (in the first pass of each UTC hour), `session-scratch-reap` |
+| `daily` | `box-cleanup` | daily, at midnight in the box's time zone plus up to 10 minutes | `tmp-empty-prune`, `tmp-stale-reap`, `session-tmp-reap` |
+
+Both timers catch up a run missed while the box was down. Both passes write the journal as
+`box-cleanup` and append to one log.
+
+**The caps pass keeps to its 15 minutes.** The two cache caps run first. `docker-cap` and the
+reaper come after them, and each is killed at what is left of the pass's 14 minutes
+(`PASS_SECONDS`) and gets 30 s less as its own budget (`DOCKER_CAP_BUDGET_SECONDS`,
+`SESSION_SCRATCH_RUN_SECONDS`), at which it stops by itself and keeps what it freed. `docker-cap`
+runs each `docker` call under what is left of its budget, so a phase that would start after the
+budget does not start, and a phase still running at the budget is stopped there. A step left less
+than 2 minutes waits for the next pass. The reaper resumes where it stopped. So a pass ends before
+the timer's next one. `docker-cap` runs once per UTC hour: in the first caps pass of the hour that
+reaches it, and again in each later pass of that hour until a run of it works.
+
+INFRA-993 folded the box's timers into about four
+(dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). These two timers, with
+`unit-health-watch` and the distribution's `launchpadlib-cache-clean`, make four. Since 2026-12-16
+the caps have a timer of their own (see "Why two timers" below).
+
+**This is a schedule and a log, not a new deletion policy.** Each cleaner runs as it stands,
 with its own caps, ages, refusals and environment. What is new: when they run, that the run is
 recorded, and that something speaks when the cleaning stops working.
 
-## What it runs, in order
+## What each step does
 
-| step | minimum interval | reason and kept rules |
+| step | pass | reason and kept rules |
 | --- | --- | --- |
-| `tmp-empty-prune` | 86400 s (daily) | walks temporary entries; empty `tmp*` entries older than two days in the big disk's TMPDIR |
-| `tmp-stale-reap` | 86400 s (daily) | walks the root-resident `/tmp`, with its own `TMP_REAP_RUN_SECONDS=1680` budget; never an entry a process holds (open file, cwd, exe, root, mapped file, command-line argument, `TMPDIR`), read by `devbox/proc-holds.sh` |
-| `session-scratch-reap` | 0 s (every pass) | only scratch directories whose session is gone, with its own `SESSION_SCRATCH_RUN_SECONDS=1500` deadline; never one a process of this user holds, nor one holding another user's entry. Every pass because daily it met a whole day of dead sessions at once and ran into the 30-minute limit (2026-11-18 to 11-20), where a pass with little to remove takes 3-15 s |
-| `session-tmp-reap` | 86400 s (daily) | costly TMPDIR census (409-828 s measured); still report only |
-| `gocache-cap` | 0 s (every pass) | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, and, past 50 GB in a cache on a filesystem more than 90% used, unused for as little as 70 min (see "`gocache-cap` on a nearly full disk" below); never one the oldest running `go` command of any user may hold |
-| `nvme-cache-cap` | 0 s (every pass) | cheap usage checks; uv, cargo, Go module, Hugging Face, Playwright, mise, Puppeteer, pip and bun caches under their own caps; over a cap, a cache goes by a rename to a sibling, and only when no process holds it (`devbox/proc-holds.sh`) and none of its tool's reading commands runs |
-| `docker-cap` | 3600 s (hourly), killed at 2 h | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal |
+| `tmp-empty-prune` | daily | walks temporary entries; empty `tmp*` entries older than two days in the big disk's TMPDIR |
+| `tmp-stale-reap` | daily | walks the root-resident `/tmp`, with its own `TMP_REAP_RUN_SECONDS=1680` budget; never an entry a process holds (open file, cwd, exe, root, mapped file, command-line argument, `TMPDIR`), read by `devbox/proc-holds.sh` |
+| `session-tmp-reap` | daily | costly TMPDIR census (409-828 s measured); still report only |
+| `gocache-cap` | caps, first | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, and, past 50 GB in a cache on a filesystem more than 90% used, unused for as little as 70 min (see "`gocache-cap` on a nearly full disk" below); never one the oldest running `go` command of any user may hold |
+| `nvme-cache-cap` | caps | cheap usage checks; uv, cargo, Go module, Hugging Face, Playwright, mise, Puppeteer, pip and bun caches under their own caps; over a cap, a cache goes by a rename to a sibling, and only when no process holds it (`devbox/proc-holds.sh`) and none of its tool's reading commands runs |
+| `docker-cap` | caps, once per UTC hour until a run works, with what is left of the pass as its budget and its kill | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal |
+| `session-scratch-reap` | caps, last, with what is left of the pass as its deadline | only scratch directories whose session is gone; never one a process of this user holds, nor one holding another user's entry. Every 15 minutes because daily it met a whole day of dead sessions at once and ran into the 30-minute limit (2026-11-18 to 11-20), where a run with little to remove takes 3-15 s |
 
-The existing step order, commands and environments are unchanged. Each step keeps the
-`ConditionPath*` its own unit had. Missing targets and minimum intervals that have not elapsed
-are recorded as `skipped`, with a reason and a null exit. Neither changes its failure streak,
-last exit or last successful run. A failure or 30-minute timeout is counted and the rest run.
+The commands and environments are unchanged. A pass runs its steps in this order every time its
+timer fires, except that `docker-cap` runs only until a run of it works in that UTC hour and a
+budgeted step with under 2 minutes left waits for the next pass. Each step keeps the
+`ConditionPath*` its own unit had: a step whose target is not on this machine is recorded as
+`skipped`, with a reason and a null exit, and keeps its failure streak and last exit. A failure or
+30-minute timeout is counted and the rest run.
 
-`step_last_success` in `~/.local/state/box-cleanup/state.json` records each successful
-completion in epoch seconds. A daily step is due on the first pass at least 86400 seconds
-after that completion. Missing success state makes it due, including the first pass after
-installing interval tracking. A failed attempt does not postpone a retry. `--only` selects
-steps but does not bypass their intervals. The state of a step the script no longer has is
-dropped at the next run, so its old failure streak holds back no alert.
+Each pass keeps its own state, so passes running at once never write over each other's:
+`~/.local/state/box-cleanup/state.json` for the daily pass and `caps-state.json` beside it for the
+caps pass. The state holds each step's failure streak, last exit and alert, the daily pass's
+freed-nothing count, and when a run of `docker-cap` last worked. The state of a step the pass no
+longer has is dropped at its next run, so its old failure streak holds back no alert.
 
 ## What one run records
 
-A line per step and a summary line in the journal
-(`journalctl --user -u box-cleanup.service`), and one JSON object per run appended to
+A line per step and a summary line in the journal (`journalctl --user -t box-cleanup` for every
+pass, or `-u` with one pass's unit), and one JSON object per run, naming its `pass`, appended to
 `~/.local/state/box-cleanup/log.jsonl` with each step's `reclaimed` and `moved` bytes, seconds
-and exit, or its skip reason, and every watched filesystem's free, total and floor.
+and exit, or its skip reason, and every watched filesystem's free, total and floor. Passes can end
+at once, so each appends its line under a lock on the log.
 
 **`reclaimed` is what the cleaner itself says it removed**, read from a `reclaimed-bytes: N`
 line in its own output. A cleaner that prints no such line is reported as not having said, and
@@ -62,58 +85,86 @@ the cleaners' business.
 
 ## When it speaks, and when it does not
 
-Two alerts, over Envoy, to `notifications.role.lead-box-health`, falling back to the SRE's
-session when nobody holds the role — the route `unit-health-watch`, `load-swap-watch` and
-`disk-fill-watch` use. Never to a person's email, never to Slack.
+Over Envoy, to `notifications.role.lead-box-health`, falling back to the SRE's session when
+nobody holds the role — the route `unit-health-watch`, `load-swap-watch` and `disk-fill-watch`
+use. Never to a person's email, never to Slack. Each rule is judged by one pass:
 
-1. **A filesystem is under its floor after the run.** The floors are `disk-fill-watch`'s own
-   (`scripts/disk-fill-watch`, `FLOORS`): 18 GiB on `/`, 84 GB on `/mnt/nvme`, 20 GiB elsewhere,
-   each held to a tenth of its own filesystem so a small partition is not floored at a size it
-   never has. This check still runs when some or all cleaners are skipped; the log says which
-   ones were not due or had no target on this machine.
-2. **Cleaning has stopped working.** Per-step failure streaks count attempted runs only, clear
-   on success, and speak at three failures. Otherwise the freed-nothing rule speaks at three
-   eligible daily observations with no positive per-step space gains. Only attempted work
-   contributes: a pass with every selected step skipped does not increment the count or send
-   that notice. `zero_checked_at` in state keeps observations at least 86400 seconds apart,
-   including mixed passes and repeated `--only` passes. A positive gain on any pass clears
-   the zero-gain streak, even if other steps were skipped or the net change was negative.
+1. **A filesystem is under its floor after the run**: the caps pass, which runs every 15 minutes,
+   after the caps. The floors are `disk-fill-watch`'s own (`scripts/disk-fill-watch`, `FLOORS`):
+   18 GiB on `/`, 84 GB on `/mnt/nvme`, 20 GiB elsewhere, each held to a tenth of its own
+   filesystem so a small partition is not floored at a size it never has. This check still runs
+   when the caps are skipped.
+2. **A cleaner has stopped working**: every pass, for its own steps. Per-step failure streaks
+   count attempted runs only, clear on success, and speak at three failures.
+3. **The cleaning freed nothing for three days**: the daily pass. It speaks at three eligible
+   daily observations with no positive per-step space gains. Only attempted work contributes: a
+   run with every selected step skipped does not increment the count or send that notice.
+   Observations count once per UTC calendar day (`zero_checked_at` in state), not 86400 s apart,
+   so the timer's up to ten minutes of jitter skips no day and a second run by hand the same day
+   does not count again. A positive gain clears the streak. The caps pass frees nothing for days
+   when that is right: caches under their caps, Docker under its mark, no session gone.
 
 Both streak notices repeat only when their count doubles. `unit-health-watch` still reports
-a unit whose runs fail or never end, using the unchanged `max_run=4h` in
-`devbox/expected-timers.txt`.
+a unit whose runs fail or never end, using each timer's `max_run` in
+`devbox/expected-timers.txt`, which is its unit's `TimeoutStartSec`.
 
 ## Running it by hand
 
 ```bash
-box-cleanup --dry-run            # due/skipped steps and reasons, filesystems and floors; runs nothing
-box-cleanup                      # due work on this pass
-box-cleanup --only docker-cap    # select one cleaner, repeatable, still logged
-box-cleanup --no-alert           # run and log, send nothing
-box-cleanup --report             # the state and the last five runs
+box-cleanup --dry-run                         # the daily pass's steps, filesystems and floors; runs nothing
+box-cleanup                                   # the daily pass now
+box-cleanup --pass caps                       # the caps pass now
+box-cleanup --pass caps --only gocache-cap    # one cleaner of the pass, repeatable, still logged
+box-cleanup --no-alert                        # run and log, send nothing
+box-cleanup --report                          # the pass's state and the last five runs of any pass
 ```
 
 The seven scripts are untouched and still runnable on their own
 (`devbox/docker-cap`, `devbox/gocache-cap`, …), which is what to reach for when a disk needs
-clearing now rather than waiting for its next due pass.
+clearing now rather than waiting for its next run.
 
 ## Overrides, for a test against a scratch tree
 
-`BOX_CLEANUP_STATE`, `BOX_CLEANUP_LOG`, `BOX_CLEANUP_ENVOY_URL`, `BOX_CLEANUP_STEP_TIMEOUT`, and
-`BOX_CLEANUP_DF`, a command printing `<mount> <avail> <total>` lines, so a test can hand it
-filesystems that are not this machine's.
+`BOX_CLEANUP_STATE` (the state file of the pass that runs), `BOX_CLEANUP_LOG`,
+`BOX_CLEANUP_ENVOY_URL`, `BOX_CLEANUP_STEP_TIMEOUT`, `BOX_CLEANUP_STEPS` (stand-in step lines,
+`<name>|<pass>|<paths>|<command>`), `BOX_CLEANUP_NOW` (the run's clock, in epoch seconds),
+`BOX_CLEANUP_PASS_SECONDS` (`PASS_SECONDS`), and `BOX_CLEANUP_DF`, a command printing
+`<mount> <avail> <total>` lines, so a test can hand it filesystems that are not this machine's.
 
-## Why one frequent schedule
+## Why two timers
 
-A disk that fills by hundreds of GB per hour cannot wait for midnight: the observed image
-growth left only 1 h 37 min before its floor. Fifteen-minute cap checks fit several passes
-inside that window without adding a timer. They do not override a cleaner's decision to do
-nothing. The temporary-file walks still run no more often than daily; in particular, the
-409-828-second TMPDIR census is not repeated every quarter hour. The session-scratch reaper
-runs every pass: it walks only the directories whose session is gone.
+A disk that fills by hundreds of GB per hour cannot wait for midnight: the observed image growth
+left only 1 h 37 min before its floor. Fifteen-minute cap checks fit several runs inside that
+window. They do not override a cleaner's decision to do nothing. The temporary-file walks still run
+once a day; in particular, the 409-828-second TMPDIR census is not repeated every quarter hour.
 
-The service remains a single sequential run with its existing 4-hour timeout. systemd does
-not start another copy while it is active, so a slow daily pass can delay the next cap check.
+systemd starts no run of a unit while one is active. With every cleaner in one unit, a long one
+held back the rest: on 2026-12-16 the pass that started at 03:30Z ran over an hour, and
+`gocache-cap` did not run from 03:37Z to 04:29Z while `/mnt/scratch` filled. The daily walks take
+up to 28 minutes each. So they have a unit of their own, and the caps pass bounds what runs after
+the caps by the pass's own 14 minutes. Its timer, not a minimum interval checked against each
+step's last success, says when a step runs; the one gate left is `docker-cap`'s calendar hour.
+That makes two timers for the cleaners where INFRA-993 had one, and four on the box, within the
+"about 4" Sami chose.
+
+Each unit's `TimeoutStartSec` is the bound if every step ran to its own kill: 2 hours for the daily
+pass (three steps, each killed at 30 minutes), and 75 minutes for the caps pass (the two caps at 30
+minutes each, after which `docker-cap` and the reaper find under 2 minutes left and wait), though a
+normal caps pass ends inside 14 minutes.
+
+A cap running beside the daily pass is safe. Each cap deletes only inside its own caches, behind
+its own guards: no Go build cache entry a running `go` command may hold, and no cache a process
+holds or one of its readers uses. Builds write those caches and lanes remove them all the time, and
+`gocache-cap` takes a cache gone under it as gone, not as an error. The reaper, which removes a dead
+session's whole directory, a cache inside it included, runs after the caps in the same pass.
+
+## Updating a dev box
+
+`scripts/dotfiles-sync`, which moves a dev box's `~/.dotfiles` onto main, and
+`scripts/dotfiles-publish`, which runs its tools step, run `installers/expected-timers.sh` on a dev
+box after every update: it reloads the user manager and arms every timer
+`devbox/expected-timers.txt` names. An update that adds a pass or changes a timer therefore takes
+effect without running `devbox/install.sh` again.
 
 ## `gocache-cap` on a nearly full disk
 

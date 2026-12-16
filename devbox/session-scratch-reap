@@ -3,8 +3,9 @@
 #
 # Two roots, two rules, one script:
 #
-#   session-tmp/   the default run, on every devbox/box-cleanup pass (15 minutes). A directory
-#                  there is one agent session's TMPDIR, made and named by scripts/agent-session.
+#   session-tmp/   the default run, every 15 minutes, last in devbox/box-cleanup's caps pass. A
+#                  directory there is one agent session's TMPDIR, made and named by
+#                  scripts/agent-session.
 #   tmp/           --tmp, daily (box-cleanup's session-tmp-reap step). The working directories
 #                  agents make by hand. REPORT-ONLY: it removes nothing until TMP_REAP_LIVE=1 is
 #                  set in the unit (dispatch://INFRA-675).
