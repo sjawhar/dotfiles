@@ -1,11 +1,11 @@
 [Unit]
-Description=Every 15 minutes: guarded cache caps and due daily sweeps (box-cleanup.service)
+Description=Every 15 minutes: box-cleanup's due sweeps (box-cleanup.service)
 
 [Timer]
-# One schedule for all seven cleaners. The script gates costly sweeps to once per day;
-# the cheap, self-guarding cache caps must not wait a day while images fill the disk in hours.
-# Fifteen minutes leaves several passes inside a 1 h 37 min fill horizon. Keep the jitter
-# within a minute, and catch a missed pass after downtime without adding another timer.
+# The sweeps' schedule. The script gates costly sweeps to once per day and docker-cap to once an
+# hour; the cache caps, which must not wait while images fill the disk in hours, have their own
+# timer, box-cleanup-caps.timer, so a long sweep here cannot hold them back. Keep the jitter
+# within a minute, and catch a missed pass after downtime.
 OnCalendar=*:0/15
 Persistent=true
 RandomizedDelaySec=60

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """installers/lib.sh disarm_user_timer: take back a user timer that arm_user_timer armed.
 
-devbox/install.sh armed the seven disk cleaners' own timers and never box-cleanup.timer, which runs
-all seven every 15 minutes; a re-run would have run each cleaner twice. It now arms box-cleanup and
-disarms the seven, so a box that still has one loses it.
+devbox/install.sh armed the seven disk cleaners' own timers and never box-cleanup.timer, which with
+box-cleanup-caps.timer now runs all seven every 15 minutes; a re-run would have run each cleaner
+twice. It now arms box-cleanup and box-cleanup-caps and disarms the seven, so a box that still has one
+loses it.
 
 Technique: the stubs of test_arm_user_timer (`systemctl` logs each call, `systemd-detect-virt`
 answers $STUB_VIRT); HOME is a scratch directory with the ~/.dotfiles units and the links

@@ -1,45 +1,59 @@
 #!/bin/bash
-# box-cleanup: frequent guarded cache caps, daily sweeps, one schedule and one log.
+# box-cleanup: the box's disk cleaners in two passes, on two timers, with one log.
 #
-# The seven cleaners share one timer; their minimum intervals live beside their commands.
-# Keeping the costly walks daily lets the guarded cache caps run every 15 minutes without
-# adding a schedule (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b).
+# The seven cleaners' minimum intervals live beside their commands. Two user timers fire every 15
+# minutes: box-cleanup.timer runs the sweeps pass (the temp-file sweeps, session-scratch-reap and
+# docker-cap, each when its interval is due), and box-cleanup-caps.timer runs the caps pass,
+# `box-cleanup --caps` (the cache caps in CAP_STEPS, every time). INFRA-993 folded the seven
+# cleaners' timers into one (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b), but a
+# pass is one sequential run, systemd starts no run of a unit while one is active, and the sweeps
+# take up to 28 minutes each (the daily walks) or 2 hours (docker-cap): on 2026-12-16 the pass that
+# started at 03:30Z ran over an hour, and gocache-cap did not run from 03:37Z to 04:29Z while
+# /mnt/scratch filled. A timer of its own is the standard way to keep a 15-minute job running
+# beside a long one. Both passes are this script, write the journal as box-cleanup, and append to
+# one log.
 #
-# THIS IS ONE SCHEDULE AND ONE LOG, NOT A NEW DELETION POLICY. Each cleaner is run as it stands,
+# THIS IS A SCHEDULE AND A LOG, NOT A NEW DELETION POLICY. Each cleaner is run as it stands,
 # unchanged, with its own caps, its own ages and its own refusals. Nothing here decides what to
 # delete; the only new judgements are when the cleaners run, what the run records, and when it
 # speaks.
 #
-# What one run does:
+# What one run of a pass does:
 #   1. reads the free bytes of every local filesystem;
-#   2. runs each due cleaner in turn, re-reading those filesystems after each one, so the log
-#      says what each cleaner gave back; records deliberate skips with their reason;
-#   3. writes one human line to the journal and one JSON object to the log;
-#   4. alerts the box-health lead over Envoy in two cases, and in no others:
+#   2. runs each due cleaner of its pass in turn, re-reading those filesystems after each one, so
+#      the log says what each cleaner gave back; records deliberate skips with their reason;
+#   3. writes one human line to the journal and one JSON object, naming its pass, to the log;
+#   4. alerts the box-health lead over Envoy when a cleaner of its pass has failed three runs in a
+#      row, and, in the sweeps pass only, in two more cases, and in no others:
 #        - a filesystem is under its floor AFTER the run (the floors disk-fill-watch alerts at:
 #          18 GiB on /, 84 GB on /mnt/nvme, 20 GiB elsewhere, each held to a tenth of its own
 #          filesystem as disk-fill-watch holds them, so a small partition is not floored at a
 #          size it never has);
 #        - the run freed nothing at all on three days running, which is what a cleaner that has
 #          quietly stopped working looks like from outside.
+#      The caps pass leaves both to the sweeps pass: it runs as often, so a floor would be said
+#      twice, and a cache cap whose caches are under their caps is right to free nothing for days.
 #
 # A step that fails is counted, said, and does not stop the rest: a broken docker-cap must not
-# keep /tmp from being swept. unit-health-watch reports the unit itself if a run never ends.
+# keep /tmp from being swept. unit-health-watch reports a unit itself if a run never ends.
 #
 # The free-bytes figures are what the filesystem gained across that step, not a measurement of
-# what the cleaner deleted: 80 agent sessions write to these disks throughout. A step can
-# therefore read as negative, which the log prints as it is rather than hiding.
+# what the cleaner deleted: 80 agent sessions write to these disks throughout, the other pass
+# among them. A step can therefore read as negative, which the log prints as it is.
 #
-#   box-cleanup                 run due cleaners, log, alert if either rule says so
+#   box-cleanup                 the sweeps pass: run due cleaners, log, alert if a rule says so
+#   box-cleanup --caps          the caps pass instead; combines with every option below
 #   box-cleanup --dry-run       print due/skipped steps and the filesystems, run nothing
-#   box-cleanup --only NAME     select one cleaner (repeatable), still respects its interval
+#   box-cleanup --only NAME     select one cleaner of the pass (repeatable); its interval still holds
 #   box-cleanup --no-alert      run and log, send nothing
-#   box-cleanup --report        print the log's last runs and the state, run nothing
+#   box-cleanup --report        print the log's last runs and the pass's state, run nothing
 #
-# Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE, BOX_CLEANUP_LOG,
-# BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF (a command printing df's
-# output, so a test can feed it filesystems that are not this machine's), BOX_CLEANUP_STEPS
-# (newline-separated step lines replacing STEPS, so a test can run stand-in cleaners).
+# Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the sweeps pass's state),
+# BOX_CLEANUP_CAPS_STATE (the caps pass's; caps-state.json beside the other by default),
+# BOX_CLEANUP_LOG, BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF (a command
+# printing df's output, so a test can feed it filesystems that are not this machine's),
+# BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can run stand-in
+# cleaners).
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
@@ -109,7 +123,8 @@ floor_for() { # floor_for MOUNT TOTAL_BYTES
 }
 
 # The cleaners, in the order they run. Cheapest and most self-contained first, so a long
-# docker-cap cannot keep the small sweeps from happening at all.
+# docker-cap cannot keep the small sweeps from happening at all. The cache caps in CAP_STEPS
+# below run in the caps pass, the rest in the sweeps pass.
 #
 #   <name>|<minimum interval in seconds>|<paths one of which must exist>|<command>
 #
@@ -158,15 +173,32 @@ if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
     mapfile -t STEPS <<<"$BOX_CLEANUP_STEPS"
 fi
 
+# The cache caps: the caps pass runs these, and the sweeps pass all the others. They are cheap
+# while their caches are under their caps, and they hold back a disk that fills by the hour, so
+# they must not wait for a sweep. Running one beside a sweep is safe: each deletes only inside its
+# own caches, behind its own guards (no entry a running go command may hold; no cache a process
+# holds or one of its readers uses). Builds write those caches and lanes remove them all the time,
+# and the one sweep that deletes there, session-scratch-reap, removes a dead session's whole
+# directory, a cache inside it included; gocache-cap takes a cache gone under it as gone (#468).
+CAP_STEPS=(gocache-cap nvme-cache-cap)
+
+# is_cap NAME: whether NAME is one of CAP_STEPS.
+is_cap() {
+    local cap
+    for cap in "${CAP_STEPS[@]}"; do [[ "$cap" == "$1" ]] && return 0; done
+    return 1
+}
+
 usage() {
-    echo "usage: box-cleanup [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
+    echo "usage: box-cleanup [--caps] [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
     exit 2
 }
 
-dry_run=no no_alert=no report=no
+dry_run=no no_alert=no report=no caps=no
 only=()
 while (($#)); do
     case "$1" in
+        --caps) caps=yes ;;
         --dry-run) dry_run=yes ;;
         --no-alert) no_alert=yes ;;
         --report) report=yes ;;
@@ -182,6 +214,23 @@ while (($#)); do
             ;;
     esac
     shift
+done
+
+# The pass this run is, and its own state: each pass keeps its own steps' streaks and successes,
+# so two passes running at once never write over each other's.
+if [[ "$caps" == yes ]]; then
+    pass=caps
+    state_file="${BOX_CLEANUP_CAPS_STATE:-$(dirname "$state_file")/caps-state.json}"
+else
+    pass=sweeps
+fi
+pass_steps=()
+for entry in "${STEPS[@]}"; do
+    if is_cap "${entry%%|*}"; then
+        if [[ "$pass" == caps ]]; then pass_steps+=("$entry"); fi
+    elif [[ "$pass" == sweeps ]]; then
+        pass_steps+=("$entry")
+    fi
 done
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -306,10 +355,10 @@ zero_days=0 alerted_at=0 zero_checked_at=0
 load_state() {
     [[ -r "$state_file" ]] || return 0
     local kind name value steps=()
-    # Only the steps STEPS names keep their state: a step this script no longer has would stay in
-    # every failing-step alert with its old streak, and so keep the zero-reclaim alert from ever
-    # going out.
-    steps=("${STEPS[@]%%|*}")
+    # Only the steps of this pass keep their state: a step this script no longer has, or one the
+    # other pass now runs, would stay in every failing-step alert with its old streak, and so keep
+    # the zero-reclaim alert from ever going out.
+    steps=("${pass_steps[@]%%|*}")
     while read -r kind name value; do
         case "$kind" in
             zero_days) zero_days="$name" ;;
@@ -434,7 +483,7 @@ fi
 
 # What runs this pass.
 run_steps=()
-for entry in "${STEPS[@]}"; do
+for entry in "${pass_steps[@]}"; do
     name="${entry%%|*}"
     if ((${#only[@]})); then
         for wanted in "${only[@]}"; do
@@ -445,8 +494,13 @@ for entry in "${STEPS[@]}"; do
     fi
 done
 if ((${#only[@]})) && ((${#run_steps[@]} != ${#only[@]})); then
-    echo "box-cleanup: --only named a step this box does not have; the steps are:" >&2
-    for entry in "${STEPS[@]}"; do echo "  ${entry%%|*}" >&2; done
+    echo "box-cleanup: --only named a step the $pass pass does not have; its steps are:" >&2
+    for entry in "${pass_steps[@]}"; do echo "  ${entry%%|*}" >&2; done
+    if [[ "$pass" == sweeps ]]; then
+        echo "box-cleanup: the cache caps (${CAP_STEPS[*]}) are the caps pass's: add --caps" >&2
+    else
+        echo "box-cleanup: the other steps are the sweeps pass's: leave out --caps" >&2
+    fi
     exit 2
 fi
 
@@ -473,7 +527,7 @@ started_epoch="$(date -u +%s)"
 
 if [[ "$dry_run" == yes ]]; then
     echo "box-cleanup --dry-run: nothing is run."
-    echo "steps:"
+    echo "steps of the $pass pass:"
     for entry in "${run_steps[@]}"; do
         IFS='|' read -r name interval needs command <<<"$entry"
         step_skip_reason "$name" "$interval" "$needs" "$started_epoch"
@@ -481,7 +535,14 @@ if [[ "$dry_run" == yes ]]; then
         printf '  %-22s minimum interval %ss; %s\n' "" "$interval" "${skip_reason:+skipped: $skip_reason}"
         [[ -n "$skip_reason" ]] || printf '  %-22s due; one of these exists: %s\n' "" "$needs"
     done
-    echo "filesystems, and the floor each is judged against after the run:"
+    if [[ "$pass" == sweeps ]]; then
+        echo "the cache caps (${CAP_STEPS[*]}) run in the caps pass: box-cleanup --caps, from box-cleanup-caps.timer"
+    fi
+    if [[ "$pass" == sweeps ]]; then
+        echo "filesystems, and the floor each is judged against after the run:"
+    else
+        echo "filesystems (the sweeps pass judges their floors):"
+    fi
     read_free
     for mount in $(mounts_sorted); do
         printf '  %-16s %14s free of %14s, floor %s\n' "$mount" \
@@ -601,8 +662,12 @@ done
 # alert about the wrong thing. Skipped steps are not evidence: a pass must attempt work.
 # Observations stay at least a day apart, and the first run that reclaims anything clears the
 # streak. That errs towards silence, so the failing-step rule below carries the sharper signal.
+# The caps pass never counts: a cache cap whose caches are under their caps frees nothing for days,
+# and that is right.
 zero_counted=no
-if ((total_freed > 0)); then
+if [[ "$pass" == caps ]]; then
+    :
+elif ((total_freed > 0)); then
     zero_days=0
     alerted_at=0
     zero_checked_at="$started_epoch"
@@ -641,12 +706,14 @@ done
 # little cannot read as a run that cleaned little.
 unmeasured_line=""
 ((${#unmeasured[@]})) && unmeasured_line="; no reclaim reported by $(join_with ', ' "${unmeasured[@]}")"
-say "run: $line; reclaimed $(human "$total_freed")${unmeasured_line}; $free_line; $failed failed; $(($(date -u +%s) - started_epoch))s"
+say "$pass pass: $line; reclaimed $(human "$total_freed")${unmeasured_line}; $free_line; $failed failed; $(($(date -u +%s) - started_epoch))s"
 
+# One line per run, whichever pass: the two passes can end at once, so the line is appended under
+# a lock on the log itself and never interleaves with the other's.
 mkdir -p "$(dirname "$log_file")" 2>/dev/null
-{
-    printf '{"at": "%s", "seconds": %d, "freed": %d, "gained": %d, "failed": %d, "zero_days": %d, "steps": [' \
-        "$started" "$(($(date -u +%s) - started_epoch))" "$total_freed" "$total_gained" "$failed" "$zero_days"
+json_line="$(
+    printf '{"at": "%s", "pass": "%s", "seconds": %d, "freed": %d, "gained": %d, "failed": %d, "zero_days": %d, "steps": [' \
+        "$started" "$pass" "$(($(date -u +%s) - started_epoch))" "$total_freed" "$total_gained" "$failed" "$zero_days"
     (
         IFS=,
         printf '%s' "${json_steps[*]}"
@@ -656,18 +723,22 @@ mkdir -p "$(dirname "$log_file")" 2>/dev/null
         IFS=,
         printf '%s' "${json_fs[*]}"
     )
-    printf ']}\n'
-} >>"$log_file"
+    printf ']}'
+)"
+{
+    flock -x 9 || say "could not lock $log_file; appending without the lock" >&2
+    printf '%s\n' "$json_line" >&9
+} 9>>"$log_file"
 
-# What it speaks about, and nothing else.
-if [[ "$no_alert" == no ]] && ((${#low[@]})); then
+# What it speaks about, and nothing else. The floors are the sweeps pass's to judge.
+if [[ "$no_alert" == no && "$pass" == sweeps ]] && ((${#low[@]})); then
     tell "DISK UNDER ITS FLOOR AFTER THE CLEANUP on $(hostname -s): $(join_with '; ' "${low[@]}"). Due cleaners ran; $(human "$total_gained") came back. Read $log_file for skipped steps, and disk-fill-watch's report for the writers."
 fi
 
 # The cleaning has stopped working. A failing cleaner is named first and on its own: it also
 # makes the run gain nothing, and two messages for one fault is how a channel stops being read.
 if [[ "$no_alert" == no ]] && ((${#said_now[@]})); then
-    if tell "A CLEANER HAS STOPPED WORKING on $(hostname -s): $(join_with '; ' "${streak_said[@]}"). The other steps still run; this one has failed at least three attempted runs, so whatever it holds under its cap is growing. Read $log_file and journalctl --user -u box-cleanup.service."; then
+    if tell "A CLEANER HAS STOPPED WORKING on $(hostname -s): $(join_with '; ' "${streak_said[@]}"). The other steps still run; this one has failed at least three attempted runs, so whatever it holds under its cap is growing. Read $log_file and journalctl --user -t box-cleanup."; then
         for name in "${said_now[@]}"; do STEP_ALERTED["$name"]="${STEP_FAILS[$name]}"; done
     fi
 elif [[ "$no_alert" == no && "$zero_counted" == yes ]] && ((${#streak_said[@]} == 0)) && ((zero_days >= ZERO_DAYS)) &&

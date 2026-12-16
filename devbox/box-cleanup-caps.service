@@ -1,0 +1,22 @@
+[Unit]
+Description=The box's cache caps (gocache-cap, nvme-cache-cap), every 15 minutes beside box-cleanup's sweeps
+Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
+# box-cleanup's caps pass. It has its own timer so that no sweep of box-cleanup.service, which may
+# run for hours, keeps the caps from running: on 2026-12-16 one sweeps pass ran over an hour and
+# gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled (devbox/box-cleanup.md).
+# No ConditionPath* here: each cap carries its own, which devbox/box-cleanup checks per step.
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+# The PATH box-cleanup.service gives every cleaner; nvme-cache-cap needs mise's shims for `uv`.
+Environment=PATH=%h/.dotfiles/shims:%h/.dotfiles/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=MISE_DATA_DIR=%h/.mise
+# The sweeps pass writes the journal as box-cleanup too, so `journalctl --user -t box-cleanup`
+# shows both passes; the runs also share one log, ~/.local/state/box-cleanup/log.jsonl.
+SyslogIdentifier=box-cleanup
+# Two steps, each killed at 30 minutes by the script (BOX_CLEANUP_STEP_TIMEOUT); 75 minutes leaves
+# it room to write its log and alert after the last one.
+TimeoutStartSec=75min
+ExecStart=%h/.dotfiles/devbox/box-cleanup --caps
