@@ -142,6 +142,15 @@ class TwoPasses(unittest.TestCase):
         self.assertEqual(self.state("caps")["step_last_run"], {"docker-cap": START + 15 * 60 + 20})
         self.assertEqual(cast(dict[str, int], self.state("caps")["step_fails"])["docker-cap"], 0)
 
+    def test_the_log_keeps_the_bytes_a_step_freed_by_phase(self) -> None:
+        body = {"docker-cap": "echo docker-cap: reclaimed-by-phase: builder-cache=5 images=3 volumes=0;"}
+        r = self.run_pass("--pass", "caps", steps=self.steps(body=body), now=START + 30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [run] = self.logged()
+        steps = {cast(str, s["step"]): s for s in cast(list[dict[str, object]], run["steps"])}
+        self.assertEqual(steps["docker-cap"]["phases"], {"builder-cache": 5, "images": 3, "volumes": 0})
+        self.assertNotIn("phases", steps["gocache-cap"])
+
     def test_docker_cap_and_the_reaper_get_what_is_left_of_the_pass(self) -> None:
         body = {"docker-cap": f"echo docker=$DOCKER_CAP_BUDGET_SECONDS >>{self.calls};",
                 "session-scratch-reap": f"echo reap=$SESSION_SCRATCH_RUN_SECONDS >>{self.calls};"}

@@ -679,7 +679,16 @@ for entry in "${run_steps[@]}"; do
     fi
     say "$name: ${said_freed}${where:+; the filesystem moved ${where} while it ran} in ${step_seconds}s, $state_word"
     if [[ -n "$reclaimed" ]]; then summary+=("$name $(human "$reclaimed")"); else summary+=("$name unreported"); fi
-    json_steps+=("{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained_here, \"seconds\": $step_seconds, \"exit\": $rc}")
+    # A cleaner may also say what held those bytes, `reclaimed-by-phase: KEY=N ...` (docker-cap:
+    # build cache, images, volumes); the log keeps that as the step's "phases".
+    phases_json=""
+    read -ra phase_pairs <<<"$(printf '%s\n' "$output" | sed -n 's/.*reclaimed-by-phase:[[:space:]]*//p' | tail -1)"
+    for pair in "${phase_pairs[@]}"; do
+        [[ "$pair" =~ ^([a-z][a-z-]*)=([0-9]+)$ ]] || continue
+        phases_json+="${phases_json:+, }\"${BASH_REMATCH[1]}\": ${BASH_REMATCH[2]}"
+    done
+    [[ -z "$phases_json" ]] || phases_json=", \"phases\": {$phases_json}"
+    json_steps+=("{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained_here, \"seconds\": $step_seconds, \"exit\": $rc$phases_json}")
 done
 
 # The floors, judged on what is left after the run.

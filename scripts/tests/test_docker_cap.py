@@ -34,6 +34,13 @@ case "$1 ${2:-}" in
     echo /var/lib/docker
     ;;
 "builder du")
+    # STUB_DU_FAIL_AT=N: the Nth `builder du` of the run exits 42, as a daemon error would.
+    n=$(($(cat "$STUB_STATE.du" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$STUB_STATE.du"
+    if [[ "$n" == "${STUB_DU_FAIL_AT:-0}" ]]; then
+        echo "stub docker: builder du failed" >&2
+        exit 42
+    fi
     size="$(cat "$STUB_STATE")"
     printf 'Shared:\t\t0B\nPrivate:\t%s\nReclaimable:\t%s\nTotal:\t\t%s\n' \
         "$(human "$size")" "$(human "$size")" "$(human "$size")"
@@ -55,10 +62,15 @@ case "$1 ${2:-}" in
     awk -v s="$(cat "$STUB_STATE")" -v f="$freed" 'BEGIN { printf "%.0f\n", s - f }' >"$STUB_STATE"
     printf 'Total:\t%s\n' "$(human "$freed")"
     ;;
-"image prune" | "volume prune")
+"image prune")
     printf '%s\n' "$*" >>"$STUB_LOG"
     sleep "${STUB_PRUNE_SECONDS:-0}"
-    echo "Total reclaimed space: 0B"
+    echo "Total reclaimed space: ${STUB_IMAGES_FREED:-0B}"
+    ;;
+"volume prune")
+    printf '%s\n' "$*" >>"$STUB_LOG"
+    sleep "${STUB_PRUNE_SECONDS:-0}"
+    echo "Total reclaimed space: ${STUB_VOLUMES_FREED:-0B}"
     ;;
 *)
     echo "stub docker: unexpected args: $*" >&2
@@ -108,8 +120,9 @@ class DockerCapTest(unittest.TestCase):
             "XDG_RUNTIME_DIR": str(root),
         }
 
-    def run_cap(self, cache_bytes, pct, removes="", **extra):
+    def run_cap(self, cache_bytes, pct, removes="", expect_rc=0, **extra):
         self.state.write_text(f"{cache_bytes}\n")
+        Path(f"{self.state}.du").unlink(missing_ok=True)
         self.log.write_text("")
         result = subprocess.run(
             [str(SCRIPT)],
@@ -117,7 +130,7 @@ class DockerCapTest(unittest.TestCase):
             text=True,
             env={**self.env, "STUB_PCT": str(pct), "STUB_REMOVES": removes, **extra},
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, expect_rc, result.stdout + result.stderr)
         return result.stdout
 
     def builder_prunes(self):
@@ -210,6 +223,30 @@ class DockerCapTest(unittest.TestCase):
         self.assertIn("reached before the image passes; skipping them", out)
         self.assertIn("reached before the volume pass; skipping it", out)
         self.assertIn("docker-cap: reclaimed-bytes: 0\n", out)
+
+    def test_a_failed_measurement_inside_the_budget_finishes_the_run_and_exits_1(self):
+        """Sol's probe of 2026-12-16: the second `builder du` exited 42 after 0.23 s of a 30 s budget,
+        and the run exited 0, so box-cleanup counted a success and spent the hour. Only the budget
+        running out is forgiven; any other failed measurement lets the other phases finish, and the
+        run exits 1."""
+        out = self.run_cap(65.1 * GB, 97, removes=f"48:{GB}", expect_rc=1, DOCKER_CAP_BUDGET_SECONDS="30",
+                           STUB_DU_FAIL_AT="2")
+        self.assertEqual(self.prunes(), ["48h"])
+        self.assertEqual(self.cap_passes(), [])
+        self.assertIn("build cache size not read after the cache passes (docker builder du failed)", out)
+        log = self.log.read_text()
+        self.assertIn("image prune --force --filter until=24h", log)
+        self.assertIn("volume prune --force", log)
+        self.assertIn(f"docker-cap: reclaimed-bytes: {GB}\n", out)
+
+    def test_the_bytes_freed_are_counted_by_phase(self):
+        """`docker builder prune` ends with "Total:<tab>X", which the count did not read before
+        2026-12-16; images and volumes end with "Total reclaimed space: X"."""
+        out = self.run_cap(65.1 * GB, 97, removes=f"48:{10 * GB},24:{20 * GB}", STUB_IMAGES_FREED="3GB",
+                           STUB_VOLUMES_FREED="2MB")
+        self.assertIn(f"docker-cap: reclaimed-bytes: {30 * GB + 3 * GB + 2000000}\n", out)
+        self.assertIn(f"docker-cap: reclaimed-by-phase: builder-cache={30 * GB} images={3 * GB} volumes=2000000\n",
+                      out)
 
 
 if __name__ == "__main__":
