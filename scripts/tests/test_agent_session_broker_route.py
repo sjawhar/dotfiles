@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Every host session gets this machine's broker route, whatever shell started it.
+
+A session proves the machine's identity to the secrets broker and trades it for the token its
+Envoy hub and Dispatch requests carry. Without AGENT_SECRETS_MACHINE_IDENTITY the client trades
+nothing and says nothing about it, so every request goes unauthenticated. The route lives in
+/etc/profile.d/agent-secrets.sh, which ONLY A LOGIN SHELL reads: on 2026-12-16 two sessions
+launched from a tmux server whose shells never sourced it had sent 149 credential-less messages
+to the hub in a day, while the sessions launched from login shells on the same machine all
+carried tokens (dispatch://INFRA-7414).
+
+Technique: run the real scripts/agent-session with a DOTFILES_DIR of its own (the real
+agent-secrets/ is linked in, an agent-secrets-session that just execs), an environment built
+from scratch, and the two route files pointed at this tree. The agent is a script that prints
+what it was given.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+DOTFILES = Path(__file__).resolve().parents[2]
+SCRIPT = DOTFILES / "scripts" / "agent-session"
+USER = "agent-session-broker-route-test-user"
+ROUTE = (
+    "export AGENT_SECRETS_URL=https://broker.example\n"
+    "export AGENT_SECRETS_MACHINE_IDENTITY=metadata\n"
+    "export AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm\n"
+    "export AGENT_SECRETS_SIGNIN_CLIENT_ID=signin-client\n"
+)
+NAMES = (
+    "AGENT_SECRETS_MACHINE_IDENTITY",
+    "AGENT_SECRETS_MACHINE_AUDIENCE",
+    "AGENT_SECRETS_SIGNIN_CLIENT_ID",
+    "AGENT_SECRETS_URL",
+)
+
+
+def executable(path: Path, body: str) -> None:
+    _ = path.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+class AgentSessionBrokerRoute(unittest.TestCase):
+    root: Path
+    profile: Path
+    env_local: Path
+    base: dict[str, str]
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="agent-session-broker-route-"))
+        self.addCleanup(shutil.rmtree, self.root)
+        dotfiles = self.root / "dotfiles"
+        (dotfiles / "scripts").mkdir(parents=True)
+        executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
+        executable(dotfiles / "scripts" / "gh-agent-config", f'echo "{self.root}/gh"')
+        shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
+        (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets", target_is_directory=True)
+        self.profile = self.root / "profile.d-agent-secrets.sh"
+        self.env_local = self.root / "env.local"
+        # No AGENT_SECRETS_ variable and no session marker of the session running the tests: this
+        # is the environment of a shell that never read the route file, which is the case the
+        # launcher must cover.
+        self.base = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.root),
+            "USER": USER,
+            "DOTFILES_DIR": str(dotfiles),
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+            "XDG_CACHE_HOME": str(self.root / "cache"),
+            "AGENT_SESSION_NVME_HOME": str(self.root / "no-nvme-here"),
+            "DOTFILES_AGENT_SECRETS_PROFILE": str(self.profile),
+            "DOTFILES_AGENT_SECRETS_ENV_LOCAL": str(self.env_local),
+        }
+
+    def launch(self, **env: str) -> dict[str, str]:
+        """What the agent was given, for the variables this test reads."""
+        agent = self.root / "agent"
+        executable(agent, "\n".join(f'printf "{name}=%s\\n" "${{{name}-<unset>}}"' for name in NAMES))
+        result = subprocess.run(
+            [str(SCRIPT), str(agent)],
+            env={**self.base, **env},
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+    def test_a_session_whose_shell_never_read_the_route_file_still_gets_the_route(self) -> None:
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        given = self.launch()
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "signin-client")
+        # The broker's URL is not set here: scripts/agent-secrets-session sources
+        # agent-secrets/broker-url.sh, which owns that rule and records DOTFILES_AGENT_SECRETS_URL
+        # so a changed broker.env still reaches the session. The stub here does not source it.
+        self.assertEqual(given["AGENT_SECRETS_URL"], "<unset>")
+
+    def test_the_machines_own_file_is_read_before_the_provisioned_one(self) -> None:
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        _ = self.env_local.write_text(
+            "export AGENT_SECRETS_MACHINE_IDENTITY=metadata\n"
+            "export AGENT_SECRETS_MACHINE_AUDIENCE=from-env-local\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.launch()["AGENT_SECRETS_MACHINE_AUDIENCE"], "from-env-local")
+
+    def test_a_route_the_caller_already_has_is_kept_whole(self) -> None:
+        """A box, a test or a caller trading as another machine keeps the identity it was given,
+        and no part of the file's route is mixed into it."""
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        given = self.launch(AGENT_SECRETS_MACHINE_IDENTITY="kubernetes")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "kubernetes")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "<unset>")
+
+    def test_a_machine_with_no_route_file_gives_the_session_no_route(self) -> None:
+        """The control: without a route file the same launch sets nothing, so the identity above
+        came from the file."""
+        given = self.launch()
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "<unset>")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "<unset>")
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

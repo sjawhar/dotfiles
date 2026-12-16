@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -28,7 +29,23 @@ CLIENT = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(CLIENT)
 
 # Every variable the class reads, cleared before each case so the machine's own does not leak in.
-ENVOY_VARIABLES = ("ENVOY_CONFIG_FILE", "ENVOY_URL", "ENVOY_TOKEN", "XDG_CONFIG_HOME")
+# ENVOY_CREDENTIAL_COMMAND and the two route files are set to this case's own: with no token the
+# class asks the Dispatch CLI for a credential, and these cases are a machine that holds none,
+# so the stub answers as that machine's CLI does (exit 3) and the request goes as it always did.
+# scripts/tests/test_envoy_client_credential.py covers the machine that does hold one.
+ENVOY_VARIABLES = (
+    "ENVOY_CONFIG_FILE",
+    "ENVOY_URL",
+    "ENVOY_TOKEN",
+    "XDG_CONFIG_HOME",
+    "ENVOY_CREDENTIAL_COMMAND",
+    "AGENT_SECRETS_MACHINE_IDENTITY",
+    "DOTFILES_AGENT_SECRETS_PROFILE",
+    "DOTFILES_AGENT_SECRETS_ENV_LOCAL",
+    "OMP_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+)
+CREDENTIAL_STUB = '#!/bin/bash\necho "this machine holds no Envoy credential" >&2\nexit 3\n'
 
 
 class Listener:
@@ -82,6 +99,12 @@ class EnvoyClientCase(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix="envoy-client-test-"))
         self.addCleanup(self._clean)
         self.saved = {name: os.environ.pop(name, None) for name in ENVOY_VARIABLES}
+        stub = self.root / "dispatch"
+        stub.write_text(CREDENTIAL_STUB, encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        os.environ["ENVOY_CREDENTIAL_COMMAND"] = str(stub)
+        os.environ["DOTFILES_AGENT_SECRETS_PROFILE"] = str(self.root / "no-profile-file")
+        os.environ["DOTFILES_AGENT_SECRETS_ENV_LOCAL"] = str(self.root / "no-env-local")
         self.said: list[str] = []
 
     def _clean(self) -> None:
