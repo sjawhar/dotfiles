@@ -45,13 +45,13 @@ fi
 
 armed=0 already=0 left=0 failed=0 retired=0
 
-# The retired timers first: a link to a unit file ~/.dotfiles no longer has.
+# The retired timers first: a link that leads, however it is written (relative, or through another
+# name of ~/.dotfiles), to a unit file ~/.dotfiles no longer has.
 for link in "$HOME/.config/systemd/user"/*.timer; do
     [[ -L "$link" && ! -e "$link" ]] || continue
     name="${link##*/}"
-    target="$(readlink -- "$link")"
     for candidate in omp devbox; do
-        [[ "$target" == "$HOME/.dotfiles/$candidate/$name" ]] || continue
+        links_to "$link" "$HOME/.dotfiles/$candidate/$name" || continue
         if [[ "$check" == yes ]]; then
             echo "$name: ARMED, BUT ~/.dotfiles/$candidate NO LONGER HAS ITS UNIT"
             failed=$((failed + 1))

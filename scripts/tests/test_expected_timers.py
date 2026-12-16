@@ -10,6 +10,7 @@ whose ~/.dotfiles holds the list and the timer's units in omp/.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -49,13 +50,22 @@ class ExpectedTimers(unittest.TestCase):
         return subprocess.run(["bash", str(INSTALLER), *args], capture_output=True, text=True,
                               env={**self.env, **extra}, check=False, timeout=30)
 
-    def link_retired(self) -> list[Path]:
-        """The links devbox/install.sh made for a timer whose units this repository has since deleted."""
+    def link_retired(self, how: str = "absolute") -> list[Path]:
+        """The links devbox/install.sh made for a timer whose units this repository has since deleted:
+        absolute, relative, or through another name of the checkout ("alias": ~/.dotfiles is a link
+        to the real checkout, and the units link to the real path)."""
         self.user_units.mkdir(parents=True, exist_ok=True)
+        dotfiles = self.home / ".dotfiles"
+        if how == "alias":
+            real = self.home / "real-dotfiles"
+            _ = dotfiles.rename(real)
+            dotfiles.symlink_to(real)
+            dotfiles = real
         links: list[Path] = []
         for suffix in ("service", "timer"):
             link = self.user_units / f"gone.{suffix}"
-            link.symlink_to(self.home / ".dotfiles" / "devbox" / f"gone.{suffix}")
+            target = dotfiles / "devbox" / f"gone.{suffix}"
+            link.symlink_to(os.path.relpath(target, self.user_units) if how == "relative" else target)
             links.append(link)
         wants = self.user_units / "timers.target.wants"
         wants.mkdir()
@@ -94,14 +104,24 @@ class ExpectedTimers(unittest.TestCase):
         self.assertIn("--user enable --now demo.timer", self.calls())
         self.assertIn("0 already armed, 1 armed now, 0 left alone, 0 could not be armed", result.stdout)
 
-    def test_a_timer_whose_units_were_deleted_is_disarmed(self) -> None:
-        links = self.link_retired()
+    def assert_retired_timer_disarmed(self, how: str) -> None:
+        links = self.link_retired(how)
         result = self.install(STUB_ACTIVE="active")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("--user stop gone.timer", self.calls())
         for link in links:
             self.assertFalse(link.is_symlink(), link)
         self.assertIn(", 1 retired timers disarmed", result.stdout)
+
+    def test_a_timer_whose_units_were_deleted_is_disarmed(self) -> None:
+        self.assert_retired_timer_disarmed("absolute")
+
+    def test_a_relative_link_to_deleted_units_is_disarmed(self) -> None:
+        # Sol's review of b21d8881: a relative link escaped retirement.
+        self.assert_retired_timer_disarmed("relative")
+
+    def test_a_link_through_another_name_of_the_checkout_is_disarmed(self) -> None:
+        self.assert_retired_timer_disarmed("alias")
 
     def test_check_names_a_retired_timer_and_changes_nothing(self) -> None:
         links = self.link_retired()

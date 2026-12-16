@@ -121,8 +121,8 @@ export PLAYWRIGHT_SKIP_BROWSER_GC=1
 # Language caches on the big disk, where a machine has one (/mnt/nvme/$USER, as on the devboxes):
 # uv's cache (20 GB) and Go's module cache (9 GB) otherwise grow on a root disk shared with every
 # session (dispatch://INFRA-6). Go's build cache is one directory for every session and lane; an
-# agent removes the build caches by hand (devbox/box-cleanup.md). A venv on the root disk can no
-# longer hardlink from uv's cache, so uv falls back to copying.
+# agent removes the build caches by hand (devbox/agent-clean go-caches). A venv on the root disk
+# can no longer hardlink from uv's cache, so uv falls back to copying.
 # Guarded on the directory, so an agent box, which does not mount it, keeps the home defaults;
 # a value the caller already has wins.
 # On sami-devbox the losable part goes to the local-SSD scratch, /mnt/scratch/$USER, made at
@@ -142,7 +142,7 @@ if [ -d "/mnt/nvme/${USER:-$(id -un)}" ]; then
     # Puppeteer's browser downloads (2.2 GB and 0.7 GB), mise's version lists (1 GB), pip's wheels
     # (0.5 GB) and bun's install cache (11 GB) all sat on the root disk when it ran out on
     # 2026-10-30. Each tool creates its own directory, and a value the caller already has wins.
-    # An agent removes them by hand when the disk fills (devbox/box-cleanup.md).
+    # Nothing removes them on its own.
     export HF_HOME="${HF_HOME:-/mnt/nvme/${USER:-$(id -un)}/cache/huggingface}"
     export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/mnt/nvme/${USER:-$(id -un)}/cache/ms-playwright}"
     export MISE_CACHE_DIR="${MISE_CACHE_DIR:-/mnt/nvme/${USER:-$(id -un)}/cache/mise}"

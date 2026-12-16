@@ -13,6 +13,7 @@ arm_user_timer would have made.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tempfile
@@ -138,6 +139,34 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot tell whether demo.timer runs", result.stderr)
         self.assertTrue(timer.is_symlink())
+
+    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
+    def test_a_relative_link_to_a_gone_unit_is_taken_back(self) -> None:
+        # Sol's review of b21d8881: a relative link escaped retirement.
+        for suffix in ("timer", "service"):
+            self.link(suffix, Path(os.path.relpath(self.units / f"demo.{suffix}", self.user_units)))
+            (self.units / f"demo.{suffix}").unlink()
+        result = self.disarm()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for suffix in ("timer", "service"):
+            self.assertFalse((self.user_units / f"demo.{suffix}").is_symlink(), suffix)
+
+    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
+    def test_a_wants_link_of_the_same_name_to_another_unit_stays(self) -> None:
+        # Sol's review of b21d8881: a .wants link was matched by its name alone.
+        timer = self.link("timer")
+        (self.units / "demo.timer").unlink()
+        other = self.home / "elsewhere" / "demo.timer"
+        other.parent.mkdir()
+        _ = other.write_text("[Timer]\n")
+        mine, theirs = self.user_units / "timers.target.wants", self.user_units / "default.target.wants"
+        for wants, target in ((mine, timer), (theirs, other)):
+            wants.mkdir()
+            (wants / "demo.timer").symlink_to(target)
+        result = self.disarm()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((mine / "demo.timer").is_symlink())
+        self.assertTrue((theirs / "demo.timer").is_symlink())
 
 
 class DevboxInstallCleaners(unittest.TestCase):

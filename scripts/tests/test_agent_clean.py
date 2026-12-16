@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""devbox/agent-clean: the disk cleanup an agent runs by hand, which keeps whatever it cannot prove free.
+
+Each step removes only what no process holds and what holds no work, and every check fails closed: a
+scan of the processes that cannot read a live process whole, a container scan that fails or does not
+finish, a Docker query that fails, a pid file that cannot be read, or a git or jj check that fails,
+keeps what it was about and fails the run.
+
+Technique: the real script, run with its roots pointed at a scratch tree and HOME there too. `docker`
+is a stub driven by STUB_* variables that logs each call; its `exec` can run the script's in-container
+scan for real against this machine's /proc, with a PATH the test chooses. A process that holds a path
+is a real `sleep` or Python process; a process the scan cannot read, a zombie, a Go build or a Bazel
+server is a directory of a scratch /proc (AGENT_CLEAN_PROC).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import final, override
+
+SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
+IS_ROOT = os.getuid() == 0
+OLD = "2026-01-01T00:00:00.123456789Z"
+NEW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+DOCKER_STUB = r"""#!/bin/bash
+echo "$*" >>"$STUB_LOG"
+fail() { [[ " ${STUB_DOCKER_FAIL:-} " == *" $1 "* ]] && { echo "stub docker: $1 failed" >&2; exit 1; }; return 0; }
+case "$1 $2" in
+    "ps -q") fail ps; printf '%s\n' ${STUB_DOCKER_PS:-} ;;
+    "ps -aq") fail ps-a; printf '%s\n' ${STUB_DOCKER_PSA:-} ;;
+    "inspect --format") fail mounts; echo "${STUB_DOCKER_MOUNTS:-[]}" ;;
+    "exec -u")
+        fail exec
+        if [[ -n "${STUB_DOCKER_EXEC_REAL:-}" ]]; then exec env PATH="$STUB_DOCKER_EXEC_PATH" sh -c "$7"; fi
+        printf '%b' "${STUB_DOCKER_EXEC_OUT:-AGENT-CLEAN-DONE\n}" ;;
+    "image ls") fail image-ls; printf '%s\n' ${STUB_DOCKER_IMAGES:-} ;;
+    "image inspect") fail image-inspect; echo "${STUB_DOCKER_IMAGES_JSON:-[]}" ;;
+    "image rm") fail image-rm ;;
+    "image prune" | "builder prune") ;;
+    inspect*) fail containers; echo "${STUB_DOCKER_CONTAINERS_JSON:-[]}" ;;
+esac
+exit 0
+"""
+
+
+@final
+class AgentClean(unittest.TestCase):
+    root: Path = Path()
+    home: Path = Path()
+    log: Path = Path()
+    env: dict[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        stubs = self.root / "bin"
+        stubs.mkdir()
+        docker = stubs / "docker"
+        _ = docker.write_text(DOCKER_STUB, encoding="utf-8")
+        docker.chmod(0o755)
+        self.log = self.root / "docker.log"
+        self.env = {"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(self.home), "USER": os.environ.get("USER", "u"),
+                    "STUB_LOG": str(self.log), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
+                    "AGENT_CLEAN_GO_ROOTS": "", "AGENT_CLEAN_BAZEL_ROOTS": "", "AGENT_CLEAN_BUCK_ROOTS": "",
+                    "AGENT_CLEAN_WORKTREE_ROOTS": "", "AGENT_CLEAN_TEMP_ROOTS": ""}
+
+    def clean(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **extra}, capture_output=True,
+                              text=True, timeout=300, check=False)
+
+    def calls(self) -> list[str]:
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def hold(self, path: Path, how: str) -> None:
+        """A real process that holds PATH: as its working directory, or with a file in it open."""
+        if how == "cwd":
+            p = subprocess.Popen(["sleep", "120"], cwd=path)
+        else:
+            p = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); time.sleep(120)", str(path)])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        target = str(path)
+        for _ in range(100):
+            fd_dir = Path(f"/proc/{p.pid}/fd")
+            links = [os.readlink(fd_dir / f) for f in os.listdir(fd_dir)] if fd_dir.exists() else []
+            if os.readlink(f"/proc/{p.pid}/cwd") == target or target in links:
+                return
+            time.sleep(0.05)
+        self.fail(f"the holder never held {path}")
+
+    def fake_proc(self, pid: int, state: str = "S", comm: str = "x", cmdline: bytes = b"x\0",
+                  readable: bool = True) -> Path:
+        """A process of this user in a scratch /proc; not READABLE means its fd directory cannot be listed."""
+        proc = self.root / "proc"
+        d = proc / str(pid)
+        (d / "fd").mkdir(parents=True)
+        _ = (d / "stat").write_text(f"{pid} ({comm}) {state} 1 1 1\n", encoding="utf-8")
+        _ = (d / "comm").write_text(comm + "\n", encoding="utf-8")
+        _ = (d / "cmdline").write_bytes(cmdline)
+        _ = (d / "environ").write_bytes(b"")
+        _ = (d / "maps").write_text("", encoding="utf-8")
+        for name in ("cwd", "exe", "root"):
+            (d / name).symlink_to("/")
+        if not readable:
+            (d / "fd").chmod(0)
+            self.addCleanup((d / "fd").chmod, 0o755)
+        return proc
+
+    def aged(self) -> dict[str, str]:
+        """An age short enough that what the test made is already old."""
+        time.sleep(1.2)
+        return {"AGENT_CLEAN_TEMP_AGE": "1"}
+
+    def git(self, *args: str, cwd: Path) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                               "-c", "init.defaultBranch=main", *args], cwd=cwd, env=self.env, capture_output=True,
+                              text=True, check=True).stdout
+
+    def pushed_clone(self, where: Path) -> Path:
+        """A clone at WHERE whose one commit is on its remote."""
+        origin = self.root / f"origin-{where.name}.git"
+        _ = self.git("init", "-q", "--bare", str(origin), cwd=self.root)
+        _ = self.git("clone", "-q", str(origin), str(where), cwd=self.root)
+        _ = (where / "a.txt").write_text("a\n", encoding="utf-8")
+        _ = self.git("add", "a.txt", cwd=where)
+        _ = self.git("commit", "-qm", "a", cwd=where)
+        _ = self.git("push", "-q", "origin", "HEAD:main", cwd=where)
+        return where
+
+    # --- temp ----------------------------------------------------------------------------------
+
+    def temp_root(self) -> Path:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        self.env["AGENT_CLEAN_TEMP_ROOTS"] = str(tmp)
+        return tmp
+
+    def test_temp_removes_an_old_entry_and_keeps_owned_fresh_and_held_ones(self) -> None:
+        tmp = self.temp_root()
+        for name in ("old", "owned", "held"):
+            (tmp / name).mkdir()
+            _ = (tmp / name / "f").write_text("x", encoding="utf-8")
+        _ = (tmp / "owned" / "OWNER").write_text("01a00000-0000-0000-0000-000000000000\n", encoding="utf-8")
+        self.hold(tmp / "held", "cwd")
+        r = self.clean("--apply", "temp", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((tmp / "old").exists(), r.stdout)
+        self.assertTrue((tmp / "owned").exists(), r.stdout)
+        self.assertTrue((tmp / "held").exists(), r.stdout)
+        self.assertIn(f"keep {tmp}/owned: it has an OWNER file", r.stdout)
+        self.assertIn(f"keep {tmp}/held: a process holds {tmp}/held", r.stdout)
+        (tmp / "new").mkdir()
+        r = self.clean("--apply", "temp")
+        self.assertTrue((tmp / "new").exists(), r.stdout)
+        self.assertIn(f"keep {tmp}/new: {tmp}/new changed in the last 48 h", r.stdout)
+
+    def test_temp_keeps_an_entry_a_process_has_a_file_open_in(self) -> None:
+        tmp = self.temp_root()
+        (tmp / "open").mkdir()
+        _ = (tmp / "open" / "f").write_text("x", encoding="utf-8")
+        age = self.aged()
+        self.hold(tmp / "open" / "f", "file")
+        r = self.clean("--apply", "temp", **age)
+        self.assertTrue((tmp / "open").exists(), r.stdout)
+        self.assertIn(f"a process holds {tmp}/open/f", r.stdout)
+
+    def test_temp_keeps_a_repository_with_work_in_it(self) -> None:
+        # Sol's review of b21d8881: a fixture with an unpushed commit and an untracked file was deleted.
+        tmp = self.temp_root()
+        unpushed = self.pushed_clone(tmp / "unpushed" / "repo")
+        _ = (unpushed / "b.txt").write_text("b\n", encoding="utf-8")
+        _ = self.git("add", "b.txt", cwd=unpushed)
+        _ = self.git("commit", "-qm", "b", cwd=unpushed)
+        untracked = self.pushed_clone(tmp / "untracked")
+        _ = (untracked / "new.txt").write_text("new\n", encoding="utf-8")
+        stashed = self.pushed_clone(tmp / "stashed")
+        _ = (stashed / "a.txt").write_text("changed\n", encoding="utf-8")
+        _ = self.git("stash", "-q", cwd=stashed)
+        branch = self.pushed_clone(tmp / "branch")
+        _ = self.git("checkout", "-qb", "side", cwd=branch)
+        _ = self.git("commit", "-q", "--allow-empty", "-m", "side", cwd=branch)
+        _ = self.git("checkout", "-q", "main", cwd=branch)
+        unborn = tmp / "unborn"
+        unborn.mkdir()
+        _ = self.git("init", "-q", cwd=unborn)
+        clean = self.pushed_clone(tmp / "clean")
+        r = self.clean("--apply", "temp", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for kept, why in ((tmp / "unpushed", "HEAD has commits no remote branch has"),
+                          (untracked, "it has uncommitted changes or untracked files"),
+                          (stashed, "it has a stash"),
+                          (branch, "a local branch has commits no remote branch has"),
+                          (unborn, "failed in")):
+            self.assertTrue(kept.exists(), r.stdout)
+            self.assertRegex(r.stdout, f"keep {kept}: .*{why}")
+        self.assertFalse(clean.exists(), r.stdout)
+
+    @unittest.skipUnless(shutil.which("jj"), "needs jj")
+    def test_temp_keeps_a_jj_workspace_with_a_change_no_remote_has(self) -> None:
+        tmp = self.temp_root()
+        work = tmp / "jj"
+        work.mkdir()
+        _ = subprocess.run(["jj", "git", "init", str(work)], env={**self.env, "JJ_USER": "t", "JJ_EMAIL": "t@example.com"},
+                           capture_output=True, check=True)
+        _ = (work / "a.txt").write_text("a\n", encoding="utf-8")
+        r = self.clean("--apply", "temp", **self.aged())
+        self.assertTrue(work.exists(), r.stdout)
+        self.assertRegex(r.stdout, f"keep {work}: .*jj")
+
+    def test_temp_removes_in_counted_batches(self) -> None:
+        tmp = self.temp_root()
+        for name in ("a", "b", "c"):
+            (tmp / name).mkdir()
+        r = self.clean("--apply", "temp", AGENT_CLEAN_BATCH="2", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("temp: 3 of 3 entries", r.stdout)
+        self.assertIn("temp: 2 of 3 done", r.stdout)
+        self.assertIn("temp: 3 of 3 done", r.stdout)
+        self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_a_dry_run_removes_nothing(self) -> None:
+        tmp = self.temp_root()
+        (tmp / "old").mkdir()
+        r = self.clean("temp", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {tmp}/old", r.stdout)
+        self.assertTrue((tmp / "old").exists())
+
+    # --- the process scans fail closed ---------------------------------------------------------
+
+    @unittest.skipIf(IS_ROOT, "root reads every directory")
+    def test_a_live_process_of_this_user_that_cannot_be_read_keeps_everything(self) -> None:
+        # Sol's review of b21d8881: failed scan streams were accepted as a finished scan.
+        tmp = self.temp_root()
+        (tmp / "old").mkdir()
+        proc = self.fake_proc(4242, readable=False)
+        r = self.clean("--apply", "temp", AGENT_CLEAN_PROC=str(proc), **self.aged())
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue((tmp / "old").exists(), r.stdout)
+        self.assertIn("process 4242, this user's, could not be read whole", r.stdout)
+        self.assertIn("the scan of what processes hold is not complete", r.stdout)
+
+    @unittest.skipIf(IS_ROOT, "root reads every directory")
+    def test_a_process_that_exited_while_it_was_read_is_not_a_failure(self) -> None:
+        tmp = self.temp_root()
+        (tmp / "old").mkdir()
+        proc = self.fake_proc(4242, state="Z", readable=False)
+        r = self.clean("--apply", "temp", AGENT_CLEAN_PROC=str(proc), **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((tmp / "old").exists(), r.stdout)
+
+    def test_a_container_scan_that_fails_or_does_not_finish_keeps_everything(self) -> None:
+        tmp = self.temp_root()
+        (tmp / "old").mkdir()
+        age = self.aged()
+        for case, extra, said in (
+                ("docker ps fails", {"STUB_DOCKER_FAIL": "ps"}, "docker ps failed"),
+                ("docker inspect fails", {"STUB_DOCKER_PS": "c1", "STUB_DOCKER_FAIL": "mounts"}, "docker inspect c1 failed"),
+                ("docker exec fails", {"STUB_DOCKER_PS": "c1", "STUB_DOCKER_FAIL": "exec"}, "the scan inside c1 failed"),
+                ("the scan does not finish", {"STUB_DOCKER_PS": "c1", "STUB_DOCKER_EXEC_OUT": "/x\\n"},
+                 "the scan inside c1 is not complete: it did not finish"),
+                ("a process there is unreadable", {"STUB_DOCKER_PS": "c1",
+                                                   "STUB_DOCKER_EXEC_OUT": "AGENT-CLEAN-ERR process 7 could not be read\\nAGENT-CLEAN-DONE\\n"},
+                 "process 7 could not be read")):
+            with self.subTest(case=case):
+                r = self.clean("--apply", "temp", **age, **extra)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertTrue((tmp / "old").exists(), r.stdout)
+                self.assertIn(said, r.stdout)
+
+    def test_the_container_scan_fails_on_a_missing_tool_and_on_a_process_it_cannot_read(self) -> None:
+        # The real in-container scan, run here: without readlink it says so; as this user, every other
+        # user's live process is one it cannot read.
+        tmp = self.temp_root()
+        (tmp / "old").mkdir()
+        age = self.aged()
+        bare = self.root / "bare-bin"
+        bare.mkdir()
+        for tool in ("sh", "cat", "ls", "tr"):
+            found = shutil.which(tool)
+            assert found is not None
+            (bare / tool).symlink_to(found)
+        cases = [("no readlink", str(bare), "the container has no readlink")]
+        if not IS_ROOT and any(os.stat(f"/proc/{p}").st_uid != os.getuid() for p in os.listdir("/proc") if p.isdigit()):
+            cases.append(("another user's process", os.environ["PATH"], "could not be read"))
+        for case, path, said in cases:
+            with self.subTest(case=case):
+                r = self.clean("--apply", "temp", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1",
+                               STUB_DOCKER_EXEC_PATH=path, **age)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertTrue((tmp / "old").exists(), r.stdout)
+                self.assertIn(said, r.stdout)
+
+    def test_what_a_box_uses_or_has_bound_in_is_kept(self) -> None:
+        tmp = self.temp_root()
+        for name in ("used", "bound", "parent-bound"):
+            (tmp / name / "sub").mkdir(parents=True)
+        age = self.aged()
+        r = self.clean("--apply", "temp", STUB_DOCKER_PS="c1",
+                       STUB_DOCKER_MOUNTS=json.dumps([{"Source": str(tmp / "bound")}, {"Source": str(tmp)}]),
+                       STUB_DOCKER_EXEC_OUT=f"{tmp}/used/sub/file\\nTMPDIR=/elsewhere\\nAGENT-CLEAN-DONE\\n", **age)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((tmp / "used").exists(), r.stdout)
+        self.assertTrue((tmp / "bound").exists(), r.stdout)
+        # A box that has the whole root bound uses no entry of it by that alone.
+        self.assertFalse((tmp / "parent-bound").exists(), r.stdout)
+
+    # --- go-caches -----------------------------------------------------------------------------
+
+    def go_cache(self, name: str) -> Path:
+        scratch = self.root / "scratch"
+        cache = scratch / name / "gocache"
+        cache.mkdir(parents=True)
+        _ = (cache / "trim.txt").write_text("1\n", encoding="utf-8")
+        _ = (cache / "README").write_text("This directory holds cached build artifacts from the Go build system.\n",
+                                          encoding="utf-8")
+        (cache / "ab").mkdir()
+        _ = (cache / "ab" / "entry-d").write_text("x", encoding="utf-8")
+        self.env["AGENT_CLEAN_GO_ROOTS"] = str(scratch)
+        return cache
+
+    def test_go_caches_go_whole_unless_a_go_build_runs_or_a_file_is_open(self) -> None:
+        free, held = self.go_cache("a"), self.go_cache("b")
+        self.hold(held / "ab" / "entry-d", "file")
+        r = self.clean("--apply", "go-caches")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(free.exists(), r.stdout)
+        self.assertEqual(list(free.parent.iterdir()), [], "the renamed copy is gone too")
+        self.assertTrue(held.exists(), r.stdout)
+        self.assertIn(f"keep {held}: a process holds {held}/ab/entry-d", r.stdout)
+
+    def test_go_caches_stay_while_a_go_build_runs_or_cannot_be_ruled_out(self) -> None:
+        cache = self.go_cache("a")
+        proc = self.fake_proc(4242, comm="go1.27.3")
+        r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(cache.exists(), r.stdout)
+        self.assertIn("a Go build runs (4242 go1.27.3)", r.stdout)
+        if not IS_ROOT:
+            (proc / "4242" / "comm").chmod(0)
+            r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertTrue(cache.exists(), r.stdout)
+            self.assertIn("cannot tell whether a Go build runs", r.stdout)
+
+    # --- bazel ---------------------------------------------------------------------------------
+
+    def bazel_base(self, name: str, pid: str | None) -> Path:
+        root = self.root / "bazel"
+        base = root / name
+        (base / "server").mkdir(parents=True)
+        (base / "execroot" / "ro").mkdir(parents=True)
+        _ = (base / "execroot" / "ro" / "f").write_text("x", encoding="utf-8")
+        (base / "execroot" / "ro").chmod(0o555)
+        self.addCleanup(lambda: (base / "execroot" / "ro").exists() and (base / "execroot" / "ro").chmod(0o755))
+        if pid is not None:
+            _ = (base / "server" / "server.pid.txt").write_text(pid, encoding="utf-8")
+        self.env["AGENT_CLEAN_BAZEL_ROOTS"] = str(root)
+        return base
+
+    def test_bazel_removes_an_output_base_whose_server_ended_and_keeps_the_rest(self) -> None:
+        ended = self.bazel_base("ended", "4194303999")
+        no_pid = self.bazel_base("never", None)
+        running = self.bazel_base("running", str(os.getpid()))
+        garbled = self.bazel_base("garbled", "not a pid")
+        r = self.clean("--apply", "bazel")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(ended.exists(), r.stdout)
+        self.assertFalse(no_pid.exists(), r.stdout)
+        self.assertIn(f"keep {running}: its server, pid {os.getpid()}, runs", r.stdout)
+        self.assertIn(f"keep {garbled}: its server.pid.txt holds no pid", r.stdout)
+
+    @unittest.skipIf(IS_ROOT, "root reads every file")
+    def test_bazel_keeps_an_output_base_whose_pid_file_cannot_be_read(self) -> None:
+        base = self.bazel_base("hidden", "1")
+        (base / "server" / "server.pid.txt").chmod(0)
+        r = self.clean("--apply", "bazel")
+        self.assertTrue(base.exists(), r.stdout)
+        self.assertIn(f"keep {base}: its server's pid cannot be read", r.stdout)
+
+    def test_bazel_keeps_the_shared_caches_while_any_server_runs(self) -> None:
+        self.bazel_base("ended", "4194303999")
+        shared = self.root / "bazel" / "cache"
+        (shared / "repos").mkdir(parents=True)
+        proc = self.fake_proc(4242, cmdline=b"bazel(x)\0-jar\0/install/A-server.jar\0")
+        r = self.clean("--apply", "bazel", AGENT_CLEAN_PROC=str(proc))
+        self.assertTrue(shared.exists(), r.stdout)
+        self.assertIn(f"keep {shared}: a Bazel server runs (4242 x)", r.stdout)
+        r = self.clean("--apply", "bazel")
+        self.assertFalse(shared.exists(), r.stdout)
+
+    # --- buck2 ---------------------------------------------------------------------------------
+
+    def test_buck2_removes_a_buck_out_nothing_holds(self) -> None:
+        src = self.root / "src"
+        free, held = src / "a" / "buck-out", src / "b" / "buck-out"
+        for out in (free, held):
+            (out / "v2").mkdir(parents=True)
+            _ = (out / "v2" / "db").write_text("x", encoding="utf-8")
+        self.hold(held / "v2" / "db", "file")
+        r = self.clean("--apply", "buck2", AGENT_CLEAN_BUCK_ROOTS=str(src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(free.exists(), r.stdout)
+        self.assertTrue(held.exists(), r.stdout)
+
+    # --- worktrees -----------------------------------------------------------------------------
+
+    def test_worktrees_go_only_when_clean_and_pushed(self) -> None:
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees = main / ".worktrees"
+        for name in ("clean", "dirty", "unpushed"):
+            _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
+        _ = (trees / "dirty" / "new.txt").write_text("new\n", encoding="utf-8")
+        _ = self.git("commit", "-q", "--allow-empty", "-m", "local", cwd=trees / "unpushed")
+        # Another branch's local commit stays in the repository when a worktree goes, so it keeps none.
+        _ = self.git("branch", "side", cwd=main)
+        _ = self.git("commit", "-q", "--allow-empty", "-m", "main's own", cwd=main)
+        r = self.clean("--apply", "worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((trees / "clean").exists(), r.stdout)
+        self.assertNotIn(str(trees / "clean"), self.git("worktree", "list", cwd=main))
+        self.assertRegex(r.stdout, f"keep {trees}/dirty: .*untracked files")
+        self.assertRegex(r.stdout, f"keep {trees}/unpushed: .*HEAD has commits no remote branch has")
+
+    # --- docker --------------------------------------------------------------------------------
+
+    def images(self) -> dict[str, str]:
+        rows: list[tuple[str, str, list[str]]] = [("sha256:used", OLD, ["r/used:1"]),
+                                                  ("sha256:keep", OLD, ["r/x:keep", "r/x:1"]),
+                                                  ("sha256:young", NEW, ["r/young:1"]),
+                                                  ("sha256:old", OLD, ["r/old:1", "r/old:2"]),
+                                                  ("sha256:bare", OLD, [])]
+        images = [{"Id": i, "Created": c, "RepoTags": t} for i, c, t in rows]
+        return {"STUB_DOCKER_PSA": "c1", "STUB_DOCKER_CONTAINERS_JSON": json.dumps([{"Image": "sha256:used"}]),
+                "STUB_DOCKER_IMAGES": " ".join(i for i, _, _ in rows), "STUB_DOCKER_IMAGES_JSON": json.dumps(images)}
+
+    def test_docker_removes_only_unused_old_unpinned_images(self) -> None:
+        r = self.clean("--apply", "docker", **self.images())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        removed = [c for c in self.calls() if c.startswith("image rm")]
+        self.assertEqual(removed, ["image rm r/old:1 r/old:2 sha256:bare"])
+        self.assertIn("builder prune --force --filter until=168h", self.calls())
+
+    def test_docker_removes_no_image_when_a_query_fails(self) -> None:
+        # Sol's review of d2443b21: a failed used-image query still reached `image rm`.
+        for failing in ("ps-a", "containers", "image-ls", "image-inspect"):
+            with self.subTest(failing=failing):
+                self.log.unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", STUB_DOCKER_FAIL=failing, **self.images())
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("docker: remove no image", r.stdout)
+                self.assertEqual([c for c in self.calls() if c.startswith("image rm")], [])
+
+    def test_an_unknown_step_is_refused(self) -> None:
+        r = self.clean("--apply", "everything")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("usage: agent-clean", r.stderr)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

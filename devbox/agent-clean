@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""agent-clean: the disk cleanup an agent runs by hand on a dev box (devbox/box-cleanup.md).
+
+    agent-clean [--apply] STEP...     STEP: go-caches bazel buck2 worktrees temp docker, or all
+
+Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
+the rest. Each step prints the disks' free space before and after it.
+
+Every check fails closed. A check that fails, or an answer that cannot be read whole, keeps the
+thing it was about; a scan of the processes that is not complete keeps everything its step would
+remove. What a process holds is read from /proc for this user's processes (working directory,
+executable, root, open files, mapped files, paths in its arguments and environment) and, inside
+each running container (every agent box is one), for every process there, as root in that
+container. A process of another user outside a container is not read: the kernel shows this user
+nothing it holds. A path is in use when a held path is that path or under it.
+
+The steps, biggest first:
+  go-caches  each Go build cache (a directory holding trim.txt and Go's README) goes whole, renamed
+             away first, but only while no go, compile or link process runs on the box for any user
+  bazel      each Bazel output base whose server is not running; the repository cache and the
+             unpacked releases only while no Bazel server runs at all
+  buck2      each buck-out directory
+  worktrees  each linked git worktree with no uncommitted change, no untracked file and every
+             commit on a remote branch (and, in a jj workspace, no unpushed change), through
+             `git worktree remove`
+  temp       each top-level entry of the temporary and session roots in which nothing changed for
+             AGENT_CLEAN_TEMP_AGE seconds (2 days), with no OWNER file, owned by this user
+             throughout, and holding no git or jj repository with work in it; removed in batches
+  docker     build records unused for 7 days, untagged images over 7 days old, and tagged images no
+             container uses that are over 7 days old and tagged neither :pin nor :keep
+
+Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
+whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
+AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_TEMP_ROOTS; AGENT_CLEAN_TEMP_AGE
+(seconds), AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_BATCH (entries per temp batch).
+"""
+
+from __future__ import annotations
+
+import bisect
+import datetime
+import glob
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+
+USER = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+HOME = os.path.expanduser("~")
+PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
+REAL_PROC = os.path.realpath(PROC) == "/proc"
+GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
+BAZEL_SERVER = b"A-server.jar"
+GO_README = "This directory holds cached build artifacts from the Go build system"
+MARK = "AGENT-CLEAN"
+
+# Run as root inside a container: what every process there holds, one path or string a line, then
+# MARK-DONE. A process it cannot read whole while it is still alive, or a tool it lacks, gives a
+# MARK-ERR line; a process that exits while it is read is skipped.
+BOX_SCRIPT = r"""
+for t in cat ls readlink tr; do
+    command -v "$t" >/dev/null 2>&1 || { echo "AGENT-CLEAN-ERR the container has no $t"; exit 0; }
+done
+alive() {
+    stat=$(cat "$1/stat" 2>/dev/null) || return 1
+    s=${stat##*) }
+    case ${s%% *} in Z|X) return 1;; esac
+}
+dump() {
+    for l in cwd exe root; do readlink "$1/$l" || return 1; done
+    ls "$1/fd" >/dev/null || return 1
+    for l in "$1"/fd/*; do
+        [ -L "$l" ] || continue
+        readlink "$l" || { [ -L "$l" ] && return 1; }
+    done
+    while read -r _a _b _c _d _e path; do
+        case $path in /*) printf '%s\n' "$path";; esac
+    done <"$1/maps" || return 1
+    tr '\0' '\n' <"$1/cmdline" || return 1
+    echo
+    tr '\0' '\n' <"$1/environ" || return 1
+    echo
+}
+for d in /proc/[0-9]*; do
+    alive "$d" || continue
+    if out=$(dump "$d" 2>/dev/null); then
+        printf '%s\n' "$out"
+    elif alive "$d"; then
+        echo "AGENT-CLEAN-ERR process ${d#/proc/} could not be read"
+    fi
+done
+echo AGENT-CLEAN-DONE
+"""
+
+
+def say(message: str) -> None:
+    print(f"agent-clean: {message}", flush=True)
+
+
+def roots(name: str, default: str) -> list[str]:
+    """The directories setting NAME names, globs expanded, that exist."""
+    found: list[str] = []
+    for word in os.environ.get(name, default).split():
+        for path in sorted(glob.glob(os.path.expanduser(word))):
+            if os.path.isdir(path) and not os.path.islink(path):
+                found.append(path)
+    return found
+
+
+def run(args: list[str], cwd: str | None = None, timeout: int = 600) -> subprocess.CompletedProcess[str] | None:
+    """ARGS' result, or None when it could not be run or ran past TIMEOUT."""
+    try:
+        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def disks() -> None:
+    paths = [p for p in ("/", "/mnt/scratch", "/mnt/nvme") if os.path.isdir(p)]
+    r = run(["df", "-h", "--output=target,avail,pcent", *paths], timeout=60)
+    print(r.stdout.rstrip() if r is not None and r.returncode == 0 else "agent-clean: df failed", flush=True)
+
+
+# --- what the processes hold --------------------------------------------------------------------
+
+PATH_IN_TEXT = re.compile(r"/[^\s:;'\"=,|&<>()]+")
+
+
+def paths_in(text: str) -> list[str]:
+    """Every absolute path TEXT holds: itself, a value after `=`, or one of `:`-separated values."""
+    return PATH_IN_TEXT.findall(text)
+
+
+def state_of(pid_dir: str) -> str | None:
+    """The process's one-letter state, or None when it is gone."""
+    try:
+        with open(os.path.join(pid_dir, "stat"), "rb") as f:
+            raw = f.read().decode(errors="replace")
+    except FileNotFoundError:
+        return None
+    rest = raw.rsplit(")", 1)[-1].split()
+    return rest[0] if rest else None
+
+
+def exited(pid_dir: str) -> bool:
+    return state_of(pid_dir) in (None, "Z", "X")
+
+
+class Scan:
+    """What every process this script can read holds, and why the scan is not complete, if it is not."""
+
+    def __init__(self) -> None:
+        self.held: set[str] = set()
+        self.problems: list[str] = []
+        self.ordered: list[str] = []
+
+    def add(self, path: str) -> None:
+        if path.startswith("/"):
+            self.held.add(os.path.normpath(path))
+            self.held.add(os.path.realpath(path))
+
+    def finish(self) -> None:
+        self.ordered = sorted(self.held)
+
+    def user_of(self, path: str) -> str | None:
+        """A held path at or under PATH, or None."""
+        p = os.path.realpath(path)
+        for q in (p, os.path.normpath(path)):
+            if q in self.held:
+                return q
+            i = bisect.bisect_left(self.ordered, q + "/")
+            if i < len(self.ordered) and self.ordered[i].startswith(q + "/"):
+                return self.ordered[i]
+        return None
+
+
+def scan_host(scan: Scan) -> None:
+    """This user's processes; another user's cannot be read and are skipped."""
+    me = os.getuid()
+    seen_self = False
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError as e:
+        scan.problems.append(f"cannot list {PROC}: {e}")
+        return
+    for pid in pids:
+        d = os.path.join(PROC, pid)
+        try:
+            if os.stat(d).st_uid != me:
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            scan.problems.append(f"cannot stat process {pid}: {e}")
+            continue
+        if exited(d):
+            continue
+        try:
+            for name in ("cwd", "exe", "root"):
+                scan.add(os.readlink(os.path.join(d, name)))
+            fd_dir = os.path.join(d, "fd")
+            for fd in os.listdir(fd_dir):
+                try:
+                    scan.add(os.readlink(os.path.join(fd_dir, fd)))
+                except FileNotFoundError:
+                    continue  # closed while the directory was read
+            with open(os.path.join(d, "maps"), "rb") as f:
+                for line in f.read().decode(errors="replace").splitlines():
+                    parts = line.split(None, 5)
+                    if len(parts) == 6:
+                        scan.add(parts[5])
+            for name in ("cmdline", "environ"):
+                with open(os.path.join(d, name), "rb") as f:
+                    for word in f.read().split(b"\0"):
+                        for path in paths_in(word.decode(errors="replace")):
+                            scan.add(path)
+        except OSError as e:
+            if not exited(d):
+                scan.problems.append(f"process {pid}, this user's, could not be read whole: {e}")
+            continue
+        if int(pid) == os.getpid():
+            seen_self = True
+    if REAL_PROC and not seen_self:
+        scan.problems.append("the scan of /proc did not list this process")
+
+
+def scan_boxes(scan: Scan) -> None:
+    """Every process inside each running container, and the paths bound into it."""
+    r = run(["docker", "ps", "-q", "--no-trunc"], timeout=120)
+    if r is None or r.returncode != 0:
+        scan.problems.append(f"docker ps failed: {r.stderr.strip() if r else 'could not run it'}")
+        return
+    for cid in r.stdout.split():
+        m = run(["docker", "inspect", "--format", "{{json .Mounts}}", cid], timeout=120)
+        try:
+            if m is None or m.returncode != 0:
+                raise ValueError(m.stderr.strip() if m else "could not run it")
+            for mount in json.loads(m.stdout) or []:
+                scan.add(str(mount.get("Source", "")))
+        except (ValueError, AttributeError) as e:
+            scan.problems.append(f"docker inspect {cid[:12]} failed: {e}")
+            continue
+        x = run(["docker", "exec", "-u", "0", cid, "sh", "-c", BOX_SCRIPT], timeout=300)
+        if x is None or x.returncode != 0:
+            scan.problems.append(f"the scan inside {cid[:12]} failed: {x.stderr.strip() if x else 'could not run it'}")
+            continue
+        lines = x.stdout.splitlines()
+        errors = [line for line in lines if line.startswith(f"{MARK}-ERR")]
+        if errors or not lines or lines[-1] != f"{MARK}-DONE":
+            scan.problems.append(f"the scan inside {cid[:12]} is not complete: {errors[0] if errors else 'it did not finish'}")
+            continue
+        for line in lines[:-1]:
+            for path in paths_in(line):
+                scan.add(path)
+
+
+def scan_processes() -> Scan:
+    scan = Scan()
+    scan_host(scan)
+    scan_boxes(scan)
+    scan.finish()
+    for problem in scan.problems:
+        say(f"cannot tell what holds what: {problem}")
+    return scan
+
+
+def running(predicate: str) -> tuple[list[str], list[str]]:
+    """The processes of any user that PREDICATE ("go" or "bazel") matches, as "pid name", and why the
+    answer is not complete."""
+    found: list[str] = []
+    problems: list[str] = []
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError as e:
+        return found, [f"cannot list {PROC}: {e}"]
+    for pid in pids:
+        d = os.path.join(PROC, pid)
+        try:
+            with open(os.path.join(d, "comm"), "rb") as f:
+                comm = f.read().decode(errors="replace").strip()
+            if predicate == "go":
+                hit = GO_PROCESS.fullmatch(comm) is not None
+            else:
+                with open(os.path.join(d, "cmdline"), "rb") as f:
+                    hit = BAZEL_SERVER in f.read()
+        except OSError as e:
+            if not exited(d):
+                problems.append(f"process {pid} could not be read: {e}")
+            continue
+        if hit and not exited(d):
+            found.append(f"{pid} {comm}")
+    return found, problems
+
+
+def mounts_inside(path: str) -> str | None:
+    """A mount point at or under PATH, from this process's mount table, or None (or the reason the
+    table cannot be read, which keeps PATH too)."""
+    p = os.path.realpath(path)
+    try:
+        with open("/proc/self/mountinfo", "rb") as f:
+            table = f.read().decode(errors="replace")
+    except OSError as e:
+        return f"the mount table cannot be read: {e}"
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+        if point == p or point.startswith(p + "/"):
+            return f"a filesystem is mounted at {point}"
+    return None
+
+
+# --- repositories ------------------------------------------------------------------------------
+
+
+def git_work(repo: str, whole: bool) -> str | None:
+    """Why the git repository or worktree at REPO holds work, or None when it holds none: a change or
+    an untracked file, or a HEAD commit no remote branch has. WHOLE, for a repository whose own .git
+    directory goes with it, also counts its other local branches and its stashes; a linked worktree's
+    removal leaves those in the repository it belongs to."""
+    git = ["git", "--no-optional-locks", "-C", repo]
+    checks = [(["status", "--porcelain=v1", "--untracked-files=all"], "it has uncommitted changes or untracked files"),
+              (["log", "--oneline", "-1", "HEAD", "--not", "--remotes"], "HEAD has commits no remote branch has")]
+    if whole:
+        checks += [(["log", "--oneline", "-1", "--branches", "--not", "--remotes"], "a local branch has commits no remote branch has"),
+                   (["stash", "list"], "it has a stash")]
+    for args, reason in checks:
+        r = run(git + args, timeout=300)
+        if r is None or r.returncode != 0:
+            return f"`git {' '.join(args)}` failed in {repo}"
+        if r.stdout.strip():
+            return f"{repo}: {reason}"
+    return None
+
+
+def jj_work(repo: str) -> str | None:
+    """Why the jj workspace at REPO holds work: a non-empty change no remote bookmark has."""
+    r = run(["jj", "-R", repo, "log", "--no-graph", "-r", "(::visible_heads() ~ ::remote_bookmarks()) ~ empty()",
+             "-T", 'commit_id ++ "\\n"'], timeout=300)
+    if r is None or r.returncode != 0:
+        return f"`jj log` failed in {repo}"
+    if r.stdout.strip():
+        return f"{repo}: a jj change no remote bookmark has"
+    return None
+
+
+# --- removal -----------------------------------------------------------------------------------
+
+
+def remove(path: str, apply: bool, writable: bool = False) -> bool:
+    """Remove PATH: renamed to a sibling first, so a reader sees all of it or none, then rm -rf on
+    its own filesystem only. WRITABLE gives write access back first (Bazel makes parts read-only)."""
+    if not apply:
+        say(f"would remove {path}")
+        return True
+    sibling = f"{path}.agent-clean-removing.{os.getpid()}"
+    try:
+        os.rename(path, sibling)
+    except OSError as e:
+        say(f"FAILED to remove {path}: {e}")
+        return False
+    if writable:
+        _ = run(["chmod", "-R", "u+w", "--", sibling], timeout=3600)
+    _ = run(["rm", "-rf", "--one-file-system", "--", sibling], timeout=36000)
+    if os.path.lexists(sibling):
+        say(f"FAILED to remove all of {path}; what is left is {sibling}")
+        return False
+    say(f"removed {path}")
+    return True
+
+
+class Step:
+    def __init__(self, apply: bool) -> None:
+        self.apply = apply
+        self.ok = True
+
+    def keep(self, path: str, why: str) -> None:
+        say(f"keep {path}: {why}")
+
+    def guarded(self, path: str, scan: Scan) -> str | None:
+        """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
+        complete keeps PATH and fails the step."""
+        if scan.problems:
+            self.ok = False
+            return "the scan of what processes hold is not complete"
+        user = scan.user_of(path)
+        if user is not None:
+            return f"a process holds {user}"
+        return mounts_inside(path)
+
+
+def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = ()) -> list[str]:
+    """The directories under TOP, at most DEPTH below it, that MATCH, not descending into a match or
+    into a name in PRUNE; symlinks are not followed."""
+    found: list[str] = []
+    stack = [(top, 0)]
+    while stack:
+        here, level = stack.pop()
+        try:
+            entries = list(os.scandir(here))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if match(e.path):
+                found.append(e.path)
+            elif level + 1 < depth and e.name not in prune:
+                stack.append((e.path, level + 1))
+    return sorted(found)
+
+
+def is_go_cache(path: str) -> bool:
+    try:
+        with open(os.path.join(path, "README"), encoding="utf-8", errors="replace") as f:
+            first = f.readline()
+    except OSError:
+        return False
+    return os.path.isfile(os.path.join(path, "trim.txt")) and first.startswith(GO_README)
+
+
+def step_go_caches(step: Step) -> None:
+    caches = [c for root in roots("AGENT_CLEAN_GO_ROOTS", f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/.cache")
+              for c in find_dirs(root, 4, is_go_cache, (".git", "node_modules"))]
+    if not caches:
+        say("go-caches: no Go build cache found")
+        return
+    scan = scan_processes()
+    checked = 0.0
+    builds: list[str] = []
+    problems: list[str] = []
+    for cache in caches:
+        # Read again before each cache, at most every 5 s: a walk of /proc is not free.
+        if time.monotonic() - checked > 5:
+            builds, problems = running("go")
+            checked = time.monotonic()
+        if problems:
+            step.keep(cache, f"cannot tell whether a Go build runs ({problems[0]})")
+            step.ok = False
+            continue
+        if builds:
+            step.keep(cache, f"a Go build runs ({', '.join(builds)})")
+            continue
+        why = step.guarded(cache, scan)
+        if why:
+            step.keep(cache, why)
+            continue
+        step.ok = remove(cache, step.apply) and step.ok
+        checked = 0.0
+
+
+def step_bazel(step: Step) -> None:
+    scan = scan_processes()
+    for root in roots("AGENT_CLEAN_BAZEL_ROOTS", f"~/.cache/bazel/_bazel_{USER}"):
+        try:
+            entries = sorted(e.path for e in os.scandir(root) if e.is_dir(follow_symlinks=False))
+        except OSError as e:
+            say(f"bazel: cannot read {root}: {e}")
+            step.ok = False
+            continue
+        for base in entries:
+            name = os.path.basename(base)
+            if name in ("cache", "install"):
+                servers, problems = running("bazel")
+                if problems or servers:
+                    step.keep(base, f"a Bazel server runs ({', '.join(servers)})" if servers
+                              else f"cannot tell whether a Bazel server runs ({problems[0]})")
+                    step.ok = step.ok and not problems
+                    continue
+            elif not (os.path.isdir(os.path.join(base, "server")) or os.path.isdir(os.path.join(base, "execroot"))):
+                continue
+            else:
+                pid_file = os.path.join(base, "server", "server.pid.txt")
+                if os.path.lexists(pid_file):
+                    try:
+                        with open(pid_file, encoding="utf-8") as f:
+                            pid = f.read().strip()
+                    except OSError as e:
+                        step.keep(base, f"its server's pid cannot be read: {e}")
+                        continue
+                    if not pid.isdigit():
+                        step.keep(base, f"its server.pid.txt holds no pid ({pid!r})")
+                        continue
+                    if not exited(os.path.join(PROC, pid)):
+                        step.keep(base, f"its server, pid {pid}, runs")
+                        continue
+            why = step.guarded(base, scan)
+            if why:
+                step.keep(base, why)
+                continue
+            step.ok = remove(base, step.apply, writable=True) and step.ok
+
+
+def step_buck2(step: Step) -> None:
+    outs = [b for root in roots("AGENT_CLEAN_BUCK_ROOTS", f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt")
+            for b in find_dirs(root, 4, lambda p: os.path.basename(p) == "buck-out", (".git", ".jj", "node_modules"))]
+    if not outs:
+        say("buck2: no buck-out found")
+        return
+    scan = scan_processes()
+    for out in outs:
+        why = step.guarded(out, scan)
+        if why:
+            step.keep(out, why)
+            continue
+        step.ok = remove(out, step.apply) and step.ok
+
+
+def step_worktrees(step: Step) -> None:
+    trees: list[str] = []
+    for root in roots("AGENT_CLEAN_WORKTREE_ROOTS", f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt"):
+        try:
+            trees += sorted(e.path for e in os.scandir(root)
+                            if e.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(e.path, ".git")))
+        except OSError as e:
+            say(f"worktrees: cannot read {root}: {e}")
+            step.ok = False
+    if not trees:
+        say("worktrees: no linked worktree found")
+        return
+    scan = scan_processes()
+    for tree in trees:
+        why = step.guarded(tree, scan) or git_work(tree, whole=False)
+        if not why and os.path.isdir(os.path.join(tree, ".jj")):
+            why = jj_work(tree)
+        if why:
+            step.keep(tree, why)
+            continue
+        ignored = run(["git", "--no-optional-locks", "-C", tree, "status", "--porcelain=v1", "--ignored=matching"], timeout=300)
+        count = sum(line.startswith("!!") for line in ignored.stdout.splitlines()) if ignored and ignored.returncode == 0 else "?"
+        if not step.apply:
+            say(f"would remove {tree} (ignored entries in it: {count})")
+            continue
+        common = run(["git", "-C", tree, "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=60)
+        r = run(["git", "-C", tree, "worktree", "remove", tree], timeout=36000)
+        if r is None or r.returncode != 0:
+            say(f"FAILED to remove {tree}: {r.stderr.strip() if r else 'git did not run'}")
+            step.ok = False
+            continue
+        say(f"removed {tree} (ignored entries in it: {count})")
+        if common is not None and common.returncode == 0:
+            _ = run(["git", "--git-dir", common.stdout.strip(), "worktree", "prune"], timeout=600)
+
+
+def temp_reason(entry: str, cutoff: float) -> str | None:
+    """Why ENTRY stays, from what is in it: a change after CUTOFF, another user's file, a mount, a
+    file that cannot be read, an OWNER file, or a repository with work in it."""
+    if os.path.lexists(os.path.join(entry, "OWNER")):
+        return "it has an OWNER file"
+    me = os.getuid()
+    try:
+        top = os.lstat(entry)
+    except OSError as e:
+        return f"cannot read it: {e}"
+    repos: list[tuple[str, str]] = []
+    # Each path, and whether it is inside a .git or .jj directory, whose own files a repository
+    # check does not read as repositories of their own.
+    stack = [(entry, False)]
+    while stack:
+        path, internal = stack.pop()
+        try:
+            st = os.lstat(path)
+        except OSError as e:
+            return f"cannot read {path}: {e}"
+        if st.st_uid != me:
+            return f"{path} is another user's"
+        if st.st_mtime > cutoff or st.st_ctime > cutoff:
+            return f"{path} changed in the last {int((time.time() - cutoff) // 3600)} h"
+        name = os.path.basename(path)
+        if not stat.S_ISDIR(st.st_mode):
+            if name == ".git" and not internal:
+                repos.append(("worktree", os.path.dirname(path)))  # a linked worktree's or submodule's .git file
+            continue
+        if st.st_dev != top.st_dev:
+            return f"a filesystem is mounted at {path}"
+        if not internal:
+            if name == ".git":
+                repos.append(("git", os.path.dirname(path)))
+            elif name == ".jj":
+                repos.append(("jj", os.path.dirname(path)))
+            elif all(os.path.exists(os.path.join(path, x)) for x in ("HEAD", "objects", "refs")):
+                return f"{path} is a bare git repository"
+        inside = internal or name in (".git", ".jj")
+        try:
+            stack.extend((e.path, inside) for e in os.scandir(path))
+        except OSError as e:
+            return f"cannot read {path}: {e}"
+    for kind, repo in repos:
+        why = jj_work(repo) if kind == "jj" else git_work(repo, whole=kind == "git")
+        if why:
+            return why
+    return None
+
+
+def step_temp(step: Step) -> None:
+    age = int(os.environ.get("AGENT_CLEAN_TEMP_AGE", "172800"))
+    batch = int(os.environ.get("AGENT_CLEAN_BATCH", "200"))
+    for root in roots("AGENT_CLEAN_TEMP_ROOTS", f"/mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp "
+                                                f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp"):
+        root = os.path.realpath(root)
+        scan = scan_processes()
+        cutoff = datetime.datetime.now().timestamp() - age
+        try:
+            entries = sorted(e.path for e in os.scandir(root))
+        except OSError as e:
+            say(f"temp: cannot read {root}: {e}")
+            step.ok = False
+            continue
+        going: list[str] = []
+        for entry in entries:
+            why = step.guarded(entry, scan) or temp_reason(entry, cutoff)
+            if why:
+                step.keep(entry, why)
+            else:
+                going.append(entry)
+        say(f"temp: {len(going)} of {len(entries)} entries of {root} to remove")
+        for i in range(0, len(going), batch):
+            for entry in going[i:i + batch]:
+                step.ok = remove(entry, step.apply) and step.ok
+            if step.apply:
+                say(f"temp: {min(i + batch, len(going))} of {len(going)} done")
+                disks()
+
+
+def docker_json(args: list[str]) -> list[dict[str, object]]:
+    r = run(["docker", *args], timeout=600)
+    if r is None or r.returncode != 0:
+        raise RuntimeError(f"docker {' '.join(args[:2])} failed: {r.stderr.strip() if r else 'could not run it'}")
+    data = json.loads(r.stdout)
+    if not isinstance(data, list):
+        raise RuntimeError(f"docker {' '.join(args[:2])} did not answer a list")
+    return data
+
+
+def old_images(days: int) -> list[str]:
+    """The references to remove: tags (or the id of an untagged image) of each image no container,
+    running or stopped, uses, built over DAYS days ago, with no :pin or :keep tag. RuntimeError when
+    a Docker query fails."""
+    r = run(["docker", "ps", "-aq", "--no-trunc"], timeout=600)
+    if r is None or r.returncode != 0:
+        raise RuntimeError(f"docker ps -a failed: {r.stderr.strip() if r else 'could not run it'}")
+    containers = r.stdout.split()
+    used = {str(c.get("Image")) for c in docker_json(["inspect", *containers])} if containers else set()
+    r = run(["docker", "image", "ls", "-q", "--no-trunc"], timeout=600)
+    if r is None or r.returncode != 0:
+        raise RuntimeError(f"docker image ls failed: {r.stderr.strip() if r else 'could not run it'}")
+    ids = sorted(set(r.stdout.split()))
+    if not ids:
+        return []
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    refs: list[str] = []
+    for image in docker_json(["image", "inspect", *ids]):
+        image_id = str(image.get("Id"))
+        raw_tags = image.get("RepoTags")
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        created = str(image.get("Created", ""))
+        match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)", created)
+        if image_id in used or not match or any(t.endswith((":pin", ":keep")) for t in tags):
+            continue
+        when = datetime.datetime.fromisoformat(match.group(1) + (match.group(3).replace("Z", "+00:00")))
+        if when < cutoff:
+            refs += tags or [image_id]
+    return refs
+
+
+def step_docker(step: Step) -> None:
+    days = int(os.environ.get("AGENT_CLEAN_IMAGE_DAYS", "7"))
+    for args in (["builder", "prune", "--force", "--filter", f"until={days * 24}h"],
+                 ["image", "prune", "--force", "--filter", f"until={days * 24}h"]):
+        if not step.apply:
+            say(f"would run docker {' '.join(args)}")
+            continue
+        r = run(["docker", *args], timeout=7200)
+        say(f"docker {' '.join(args)}: {r.stdout.strip().splitlines()[-1] if r and r.stdout.strip() else ''}")
+        step.ok = step.ok and r is not None and r.returncode == 0
+    try:
+        refs = old_images(days)
+    except (RuntimeError, ValueError) as e:
+        say(f"docker: remove no image: {e}")
+        step.ok = False
+        return
+    for i in range(0, len(refs), 20):
+        group = refs[i:i + 20]
+        if not step.apply:
+            say(f"would remove image {' '.join(group)}")
+            continue
+        # Without --force Docker refuses an image a container started since the list was made uses.
+        r = run(["docker", "image", "rm", *group], timeout=3600)
+        say(f"docker image rm {' '.join(group)}: {'done' if r and r.returncode == 0 else 'FAILED'}")
+        step.ok = step.ok and r is not None and r.returncode == 0
+
+
+STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2,
+         "worktrees": step_worktrees, "temp": step_temp, "docker": step_docker}
+
+
+def main(argv: list[str]) -> int:
+    apply = "--apply" in argv
+    names = [a for a in argv if a != "--apply"]
+    if names == ["all"]:
+        names = list(STEPS)
+    if not names or any(n not in STEPS for n in names):
+        print(f"usage: agent-clean [--apply] STEP...   (STEP: {' '.join(STEPS)}, or all)", file=sys.stderr)
+        return 2
+    ok = True
+    for name in names:
+        say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
+        disks()
+        step = Step(apply)
+        STEPS[name](step)
+        disks()
+        ok = ok and step.ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

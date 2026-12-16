@@ -368,25 +368,32 @@ arm_user_service() {
     echo "$name: armed (running, $(systemctl --user show -p MainPID --value "$name.service"))"
 }
 
+# links_to LINK TARGET: true when LINK is a symlink that leads to TARGET: both resolved as far as
+# they go (a relative link from its own directory, every alias on the way), whether or not TARGET
+# is still there.
+links_to() {
+    [[ -L "$1" && "$(realpath -m -- "$1")" == "$(realpath -m -- "$2")" ]]
+}
+
 # Disarm the systemd user timer <name> that arm_user_timer armed from <unit-dir> in ~/.dotfiles:
 # disable and stop the timer (a run under way ends by itself), remove the timer's and the
-# service's links from ~/.config/systemd/user, and reload. Only a link that points at this
-# repository's unit is touched: a unit of the same name from anywhere else is not this one. A
-# timer whose unit file this repository has since removed is taken back too: `disable` needs the
-# file's [Install] section, so the timer is stopped and the links `enable` made in the .wants
-# directories are removed by hand. A machine that never armed the timer changes nothing and prints
-# nothing. Same refusal as arm_user_timer inside an agentbox, for the same reason. Returns 1 on any
-# failure.
+# service's links from ~/.config/systemd/user, and reload. Only a link that leads to this
+# repository's unit is touched (links_to): a unit of the same name from anywhere else is not this
+# one. A timer whose unit file this repository has since removed is taken back too: `disable` needs
+# the file's [Install] section, so the timer is stopped and the links `enable` made in the .wants
+# directories, those that lead to this unit, are removed by hand. A machine that never armed the
+# timer changes nothing and prints nothing. Same refusal as arm_user_timer inside an agentbox, for
+# the same reason. Returns 1 on any failure.
 disarm_user_timer() {
     local dir="$1" name="$2" suffix link wants state removed=0
-    local links="$HOME/.config/systemd/user"
+    local links="$HOME/.config/systemd/user" unit="$HOME/.dotfiles/$1/$2"
     if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
         echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
         echo "  Run $0 from a host shell instead." >&2
         return 1
     fi
     link="$links/$name.timer"
-    if [[ -L "$link" && "$(readlink -- "$link")" == "$HOME/.dotfiles/$dir/$name.timer" ]]; then
+    if links_to "$link" "$unit.timer"; then
         echo "$name: timer was $(systemctl --user is-enabled "$name.timer" 2>&1 || true)/$(systemctl --user is-active "$name.timer" 2>&1 || true); disarming it"
         if [[ -e "$link" ]]; then
             systemctl --user disable --now "$name.timer" || return 1
@@ -403,7 +410,7 @@ disarm_user_timer() {
                     return 1 ;;
             esac
             for wants in "$links"/*.wants/"$name.timer"; do
-                [[ -L "$wants" ]] || continue
+                links_to "$wants" "$unit.timer" || continue
                 rm -- "$wants" || return 1
                 echo "$name: removed $wants"
             done
@@ -411,7 +418,7 @@ disarm_user_timer() {
     fi
     for suffix in timer service; do
         link="$links/$name.$suffix"
-        if [[ -L "$link" && "$(readlink -- "$link")" == "$HOME/.dotfiles/$dir/$name.$suffix" ]]; then
+        if links_to "$link" "$unit.$suffix"; then
             rm -- "$link" || return 1
             echo "$name: removed $link"
             removed=1

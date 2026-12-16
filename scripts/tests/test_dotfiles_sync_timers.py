@@ -139,12 +139,14 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
         self.assertEqual(self.systemctl("is-active", "box-cleanup.timer").stdout.strip(), "active")
         self.assertNotIn("--user enable --now box-cleanup.timer", calls)
 
-    def test_a_relative_unit_link_marks_a_dev_box(self) -> None:
+    def test_a_relative_unit_link_marks_a_dev_box_and_is_disarmed(self) -> None:
         link_units(self.user_units, self.checkout / "devbox", relative=True)
         r = self.sync_tools()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("tools: `expected-timers.sh` passed", r.stdout)
         self.assertIn("--user daemon-reload", self.calls())
+        self.assertIn(f"--user stop {RETIRED}.timer", self.calls())
+        self.assertFalse((self.user_units / f"{RETIRED}.timer").is_symlink())
 
     def test_a_unit_link_through_another_name_of_the_checkout_marks_a_dev_box(self) -> None:
         # ~/.dotfiles is a symlink to the real checkout, and the units link to the real path. The step
