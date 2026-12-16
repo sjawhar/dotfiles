@@ -21,8 +21,10 @@
 #   - builder-cache: while the cache is bigger than DOCKER_CAP_BUILD_CACHE (default 50GB), removes
 #     every record that no build has used for DOCKER_CAP_CACHE_AGES, each threshold in turn
 #     (default 48h 24h 12h 6h). It stops at the first threshold that brings the cache under the
-#     cap, or at the first that removes nothing, and never removes a record used inside the last
-#     threshold it ran; a last pass then asks BuildKit for the cap itself (below).
+#     cap, or at the first that removes nothing while the cache is over the cap the last pass asks
+#     BuildKit for (53.7e9 bytes for 50GB, which Docker reads in binary units), and never removes a
+#     record used inside the last threshold it ran; a last pass then asks BuildKit for the cap
+#     itself (below).
 #
 # Why this order: it is the bytes each phase can be expected to free for each second it takes. A
 # `docker builder prune` takes about 40 s on sami-devbox whatever it frees, and the build cache

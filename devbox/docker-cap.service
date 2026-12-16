@@ -14,7 +14,8 @@ Description=Hold Docker's build cache under 50 GB and remove unusable Docker dat
 # against the cap and removed nothing in four hourly runs while the disk stood at 97% used
 # (INFRA-586, /mnt/nvme/sami/scratch/eng-ops-sysbox/buildkit/report.md).
 # The script removes the records no build has used for 48h, then 24h, 12h and 6h, stopping
-# as soon as the cache is under the cap, or at the first age that removes nothing, since each pass
+# as soon as the cache is under the cap, or at the first age that removes nothing while the cache is
+# over the cap the last pass asks for (Docker reads 50GB there as 53.7e9 bytes), since each pass
 # takes about 40 s whatever it frees and the last pass below reaches every age. 6 h is the floor
 # of the age passes: a lane building now keeps every record its build touches, and the records
 # under it, since BuildKit frees a parent only after its children. On a box that builds all day
