@@ -62,8 +62,13 @@
 #
 # /mnt/nvme/<user>/tmp held 1,095 GB in 13,657 entries on 2026-10-31 and nothing reaped it. Its
 # entries are working directories agents make by hand, so nothing allocates them and there is no
-# pid in the name to read. The rule the SRE decided (dispatch://INFRA-675, "Decision,
-# 2026-10-31"):
+# pid in the name to read.
+#
+# Removal from this root is devbox/agent-clean's now, by another rule (devbox/box-cleanup.md): it
+# never removes an entry with an OWNER file, and removes one without once nothing in it changed for
+# 2 days, nothing holds it and no repository in it holds work. "UNOWNED: never removed" below is no
+# longer true of the box. What follows is the rule this report decides by, report-only, as the SRE
+# decided it (dispatch://INFRA-675, "Decision, 2026-10-31"):
 #
 #   - An entry may hold a file OWNER at its top with ONE full 36-character session id. Nothing
 #     requires it; a lane that wants its data kept writes it.

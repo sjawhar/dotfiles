@@ -5,7 +5,7 @@ One script, two roots on `/mnt/nvme/<user>`, two rules:
 | Root | Run by | Rule |
 |---|---|---|
 | `session-tmp/` | an agent, by hand, as `devbox/box-cleanup.md`'s cleanup playbook says | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
-| `tmp/` | `devbox/box-cleanup`'s `session-tmp-reap` step, in its daily pass, **report-only** | the working directories agents make by hand; an entry is removed only when its `OWNER` file names a session that is gone, nothing holds it, and nothing in it was written for 7 days |
+| `tmp/` | `devbox/box-cleanup`'s `session-tmp-reap` step, in its daily pass, **report-only**; removal is `devbox/agent-clean`'s | the working directories agents make by hand. `agent-clean` never removes an entry with an `OWNER` file, and removes one without once nothing in it changed for 2 days, nothing holds it and no repository in it holds work. This report decides by the older rule below: an entry goes only when its `OWNER` file names a session that is gone, nothing holds it, and nothing in it was written for 7 days |
 
 Everything down to "The tmp root" is about `session-tmp/`.
 
@@ -173,6 +173,11 @@ each tool process its session's id) and prints the path:
 ```sh
 dir=$(work-dir my-work)   # /mnt/nvme/$USER/tmp/my-work, OWNER = this session's id in full
 ```
+
+The table below is this report's rule (dispatch://INFRA-675), which removes nothing. Removal is
+`devbox/agent-clean`'s (`devbox/box-cleanup.md`), and its rule differs: an entry with an `OWNER`
+file is kept, and an unowned one is removed once nothing in it changed for 2 days, nothing holds it
+and no repository in it holds work. So "unowned: never removed" no longer holds on the box.
 
 | The entry | What happens to it |
 |---|---|

@@ -19,17 +19,26 @@ check it ran had an answer and every removal worked, 1 otherwise, and 2 on a ste
 
 Whatever its age, it keeps:
 
-- **anything a running process holds**: a path that is, or is under, the working directory,
-  executable, root, an open file or a mapped file of a process, or a path in its arguments or
-  environment (a `TMPDIR`, an `AGENT_SESSION_SCRATCH`);
+- **anything a running process holds**: a path that is, or is under, the working directory (of any
+  of its threads), executable, root, an open file or a mapped file of a process, or a path in its
+  arguments or environment (a `TMPDIR`, an `AGENT_SESSION_SCRATCH`). A process whose main thread has
+  exited is read through its other threads;
+- **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
+  ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`;
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways. A box that has a parent of the path bound (every box has all of `~/src`)
   does not hold the path by that alone;
 - **uncommitted or unpushed work**: a change or an untracked file `git status` shows, a commit on no
   remote branch (on `HEAD` or on any local branch), a stash, and in a jj workspace a change no remote
-  bookmark has;
+  bookmark has or a file jj has not recorded (one too large to snapshot, or untracked). A
+  submodule's repository, under the parent's `.git/modules` (even after `git submodule deinit`),
+  goes with the parent and is checked as a whole repository;
 - **anything with a filesystem mounted in it**;
-- **Docker images tagged `:pin` or `:keep`**.
+- **an entry of the tmp roots with an `OWNER` file**: `scripts/work-dir` writes one for a lane that
+  wants its directory kept, and nothing here removes it. An entry with no `OWNER` goes once the
+  rules below allow it;
+- **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
+  give back.
 
 **Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
 it was about, and the run exits 1. What processes hold is read for this user's processes from
@@ -51,9 +60,9 @@ any error on a live one, a permission error too, makes the scan incomplete.
 | `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers the shared `GOCACHE`, Go's default `~/.cache/go-build`, each worktree's own and each agent box's | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache. It is renamed away first, so a build that starts meanwhile makes a new one |
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
-| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, through `git worktree remove`, then `git worktree prune` | nothing holds it and it holds no work: no uncommitted change or untracked file, and no commit on HEAD that is on neither a remote branch nor a local one (a detached HEAD's own commits). A branch's commits stay in the repository when its worktree goes. The dry run counts the ignored entries in each, which go with it |
-| `temp` | each top-level entry of `/mnt/{scratch,nvme}/<user>/tmp` and `/mnt/{scratch,nvme}/<user>/session-tmp`, in batches of 200, with `df` after each | nothing in it changed (mtime or ctime) for 2 days, it has no `OWNER` file (`scripts/work-dir` writes one for a lane that wants its directory kept), every file in it is this user's, nothing holds it, and every git repository or jj workspace inside it holds no work. A bare git repository inside it keeps it |
-| `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and each tagged image no container uses that is over 7 days old | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
+| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, through `git worktree remove`, then `git worktree prune` | nothing holds it and it holds no work: no uncommitted change or untracked file, no commit on HEAD that is on neither a remote branch nor a local one (a detached HEAD's own commits), no commit a detached HEAD left when it moved on that only its HEAD reflog holds, and no repository with work anywhere in it, ignored folders too, since `git worktree remove` takes those. A branch's commits stay in the repository when its worktree goes. A worktree git refuses to remove without `--force` (locked, changed since the checks, or holding a submodule) is kept, not a failure. The dry run counts the ignored entries in each, which go with it |
+| `temp` | each top-level entry of `/mnt/{scratch,nvme}/<user>/tmp` and `/mnt/{scratch,nvme}/<user>/session-tmp`, in batches of 200, with the processes read again before each batch and `df` after it | nothing in it changed (mtime or ctime) for 2 days, it has no `OWNER` file, every file in it is this user's, nothing holds it, and every git repository or jj workspace inside it holds no work. A bare git repository inside it keeps it, and so does a walk of it that does not finish in 120 s |
+| `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and the tags of each image no container uses that is over 7 days old and that a registry can give back: the tag's repository names a registry host (`gcr.io/...`, `localhost:5000/...`) and the image holds a digest from that repository | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A local build's tags stay. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
