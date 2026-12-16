@@ -17,6 +17,7 @@ runs it. `systemctl` is a stub that keeps each unit's state, `mise` one that ins
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import subprocess
@@ -95,15 +96,16 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
                     # unit-health-watch, and the distribution's launchpadlib timer.
                     "STUB_PRE_ARMED": "box-cleanup.timer unit-health-watch.timer launchpadlib-cache-clean.timer"}
 
-    def link_old_units(self) -> None:
-        """The links devbox/install.sh made before this update."""
+    def link_old_units(self, relative: bool = False) -> None:
+        """The links devbox/install.sh made before this update; RELATIVE makes each a relative link."""
         self.user_units.mkdir(parents=True)
         for unit in ("box-cleanup.service", "box-cleanup.timer", "unit-health-watch.service", "unit-health-watch.timer"):
-            (self.user_units / unit).symlink_to(self.checkout / "devbox" / unit)
+            target = self.checkout / "devbox" / unit
+            (self.user_units / unit).symlink_to(os.path.relpath(target, self.user_units) if relative else target)
 
-    def sync_tools(self) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", str(SYNC), "--tools", str(self.checkout)], env=self.env, capture_output=True,
-                              text=True, timeout=300, check=False)
+    def sync_tools(self, checkout: Path | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(SYNC), "--tools", str(checkout or self.checkout)], env=self.env,
+                              capture_output=True, text=True, timeout=300, check=False)
 
     def systemctl(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([str(self.root / "bin" / "systemctl"), "--user", *args], env=self.env,
@@ -127,6 +129,38 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
                 self.assertTrue(link.is_symlink() and link.samefile(self.checkout / "devbox" / unit), unit)
         # What was already armed is reloaded, not enabled again.
         self.assertNotIn("--user enable --now box-cleanup.timer", calls)
+
+    def test_a_relative_unit_link_marks_a_dev_box(self) -> None:
+        self.link_old_units(relative=True)
+        r = self.sync_tools()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("tools: `expected-timers.sh` passed", r.stdout)
+        for timer in NEW_TIMERS:
+            self.assertIn(f"--user enable --now {timer}", self.calls())
+
+    def test_a_unit_link_through_another_name_of_the_checkout_marks_a_dev_box(self) -> None:
+        # ~/.dotfiles is a symlink to the real checkout, and the units link to the real path. The step
+        # is given ~/.dotfiles, then the real path.
+        real = self.root / "src" / "dotfiles"
+        real.parent.mkdir()
+        _ = self.checkout.rename(real)
+        self.checkout.symlink_to(real)
+        self.user_units.mkdir(parents=True)
+        for unit in ("box-cleanup.service", "box-cleanup.timer"):
+            (self.user_units / unit).symlink_to(real / "devbox" / unit)
+        for given in (self.checkout, real):
+            # Each run starts from the box before the update: no new timer armed or linked.
+            self.log.unlink(missing_ok=True)
+            for armed in self.state.iterdir():
+                armed.unlink()
+            for timer in NEW_TIMERS:
+                for unit in (timer, timer.replace(".timer", ".service")):
+                    (self.user_units / unit).unlink(missing_ok=True)
+            r = self.sync_tools(given)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("tools: `expected-timers.sh` passed", r.stdout, given)
+            for timer in NEW_TIMERS:
+                self.assertIn(f"--user enable --now {timer}", self.calls(), given)
 
     def test_a_machine_with_no_dev_box_unit_arms_nothing(self) -> None:
         r = self.sync_tools()

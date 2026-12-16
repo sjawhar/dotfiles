@@ -57,7 +57,8 @@
 # $XDG_STATE_HOME/box-cleanup), BOX_CLEANUP_LOG, BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT,
 # BOX_CLEANUP_DF (a command printing df's output, so a test can feed it filesystems that are not
 # this machine's), BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can
-# run stand-in cleaners).
+# run stand-in cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run
+# days apart).
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
@@ -100,8 +101,6 @@ MESSAGE_LIMIT=600
 # directories are all young frees nothing on a quiet day, and that is not a fault. Three such
 # days in a row is.
 ZERO_DAYS=3
-# Keep the freed-nothing observation daily even for repeated --only passes run by hand.
-ZERO_INTERVAL=86400
 # Runs in a row one cleaner may fail before it is said. The same three, for the same reason: a
 # single failure is a busy box or a lock held, three is a cleaner that has stopped working.
 STEP_FAIL_RUNS=3
@@ -340,7 +339,7 @@ json_string() { # minimal JSON escaping for the strings this writes
 
 # The state each pass keeps between its runs, in one small JSON file:
 #   zero_days          consecutive eligible daily observations that gained nothing anywhere
-#   zero_checked_at    epoch seconds of the last observation or gain; no faster than daily
+#   zero_checked_at    epoch seconds of the last observation or gain; one observation per UTC day
 #   alerted_at_days    the zero_days the second alert last went out at, so it says it once
 #   step_fails         per step, how many attempted runs in a row it has failed
 #   step_last_exit     per step, the exit of its last attempted run, for the message
@@ -513,8 +512,13 @@ step_skip_reason() { # NEEDS; sets skip_reason
 }
 
 load_state
-started="$(stamp)"
-started_epoch="$(date -u +%s)"
+# The clock of this run; BOX_CLEANUP_NOW (epoch seconds) sets it for a test.
+started_epoch="${BOX_CLEANUP_NOW:-$(date -u +%s)}"
+if [[ ! "$started_epoch" =~ ^[0-9]{1,12}$ ]]; then
+    echo "box-cleanup: BOX_CLEANUP_NOW must be epoch seconds, not '$started_epoch'" >&2
+    exit 2
+fi
+started="$(date -u -d "@$started_epoch" +%Y-%m-%dT%H:%M:%SZ)"
 
 if [[ "$dry_run" == yes ]]; then
     echo "box-cleanup --dry-run: nothing is run."
@@ -650,8 +654,11 @@ done
 # A run where NOTHING reported is not evidence either way, so it does not count: that is a
 # gap in the cleaners' instrumentation, not a day the cleaning failed, and counting it would
 # alert about the wrong thing. Skipped steps are not evidence: a pass must attempt work.
-# Observations stay at least a day apart, and the first run that reclaims anything clears the
-# streak. That errs towards silence, so the failing-step rule below carries the sharper signal.
+# Observations are counted once per UTC calendar day, not 86400 s apart: the daily timer's jitter
+# moves each run by up to ten minutes, and a 24-hour spacing then skipped every other day (runs at
+# 00:09 and then 00:01 counted 1, 1, 2, 2, 3 over five days). A second run on the same day, by hand,
+# does not count again. The first run that reclaims anything clears the streak. That errs towards
+# silence, so the failing-step rule below carries the sharper signal.
 # Only the daily pass counts: the others free nothing for days when that is right (caches under
 # their caps, Docker under its mark, no session gone).
 zero_counted=no
@@ -661,7 +668,8 @@ elif ((total_freed > 0)); then
     zero_days=0
     alerted_at=0
     zero_checked_at="$started_epoch"
-elif ((attempted > 0 && attempted > ${#unmeasured[@]} && started_epoch - zero_checked_at >= ZERO_INTERVAL)); then
+elif ((attempted > 0 && attempted > ${#unmeasured[@]})) &&
+    [[ "$(date -u -d "@$started_epoch" +%F)" != "$(date -u -d "@$zero_checked_at" +%F)" ]]; then
     zero_days=$((zero_days + 1))
     zero_checked_at="$started_epoch"
     zero_counted=yes

@@ -64,11 +64,14 @@ class FourPasses(unittest.TestCase):
                 "BOX_CLEANUP_ENVOY_URL": "http://127.0.0.1:9",
                 "BOX_CLEANUP_STEPS": "\n".join(steps if steps is not None else self.steps())}
 
-    def run_pass(self, *args: str, steps: list[str] | None = None, df: str = "",
-                 alert: bool = False) -> subprocess.CompletedProcess[str]:
+    def run_pass(self, *args: str, steps: list[str] | None = None, df: str = "", alert: bool = False,
+                 now: int | None = None) -> subprocess.CompletedProcess[str]:
         flags = [] if alert else ["--no-alert"]
-        return subprocess.run(["bash", str(SCRIPT), *flags, *args], env=self.env(steps, df), capture_output=True,
-                              text=True, timeout=120, check=False)
+        env = self.env(steps, df)
+        if now is not None:
+            env["BOX_CLEANUP_NOW"] = str(now)
+        return subprocess.run(["bash", str(SCRIPT), *flags, *args], env=env, capture_output=True, text=True,
+                              timeout=120, check=False)
 
     def called(self) -> list[str]:
         return self.calls.read_text(encoding="utf-8").split() if self.calls.exists() else []
@@ -156,6 +159,25 @@ class FourPasses(unittest.TestCase):
             r = self.run_pass("--pass", pass_, steps=self.steps(reclaimed=0))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(self.state(pass_)["zero_days"], 1 if pass_ == "daily" else 0, pass_)
+
+    def test_freeing_nothing_counts_each_calendar_day_once_whatever_the_timer_jitter(self) -> None:
+        # The daily timer's runs land at 00:09, 00:01, 00:09, 00:01, 00:09 UTC on five days, a manual
+        # run follows the third at 15:00, and a run the next day frees something.
+        day = 86400
+        start = 1797379200  # 2026-12-16T00:00:00Z
+        runs = [start + 9 * 60, start + day + 60, start + 2 * day + 9 * 60, start + 2 * day + 15 * 3600,
+                start + 3 * day + 60, start + 4 * day + 9 * 60]
+        counted: list[object] = []
+        for now in runs:
+            r = self.run_pass(steps=self.steps(reclaimed=0), now=now)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            counted.append(self.state("daily")["zero_days"])
+        self.assertEqual(counted, [1, 2, 3, 3, 4, 5])
+        r = self.run_pass(steps=self.steps(reclaimed=1), now=start + 5 * day + 60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state("daily")["zero_days"], 0)
+        [*_, last] = self.logged()
+        self.assertEqual(last["at"], "2026-12-21T00:01:00Z")
 
     def test_a_failing_step_is_counted_in_its_own_pass(self) -> None:
         r = self.run_pass("--pass", "reap", steps=self.steps(body={"session-scratch-reap": "exit 3;"}))

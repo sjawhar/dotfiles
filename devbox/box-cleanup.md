@@ -91,8 +91,9 @@ use. Never to a person's email, never to Slack. Each rule is judged by one pass:
 3. **The cleaning freed nothing for three days**: the daily pass. It speaks at three eligible
    daily observations with no positive per-step space gains. Only attempted work contributes: a
    run with every selected step skipped does not increment the count or send that notice.
-   `zero_checked_at` in state keeps observations at least 86400 seconds apart, also across
-   repeated `--only` runs. A positive gain clears the streak. The other passes free nothing for
+   Observations count once per UTC calendar day (`zero_checked_at` in state), not 86400 s apart,
+   so the timer's up to ten minutes of jitter skips no day and a second run by hand the same day
+   does not count again. A positive gain clears the streak. The other passes free nothing for
    days when that is right: caches under their caps, Docker under its mark, no session gone.
 
 Both streak notices repeat only when their count doubles. `unit-health-watch` still reports

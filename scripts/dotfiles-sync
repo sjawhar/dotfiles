@@ -242,16 +242,17 @@ python_check() {
   return 1
 }
 
-# devbox_units_armed DIR: true when a systemd user unit of this user links into DIR/devbox (or
-# ~/.dotfiles/devbox), as devbox/install.sh links them on a dev box. A laptop's checkout has none,
-# so it never arms the dev box's timers.
+# devbox_units_armed DIR: true when a systemd user unit of this user resolves to a file under
+# DIR/devbox, as devbox/install.sh links them on a dev box. Both sides are real paths, so a
+# relative link, or one made through another name of the checkout (a symlinked ~/.dotfiles),
+# counts. A laptop's checkout has none, so it never arms the dev box's timers.
 devbox_units_armed() {
-  local link
+  local link target root
+  root="$(realpath -e -- "$1/devbox" 2>/dev/null)" || return 1
   for link in "$HOME"/.config/systemd/user/*; do
     [[ -L "$link" ]] || continue
-    case "$(readlink "$link")" in
-      "$1/devbox/"* | "$HOME/.dotfiles/devbox/"*) return 0 ;;
-    esac
+    target="$(realpath -e -- "$link" 2>/dev/null)" || continue
+    [[ "$target" == "$root/"* ]] && return 0
   done
   return 1
 }
