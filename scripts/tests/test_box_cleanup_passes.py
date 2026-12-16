@@ -221,6 +221,30 @@ class TwoPasses(unittest.TestCase):
             found = subprocess.run(["pgrep", "-f", f"^{command}$"], capture_output=True, text=True, check=False)
             self.assertEqual(found.stdout, "", command)
 
+    def test_a_step_session_keeps_its_leader_until_the_pass_has_ended_it(self) -> None:
+        # The step ends at once while a child it started runs on. When the pass signals the child, the
+        # session's leader must still exist, so its id, which names the session, cannot have gone to
+        # another; once the pass has released it, nothing of the session is left.
+        record = self.root / "child"
+        child = self.root / "child.sh"
+        _ = child.write_text(
+            "#!/bin/bash\n"
+            "sid=$(ps -o sid= -p $$ | tr -d ' ')\n"
+            f'echo "$sid" >"{record}.sid"\n'
+            f"trap 'if kill -0 \"$sid\" 2>/dev/null; then echo alive; else echo gone; fi >\"{record}.leader\"; "
+            "exit 0' TERM\n"
+            f"sleep {800000 + os.getpid() % 10000} &\n"
+            "wait\n", encoding="utf-8")
+        child.chmod(0o755)
+        self.addCleanup(subprocess.run, ["pkill", "-f", f"^sleep {800000 + os.getpid() % 10000}$"], check=False)
+        body = {"gocache-cap": f"{child} & while [[ ! -s {record}.sid ]]; do sleep 0.1; done;"}
+        r = self.run_pass("--pass", "caps", "--only", "gocache-cap", steps=self.steps(body=body), now=START + 30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((record.parent / "child.leader").read_text(encoding="utf-8"), "alive\n")
+        sid = (record.parent / "child.sid").read_text(encoding="utf-8").strip()
+        left = subprocess.run(["pgrep", "-s", sid], capture_output=True, text=True, check=False)
+        self.assertEqual(left.stdout, "", sid)
+
     def test_a_step_named_twice_runs_once(self) -> None:
         r = self.run_pass("--pass", "caps", "--only", "gocache-cap", "--only", "gocache-cap", now=START + 30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

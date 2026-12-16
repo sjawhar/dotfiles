@@ -617,28 +617,59 @@ trap 'rm -rf "$step_dir"' EXIT
 # that runs its own `timeout` puts that command in a process group of its own, which a kill of the
 # step's group misses (nvme-cache-cap's timeout, xargs and grep went on under PID 1). So once the
 # step has ended, whatever is left of its session gets TERM, and KILL 10 s later (end_session).
+#
+# The session is named by its leader's pid, and a pid is free for reuse once its process is gone,
+# so the leader (STEP_LEADER) outlives the step: it runs the step as its child, writes the step's
+# exit status to NAME.exit, and waits on the FIFO NAME.release, starting no process, until the pass
+# has ended the rest of its session and writes to it, so no other session can take its id
+# meanwhile. It leaves by itself 60 s after the step if the pass never releases it.
+# shellcheck disable=SC2016 # the leader's own $$, $!, $? and arguments
+STEP_LEADER='
+exec 3<>"$3"
+echo "$$" >"$1"
+timeout -k 10 "$4" bash -c "$5" 3<&- &
+wait "$!"
+echo "$?" >"$2.tmp" && mv "$2.tmp" "$2"
+read -r -t 60 _ <&3
+'
 run_step() {
-    local name="$1" limit="$2" command="$3" start rc=0
+    local name="$1" limit="$2" command="$3" start rc sid="" leader
+    local base="$step_dir/$name"
     start="$(date -u +%s)"
-    # shellcheck disable=SC2016 # the inner script's own $$ and $@
-    setsid --wait bash -c 'echo "$$" >"$1" && shift && exec timeout -k 10 "$@"' run_step \
-        "$step_dir/$name.sid" "$limit" bash -c "$command" >"$step_dir/$name.out" 2>&1 || rc=$?
-    end_session "$step_dir/$name.sid"
-    echo "$rc $(($(date -u +%s) - start))" >"$step_dir/$name.rc"
+    mkfifo "$base.release"
+    setsid bash -c "$STEP_LEADER" step-leader "$base.sid" "$base.exit" "$base.release" "$limit" "$command" \
+        >"$base.out" 2>&1 &
+    leader=$!
+    # Until the step's exit status is written, or its leader is gone without writing one.
+    until [[ -e "$base.exit" ]]; do
+        [[ -n "$sid" ]] || read -r sid 2>/dev/null <"$base.sid" || sid=""
+        kill -0 "${sid:-$leader}" 2>/dev/null || break
+        sleep 0.2
+    done
+    read -r rc 2>/dev/null <"$base.exit" || rc=1
+    [[ -n "$sid" ]] || read -r sid 2>/dev/null <"$base.sid" || sid=""
+    end_session "$sid"
+    # Opened read-write, so the release never waits for a reader, even a leader already gone.
+    echo release 1<>"$base.release"
+    wait "$leader" 2>/dev/null
+    echo "$rc $(($(date -u +%s) - start))" >"$base.rc"
 }
 
-# end_session SIDFILE: TERM to every process left in the session whose id SIDFILE holds, then KILL
-# to any still there 10 s later.
+# end_session SID: TERM to every process of session SID but its leader, which holds the id until it is
+# released, then KILL to any still there 10 s later.
 end_session() {
-    local sid i
-    read -r sid 2>/dev/null <"$1" || return 0
+    local sid="$1" i
+    local -a others=()
     [[ "$sid" =~ ^[1-9][0-9]*$ ]] || return 0
-    pkill -TERM -s "$sid" 2>/dev/null || return 0
+    mapfile -t others < <(pgrep -s "$sid" 2>/dev/null | grep -vx "$sid")
+    ((${#others[@]})) || return 0
+    kill -TERM "${others[@]}" 2>/dev/null
     for ((i = 0; i < 20; i++)); do
-        pgrep -s "$sid" >/dev/null 2>&1 || return 0
+        mapfile -t others < <(pgrep -s "$sid" 2>/dev/null | grep -vx "$sid")
+        ((${#others[@]})) || return 0
         sleep 0.5
     done
-    pkill -KILL -s "$sid" 2>/dev/null || true
+    kill -KILL "${others[@]}" 2>/dev/null || true
 }
 
 # collect_step NAME LIMIT MOVED GAINED WHERE: what step NAME did, from its files, into the journal,
