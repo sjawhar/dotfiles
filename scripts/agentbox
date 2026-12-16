@@ -118,7 +118,14 @@
 # fails: enroll_failed removes its key.
 set -euo pipefail
 
-DOTFILES_DIR="${DOTFILES_DIR:-$HOME/.dotfiles}"
+# A caller's checkout, else the one this file is in, through any link to it: the pod image runs
+# it as /opt/sami/bin/agentbox and has no ~/.dotfiles. Exported, so that a private copy of this
+# file (AGENTBOX_SELF_COPY, below), which is in no checkout, works in the same one.
+if [[ -z "${DOTFILES_DIR:-}" ]]; then
+    DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
+    DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
+fi
+export DOTFILES_DIR
 SRC="${AGENTBOX_SRC:-$HOME/src}"
 # `agentbox new --no-host-writes`: the box gets no writable host path at all except the ones
 # its caller names with --dir. For a harness that runs untrusted or replayed sessions with
@@ -598,14 +605,15 @@ check_box_disk_space() {
         || die "box images at $BOX_DISKS have $((free / 1073741824)) GiB free; at least 500 GiB is required to create a box. No box was started."
 }
 
-# Cargo keeps its binaries and configuration in the mounted CARGO_HOME. Only its download
-# stores move. Never share CARGO_TARGET_DIR: concurrent builds would contend on its lock.
+# Cargo keeps its binaries and configuration in the image's CARGO_HOME, /opt/mise/cargo
+# (MISE_CARGO_HOME). Only its download stores move. Never share CARGO_TARGET_DIR: concurrent
+# builds would contend on its lock.
 box_cache_mounts() {
     local cache="$BOX_CACHE_ROOT/$1"
     mkdir -p "$cache"/{go-build,go-mod,npm,bun,uv,pip,cargo-registry,cargo-git} || return 1
     box_dir_have "$cache" || printf '%s\n' -v "$cache:$cache"
-    printf '%s\n' -v "$cache/cargo-registry:$HOME/.cargo/registry" \
-        -v "$cache/cargo-git:$HOME/.cargo/git"
+    printf '%s\n' -v "$cache/cargo-registry:/opt/mise/cargo/registry" \
+        -v "$cache/cargo-git:/opt/mise/cargo/git"
 }
 
 # A BOX'S ROOT LEAVES FILES THIS USER MAY NOT REMOVE: it writes, as root, into the host paths bound
@@ -2482,8 +2490,8 @@ mount_args() {
         # PATH can differ: a non-login launch on sami-devbox found snap's docker-credential-gcloud
         # first, which runs only as snap, so gcloud's helper failed in the box (2026-11-04).
         docker_box_has=false
-        for docker_box_dir in "$DOTFILES_DIR/shims" "$DOTFILES_DIR/bin" "$HOME/.dotfiles/bin" \
-            "$DOTFILES_DIR/scripts" "$HOME/.local/bin" "$HOME/.pulumi/bin"; do
+        for docker_box_dir in "$DOTFILES_DIR/shims" "$DOTFILES_DIR/scripts" "$HOME/.local/bin" \
+            "$HOME/.pulumi/bin"; do
             docker_invocation="$docker_box_dir/docker-credential-$docker_helper"
             [[ -x "$docker_invocation" ]] || continue
             docker_target="$(readlink -f "$docker_invocation")" || continue
@@ -2493,12 +2501,17 @@ mount_args() {
         docker_invocation="$(command -v "docker-credential-$docker_helper" 2>/dev/null)" || continue
         [[ "$docker_invocation" == /* ]] || docker_invocation="$PWD/$docker_invocation"
         docker_target="$(readlink -f "$docker_invocation")" || continue
+        # A helper in this host's mise shims dir is a link to mise, which runs the tool from this
+        # host's mise store, and no box has that store: the box gets the binary mise names instead.
+        if [[ "${docker_invocation%/*}" == "${MISE_DATA_DIR:-$HOME/.mise}/shims" ]]; then
+            docker_invocation="$("$docker_target" which -C / "docker-credential-$docker_helper" 2>/dev/null)" || continue
+            docker_target="$(readlink -f "$docker_invocation")" || continue
+        fi
         [[ -f "$docker_target" ]] || continue
         docker_logical="$(readlink -f "${docker_invocation%/*}")/${docker_invocation##*/}"
         if [[ -n "$docker_source_real" ]] && move_within "$docker_logical" "$docker_source_real"; then
             docker_exec="$HOME/.docker/${docker_logical#"$docker_source_real"/}"
         elif box_dir_have "$docker_invocation" && box_dir_have "$docker_target"; then
-            [[ "${docker_invocation%/*}" == "$HOME/.mise/shims" ]] && continue
             docker_exec="$docker_invocation"
         else
             docker_exec="/opt/agentbox/docker-helper-bin/$helper_index/${docker_invocation##*/}"
@@ -2701,15 +2714,23 @@ session_env() {
     # before it behave exactly as before.
     e+=(-e "AGENTBOX_TMUX_GUARD_SOCK=/run/user/$UID_/tmux/tmux-$BOX_UID/default")
     e+=(-e "HOME=$HOME" -e USER=ubuntu -e "TERM=${TERM:-xterm-256color}" -e "DOTFILES_DIR=$DOTFILES_DIR")
-    e+=(-e "MISE_DATA_DIR=$HOME/.mise")
     local cache="$BOX_CACHE_ROOT/$box"
     e+=(-e "AGENTBOX_CACHE=$cache" -e "XDG_CACHE_HOME=$cache")
     e+=(-e "GOCACHE=$cache/go-build" -e "GOMODCACHE=$cache/go-mod")
     e+=(-e "npm_config_cache=$cache/npm" -e "BUN_INSTALL_CACHE_DIR=$cache/bun")
     e+=(-e "UV_CACHE_DIR=$cache/uv" -e "PIP_CACHE_DIR=$cache/pip")
-    # $HOME/.dotfiles/bin holds gitignored binaries (mise, a local jj) a
-    # checkout under test does not have.
-    e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/bin:$HOME/.dotfiles/bin:$DOTFILES_DIR/scripts:$HOME/.mise/shims:$HOME/.local/bin:$HOME/.pulumi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    # The image's PATH (agentbox/Dockerfile's base) after the dotfiles' shims and scripts, which lead
+    # as on the host; mise's variables are the image's too. /opt/sami/bin, which holds the image's
+    # copies of some of those shims, comes after the system directories: shims/secrets and
+    # shims/pulumi take any other `secrets` or `pulumi` past their own entry as the real one, so a
+    # copy ahead of mise's shims makes the two exec each other without end. ~/.local/bin and
+    # ~/.pulumi/bin, the host's own tools, come last, so none of them shadows one of the image's.
+    e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/scripts:/opt/legion/bin:/opt/omp/bin:/opt/codegraph/bin:/opt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/sami/bin:$HOME/.local/bin:$HOME/.pulumi/bin")
+    # The base sets OMP_PROFILE=legion for the Legion pods it runs. docker run gives a name with no
+    # value the value in its own environment, and removes the image's when it has none, so a box
+    # gets the launcher's profile or none, and its omp then takes the machine's, as a host session's
+    # does. A caller's -e comes later and wins.
+    e+=(-e OMP_PROFILE)
     e+=(-e "JJ_CONFIG=$HOME/.config/jj/config.toml:$DOTFILES_DIR/.jjconfig.toml")
     # ~/.cache/ms-playwright is mounted rw from the host; without this, a box's `playwright
     # install` deletes the browser builds of every checkout it cannot see.
@@ -4880,7 +4901,7 @@ move_descendants() {
 # first version read the flags with `awk` per fd and the plan took 3 m 26 s over 66 movable
 # sessions on 2026-11-01. A directory the box has already (the home allow-list, $SRC, the
 # dotfiles) is dropped here rather than by the caller, because those are most of a session's
-# open files - the mise store, the language caches, ~/.omp - and dropping them first is what
+# open files - the language caches, ~/.omp - and dropping them first is what
 # makes the flags read rare.
 #
 # `move --to` needs the trees under $SRC too, since another machine has none of them: with
@@ -5513,16 +5534,15 @@ move_stat() {
 # PATH (2026-11-02), and its tmux 3.4 against this host's 3.8 server answered "server exited
 # unexpectedly" on the right socket. `tmux` from PATH when the binary cannot be read.
 # A tmux client in a BOX that can talk to the host's server through the relay: a client of another
-# version cannot ("server exited unexpectedly"), and the image's tmux is 3.4 while this host's
-# server is 3.8, so a boxed move could not start its relauncher (2026-11-03). Tries the caller's
-# choice, then PATH, then every tmux the host's mise install dir holds (it is mounted in the box),
-# then /usr/bin/tmux, and takes the first that the server answers. Prints it, or nothing.
+# version cannot ("server exited unexpectedly"), and the image's /usr/bin/tmux need not be the
+# host server's version. Tries the caller's choice, then PATH, then every tmux mise's install dir
+# holds, then /usr/bin/tmux, and takes the first that the server answers. Prints it, or nothing.
 MOVE_BOX_TMUX=""
 move_box_tmux() {
     local t
     if [[ -n "$MOVE_BOX_TMUX" ]]; then printf '%s\n' "$MOVE_BOX_TMUX"; return 0; fi
     for t in ${AGENTBOX_TMUX_CLIENT:+"$AGENTBOX_TMUX_CLIENT"} tmux \
-        "$HOME"/.mise/installs/*tmux*/*/bin/tmux "$HOME"/.local/share/mise/installs/*tmux*/*/bin/tmux \
+        "${MISE_DATA_DIR:-$HOME/.mise}"/installs/*tmux*/*/bin/tmux \
         /usr/bin/tmux; do
         command -v "$t" >/dev/null 2>&1 || [[ -x "$t" ]] || continue
         if "$t" list-sessions >/dev/null 2>&1; then
@@ -11016,9 +11036,13 @@ set -u
 fails=0
 ok() { echo "ok   box: $*"; }
 fail() { echo "FAIL box: $*"; fails=$((fails + 1)); }
-for t in omp jj gh knives aws gws kubectl pulumi docker socat google-chrome pip psql sqlite3 wget forward secrets agent-secrets; do
+for t in omp jj gh knives aws kubectl pulumi docker socat chromium psql sqlite3 wget forward secrets agent-secrets; do
     command -v "$t" >/dev/null 2>&1 && ok "tool $t" || fail "tool $t does not resolve"
 done
+# A pin the image leaves out installs at its first call through the not-found handler of mise,
+# which the bash tool of omp reads from ~/.bashrc alone: the handler comes before the guard there
+# for a shell that is not interactive.
+env -u BASH_ENV bash -c ". \"\$HOME/.bashrc\"; declare -F command_not_found_handle" >/dev/null 2>&1 && ok "~/.bashrc gives a non-interactive shell the not-found handler" || fail "~/.bashrc gives a non-interactive shell no not-found handler: a pin the image leaves out cannot install at its first call"
 for d in .config/agent-secrets; do
     [ -e "$HOME/$d" ] && fail "$d is present in the box" || ok "$d absent"
 done

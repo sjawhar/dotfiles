@@ -1,41 +1,28 @@
 # Agent box: the disposable container every personal agent session runs in.
 # Started by scripts/agentbox under the Sysbox runtime, so root inside is an
 # unprivileged user namespace on the host, the box runs its own dockerd, and
-# `sudo apt-get` changes only this box. Tools (omp, jj, gh, bun, uv, ...) are
-# not installed here: the host's mise store is mounted in, so the pins in
-# mise.toml apply inside exactly as on the host. Chrome is the exception —
-# omp's browser needs the system binary and its library closure, which mise
-# does not manage.
-FROM ubuntu:24.04
+# `sudo apt-get` changes only this box. The base is Sami's pod image
+# (theorem-labs/sami devpods/Dockerfile), so a session has the same tools in a box as
+# in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
+# mise with the dotfiles' pins, where a pin the image leaves out installs at its
+# first call.
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/legion/sami-devpod@sha256:9ca43074cdad9ad72708c3cde08d7d0d88b9a661f929c0400fa3135de2ab835c
+FROM ${POD_IMAGE}
 
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl gnupg git git-lfs openssh-client sudo jq iproute2 \
-        python3 python3-jwt python3-cryptography build-essential pkg-config libssl-dev \
-        tmux less procps xz-utils unzip zstd rsync file acl \
-        python3-pip python3-yaml python3-venv postgresql-client sqlite3 socat wget bc bsdextrautils bubblewrap \
-        inotify-tools squashfs-tools \
-    && install -m 0755 -d /etc/apt/keyrings \
-    && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
-    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" > /etc/apt/sources.list.d/docker.list \
-    && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
-    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
-    && apt-get update && apt-get install -y --no-install-recommends \
-        docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
-    && apt-get install -y google-chrome-stable \
-    && rm -rf /var/lib/apt/lists/*
-
-# ubuntu:24.04 ships uid/gid 1000 = ubuntu with home /home/ubuntu, matching the
-# host user whose directories are mounted in. Passwordless sudo is the whole
-# point of the box: root here is Sysbox fake-root, unprivileged on the host.
+USER root
+# scripts/agentbox reaches the session user of every running box as ubuntu (`docker exec
+# --user ubuntu`), whatever image the box started from, so uid 1000, legion in the pod
+# image, takes that name here. Passwordless sudo is the whole point of the box: root here
+# is Sysbox fake-root, unprivileged on the host.
 # The marker file is what a tool checks to know it is inside a box: shims/omp (which says the
 # box cgroup is the memory ceiling instead of reporting the systemd scope it cannot get) and
-# the disk-hygiene skill (which then sweeps the box tree alone). The home skeleton exists so
-# the mounts land in ubuntu-owned parents.
-RUN echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu && chmod 0440 /etc/sudoers.d/ubuntu \
-    && usermod -aG docker ubuntu \
+# the disk-hygiene skill (which then sweeps the box tree alone).
+# The session's HOME is the host user's path on the box's own disk, so the entrypoint copies
+# the image user's .bashrc there: its first line gives omp's bash tool mise's not-found handler.
+RUN usermod -l ubuntu legion && groupmod -n ubuntu legion \
+    && echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu && chmod 0440 /etc/sudoers.d/ubuntu \
     && echo agentbox > /etc/agentbox-identity \
-    && install -d -o ubuntu -g ubuntu /home/ubuntu/.cache /home/ubuntu/.config /home/ubuntu/.local /home/ubuntu/.local/share /home/ubuntu/.ssh
+    && install -D -m 0644 /home/legion/.bashrc /opt/agentbox/bashrc
 
 # bubblewrap, setuid root (sandboxed tests run their commands inside
 # `bwrap --unshare-net`). Unprivileged, bwrap cannot run in a box: Sysbox refuses its loopback

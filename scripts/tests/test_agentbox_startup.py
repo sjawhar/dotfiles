@@ -137,6 +137,26 @@ secrets() { echo unexpected-login >&2; return 1; }
             generated = (root / "etc/50-agentbox-sami-rocqperf.conf").read_text()
             self.assertIn(f"IdentityFile {ssh}/sami-rocqperf", generated)
 
+    def test_an_empty_home_gets_the_image_users_bashrc_and_an_existing_one_is_kept(self) -> None:
+        """omp's bash tool reads its functions from ~/.bashrc alone, and a box's HOME starts empty:
+        the image user's .bashrc, which gives a shell mise's not-found handler, is copied there."""
+        marker = "# The session's HOME starts empty"
+        block = marker + ENTRYPOINT.read_text().split(marker, 1)[1].split("# The session runs as", 1)[0]
+        setup = 'install() { printf "install %s\\n" "$*" >>"$EVENTS"; }\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            events = root / "events"
+            env = {**os.environ, "HOME": str(root), "EVENTS": str(events), "AGENTBOX_USER": "ubuntu"}
+            result = subprocess.run(["bash"], input=setup + block, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(events.read_text().splitlines(),
+                             [f"install -m 0644 -o ubuntu -g ubuntu /opt/agentbox/bashrc {root}/.bashrc"])
+            events.unlink()
+            (root / ".bashrc").write_text("the session's own\n")
+            result = subprocess.run(["bash"], input=setup + block, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(events.exists(), "an existing ~/.bashrc was replaced")
+
     def test_agentbox_does_not_add_a_metadata_firewall(self) -> None:
         self.assertNotIn("iptables -I DOCKER-USER", ENTRYPOINT.read_text())
 

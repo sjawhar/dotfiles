@@ -92,14 +92,15 @@ class AgentboxGceMetadata(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def box_env(self, metadata_host: str) -> dict[str, str]:
-        """The -e values `docker run` got, as a name -> value map."""
+        """The -e values `docker run` got, as a name -> value map. A bare name (docker run passes
+        the launcher's value, or removes the image's) is not a value, so it is left out."""
         script = f'source "{AGENTBOX}"\n{NO_HOST}cmd_new repo1 -- omp\n'
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, timeout=60,
                                 env={**self.env, "GCE_METADATA_HOST": metadata_host})
         self.assertEqual(result.returncode, 0, result.stderr)
         args = self.run_args.read_text(encoding="utf-8").splitlines()
         values = [args[i + 1] for i, arg in enumerate(args) if arg == "-e"]
-        return dict(value.split("=", 1) for value in values)
+        return dict(value.split("=", 1) for value in values if "=" in value)
 
     def test_a_google_vm_box_reaches_the_metadata_server_through_the_relay(self) -> None:
         stub = MetadataStub.start()
