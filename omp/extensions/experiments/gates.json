@@ -4,6 +4,5 @@
 	"skill_gate": "off",
 	"judge_log": "on",
 	"rules_refresh": "off",
-	"askgate_block": "off",
 	"bash_gate_leading": "off"
 }

@@ -573,10 +573,10 @@ fi
 # leaves PROMPT_COMMAND="starship_precmd", and a live agent pane read
 # "starship_precmd;__zoxide_hook" with neither hook in it. The symptom is a
 # session started from such a pane whose PATH finds mise's omp install dir before
-# ~/.dotfiles/shims: it then runs omp with no config overlay (no model roles, so
-# AskGate refuses its Dispatch writes) and no GIT_CONFIG_* (so a push goes as the
-# user instead of the repo's GitHub App). Two agent sessions were in that state on
-# 2026-10-29. Re-register the hook here, last, so nothing after it can drop it.
+# ~/.dotfiles/shims: it then runs omp with no config overlay and no GIT_CONFIG_*
+# (so a push goes as the user instead of the repo's GitHub App). Two agent
+# sessions were in that state on 2026-10-29. Re-register the hook here, last, so
+# nothing after it can drop it.
 if [[ $- == *i* ]] && declare -F _ensure_dotfiles_shims_first >/dev/null; then
     case "${PROMPT_COMMAND:-}" in
     *_ensure_dotfiles_shims_first*) ;;

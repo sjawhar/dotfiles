@@ -10,7 +10,7 @@ mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashIntercept
 mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
 mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
 
-const ALL_RANDOM = { selfcompact: "random", proactive_memory: "random", skill_gate: "random", judge_log: "random", rules_refresh: "random", askgate_block: "random", bash_gate_leading: "random" };
+const ALL_RANDOM = { selfcompact: "random", proactive_memory: "random", skill_gate: "random", judge_log: "random", rules_refresh: "random", bash_gate_leading: "random" };
 const ids = Array.from({ length: 400 }, (_, i) => `01a0f000-0000-7000-8000-${String(i).padStart(12, "0")}`);
 const ROOT = "01a0f8aa-2f87-720f-8260-1d84b54c192b";
 const ROOT_FILE = `/home/u/.omp/agent/sessions/-tmp-x/2026-10-01T18-11-37-991Z_${ROOT}.jsonl`;
@@ -56,7 +56,7 @@ describe("resolveGates", () => {
 	});
 	test("OMP_EXPERIMENT_<FEATURE> overrides the file for that feature only", () => {
 		const gates = resolveGates(ALL_RANDOM, { OMP_EXPERIMENT_SELFCOMPACT: "off", OMP_EXPERIMENT_SKILL_GATE: "on", OTHER: "x" });
-		expect(gates).toEqual({ selfcompact: "off", proactive_memory: "random", skill_gate: "on", judge_log: "random", rules_refresh: "random", askgate_block: "random", bash_gate_leading: "random" });
+		expect(gates).toEqual({ selfcompact: "off", proactive_memory: "random", skill_gate: "on", judge_log: "random", rules_refresh: "random", bash_gate_leading: "random" });
 	});
 	test.each([
 		["a variable whose value is not a gate", ALL_RANDOM, { OMP_EXPERIMENT_SELFCOMPACT: "maybe" }, /OMP_EXPERIMENT_SELFCOMPACT must be on, off or random, got "maybe"/],

@@ -63,8 +63,6 @@ modelRoles:
     - openai-codex/gpt-6.1-sol:high
   deep: openai-codex/gpt-6.1-terra:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
-  # pi-envoy's AskGate asks this role (else `default`) before each Dispatch write.
-  askgate: anthropic/claude-fable-5-1:high
   proactiveMemory: anthropic/claude-sonnet-5-5
   judgeLog: anthropic/claude-sonnet-5-5
 # What Sami's pause on the OpenAI API means, in his words, 2026-10-30 ~01:30Z
@@ -99,13 +97,6 @@ modelRoles:
 # The model-spend records (scripts/agent-spend-env.sh, one per model call) carry
 # the spend. openai-codex (the Codex subscription) is a separate provider and
 # was never paused.
-extensionHandlers:
-  # pi-envoy's AskGate (@sjawhar/pi-envoy, README "The time limit") holds its
-  # 90 s review 5 s under this ceiling: at omp's 30 s default it would get
-  # 25 s, and a review of a long session that times out lets the write post
-  # unreviewed. A handler that outruns the ceiling is refused. Global: any
-  # tool_call handler in any extension may hold a tool call for up to 120 s.
-  toolCallTimeoutMs: 120000
 retry:
   modelFallback: true
   usageAwareFallback: true

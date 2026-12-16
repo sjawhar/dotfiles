@@ -7,8 +7,8 @@
       "dependencies": {
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#228954889c3fafdce1c1abeb317538ac8499e1d6",
         "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.3.2",
-        "@sjawhar/pi-envoy": "23.0.0",
-        "@sjawhar/pi-legion": "23.12.2",
+        "@sjawhar/pi-envoy": "25.0.0",
+        "@sjawhar/pi-legion": "27.0.0",
         "ctx-memory": "github:sjawhar/ctx-memory#v0.4.14",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",
         "secretsd": "github:sjawhar/forward#v3.8.5",
@@ -154,9 +154,9 @@
 
     "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#06f660a", {}, "sjawhar-knives-06f660a", "sha512-6KSu+7uzNG9wUxC0U/1oSxrhMg+OuwL0Llh87Q2hC33eqY7cKVY6BZ2lD11DuO88ADmgpdtCpji49/+YBwB+aA=="],
 
-    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@23.0.0", "", {}, "sha512-W90vBUHhT5/JX7JP7gfIGO/VXY1Y7V1tT5Zng2mwXv49AMRknNykK+MtxMHthJAAZR1cLxDnwEfWnAOTfRCkyA=="],
+    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@25.0.0", "", {}, "sha512-aNm5HhOUXBXR8nOea+BSmD68jz+/aTb0ll3PKeR6YhK6mTuIUi5GU3D2e2Og5kBEf3oMx2Ciqc4emz3tczMyWg=="],
 
-    "@sjawhar/pi-legion": ["@sjawhar/pi-legion@23.12.2", "", {}, "sha512-sLnN5aZKN1PRVAwjOxx3eV3hNEV/YBtbU2IO372SnH8A7NIPf+PiTbVsJpO1LZop+JOVjOLQ5+vsroWCDhNWXA=="],
+    "@sjawhar/pi-legion": ["@sjawhar/pi-legion@27.0.0", "", { "dependencies": { "compound-engineering": "github:EveryInc/compound-engineering-plugin#compound-engineering-v3.39.0", "superpowers": "github:obra/superpowers#v7.0.2" } }, "sha512-ZXBCctlI184r8ZsWPXKcLdafZA4O4lUH0tzGf25WsWaqrHZSEMGerrPVQL3MxlOx2/kFqylAh0yFX2RWE0AlwA=="],
 
     "@smithy/core": ["@smithy/core@3.33.2", "", { "dependencies": { "@smithy/types": "^4.17.2", "tslib": "^2.6.2" } }, "sha512-CUGXpnPkVdjUCbix+83sWLW9VFgQOm44MDOx/ihITJMAnOZKvL8YYIc7DR9pP/tZ8CIRvMiON/TucvygqbHO3w=="],
 
@@ -363,6 +363,18 @@
     "@earendil-works/pi-coding-agent/typebox": ["typebox@1.3.7", "", {}, "sha512-meKuifc33Pccx0O6PdIzYMq3Og8zvP4TIi/a+Bw3AEMZMxOD0+RHGQvpglEe6Zdy3wZ8nqn/j95h8LUZLk/6Hg=="],
 
     "@earendil-works/pi-protocol/typebox": ["typebox@1.3.7", "", {}, "sha512-meKuifc33Pccx0O6PdIzYMq3Og8zvP4TIi/a+Bw3AEMZMxOD0+RHGQvpglEe6Zdy3wZ8nqn/j95h8LUZLk/6Hg=="],
+
+    "@sjawhar/pi-legion/argparse": ["argparse@2.0.1", "", {}, "sha512-8+9WqebbFzpX9OR+Wa6O29asIogeRMzcGtAINdpMHHyAg10f05aSFVBbcEqGf/PXw1EjAZ+q2/bEBg3DvurK3Q=="],
+
+    "@sjawhar/pi-legion/citty": ["citty@0.1.6", "", { "dependencies": { "consola": "^3.2.3" } }, "sha512-tskPPKEs8D2KPafUypv2gxwJP8h/OaJmC82QQGGDQcHvXX43xF2VDACcJVmZ0EuSxkpO9Kc4MlrA3q0+FG58AQ=="],
+
+    "@sjawhar/pi-legion/compound-engineering": ["compound-engineering@github:EveryInc/compound-engineering-plugin#bea80fc", { "dependencies": { "citty": "^0.1.6", "js-yaml": "^4.1.0" }, "bundled": true }, "EveryInc-compound-engineering-plugin-bea80fc", "sha512-ZQzz+9uk1jnd0zzINfO+XecoA0HRARRdwP+9xPkldIyeDEs+M++AUZn+RYke5PimIVVixuLq99rFMQlW77Hidw=="],
+
+    "@sjawhar/pi-legion/consola": ["consola@3.4.2", "", {}, "sha512-5IKcdX0nnYavi6G7TtOhwkYzyjfJlatbjMjuLSfE2kYT5pMDOilZ4OvMhi637CcDICTmz3wARPoyhqyX1Y+XvA=="],
+
+    "@sjawhar/pi-legion/js-yaml": ["js-yaml@4.3.3", "", { "dependencies": { "argparse": "^2.0.1" }, "bin": { "js-yaml": "bin/js-yaml.js" } }, "sha512-Ba8qCsNXxvfnGJyExbqwstn5IFwq8XC2HkzWmJasttDy0B+wDPhZ6CfwcSpSUcgjChic8VBPQG0yumFhofT0rQ=="],
+
+    "@sjawhar/pi-legion/superpowers": ["superpowers@github:obra/superpowers#c62ffea", { "bundled": true }, "obra-superpowers-c62ffea", "sha512-AS0GOB1JDGWeMcsnTAhFEwwGVKT79KA0t1de14RYcP6zzP3kT2Hr0ZBvAQLYsRV3fjhLZWkp6pzNWBuR0Eo9ug=="],
 
     "p-retry/retry": ["retry@0.13.1", "", {}, "sha512-XQBQ3I8W1Cge0Seh+6gjj03LbmRFWuoszgK9ooCpwYIrhhoO80pfq4cUkU5DkknwfOfFteRwlZ56PYOGYyFWdg=="],
   }
