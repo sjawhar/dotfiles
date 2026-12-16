@@ -229,39 +229,41 @@ done < <(ps -e -o pid=,comm= 2>/dev/null || true)
 mapfile -d '' -t candidates < <(printf '%s\0' "${found[@]}" "${named[@]}" | LC_ALL=C sort -zu)
 declare -A walked=()
 for dir in "${found[@]}"; do walked["$dir"]=1; done
-caches=()
-for dir in "${candidates[@]}"; do
-    [[ "$dir" == /* && "$dir" != *[$'\n\t']* && -f "$dir/trim.txt" ]] || continue
-    first=""
-    { IFS= read -r first <"$dir/README"; } 2>/dev/null || true
-    [[ "$first" == "$go_readme" ]] || continue
-    caches+=("$dir")
-done
+# is_go_cache DIR: DIR holds trim.txt and the README whose first line cmd/go writes into every cache.
+is_go_cache() {
+    local first=""
+    [[ -f "$1/trim.txt" ]] || return 1
+    { IFS= read -r first <"$1/README"; } 2>/dev/null || true
+    [[ "$first" == "$go_readme" ]]
+}
+# plain_name PATH: true when PATH is absolute and holds no white space or control character, so the
+# line- and field-based tables below (du, df, stat, the reach table) keep it whole.
+plain_name() { [[ "$1" == /* && "$1" != *[[:space:][:cntrl:]]* ]]; }
 # One cache per directory, under its real path: a cache a running go command names through a
 # symlink, or reaches through a bind mount, is the cache the search found, and a cache inside
-# another is nested in it whatever path reached it. A cache gone before stat reads it is gone.
-deduped=() extra=0
-if ((${#caches[@]})); then
-    mapfile -t reals < <(realpath -m -- "${caches[@]}")
-    declare -A real_walked=() id_real=() id_walked=()
-    for i in "${!caches[@]}"; do
-        if [[ -n "${walked[${caches[$i]}]:-}" ]]; then real_walked["${reals[$i]}"]=1; fi
-    done
-    ids=()
-    while read -r id real; do
-        [[ -n "$real" ]] || continue
-        if [[ -z "${id_real[$id]:-}" ]]; then
-            id_real["$id"]="$real"
-            ids+=("$id")
-        fi
-        if [[ -n "${real_walked[$real]:-}" ]]; then id_walked["$id"]=1; fi
-    done < <(stat -L -c '%d:%i %n' -- "${reals[@]}" 2>/dev/null)
-    for id in "${ids[@]}"; do
-        deduped+=("${id_real[$id]}")
-        if [[ -z "${id_walked[$id]:-}" ]]; then extra=$((extra + 1)); fi
-    done
-fi
-caches=("${deduped[@]}")
+# another is nested in it whatever path reached it. A cache gone before stat reads it is gone. Each
+# path is resolved on its own, NUL-ended, and both the path asked about and its real path must be
+# plain names, and the real path a Go build cache: a name with a newline, a tab or a trailing space,
+# cut by a line-based read, could name another directory, such as a worktree beside the cache.
+caches=() extra=0
+declare -A id_real=() id_walked=()
+ids=()
+for dir in "${candidates[@]}"; do
+    plain_name "$dir" || continue
+    real=""
+    IFS= read -r -d '' real < <(realpath -m -z -- "$dir" 2>/dev/null) || continue
+    if ! plain_name "$real" || ! is_go_cache "$real"; then continue; fi
+    id="$(stat -L -c '%d:%i' -- "$real" 2>/dev/null)" || continue
+    if [[ -z "${id_real[$id]:-}" ]]; then
+        id_real["$id"]="$real"
+        ids+=("$id")
+    fi
+    if [[ -n "${walked[$dir]:-}" ]]; then id_walked["$id"]=1; fi
+done
+for id in "${ids[@]}"; do
+    caches+=("${id_real[$id]}")
+    if [[ -z "${id_walked[$id]:-}" ]]; then extra=$((extra + 1)); fi
+done
 unread="$(grep -cv ': No such file or directory$' "$find_errs" || true)"
 searched="${roots[*]} ($searched_depth)"
 if ((extra > 0)); then
@@ -682,20 +684,27 @@ else
     held="the oldest running go command (pid $oldest_pid, ${oldest_age}s old) kept everything newer than $(stamp $((base_guard - oldest_age))) in $noun, and the other caches everything newer than $(stamp $((base_guard - all_age))) or the line of a younger go command that reaches them"
 fi
 
+# A Go build cache entry, as cmd/go names one (cmd/go/internal/cache, DiskCache.fileName):
+# <cache>/<first byte of the id, two hex digits>/<the 32-byte id in hex>-a or -d. Nothing else in a
+# cache is ever deleted, whatever directory a wrong path may name.
+entry_re='.*/\([0-9a-f][0-9a-f]\)/\1[0-9a-f]\{62\}-[ad]'
 # delete_older AGE_MIN CACHE...: delete, in each CACHE, the entries older than AGE_MIN minutes and
-# older than that cache's line; print the bytes deleted. Entries live in the 00-ff directories; a
-# build that runs now may delete or replace one, so a file gone by the time find reaches it is not an
-# error, and neither is a cache a lane removed meanwhile. -printf follows -delete, so a file counts
-# only once it is gone.
+# older than that cache's line; print the bytes deleted. Each CACHE is checked to be a Go build cache
+# again just before, and find deletes only regular files named as entries, on the cache's own
+# filesystem, never through a symlink. Entries live in the 00-ff directories; a build that runs now
+# may delete or replace one, so a file gone by the time find reaches it is not an error, and neither
+# is a cache a lane removed meanwhile. -printf follows -delete, so a file counts only once it is gone.
 delete_older() {
     local base=$((now - $1 * 60)) cutoff cache bytes=0 n
     shift
     for cache in "$@"; do
+        is_go_cache "$cache" || continue
         cutoff="$base"
         ((cutoff < ${guard_at[$cache]})) || cutoff="${guard_at[$cache]}"
         while read -r n; do
             bytes=$((bytes + n))
-        done < <(find "$cache" -mindepth 2 -maxdepth 2 -path "$cache/[0-9a-f][0-9a-f]/*" -type f \
+        done < <(find "$cache" -xdev -mindepth 2 -maxdepth 2 -regextype posix-basic \
+            -path "$cache/[0-9a-f][0-9a-f]/*" -regex "$entry_re" -type f \
             ! -newermt "@$cutoff" -delete -printf '%s\n' 2>/dev/null || true)
     done
     echo "$bytes"
@@ -759,7 +768,8 @@ name_blocker() {
         uid_of["$pid"]="${holder_uid[$cache]}" age_of["$pid"]="${holder_age[$cache]}"
         while read -r n; do
             bytes_of["$pid"]=$((${bytes_of[$pid]:-0} + n))
-        done < <(find "$cache" -mindepth 2 -maxdepth 2 -path "$cache/[0-9a-f][0-9a-f]/*" -type f \
+        done < <(find "$cache" -xdev -mindepth 2 -maxdepth 2 -regextype posix-basic \
+            -path "$cache/[0-9a-f][0-9a-f]/*" -regex "$entry_re" -type f \
             -newermt "@${guard_at[$cache]}" ! -newermt "@$floor" -printf '%s\n' 2>/dev/null || true)
     done
     while read -r n pid; do

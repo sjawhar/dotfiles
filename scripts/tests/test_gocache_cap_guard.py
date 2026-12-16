@@ -17,9 +17,10 @@ Technique: a `ps` stub first on PATH prints the columns asked for of a process t
 it, all of them for `-e` and one user's for `-u`, so a test chooses which builds run and as whom; a
 `go` stub records any call, so a test sees whether the cleaner ran Go; a `df` stub reports each cache's
 filesystem as half full unless a test says otherwise, so no test reads how full the real disk is.
-Entries are real files in a scratch cache, aged with utime.
+Entries are real files in a scratch cache, named as Go names them and aged with utime.
 """
 
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -158,7 +159,10 @@ class Harness(unittest.TestCase):
         return path
 
     def entry(self, name: str, age: int, size: int = 100, cache: Path | None = None) -> Path:
-        path = (cache or self.cache) / "ab" / name
+        """An entry as Go names one, <first two hex digits>/<64 hex digits>-a or -d, its id the SHA-256
+        of NAME (a NAME ending in -a makes an action entry), aged AGE seconds."""
+        digest = hashlib.sha256(name.encode()).hexdigest()
+        path = (cache or self.cache) / digest[:2] / f"{digest}-{'a' if name.endswith('-a') else 'd'}"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x" * size)
         then = time.time() - age

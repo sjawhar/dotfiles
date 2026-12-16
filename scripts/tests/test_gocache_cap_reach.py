@@ -466,18 +466,73 @@ exec {real} "$@"
         _ = stub.write_text(f"""#!/bin/bash
 if [[ "$1" == "$MID_CACHE" && " $* " == *" -delete "* && ! -e "$MID_MARK" ]]; then
     : >"$MID_MARK"
-    touch "$MID_CACHE/ab/used-d"
-    echo new >"$MID_CACHE/ab/new-d"
+    touch "$MID_USED"
+    mkdir -p "$(dirname "$MID_NEW")"
+    echo new >"$MID_NEW"
 fi
 exec {real} "$@"
 """, encoding="utf-8")
         stub.chmod(0o755)
         old = self.entry("old-d", 100 * MIN, cache=self.lane_b)
         used = self.entry("used-d", 4 * HOUR, cache=self.lane_b)
+        new = self.entry("new-d", 0, cache=self.lane_b)
+        new.unlink()
         r = self.run_cap(SELF + self.host_go(4242, LONG, GOCACHE=str(self.lane_a)), STUB_DF_TABLE=self.df,
-                         MID_CACHE=str(self.lane_b), MID_MARK=str(self.root / "mid-scan"), **OVER_THE_CAP)
+                         MID_CACHE=str(self.lane_b), MID_MARK=str(self.root / "mid-scan"), MID_USED=str(used),
+                         MID_NEW=str(new), **OVER_THE_CAP)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.root / "mid-scan").exists(), r.stdout)
-        self.assertTrue((self.lane_b / "ab" / "new-d").exists(), r.stdout)
+        self.assertTrue(new.exists(), r.stdout)
         self.assertTrue(used.exists(), r.stdout)
         self.assertFalse(old.exists(), r.stdout)
+
+    def source(self, directory: Path) -> Path:
+        """A source file 10 hours old at DIRECTORY/ab/source.go, as in a git worktree."""
+        path = directory / "ab" / "source.go"
+        path.parent.mkdir(parents=True)
+        _ = path.write_text("package ab\n", encoding="utf-8")
+        then = time.time() - 10 * HOUR
+        os.utime(path, (then, then))
+        return path
+
+    def test_only_files_named_as_go_cache_entries_are_deleted(self) -> None:
+        # A last guard that holds even if a path were wrong: in a cache's 2-hex directories only
+        # <2 hex>/<the same 2 hex + 62 more>-a or -d goes.
+        digest = "ab" + "0" * 62
+        keep = [self.lane_b / "ab" / "notes.txt", self.lane_b / "ab" / f"{digest}-x",
+                self.lane_b / "cd" / f"{digest}-d", self.lane_b / "ab" / f"{digest}0-d"]
+        then = time.time() - 10 * HOUR
+        for path in keep:
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+            os.utime(path, (then, then))
+        gone = [self.lane_b / "ab" / f"{digest}-d", self.lane_b / "ab" / f"{digest}-a"]
+        for path in gone:
+            path.touch()
+            os.utime(path, (then, then))
+        r = self.run_cap(SELF, STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([p for p in keep if not p.exists()], [], r.stdout)
+        self.assertEqual([p for p in gone if p.exists()], [], r.stdout)
+
+    def test_a_go_cache_alias_to_a_name_with_a_newline_leaves_the_worktree_beside_it(self) -> None:
+        # Sol's probe at 6139f0fe: GOCACHE named a link to the cache "victim\ncontinued"; its real path,
+        # read a line at a time, gave "victim", a git worktree, and ab/source.go there was deleted.
+        self.make_cache(self.scratch / "victim\ncontinued")
+        source = self.source(self.scratch / "victim")
+        alias = self.root / "alias"
+        alias.symlink_to(self.scratch / "victim\ncontinued")
+        r = self.run_cap(SELF + self.host_go(4242, 60, GOCACHE=str(alias)), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(source.exists(), r.stdout)
+
+    def test_a_cache_named_with_a_trailing_space_leaves_the_directory_without_it(self) -> None:
+        # Sol's probe at 6139f0fe: stat's name, read into a field, lost the trailing space of the cache
+        # "prefix ", and the deletes ran in the separate directory "prefix".
+        odd = self.make_cache(self.scratch / "prefix ")
+        kept = self.entry("old-d", 10 * HOUR, cache=odd)
+        source = self.source(self.scratch / "prefix")
+        r = self.run_cap(SELF, STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(source.exists(), r.stdout)
+        self.assertTrue(kept.exists(), r.stdout)

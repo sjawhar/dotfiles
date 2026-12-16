@@ -205,8 +205,11 @@ readable, uses the cache named by `GOCACHE` in its environment or, with none the
 Each config file is read once, and must have the same device, inode and mtime after the read as
 before; one with a symlink in its path, a NUL or a carriage return counts as unreadable. An
 environment record, a link target or a `ps` field that cannot be read whole (a newline in it, a pid
-that is not a number) counts as unreadable too, and a cache whose path holds a newline or a tab is
-left alone. A `go` command in an agent box or another container uses the caches below the directories
+that is not a number) counts as unreadable too. A cache whose path, or real path, holds white space
+or a control character is left alone, and a cache is checked to be one again just before its
+entries go. Only files named as Go names its entries (`<2 hex>/<64 hex>-a` or `-d`) are deleted,
+never through a symlink and never on another filesystem. A `go` command in an agent box or another
+container uses the caches below the directories
 its mounts show it, read from its `/proc/<pid>/mountinfo`. Anything else is not worked out, and
 that command holds every cache, as every command did before. A `go` command
 that starts while the cleaner walks the caches needs nothing of this: what it writes is new, and an
