@@ -205,6 +205,32 @@ class TwoPasses(unittest.TestCase):
         self.assertNotIn("skipped", r.stdout)
         self.assertRegex(r.stdout, r"box-cleanup: session-scratch-reap: 12[45]s of the pass left")
 
+    def test_no_process_a_step_started_outlives_the_pass(self) -> None:
+        # A cleaner's own `timeout` puts its command in a process group of its own, which a kill of the
+        # step's group misses. One step here leaves such a command behind and ends at once; the other has
+        # one under it when the 3-second pass kills it. Neither command may outlive the pass.
+        left, hung = (f"sleep {900000 + os.getpid() % 10000 * 2 + i}" for i in (0, 1))
+        self.addCleanup(subprocess.run, ["pkill", "-f", f"^({left}|{hung})$"], check=False)
+        body = {"nvme-cache-cap": f"(timeout 120 {left} &);", "gocache-cap": f"timeout 120 {hung} & wait;"}
+        started = time.monotonic()
+        r = self.run_pass("--pass", "caps", steps=self.steps(body=body), now=START + 30, BOX_CLEANUP_PASS_SECONDS="3")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"box-cleanup: gocache-cap: removed an unreported amount in [34]s, TIMED OUT after 3s")
+        self.assertLess(time.monotonic() - started, 20, r.stdout)
+        for command in (left, hung):
+            found = subprocess.run(["pgrep", "-f", f"^{command}$"], capture_output=True, text=True, check=False)
+            self.assertEqual(found.stdout, "", command)
+
+    def test_a_step_named_twice_runs_once(self) -> None:
+        r = self.run_pass("--pass", "caps", "--only", "gocache-cap", "--only", "gocache-cap", now=START + 30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.called(), ["gocache-cap"])
+        [run] = self.logged()
+        self.assertEqual([s["step"] for s in cast(list[dict[str, object]], run["steps"])], ["gocache-cap"])
+        self.assertEqual((run["freed"], run["failed"]), (1, 0))
+        r = self.run_pass("--pass", "caps", "--only", "")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
     def test_an_unknown_pass_or_pass_time_is_refused(self) -> None:
         r = self.run_pass("--pass", "hourly")
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)

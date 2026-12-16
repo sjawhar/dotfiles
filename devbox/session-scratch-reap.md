@@ -51,8 +51,8 @@ There is no per-session end hook on this box to hang the removal on:
 - **`envoy-role-holder-watch` sees role holders and tmux panes**, not every session, and it
   alerts rather than deleting.
 
-So the reaper is the mechanism, and `devbox/box-cleanup`'s caps pass runs it last, every 15
-minutes, so removal follows the session's end closely. Run once a day, it met a whole day of dead
+So the reaper is the mechanism, and `devbox/box-cleanup`'s caps pass runs it every 15 minutes, so
+removal follows the session's end closely. Run once a day, it met a whole day of dead
 sessions at once: the first run of the day ran into box-cleanup's 30-minute step limit on
 2026-11-18, 11-19 and 11-20, and the run that started at 23:36Z on 11-20 had removed 449
 directories when it was killed. A run with little to remove takes seconds (3-15 s on 2026-11-21).

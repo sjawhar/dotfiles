@@ -5,12 +5,10 @@
 #   caps    box-cleanup-caps.service, every 15 minutes: gocache-cap, nvme-cache-cap, docker-cap (in
 #           the first pass of each UTC hour) and session-scratch-reap, all at once
 #   daily   box-cleanup.service, daily: tmp-empty-prune, tmp-stale-reap, session-tmp-reap, in turn
-# systemd starts no run of a unit while one is active, so with every cleaner in one unit a long one
-# held back the rest: on 2026-12-16 the single pass that started at 03:30Z ran over an hour, and
-# gocache-cap did not run from 03:37Z to 04:29Z while /mnt/scratch filled. The daily walks now have
-# a unit of their own, and the caps pass keeps to its 15 minutes: its steps start together, each is
-# killed at the end of the pass's 14 minutes (PASS_SECONDS), and docker-cap and the reaper stop
-# themselves at a budget just before it. INFRA-993 folded the box's timers into about four
+# systemd starts no run of a unit while one is active, so a long daily walk cannot hold back the caps,
+# which have a unit of their own. The caps pass keeps to its 15 minutes: its steps start together,
+# each is killed at the end of the pass's 14 minutes (PASS_SECONDS), and docker-cap and the reaper
+# stop themselves at a budget just before it. INFRA-993 folded the box's timers into about four
 # (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b): these two, unit-health-watch and
 # the distribution's launchpadlib timer. Both passes are this script, write the journal as
 # box-cleanup, and append to one log.
@@ -218,7 +216,7 @@ while (($#)); do
         --report) report=yes ;;
         --only)
             shift
-            [[ $# -gt 0 ]] || usage
+            [[ $# -gt 0 && -n "$1" ]] || usage
             only+=("$1")
             ;;
         -h | --help) usage ;;
@@ -500,19 +498,18 @@ if [[ "$report" == yes ]]; then
     exit 0
 fi
 
-# What runs this pass.
+# What runs this pass. A step named twice with --only runs once: two runs of one step would share
+# its output files and count its bytes twice.
+declare -A wanted_names=()
+for wanted in "${only[@]}"; do wanted_names["$wanted"]=1; done
 run_steps=()
 for entry in "${pass_steps[@]}"; do
     name="${entry%%|*}"
-    if ((${#only[@]})); then
-        for wanted in "${only[@]}"; do
-            [[ "$wanted" == "$name" ]] && run_steps+=("$entry")
-        done
-    else
+    if ((${#only[@]} == 0)) || [[ -n "${wanted_names[$name]:-}" ]]; then
         run_steps+=("$entry")
     fi
 done
-if ((${#only[@]})) && ((${#run_steps[@]} != ${#only[@]})); then
+if ((${#only[@]})) && ((${#run_steps[@]} != ${#wanted_names[@]})); then
     echo "box-cleanup: --only named a step the $pass pass does not have; its steps are:" >&2
     for entry in "${pass_steps[@]}"; do echo "  ${entry%%|*}" >&2; done
     for wanted in "${only[@]}"; do
@@ -596,15 +593,11 @@ fi
 read_free
 
 # The caps pass runs its steps at once; the daily pass runs them one after another.
-#   caps   On 2026-12-16 the caps pass ran its steps one after another and reached its 15 minutes:
-#          Go builds refilled GOCACHE by 40-80 GB a quarter hour, so gocache-cap alone took 192-548 s,
-#          the 08:46Z pass took 811 s, and at 09:01Z docker-cap reached its 355 s budget before its
-#          image and volume phases and the reaper was skipped with 30 s of the pass left. Each step
-#          now starts with the pass and is killed at its end (a budgeted one stops itself
+#   caps   Each step starts with the pass and is killed at its end (a budgeted one stops itself
 #          BUDGET_GRACE_SECONDS before), so the pass lasts as long as its longest step and no step
 #          waits for another. They delete in different places: no two caps share a cache, the reaper
 #          removes only dead sessions' directories, and gocache-cap and nvme-cache-cap take a cache
-#          gone under them as gone. Each step writes its output to a file of its own, and only this
+#          gone under them as gone. Each step writes its output to files of its own, and only this
 #          script, after every step has ended, reads those files and writes the journal, the state
 #          and the log. What the filesystems did can then only be said for the whole pass, so a
 #          step's "moved" and "gained" are null and the run's "gained" is the pass's.
@@ -619,13 +612,33 @@ if ! step_dir="$(mktemp -d "${TMPDIR:-/tmp}/box-cleanup.XXXXXX")"; then
 fi
 trap 'rm -rf "$step_dir"' EXIT
 
-# run_step NAME LIMIT COMMAND: COMMAND, killed at LIMIT (with KILL 10 s later), its output to
-# $step_dir/NAME.out, then "<exit> <seconds>" to $step_dir/NAME.rc.
+# run_step NAME LIMIT COMMAND: COMMAND in a session of its own, killed at LIMIT (with KILL 10 s
+# later), its output to $step_dir/NAME.out, then "<exit> <seconds>" to $step_dir/NAME.rc. A cleaner
+# that runs its own `timeout` puts that command in a process group of its own, which a kill of the
+# step's group misses (nvme-cache-cap's timeout, xargs and grep went on under PID 1). So once the
+# step has ended, whatever is left of its session gets TERM, and KILL 10 s later (end_session).
 run_step() {
     local name="$1" limit="$2" command="$3" start rc=0
     start="$(date -u +%s)"
-    timeout -k 10 "$limit" bash -c "$command" >"$step_dir/$name.out" 2>&1 || rc=$?
+    # shellcheck disable=SC2016 # the inner script's own $$ and $@
+    setsid --wait bash -c 'echo "$$" >"$1" && shift && exec timeout -k 10 "$@"' run_step \
+        "$step_dir/$name.sid" "$limit" bash -c "$command" >"$step_dir/$name.out" 2>&1 || rc=$?
+    end_session "$step_dir/$name.sid"
     echo "$rc $(($(date -u +%s) - start))" >"$step_dir/$name.rc"
+}
+
+# end_session SIDFILE: TERM to every process left in the session whose id SIDFILE holds, then KILL
+# to any still there 10 s later.
+end_session() {
+    local sid i
+    read -r sid 2>/dev/null <"$1" || return 0
+    [[ "$sid" =~ ^[1-9][0-9]*$ ]] || return 0
+    pkill -TERM -s "$sid" 2>/dev/null || return 0
+    for ((i = 0; i < 20; i++)); do
+        pgrep -s "$sid" >/dev/null 2>&1 || return 0
+        sleep 0.5
+    done
+    pkill -KILL -s "$sid" 2>/dev/null || true
 }
 
 # collect_step NAME LIMIT MOVED GAINED WHERE: what step NAME did, from its files, into the journal,

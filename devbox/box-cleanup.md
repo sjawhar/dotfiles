@@ -11,9 +11,10 @@ own systemd user unit and timer, so neither holds the other back:
 Both timers catch up a run missed while the box was down. Both passes write the journal as
 `box-cleanup` and append to one log.
 
-**The caps pass keeps to its 15 minutes.** Its steps start together, and each is killed at the
-end of the pass's 14 minutes (`PASS_SECONDS`), so the pass lasts as long as its longest step and
-no step waits for another. `docker-cap` and the reaper also get 30 s less as their own budget
+**The caps pass keeps to its 15 minutes.** Its steps start together, each in a session of its own,
+and each is killed, with whatever it left running, at the end of the pass's 14 minutes
+(`PASS_SECONDS`): TERM, then KILL 10 s later. So the pass lasts as long as its longest step and no
+step waits for another. `docker-cap` and the reaper also get 30 s less as their own budget
 (`DOCKER_CAP_BUDGET_SECONDS`, `SESSION_SCRATCH_RUN_SECONDS`), at which each stops by itself and
 keeps what it freed. `docker-cap` runs each `docker` call under what is left of its budget, so a
 phase that would start after the budget does not start, and a phase still running at the budget
@@ -21,20 +22,17 @@ is stopped there. The reaper resumes where it stopped. `docker-cap` runs once pe
 first caps pass of the hour that reaches it, and again in each later pass of that hour until a run
 of it works.
 
-The steps ran one after another until 2026-12-16, when that stopped fitting. Go builds refilled
-the Go build cache by 40-80 GB every 15 minutes, so `gocache-cap` alone took 192-548 s a pass. The
-pass that started at 08:46Z took 811 s; at 09:01Z `docker-cap` reached its 355 s budget before
-its image and volume phases, the reaper was skipped with 30 s of the pass left, and the 08:45Z and
-09:00Z ticks started 55-62 s late. The steps delete in different places, so they can run at once:
-no two caps share a cache, the reaper removes only dead sessions' directories, and `gocache-cap`
-and `nvme-cache-cap` take an entry gone under them as gone. Each step's output goes to a file of
-its own, and the script reads those files and writes the journal, the state and the log only
-after every step has ended.
+The steps delete in different places, so they can run at once: no two caps share a cache, the
+reaper removes only dead sessions' directories, and `gocache-cap` and `nvme-cache-cap` take an
+entry gone under them as gone. Each step's output goes to files of its own, and the script reads
+those files and writes the journal, the state and the log only after every step has ended.
+`docker-cap`'s prunes run in the Docker daemon, which takes neither the unit's `Nice=19` nor its
+idle I/O class.
 
 INFRA-993 folded the box's timers into about four
 (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). These two timers, with
-`unit-health-watch` and the distribution's `launchpadlib-cache-clean`, make four. Since 2026-12-16
-the caps have a timer of their own (see "Why two timers" below).
+`unit-health-watch` and the distribution's `launchpadlib-cache-clean`, make four; the caps have a
+timer of their own (see "Why two timers" below).
 
 **This is a schedule and a log, not a new deletion policy.** Each cleaner runs as it stands,
 with its own caps, ages, refusals and environment. What is new: when they run, that the run is
@@ -151,18 +149,17 @@ left only 1 h 37 min before its floor. Fifteen-minute cap checks fit several run
 window. They do not override a cleaner's decision to do nothing. The temporary-file walks still run
 once a day; in particular, the 409-828-second TMPDIR census is not repeated every quarter hour.
 
-systemd starts no run of a unit while one is active. With every cleaner in one unit, a long one
-held back the rest: on 2026-12-16 the pass that started at 03:30Z ran over an hour, and
-`gocache-cap` did not run from 03:37Z to 04:29Z while `/mnt/scratch` filled. The daily walks take
-up to 28 minutes each. So they have a unit of their own, and the caps pass kills each of its steps
-at the end of its own 14 minutes. Its timer, not a minimum interval checked against each step's
-last success, says when a step runs; the one gate left is `docker-cap`'s calendar hour. That makes
-two timers for the cleaners where INFRA-993 had one, and four on the box, within the "about 4" Sami
-chose.
+systemd starts no run of a unit while one is active, so with every cleaner in one unit a long one
+holds back the rest. The daily walks take up to 28 minutes each, so they have a unit of their own,
+and the caps pass kills each of its steps at the end of its own 14 minutes. Its timer, not a
+minimum interval checked against each step's last success, says when a step runs; the one gate
+left is `docker-cap`'s calendar hour. That makes two timers for the cleaners where INFRA-993 had
+one, and four on the box, within the "about 4" Sami chose.
 
 Each unit's `TimeoutStartSec` is the bound if every step ran to its own kill: 2 hours for the daily
 pass (three steps, one after another, each killed at 30 minutes), and 20 minutes for the caps pass
-(its steps at once, each killed at the end of its 14 minutes and 10 s later with KILL).
+(its steps at once, each killed at the end of its 14 minutes, KILL 10 s later, and what it left
+running 10 s after that).
 
 A cap running beside another step or the daily pass is safe. Each cap deletes only inside its own
 caches, behind its own guards: no Go build cache entry a running `go` command may hold, and no
