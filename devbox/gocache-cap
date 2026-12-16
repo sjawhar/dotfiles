@@ -66,7 +66,11 @@
 # up and not yet opened included, and its four runs here from 2026-11-15 08:17Z to 2026-11-16
 # 04:18Z broke concurrent builds with `link: cannot open file …/gocache/…-d` (dispatch://INFRA-3905).
 # Past the cap with nothing more that is safe to delete, it says so and stops: a disk that fills is
-# for box-cleanup's floor alert to report, not a reason to break builds.
+# for box-cleanup's floor alert to report, not a reason to break builds. When the oldest running go
+# command's line is what kept entries the age floors would have deleted, it names that command (pid,
+# user, start, working directory) and the bytes it holds, so whoever reads the log knows which
+# workload to stop: on 2026-12-16 at 05:28Z, with /mnt/scratch 99% used, one `go test -timeout 0`
+# started at 02:42Z held every trim back, and the log gave only its pid and age.
 #
 # What remains: find tests an entry's mtime and unlinks it microseconds later, and a build that
 # looks the entry up and checks that the file is there inside that gap loses it. Go's own trim
@@ -242,22 +246,22 @@ if ((size <= trim_at)); then
     exit 0
 fi
 
-# The oldest `go` command any user runs, as "<age in seconds> <pid>", or "0 -" when none runs.
-# Every process is listed, this script's own among them, so an empty list means ps could not see,
-# and that is an error, never "no build is running". So is a line it cannot read. errexit does not
-# reach into the $(...) this runs in, so each failure returns by hand.
+# The oldest `go` command any user runs, as "<age in seconds> <pid> <uid>", or "0 - -" when none
+# runs. Every process is listed, this script's own among them, so an empty list means ps could not
+# see, and that is an error, never "no build is running". So is a line it cannot read. errexit does
+# not reach into the $(...) this runs in, so each failure returns by hand.
 oldest_go() {
-    local up out age pid stat comm best_age=0 best_pid=-
+    local up out age pid uid stat comm best_age=0 best_pid=- best_uid=-
     up="$(cut -d. -f1 "$proc/uptime")" || return 1
     [[ "$up" =~ ^[0-9]+$ ]] || return 1
-    out="$(ps -e -o etimes=,pid=,stat=,comm=)" || return 1
+    out="$(ps -e -o etimes=,pid=,uid=,stat=,comm=)" || return 1
     if [[ -z "$out" ]]; then
         echo "gocache-cap: ps listed no process, not even this one; deleting nothing" >&2
         return 1
     fi
-    while read -r age pid stat comm; do
+    while read -r age pid uid stat comm; do
         if [[ ! "$age" =~ ^[0-9]+$ ]]; then
-            echo "gocache-cap: cannot read the age in ps's line '$age $pid $stat $comm'; deleting nothing" >&2
+            echo "gocache-cap: cannot read the age in ps's line '$age $pid $uid $stat $comm'; deleting nothing" >&2
             return 1
         fi
         [[ "$comm" == go ]] || continue
@@ -268,14 +272,15 @@ oldest_go() {
         if ((age > best_age)); then
             best_age="$age"
             best_pid="$pid"
+            best_uid="$uid"
         fi
     done <<<"$out"
-    echo "$best_age $best_pid"
+    echo "$best_age $best_pid $best_uid"
 }
 
 now="$(date +%s)"
 go_line="$(oldest_go)"
-read -r go_age go_pid <<<"$go_line"
+read -r go_age go_pid go_uid <<<"$go_line"
 guard=$((now - go_age - go_refresh_seconds - guard_margin_seconds))
 if [[ "$go_pid" == - ]]; then
     held="no go command was running, so everything newer than $(date -u -d "@$guard" +%FT%TZ) was kept"
@@ -334,6 +339,36 @@ read_low_space() {
     done
 }
 
+# name_blocker: when the caches stay over the cap, say which go command's line kept entries the
+# age floors would otherwise have deleted, and how many bytes of them: the entries newer than the
+# guard but older than the floor with no go command running (in a cache over the low-space mark,
+# the hour and margin every line keeps; elsewhere GOCACHE_CAP_AGE_MIN as well). It reads the
+# command's pid, uid, start and working directory, never its environment. Deleting those entries
+# could break that build, as INFRA-3905's did; stopping the workload frees them, as kubelet evicts
+# a pod under disk pressure rather than deleting its inputs.
+name_blocker() {
+    [[ "$go_pid" != - ]] || return 0
+    local base=$((now - go_refresh_seconds - guard_margin_seconds)) cap_floor=$((now - cap_age * 60))
+    local floor cache n bytes=0 user cwd started
+    local -A low=()
+    ((cap_floor < base)) || cap_floor="$base"
+    for cache in "${low_caches[@]}"; do low["$cache"]=1; done
+    for cache in "${caches[@]}"; do
+        floor="$cap_floor"
+        if [[ -n "${low[$cache]:-}" ]]; then floor="$base"; fi
+        ((floor > guard)) || continue
+        while read -r n; do
+            bytes=$((bytes + n))
+        done < <(find "$cache" -mindepth 2 -maxdepth 2 -path "$cache/[0-9a-f][0-9a-f]/*" -type f \
+            -newermt "@$guard" ! -newermt "@$floor" -printf '%s\n' 2>/dev/null || true)
+    done
+    ((bytes > 0)) || return 0
+    user="$(getent passwd "$go_uid" 2>/dev/null | cut -d: -f1)" || user=""
+    cwd="$(readlink "$proc/$go_pid/cwd" 2>/dev/null)" || cwd="unreadable"
+    started="$(date -u -d "@$((now - go_age))" +%FT%TZ)"
+    echo "gocache-cap: held back by the oldest running go command, which may still open those entries: pid $go_pid (user ${user:-uid $go_uid}, started $started, cwd $cwd) holds $bytes bytes the age floors would have deleted. Stop that workload to free them; gocache-cap never deletes what a running build may open"
+}
+
 removed="$(delete_older "$trim_age" "${caches[@]}")"
 trimmed="$(size_of "${caches[@]}")"
 if ((trimmed <= cap)); then
@@ -373,6 +408,7 @@ if ((final <= cap)); then
     echo "gocache-cap: $count under $searched held $size bytes, $trimmed after deleting entries unused for $trim_age min, over the cap of $cap; $deleted, $removed bytes in all ($held); now $final bytes"
 else
     echo "gocache-cap: $count under $searched held $size bytes, $trimmed after deleting entries unused for $trim_age min, over the cap of $cap; $deleted, $removed bytes in all ($held); now $final bytes, still over the cap: every entry left was used in the last $kept or may be held by a running go command, so nothing more is safe to delete"
+    name_blocker
 fi
 # What a caller may count as reclaimed, for box-cleanup: the bytes of the entries this run deleted,
 # not a before-and-after of the caches, which counts the builds writing into them meanwhile.
