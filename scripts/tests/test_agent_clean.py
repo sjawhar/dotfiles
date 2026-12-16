@@ -53,6 +53,17 @@ exit 0
 """
 
 
+def sudo_works() -> bool:
+    return shutil.which("sudo") is not None and subprocess.run(
+        ["sudo", "-n", "true"], capture_output=True, check=False).returncode == 0
+
+
+def userns_works() -> bool:
+    """Can this user be root in a user namespace of its own (`unshare -r`)?"""
+    return shutil.which("unshare") is not None and subprocess.run(
+        ["unshare", "-r", "true"], capture_output=True, check=False).returncode == 0
+
+
 @final
 class AgentClean(unittest.TestCase):
     root: Path = Path()
@@ -282,6 +293,52 @@ class AgentClean(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((tmp / "old").exists(), r.stdout)
 
+    def test_a_kernel_thread_has_no_executable_and_that_is_no_failure(self) -> None:
+        # Root sees kernel threads whole, and their exe link is absent (ENOENT); anything else's is a failure.
+        tmp = self.temp_root()
+        (tmp / "old").mkdir()
+        age = self.aged()
+        for flags, code in ((0x00200040, 0), (0x00000040, 1)):
+            with self.subTest(flags=hex(flags)):
+                proc = self.fake_proc(4242)
+                (proc / "4242" / "exe").unlink()
+                _ = (proc / "4242" / "stat").write_text(f"4242 (kworker/0:1) S 2 0 0 0 -1 {flags} 0 0\n", encoding="utf-8")
+                r = self.clean("temp", AGENT_CLEAN_PROC=str(proc), **age)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                shutil.rmtree(proc)
+
+    @unittest.skipUnless(userns_works(), "needs `unshare -r` to be root without sudo")
+    def test_as_root_a_live_process_it_cannot_read_keeps_everything(self) -> None:
+        # Root reads every /proc entry, so there a permission error is a failed read, not the
+        # kernel's boundary. Root of a user namespace of its own is refused the processes of other
+        # users outside it, as real root never is.
+        if all(os.stat(f"/proc/{p}").st_uid == os.getuid() for p in os.listdir("/proc") if p.isdigit()):
+            self.skipTest("every process here is this user's")
+        tmp = self.temp_root()
+        (tmp / "old").mkdir()
+        r = subprocess.run(["unshare", "-r", sys.executable, str(SCRIPT), "--apply", "temp"],
+                           env={**self.env, **self.aged()}, capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue((tmp / "old").exists(), r.stdout)
+        self.assertRegex(r.stdout, r"process \d+ could not be read whole: \[Errno 13\]")
+        self.assertIn("the scan of what processes hold is not complete", r.stdout)
+
+    @unittest.skipUnless(sudo_works(), "needs `sudo -n` to run as root")
+    def test_as_root_every_process_is_read_and_a_kernel_thread_is_no_failure(self) -> None:
+        src = self.root / "src"
+        free, held = src / "a" / "buck-out", src / "b" / "buck-out"
+        for out in (free, held):
+            (out / "v2").mkdir(parents=True)
+            _ = (out / "v2" / "db").write_text("x", encoding="utf-8")
+        self.hold(held / "v2" / "db", "file")
+        env = {**self.env, "AGENT_CLEAN_BUCK_ROOTS": str(src)}
+        r = subprocess.run(["sudo", "-n", "env", *(f"{k}={v}" for k, v in env.items()), sys.executable, str(SCRIPT),
+                            "--apply", "buck2"], capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("cannot tell what holds what", r.stdout)
+        self.assertFalse(free.exists(), r.stdout)
+        self.assertIn(f"keep {held}: a process holds {held}/v2/db", r.stdout)
+
     def test_a_container_scan_that_fails_or_does_not_finish_keeps_everything(self) -> None:
         tmp = self.temp_root()
         (tmp / "old").mkdir()
@@ -441,19 +498,27 @@ class AgentClean(unittest.TestCase):
     def test_worktrees_go_only_when_clean_and_pushed(self) -> None:
         main = self.pushed_clone(self.root / "src" / "repo")
         trees = main / ".worktrees"
-        for name in ("clean", "dirty", "unpushed"):
+        for name in ("clean", "dirty", "detached"):
             _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
+        _ = self.git("worktree", "add", "-q", "-b", "feature", str(trees / "branch"), cwd=main)
         _ = (trees / "dirty" / "new.txt").write_text("new\n", encoding="utf-8")
-        _ = self.git("commit", "-q", "--allow-empty", "-m", "local", cwd=trees / "unpushed")
+        # A detached HEAD's commit is on no branch, so `git worktree remove` would lose it.
+        _ = self.git("commit", "-q", "--allow-empty", "-m", "detached", cwd=trees / "detached")
+        # A branch's commit stays in the repository when its worktree goes, so it keeps none.
+        _ = self.git("commit", "-q", "--allow-empty", "-m", "on feature", cwd=trees / "branch")
+        feature = self.git("rev-parse", "feature", cwd=main).strip()
         # Another branch's local commit stays in the repository when a worktree goes, so it keeps none.
         _ = self.git("branch", "side", cwd=main)
         _ = self.git("commit", "-q", "--allow-empty", "-m", "main's own", cwd=main)
         r = self.clean("--apply", "worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse((trees / "clean").exists(), r.stdout)
-        self.assertNotIn(str(trees / "clean"), self.git("worktree", "list", cwd=main))
+        for gone in ("clean", "branch"):
+            self.assertFalse((trees / gone).exists(), r.stdout)
+            self.assertNotIn(str(trees / gone), self.git("worktree", "list", cwd=main))
+        self.assertEqual(self.git("rev-parse", "feature", cwd=main).strip(), feature)
         self.assertRegex(r.stdout, f"keep {trees}/dirty: .*untracked files")
-        self.assertRegex(r.stdout, f"keep {trees}/unpushed: .*HEAD has commits no remote branch has")
+        self.assertTrue((trees / "detached").exists(), r.stdout)
+        self.assertRegex(r.stdout, f"keep {trees}/detached: .*HEAD has commits on no branch and no remote branch")
 
     # --- docker --------------------------------------------------------------------------------
 

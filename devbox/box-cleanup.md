@@ -41,7 +41,8 @@ incomplete scan keeps everything its step would remove.
 The kernel does not let this user inspect some processes: another user's outside a container, and
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
 paths in their arguments are read and held. The run names each such process of this user, so you
-can stop it or leave what it may hold.
+can stop it or leave what it may hold. Run as root, `agent-clean` reads every process whole, and
+any error on a live one, a permission error too, makes the scan incomplete.
 
 ## What it removes, biggest first
 
@@ -50,7 +51,7 @@ can stop it or leave what it may hold.
 | `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers the shared `GOCACHE`, Go's default `~/.cache/go-build`, each worktree's own and each agent box's | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache. It is renamed away first, so a build that starts meanwhile makes a new one |
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
-| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, through `git worktree remove`, then `git worktree prune` | nothing holds it and it holds no work. The dry run counts the ignored entries in each, which go with it |
+| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, through `git worktree remove`, then `git worktree prune` | nothing holds it and it holds no work: no uncommitted change or untracked file, and no commit on HEAD that is on neither a remote branch nor a local one (a detached HEAD's own commits). A branch's commits stay in the repository when its worktree goes. The dry run counts the ignored entries in each, which go with it |
 | `temp` | each top-level entry of `/mnt/{scratch,nvme}/<user>/tmp` and `/mnt/{scratch,nvme}/<user>/session-tmp`, in batches of 200, with `df` after each | nothing in it changed (mtime or ctime) for 2 days, it has no `OWNER` file (`scripts/work-dir` writes one for a lane that wants its directory kept), every file in it is this user's, nothing holds it, and every git repository or jj workspace inside it holds no work. A bare git repository inside it keeps it |
 | `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and each tagged image no container uses that is over 7 days old | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
 

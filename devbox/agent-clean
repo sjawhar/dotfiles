@@ -13,7 +13,8 @@ executable, root, open files, mapped files, paths in its arguments and environme
 each running container (every agent box is one), for every process there, as root in that
 container. Of a process the kernel does not let this user inspect (another user's outside a
 container, or one of this user's that holds capabilities or is not dumpable) only the paths in its
-arguments are read, and the run names this user's such processes. A path is in use when a held
+arguments are read, and the run names this user's such processes. Run as root, it reads every
+process whole, and any error on a live one makes the scan incomplete. A path is in use when a held
 path is that path or under it.
 
 The steps, biggest first:
@@ -22,9 +23,9 @@ The steps, biggest first:
   bazel      each Bazel output base whose server is not running; the repository cache and the
              unpacked releases only while no Bazel server runs at all
   buck2      each buck-out directory
-  worktrees  each linked git worktree with no uncommitted change, no untracked file and every
-             commit on a remote branch (and, in a jj workspace, no unpushed change), through
-             `git worktree remove`
+  worktrees  each linked git worktree with no uncommitted change, no untracked file and no commit
+             on HEAD that is on neither a remote branch nor a local one (and, in a jj workspace, no
+             unpushed change), through `git worktree remove`
   temp       each top-level entry of the temporary and session roots in which nothing changed for
              AGENT_CLEAN_TEMP_AGE seconds (2 days), with no OWNER file, owned by this user
              throughout, and holding no git or jj repository with work in it; removed in batches
@@ -56,6 +57,8 @@ USER = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
 HOME = os.path.expanduser("~")
 PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
 REAL_PROC = os.path.realpath(PROC) == "/proc"
+ROOT = os.geteuid() == 0
+PF_KTHREAD = 0x00200000
 GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
 BAZEL_SERVER = b"A-server.jar"
 GO_README = "This directory holds cached build artifacts from the Go build system"
@@ -138,19 +141,33 @@ def paths_in(text: str) -> list[str]:
     return PATH_IN_TEXT.findall(text)
 
 
-def state_of(pid_dir: str) -> str | None:
-    """The process's one-letter state, or None when it is gone."""
+def stat_fields(pid_dir: str) -> list[str] | None:
+    """The fields of the process's stat after its name, state first, or None when it is gone."""
     try:
         with open(os.path.join(pid_dir, "stat"), "rb") as f:
             raw = f.read().decode(errors="replace")
     except FileNotFoundError:
         return None
-    rest = raw.rsplit(")", 1)[-1].split()
-    return rest[0] if rest else None
+    return raw.rsplit(")", 1)[-1].split()
+
+
+def state_of(pid_dir: str) -> str | None:
+    """The process's one-letter state, or None when it is gone."""
+    fields = stat_fields(pid_dir)
+    return fields[0] if fields else None
 
 
 def exited(pid_dir: str) -> bool:
     return state_of(pid_dir) in (None, "Z", "X")
+
+
+def kernel_thread(pid_dir: str) -> bool:
+    """True for a kernel thread, which has no executable: PF_KTHREAD in its stat flags."""
+    fields = stat_fields(pid_dir)
+    try:
+        return fields is not None and int(fields[6]) & PF_KTHREAD != 0
+    except (IndexError, ValueError):
+        return False
 
 
 class Scan:
@@ -196,9 +213,11 @@ def scan_host(scan: Scan) -> None:
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
     its /proc entries). Such a process is named, and the paths in its arguments are held; any other
-    error on a live process makes the scan incomplete. A process that exits while it is read is
-    skipped."""
+    error on a live process makes the scan incomplete. As root, every process is read whole, and any
+    error on a live one, a permission error too, makes the scan incomplete. A process that exits
+    while it is read is skipped; a kernel thread has no executable to read."""
     me = os.getuid()
+    whose = "" if ROOT else ", this user's"
     seen_self = False
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
@@ -208,7 +227,7 @@ def scan_host(scan: Scan) -> None:
     for pid in pids:
         d = os.path.join(PROC, pid)
         try:
-            mine = os.stat(d).st_uid == me
+            mine = ROOT or os.stat(d).st_uid == me
         except FileNotFoundError:
             continue
         except OSError as e:
@@ -224,7 +243,11 @@ def scan_host(scan: Scan) -> None:
             continue
         try:
             for name in ("cwd", "exe", "root"):
-                scan.add(os.readlink(os.path.join(d, name)))
+                try:
+                    scan.add(os.readlink(os.path.join(d, name)))
+                except FileNotFoundError:
+                    if name != "exe" or not kernel_thread(d):
+                        raise
             fd_dir = os.path.join(d, "fd")
             for fd in os.listdir(fd_dir):
                 try:
@@ -241,8 +264,11 @@ def scan_host(scan: Scan) -> None:
                 for word in f.read().split(b"\0"):
                     for path in paths_in(word.decode(errors="replace")):
                         scan.add(path)
-        except PermissionError:
+        except PermissionError as e:
             if exited(d):
+                continue
+            if ROOT:
+                scan.problems.append(f"process {pid} could not be read whole: {e}")
                 continue
             try:
                 add_cmdline(scan, d)
@@ -256,7 +282,7 @@ def scan_host(scan: Scan) -> None:
             continue
         except OSError as e:
             if not exited(d):
-                scan.problems.append(f"process {pid}, this user's, could not be read whole: {e}")
+                scan.problems.append(f"process {pid}{whose}, could not be read whole: {e}")
             continue
         if int(pid) == os.getpid():
             seen_self = True
@@ -359,14 +385,18 @@ def mounts_inside(path: str) -> str | None:
 def git_work(repo: str, whole: bool) -> str | None:
     """Why the git repository or worktree at REPO holds work, or None when it holds none: a change or
     an untracked file, or a HEAD commit no remote branch has. WHOLE, for a repository whose own .git
-    directory goes with it, also counts its other local branches and its stashes; a linked worktree's
-    removal leaves those in the repository it belongs to."""
+    directory goes with it, also counts its other local branches and its stashes. A linked worktree's
+    removal leaves those in the repository it belongs to, so there only a HEAD commit on no local
+    branch either counts: a detached HEAD's own commits."""
     git = ["git", "--no-optional-locks", "-C", repo]
-    checks = [(["status", "--porcelain=v1", "--untracked-files=all"], "it has uncommitted changes or untracked files"),
-              (["log", "--oneline", "-1", "HEAD", "--not", "--remotes"], "HEAD has commits no remote branch has")]
+    head = ["log", "--oneline", "-1", "HEAD", "--not", "--remotes"]
+    checks = [(["status", "--porcelain=v1", "--untracked-files=all"], "it has uncommitted changes or untracked files")]
     if whole:
-        checks += [(["log", "--oneline", "-1", "--branches", "--not", "--remotes"], "a local branch has commits no remote branch has"),
+        checks += [(head, "HEAD has commits no remote branch has"),
+                   (["log", "--oneline", "-1", "--branches", "--not", "--remotes"], "a local branch has commits no remote branch has"),
                    (["stash", "list"], "it has a stash")]
+    else:
+        checks += [([*head, "--branches"], "HEAD has commits on no branch and no remote branch")]
     for args, reason in checks:
         r = run(git + args, timeout=300)
         if r is None or r.returncode != 0:
