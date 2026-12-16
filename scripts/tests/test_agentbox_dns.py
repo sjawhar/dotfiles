@@ -3,7 +3,8 @@
 
 On a Google VM whose /etc/resolv.conf names systemd-resolved's stub, a box asks resolved on the box
 network's gateway (`docker run --dns <gateway>`), through a drop-in that makes resolved listen
-there too, written and followed by a restart of resolved only when it changes (dispatch://INFRA-7414).
+there too, written and followed by a restart of resolved only when it changes, once however many
+boxes start at the same moment (dispatch://INFRA-7414).
 On any other machine, a laptop among them, a box asks Tailscale's resolver, then Cloudflare's, as
 it always did, and the launcher touches nothing of the host's resolver.
 
@@ -14,7 +15,8 @@ The curl stub hands a metadata-server URL to the real curl, so the real scripts/
 decides against gce_metadata_stub.py (a Google VM) or a closed port (not one). `sudo` records each
 call and runs it, against the drop-in path the test gives (AGENTBOX_DNS_DROP_IN); `systemctl`
 records each call; `ss` lists resolved on port 53 of the address the drop-in names, as resolved
-does once it reads the drop-in.
+does once it reads the drop-in. For two launches at once, `sudo` holds a write of the drop-in until
+a second write arrives (STUB_WRITE_BARRIER), so both would write it if nothing kept them apart.
 """
 
 from __future__ import annotations
@@ -60,6 +62,15 @@ exit 7
 SUDO_STUB = r"""
 printf '%s\n' "$*" >>"$STUB_SUDO_ARGS"
 [[ -z "${STUB_SUDO_FAIL:-}" ]] || { echo "sudo: a password is required" >&2; exit 1; }
+# STUB_WRITE_BARRIER: a write of the drop-in waits up to 8 s for a second write to arrive, so two
+# launches that both found the old drop-in both get as far as writing it.
+if [[ -n "${STUB_WRITE_BARRIER:-}" && "$2" == sh ]]; then
+    : >"$STUB_WRITE_BARRIER/$$"
+    for _ in $(seq 80); do
+        (( $(find "$STUB_WRITE_BARRIER" -type f | wc -l) >= 2 )) && break
+        /usr/bin/sleep 0.1
+    done
+fi
 [[ "$1" == -n ]] && shift
 exec "$@"
 """
@@ -124,6 +135,8 @@ class AgentboxDns(unittest.TestCase):
             # /mnt/scratch/<user>/agentbox/disks and /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_DISKS": str(self.root / "disks"),
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
+            # The launcher's runtime directory, which holds the lock around the drop-in.
+            "AGENTBOX_RUN_BASE": str(self.root / "run"),
             "AGENT_SECRETS_URL": "https://broker.example",
             "AGENTBOX_DNS_DROP_IN": str(self.drop_in),
             "AGENTBOX_RESOLV_CONF": str(self.resolv_conf),
@@ -203,6 +216,24 @@ class AgentboxDns(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"{GATEWAY}:53", result.stderr)
         self.assertFalse(self.run_args.exists(), "a box was started with no resolver to ask")
+
+    def test_two_boxes_that_start_at_once_restart_resolved_once(self) -> None:
+        """Both launches find no drop-in. Each would write it and restart resolved unless one lock
+        holds the compare, the write and the restart: the stub sudo holds a write until a second
+        write arrives, or 8 s pass."""
+        barrier = self.root / "barrier"
+        barrier.mkdir()
+        script = f'source "{AGENTBOX}"\n{NO_HOST}cmd_new repo1 -- omp\n'
+        env = {**self.env, "STUB_WRITE_BARRIER": str(barrier)}
+        launches = [subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True, env=env) for _ in range(2)]
+        for launch in launches:
+            self.addCleanup(launch.kill)
+        for launch in launches:
+            _, stderr = launch.communicate(timeout=60)
+            self.assertEqual(launch.returncode, 0, stderr)
+        self.assertEqual(self.resolver_calls(self.systemctl_args), ["restart systemd-resolved"])
+        self.assertEqual(self.drop_in_settings(), ["[Resolve]", f"DNSStubListenerExtra={GATEWAY}"])
 
 
 if __name__ == "__main__":
