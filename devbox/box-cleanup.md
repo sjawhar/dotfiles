@@ -125,7 +125,12 @@ it then deletes every entry that no running `go` command may hold, whatever its 
 that line back by as long as it has run. The line is never closer than 70 minutes: Go refreshes
 an entry's mtime only when it is over an hour old, so a build can be using an entry whose mtime
 is up to an hour old. The run logs each filesystem's use and which floor applied: 2 h, or the
-line in minutes. A cache whose filesystem `df` does not report keeps the 2 h floor.
+line in minutes. A cache whose filesystem `df` does not report keeps the 2 h floor. When the
+caches stay over the cap and the oldest running `go` command's line kept entries the floors would
+otherwise have deleted, the run names that command (pid, user, start time, working directory) and
+the bytes it holds. Stopping that workload frees them; `gocache-cap` never deletes what a running
+build may still open. On 2026-12-16 at 05:28Z, with `/mnt/scratch` 99% used, one
+`go test -timeout 0` started at 02:42Z held every trim back, and the log gave only its pid and age.
 
 Why: on 2026-12-16, `/mnt/scratch` on sami-devbox, a disk of about 20 TB, fell from 990 to
 416 GiB free overnight, about 98% used. The shared Go build cache `/mnt/scratch/sami/gocache`
