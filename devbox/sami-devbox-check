@@ -1270,14 +1270,13 @@ host() {
     missing="$(yq -r '[.providers[] | (.apiKey // "")] | map(select(test("/ossv-box/|/verified-grader/"))) | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 0 ]] && ok "omp models.yml: no provider reads a cached gateway credential file" || fail "omp models.yml: $missing provider(s) still read a cached gateway credential file"
     # The cross-family agents and the review and oracle roles go to the gateway's Sol
-    # (devbox/sami-devbox-model-routes), and the slow and deep roles and the sami-proxy agent are left
-    # to omp/config.yml.
-    local routes_got routes_want="openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol-flex:xhigh openai/gpt-6.1-sol-flex:high unset unset unset"
-    routes_got="$(yq -r '[.task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .modelRoles.review[0], .modelRoles.oracle[0], .modelRoles.slow, .modelRoles.deep, .task.agentModelOverrides["sami-proxy"]] | map(. // "unset") | join(" ")' "$DOTFILES_DIR/omp/config.local.yml" 2>&1)"
+    # (devbox/sami-devbox-model-routes), and the slow and deep roles are left to omp/config.yml.
+    local routes_got routes_want="openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol:xhigh openai/gpt-6.1-sol-flex:xhigh openai/gpt-6.1-sol-flex:high unset unset"
+    routes_got="$(yq -r '[.task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .modelRoles.review[0], .modelRoles.oracle[0], .modelRoles.slow, .modelRoles.deep] | map(. // "unset") | join(" ")' "$DOTFILES_DIR/omp/config.local.yml" 2>&1)"
     if [[ "$routes_got" == "$routes_want" ]]; then
-        ok "omp config.local.yml: sol, astra, astra-api, gpt-api, review and oracle use the gateway's Sol; slow, deep and sami-proxy take config.yml"
+        ok "omp config.local.yml: sol, astra, astra-api, gpt-api, review and oracle use the gateway's Sol; slow and deep take config.yml"
     else
-        fail "omp config.local.yml: sol, astra, astra-api, gpt-api, review, oracle, slow, deep, sami-proxy want: $routes_want; got: $routes_got"
+        fail "omp config.local.yml: sol, astra, astra-api, gpt-api, review, oracle, slow, deep want: $routes_want; got: $routes_got"
     fi
     missing="$(yq '[.providers.openai.models[].id | select(test("^gpt-6.1-sol-flex"))] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 2 ]] && ok "omp models.yml: openai declares the gateway's two Flex tiers" || fail "omp models.yml: openai's Flex models: want 2, got: $missing"
