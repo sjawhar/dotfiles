@@ -135,9 +135,7 @@ retry:
     # Codex (ChatGPT Pro subscription) falls to the Anthropic tier that matches
     # the failing model; exact keys beat the wildcard. Model keys beat every
     # role chain, a subagent's own included, and an effort-suffixed key matches
-    # only that effort, so gpt-6-astra at high (the sami-proxy agent alone, and
-    # that agent is a stand-in for Sami, not a cross-family reviewer) falls to
-    # Opus 5.5. No other agent may run gpt-6-astra at high.
+    # only that effort.
     #
     # The three cross-family keys below are the exception, and none of them
     # names an Anthropic model: a cross-family review answered by Claude is a
@@ -173,8 +171,6 @@ retry:
     # (Sami's preference, dispatch://BET-545); here they go to Codex Sol. Codex
     # Astra stays the `astra` agent's own model: a subscription, not per-token,
     # used whenever its window is open.
-    openai-codex/gpt-6-astra:high:
-      - anthropic/claude-opus-5-5:xhigh
     openai-codex/gpt-6-astra:
       - openai-codex/gpt-6.1-sol
     openai/*: []

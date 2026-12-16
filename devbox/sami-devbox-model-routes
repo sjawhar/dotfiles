@@ -25,8 +25,8 @@
 #      tier (`openai/gpt-6.1-sol-flex`, `openai/gpt-6.1-sol`), and the cross-family sol, astra,
 #      astra-api and gpt-api agents at `openai/gpt-6.1-sol`. These selectors live in that machine-local
 #      file, never in omp/config.yml, so a machine without the gateway never resolves them to a
-#      per-token OpenAI key. It removes any slow or deep role and any sami-proxy override, so those
-#      take config.yml's Codex models and their Claude fallback;
+#      per-token OpenAI key. It removes any slow or deep role, so those take config.yml's Codex models
+#      and their Claude fallback;
 #   3. rebuilds ~/.omp/agent/models.yml with scripts/omp-models-build, so a new omp reads it.
 set -euo pipefail
 
@@ -66,7 +66,6 @@ done
 
 SOL="$SOL" FLEX="$FLEX" yq -i '
     del(.modelRoles.slow) | del(.modelRoles.deep) |
-    del(.task.agentModelOverrides["sami-proxy"]) |
     .modelRoles.review = [strenv(FLEX) + ":xhigh", strenv(SOL) + ":xhigh"] |
     .modelRoles.oracle = [strenv(FLEX) + ":high", strenv(SOL) + ":high"] |
     .task.agentModelOverrides.sol = strenv(SOL) + ":xhigh" |
@@ -83,4 +82,4 @@ cmp -s "$tmp/config.yml" "$config" || mv "$tmp/config.yml" "$config"
 
 out="${OMP_AGENT_DIR:-$HOME/.omp/agent}/models.yml"
 echo "sami-devbox-model-routes: openai: $(yq -r '[.providers.openai.models[].id] | join(" ")' "$out") at $url"
-yq -r '"review=" + (.modelRoles.review | join(",")) + " oracle=" + (.modelRoles.oracle | join(",")) + " sol=" + .task.agentModelOverrides.sol + " astra=" + .task.agentModelOverrides.astra + " slow=" + (.modelRoles.slow // "config.yml") + " deep=" + (.modelRoles.deep // "config.yml") + " sami-proxy=" + (.task.agentModelOverrides["sami-proxy"] // "config.yml")' "$config"
+yq -r '"review=" + (.modelRoles.review | join(",")) + " oracle=" + (.modelRoles.oracle | join(",")) + " sol=" + .task.agentModelOverrides.sol + " astra=" + .task.agentModelOverrides.astra + " slow=" + (.modelRoles.slow // "config.yml") + " deep=" + (.modelRoles.deep // "config.yml")' "$config"
