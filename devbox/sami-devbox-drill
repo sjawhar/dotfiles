@@ -53,15 +53,16 @@ note() { echo "$(stamp) note $*"; }
 status() { gcloud compute instances describe "$VM" --zone "$ZONE" --project "$PROJECT" --format='value(status)' 2>&1; }
 
 # ddpup: Datadog through pup with the service token and nothing else (agent-infra
-# monitoring/README.md, "Applying", says why), the token read as dev-sjawhar@, never a person's
-# login, and kept out of every command line.
+# monitoring/README.md, "Applying", says why), the token taken from the secrets broker's
+# DATADOG_SERVICE_ACCESS_TOKEN on Sami's approval, since dev-sjawhar@ is no intended reader of the
+# Secret Manager copy (agent-infra dispatch://INFRA-9214), and kept out of every command line.
 ddpup() (
-    t=$(gcloud secrets versions access latest --secret datadog-service-access-token --project "$PROJECT") || exit 1
-    [ -n "$t" ] || exit 1
     d=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$d"' EXIT
     unset DD_API_KEY DD_APP_KEY PUP_MOCK_SERVER
-    PUP_CONFIG_DIR=$d DD_ACCESS_TOKEN=$t DD_SITE=us3.datadoghq.com pup --no-agent "$@"
+    agent-secrets DATADOG_SERVICE_ACCESS_TOKEN --reason "sami-devbox-drill: the drill's Datadog reads (dispatch://INFRA-993)" -- \
+        env PUP_CONFIG_DIR="$d" DD_SITE=us3.datadoghq.com sh -c \
+        '[ -n "$DATADOG_SERVICE_ACCESS_TOKEN" ] || exit 1; DD_ACCESS_TOKEN=$DATADOG_SERVICE_ACCESS_TOKEN exec pup --no-agent "$@"' ddpup "$@"
 )
 monitor_json() { ddpup monitors search --query "\"$MONITOR_NAME\"" 2>/dev/null | jq -c --arg n "$MONITOR_NAME" '[.. | objects | select(.name? == $n)] | first // empty'; }
 
