@@ -19,7 +19,8 @@ Files another user owns cannot be removed by this user: a directory that holds o
 
 ## Before you start
 
-Paste these into your shell. Each step below uses them.
+Paste these into your shell. Each step below uses them. Every check fails closed: a query that
+fails, or an answer that cannot be read, keeps the thing it was about.
 
 ```bash
 # disks: free space on the box's disks. Run it before each step and again after it. A du of these
@@ -48,22 +49,39 @@ held() {
 }
 
 # box_paths: what the running agent boxes use, as host paths: each path bound into a container, and
-# the working directory of each process in one. A box binds a host path at the same path, and its
-# processes run as another user, whom `held` cannot see. Set BOX_PATHS once per step.
+# each path a process in one has as its working directory, executable, root, open file, mapped file
+# or absolute argument, read inside the container. A box binds a host path at the same path, and its
+# processes run as another user, whom `held` cannot see. It ends with the line `#ok` only when every
+# query worked; without it, `boxed` keeps everything. Set BOX_PATHS once per step.
 box_paths() {
-    docker ps -q | while read -r c; do
-        docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$c"
-        timeout 20 docker exec -u 0 "$c" sh -c 'for p in /proc/[0-9]*; do readlink "$p/cwd"; done' 2>/dev/null
-    done | sort -u
+    local ids c out paths=""
+    ids="$(docker ps -q)" || return 1
+    for c in $ids; do
+        out="$(docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$c")" || return 1
+        paths+="$out"$'\n'
+        out="$(timeout 60 docker exec -u 0 "$c" sh -c '
+            for p in /proc/[0-9]*; do
+                for l in "$p/cwd" "$p/exe" "$p/root" "$p"/fd/*; do readlink "$l" 2>/dev/null; done
+                awk "\$6 ~ /^\\// { print \$6 }" "$p/maps" 2>/dev/null
+                tr "\0" "\n" <"$p/cmdline" 2>/dev/null | grep "^/"
+            done
+            true')" || return 1
+        paths+="$out"$'\n'
+    done
+    out="$(grep -v '^$' <<<"$paths" | sort -u | xargs -r -d '\n' realpath -m --)" || return 1
+    [[ -z "$out" ]] || sort -u <<<"$out"
+    echo '#ok'
 }
-# boxed PATH: true when a box uses PATH or something under it. A box that has a parent of PATH bound
-# (every box has all of ~/src) does not count by that alone; its processes' working directories do.
+# boxed PATH: true when a box uses PATH or something under it, or when BOX_PATHS is not a whole
+# answer. A box that has a parent of PATH bound (every box has all of ~/src) does not count by that
+# alone; what its processes use does.
 boxed() {
     local p
+    grep -qx '#ok' <<<"$BOX_PATHS" || return 0
     p="$(realpath -e -- "$1")" || return 0
     awk -v p="$p" '$0 == p || index($0, p "/") == 1 { found = 1 } END { exit !found }' <<<"$BOX_PATHS"
 }
-BOX_PATHS="$(box_paths)"
+BOX_PATHS="$(box_paths)" || echo "box_paths failed: boxed now keeps everything"
 ```
 
 ## What to remove, biggest first
@@ -88,12 +106,14 @@ go_caches() {
                 grep -q '^This directory holds cached build artifacts from the Go build system' && echo "$d"
         done
 }
+# go_build: exit 0 when a Go build runs anywhere on the box, 1 when none does, anything else when
+# pgrep could not tell.
 go_build() { pgrep -alx 'go|go1\..*|compile|link|asm|cgo|vet'; }
 
 disks
-go_build && echo "a Go build is running: remove no Go build cache now"
+go_build; [[ $? == 1 ]] || echo "a Go build is running, or pgrep failed: remove no Go build cache now"
 go_caches | while read -r d; do
-    go_build >/dev/null && { echo "a Go build started; stopping before $d"; break; }
+    go_build >/dev/null; [[ $? == 1 ]] || { echo "a Go build started, or pgrep failed; stopping before $d"; break; }
     mv -T -- "$d" "$d.removing.$$" && rm -rf --one-file-system -- "$d.removing.$$"
 done
 disks
@@ -117,8 +137,11 @@ keep="$(held "$root")" || keep=ALL
 for base in "$root"/*/; do
     base="${base%/}"
     [[ -d "$base/server" || -d "$base/execroot" ]] || continue     # install/ and cache/ are not output bases
-    pid="$(cat "$base/server/server.pid.txt" 2>/dev/null)"
-    [[ -n "$pid" && -d "/proc/$pid" ]] && continue                 # its server runs
+    pidfile="$base/server/server.pid.txt"
+    if [[ -e "$pidfile" ]]; then                                    # a pid whose process is gone: the server ended
+        pid="$(cat "$pidfile")" || continue
+        [[ "$pid" =~ ^[0-9]+$ && ! -d "/proc/$pid" ]] || continue   # its server runs, or the file is not a pid
+    fi
     [[ "$keep" == ALL ]] || grep -qxF "$(realpath "$base")" <<<"$keep" && continue
     boxed "$base" && continue
     chmod -R u+w -- "$base" && rm -rf --one-file-system -- "$base"
@@ -128,8 +151,8 @@ disks
 
 The shared caches, `$root/cache/repos` (the repository cache), `$root/install` (the unpacked Bazel
 releases) and any `--disk_cache` directory a `.bazelrc` names, go only when no Bazel server runs at
-all: `pgrep -af 'A-server\.jar'` prints nothing. Remove them with the same `chmod -R u+w` and
-`rm -rf --one-file-system`.
+all: `pgrep -af 'A-server\.jar'` exits 1 (0 means one runs; anything else, that pgrep could not
+tell). Remove them with the same `chmod -R u+w` and `rm -rf --one-file-system`.
 
 **buck2.** Each project keeps its outputs in `buck-out/` at its root. A `buck-out` goes when no
 process holds anything in it (`held` on its project root lists no `buck-out`) and no box uses it
@@ -219,19 +242,40 @@ has no `RepoDigests` exists only on this box and cannot be pulled again: tag it 
 matters.
 
 ```bash
+# old_images: the images no container, running or stopped, uses, built over 7 days ago, with no
+# :pin or :keep tag: their tags, or the id of one with none. It prints nothing and fails when a
+# Docker query fails.
+old_images() {
+    local ids used=() listed image_ids=() rows cutoff id created tags out=""
+    ids="$(docker ps -aq --no-trunc)" || return 1
+    if [[ -n "$ids" ]]; then
+        mapfile -t used < <(printf '%s\n' "$ids")
+        rows="$(docker inspect -f '{{.Image}}' "${used[@]}")" || return 1
+        mapfile -t used < <(printf '%s\n' "$rows")
+    fi
+    listed="$(docker image ls -q --no-trunc)" || return 1
+    [[ -n "$listed" ]] || return 0
+    mapfile -t image_ids < <(sort -u <<<"$listed")
+    rows="$(docker image inspect -f '{{.Id}}{{"\t"}}{{.Created}}{{"\t"}}{{join .RepoTags " "}}' "${image_ids[@]}")" || return 1
+    cutoff="$(date -u -d '7 days ago' +%s)" || return 1
+    while IFS=$'\t' read -r id created tags; do
+        [[ " ${used[*]} " == *" $id "* ]] && continue
+        created="$(date -u -d "$created" +%s)" || continue
+        ((created < cutoff)) || continue
+        [[ " $tags " == *":pin "* || " $tags " == *":keep "* ]] && continue
+        out+="${tags:-$id}"$'\n'
+    done <<<"$rows"
+    printf '%s' "$out"
+}
+
 disks
 docker builder prune --force --filter until=168h                # build records unused for 7 days
 docker image prune --force --filter until=168h                  # untagged images over 7 days old
-used="$(docker ps -aq | xargs -r docker inspect -f '{{.Image}}' | sort -u)"   # images any container uses
-cutoff="$(date -u -d '7 days ago' +%s)"
-docker image ls -q --no-trunc | sort -u | xargs -r docker image inspect \
-    -f '{{.Id}}{{"\t"}}{{.Created}}{{"\t"}}{{join .RepoTags " "}}' |
-    while IFS=$'\t' read -r id created tags; do
-        grep -qxF "$id" <<<"$used" && continue
-        (($(date -u -d "$created" +%s) < cutoff)) || continue
-        [[ " $tags " == *":pin "* || " $tags " == *":keep "* ]] && continue
-        echo "${tags:-$id}"
-    done | xargs -r -n 20 docker image rm
+if old="$(old_images)"; then
+    [[ -z "$old" ]] || xargs -r -n 20 docker image rm <<<"$old"
+else
+    echo "a Docker query failed: remove no image now"
+fi
 disks
 ```
 

@@ -129,6 +129,16 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertNotIn("--user stop demo.timer", self.calls())
         self.assertFalse(timer.is_symlink())
 
+    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
+    def test_a_timer_whose_state_cannot_be_read_keeps_its_links(self) -> None:
+        # Sol's probe: a manager that cannot be reached read as "not running", and the links went.
+        timer = self.link("timer")
+        (self.units / "demo.timer").unlink()
+        result = self.disarm(STUB_ACTIVE="Failed to connect to bus")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot tell whether demo.timer runs", result.stderr)
+        self.assertTrue(timer.is_symlink())
+
 
 class DevboxInstallCleaners(unittest.TestCase):
     """devbox/install.sh arms box-cleanup's timer, and disarms every cleaner's own and every retired one."""

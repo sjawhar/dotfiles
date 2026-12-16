@@ -378,7 +378,7 @@ arm_user_service() {
 # nothing. Same refusal as arm_user_timer inside an agentbox, for the same reason. Returns 1 on any
 # failure.
 disarm_user_timer() {
-    local dir="$1" name="$2" suffix link wants removed=0
+    local dir="$1" name="$2" suffix link wants state removed=0
     local links="$HOME/.config/systemd/user"
     if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
         echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
@@ -391,9 +391,17 @@ disarm_user_timer() {
         if [[ -e "$link" ]]; then
             systemctl --user disable --now "$name.timer" || return 1
         else
-            if systemctl --user is-active --quiet "$name.timer"; then
-                systemctl --user stop "$name.timer" || return 1
-            fi
+            # An answer that is none of systemd's states (the manager unreachable, say) keeps every
+            # link, so a later run still finds this timer and tries again.
+            state="$(systemctl --user is-active "$name.timer" 2>/dev/null)" || true
+            case "$state" in
+                active | activating | deactivating | reloading | refreshing)
+                    systemctl --user stop "$name.timer" || return 1 ;;
+                inactive | failed) ;;
+                *)
+                    echo "$name: cannot tell whether $name.timer runs (is-active said '$state'); leaving its links" >&2
+                    return 1 ;;
+            esac
             for wants in "$links"/*.wants/"$name.timer"; do
                 [[ -L "$wants" ]] || continue
                 rm -- "$wants" || return 1
