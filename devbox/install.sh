@@ -56,12 +56,13 @@ bash "${DOTFILES_DIR}/installers/gh-app-host.sh"
 # installers/omp-box-memory-guard.sh).
 bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
 
-# The box's seven disk cleaners run from one timer, box-cleanup.timer, every 15 minutes, each at
+# The box's eight disk cleaners run from one timer, box-cleanup.timer, every 15 minutes, each at
 # its own minimum interval and with one log (devbox/box-cleanup.md says what each step does):
 # tmp-empty-prune, tmp-stale-reap, session-scratch-reap, session-tmp-reap, gocache-cap,
-# nvme-cache-cap and docker-cap. This installer used to arm each cleaner's own timer and never
-# box-cleanup.timer, which sami-devbox had linked by hand on 2026-11-04, so a re-run would have
-# run every cleaner twice. A box that still has one of those timers loses it here.
+# nvme-cache-cap, devbox-reclaim and docker-cap. This installer used to arm each cleaner's own
+# timer and never box-cleanup.timer, which sami-devbox had linked by hand on 2026-11-04, so a
+# re-run would have run every cleaner twice. A box that still has one of those timers loses it
+# here; devbox-reclaim never had one.
 arm_user_timer devbox box-cleanup
 for cleaner in tmp-empty-prune tmp-stale-reap session-scratch-reap session-tmp-reap gocache-cap \
     nvme-cache-cap docker-cap; do

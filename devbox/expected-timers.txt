@@ -95,12 +95,12 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # moves onto main when scripts/dotfiles-publish runs from it, or by `scripts/dotfiles-sync local`.
 # One box-cleanup schedule folds docker-cap, gocache-cap, nvme-cache-cap,
 # session-scratch-reap, session-tmp-reap, tmp-empty-prune and tmp-stale-reap together
-# (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). Each keeps its own script,
-# caps, ages, refusals and ConditionPath*. Every 15 minutes the guarded cache caps and the
-# session-scratch reaper run; the temporary-file sweeps run only when their 86400-second interval
-# is due.
-# One timer and one log still cover all seven (devbox/box-cleanup.md).
-# max_run is its own 4h TimeoutStartSec: seven steps, each killed at 30 min, and session-tmp-reap
+# (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b), and runs devbox-reclaim,
+# which never had a timer of its own. Each keeps its own script, caps, ages, refusals and
+# ConditionPath*. Every 15 minutes the guarded cache caps and the session-scratch reaper run; the
+# temporary-file sweeps and devbox-reclaim run only when their 86400-second interval is due.
+# One timer and one log still cover all eight (devbox/box-cleanup.md).
+# max_run is its own 4h TimeoutStartSec: eight steps, each killed at 30 min, and session-tmp-reap
 # alone took 409-828 s on 2026-11-04.
 box-cleanup.timer  max_run=4h        # owner: box-health lead. Cache caps every 15 min; costly sweeps daily.
 

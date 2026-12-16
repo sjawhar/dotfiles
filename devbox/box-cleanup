@@ -1,7 +1,7 @@
 #!/bin/bash
 # box-cleanup: frequent guarded cache caps, daily sweeps, one schedule and one log.
 #
-# The seven cleaners share one timer; their minimum intervals live beside their commands.
+# The eight cleaners share one timer; their minimum intervals live beside their commands.
 # Keeping the costly walks daily lets the guarded cache caps run every 15 minutes without
 # adding a schedule (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b).
 #
@@ -117,6 +117,7 @@ floor_for() { # floor_for MOUNT TOTAL_BYTES
 # The paths are that unit's own `ConditionPathIsDirectory`/`ConditionPathExists` lines, which
 # systemd checked before each run and which nothing checks once the timers are gone: a step
 # whose target is not on this machine is recorded as skipped, not run and not failed.
+# devbox-reclaim never had a unit: its paths are the big disks' user roots it judges under.
 # devbox/session-scratch-reap is listed twice because it is two jobs: the reaper, and --tmp,
 # which only reports. tmp-stale-reap carries TMP_REAP_RUN_SECONDS from its own unit, which is
 # the budget it stops its walk at; the reaper's SESSION_SCRATCH_RUN_SECONDS is the same thing.
@@ -143,6 +144,11 @@ STEPS=(
     # Cheap cap checks; their own usage thresholds decide whether trimming is needed.
     "gocache-cap|0|/mnt/scratch/$user /mnt/nvme/$user $HOME/.cache|$here/gocache-cap"
     "nvme-cache-cap|0|/mnt/nvme/$user|$here/nvme-cache-cap"
+    # The top-level folders of this user's workspace roots that nothing holds, no live session
+    # stands in and nothing changed in for 48 hours, git work saved first (Sami, 2026-12-16:
+    # stop deferring cleanup of what nobody claims). A walk of every root is daily work; its own
+    # deadline ends the run inside the 30-minute step limit, and the next day carries it on.
+    "devbox-reclaim|86400|/mnt/nvme/$user /mnt/scratch/$user|DEVBOX_RECLAIM_RUN_SECONDS=1500 $here/devbox-reclaim --apply"
     # Docker checks its filesystem against DOCKER_CAP_HIGH_PCT (default 80%) before acting, so on
     # a box UNDER that mark this costs one df. On a box over it, it does the whole job: measured
     # 2026-11-05 at 439 s, freeing 30.0 GB, with /mnt/nvme at 92%. Every 15 minutes that would be
