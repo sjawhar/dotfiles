@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """devbox/box-cleanup runs in two passes, one systemd timer each: the caps every 15 minutes, the sweeps daily.
 
-A pass is one sequential run, and systemd starts no run of a unit while one is active. On 2026-12-16
-the single pass that ran every cleaner started at 03:30Z and ran over an hour, so gocache-cap did not
-run from 03:37Z to 04:29Z while /mnt/scratch filled. The daily sweeps now have a unit of their own. The
-caps pass runs the cache caps first, docker-cap once per UTC hour, and the reaper last; docker-cap and
-the reaper get what is left of the pass's 14 minutes as their budget, and wait for the next pass when
-under 2 minutes are left. Each pass keeps its own state, both append to one log, the floor alert is
-the caps pass's and the freed-nothing rule the daily pass's.
+A pass is one run, and systemd starts no run of a unit while one is active. On 2026-12-16 the single
+pass that ran every cleaner started at 03:30Z and ran over an hour, so gocache-cap did not run from
+03:37Z to 04:29Z while /mnt/scratch filled. The daily sweeps now have a unit of their own and run one
+after another. The caps pass starts its steps together, docker-cap only once per UTC hour: run one
+after another they reached the pass's 15 minutes the same day (gocache-cap 192-548 s a pass, docker-cap
+out of budget, the reaper skipped). Each is killed at the end of the pass's 14 minutes, and
+docker-cap and the reaper get that, less 30 s, as their budget. Each pass keeps its own state, both
+append to one log, the floor alert is the caps pass's and the freed-nothing rule the daily pass's.
 
 Technique: the real script, with BOX_CLEANUP_STEPS set to stand-in steps named and passed as the real
 ones, each appending its name to a calls file, BOX_CLEANUP_NOW setting a run's clock, and the state,
@@ -22,6 +23,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import cast, final, override
@@ -96,12 +98,42 @@ class TwoPasses(unittest.TestCase):
                       results[-1].stdout)
         self.assertEqual([run["pass"] for run in self.logged()], ["daily", "daily"])
 
-    def test_the_caps_pass_runs_the_caps_first_and_the_reaper_last(self) -> None:
-        r = self.run_pass("--pass", "caps", now=START + 30)
+    def test_the_caps_pass_runs_its_steps_at_once(self) -> None:
+        # Stand-ins of 3, 1, 2 and 1 s: the pass takes about the longest, not their 7 s sum.
+        durations = {"gocache-cap": 3, "nvme-cache-cap": 1, "docker-cap": 2, "session-scratch-reap": 1}
+        timed = self.steps(body={name: f"sleep {seconds};" for name, seconds in durations.items()})
+        started = time.monotonic()
+        r = self.run_pass("--pass", "caps", steps=timed, now=START + 30)
+        took = time.monotonic() - started
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.called(), PASSES["caps"])
+        self.assertEqual(sorted(self.called()), sorted(PASSES["caps"]))
+        self.assertGreaterEqual(took, 3, r.stdout)
+        self.assertLess(took, 5.5, r.stdout)
         [run] = self.logged()
         self.assertEqual(run["pass"], "caps", run)
+        steps = cast(list[dict[str, object]], run["steps"])
+        # The log keeps the pass's order, and each step's own seconds, bytes and exit.
+        self.assertEqual([s["step"] for s in steps], PASSES["caps"])
+        for step in steps:
+            self.assertEqual((step["exit"], step["reclaimed"]), (0, 1), step)
+            self.assertGreaterEqual(cast(int, step["seconds"]), durations[cast(str, step["step"])], step)
+            # What the filesystems did is the pass's, not one step's, when the steps run at once.
+            self.assertEqual((step["moved"], step["gained"]), (None, None), step)
+        self.assertIn("box-cleanup: caps pass: gocache-cap 1 B, nvme-cache-cap 1 B, docker-cap 1 B, "
+                      "session-scratch-reap 1 B", r.stdout)
+
+    def test_one_failing_step_ends_the_pass_non_zero_after_the_others_finish(self) -> None:
+        body = {"gocache-cap": "exit 3;", "session-scratch-reap": f"sleep 2; echo reaped >>{self.calls};"}
+        r = self.run_pass("--pass", "caps", steps=self.steps(body=body), now=START + 30)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("reaped", self.called())
+        [run] = self.logged()
+        steps = {cast(str, s["step"]): s for s in cast(list[dict[str, object]], run["steps"])}
+        self.assertEqual(steps["gocache-cap"]["exit"], 3)
+        self.assertEqual((steps["session-scratch-reap"]["exit"], steps["session-scratch-reap"]["reclaimed"]), (0, 1))
+        self.assertGreaterEqual(cast(int, steps["session-scratch-reap"]["seconds"]), 2)
+        self.assertEqual(run["failed"], 1)
+        self.assertEqual(cast(dict[str, int], self.state("caps")["step_fails"])["gocache-cap"], 1)
 
     def test_docker_cap_runs_once_in_each_utc_hour_across_15_minute_passes(self) -> None:
         # The timer's runs, each with up to a minute of jitter, over two hours and a bit.
@@ -114,7 +146,7 @@ class TwoPasses(unittest.TestCase):
             r = self.run_pass("--pass", "caps", now=now)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             ran.append("docker-cap" in self.called())
-            self.assertEqual([c for c in self.called() if c != "docker-cap"],
+            self.assertEqual(sorted(c for c in self.called() if c != "docker-cap"),
                              ["gocache-cap", "nvme-cache-cap", "session-scratch-reap"], now)
         self.assertEqual(ran, [True, False, False, False, True, False, False, True])
         skipped = [s for run in self.logged() for s in cast(list[dict[str, object]], run["steps"])
@@ -163,19 +195,15 @@ class TwoPasses(unittest.TestCase):
         self.assertRegex(r.stdout, r"box-cleanup: docker-cap: (\d+)s of the pass left: it stops itself at \d+s "
                                    r"\(DOCKER_CAP_BUDGET_SECONDS\) and is killed at \1s")
 
-    def test_a_pass_the_caps_used_up_holds_docker_cap_and_the_reaper_for_the_next(self) -> None:
-        # A 125-second pass whose caps take 6 s leaves under 2 minutes: docker-cap and the reaper wait,
-        # and docker-cap, which did not run, runs in the next pass of the same hour.
+    def test_a_slow_step_skips_no_other(self) -> None:
+        # Run one after another, a 125-second pass whose gocache-cap took 6 s left under 2 minutes, so
+        # docker-cap and the reaper waited for the next pass. At once, every step starts with the pass.
         slow = self.steps(body={"gocache-cap": "sleep 6;"})
         r = self.run_pass("--pass", "caps", steps=slow, now=START + 30, BOX_CLEANUP_PASS_SECONDS="125")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.called(), ["gocache-cap", "nvme-cache-cap"])
-        self.assertRegex(r.stdout, r"docker-cap: skipped, 11\ds of the pass's 125s left, under 120s; the next pass "
-                                   r"runs it")
-        self.calls.unlink()
-        r = self.run_pass("--pass", "caps", now=START + 15 * 60, BOX_CLEANUP_PASS_SECONDS="125")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.called(), PASSES["caps"])
+        self.assertEqual(sorted(self.called()), sorted(PASSES["caps"]))
+        self.assertNotIn("skipped", r.stdout)
+        self.assertRegex(r.stdout, r"box-cleanup: session-scratch-reap: 12[45]s of the pass left")
 
     def test_an_unknown_pass_or_pass_time_is_refused(self) -> None:
         r = self.run_pass("--pass", "hourly")

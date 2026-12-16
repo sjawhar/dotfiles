@@ -4,7 +4,7 @@ One script, two roots on `/mnt/nvme/<user>`, two rules:
 
 | Root | Run by | Rule |
 |---|---|---|
-| `session-tmp/` | `devbox/box-cleanup`'s caps pass, last, every 15 minutes (`box-cleanup-caps.timer`) | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
+| `session-tmp/` | `devbox/box-cleanup`'s caps pass, every 15 minutes (`box-cleanup-caps.timer`) | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
 | `tmp/` | `devbox/box-cleanup`'s `session-tmp-reap` step, in its daily pass, **report-only** | the working directories agents make by hand; an entry is removed only when its `OWNER` file names a session that is gone, nothing holds it, and nothing in it was written for 7 days |
 
 Everything down to "The tmp root" is about `session-tmp/`.
@@ -20,7 +20,7 @@ this reaper removes it when the session is gone. Two halves, two files:
 | Half | File | What it does |
 |---|---|---|
 | Create | `scripts/agent-session` | `mktemp -d /mnt/nvme/<user>/session-tmp/$$-XXXXXXXX`, exported as `TMPDIR` **and** `AGENT_SESSION_SCRATCH`, before it execs the agent |
-| Remove | `devbox/session-scratch-reap` | last in every run of `box-cleanup`'s caps pass, every 15 minutes, removes a directory there that no live process holds |
+| Remove | `devbox/session-scratch-reap` | in every run of `box-cleanup`'s caps pass, every 15 minutes, beside the cache caps, removes a directory there that no live process holds |
 
 ## Why it exists
 
@@ -97,9 +97,9 @@ pass is 15 minutes away.
 
 ## A deadline, and what a run reports
 
-`box-cleanup`'s caps pass gives the reaper what is left of the pass's 14 minutes as
-`SESSION_SCRATCH_RUN_SECONDS`, after the cache caps and docker-cap, and holds it for the next pass
-when under a minute is left. At the deadline the run stops before the next directory, or ends the
+`box-cleanup`'s caps pass starts the reaper with its other steps and gives it what is left of the
+pass's 14 minutes, less 30 s, as `SESSION_SCRATCH_RUN_SECONDS`, and holds it for the next pass when
+under 2 minutes is left. At the deadline the run stops before the next directory, or ends the
 walk or the `rm -rf` in progress, and says so (`stopped at its deadline during the removal of
 <dir>, …; N of M directories left for the next run`). It exits 0 unless a removal failed: the next
 pass judges a half-removed directory again and carries on. A walk the deadline ends before the run
