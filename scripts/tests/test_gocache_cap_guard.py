@@ -121,7 +121,8 @@ class Harness(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # Resolved: gocache-cap names each cache by its real path.
+        self.root = Path(self.tmp.name).resolve()
         stubs = self.root / "bin"
         stubs.mkdir()
         for name, text in (("ps", PS_STUB), ("go", GO_STUB), ("df", DF_STUB)):

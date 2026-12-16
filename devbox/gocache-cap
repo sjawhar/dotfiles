@@ -142,15 +142,39 @@ done < <(ps -e -o pid=,comm= 2>/dev/null || true)
 mapfile -t candidates < <(printf '%s\n' "${found[@]}" "${named[@]}" | LC_ALL=C sort -u)
 declare -A walked=()
 for dir in "${found[@]}"; do walked["$dir"]=1; done
-caches=() extra=0
+caches=()
 for dir in "${candidates[@]}"; do
     [[ -n "$dir" && -f "$dir/trim.txt" ]] || continue
     first=""
     { IFS= read -r first <"$dir/README"; } 2>/dev/null || true
     [[ "$first" == "$go_readme" ]] || continue
     caches+=("$dir")
-    if [[ -z "${walked[$dir]:-}" ]]; then extra=$((extra + 1)); fi
 done
+# One cache per directory, under its real path: a cache a running go command names through a
+# symlink, or reaches through a bind mount, is the cache the search found, and a cache inside
+# another is nested in it whatever path reached it. A cache gone before stat reads it is gone.
+deduped=() extra=0
+if ((${#caches[@]})); then
+    mapfile -t reals < <(realpath -m -- "${caches[@]}")
+    declare -A real_walked=() id_real=() id_walked=()
+    for i in "${!caches[@]}"; do
+        if [[ -n "${walked[${caches[$i]}]:-}" ]]; then real_walked["${reals[$i]}"]=1; fi
+    done
+    ids=()
+    while read -r id real; do
+        [[ -n "$real" ]] || continue
+        if [[ -z "${id_real[$id]:-}" ]]; then
+            id_real["$id"]="$real"
+            ids+=("$id")
+        fi
+        if [[ -n "${real_walked[$real]:-}" ]]; then id_walked["$id"]=1; fi
+    done < <(stat -L -c '%d:%i %n' -- "${reals[@]}" 2>/dev/null)
+    for id in "${ids[@]}"; do
+        deduped+=("${id_real[$id]}")
+        if [[ -z "${id_walked[$id]:-}" ]]; then extra=$((extra + 1)); fi
+    done
+fi
+caches=("${deduped[@]}")
 unread="$(grep -cv ': No such file or directory$' "$find_errs" || true)"
 searched="${roots[*]} ($searched_depth)"
 if ((extra > 0)); then
@@ -190,19 +214,35 @@ done
 # Builds add and remove entries while du walks a cache, and lanes remove whole caches. du still
 # prints the total of what it read, but exits 1 for each entry gone before it got there, which under
 # `set -e` ends the run (devbox/nvme-cache-cap failed this way on 2026-11-02 20:39Z). A vanished
-# entry is not an error here; any other du error still is. Prints the sum over its arguments.
+# entry is not an error here, and a cache that is gone holds nothing: when every cache is gone the
+# sum is 0. du's "fts_read failed" on a cache that is still there is a failed measurement, not a
+# vanished entry, although its message also ends in "No such file or directory": du stops there
+# and never measures the caches after it, so its total is short. That is measured again, up to
+# three times, and is an error if it persists; so is any other du error. -x keeps du on each
+# cache's own filesystem. Prints the sum over its arguments; du counts each file once across them.
 size_of() {
-    local out errs rc=0 line total=0
+    local out="" errs rc=0 line total=0 attempt dir present
     errs="$(mktemp)"
-    out="$(du -sb "$@" 2>"$errs")" || rc=$?
-    if ((rc != 0)) && grep -qv ': No such file or directory$' "$errs"; then
+    for attempt in 1 2 3; do
+        present=()
+        for dir in "$@"; do
+            if [[ -d "$dir" ]]; then present+=("$dir"); fi
+        done
+        out="" rc=0
+        : >"$errs"
+        ((${#present[@]})) || break
+        out="$(du -sbx -- "${present[@]}" 2>"$errs")" || rc=$?
+        grep -q 'fts_read failed' "$errs" || break
+        echo "gocache-cap: du stopped early (fts_read failed) on attempt $attempt; measuring again" >&2
+    done
+    if grep -q 'fts_read failed' "$errs" || { ((rc != 0)) && grep -qv ': No such file or directory$' "$errs"; }; then
         cat "$errs" >&2
         rm -f "$errs"
-        return "$rc"
+        return $((rc != 0 ? rc : 1))
     fi
     rm -f "$errs"
-    [[ -n "$out" ]] || return 1
     while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
         total=$((total + ${line%%$'\t'*}))
     done <<<"$out"
     printf '%s\n' "$total"

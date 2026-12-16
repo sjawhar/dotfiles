@@ -10,11 +10,34 @@ Technique: the ps, go and df stubs and the scratch /proc of test_gocache_cap_gua
 scratch tree's, set through GOCACHE_CAP_ROOTS, with caches made where the lanes and Go put them.
 """
 
+import re
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
 
 from scripts.tests.test_gocache_cap_guard import HOUR, NO_AGES, SELF, Harness, go
+
+# A du that removes STUB_DU_REMOVE (space-separated paths) on its STUB_DU_REMOVE_AT-th call, then runs
+# the real du, as a reaper that removes a session's cache while gocache-cap measures it would.
+DU_REMOVING_STUB = r"""#!/bin/bash
+n=$(($(cat "$STUB_DU_CALLS" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$STUB_DU_CALLS"
+if [[ "$n" == "${STUB_DU_REMOVE_AT:-0}" ]]; then
+    read -ra gone <<<"$STUB_DU_REMOVE"
+    rm -rf "${gone[@]}"
+fi
+exec REAL_DU "$@"
+"""
+
+
+def sizes(stdout: str) -> tuple[int, int, int]:
+    """The bytes gocache-cap says the caches held, held at the end, and it deleted."""
+    held = re.search(r" held (\d+) bytes", stdout)
+    now = re.search(r"; now (\d+) bytes", stdout)
+    removed = re.search(r"gocache-cap: reclaimed-bytes: (\d+)\n", stdout)
+    assert held and now and removed, stdout
+    return int(held.group(1)), int(now.group(1)), int(removed.group(1))
 
 
 class GocacheCapCaches(Harness):
@@ -25,6 +48,61 @@ class GocacheCapCaches(Harness):
         self.scratch.mkdir()
         self.home_cache.mkdir()
         self.env["GOCACHE_CAP_ROOTS"] = f"{self.scratch} {self.home_cache}"
+
+    def du_removing(self, *paths: Path, at: int) -> dict[str, str]:
+        """Put the removing du first on PATH; the settings that make it remove PATHS on call AT."""
+        real = shutil.which("du")
+        assert real is not None
+        stub = self.root / "bin" / "du"
+        stub.write_text(DU_REMOVING_STUB.replace("REAL_DU", real), encoding="utf-8")
+        stub.chmod(0o755)
+        return {"STUB_DU_CALLS": str(self.root / "du-calls"), "STUB_DU_REMOVE_AT": str(at),
+                "STUB_DU_REMOVE": " ".join(str(p) for p in paths)}
+
+    def test_a_cache_inside_another_and_one_reached_by_a_symlink_count_once(self) -> None:
+        # The lane's go command names its cache through a symlink: the same directory as the lane
+        # cache the search finds inside the box's GOCACHE. Each file counts once, so what the caches
+        # held, less what was deleted, is what they hold after.
+        parent = self.make_cache(self.scratch / "gocache")
+        lane = self.make_cache(parent / "INFRA")
+        link = self.root / "lane-link"
+        link.symlink_to(lane)
+        old = [self.entry("old-d", 4 * HOUR, size=5000, cache=parent),
+               self.entry("old-d", 4 * HOUR, size=7000, cache=lane)]
+        kept = self.entry("new-d", 0, size=3000, cache=lane)
+        self.environ(4242, GOCACHE=str(link))
+        before = int(subprocess.run(["du", "-sb", str(parent)], capture_output=True, text=True, check=True)
+                     .stdout.split()[0])
+        r = self.run_cap(SELF + go(60, pid=4242), GOCACHE_TRIM_BYTES="0", GOCACHE_CAP_BYTES="1000000000")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"gocache-cap: 2 Go build caches under {self.scratch} {self.home_cache} (to depth 4) held "
+                      f"{before} bytes", r.stdout)
+        self.assertNotIn("more a running go command builds in", r.stdout)
+        self.assertEqual([p for p in old if p.exists()], [], r.stdout)
+        self.assertTrue(kept.exists(), r.stdout)
+        held, now, removed = sizes(r.stdout)
+        self.assertEqual(removed, 12000, r.stdout)
+        self.assertEqual(held - removed, now, r.stdout)
+
+    def test_caches_gone_before_du_measures_them_hold_nothing(self) -> None:
+        # A session's cache, removed by session-scratch-reap while gocache-cap runs beside it.
+        cache = self.make_cache(self.scratch / "session-tmp" / "123-AbCd" / "gocache")
+        self.entry("old-d", 4 * HOUR, cache=cache)
+        r = self.run_cap(**self.du_removing(cache, at=1), **NO_AGES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"gocache-cap: 1 Go build cache under {self.scratch} {self.home_cache} (to depth 4) holds 0 "
+                      "bytes, at or under the trim size of 0", r.stdout)
+        self.assertIn("gocache-cap: reclaimed-bytes: 0\n", r.stdout)
+
+    def test_caches_gone_between_its_passes_hold_nothing_after(self) -> None:
+        # Measured once, trimmed, then removed before the second du: what the trim deleted still counts.
+        cache = self.make_cache(self.scratch / "session-tmp" / "123-AbCd" / "gocache")
+        self.entry("old-d", 4 * HOUR, size=31, cache=cache)
+        r = self.run_cap(**self.du_removing(cache, at=2), GOCACHE_TRIM_BYTES="0", GOCACHE_CAP_BYTES="1000000000")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("deleted 31 bytes of entries unused for 180 min", r.stdout)
+        self.assertIn("; now 0 bytes\n", r.stdout)
+        self.assertIn("gocache-cap: reclaimed-bytes: 31\n", r.stdout)
 
     def test_caps_every_go_build_cache_under_the_roots(self) -> None:
         caches = [
