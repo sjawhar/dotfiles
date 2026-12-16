@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import cast, final, override
@@ -67,6 +68,11 @@ class CacheCapsThroughAPass(unittest.TestCase):
         lines = self.log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1, lines)
         return cast(list[dict[str, object]], json.loads(lines[0])["steps"])
+
+    def state(self) -> dict[str, dict[str, int]]:
+        data = cast(dict[str, object], json.loads((self.root / "state.json").read_text(encoding="utf-8")))
+        keys = ("step_fails", "step_last_exit", "step_alerted", "step_last_success")
+        return {key: cast(dict[str, int], data[key]) for key in keys}
 
     def test_the_caps_run_first_and_again_alongside_a_long_step(self) -> None:
         # The long step is listed first and runs 5 s; the caps start the pass and run every 2 s beside it.
@@ -132,6 +138,66 @@ class CacheCapsThroughAPass(unittest.TestCase):
         self.assertNotIn("tmp-stale-reap-end", self.called())
         steps = self.logged_steps()
         self.assertEqual([s["exit"] for s in steps if s["step"] == "tmp-stale-reap"], [124], steps)
+
+    def test_a_step_that_ends_during_a_slower_cap_keeps_its_own_end(self) -> None:
+        # The long step ends 2 s in, while the cap's second run, from 1 s to 7 s, still runs. Its
+        # seconds and its last success, which its interval is measured from, are its own end.
+        end_file = self.root / "long-end"
+        slow_cap = self.step("gocache-cap", 0, f"if [ $(grep -c '^gocache-cap$' {self.calls}) -ge 2 ]; then sleep 6; fi; "
+                                               "echo reclaimed-bytes: 1")
+        long = self.step("tmp-stale-reap", 86400, f"sleep 2; date +%s >{end_file}; echo reclaimed-bytes: 3")
+        r = self.run_cleanup([long, slow_cap], BOX_CLEANUP_CAP_EVERY="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ended = int(end_file.read_text(encoding="utf-8"))
+        recorded = self.state()["step_last_success"]["tmp-stale-reap"]
+        self.assertIn(recorded - ended, (0, 1), (ended, recorded, r.stdout))
+        long_logged = [s for s in self.logged_steps() if s["step"] == "tmp-stale-reap"]
+        self.assertEqual(len(long_logged), 1, long_logged)
+        self.assertLessEqual(cast(int, long_logged[0]["seconds"]), 3, long_logged)
+        caps_beside = [s for s in self.logged_steps() if s.get("alongside") == "tmp-stale-reap"]
+        self.assertGreaterEqual(cast(int, caps_beside[0]["seconds"]), 5, caps_beside)
+
+    def test_a_cap_that_fails_then_recovers(self) -> None:
+        # Its first run fails; it still runs beside the long step, and the run that works clears its streak.
+        flaky = self.step("gocache-cap", 0, f"if [ $(grep -c '^gocache-cap$' {self.calls}) -eq 1 ]; then exit 7; fi; "
+                                            "echo reclaimed-bytes: 1")
+        r = self.run_cleanup([self.long_step(3), flaky], BOX_CLEANUP_CAP_EVERY="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("box-cleanup: gocache-cap: removed an unreported amount in 0s, FAILED (exit 7)", r.stdout)
+        self.assertIn("box-cleanup: gocache-cap (alongside tmp-stale-reap): removed 1 B", r.stdout)
+        exits = [s["exit"] for s in self.logged_steps() if s["step"] == "gocache-cap"]
+        self.assertEqual(exits[0], 7, exits)
+        self.assertGreaterEqual(len(exits), 2, exits)
+        self.assertEqual(exits[-1], 0, exits)
+        state = self.state()
+        self.assertEqual(state["step_fails"]["gocache-cap"], 0, state)
+        self.assertEqual(state["step_last_exit"]["gocache-cap"], 0, state)
+        self.assertGreater(state["step_last_success"]["gocache-cap"], 0, state)
+
+    def test_the_runs_beside_a_long_step_keep_the_caps_state(self) -> None:
+        start = int(time.time())
+        r = self.run_cleanup([self.long_step(4), *self.caps()], BOX_CLEANUP_CAP_EVERY="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        for cap in ("gocache-cap", "nvme-cache-cap"):
+            self.assertEqual(state["step_fails"][cap], 0, state)
+            self.assertEqual(state["step_last_exit"][cap], 0, state)
+            # The last success is a run beside the long step, not the one that started the pass.
+            self.assertGreaterEqual(state["step_last_success"][cap], start + 1, state)
+        self.assertGreaterEqual(state["step_last_success"]["tmp-stale-reap"], start + 4, state)
+
+    def test_a_timed_out_step_leaves_no_process_behind(self) -> None:
+        # The step's own child is in timeout's process group, which the timeout ends with it.
+        pid_file = self.root / "child.pid"
+        long = self.step("tmp-stale-reap", 86400, f"sleep 60 & echo $! >{pid_file}; wait")
+        r = self.run_cleanup([long, *self.caps()], BOX_CLEANUP_CAP_EVERY="1", BOX_CLEANUP_STEP_TIMEOUT="2s")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("TIMED OUT after 2s", r.stdout)
+        child = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.time() + 5
+        while Path(f"/proc/{child}").exists() and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(Path(f"/proc/{child}").exists(), f"the step's child {child} still runs")
 
     def test_a_dry_run_lists_the_caps_first(self) -> None:
         r = self.run_cleanup([self.long_step(1), *self.caps()], "--dry-run")

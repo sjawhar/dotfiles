@@ -145,4 +145,6 @@ Each such run is a journal line of its own, such as `gocache-cap (alongside dock
 …`, and an entry of its own in the run's JSON object, with `"alongside": "docker-cap"`. The step
 it ran beside says how many times the caps ran. That step's `moved` figure includes what the
 caps freed meanwhile, as any df delta on a shared disk does. A cap run that starts just before
-the long step ends lengthens the pass by that cap's own run.
+the long step ends lengthens the pass by that cap's own run, but not the step's `seconds` or its
+`step_last_success`: the step records the second it ended itself, so its interval is not pushed
+later by a cap that was still running.

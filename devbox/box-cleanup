@@ -545,7 +545,8 @@ beside_steps=() caps_started="$started_epoch"
 run_step() {
     local entry="$1" alongside="${2:-}" name interval needs command skip_reason step_start this_timeout
     local output rc step_seconds moved gained_here where mount before delta reclaimed state_word said_freed
-    local out_file pid now cap beside_runs=0 beside_said="" beside_json="" beside_line=""
+    local out_file done_file done_rc done_end step_end pid now cap beside_runs=0 beside_said="" beside_json=""
+    local beside_line=""
     local -A before_free=()
     IFS='|' read -r name interval needs command <<<"$entry"
     if [[ -n "$alongside" ]]; then
@@ -566,6 +567,7 @@ run_step() {
     for mount in "${!AVAIL[@]}"; do before_free["$mount"]="${AVAIL[$mount]}"; done
 
     step_start="$(date -u +%s)"
+    step_end=""
     this_timeout="${STEP_TIMEOUTS[$name]:-$step_timeout}"
     if is_cap "$name"; then
         caps_started="$step_start"
@@ -573,7 +575,16 @@ run_step() {
         rc=$?
     else
         out_file="$(mktemp)"
-        timeout "$this_timeout" bash -c "$command" >"$out_file" 2>&1 &
+        done_file="$(mktemp)"
+        # The step's exit and the second it ended, written the moment it ends: a cache cap may still
+        # be running beside it then, and the cap's end must not become this step's, in its seconds
+        # or in the last success its interval is measured from.
+        (
+            timeout "$this_timeout" bash -c "$command" >"$out_file" 2>&1
+            code=$?
+            printf '%s %(%s)T\n' "$code" -1 >"$done_file"
+            exit "$code"
+        ) &
         pid=$!
         while kill -0 "$pid" 2>/dev/null; do
             printf -v now '%(%s)T' -1
@@ -588,10 +599,17 @@ run_step() {
         done
         wait "$pid"
         rc=$?
+        done_rc="" done_end=""
+        read -r done_rc done_end <"$done_file" || true
+        if [[ "$done_rc" =~ ^[0-9]+$ && "$done_end" =~ ^[0-9]+$ ]]; then
+            rc="$done_rc"
+            step_end="$done_end"
+        fi
         output="$(<"$out_file")"
-        rm -f "$out_file"
+        rm -f "$out_file" "$done_file"
     fi
-    step_seconds=$(($(date -u +%s) - step_start))
+    if [[ -z "$step_end" ]]; then step_end="$(date -u +%s)"; fi
+    step_seconds=$((step_end - step_start))
     [[ -n "$output" ]] && printf '%s\n' "$output" | sed "s/^/  $name: /"
 
     read_free
