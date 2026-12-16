@@ -45,7 +45,7 @@ recorded, and that something speaks when the cleaning stops working.
 | `tmp-empty-prune` | daily | walks temporary entries; empty `tmp*` entries older than two days in the big disk's TMPDIR |
 | `tmp-stale-reap` | daily | walks the root-resident `/tmp`, with its own `TMP_REAP_RUN_SECONDS=1680` budget; never an entry a process holds (open file, cwd, exe, root, mapped file, command-line argument, `TMPDIR`), read by `devbox/proc-holds.sh` |
 | `session-tmp-reap` | daily | costly TMPDIR census (409-828 s measured); still report only |
-| `gocache-cap` | caps | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, and, past 50 GB in a cache on a filesystem more than 90% used, unused for as little as 70 min, then whole caches there that no running `go` command can reach and that have been idle for 30 min (see "`gocache-cap` on a nearly full disk" below); never an entry the oldest running `go` command of any user that can reach its cache may hold |
+| `gocache-cap` | caps | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, and, past 50 GB in a cache on a filesystem more than 90% used, unused for as little as 70 min (see "`gocache-cap` on a nearly full disk" below); never an entry the oldest running `go` command of any user that may use its cache may hold |
 | `nvme-cache-cap` | caps | cheap usage checks; uv, cargo, Go module, Hugging Face, Playwright, mise, Puppeteer, pip and bun caches under their own caps; over a cap, a cache goes by a rename to a sibling, and only when no process holds it (`devbox/proc-holds.sh`) and none of its tool's reading commands runs |
 | `docker-cap` | caps, once per UTC hour until a run works, with what is left of the pass as its budget | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal; removes a tag only when its repository names a registry host, its image holds a digest from that repository (pulled from or pushed to it), no container uses the image and it is over 7 days old, never a local build. The one risk left: a registry may have deleted a pulled image since, and then it cannot be pulled again |
 | `session-scratch-reap` | caps, with what is left of the pass as its deadline | only scratch directories whose session is gone; never one a process of this user holds, nor one holding another user's entry. Every 15 minutes because daily it met a whole day of dead sessions at once and ran into the 30-minute limit (2026-11-18 to 11-20), where a run with little to remove takes 3-15 s |
@@ -189,24 +189,17 @@ using an entry whose mtime is up to an hour old. The run logs each filesystem's 
 applied: 2 h, or the line in minutes. A cache whose filesystem `df` does not report keeps the 2 h
 floor.
 
-Each cache has its own line. A `go` command in the box's own mount namespace reaches the cache
-cmd/go resolves from its environment (`GOCACHE`, then the go env file, its toolchain's `go.env`,
-then `$XDG_CACHE_HOME` or `~/.cache`), and any cache that directory is inside. A `go` command in an
-agent box or another container reaches the caches below the directories its mounts show it, read
-from its `/proc/<pid>/mountinfo`. A command whose caches cannot be told (its environment unreadable
-in the box's namespace, or a mount of a filesystem the box does not have) reaches every cache, as
-every command did before.
-
-Still over the cap after that, it removes whole caches on those filesystems, the longest idle
-first, until the caches would be under the cap: each that no running `go` command can reach, that
-holds no other cache, that the user owns in a directory the user owns (so the next build there can
-make it again), that no process of the user holds a path in (`devbox/proc-holds.sh`, as
-`nvme-cache-cap` checks), and that has had no new entry for 30 minutes (`GOCACHE_IDLE_MIN`). It
-lists the `go` commands again just before, renames each cache to a sibling, so a build that starts
-afterwards makes a new cache, and removes the sibling once nothing holds it. A worktree idle for
-half an hour pays one rebuild when it next builds. With a cache or more per worktree and builds
-writing tens of gigabytes in each 15 minutes, no line of 70 minutes or more keeps the caches under
-the cap, so without this they stay over it.
+Each cache has its own line, drawn only where it is certain which caches a running `go` command
+uses. A `go` command in the box's own mount namespace, with its environment and working directory
+readable, uses the cache named by `GOCACHE` in its environment or, with none there, by the one
+`GOCACHE` line of an unchanged go env file; the path must be absolute with no symlink in it. A `go`
+command in an agent box or another container uses the caches below the directories its mounts show
+it, read from its `/proc/<pid>/mountinfo`. Anything else (an unreadable environment, working
+directory or mount table, `GOCACHEPROG`, a relative or symlinked path, a missing or changed env file,
+one without exactly one `GOCACHE` line, where the toolchain's `go.env` or Go's default would decide)
+is not worked out, and that command holds every cache, as every command did before. A `go` command
+that starts while the cleaner walks the caches needs nothing of this: what it writes is new, and an
+entry it uses that is over an hour old gets a new mtime first, so all of it is newer than any line.
 
 When the caches stay over the cap and a running `go` command's line kept entries the floors would
 otherwise have deleted, the run names that command (pid, user, start time, working directory) and
