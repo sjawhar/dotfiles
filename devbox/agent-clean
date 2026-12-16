@@ -162,7 +162,8 @@ def exited(pid_dir: str) -> bool:
 
 
 def kernel_thread(pid_dir: str) -> bool:
-    """True for a kernel thread, which has no executable: PF_KTHREAD in its stat flags."""
+    """True for a kernel thread (PF_KTHREAD in its stat flags). It holds no path: it has no
+    executable (readlink gives ENOENT), and no memory, so its environment cannot be read (ESRCH)."""
     fields = stat_fields(pid_dir)
     try:
         return fields is not None and int(fields[6]) & PF_KTHREAD != 0
@@ -215,7 +216,7 @@ def scan_host(scan: Scan) -> None:
     its /proc entries). Such a process is named, and the paths in its arguments are held; any other
     error on a live process makes the scan incomplete. As root, every process is read whole, and any
     error on a live one, a permission error too, makes the scan incomplete. A process that exits
-    while it is read is skipped; a kernel thread has no executable to read."""
+    while it is read is skipped, and so is a kernel thread, which holds no path."""
     me = os.getuid()
     whose = "" if ROOT else ", this user's"
     seen_self = False
@@ -233,7 +234,7 @@ def scan_host(scan: Scan) -> None:
         except OSError as e:
             scan.problems.append(f"cannot stat process {pid}: {e}")
             continue
-        if exited(d):
+        if exited(d) or kernel_thread(d):
             continue
         if not mine:
             try:
@@ -243,11 +244,7 @@ def scan_host(scan: Scan) -> None:
             continue
         try:
             for name in ("cwd", "exe", "root"):
-                try:
-                    scan.add(os.readlink(os.path.join(d, name)))
-                except FileNotFoundError:
-                    if name != "exe" or not kernel_thread(d):
-                        raise
+                scan.add(os.readlink(os.path.join(d, name)))
             fd_dir = os.path.join(d, "fd")
             for fd in os.listdir(fd_dir):
                 try:

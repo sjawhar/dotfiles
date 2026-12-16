@@ -294,7 +294,8 @@ class AgentClean(unittest.TestCase):
         self.assertFalse((tmp / "old").exists(), r.stdout)
 
     def test_a_kernel_thread_has_no_executable_and_that_is_no_failure(self) -> None:
-        # Root sees kernel threads whole, and their exe link is absent (ENOENT); anything else's is a failure.
+        # Root sees kernel threads, whose exe link is absent (ENOENT) and whose environment cannot be
+        # read (ESRCH, the runner's 118 of them at c12d1e81): one is skipped; another process's is a failure.
         tmp = self.temp_root()
         (tmp / "old").mkdir()
         age = self.aged()
