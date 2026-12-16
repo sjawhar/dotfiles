@@ -394,14 +394,34 @@ virtual_fs="proc sysfs tmpfs devtmpfs devpts mqueue cgroup cgroup2 securityfs de
 # foreign_reach: the caches a process in another mount namespace can reach, one a line, or ALL; its
 # mount table on stdin, never in an argument or the environment, where a table of a few thousand
 # mounts is longer than one string may be. It exits nonzero when it could not read a table, which
-# the caller takes as ALL. An overlay's layers (lowerdir, upperdir, workdir in its options, paths of
-# the namespace that made it) reach the caches they are in or hold, and an overlay whose layers
-# cannot be read reaches every cache.
+# the caller takes as ALL. An overlay reaches the caches in or under its layers (lowerdir, upperdir,
+# workdir in its options). A layer is a path of the namespace that made the overlay, read here as
+# one of this namespace: resolved with realpath, then placed by this namespace's mount table on a
+# filesystem and a path within it, as a bind mount is. An overlay with no lowerdir, or a layer
+# that is not an absolute path, holds a backslash (an escaped character) or a quote, or cannot be
+# resolved or placed, reaches every cache. An overlay does not show what is mounted below a layer.
 foreign_reach() {
-    TABLE="$cache_table" awk -v owndevs="$own_devs" -v virtual="$virtual_fs" "$unescape_awk"'
+    TABLE="$cache_table" MI="$mountinfo" awk -v owndevs="$own_devs" -v virtual="$virtual_fs" "$unescape_awk"'
+        function place(path,   i, best, len, rest, fs) {
+            best = 0; len = -1
+            for (i = 1; i <= mi_n; i++) {
+                if ((mpoint[i] == "/" || path == mpoint[i] || index(path, mpoint[i] "/") == 1) && length(mpoint[i]) >= len) {
+                    best = i; len = length(mpoint[i])
+                }
+            }
+            if (!best) return 0
+            rest = mpoint[best] == "/" ? path : substr(path, length(mpoint[best]) + 1)
+            fs = mroot[best] == "/" ? rest : mroot[best] rest
+            roots[mdev[best]]++; root[mdev[best], roots[mdev[best]]] = fs == "" ? "/" : fs
+            return 1
+        }
         BEGIN {
             n = split(owndevs, a, " "); for (i = 1; i <= n; i++) own[a[i]] = 1
             n = split(virtual, a, " "); for (i = 1; i <= n; i++) virt[a[i]] = 1
+            while ((getline line < ENVIRON["MI"]) > 0) {
+                split(line, f, " ")
+                mi_n++; mdev[mi_n] = f[3]; mroot[mi_n] = unesc(f[4]); mpoint[mi_n] = unesc(f[5])
+            }
         }
         all || $0 == "" { next }
         {
@@ -417,9 +437,16 @@ foreign_reach() {
                 if (opts[j] !~ /^(lowerdir|upperdir|workdir)=/) continue
                 value = substr(opts[j], index(opts[j], "=") + 1)
                 if (opts[j] ~ /^lowerdir=/) found = 1
-                if (value ~ /\\:/) all = 1
+                if (value ~ /[\\\047]/) { all = 1; next }
                 k = split(value, layers, ":")
-                for (l = 1; l <= k; l++) layer[++layers_n] = unesc(layers[l])
+                for (l = 1; l <= k; l++) {
+                    if (layers[l] !~ /^\//) { all = 1; next }
+                    cmd = "realpath -e -- \047" layers[l] "\047 2>/dev/null"
+                    real = ""
+                    if ((cmd | getline real) <= 0 || real !~ /^\// || !place(real)) all = 1
+                    close(cmd)
+                    if (all) next
+                }
             }
             if (!found) all = 1
         }
@@ -428,16 +455,10 @@ foreign_reach() {
             while ((rc = (getline line < ENVIRON["TABLE"])) > 0) {
                 split(line, c, "\t")
                 if (c[1] == "?") { print c[3]; continue }
-                hit = 0
                 for (j = 1; j <= roots[c[1]]; j++) {
                     r = root[c[1], j]
-                    if (r == "/" || c[2] == r || index(c[2], r "/") == 1 || index(r, c[2] "/") == 1) { hit = 1; break }
+                    if (r == "/" || c[2] == r || index(c[2], r "/") == 1 || index(r, c[2] "/") == 1) { print c[3]; break }
                 }
-                for (j = 1; !hit && j <= layers_n; j++) {
-                    p = layer[j]
-                    if (p == c[3] || index(p, c[3] "/") == 1 || index(c[3], p "/") == 1) hit = 1
-                }
-                if (hit) print c[3]
             }
             if (rc < 0) exit 1
         }'
@@ -685,21 +706,36 @@ read_holds() {
 # storage_shared: why two caches may share entry storage, or nothing. A per-cache line holds only if a
 # file a go command reads through one cache cannot be deleted through another, so each cache's entry
 # directories must be its own: real directories (not links) on its own filesystem, with no mount at
-# or under the cache (one at its root may be an overlay over another cache), and no two caches'
-# entry directories one directory. Entry files are never links or anything but regular files
-# either. (Two names linked to one entry file are harmless: deleting one leaves the other.)
+# or under the cache, and no two caches' entry directories one directory. Entry files are never
+# links or anything but regular files either. And the filesystem that holds each cache must be one
+# of plain_fs, which shows each file at one device and inode: an overlay, a FUSE filesystem or any
+# other can show one file under two names that compare as different files (an overlay at /view over
+# /base shows /base/a as /view/a). Two names linked to one entry file are harmless: deleting one
+# leaves the other.
+plain_fs="ext2 ext3 ext4 xfs btrfs tmpfs zfs f2fs"
 storage_shared() {
     local id errs
     [[ -r "$mountinfo" ]] || { echo "this process's mount table cannot be read"; return 0; }
-    printf '%s\n' "${caches[@]}" | TABLE="$mountinfo" awk "$unescape_awk"'
-        { cache[$0] = 1 }
+    printf '%s\n' "${caches[@]}" | TABLE="$mountinfo" awk -v plain="$plain_fs" "$unescape_awk"'
+        BEGIN { n = split(plain, a, " "); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+        { cache[$0] = 1; len[$0] = -1 }
         END {
             while ((getline line < ENVIRON["TABLE"]) > 0) {
-                split(line, f, " ")
+                n = split(line, f, " ")
                 point = unesc(f[5])
                 for (p = point; p != ""; sub(/\/[^\/]*$/, "", p)) {
                     if (p in cache) { print "a filesystem is mounted at " point ", in the cache " p; exit }
                 }
+                type = ""
+                for (j = 7; j < n; j++) if (f[j] == "-") { type = f[j + 1]; break }
+                for (c in cache) {
+                    if ((point == "/" || index(c, point "/") == 1) && length(point) >= len[c]) {
+                        len[c] = length(point); held[c] = type
+                    }
+                }
+            }
+            for (c in cache) {
+                if (!(held[c] in ok)) { print "the cache " c " is on a filesystem of type \"" held[c] "\""; exit }
             }
         }'
     # A cache a lane removed meanwhile shares nothing; any other error leaves what it hid unknown.

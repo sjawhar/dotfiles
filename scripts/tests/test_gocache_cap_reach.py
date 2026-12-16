@@ -87,9 +87,10 @@ class GocacheCapReach(Harness):
         return go(age, pid=pid)
 
     def box_go(self, pid: int, age: int, extra: str = "") -> str:
-        """A go command in an agent box: its own root, the box's cache directory bound in, and no
-        environment this user can read."""
-        self.process(pid, "900 800 0:300 / / rw - overlay overlay rw,lowerdir=/x\n"
+        """A go command in an agent box: its own root, on an overlay of a directory that holds no cache,
+        the box's cache directory bound in, and no environment this user can read."""
+        (self.root / "image").mkdir(exist_ok=True)
+        self.process(pid, f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={self.root}/image\n"
                           f"901 900 8:1 {self.box.parent} /home/ubuntu/.cache rw - ext4 /dev/sda1 rw\n"
                           "902 900 0:5 / /proc rw - proc proc rw\n" + extra)
         return go(age, pid=pid, uid=BOX_UID)
@@ -605,24 +606,65 @@ exec {real} "$@"
                          **OVER_THE_CAP)
         self.assert_held_everywhere(r, archive, f"the entry {self.lane_b}/cd/{archive.name} is neither a file nor a directory")
 
-    def test_an_overlay_layer_in_a_cache_reaches_it(self) -> None:
+    def overlay(self, lowerdir: str) -> str:
+        """A container root on an overlay of LOWERDIR, whose upper and work directories hold no cache."""
+        for name in ("u", "w"):
+            (self.root / name).mkdir(exist_ok=True)
+        return (f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={lowerdir},upperdir={self.root}/u,"
+                f"workdir={self.root}/w\n902 900 0:5 / /proc rw - proc proc rw\n")
+
+    def test_an_overlay_layer_reaches_the_caches_in_or_under_it(self) -> None:
         # A container whose overlay reads lane B as a layer can open lane B's entries through its root.
-        held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
-        overlay = f"900 800 0:300 / / rw - overlay overlay rw,lowerdir={self.lane_b}:/x,upperdir=/u,workdir=/w\n"
-        self.process(777, overlay + "902 900 0:5 / /proc rw - proc proc rw\n")
+        (self.root / "alias").symlink_to(self.lane_b)
+        (self.root / "x").mkdir()
+        for lowerdir in (f"{self.lane_b}:{self.root}/x", f"{self.root}/alias", str(self.lane_b.parent)):
+            with self.subTest(lowerdir=lowerdir):
+                shutil.rmtree(self.proc / "777", ignore_errors=True)
+                held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
+                self.process(777, self.overlay(lowerdir))
+                r = self.run_cap(SELF + go(LONG, pid=777, uid=BOX_UID), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(held.exists(), r.stdout)
+                self.assertIn(" in the one cache it can reach", r.stdout)
+
+    def test_an_overlay_of_the_root_reaches_every_cache_on_its_filesystem(self) -> None:
+        # Sol's probe at 4d621711: lowerdir=/ reached no cache, as "//" begins no path.
+        held_a = self.entry("held-d", 100 * MIN, cache=self.lane_a)
+        held_b = self.entry("held-d", 100 * MIN, cache=self.lane_b)
+        self.process(777, self.overlay("/"))
         r = self.run_cap(SELF + go(LONG, pid=777, uid=BOX_UID), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(held.exists(), r.stdout)
-        self.assertIn(" in the one cache it can reach", r.stdout)
+        self.assertTrue(held_a.exists(), r.stdout)
+        self.assertTrue(held_b.exists(), r.stdout)
 
     def test_an_overlay_whose_layers_cannot_be_read_holds_every_cache(self) -> None:
         held = self.entry("held-d", 100 * MIN, cache=self.lane_b)
-        for options in ("rw,upperdir=/u,workdir=/w", r"rw,lowerdir=/x\:y,upperdir=/u,workdir=/w"):
+        for name in ("u", "w", "it's"):
+            (self.root / name).mkdir()
+        tail = f"upperdir={self.root}/u,workdir={self.root}/w"
+        for options in (f"rw,{tail}",  # no lowerdir
+                        rf"rw,lowerdir={self.root}/wt\:b/gocache,{tail}",
+                        # Sol's probe at 4d621711: the kernel shows a lowerdir typed as wt\:b like this.
+                        rf"rw,lowerdir={self.root}/scratch/wt\134:b/gocache,{tail}",
+                        f"rw,lowerdir=scratch/wt-b,{tail}",  # relative, to a directory not known here
+                        f"rw,lowerdir={self.root}/missing,{tail}",
+                        f"rw,lowerdir={self.root}/it's,{tail}"):  # it exists, but a quote is refused
             with self.subTest(options=options):
+                shutil.rmtree(self.proc / "777", ignore_errors=True)
                 self.process(777, f"900 800 0:300 / / rw - overlay overlay {options}\n")
                 r = self.run_cap(SELF + go(LONG, pid=777, uid=BOX_UID), STUB_DF_TABLE=self.df, **OVER_THE_CAP)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertTrue(held.exists(), r.stdout)
                 self.assertIn("the oldest running go command (pid 777, 7200s old) kept everything newer than ", r.stdout)
                 self.assertNotIn("it can reach, and the other caches", r.stdout)
-                shutil.rmtree(self.proc / "777")
+
+    def test_a_cache_on_an_overlay_holds_every_cache(self) -> None:
+        # Sol's probe at 4d621711: an overlay at /view over /base shows cache A, /base/cache, as
+        # /view/cache too, at a device and inode of its own, and no mount is at or under either.
+        archive = self.archive(self.lane_a)
+        with (self.root / "mountinfo").open("a", encoding="utf-8") as table:
+            _ = table.write(f"30 21 0:300 / {self.lane_b.parent} rw - overlay overlay "
+                            f"rw,lowerdir={self.lane_a.parent},upperdir=/u,workdir=/w\n")
+        r = self.run_cap(SELF + self.host_go(4242, LONG, GOCACHE=str(self.lane_b)), STUB_DF_TABLE=self.df,
+                         **OVER_THE_CAP)
+        self.assert_held_everywhere(r, archive, f'the cache {self.lane_b} is on a filesystem of type "overlay"')
