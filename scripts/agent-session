@@ -236,6 +236,46 @@ if [[ -f "$session_env" && -O "$session_env" ]]; then
     fi
 fi
 
+# The secrets-broker route (AGENTC-393), where the shell that started this session has none.
+# A session proves the machine's identity to the broker and trades it for the token its Envoy
+# hub and Dispatch requests carry; without AGENT_SECRETS_MACHINE_IDENTITY the client trades
+# nothing and says nothing about it (`brokerRouteConfigured`,
+# packages/envoy-client/src/broker-credential.ts in sjawhar/legion), so every such request goes
+# unauthenticated. The route is in /etc/profile.d/agent-secrets.sh, which ONLY A LOGIN SHELL
+# reads: on 2026-12-16 two sessions launched from the tmux server of 2026-11-25, whose shells
+# never sourced it, had sent 149 credential-less messages to the hub in a day, while the ~30
+# sessions launched from login shells on the same machine all carried tokens
+# (dispatch://INFRA-7414). So the route is read from the file here
+# (agent-secrets/machine-route.sh: the machine's env.local, else that profile file), for every
+# launcher, whatever shell is above it.
+#
+# Only when the session has no identity of its own, and never over a value it already has: a
+# session handed a route (a box, a test, a caller trading as another machine) keeps every part of
+# it. AGENT_SECRETS_URL is left out on purpose: scripts/agent-secrets-session sources
+# agent-secrets/broker-url.sh, which owns that rule and records DOTFILES_AGENT_SECRETS_URL, so a
+# changed broker.env still reaches the session. session_env in scripts/agentbox passes a box its
+# own route (box_broker_route), from the same reader.
+if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ]]; then
+    route_reader="$DOTFILES_DIR/agent-secrets/machine-route.sh"
+    if [[ ! -f "$route_reader" ]]; then
+        # A checkout always has it; a tree that does not is a fixture or a broken install, and
+        # the session starts with no broker identity, as it did before this step existed.
+        printf 'agent-session: %s is missing; this session gets no secrets-broker identity\n' "$route_reader" >&2
+    else
+        # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+        . "$route_reader"
+        while IFS= read -r route_line; do
+            route_name="${route_line%%=*}"
+            if [[ "$route_name" != AGENT_SECRETS_URL && -z "${!route_name:-}" ]]; then
+                export "${route_name}=${route_line#*=}"
+            fi
+        done < <(machine_broker_route)
+        unset -f machine_broker_route
+        unset route_line route_name
+    fi
+    unset route_reader
+fi
+
 # Scratch and language caches on the big disk, where this machine has one (dispatch://INFRA-613).
 # Root holds every session's transcript, so a root that fills wedges the whole box, and on
 # 2026-10-27 it filled in 5h41m - not from one writer, but from thousands of tool runs writing

@@ -432,6 +432,10 @@ SECRETSD_SOCK="/run/user/$UID_/secretsd.sock"
 # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
 # shellcheck disable=SC1091 # This runtime helper is outside ShellCheck's default source traversal.
 . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
+# This machine's broker route, which box_broker_route reads for a new box.
+# shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+# shellcheck disable=SC1091 # This runtime helper is outside ShellCheck's default source traversal.
+. "$DOTFILES_DIR/agent-secrets/machine-route.sh"
 # The operator agent-secrets-login recorded.
 LAUNCHER_DIR="$HOME/.config/agent-secrets"
 # Why broker_ready last said no, with the command that fixes it.
@@ -2655,36 +2659,28 @@ mount_args() {
     printf '%s\n' "${a[@]}"
 }
 
-# box_broker_route GOOGLE: read the machine identity and audience from ~/.config/agent-secrets/env.local.
-# Print them as `-e` and `NAME=VALUE` lines only with the metadata relay and a complete metadata route.
+# box_broker_route GOOGLE: read this machine's broker route (agent-secrets/machine-route.sh:
+# ~/.config/agent-secrets/env.local, else /etc/profile.d/agent-secrets.sh, which provisioning
+# writes and only a login shell reads) and print the machine identity and audience as `-e` and
+# `NAME=VALUE` lines, only with the metadata relay and a complete metadata route.
 # A host session gets its route through agent-secrets-helper, never here.
 # A box with no key finds its own machine identity through the relay. On a host that is not a Google VM,
 # it can find it through the external-account credential named by GOOGLE_APPLICATION_CREDENTIALS
 # (DetectMachineIdentity, packages/envoy/internal/cipherclient/detect.go, legion-envoy-v34.12.0).
 # A route of another kind could change or remove that identity.
 # The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, the box's own key.
+# Only these two: the sign-in client is the host's machine login, which never goes into a box
+# (agent-secrets/AGENTS.md), and the other kinds' variables name files a box does not have.
 box_broker_route() {
-    local google="$1" file="$HOME/.config/agent-secrets/env.local"
-    [[ "$google" == true && -f "$file" ]] || return 0
-    local names=(AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE) values=()
-    # Expand the two names in the clean shell, not this launcher.
-    # shellcheck disable=SC2016
-    mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
-        LC_ALL=C.UTF-8 bash -c '
-        . "$1" >/dev/null 2>&1 || exit 0
-        shift
-        # Match JavaScript trim(); keep this set in sync with check_envoy_inbound.
-        printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-        for name; do
-            value=${!name-}
-            value=${value#"${value%%[!"$whitespace"]*}"}
-            value=${value%"${value##*[!"$whitespace"]}"}
-            [[ "$value" != *[[:cntrl:]]* ]] || exit 0
-            printf "%s\0" "$value"
-        done' _ "$file" "${names[@]}" 2>/dev/null)
-    [[ ${#values[@]} == "${#names[@]}" ]] || return 0
-
-    local identity="${values[0]}" audience="${values[1]}"
+    local google="$1"
+    [[ "$google" == true ]] || return 0
+    local line identity="" audience=""
+    while IFS= read -r line; do
+        case "$line" in
+            AGENT_SECRETS_MACHINE_IDENTITY=*) identity="${line#*=}" ;;
+            AGENT_SECRETS_MACHINE_AUDIENCE=*) audience="${line#*=}" ;;
+        esac
+    done < <(machine_broker_route)
     [[ "$identity" == metadata && -n "$audience" ]] || return 0
     printf '%s\n' -e "AGENT_SECRETS_MACHINE_IDENTITY=$identity" \
         -e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience"

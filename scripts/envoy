@@ -100,7 +100,29 @@
 # configuration file's directory, for at most 10 s. Its trimmed stdout is the
 # token; neither stream is printed. The bearer reaches curl through a file
 # descriptor, never an argv.
+#
+# With no bearer, each request carries the session's broker credential instead,
+# minted for that one request by `dispatch envoy-credential --method <METHOD>
+# --url <URL> [--session <ID>]` (shims/dispatch beside this script;
+# ENVOY_CREDENTIAL_COMMAND names another for the tests). The proof it prints is
+# bound to the method and the URL, so it is asked once per request, with the URL
+# curl is about to call, and its header lines reach curl through a file
+# descriptor, never an argv. The session is the one the message names as its
+# sender (none for `--source envoy`, a timer's notice), and for a read this
+# shell's own harness session. Where the environment names no machine identity -
+# a systemd unit has only PATH, and a shell under a tmux server started before
+# /etc/profile.d/agent-secrets.sh has no more - the route is read from the file
+# first (agent-secrets/machine-route.sh), so a timer's send carries a token too.
+# A machine with neither a bearer nor a route sends as before and writes one
+# line to stderr saying why that request carries nothing; a credential that
+# exists and cannot be minted sends nothing and exits nonzero.
 set -euo pipefail
+
+# The caller's own stderr, kept open on a descriptor of its own. Every request runs inside
+# $(… 2>&1), where fd 2 is the capture that becomes the listener's answer, so a note about the
+# request itself - that it carries no credential - must go here, or it would be read back as
+# part of what the listener said and printed on stdout.
+exec {ENVOY_STDERR}>&2
 
 # Seconds any call to the listener may take before it fails. The listener's own
 # HTTP server times a request out after 10 s, so 30 s only ever cuts off one that
@@ -120,6 +142,21 @@ MACHINE_ID="${ENVOY_MACHINE_ID:-$HOSTNAME}"
 # DEFAULT_ENVOY_URL), and how long a `!` envoy.token may run (its limit too).
 DEFAULT_ENVOY_URL="http://127.0.0.1:9020"
 COMMAND_TIMEOUT_S=10
+# This script's own directory, resolved through any symlink it was called by, so the helpers
+# beside it (scripts/http-url) and the files above it (shims/dispatch,
+# agent-secrets/machine-route.sh) are this checkout's, not the caller's.
+ENVOY_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
+ENVOY_DIR="${ENVOY_DIR%/*}"
+# The Dispatch CLI whose `envoy-credential` subcommand mints a request's credential: the shim,
+# which execs the omp plugin pin's bin/dispatch. The tests name a stub here.
+ENVOY_CREDENTIAL_COMMAND="${ENVOY_CREDENTIAL_COMMAND:-$ENVOY_DIR/../shims/dispatch}"
+# The session a credential is traded under: this shell's own harness session for a read, and for
+# a send the session the message names as its sender, which `--source envoy` leaves empty — a
+# timer speaks for the platform, not as whichever session ran it, and the trade says the same.
+CREDENTIAL_SESSION="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}"
+# Whether this run has already read the machine's broker route (read once, before the first
+# request that needs a credential).
+BROKER_ROUTE_READ=false
 
 die() { echo "envoy: $*" >&2; exit 1; }
 
@@ -232,12 +269,11 @@ has_nats_server() {
     local LC_ALL=C.UTF-8
     [[ "$1" == *[!",$js_whitespace"]* ]]
 }
-# Run http-url beside this script (which may have been called through a symlink).
+# Run http-url beside this script (ENVOY_DIR, resolved through any symlink).
 # Capture stderr separately so a failure can report just its first line.
 parse_urls() {
-    local here errors
-    here="$(readlink -f -- "${BASH_SOURCE[0]}")" || return 1
-    if ! errors="$(printf '%s\n' "$1" | "${here%/*}/http-url" 2>&1 >&3)"; then
+    local errors
+    if ! errors="$(printf '%s\n' "$1" | "$ENVOY_DIR/http-url" 2>&1 >&3)"; then
         die "${errors%%$'\n'*}"
     fi 3>&1
 }
@@ -432,14 +468,97 @@ bearer_check() {
     fi
 }
 
-# curl with the listener's bearer, when there is one, as a header read from a
-# file descriptor: printf is a builtin, so the token never enters an argv.
-listener_curl() {
-    if [ -n "$LISTENER_TOKEN" ]; then
-        curl "$@" -H @<(printf 'Authorization: Bearer %s\n' "$LISTENER_TOKEN")
-    else
-        curl "$@"
+# read_broker_route: give this shell the machine's broker route when its own environment names
+# no identity to prove. A systemd unit's environment holds only what its unit file sets (PATH,
+# for the four timers that send here every 15 minutes), and a shell under a tmux server started
+# before /etc/profile.d/agent-secrets.sh has no more, so the credential command would find
+# nothing to trade and every such request would go unauthenticated (dispatch://INFRA-7414).
+# Read before the first request of this shell that needs a credential, and once (a request made
+# inside $(…) reads it again in that subshell, which is where its curl runs).
+# The broker's URL comes from agent-secrets/broker-url.sh, which owns that rule, where this
+# checkout has it; every value the caller already holds is kept, and what is still missing comes
+# from the route file. Nothing here is printed: the route names audiences and files, not secrets.
+read_broker_route() {
+    [ "$BROKER_ROUTE_READ" = false ] || return 0
+    BROKER_ROUTE_READ=true
+    [ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ] || return 0
+    local line name
+    if [ -f "$ENVOY_DIR/../agent-secrets/broker.env" ]; then
+        # Its own default for DOTFILES_DIR is the home checkout, which is not necessarily this
+        # one; local, so nothing below this function reads a path it never had.
+        local DOTFILES_DIR="${DOTFILES_DIR:-$ENVOY_DIR/..}"
+        # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
+        # shellcheck disable=SC1091 # Sourced at runtime from the checkout this script is in.
+        . "$ENVOY_DIR/../agent-secrets/broker-url.sh"
     fi
+    [ -f "$ENVOY_DIR/../agent-secrets/machine-route.sh" ] || return 0
+    # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+    # shellcheck disable=SC1091 # Sourced at runtime from the checkout this script is in.
+    . "$ENVOY_DIR/../agent-secrets/machine-route.sh"
+    while IFS= read -r line; do
+        name="${line%%=*}"
+        if [ -z "${!name:-}" ]; then
+            export "${name}=${line#*=}"
+        fi
+    done < <(machine_broker_route)
+}
+
+# request_credential METHOD URL: hold the request's header lines, one `Name: value` a line, in
+# CREDENTIAL_HEADERS, for a listener the configuration gives no bearer for. The DPoP proof is
+# bound to this method and this URL, so the command is asked once per request. Its exit says
+# what happened:
+#   0  the header lines are in CREDENTIAL_HEADERS;
+#   3  this machine holds no credential at all (no bearer, no broker route): the caller sends
+#      the request as it did before and says why once;
+#   anything else  a credential exists and could not be minted (1), or the command was called
+#      wrongly, Envoy is off, or the URL is not the listener the settings name (2): the caller
+#      sends nothing.
+# CREDENTIAL_WHY carries the command's first line of stderr for the caller's message. Neither
+# the headers nor that line is printed by this function: the headers hold a token.
+CREDENTIAL_HEADERS=""
+CREDENTIAL_WHY=""
+request_credential() {
+    local method="$1" url="$2" errfile status=0
+    local -a command=("$ENVOY_CREDENTIAL_COMMAND" envoy-credential --method "$method" --url "$url")
+    [ -z "$CREDENTIAL_SESSION" ] || command+=(--session "$CREDENTIAL_SESSION")
+    errfile="$(mktemp)" || die "no temporary file for the credential command's errors"
+    # The headers hold a token, so they stay in this shell and reach curl through a file
+    # descriptor below; neither they nor the command's stderr are printed here.
+    CREDENTIAL_HEADERS="$("${command[@]}" 2>"$errfile")" || status=$?
+    CREDENTIAL_WHY="$(head -n 1 -- "$errfile")"
+    rm -f -- "$errfile"
+    return "$status"
+}
+
+# curl against the listener, with the request's credential: the configuration's bearer, else the
+# session's broker credential for this exact method and URL. Either reaches curl as a header read
+# from a file descriptor: printf is a builtin, so no token ever enters an argv.
+#
+#   listener_curl METHOD URL [curl argument…]
+listener_curl() {
+    local method="$1" url="$2" status=0
+    shift 2
+    if [ -n "$LISTENER_TOKEN" ]; then
+        curl --request "$method" "$url" "$@" -H @<(printf 'Authorization: Bearer %s\n' "$LISTENER_TOKEN")
+        return
+    fi
+    read_broker_route
+    CREDENTIAL_HEADERS=""
+    request_credential "$method" "$url" || status=$?
+    case "$status" in
+        0)
+            [ -n "$CREDENTIAL_HEADERS" ] ||
+                die "the credential for $method $url is empty: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited 0 and printed no header"
+            curl --request "$method" "$url" "$@" -H @<(printf '%s\n' "$CREDENTIAL_HEADERS")
+            ;;
+        3)
+            echo "envoy: $method $url carries no credential: ${CREDENTIAL_WHY:-this machine holds none}" >&"$ENVOY_STDERR"
+            curl --request "$method" "$url" "$@"
+            ;;
+        *)
+            die "the credential for $method $url could not be minted: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited $status${CREDENTIAL_WHY:+: $CREDENTIAL_WHY}; nothing was sent"
+            ;;
+    esac
 }
 
 # envoy role [--json] <role>: the role's live holder, read from Envoy's own
@@ -463,8 +582,8 @@ _envoy_role() {
     fi
     resolve_listener
     local raw status=0 holder
-    raw=$(listener_curl -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" \
-        "$LISTENER_URL/v1/roles/$(jq -rn --arg r "$role" '$r | @uri')" 2>&1) || status=$?
+    raw=$(listener_curl GET "$LISTENER_URL/v1/roles/$(jq -rn --arg r "$role" '$r | @uri')" \
+        -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" 2>&1) || status=$?
     if [ "$status" -ne 0 ]; then
         echo "envoy: Envoy at $LISTENER_URL failed GET /v1/roles/$role: $raw" >&2
         return 1
@@ -489,7 +608,7 @@ _envoy_ps() {
     done
     resolve_listener
     local raw
-    raw=$(listener_curl -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" "$LISTENER_URL/v1/sessions" 2>&1) || {
+    raw=$(listener_curl GET "$LISTENER_URL/v1/sessions" -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" 2>&1) || {
         echo "error: Envoy at $LISTENER_URL failed GET /v1/sessions: $raw" >&2
         return 1
     }
@@ -674,10 +793,14 @@ _envoy_send() {
     fi
 
     resolve_listener
+    # The credential is traded under the session the message names as its sender, so the hub
+    # reads one sender for the token and the payload. `--source envoy` names none, and a
+    # sessionless trade is this machine's own identity or its person sign-in.
+    CREDENTIAL_SESSION="$source_session"
     local out status
     # -w appends the HTTP status as the last line, so the answer decides and not curl's exit
     # alone: --fail-with-body fails only a 4xx or 5xx, and a 202 is a 2xx (the header above).
-    out=$(listener_curl -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" -X POST "$LISTENER_URL$endpoint" \
+    out=$(listener_curl POST "$LISTENER_URL$endpoint" -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" \
         -H "Content-Type: application/json" \
         -w '\n%{http_code}' \
         -d "$payload" 2>&1) || {
