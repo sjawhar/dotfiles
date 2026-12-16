@@ -64,10 +64,11 @@ class GocacheCapLowSpace(Harness):
 
     def test_with_no_go_command_running_the_line_is_still_70_min_back(self) -> None:
         # Go refreshes an entry's mtime only when it is over an hour old, so a build that starts while
-        # find walks can be using an entry unused for 45 min by its mtime.
+        # find walks can be using an entry unused for 45 min by its mtime. The cache has had a new entry
+        # within the hour it is given as its idle time, so it does not go whole either.
         gone = self.entry("older-d", 75 * MIN, size=19)
         kept = self.entry("recent-d", 45 * MIN)
-        r = self.run_cap(STUB_DF_TABLE=self.disk(NEARLY_FULL), **OVER_THE_CAP)
+        r = self.run_cap(STUB_DF_TABLE=self.disk(NEARLY_FULL), GOCACHE_IDLE_MIN="60", **OVER_THE_CAP)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(gone.exists(), r.stdout)
         self.assertTrue(kept.exists(), r.stdout)

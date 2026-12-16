@@ -100,7 +100,8 @@ CLI in the `puppeteer` package that every consumer uses, reads it.
 The Go **build** caches — `GOCACHE`, a lane's own, and Go's default `~/.cache/go-build`, different
 and faster-growing directories — have their own, earlier unit: `devbox/gocache-cap.service`, which
 deletes entries unused for 3 h past 25 GB in all and for 2 h past 50 GB (for as little as 70 min on
-a filesystem more than 90% used), never one a running build may hold. This unit does not touch them.
+a filesystem more than 90% used, and there whole caches no running build can reach that have been
+idle for 30 min), never one a running build may hold. This unit does not touch them.
 
 A cache directory outside `/mnt/nvme/<user>` is left alone: every pass refuses a directory that is
 not under the root, so a caller that set its own cache elsewhere keeps it.
