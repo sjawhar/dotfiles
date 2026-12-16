@@ -237,9 +237,9 @@ install_marketplace_plugin() {
 # theorem-labs/verification-skills: the team catalog. All four of its plugins are installed
 # because the fleet uses skills from each: validation-loop (verification); designing-tasks and
 # running-task-qa (tasks); running-heavy-jobs, which sends heavy work to the cluster
-# (dispatch://INFRA-898), maintaining-prover-forks and using-transcript-store (engineering);
-# calling-the-model-gateway and setting-up-a-dev-box-for-agents (dev-infra). Taking fewer would
-# drop skills in daily use. Four skills of the same daily work are not in this catalog:
+# (dispatch://INFRA-898), maintaining-prover-forks, using-transcript-store and
+# calling-the-model-gateway (engineering); setting-up-a-dev-box-for-agents (dev-infra). Taking
+# fewer would drop skills in daily use. Four skills of the same daily work are not in this catalog:
 # verification-before-completion is a skill of the superpowers plugin, and opening-a-pr,
 # landing-a-pr and finding-dropped-work are this repository's own skills, in
 # plugins/sjawhar/skills/.
