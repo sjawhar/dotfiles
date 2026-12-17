@@ -29,11 +29,13 @@ kernel names a working directory, root, fd or map from the namespace's root, and
 mountinfo is from under its root, so such a path is first taken from under the view's root; one
 outside it has no known host path and makes the scan incomplete. Each mount of such a view is held
 as in use, one another is stacked on too, and so is the directory it is mounted on (through its
-parent mount, by mount ID); an overlay's lower, upper, work and data directories are held as trees
-in use, as its options name them and at their host paths. An unreadable process in a chrooted view
-blocks everything, since its mountinfo leaves out what is outside its root. Of a process the kernel does not let this user inspect
-(another user's outside a container, or one of this user's that holds capabilities or is not
-dumpable) only the paths in its arguments are read, and the run names this user's such processes.
+parent mount, by mount ID); a path goes through the mount seen at or above it, the top-most of its
+stack on a mount that is itself seen (proc_pid_mountinfo(5), field 2); an overlay's lower, upper,
+work and data directories are held as trees in use, as its options name them and at their host
+paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
+what is outside its root. Of a process the kernel does not let this user inspect (another user's
+outside a container, or one of this user's that holds capabilities or is not dumpable) only the
+paths in its arguments are read, and the run names this user's such processes.
 Run as root, it reads every process whole, containers' too. A process every thread of which has
 exited, or is exiting (PF_EXITING), holds nothing and is skipped. Any other error on a live
 process makes the scan incomplete, and how far that reaches decides what it keeps: a process in
@@ -675,7 +677,7 @@ class MountSpaces:
             for mount in mountinfo(own):
                 self.host.setdefault(mount.dev, []).append((mount.root, mount.point))
         self.tables: dict[tuple[str, int, int], list[Mount]] = {}
-        self.tops: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mount on top at each point
+        self.tops: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mount seen at each point
         self.ids: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mounts by mount ID
         self.roots: dict[tuple[str, int, int], str] = {}  # a view's root, from its namespace's root
         self.cache: dict[tuple[tuple[str, int, int], str], list[str]] = {}
@@ -696,13 +698,41 @@ class MountSpaces:
             mounts = mountinfo(os.path.join(pid_dir, "mountinfo"))
             self.tables[key] = mounts
             self.ids[key] = {m.id: m for m in mounts}
-            # Of mounts stacked on one point, the one on top is the one no other there sits on.
-            under = {m.parent for m in mounts}
-            tops: dict[str, Mount] = {}
+            # man 5 proc_pid_mountinfo, field (2): of the mounts stacked at a point, the top-most is
+            # the one that is not the parent of any other mount at the same point; and it is
+            # accessible only if the longest prefix of its point that is a mount point is not itself
+            # hidden by a stacked mount. So a mount is seen when it is on top at its point and its
+            # stack sits on the mount seen at that prefix (a child of a mount another one covers is
+            # hidden with it; it still holds files, for holding and reach).
+            at: dict[str, list[Mount]] = {}
             for m in mounts:
-                if m.point not in tops or m.id not in under:
-                    tops[m.point] = m
-            self.tops[key] = tops
+                at.setdefault(m.point, []).append(m)
+            top = {point: ([m for m in same if m.id not in {s.parent for s in same}] or same)[-1]
+                   for point, same in at.items()}
+            ids = self.ids[key]
+            shown: dict[str, bool] = {}
+
+            def visible(m: Mount) -> bool:
+                if m.id not in shown:
+                    shown[m.id] = False  # a loop in the mount tree shows nothing
+                    bottom, walked = m, {m.id}  # the mount the stack at m's point starts with
+                    while (below := ids.get(bottom.parent)) is not None and below.point == m.point and below.id not in walked:
+                        bottom = below
+                        walked.add(below.id)
+                    prefix = m.point
+                    on: Mount | None = None  # the mount at the longest prefix that is a mount point
+                    while on is None and prefix != "/":
+                        prefix = os.path.dirname(prefix)
+                        on = top.get(prefix)
+                    if top[m.point] is not m:
+                        shown[m.id] = False
+                    elif on is None:  # the root, or what a chroot's mountinfo shows of its parents
+                        shown[m.id] = bottom.parent not in ids or bottom.parent == bottom.id
+                    else:
+                        shown[m.id] = bottom.parent == on.id and visible(on)
+                return shown[m.id]
+
+            self.tops[key] = {point: m for point, m in top.items() if visible(m)}
         return self.tables[key]
 
     def chrooted(self, key: tuple[str, int, int]) -> bool:
@@ -732,7 +762,8 @@ class MountSpaces:
         return found
 
     def to_host(self, key: tuple[str, int, int], path: str) -> list[str]:
-        """The host paths of PATH, as KEY's mountinfo names it: through the mount on top at or above it."""
+        """The host paths of PATH, as KEY's mountinfo names it: through the mount seen at or above it
+        (on top at its point, and not under a mount another one covers)."""
         cached = (key, path)
         if cached not in self.cache:
             tops = self.tops[key]

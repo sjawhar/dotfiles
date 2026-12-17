@@ -1596,6 +1596,36 @@ class HostScan(unittest.TestCase):
             self.assertEqual(step.guarded("/mnt/scratch/sami/dead", scan), ("held", "a process holds /mnt/scratch/sami/dead"))
             self.assertIsNone(step.guarded("/mnt/scratch/sami/other", scan))
 
+    def test_a_path_goes_through_the_top_mount_of_its_point_whatever_is_mounted_below_it(self) -> None:
+        # Sol's check of 23a3dd62: the top of a stack was the mount no other mount sat on, anywhere, so a
+        # tmpfs mounted at /workspace/stack/extra on the top bind (new) made the bind under it (old) the
+        # top, and a worker's working directory /workspace/stack/live was held as old/live: new/live,
+        # the real one, went. And a tmpfs mounted there on old before new covered it, hidden with old,
+        # was still used for a path under /workspace/stack/extra, which then had no host path. The top
+        # is chosen among the mounts at the same point only, and a mount under a covered one is hidden.
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, child, cwd, held in (
+                    ("a child on the top mount", "14 13 0:88 / /workspace/stack/extra rw - tmpfs tmpfs rw\n",
+                     "/workspace/stack/live", "/mnt/scratch/sami/new/live"),
+                    ("a child hidden under the covered mount", "14 12 0:88 / /workspace/stack/extra rw - tmpfs tmpfs rw\n",
+                     "/workspace/stack/extra/live", "/mnt/scratch/sami/new/extra/live"),
+                    ("no child", "", "/workspace/stack/live", "/mnt/scratch/sami/new/live")):
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    proc.mkdir()
+                    mounts = ("10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n"
+                              "12 11 259:3 /sami/old /workspace/stack rw - ext4 /dev/nvme0n3 rw\n"
+                              "13 12 259:3 /sami/new /workspace/stack rw - ext4 /dev/nvme0n3 rw\n" + child)
+                    self.fake_view_process(proc, mounts, mounts, cwd)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    self.assertEqual((scan.problems, scan.scoped), ([], []))
+                    step = m.Step("session-tmp", True)
+                    self.assertEqual(step.guarded(held, scan), ("held", f"a process holds {held}"))
+
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
         # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and
