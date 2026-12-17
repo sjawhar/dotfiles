@@ -1778,7 +1778,11 @@ class InProcess(unittest.TestCase):
     def test_a_pressure_it_cannot_read_counts_as_over_the_line(self) -> None:
         # Sol's check of 8d297b71: a missing, unreadable, malformed or NaN pressure file read as clear.
         bad = {"missing": None, "malformed": "full avg10=x\n", "no full line": "some avg10=0.00\n",
-               "not a number": "full avg10=nan avg60=0.00 avg300=0.00 total=0\n"}
+               "not a number": "full avg10=nan avg60=0.00 avg300=0.00 total=0\n",
+               # Sol's check of f86563fb: -1 and -inf read as low. Only a finite share from 0 to 100 counts.
+               "negative": "full avg10=-1 avg60=0.00 avg300=0.00 total=0\n",
+               "minus infinity": "full avg10=-inf avg60=0.00 avg300=0.00 total=0\n",
+               "over 100": "full avg10=101 avg60=0.00 avg300=0.00 total=0\n"}
         for case, text in bad.items():
             with self.subTest(case=case):
                 self.m = load_agent_clean()  # a fresh run: its pace and its waiting so far

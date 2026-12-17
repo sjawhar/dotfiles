@@ -115,7 +115,8 @@ up a run missed while the box was down. Each run may take 5 hours (`TimeoutStart
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
 second one, the timer's or one by hand, says so and exits 0. A dry run removes nothing and takes no
 lock. Every 500 entries a walk reads `full avg10` from `/proc/pressure/memory`; while it is over
-10, or cannot be read, the walk sleeps 15 s and reads again, up to 20 minutes in all for the run.
+10, or cannot be read as a finite share from 0 to 100, the walk sleeps 15 s and reads again, up to
+20 minutes in all for the run.
 Past that the step stops, logs "paused out on memory pressure", and keeps everything it had not yet
 decided, and the run ends: no later step runs, and the run fails and tells the box-health lead. The unit
 runs at `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so
