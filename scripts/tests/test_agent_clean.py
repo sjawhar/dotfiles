@@ -1745,6 +1745,101 @@ class HostScan(unittest.TestCase):
             self.assertTrue(scan.problems)
             self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
 
+    @staticmethod
+    def real_mount_proc(where: Path, cwd: Path, fd: Path, mnt_id: str) -> Path:
+        """A scratch /proc at WHERE whose own mountinfo is this machine's (so the steps' roots and their
+        filesystems are the real ones), holding process 4242 of this mount namespace: its working
+        directory CWD and its fd 3, open on FD, whose fdinfo names MNT_ID."""
+        (where / "self").mkdir(parents=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", where / "self" / "mountinfo")
+        (where / "net").mkdir()
+        _ = (where / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+        d = where / "4242"
+        for at in (d, d / "task" / "4242"):
+            (at / "fd").mkdir(parents=True)
+            (at / "fdinfo").mkdir()
+            (at / "fd" / "3").symlink_to(fd)
+            _ = (at / "fdinfo" / "3").write_text(f"pos:\t0\nflags:\t02\nmnt_id:\t{mnt_id}\n", encoding="utf-8")
+            _ = (at / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+            (at / "cwd").symlink_to(cwd)
+            (at / "root").symlink_to("/")
+        (d / "exe").symlink_to(sys.executable)
+        for name in ("cmdline", "environ", "maps"):
+            _ = (d / name).write_text("", encoding="utf-8")
+        return where
+
+    @staticmethod
+    def real_mount_id(path: Path) -> str:
+        fd = os.open(path, os.O_PATH)
+        try:
+            return next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                        if line.startswith("mnt_id:"))
+        finally:
+            os.close(fd)
+
+    def test_what_a_process_holds_is_checked_by_its_device_and_inode(self) -> None:
+        # Sol's check of f28b218a: a lazily detached mount names its files from its own root, so an fd
+        # on it read '/open' and a working directory '/sub' while the files were host/dead/open and
+        # host/dead/sub; nothing held them, and dead went. Each kernel path is now checked: on a mount
+        # the process's mountinfo shows (fdinfo's mnt_id, proc_pid_fdinfo(5)), and, through its magic
+        # link, the very inode at the host path it was taken to.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            other = Path(tmp) / "other"
+            _ = other.write_text("y", encoding="utf-8")
+            ok = self.real_mount_id(dead)
+            for case, fd_mnt, names, problem, blocked in (
+                    ("the names are the files", ok, {}, None, False),
+                    ("a detached fd", "999", {"fd/3": "/open"}, "is on mount 999", False),
+                    ("a detached working directory", ok, {"cwd": "/sub"}, None, True),
+                    ("a name of another file", ok, {"fd/3": str(other)}, None, True)):
+                with self.subTest(case=case):
+                    proc = self.real_mount_proc(Path(tmp) / f"proc-{len(names)}-{fd_mnt}-{case[:6]}", dead / "sub",
+                                                dead / "open", fd_mnt)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp}):
+                        m = load_agent_clean()
+                    real_readlink = os.readlink
+
+                    def readlink(path: Any, *args: Any, names: dict[str, str] = names, proc: Path = proc, **kwargs: Any) -> str:
+                        for tail, name in names.items():
+                            if str(path) in (str(proc / "4242" / tail), str(proc / "4242" / "task" / "4242" / tail)):
+                                return name
+                        return real_readlink(path, *args, **kwargs)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "readlink", side_effect=readlink):
+                        m.scan_host(scan)
+                    scan.finish()
+                    if problem:
+                        self.assertTrue(any(problem in p for p in scan.problems), scan.problems)
+                    else:
+                        self.assertEqual(scan.problems, [])
+                    if blocked:
+                        self.assertTrue(scan.scoped, "no identity mismatch was found")
+                        self.assertIsNotNone(scan.blocker(str(dead)))
+                    elif not problem:
+                        self.assertEqual(scan.scoped, [])
+                        self.assertIsNotNone(scan.user_of(str(dead)))
+
+    def test_a_working_directory_on_a_mount_its_view_does_not_show_stops_the_read(self) -> None:
+        # Sol's check of f28b218a: a working directory or root on a mount absent from the thread's
+        # mountinfo (a lazily detached one) stops the read, as an fd there does.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            proc = self.real_mount_proc(Path(tmp) / "proc", dead / "sub", dead / "open", self.real_mount_id(dead))
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp}):
+                m = load_agent_clean()
+            real_mount_id = m.mount_id
+            scan = m.Scan()
+            with mock.patch.object(m, "mount_id", side_effect=lambda link, info=None: "999" if link.endswith("/cwd") else real_mount_id(link, info)):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(any("/cwd (" in p and "is on mount 999" in p for p in scan.problems), scan.problems)
+
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
         # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and

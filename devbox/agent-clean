@@ -34,7 +34,12 @@ the mount mounted at each prefix on the mount reached so far, and onto each moun
 (proc_pid_mountinfo(5), field 2). A path a process holds at or under a mount of a filesystem a step
 cleans that its view hides (stacked over, or on one stacked over) makes the scan incomplete: it may
 be on the hidden mount or on what covers it. A view that only lacks a host mount, or hides one
-where its processes hold nothing, doubts nothing. An overlay's lower, upper, work and data directories are held as trees in use,
+where its processes hold nothing, doubts nothing. Each path the kernel names for a process (every
+thread's working directory and root, its executable, open files and maps) that is on a filesystem a
+step cleans is checked through its /proc link: on a mount the process's mountinfo shows (fdinfo's
+mnt_id, proc_pid_fdinfo(5); a lazily detached mount names its files from its own root), else the
+scan is incomplete; and the very file at the host path it was taken to (device and inode), else
+what that filesystem holds is blocked. An overlay's lower, upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
@@ -723,6 +728,7 @@ class MountSpaces:
         host = mountinfo(own) if REAL_PROC or os.path.exists(own) else []  # a test's scratch /proc may have none
         for mount in host:
             self.host.setdefault(mount.dev, []).append((mount.root, mount.point))
+        self.host_ids = {mount.id for mount in host}
         # The devices of the filesystems the steps clean: for each root setting, its roots as roots()
         # expands and resolves them, and the fixed part of a glob before them, each with the host
         # mount the walk reaches there, every mount at the longest point at or above it (a stack
@@ -852,6 +858,26 @@ class MountSpaces:
         return sorted(found) or None
 
 
+def mount_id(link: str, info: str | None = None) -> str | None:
+    """The mount ID of what LINK, a /proc magic link, leads to (proc_pid_fdinfo(5), mnt_id): from INFO,
+    the fd's fdinfo, for an fd; else from this process's fdinfo of an O_PATH open of LINK (a working
+    directory, root, executable or mapped file). None when the fdinfo names none. OSError when it
+    cannot be read, FileNotFoundError or ProcessLookupError when what it leads to is gone."""
+    fd = None
+    if info is None:
+        fd = os.open(link, os.O_PATH)
+        info = f"/proc/self/fdinfo/{fd}"
+    try:
+        with open(info, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    return line.split()[1]
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 class UnreadThread(Exception):
     """A live thread of a process that could not be read: TASK, its directory, and ERROR, why."""
 
@@ -861,19 +887,21 @@ class UnreadThread(Exception):
         self.error = error
 
 
-def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[[str, str], None],
+def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                threads: Callable[[str], None] | None = None,
-               view_of: Callable[[str], Callable[[str, str], None]] | None = None) -> None:
+               view_of: Callable[[str], Callable[..., None]] | None = None) -> None:
     """Every path the process at D (read through SRC, a live thread when its main thread has exited)
     holds, given to ADD with its kind: working directory, executable and root; each live thread's
     working directory and root, and its fd table when it has one of its own, given to the adder
     VIEW_OF names for that thread (a thread may have a mount namespace or root of its own); open fds,
     mapped files, and the paths in its arguments and environment. THREADS is given each live thread's
-    directory. OSError when a part read through SRC cannot be read; UnreadThread when a live thread
-    cannot be read (or its view). A thread that is leaving, or leaves while it is read, holds nothing
-    it will use and is skipped."""
+    directory. Each path the kernel names is given with its magic link (and an fd's fdinfo), so the
+    adder can check what it is. OSError when a part read through SRC cannot be read; UnreadThread when
+    a live thread cannot be read (or its view). A thread that is leaving, or leaves while it is read,
+    holds nothing it will use and is skipped."""
     for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
-        add(os.readlink(os.path.join(src, name)), kind)
+        link = os.path.join(src, name)
+        add(os.readlink(link), kind, link)
     src_tid = os.path.basename(src) if src != d else pid
     for tid in os.listdir(os.path.join(d, "task")):
         task = os.path.join(d, "task", tid)
@@ -884,7 +912,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[[str, str],
                 continue
             task_add = view_of(task) if view_of else add
             for name in ("cwd", "root"):
-                task_add(os.readlink(os.path.join(task, name)), "tree")
+                link = os.path.join(task, name)
+                task_add(os.readlink(link), "tree", link)
             if threads:
                 threads(task)
             # A thread with an fd table of its own holds files its process's table does not show.
@@ -893,8 +922,9 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[[str, str],
             fds = os.listdir(os.path.join(task, "fd"))
             scan.fds += len(fds)
             for fd in fds:
+                link = os.path.join(task, "fd", fd)
                 try:
-                    task_add(os.readlink(os.path.join(task, "fd", fd)), "file")
+                    task_add(os.readlink(link), "file", link, os.path.join(task, "fdinfo", fd))
                 except FileNotFoundError:
                     continue
         except OSError as e:
@@ -905,15 +935,18 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[[str, str],
     fds = os.listdir(fd_dir)
     scan.fds += len(fds)
     for fd in fds:
+        link = os.path.join(fd_dir, fd)
         try:
-            add(os.readlink(os.path.join(fd_dir, fd)), "file")
+            add(os.readlink(link), "file", link, os.path.join(src, "fdinfo", fd))
         except FileNotFoundError:
             continue  # closed while the directory was read
+    mapped: set[str] = set()
     with open(os.path.join(src, "maps"), "rb") as f:
         for line in f.read().decode(errors="replace").splitlines():
             parts = line.split(None, 5)
-            if len(parts) == 6:
-                add(parts[5], "file")
+            if len(parts) == 6:  # each mapped file is checked once, through its first range
+                add(parts[5], "file", None if parts[5] in mapped else os.path.join(src, "map_files", parts[0]))
+                mapped.add(parts[5])
     add_cmdline(scan, src, add)
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
@@ -959,13 +992,64 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append(f"cannot read this process's mounts: {e}")
         return
 
-    def adder(view: tuple[str, int, int] | None, through: str) -> Callable[[str, str], None]:
+    def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str) -> None:
+        """What the process at THROUGH holds at LINK (named PATH), when it is on a filesystem a step
+        cleans: on a mount its view's mountinfo shows (IDS), and the very file or directory (device and
+        inode) at one of HOSTS, the host paths PATH was taken to. A mount the view does not show (a
+        lazily detached one names its files from its own root, fs/d_path.c) makes the read incomplete
+        for every such filesystem; another file at HOSTS, or none, for that file's filesystem. So a
+        wrong translation of any kind keeps what it might be."""
+        try:
+            st = os.stat(link)
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        except OSError as e:
+            if ROOT:
+                scan.problems.append(f"cannot tell what {link} is: {e}")
+            return
+        dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+        if dev not in spaces.cleaned:
+            return
+        try:
+            mnt = mount_id(link, info)
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        except OSError as e:
+            if ROOT:
+                scan.problems.append(f"cannot tell which mount {link} is on: {e}")
+            return
+        if mnt is not None and mnt not in ids:
+            scan.problems.append(f"{link} ({path}) is on mount {mnt}, which the mountinfo of {through} does not show: "
+                                 "it may be on any filesystem this cleans")
+            return
+        for host in hosts:
+            try:
+                here = os.stat(host)
+            except OSError:
+                continue
+            if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
+                return
+        problem = (f"the process at {through} holds {path}, which on the host is not "
+                   f"{', '.join(hosts) or 'at any path this can name'} (another file, or none)")
+        reach = sorted({point for _, point in spaces.host.get(dev, [])})
+        if reach:
+            scan.scoped.append((problem, reach))
+        else:
+            scan.problems.append(problem)
+
+    def adder(view: tuple[str, int, int] | None, through: str) -> Callable[..., None]:
         """How to hold a path seen in VIEW (read through the thread at THROUGH): as it is, in this mount
-        namespace; else also at each host path VIEW's mounts give it, VIEW's own mounts held as in use."""
+        namespace; else also at each host path VIEW's mounts give it, VIEW's own mounts held as in use.
+        A path given with its magic link is checked (check)."""
         if view is None or view[0] == spaces.own:
-            return scan.add
+            def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
+                scan.add(path, kind)
+                if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
+                    check(path, [path], link, info, spaces.host_ids, through)
+            return held
         fresh = view not in spaces.tables
         table = spaces.table(view, through)
+        ids = set(spaces.ids[view])
         if fresh:  # a bind mount into a container is in use while the container runs
             for mount in table:
                 # Every mount, one another hides too: its own directory, and the one it is mounted
@@ -980,7 +1064,7 @@ def scan_host(scan: Scan) -> None:
                         scan.add(under, "tree")
                         scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
 
-        def translated(path: str, kind: str = "named") -> None:
+        def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
             scan.add(path, kind)
             if not path.startswith("/"):
                 return
@@ -996,8 +1080,11 @@ def scan_host(scan: Scan) -> None:
                 scan.problems.append(f"the process at {through} holds {path}, where its mounts hide a mount on a "
                                      f"filesystem this cleans, at {hidden}: where it is on the host is not certain")
                 return
-            for host in spaces.to_host(view, where):
+            hosts = spaces.to_host(view, where)
+            for host in hosts:
                 scan.add(host, kind)
+            if link is not None and not path.endswith(" (deleted)"):
+                check(path, hosts, link, info, ids, through)
         return translated
 
     def thread_namespace(task: str) -> None:
@@ -1061,7 +1148,7 @@ def scan_host(scan: Scan) -> None:
                         view = spaces.key(src)
                     add = adder(view, src)
 
-                    def view_of(task: str) -> Callable[[str, str], None]:
+                    def view_of(task: str) -> Callable[..., None]:
                         """The adder of TASK's own view: a thread may have unshared its mounts or root."""
                         if not (REAL_PROC or os.path.islink(os.path.join(task, "ns", "mnt"))):
                             return add
