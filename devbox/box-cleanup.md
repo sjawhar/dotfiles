@@ -146,8 +146,11 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
 longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
-into `<mount point>/.agent-clean-staging` on its own mount, root's and mode 0700, so nobody can enter
-it by any path after the move, only through a handle a process already held. A step stages its
+into `<mount point>/.agent-clean-staging` on its own mount, root's and mode 0700, so no process but
+root can enter it by any path after the move, only through a handle a process already held. A real
+host root process (systemd services, dockerd, a command run with sudo) could still enter it between
+the judging read and the `rm` and lose its working directory; the owner accepts that, since agents
+run as the box user and a Sysbox box's root is not the host's. A step stages its
 candidates in batches of up to 20, under names that carry their whole old paths, and one read of
 `/proc` begun after the batch's last move decides each: removed, or moved back. A directory goes only
 after a read begun after its move and still within the guard age when its `rm` starts: 60 s, or the

@@ -67,7 +67,8 @@ The steps, biggest first:
                   unpacked releases only while no Bazel server runs at all
   buck2           each buck-out directory
   worktrees       each linked git worktree nothing holds, whole, whatever it holds; then its
-                  repository forgets it (`git worktree prune`)
+                  repository forgets it (`git worktree prune`), once the batch it was removed in
+                  is decided and none of that repository's worktrees is staged
   session-tmp     as root: each dead top-level directory of the session roots; anything else there
                   is not this step's
   scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
@@ -99,17 +100,25 @@ the root nor any directory between them a symlink, and resolve strictly under th
 Then, removing, it is staged: moved, never over anything (renameat2 RENAME_NOREPLACE), into
 <mount point>/.agent-clean-staging on its own mount, a directory of the run's user (root) with mode
 0700 (made when missing; one of another owner or mode is not used), under a name that carries its
-whole old path (<pid>.<random>.<its path in URL-safe base64>). After the move nobody can enter it by
-any path; only a handle a process already held reaches inside. Where it cannot be staged (another
-mount, no renameat2, an untrusted staging directory, a path too long to carry), it is kept. A step
+whole old path (<pid>.<random>.<its path in URL-safe base64>). After the move no process but root
+can enter it by any path; only a handle a process already held reaches inside. The one exception,
+accepted by the owner: a real host root process (uid 0: systemd services, dockerd, a command run
+with sudo) can still enter the staging directory in the seconds between the judging read and the
+rm, and would lose its working directory, because the kernel lets root past directory permissions.
+Agents run as the box user, a Sysbox box's root maps to a non-root host uid, and no root service has
+a reason to enter a hidden staging directory. Where a directory cannot be staged (another mount, no
+renameat2, an untrusted staging directory, a path too long to carry), it is kept and the step
+fails. A step
 stages its candidates in batches of up to AGENT_CLEAN_QUARANTINE_BATCH (20), and one read of /proc
 begun after a batch's last move judges each of them: the guard by its old path and by its staged
 one (the kernel names a working directory, root, fd or map by where it is now), the step's last
 check, and the walk for objects held by their inode, which only add to what the batch's earlier
 reads held; then rm, or it is moved back. A directory goes only after a read begun after its move
 and still within the guard age when its rm starts (read again, up to READS times, else kept), with
-the memory pressure waited out first. The next removing run moves back what a run left staged, never
-over anything; one it cannot (its old name taken) it reports, and it stays for the next. stale-tmp unlinks single files
+the memory pressure waited out first. The next removing run moves back what a run left staged, found
+in .agent-clean-staging at every mount point whatever the roots are now, never over anything, making
+its parent again when that has gone (never through a symlink); one it cannot (its old name taken) it
+reports, and it stays for the next. stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -1697,24 +1706,59 @@ def restore(q: str, name: str) -> bool:
         rename_noreplace(q, name)
         return True
     except OSError as e:
-        say(f"FAILED to rename {q} back to {name}: {e}; it stays quarantined, and the next run tries again")
+        say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
         return False
 
 
-def restore_leftovers() -> bool:
-    """Move back every directory an earlier removing run left staged, found in the staging directory
-    of each step's roots; False, said, when one cannot be (its old name taken, say), which stays
-    staged, under its name, for the next run."""
-    ok = True
-    stagings: set[str] = set()
-    for name in ROOT_SETTINGS:
-        if name == "AGENT_CLEAN_STALE_ROOTS":
-            continue  # stale-tmp removes files, never a directory
+def stagings() -> list[str]:
+    """Every staging directory there is: .agent-clean-staging at the point of each mount this process's
+    mount table shows, whatever the steps' roots are now (one may have gone since a run staged under
+    it); AGENT_CLEAN_STAGING alone, when set, for a test."""
+    override = os.environ.get("AGENT_CLEAN_STAGING")
+    if override:
+        return [override]
+    points = {m.point for m in mountinfo("/proc/self/mountinfo")}
+    return sorted(s for s in {os.path.join(point, STAGING) for point in points} if os.path.lexists(s))
+
+
+def parent_back(path: str, like: str) -> str | None:
+    """Make PATH's parent directory again, each missing part with mode 0755 and the owner and group of
+    the staged directory LIKE, for a move back; None when it is there, or why not: a part of it is a
+    symlink or not a directory (a move through it could land anywhere), or cannot be made."""
+    st_like = os.lstat(like)
+    here = "/"
+    for part in os.path.dirname(path).strip("/").split("/"):
+        if not part:
+            continue
+        here = os.path.join(here, part)
         try:
-            stagings.update(staging_dir(root) for root in roots(name))
-        except (ValueError, OSError):
-            continue  # a root that is not an absolute path: its step says so, and fails
-    for staging in sorted(stagings):
+            st = os.lstat(here)
+        except FileNotFoundError:
+            try:
+                os.mkdir(here, 0o755)
+                os.lchown(here, st_like.st_uid, st_like.st_gid)
+            except OSError as e:
+                return f"cannot make {here} again: {e}"
+            say(f"made {here} again, to move {path} back")
+            continue
+        except OSError as e:
+            return f"cannot read {here}: {e}"
+        if not stat.S_ISDIR(st.st_mode):
+            return f"{here} is not a directory (a symlink, say)"
+    return None
+
+
+def restore_leftovers() -> bool:
+    """Move back every directory an earlier removing run left staged, found in every staging directory
+    (stagings), its parent made again when it has gone (parent_back); False, said, when one cannot be
+    (its old name taken, say), which stays staged, under its name, for the next run."""
+    ok = True
+    try:
+        found_stagings = stagings()
+    except OSError as e:
+        say(f"FAILED: cannot read the mount table to find what earlier runs left staged: {e}")
+        return False
+    for staging in found_stagings:
         if not os.path.lexists(staging):
             continue
         why = staging_trusted(staging)
@@ -1733,8 +1777,16 @@ def restore_leftovers() -> bool:
             if path is None:
                 say(f"FAILED: {q} is staged but does not say its path; left as it is")
                 ok = False
+                continue
+            try:
+                why = parent_back(path, q)
+            except OSError as e:
+                why = f"cannot read {q}: {e}"
+            if why:
+                say(f"FAILED to move {q} back to {path}: {why}; it stays staged, and the next run tries again")
+                ok = False
             elif restore(q, path):
-                say(f"restored {path}, left quarantined by an earlier run")
+                say(f"restored {path}, left staged by an earlier run")
             else:
                 ok = False
     return ok
@@ -1771,6 +1823,9 @@ class Step:
         # Directories quarantined and not yet decided (take, flush): quarantine name, name, root,
         # whether to give write access back, the step's own last check, and what to do once removed.
         self.pending: list[tuple[str, str, str, bool, Callable[[], Keep | None] | None, Callable[[], None] | None]] = []
+        # The old paths of directories this run staged and could not move back: they stay staged for
+        # the next removing run, and what they belong to is not touched meanwhile (step_worktrees).
+        self.left_staged: set[str] = set()
         # What every read since the batch began held by inode: a later read only adds to it (a rename
         # may break the alias a process reached an object by), until the batch is decided.
         self.batch_inodes: dict[tuple[int, int], str] = {}
@@ -1845,6 +1900,7 @@ class Step:
         for _ in range(5):
             name = quarantine_name(path, staging)
             if name is None:
+                self.ok = False
                 why = ("unknown", "its path is too long to carry in a staged name")
                 break
             try:
@@ -1858,6 +1914,7 @@ class Step:
                 why = ("unknown", f"cannot stage it without replacing what may be there: {e}")
                 break
         if not q:
+            self.ok = False  # no free name after 5 tries, or one of the reasons above
             self.keep(path, why)
             return False
         self.pending.append((q, path, staging, writable, also, after))
@@ -1872,11 +1929,24 @@ class Step:
         walk for objects held by their inode, and still under its root; then rm, or it is renamed
         back. Before each rm, the memory pressure is waited out, and /proc read again when that read
         is older than the guard age (after a wait, or a slow walk or rm): the walk is then done again
-        only for objects the last walk did not look for. A run paused out renames the rest back."""
+        only for objects the last walk did not look for. A run paused out renames the rest back.
+        The AFTER of each directory removed runs once the whole batch is decided and moved back, so
+        none of its directories is still staged then; each distinct AFTER runs once."""
         if not self.pending:
             self.batch_inodes = {}
             return
         pending, self.pending = self.pending, []
+        afters: list[Callable[[], None]] = []
+        try:
+            self.decide(pending, afters)
+        finally:
+            self.batch_inodes = {}
+        for after in afters:
+            after()
+
+    def decide(self, pending: list[tuple[str, str, str, bool, Callable[[], Keep | None] | None, Callable[[], None] | None]],
+               afters: list[Callable[[], None]]) -> None:
+        """flush()'s decisions on PENDING; the AFTER of each directory removed is added to AFTERS."""
         fresh = self.read()
         for n, (q, path, staging, writable, also, after) in enumerate(pending):
             why: Keep | None = None
@@ -1914,11 +1984,13 @@ class Step:
                 self.keep(path, why)
                 if not restore(q, path):
                     self.ok = False
+                    self.left_staged.add(path)
                 if PACER.paused:  # nothing more is removed: the rest go back too
                     for q2, path2, *_ in pending[n + 1:]:
                         self.keep(path2, ("unknown", "paused out on memory pressure"))
                         if not restore(q2, path2):
                             self.ok = False
+                            self.left_staged.add(path2)
                     return
                 continue
             removed = remove(q, True, writable, name=path)
@@ -1926,9 +1998,8 @@ class Step:
                 self.ok = False
                 continue
             self.removed += 1
-            if after:
-                after()
-        self.batch_inodes = {}
+            if after and after not in afters:
+                afters.append(after)
 
     def guarded(self, path: str, scan: Scan | None) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
@@ -2119,25 +2190,35 @@ def step_worktrees(step: Step) -> None:
         return
     if not step.first_read(dry_as_user=True):
         return
+    commons = {tree: worktree_common_dir(tree) for _, tree in trees}
+    prunes: dict[str, Callable[[], None]] = {}
+
+    def pruner(common: str) -> Callable[[], None]:
+        # The repository forgets its removed worktrees, so their branches can be checked out again;
+        # until it does, each counts as checked out at its removed path. Step.flush runs it once its
+        # batch is decided, when none of the repository's trees is staged (`git worktree prune` would
+        # forget a staged one, absent from its path, and it would come back broken); while one of
+        # them stays staged, it does not run.
+        def prune() -> None:
+            left = sorted(t for t in step.left_staged if commons.get(t) == common)
+            if left:
+                say(f"FAILED: `git worktree prune` in {common} not run: {', '.join(left)} could not be moved back")
+                step.ok = False
+                return
+            r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
+            if r is None or r.returncode != 0:
+                said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run"
+                say(f"FAILED: `git worktree prune` in {common}: {said}")
+                step.ok = False
+        return prunes.setdefault(common, prune)
+
     for root, tree in trees:
         why = step.guarded(tree, step.scan)
         if why:
             step.keep(tree, why)
             continue
-        common = worktree_common_dir(tree)
-
-        def prune(common: str | None = common, tree: str = tree) -> None:
-            # The repository forgets the worktree, so its branch can be checked out again; until it
-            # does, the branch counts as checked out at the removed path.
-            if common is None:
-                return
-            r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
-            if r is None or r.returncode != 0:
-                said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run"
-                say(f"FAILED: `git worktree prune` in {common} after removing {tree}: {said}")
-                step.ok = False
-
-        _ = step.take(tree, root, after=prune)
+        common = commons[tree]
+        _ = step.take(tree, root, after=pruner(common) if common is not None else None)
     step.flush()
 
 

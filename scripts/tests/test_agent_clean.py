@@ -2982,6 +2982,53 @@ class InProcess(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root)}), contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(self.m.restore_leftovers(), "the next run forgot it")
 
+    def test_a_leftover_goes_back_even_when_its_root_has_gone(self) -> None:
+        # Sol's fixture at 18f2df39: root/candidate was staged, then the emptied root went, and the
+        # next run, finding staging directories only through the roots there now, reported all well
+        # with the candidate still staged. Now every staging directory is found, and the parent is
+        # made again, never through a symlink.
+        root = self.root / "gone-root"
+        candidate = root / "candidate"
+        q = self.quarantined(candidate)
+        (q / "work").mkdir(parents=True)
+        (self.root / "elsewhere").mkdir()
+        (self.root / "link").symlink_to(self.root / "elsewhere")
+        through_link = self.quarantined(self.root / "link" / "c", "def")
+        through_link.mkdir()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), contextlib.redirect_stdout(out):
+            self.assertFalse(self.m.restore_leftovers())  # the one through a symlink stays
+        self.assertTrue((candidate / "work").is_dir(), out.getvalue())
+        self.assertFalse(q.exists())
+        self.assertEqual(os.stat(root).st_uid, os.stat(candidate).st_uid)
+        self.assertIn(f"made {root} again", out.getvalue())
+        self.assertTrue(through_link.exists())
+        self.assertFalse((self.root / "elsewhere" / "c").exists())
+        self.assertIn(f"{self.root / 'link'} is not a directory", out.getvalue())
+
+    def test_leftovers_are_found_at_every_mount_point(self) -> None:
+        # Without AGENT_CLEAN_STAGING, the staging directories are those at the points of the mount
+        # table's mounts, whatever the steps' roots are.
+        point = self.root / "mnt"
+        (point / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
+        other = self.root / "other-mnt"
+        other.mkdir()
+        mounts = [self.m.Mount("1", "0", str(point), "0:1", "/", None), self.m.Mount("2", "0", str(other), "0:2", "/", None)]
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts):
+            self.assertEqual(self.m.stagings(), [str(point / ".agent-clean-staging")])
+
+    def test_a_path_too_long_to_stage_is_kept_and_fails_the_step(self) -> None:
+        # Sol's check of 18f2df39: a candidate whose path is too long to carry in a staged name was
+        # kept, rightly, but the step reported success.
+        candidate = self.root / ("p" * 120) / ("c" * 120)
+        (candidate / "sub").mkdir(parents=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            step = self.folders(candidate)
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False))
+        self.assertIn("too long to carry in a staged name", out.getvalue())
+
     def test_a_quarantine_never_renames_over_what_is_there(self) -> None:
         # Sol's check of 8de8a5f4: the quarantine name was fixed and os.rename replaced an empty
         # directory there, which a process had as its working directory. Now the name has a random
@@ -3205,6 +3252,70 @@ class InProcess(unittest.TestCase):
         self.assertFalse((trees / "a").exists())
         self.assertTrue((trees / "b").exists())
         self.assertEqual((step.removed, step.kept["held"]), (1, 1))
+        _ = self.git("-C", str(trees / "b"), "rev-parse", "--git-dir", cwd=self.root)  # still a worktree
+
+    def test_a_repository_is_pruned_only_once_none_of_its_worktrees_is_staged(self) -> None:
+        # Sol's fixture at 18f2df39: worktrees a and b of one repository; a process starts in b just
+        # before its move, and the read after it holds b. But removing a ran `git worktree prune`
+        # while b was still staged, so absent: the repository forgot b, which came back broken
+        # (`git -C b rev-parse` exited 128). The prune now runs once the batch is decided.
+        main, trees = self.worktrees("a", "b")
+        started: list[subprocess.Popen[bytes]] = []
+        real_rename = self.m.rename_noreplace
+
+        def rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(src) == str(trees / "b") and not started:  # just before b's move, a process starts in it
+                p = subprocess.Popen(["sleep", "60"], cwd=trees / "b")
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                started.append(p)
+                for _ in range(100):
+                    if os.readlink(f"/proc/{p.pid}/cwd") == str(trees / "b"):
+                        break
+                    time.sleep(0.05)
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+                mock.patch.object(self.m, "rename_noreplace", side_effect=rename), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertTrue(started)
+        self.assertFalse((trees / "a").exists())
+        self.assertEqual((step.removed, step.kept["held"], step.ok), (1, 1, True))
+        r = subprocess.run(["git", "-C", str(trees / "b"), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        admin = main / ".git" / "worktrees"
+        self.assertEqual(sorted(e.name for e in admin.iterdir()), ["b"], "a was not forgotten, or b was")
+
+    def test_a_repository_with_a_worktree_left_staged_is_not_pruned(self) -> None:
+        # A worktree that could not be moved back stays staged for the next run: its repository is
+        # not pruned meanwhile, which would forget it, and the step fails.
+        main, trees = self.worktrees("a", "b")
+        real_restore = self.m.restore
+
+        def restore(q: str, name: str) -> bool:
+            return False if name == str(trees / "b") else real_restore(q, name)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:  # the read after the move holds b
+                b = next(e for e in self.staged() if self.m.quarantined_from(str(e)) == str(trees / "b"))
+                scan = self.m.Scan()
+                scan.add(str(b), "tree")
+                scan.finish()
+                return scan
+            return self.guard
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "restore", side_effect=restore), \
+                contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run: {trees / 'b'} could not be moved back", out.getvalue())
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
 
     def test_every_step_that_removes_reads_with_live_read(self) -> None:
         # Review of 0adabee5: go-caches, bazel, buck2 and worktrees read /proc with neither the root
