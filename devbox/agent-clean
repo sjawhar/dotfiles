@@ -76,7 +76,8 @@ goes whole, with `rm -rf --one-file-system`, one at a time.
 Every directory any step removes goes through the same last steps, in this order and with nothing
 slow between: the run waits out memory pressure (below); then the final guard checks that nothing
 holds the directory and nothing is mounted in it, against a read of /proc at most a step's guard
-age old (read again when older), and the step's own last check (no Go
+age old (read again when older, and after any wait on memory pressure, however short), and the
+step's own last check (no Go
 build, no Bazel server); then the directory must still be under its root, with neither the root nor
 any directory between them a symlink, and must resolve strictly under the root's realpath; then rm.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -665,7 +666,7 @@ class MountSpaces:
                 self.host.setdefault(dev, []).append((root, point))
         self.tables: dict[tuple[str, int, int], dict[str, Mount]] = {}
         self.roots: dict[tuple[str, int, int], str] = {}  # a view's root, from its namespace's root
-        self.cache: dict[tuple[tuple[str, int, int], str], list[str]] = {}
+        self.cache: dict[tuple[tuple[str, int, int], str, bool], list[str]] = {}
 
     def key(self, src: str) -> tuple[str, int, int]:
         """The view the process at SRC has of the mounts: its mount namespace and its root (a chrooted
@@ -683,6 +684,10 @@ class MountSpaces:
             self.tables[key] = mountinfo(os.path.join(pid_dir, "mountinfo"))
         return self.tables[key]
 
+    def chrooted(self, key: tuple[str, int, int]) -> bool:
+        """True when KEY's root is not its namespace's: its mountinfo leaves out what is outside it."""
+        return self.roots[key].rstrip("/") != ""
+
     def in_root(self, key: tuple[str, int, int], path: str) -> str | None:
         """PATH, as the kernel names it from KEY's namespace's root (a working directory, an fd, a
         map), as KEY's mountinfo names it: from under KEY's root. None when PATH is outside that
@@ -694,13 +699,21 @@ class MountSpaces:
             return "/"
         return path[len(root):] if path.startswith(root + "/") else None
 
-    def to_host(self, key: tuple[str, int, int], path: str) -> list[str]:
-        cached = (key, path)
+    def to_host(self, key: tuple[str, int, int], path: str, beneath: bool = False) -> list[str]:
+        """The host paths of PATH, as KEY's mountinfo names it: through the mount at or above it, or,
+        BENEATH, through the one below the mount at PATH, which holds the directory it is mounted on
+        (a box's tmpfs at /workspace/dead/mnt covers the host's .../dead/mnt)."""
+        cached = (key, path, beneath)
         if cached in self.cache:
             return self.cache[cached]
         found: list[str] = []
         table = self.tables[key]
         point = os.path.normpath(path)
+        if beneath:
+            if point == "/":
+                self.cache[cached] = found
+                return found
+            point = os.path.dirname(point)
         while point not in table and point != "/":
             point = os.path.dirname(point)
         if point in table:
@@ -851,7 +864,8 @@ def scan_host(scan: Scan) -> None:
         table = spaces.table(view, through)
         if fresh:  # a bind mount into a container is in use while the container runs
             for point, (_, _, backing) in table.items():
-                for used in spaces.to_host(view, point):
+                # Both the mount's own directory and the one it is mounted on, which it covers.
+                for used in (*spaces.to_host(view, point), *spaces.to_host(view, point, beneath=True)):
                     if used != "/":
                         scan.add(used)
                 # An overlay's directories hold its files: a tree in use, as its options name it and
@@ -910,7 +924,9 @@ def scan_host(scan: Scan) -> None:
 
         def unread(problem: str, through: str | None = None) -> None:
             """A process that cannot be read: it blocks what the view it was read through reaches, when
-            that is known (THROUGH, a thread's directory, when that thread could not be read)."""
+            that is known (THROUGH, a thread's directory, when that thread could not be read). A
+            chrooted view's mountinfo leaves out what is outside its root, where the process may
+            still hold an fd it opened before: then it blocks everything."""
             seen = view
             if through is not None:
                 try:
@@ -918,7 +934,8 @@ def scan_host(scan: Scan) -> None:
                     _ = spaces.table(seen, through)
                 except OSError:
                     seen = None
-            reach = spaces.reach(seen) if seen is not None and seen[0] != spaces.own and seen in spaces.tables else None
+            reach = (spaces.reach(seen) if seen is not None and seen[0] != spaces.own and seen in spaces.tables
+                     and not spaces.chrooted(seen) else None)
             if reach:
                 scan.scoped.append((problem, reach))
             else:
@@ -1222,7 +1239,8 @@ class Step:
 
     def first_read(self, dry_as_user: bool = False) -> bool:
         """Read what processes hold (live_read; DRY_AS_USER is its), and read the same way again
-        before an rm whenever that read is older than the guard age. False when the read is refused
+        before an rm whenever that read is older than the guard age or the run waited on memory
+        pressure since (take). False when the read is refused
         or fails its checks, which live_read says: the step then removes nothing."""
         self.scan = live_read(self, dry_as_user=dry_as_user)
         self.read = lambda: live_read(self, quiet=True, dry_as_user=dry_as_user)
@@ -1236,13 +1254,15 @@ class Step:
              also: Callable[[], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order with nothing slow between: wait out
         the memory pressure (a run paused out on it removes nothing more); the final guard, against a
-        read of what processes hold at most RECHECK_SECONDS old (read again when older), and ALSO, a
+        read of what processes hold at most RECHECK_SECONDS old (read again when older, and after any
+        wait on the pressure, however short: a process may have taken PATH up meanwhile), and ALSO, a
         step's own last check; PATH still under ROOT with no symlink between; then rm. A failure, or
         a path outside its root, fails the step."""
+        waited = PACER.waited
         if not PACER.check():
             self.keep(path, ("unknown", "paused out on memory pressure"))
             return False
-        if self.scan is None or time.monotonic() - self.scan.taken > self.recheck:
+        if PACER.waited > waited or self.scan is None or time.monotonic() - self.scan.taken > self.recheck:
             fresh = self.read()
             if fresh is None:  # a read that fails its floors or freshness stops the step (live_read)
                 self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
@@ -1528,6 +1548,7 @@ def step_stale_tmp(step: Step) -> None:
     guard = live_read(step)
     if guard is None:
         return
+    read_after = PACER.waited  # the run's wait on memory pressure when GUARD was read
     batch = setting("AGENT_CLEAN_FILE_BATCH", 5000)
     cutoff = temp_cutoff()
     uid = box_uid()
@@ -1613,12 +1634,14 @@ def step_stale_tmp(step: Step) -> None:
                 if st.st_mtime > cutoff or st.st_ctime > cutoff:
                     step.kept["recent"] += 1
                     continue
-                if time.monotonic() - guard.taken > GUARD_SECONDS:
+                # Read again when the read is stale, or the walk waited on memory pressure since it
+                # was taken: a process may have opened the file meanwhile.
+                if PACER.waited > read_after or time.monotonic() - guard.taken > GUARD_SECONDS:
                     fresh = live_read(step)
                     if fresh is None:
                         summary("; stopped")
                         return
-                    guard = fresh
+                    guard, read_after = fresh, PACER.waited
                 if path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root):
                     step.kept["held"] += 1
                     continue

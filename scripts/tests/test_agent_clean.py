@@ -401,43 +401,45 @@ class AgentClean(unittest.TestCase):
         # read counted as complete: a dry run said "would remove" for a worktree a box process sat in.
         # Without root a running container, or a docker ps that fails, now stops the read.
         out = self.buck_outs("boxed")["boxed"]
+        proc = str(self.fake_proc(4242))  # a scratch /proc: what else runs on the machine plays no part
         for case, extra, said in (("a container runs", {"STUB_DOCKER_PS": "c1"}, "a container runs (c1), and only root reads"),
                                   ("docker ps fails", {"STUB_DOCKER_FAIL": "ps"}, "cannot tell whether a container runs: docker ps failed")):
             with self.subTest(case=case):
-                r = self.clean("buck2", **extra)
+                r = self.clean("buck2", AGENT_CLEAN_PROC=proc, **extra)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn(said, r.stdout)
                 self.assertIn("buck2: the read of /proc is not complete", r.stdout)
                 self.assertNotIn("would remove", r.stdout)
-        r = self.clean("buck2")  # no container runs
+        r = self.clean("buck2", AGENT_CLEAN_PROC=proc)  # no container runs
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"would remove {out}", r.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_what_a_box_uses_or_has_bound_in_is_kept(self) -> None:
-        # Main's test of the docker exec scan, for the host's read as root. In a mount namespace of its
-        # own (a box), `used` is bound in and a process sits in it, `bound` is bound in with nobody in
-        # it, and the whole of src is bound too. Both are kept; parent-bound goes, since a box that has
-        # the whole root bound uses no entry of it by that alone.
-        outs = self.buck_outs("used", "bound", "parent-bound")
+        # Main's test of the docker exec scan, for the host's read, on a scratch /proc. A process of a
+        # box (another mount namespace, its root on a tmpfs) sits in `used`, bound in at /box/used; it
+        # has a file open in `with space`, bound in at /box/spaced; `bound` is bound in with nobody in
+        # it; and the whole of src is bound too. Those three are kept; parent-bound goes, since a box
+        # that has the whole root bound uses no entry of it by that alone.
+        names = ("used", "bound", "parent-bound", "with space")
+        outs = self.buck_outs(*names)
         src = outs["used"].parent.parent
-        box = self.root / "box"
-        for name in ("used", "bound", "src"):
-            (box / name).mkdir(parents=True)
-        script = (f"mount --bind '{outs['used']}' '{box}/used' && mount --bind '{outs['bound']}' '{box}/bound' && "
-                  f"mount --bind '{src}' '{box}/src' && cd '{box}/used' && echo in && exec sleep 120")
-        p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c", script],
-                             stdout=subprocess.PIPE, text=True)
-        assert p.stdout is not None
-        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", f"cd '{box}/used'"], check=False)
-        self.addCleanup(p.wait)
-        if p.stdout.readline().strip() != "in":
-            self.skipTest("cannot make a mount namespace here")
-        r = self.clean("--apply", "buck2")
+        proc = self.fake_proc(4242, cwd=Path("/box/used"), files=(Path("/box/spaced/v2/db"),))
+        (proc / "self").mkdir()
+        _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+        binds = (("used", "/box/used"), ("with space", "/box/spaced"), ("bound", "/box/bound"))
+        lines = ["10 9 0:99 / / rw - tmpfs tmpfs rw"]
+        lines += [f"{11 + n} 10 8:1 {str(outs[name]).replace(' ', chr(92) + '040')} {point} rw - ext4 /dev/sda1 rw"
+                  for n, (name, point) in enumerate(binds)]
+        lines.append(f"20 10 8:1 {src} /box/src rw - ext4 /dev/sda1 rw")
+        d = proc / "4242"
+        (d / "ns").mkdir()
+        (d / "ns" / "mnt").symlink_to("mnt:[9]")
+        _ = (d / "mountinfo").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        r = self.clean("buck2", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(outs["used"].exists(), r.stdout)
-        self.assertTrue(outs["bound"].exists(), r.stdout)
-        self.assertFalse(outs["parent-bound"].exists(), r.stdout)
+        for name in ("used", "bound", "with space"):
+            self.assertIn(f"keep {outs[name]}: a process holds {outs[name]}", r.stdout)
+        self.assertIn(f"would remove {outs['parent-bound']}", r.stdout)
 
     def test_a_live_unix_socket_keeps_its_directory(self) -> None:
         # A socket shows in a process's fds only as socket:[inode]; ssh-agent's ssh-XXXX/agent.N was removed.
@@ -510,8 +512,9 @@ class AgentClean(unittest.TestCase):
 
     def test_a_thread_with_a_root_of_its_own_keeps_it(self) -> None:
         # Sol's re-review of 4b7b3815: a thread that unshared its filesystem attributes and chrooted
-        # held its root unseen, on the host and in a box. The process is one of a scratch /proc whose
-        # second thread's root is the path; nothing else names it.
+        # held its root unseen, on the host and in a box; a box's processes are now read by the host.
+        # The process is one of a scratch /proc whose second thread's root is the path; nothing else
+        # names it.
         out = self.buck_outs("chroot-of-a-thread")["chroot-of-a-thread"]
         proc = self.fake_proc(4242, thread_root=out)
         r = self.clean("buck2", AGENT_CLEAN_PROC=str(proc))
@@ -950,7 +953,8 @@ class AgentClean(unittest.TestCase):
 
     def test_go_caches_stay_while_a_go_build_runs_or_cannot_be_ruled_out(self) -> None:
         cache = self.go_cache("a/gocache")
-        proc = self.fake_proc(4242, comm="go1.27.3")
+        # One open file, so a root read of this scratch /proc passes the floors of 1 that as_root sets.
+        proc = self.fake_proc(4242, comm="go1.27.3", files=(Path("/dev/null"),))
         r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(cache.exists(), r.stdout)
@@ -966,7 +970,9 @@ class AgentClean(unittest.TestCase):
         # <scratch>/gocache is the GOCACHE .bashrc, scripts/agent-session and installers/go-env.sh give
         # every session. A cache of the same name deeper down, a worktree's own, is not it, and goes.
         shared, other = self.go_cache("gocache"), self.go_cache("wt/gocache")
-        proc = self.fake_proc(4242, comm="sleep")  # no Go build runs, and nothing holds either cache
+        # No Go build runs, and nothing holds either cache; one open file, so a root read of this
+        # scratch /proc passes the floors of 1 that as_root sets.
+        proc = self.fake_proc(4242, comm="sleep", files=(Path("/dev/null"),))
         r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((shared / "ab" / "entry-d").exists(), r.stdout)
@@ -1014,7 +1020,8 @@ class AgentClean(unittest.TestCase):
         self.bazel_base("ended", "4194303999")
         shared = self.root / "bazel" / "cache"
         (shared / "repos").mkdir(parents=True)
-        proc = self.fake_proc(4242, cmdline=b"bazel(x)\0-jar\0/install/A-server.jar\0")
+        # One open file, so a root read of this scratch /proc passes the floors of 1 that as_root sets.
+        proc = self.fake_proc(4242, cmdline=b"bazel(x)\0-jar\0/install/A-server.jar\0", files=(Path("/dev/null"),))
         r = self.clean("--apply", "bazel", AGENT_CLEAN_PROC=str(proc))
         self.assertTrue(shared.exists(), r.stdout)
         self.assertIn(f"keep {shared}: a Bazel server runs (4242 x)", r.stdout)
@@ -1549,6 +1556,67 @@ class HostScan(unittest.TestCase):
                 self.assertIsNotNone(scan.user_of(f"/mnt/scratch/sami/ovl/{name}"), name)
                 self.assertIsNotNone(scan.backing_over(f"/mnt/scratch/sami/ovl/{name}/x"), name)
 
+    def test_a_box_mount_holds_the_directory_it_is_mounted_on(self) -> None:
+        # Sol's check of 481a642b: a mount point was translated through the filesystem mounted on it, so
+        # with a tmpfs at /workspace/dead/mnt the host's .../dead, which it covers, was not held.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            mounts = ("10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n"
+                      "12 11 0:88 / /workspace/dead/mnt rw - tmpfs tmpfs rw\n")
+            self.fake_view_process(proc, mounts, mounts, "/")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            step = m.Step("session-tmp", True)
+            self.assertEqual(step.guarded("/mnt/scratch/sami/dead", scan),
+                             ("held", "a process holds /mnt/scratch/sami/dead/mnt"))
+            self.assertIsNone(step.guarded("/mnt/scratch/sami/other", scan))
+
+    def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
+        # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
+        # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and
+        # a directory outside the reach went. Its reach is not known: it blocks everything.
+        with tempfile.TemporaryDirectory() as tmp:
+            jail = Path(tmp) / "jail"
+            jail.mkdir()
+            proc = Path(tmp) / "proc"
+            (proc / "self").mkdir(parents=True)
+            _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                         "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            (proc / "net").mkdir()
+            _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+            d = proc / "4242"
+            for where in (d, d / "task" / "4242"):
+                (where / "ns").mkdir(parents=True)
+                (where / "ns" / "mnt").symlink_to("mnt:[1]")
+                (where / "fd").mkdir()
+                (where / "root").symlink_to(jail)
+                (where / "cwd").symlink_to(f"{jail}/safe")
+                _ = (where / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+                _ = (where / "mountinfo").write_text("11 10 259:3 /sami/safe /safe rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            (d / "exe").symlink_to(f"{jail}/bin/sh")
+            for name in ("cmdline", "environ", "maps"):
+                _ = (d / name).write_text("", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            real_listdir = os.listdir
+
+            def refused(path: Any = ".") -> Any:
+                if str(path) == str(d / "fd"):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_listdir(path)
+
+            scan = m.Scan()
+            with mock.patch.object(m, "ROOT", True), mock.patch.object(m.os, "listdir", side_effect=refused):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.scoped, [])
+            self.assertEqual(len(scan.problems), 1, scan.problems)
+            self.assertIn("process 4242", scan.problems[0])
+
     def test_a_chrooted_process_is_translated_from_under_its_root(self) -> None:
         # Review of 0adabee5: the host reads a chrooted process's working directory from its
         # namespace's root (<jail>/scratch/...), while its mountinfo is from the chroot (/scratch) and
@@ -1994,6 +2062,61 @@ class InProcess(unittest.TestCase):
         self.assertTrue(started)
         self.assertTrue(candidate.exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def test_a_wait_under_the_recheck_limit_reads_again_before_the_rm(self) -> None:
+        # Sol's check of 481a642b: a read under 60 s old was used after a wait on memory pressure, so a
+        # working directory taken up during a 1 s wait was removed under its process. Any wait now
+        # means a fresh read, whatever the read's age; in stale-tmp too, for a file opened meanwhile.
+        for case in ("folders", "stale-tmp"):
+            with self.subTest(case=case):
+                self.m = load_agent_clean()  # a fresh run: its pace and its waiting so far
+                quiet = mock.patch.object(self.m, "disks")
+                quiet.start()
+                self.addCleanup(quiet.stop)
+                base = self.root / f"wait-{case}"
+                candidate = base / "candidate"
+                (candidate / "sub").mkdir(parents=True)
+                _ = (candidate / "sub" / "f").write_text("x", encoding="utf-8")
+                self.pressure(70.7)
+                real_sleep = time.sleep
+                started: list[subprocess.Popen[bytes]] = []
+                reads: list[bool] = []
+
+                def pause(seconds: float) -> None:
+                    if seconds != self.m.PRESSURE_SLEEP or started:
+                        return
+                    real_sleep(1.0)  # well under the guard age
+                    started.append(subprocess.Popen(["sleep", "60"], cwd=candidate / "sub"))
+                    for _ in range(100):
+                        if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate / "sub"):
+                            break
+                        real_sleep(0.05)
+                    self.pressure(1.0)
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    reads.append(quiet)
+                    if not reads[:-1]:  # the step's first read: the test's own, empty
+                        return self.guard
+                    return self.host_scan()
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m.time, "sleep", pause), \
+                        mock.patch.object(self.m, "PRESSURE_EVERY", 1), \
+                        mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base),
+                                                     "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if case == "folders":
+                        step = self.m.Step("session-tmp", True)
+                        self.m.clean_folders(step, [(str(base), str(candidate))])
+                    else:
+                        step = self.m.Step("stale-tmp", True)
+                        self.m.step_stale_tmp(step)
+                for p in started:
+                    p.kill()
+                    _ = p.wait()
+                self.assertTrue(started)
+                self.assertGreater(len(reads), 1, "no read after the wait")
+                self.assertTrue((candidate / "sub" / "f").exists())
+                self.assertEqual((step.removed, step.kept["held"]), (0, 1))
 
     def worktrees(self, *names: str) -> tuple[Path, Path]:
         main = self.pushed_clone(self.root / "src" / "repo")

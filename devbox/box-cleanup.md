@@ -136,8 +136,8 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). Every step reads again right before an `rm`, after any wait on
-memory pressure, whenever its read is older than its guard age: 60 s, or the first read's time and
+longer than 10 minutes (stale). Every step reads again right before an `rm` whenever it waited on
+memory pressure since its last read, however briefly, or that read is older than its guard age: 60 s, or the first read's time and
 half again plus 10 s when that is longer; the step says the age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
