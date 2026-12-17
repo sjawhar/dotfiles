@@ -1298,7 +1298,7 @@ class HostScan(unittest.TestCase):
 
         scan = m.Scan()
         with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "ROOT", True), \
-                mock.patch.object(m, "mountinfo", side_effect=lambda path: {} if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)):
+                mock.patch.object(m, "mountinfo", side_effect=lambda path: [] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)):
             m.scan_host(scan)
         self.assertEqual([p for p, _ in scan.scoped if str(kid.pid) in p], [])
         self.assertEqual(len([p for p in scan.problems if f"process {kid.pid} " in p]), 1, scan.problems)
@@ -1575,6 +1575,27 @@ class HostScan(unittest.TestCase):
                              ("held", "a process holds /mnt/scratch/sami/dead/mnt"))
             self.assertIsNone(step.guarded("/mnt/scratch/sami/other", scan))
 
+    def test_a_bind_under_a_mount_stacked_on_its_point_is_still_held(self) -> None:
+        # Sol's check of ab0fe8b4: with the host's .../dead bound at /workspace/stack and a tmpfs stacked
+        # on the same point, the mounts kept by point lost the bind, and the tmpfs's parent was looked
+        # for by dirname (/workspace) instead of by its parent's mount ID: .../dead went unheld.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            mounts = ("10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n"
+                      "12 11 259:3 /sami/dead /workspace/stack rw - ext4 /dev/nvme0n3 rw\n"
+                      "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n")
+            self.fake_view_process(proc, mounts, mounts, "/")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual((scan.problems, scan.scoped), ([], []))
+            step = m.Step("session-tmp", True)
+            self.assertEqual(step.guarded("/mnt/scratch/sami/dead", scan), ("held", "a process holds /mnt/scratch/sami/dead"))
+            self.assertIsNone(step.guarded("/mnt/scratch/sami/other", scan))
+
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
         # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and
@@ -1720,9 +1741,9 @@ class HostScan(unittest.TestCase):
             if not m.REAL_PROC:
                 self.skipTest("needs the real /proc")
             # The host mount that holds the tree, and boxed as that device's directory: the box's bind of it.
-            host = m.mountinfo("/proc/self/mountinfo")
+            host = {mount.point: mount for mount in m.mountinfo("/proc/self/mountinfo")}
             point = max((pt for pt in host if str(boxed) == pt or str(boxed).startswith(pt.rstrip("/") + "/")), key=len)
-            dev, root, _ = host[point]
+            dev, root = host[point].dev, host[point].root
             within = root.rstrip("/") + str(boxed)[len(point.rstrip("/")):]
             kid = subprocess.Popen(["sleep", "120"])
             self.addCleanup(kid.wait)
@@ -1737,7 +1758,7 @@ class HostScan(unittest.TestCase):
                 return real_readlink(path, *args, **kwargs)
 
             def mounts(path: str) -> Any:
-                return {"/workspace": (dev, within, [])} if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)
+                return [m.Mount("11", "10", "/workspace", dev, within, [])] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)
 
             scan = m.Scan()
             with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "mountinfo", side_effect=mounts), \

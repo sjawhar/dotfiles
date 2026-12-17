@@ -28,8 +28,10 @@ mounts it); a view is a mount namespace and a root, and each thread is read thro
 kernel names a working directory, root, fd or map from the namespace's root, and a chrooted view's
 mountinfo is from under its root, so such a path is first taken from under the view's root; one
 outside it has no known host path and makes the scan incomplete. Each mount of such a view is held
-as in use, and an overlay's lower, upper, work and data directories as trees in use, as its options
-name them and at their host paths. Of a process the kernel does not let this user inspect
+as in use, one another is stacked on too, and so is the directory it is mounted on (through its
+parent mount, by mount ID); an overlay's lower, upper, work and data directories are held as trees
+in use, as its options name them and at their host paths. An unreadable process in a chrooted view
+blocks everything, since its mountinfo leaves out what is outside its root. Of a process the kernel does not let this user inspect
 (another user's outside a container, or one of this user's that holds capabilities or is not
 dumpable) only the paths in its arguments are read, and the run names this user's such processes.
 Run as root, it reads every process whole, containers' too. A process every thread of which has
@@ -145,6 +147,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
+from typing import NamedTuple
 
 ROOT = os.geteuid() == 0
 USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
@@ -616,18 +619,25 @@ def unescape(field: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
 
 
-# A mount: its device, the directory of that device's filesystem mounted there, and, for an overlay,
-# the directories it is made of (lowerdir, upperdir, workdir; None when its options do not say).
-Mount = tuple[str, str, list[str] | None]
+class Mount(NamedTuple):
+    """A line of a mountinfo file: its mount ID and its parent's, its mount point, its device, the
+    directory of that device's filesystem mounted there, and, for an overlay, the directories it is
+    made of (lowerdir, upperdir, workdir, data layers; None when its options do not say)."""
+    id: str
+    parent: str
+    point: str
+    dev: str
+    root: str
+    backing: list[str] | None
 
 
 OVERLAY_DIRS = ("lowerdir", "lowerdir+", "datadir+", "upperdir", "workdir")
 
 
-def mountinfo(path: str) -> dict[str, Mount]:
-    """The mounts in the mountinfo file at PATH, by mount point (the last mount at a point is the one
-    on top). OSError when it cannot be read."""
-    found: dict[str, Mount] = {}
+def mountinfo(path: str) -> list[Mount]:
+    """The mounts in the mountinfo file at PATH, in its order: every one, so a mount another hides
+    (stacked on the same point) is still there. OSError when it cannot be read."""
+    found: list[Mount] = []
     with open(path, encoding="utf-8", errors="surrogateescape") as f:
         for line in f:
             fields = line.split()
@@ -643,7 +653,7 @@ def mountinfo(path: str) -> dict[str, Mount]:
                     dirs = [unescape(d) for option in options.split(",") for name, _, value in [option.partition("=")]
                             if name in OVERLAY_DIRS for d in (value.split(":") if name == "lowerdir" else [value]) if d]
                     backing = dirs or None
-            found[unescape(fields[4])] = (fields[2], unescape(fields[3]), backing)
+            found.append(Mount(fields[0], fields[1], unescape(fields[4]), fields[2], unescape(fields[3]), backing))
     return found
 
 
@@ -662,11 +672,13 @@ class MountSpaces:
         self.host: dict[str, list[tuple[str, str]]] = {}  # device: (directory of its filesystem, host mount point)
         own = os.path.join(PROC, "self", "mountinfo")
         if REAL_PROC or os.path.exists(own):  # a test's scratch /proc may have none
-            for point, (dev, root, _) in mountinfo(own).items():
-                self.host.setdefault(dev, []).append((root, point))
-        self.tables: dict[tuple[str, int, int], dict[str, Mount]] = {}
+            for mount in mountinfo(own):
+                self.host.setdefault(mount.dev, []).append((mount.root, mount.point))
+        self.tables: dict[tuple[str, int, int], list[Mount]] = {}
+        self.tops: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mount on top at each point
+        self.ids: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mounts by mount ID
         self.roots: dict[tuple[str, int, int], str] = {}  # a view's root, from its namespace's root
-        self.cache: dict[tuple[tuple[str, int, int], str, bool], list[str]] = {}
+        self.cache: dict[tuple[tuple[str, int, int], str], list[str]] = {}
 
     def key(self, src: str) -> tuple[str, int, int]:
         """The view the process at SRC has of the mounts: its mount namespace and its root (a chrooted
@@ -676,12 +688,21 @@ class MountSpaces:
         root = os.stat(os.path.join(src, "root"))
         return ns, root.st_dev, root.st_ino
 
-    def table(self, key: tuple[str, int, int], pid_dir: str) -> dict[str, Mount]:
+    def table(self, key: tuple[str, int, int], pid_dir: str) -> list[Mount]:
         """KEY's mounts, read through the process at PID_DIR the first time, with KEY's root. OSError
         when they cannot be."""
         if key not in self.tables:
             self.roots[key] = os.readlink(os.path.join(pid_dir, "root"))
-            self.tables[key] = mountinfo(os.path.join(pid_dir, "mountinfo"))
+            mounts = mountinfo(os.path.join(pid_dir, "mountinfo"))
+            self.tables[key] = mounts
+            self.ids[key] = {m.id: m for m in mounts}
+            # Of mounts stacked on one point, the one on top is the one no other there sits on.
+            under = {m.parent for m in mounts}
+            tops: dict[str, Mount] = {}
+            for m in mounts:
+                if m.point not in tops or m.id not in under:
+                    tops[m.point] = m
+            self.tops[key] = tops
         return self.tables[key]
 
     def chrooted(self, key: tuple[str, int, int]) -> bool:
@@ -699,32 +720,34 @@ class MountSpaces:
             return "/"
         return path[len(root):] if path.startswith(root + "/") else None
 
-    def to_host(self, key: tuple[str, int, int], path: str, beneath: bool = False) -> list[str]:
-        """The host paths of PATH, as KEY's mountinfo names it: through the mount at or above it, or,
-        BENEATH, through the one below the mount at PATH, which holds the directory it is mounted on
-        (a box's tmpfs at /workspace/dead/mnt covers the host's .../dead/mnt)."""
-        cached = (key, path, beneath)
-        if cached in self.cache:
-            return self.cache[cached]
+    def through(self, mount: Mount, path: str) -> list[str]:
+        """The host paths of PATH, at or under MOUNT's point: MOUNT's device and directory, wherever
+        this process's mountinfo shows them."""
         found: list[str] = []
-        table = self.tables[key]
-        point = os.path.normpath(path)
-        if beneath:
-            if point == "/":
-                self.cache[cached] = found
-                return found
-            point = os.path.dirname(point)
-        while point not in table and point != "/":
-            point = os.path.dirname(point)
-        if point in table:
-            dev, root, _ = table[point]
-            within = (root.rstrip("/") + (path if point == "/" else path[len(point):])) or "/"
-            for host_root, host_point in self.host.get(dev, []):
-                if host_root == "/" or within == host_root or within.startswith(host_root + "/"):
-                    tail = within if host_root == "/" else within[len(host_root):]
-                    found.append((host_point.rstrip("/") + tail) or "/")
-        self.cache[cached] = found
+        within = (mount.root.rstrip("/") + (path if mount.point == "/" else path[len(mount.point):])) or "/"
+        for host_root, host_point in self.host.get(mount.dev, []):
+            if host_root == "/" or within == host_root or within.startswith(host_root + "/"):
+                tail = within if host_root == "/" else within[len(host_root):]
+                found.append((host_point.rstrip("/") + tail) or "/")
         return found
+
+    def to_host(self, key: tuple[str, int, int], path: str) -> list[str]:
+        """The host paths of PATH, as KEY's mountinfo names it: through the mount on top at or above it."""
+        cached = (key, path)
+        if cached not in self.cache:
+            tops = self.tops[key]
+            point = os.path.normpath(path)
+            while point not in tops and point != "/":
+                point = os.path.dirname(point)
+            self.cache[cached] = self.through(tops[point], path) if point in tops else []
+        return self.cache[cached]
+
+    def covered(self, key: tuple[str, int, int], mount: Mount) -> list[str]:
+        """The host paths of the directory MOUNT is mounted on: its point through its parent mount, by
+        mount ID (a box's tmpfs at /workspace/dead/mnt covers the host's .../dead/mnt; one stacked on
+        a bind covers the bind's directory). None shown when the parent is not in KEY's mountinfo."""
+        parent = self.ids[key].get(mount.parent)
+        return self.through(parent, mount.point) if parent is not None and parent.id != mount.id else []
 
     def reach(self, key: tuple[str, int, int]) -> list[str] | None:
         """The host paths KEY's mounts show, all a process there can reach of the host: each mount's
@@ -732,17 +755,17 @@ class MountSpaces:
         part of it (a host mount of a subdirectory), and the directories an overlay is made of. None
         when that is not known: no mount data, or an overlay whose options do not name its
         directories; the caller must then keep everything."""
-        table = self.tables[key]
-        if not table:
+        mounts = self.tables[key]
+        if not mounts:
             return None
-        found = {h for point in table for h in self.to_host(key, point)}
-        for dev, root, backing in table.values():
-            for host_root, host_point in self.host.get(dev, []):
-                if root == "/" or host_root.startswith(root.rstrip("/") + "/"):
+        found = {h for m in mounts for h in self.through(m, m.point)}
+        for m in mounts:
+            for host_root, host_point in self.host.get(m.dev, []):
+                if m.root == "/" or host_root.startswith(m.root.rstrip("/") + "/"):
                     found.add(host_point)
-            if backing is None:
+            if m.backing is None:
                 return None
-            for under in backing:
+            for under in m.backing:
                 found.add(under)
                 found.update(self.to_host(key, under))
         return sorted(found) or None
@@ -863,14 +886,15 @@ def scan_host(scan: Scan) -> None:
         fresh = view not in spaces.tables
         table = spaces.table(view, through)
         if fresh:  # a bind mount into a container is in use while the container runs
-            for point, (_, _, backing) in table.items():
-                # Both the mount's own directory and the one it is mounted on, which it covers.
-                for used in (*spaces.to_host(view, point), *spaces.to_host(view, point, beneath=True)):
+            for mount in table:
+                # Every mount, one another hides too: its own directory, and the one it is mounted
+                # on, which it covers.
+                for used in (*spaces.through(mount, mount.point), *spaces.covered(view, mount)):
                     if used != "/":
                         scan.add(used)
                 # An overlay's directories hold its files: a tree in use, as its options name it and
                 # at each host path the view's mounts give it.
-                for named in backing or []:
+                for named in mount.backing or []:
                     for under in (named, *spaces.to_host(view, named)):
                         scan.add(under, "tree")
                         scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
