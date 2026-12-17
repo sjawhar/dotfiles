@@ -3048,7 +3048,7 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"made {root} again", out.getvalue())
         self.assertTrue(through_link.exists())
         self.assertFalse((self.root / "elsewhere" / "c").exists())
-        self.assertIn(f"FAILED to rename {through_link} back to {self.root / 'link' / 'c'}", out.getvalue())
+        self.assertIn(f"{through_link} is staged for {self.root / 'link' / 'c'}, which is under no root", out.getvalue())
 
     def test_leftovers_are_found_at_every_mount_point(self) -> None:
         # Without AGENT_CLEAN_STAGING, the staging directories are those at the points of the mount
@@ -3178,6 +3178,66 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         return step, out.getvalue()
 
+    def test_a_worktree_another_step_left_staged_blocks_the_prune(self) -> None:
+        # Sol's check of 2c11219f: a linked worktree b under session-tmp whose removal failed stayed
+        # staged as "no worktree", so the worktrees step's prune forgot it. What a staged copy is
+        # comes from the copy now, whatever step staged it.
+        main, trees = self.worktrees("a")
+        session = self.root / "session"
+        session.mkdir()
+        b = session / "b"
+        _ = self.git("worktree", "add", "-q", "--detach", str(b), cwd=main)
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(b) else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out):
+            _ = self.folders(b)
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        self.assertIn(f"not run while {b} is staged", out.getvalue())
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    def test_a_worktree_swapped_in_before_its_move_is_judged_by_its_staged_copy(self) -> None:
+        # Sol's check of 2c11219f: the repository was recorded from the candidate before its move.
+        # a-swap, a worktree of A, was replaced by a worktree of B before the move; its rm failed,
+        # another worktree of B went, and B's prune forgot the one staged as a-swap.
+        main_a = self.pushed_clone(self.root / "src" / "A")
+        main_b = self.pushed_clone(self.root / "src" / "B")
+        trees, aside = self.root / "trees", self.root / "aside"
+        aside.mkdir()
+        _ = self.git("worktree", "add", "-q", "--detach", str(trees / "a-swap"), cwd=main_a)
+        _ = self.git("worktree", "add", "-q", "--detach", str(trees / "b2"), cwd=main_b)
+        _ = self.git("worktree", "add", "-q", "--detach", str(aside / "b-in"), cwd=main_b)
+        real_outside, real_remove = self.m.outside, self.m.remove
+        swapped: list[bool] = []
+
+        def outside(path: str, under: str) -> Any:
+            why = real_outside(path, under)
+            if path == str(trees / "a-swap") and not swapped:  # checked: now B's worktree is in its place
+                os.rename(trees / "a-swap", aside / "a-orig")
+                os.rename(aside / "b-in", trees / "a-swap")
+                swapped.append(True)
+            return why
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(trees / "a-swap") else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "outside", side_effect=outside), mock.patch.object(self.m, "remove", side_effect=remove), \
+                contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertTrue(swapped)
+        self.assertFalse((trees / "b2").exists())
+        self.assertIn(f"`git worktree prune` in {main_b / '.git'} not run while {trees / 'a-swap'} is staged", out.getvalue())
+        self.assertIn("b-in", sorted(e.name for e in (main_b / ".git" / "worktrees").iterdir()))
+
     def test_a_staged_worktree_without_its_git_file_blocks_the_prune(self) -> None:
         # Review of 76c5d6b5: the prune guard read the staged worktree's .git again, so once b's failed
         # rm had removed it, b counted as of no repository and the prune forgot b. Each staged
@@ -3250,20 +3310,18 @@ class InProcess(unittest.TestCase):
         # Review of 6c57232c: a staged name records the path through its filesystem's root mount
         # (/mnt/nvme/home/u/... where /home is a bind of /mnt/nvme/home), which never matched a ~
         # setting as text, and the inode check needed the parent, gone with .worktrees: the leftover
-        # stayed staged and every run failed. Now the settings are matched against the path as each
-        # bind shows it too, and the inode check runs from the nearest ancestor that exists.
-        nvme, home = self.root / "nvme", self.root / "home"  # home: a bind of nvme's /home, not on disk here
+        # stayed staged and every run failed. Now a directory the roots' expansion reaches is placed
+        # on the leftover's way by its device and inode, as /home is at /mnt/nvme/home on the box.
+        nvme, home = self.root / "nvme", self.root / "home"
         (nvme / "home" / "u" / "src" / "repo").mkdir(parents=True)
+        home.symlink_to(nvme / "home")  # the same directory, as the bind is on the box
         bind_case = nvme / "home" / "u" / "src" / "repo" / ".worktrees" / "a"
         q_bind = self.quarantined(bind_case)
         q_bind.mkdir()
-        mounts = [self.m.Mount("1", "0", "/", "0:1", "/", None), self.m.Mount("10", "1", str(nvme), "9:9", "/", None),
-                  self.m.Mount("11", "1", str(home), "9:9", "/home", None)]
         roots = {"AGENT_CLEAN_BUCK_ROOTS": str(home / "u" / "src"),
                  "AGENT_CLEAN_WORKTREE_ROOTS": f"{home / 'u' / 'src' / '*' / '.worktrees'} {home / 'u' / '.worktrees'}"}
         out = io.StringIO()
-        with mock.patch.dict(os.environ, roots), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
-                contextlib.redirect_stdout(out):
+        with mock.patch.dict(os.environ, roots), contextlib.redirect_stdout(out):
             self.assertTrue(self.m.restore_leftovers(), out.getvalue())
         self.assertTrue(bind_case.is_dir())
         self.assertFalse(q_bind.exists())
@@ -3279,6 +3337,59 @@ class InProcess(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             self.assertTrue(self.m.restore_leftovers(), out.getvalue())
         self.assertTrue(inode_case.is_dir())
+
+    def recover(self, roots: dict[str, str], *patches: Any) -> str:
+        """restore_leftovers() under the root settings ROOTS and PATCHES; what it said."""
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, roots), contextlib.redirect_stdout(out), *patches):
+                _ = stack.enter_context(patch)
+            _ = self.m.restore_leftovers()
+        return out.getvalue()
+
+    # Sol's check of 2c11219f: recovery's text matching of the roots went wrong three ways. One rule
+    # replaces it: a directory the roots' expansion reaches now must be on the leftover's way by device
+    # and inode, and the rest must match the rest of the root as glob matches it.
+
+    def test_recovery_takes_no_path_a_mount_hides(self) -> None:
+        # A bind of disk/outside at allowed, then another filesystem stacked over allowed: the hidden
+        # bind's alias does not count (allowed, here a plain directory, is the stacked one's root).
+        T = self.root
+        (T / "disk" / "outside").mkdir(parents=True)
+        (T / "allowed").mkdir()
+        hidden = T / "disk" / "outside" / "candidate"
+        q = self.quarantined(hidden)
+        q.mkdir()
+        mounts = [self.m.Mount("1", "0", "/", "0:1", "/", None), self.m.Mount("10", "1", str(T / "disk"), "9:9", "/", None),
+                  self.m.Mount("11", "1", str(T / "allowed"), "9:9", "/outside", None),
+                  self.m.Mount("12", "11", str(T / "allowed"), "8:8", "/", None)]
+        said = self.recover({"AGENT_CLEAN_SESSION_ROOTS": str(T / "allowed")}, mock.patch.object(self.m, "mountinfo", return_value=mounts))
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(hidden.exists())
+        self.assertIn(f"{q} is staged for {hidden}, which is under no root", said)
+
+    def test_recovery_wildcards_take_no_leading_dot(self) -> None:
+        # Only projects/*/.worktrees: glob's * takes no leading dot, so projects/.private is no root.
+        (self.root / "projects" / ".private").mkdir(parents=True)
+        dotted = self.root / "projects" / ".private" / ".worktrees" / "victim"
+        q = self.quarantined(dotted)
+        q.mkdir()
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(self.root / "projects" / "*" / ".worktrees")})
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(dotted.exists())
+        self.assertIn(f"{q} is staged for {dotted}, which is under no root", said)
+
+    def test_recovery_places_a_leftover_under_a_root_reached_through_a_symlink(self) -> None:
+        # link/src/*/.worktrees with link -> real: the leftover is named canonically, under real, and
+        # its repo and .worktrees are gone; real/src, reached through link, places it.
+        (self.root / "real" / "src").mkdir(parents=True)
+        (self.root / "link").symlink_to(self.root / "real")
+        canonical = self.root / "real" / "src" / "repo" / ".worktrees" / "a"
+        q = self.quarantined(canonical)
+        q.mkdir()
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(self.root / "link" / "src" / "*" / ".worktrees")})
+        self.assertTrue(canonical.is_dir(), said)
+        self.assertFalse(q.exists())
 
     def test_a_leftover_for_a_path_under_no_root_is_left(self) -> None:
         # Review of 76c5d6b5: recovery moved back whatever path a staged name decoded to. Only a path
