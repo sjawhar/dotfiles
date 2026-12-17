@@ -62,6 +62,6 @@ Run `count-types.py export` over `records/` and the readers' rows, writing `find
 3. Each finding's source: its record id and the `FILE:LINE` the record names.
 4. One line per workstream (the records that share an issue in `records/records.jsonl`, or a repository when they have none): what it tried to do, where its hours went (`tq time`, per session), and the shortest path that would have worked. Without these lines a failure list reads as generic.
 5. Read `references/experiments.md` when a gate in `gates.json` was `random` during the window (`git log -p` over it).
-6. Post the report with `dispatch artifact` (`skill://dispatch`) on the run's issue: the Dispatch issue that asked for this run, or one you file for it when none did. Attach the evidence files it cites, and keep a copy at `~/.dotfiles/.claude/session-analysis/YYYY-MM-DD.md`.
+6. Post the report with `dispatch artifact` (`skill://using-dispatch`) on the run's issue: the Dispatch issue that asked for this run, or one you file for it when none did. Attach the evidence files it cites, and keep a copy at `~/.dotfiles/.claude/session-analysis/YYYY-MM-DD.md`.
 7. Read `references/presenting.md` before you write the message that carries the report, and before any later message that asks him to decide.
 8. Groom memory last (read `references/memory-grooming.md` then), and `retain` three to five durable facts from the window.
