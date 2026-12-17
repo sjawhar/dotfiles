@@ -102,6 +102,10 @@ agent_context() {
 #     nothing there to mark; those are refused for an agent instead. An agent has no business
 #     installing a key binding or a hook in a person's server, and its own work goes in its own
 #     pane. The person's own bindings (.tmux.conf) are the server's, not this shim's callers.
+#     One if-shell passes (if_shell_allowed): a condition that compares plain format variables, and
+#     branches of send-keys and display-message. It starts no shell and makes no pane of its own;
+#     a send-keys into a pane in copy mode runs that mode's key binding, as the same send-keys at
+#     the top level, which this shim passes, already does.
 # Every command of a `\;`-separated list is treated, not only the first.
 # shell_command_file COMMAND: the agent's command, byte for byte, in a private file whose path
 # tmux can carry without quoting or expanding anything. Sets _shell_file.
@@ -170,11 +174,104 @@ refuse_nested_tmux_command() { # WORD
         echo "  person whose server it is (dispatch://INFRA-1538). A key binding or a hook an agent"
         echo "  installs outlives the agent as well."
         echo "  Instead: run the work in a pane of your own now — \`tmux new-window -d <command>\`, which"
-        echo "  this shim marks — and read it back with capture-pane."
+        echo "  this shim marks — and read it back with capture-pane. An if-shell passes only with -F, a"
+        echo "  condition that compares plain format variables (#{==:#{pane_id},%1}), and branches of"
+        echo "  send-keys and display-message."
         echo "  If this is your own command, run it with AGENT_SHIM_PERSON=1; that does not turn off a"
         echo "  session marker, and a marked session has no route to these commands."
     } >&2
     exit 1
+}
+
+# if_shell_allowed ARG...: whether an agent's if-shell, given the arguments after its command word
+# as tmux reads them, is the one form that passes: claude-envoy's guarded write to its own pane.
+# tmux 3.8 reads `if-shell [-bF] [-t pane] condition command [command]` (cmd-if-shell.c, flags as
+# arguments.c's args_parse reads them). -F makes the condition a format, not a shell command. A
+# format starts a shell through `#(`, and through a modifier that expands a value or an argument
+# a second time (E, T, and s, whose arguments format.c expands twice), which can build a `#(` out
+# of text holding none; so the condition passes only when every `#` in it opens `&&:`, `||:`,
+# `==:`, `!=:` or `!:`, whose operands tmux expands once, or a plain variable (`#{pane_id}`), and
+# it holds no `;`, which chains modifiers. tmux 3.8 expands nothing in a pane target: a `#` there
+# is refused only to keep the form narrow. Each branch must be a list of send-keys and
+# display-message commands (if_shell_branch_allowed). LC_ALL=C makes every range a byte range.
+if_shell_allowed() {
+    local LC_ALL=C
+    local -a args=("$@")
+    local n=$# k=0 word flags format=0 value
+    local condition='^([^#;]|#[{](&&:|[|][|]:|==:|!=:|!:|[a-z_]+[}]))*$'
+    while ((k < n)); do
+        word="${args[k]}"
+        [[ "$word" == -?* ]] || break
+        k=$((k + 1))
+        [[ "$word" == -- ]] && break
+        flags="${word#-}"
+        while [[ -n "$flags" ]]; do
+            case "${flags:0:1}" in
+                b) ;;
+                F) format=1 ;;
+                t)
+                    value="${flags:1}"
+                    if [[ -z "$value" ]]; then
+                        ((k < n)) || return 1
+                        value="${args[k]}"
+                        k=$((k + 1))
+                    fi
+                    [[ "$value" != *'#'* ]] || return 1
+                    break
+                    ;;
+                *) return 1 ;;
+            esac
+            flags="${flags:1}"
+        done
+    done
+    ((format && (n - k == 2 || n - k == 3))) || return 1
+    [[ "${args[k]}" =~ $condition ]] || return 1
+    for word in "${args[@]:k+1}"; do
+        if_shell_branch_allowed "$word" || return 1
+    done
+}
+
+# if_shell_branch_allowed BRANCH: whether tmux's command parser (cmd-parse.y) reads BRANCH as one
+# or more send-keys and display-message commands and nothing else. It passes only text that parser
+# takes as plain words split at whitespace and `;`: no quote, escape, variable, tilde, block,
+# comment or format (`#`), no `=`, which makes a leading word an assignment to the server's global
+# environment, and no word starting with `%` other than a pane id, since `%if`, `%hidden` and the
+# rest are directives. send-keys may not take -X, a copy-mode command (copy-pipe runs a shell),
+# -K, which sends a key to a client's key table and so runs its bindings, or -M and -c, which
+# serve those; its template is "c:FHKlMN:Rt:X".
+if_shell_branch_allowed() {
+    local LC_ALL=C
+    local plain=$'^[A-Za-z0-9_%@.,:/+; \t-]+$' command word flags commands=0 j
+    local -a words
+    [[ "$1" =~ $plain ]] || return 1
+    while IFS= read -r -d ';' command; do
+        read -r -a words <<< "$command"
+        ((${#words[@]})) || continue
+        commands=$((commands + 1))
+        for word in "${words[@]}"; do
+            [[ "$word" != %* || "$word" =~ ^%[%0-9]*$ ]] || return 1
+        done
+        case "${words[0]}" in
+            display-message | display) continue ;;
+            send-keys | send) ;;
+            *) return 1 ;;
+        esac
+        # The flags before the first key, as tmux reads them; a key may itself start with `-`.
+        for ((j = 1; j < ${#words[@]}; j++)); do
+            word="${words[j]}"
+            [[ "$word" == -?* ]] || break
+            [[ "$word" == -- ]] && break
+            flags="${word#-}"
+            while [[ -n "$flags" ]]; do
+                case "${flags:0:1}" in
+                    F | H | l | R) flags="${flags:1}" ;;
+                    N | t) [[ -n "${flags:1}" ]] || j=$((j + 1)); break ;;
+                    *) return 1 ;;
+                esac
+            done
+        done
+    done <<< "$1;"
+    ((commands))
 }
 
 # A boxed caller's command goes through this shim AND through scripts/agentbox-tmux-guard on
@@ -230,6 +327,8 @@ if agent_context; then
     marked=("${@:1:i}")
     starts_command=1
     awaiting_shell_command=0
+    if_shell=""
+    if_shell_args=()
     j=$i
     while ((j < $#)); do
         arg="${@:j+1:1}"
@@ -247,8 +346,14 @@ if agent_context; then
         fi
         if ((starts_command)) && [[ -n "$word" ]]; then
             case "$word" in
-                if | if-s* | bind | bind-k* | set-h* | confirm | confirm-b* | command-p* | \
-                    menu | display-menu)
+                i | if | if-*)
+                    # Read to the end of the command, then judged whole (if_shell_allowed).
+                    ((ends_command)) && refuse_nested_tmux_command "$word"
+                    if_shell="$word"
+                    if_shell_args=()
+                    marked+=("$arg")
+                    ;;
+                bind | bind-k* | set-h* | confirm | confirm-b* | command-p* | menu | display-menu)
                     refuse_nested_tmux_command "$word"
                     ;;
                 new | new-s* | neww | new-w* | splitw | split-w* | respawnp | respawn-p* | \
@@ -263,6 +368,22 @@ if agent_context; then
                     ;;
                 *) marked+=("$arg") ;;
             esac
+            starts_command=$ends_command
+            continue
+        fi
+        if [[ -n "$if_shell" ]]; then
+            # tmux drops an argument that is only the `;` ending the command, and reads a
+            # trailing `\;` as a literal `;`.
+            if ((!ends_command)) && [[ "$arg" == *\\\; ]]; then
+                if_shell_args+=("${arg%\\;};")
+            elif ((!ends_command)) || [[ -n "$word" ]]; then
+                if_shell_args+=("$word")
+            fi
+            marked+=("$arg")
+            if ((ends_command)); then
+                if_shell_allowed ${if_shell_args[@]+"${if_shell_args[@]}"} || refuse_nested_tmux_command "$if_shell"
+                if_shell=""
+            fi
             starts_command=$ends_command
             continue
         fi
@@ -297,6 +418,9 @@ if agent_context; then
         ((ends_command)) && awaiting_shell_command=0
         starts_command=$ends_command
     done
+    if [[ -n "$if_shell" ]]; then
+        if_shell_allowed ${if_shell_args[@]+"${if_shell_args[@]}"} || refuse_nested_tmux_command "$if_shell"
+    fi
     set -- ${marked[@]+"${marked[@]}"}
 fi
 
