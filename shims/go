@@ -1,7 +1,7 @@
 #!/bin/bash
-# go, except that `go clean` never clears a cache every session on the box shares. When a clean
-# could (below), the shim gives it a new empty cache in place of the shared one, says so in one
-# line on stderr, runs it, removes that cache and exits with go's status. Every other call runs the
+# go, except that `go clean` never clears a cache every session on the box shares. A clean whose
+# build or module cache is shared runs against a new empty cache in place of each; the shim says so
+# in one line on stderr, removes those caches and exits with go's status. Every other call runs the
 # real go with the same arguments, and with DOTFILES_GO_SHIM set (below).
 #
 # The box's sessions share one Go build cache (GOCACHE=<scratch>/gocache, from .bashrc,
@@ -23,7 +23,7 @@
 #
 # In the box's own shells (DOTFILES_DIR set, mise's config under HOME) an ordinary call starts no
 # process before the real go: the lookups and the subcommand test are bash builtins. Only a
-# `go clean` runs `go env` first, and only one that names a shared cache runs mktemp.
+# `go clean` runs `go env` first, and mktemp when a cache is shared.
 set -euo pipefail
 
 # This file, a link resolved: a test pane runs a shim through a link in its own bin dir
@@ -217,37 +217,39 @@ remove_private_dirs() {
 }
 trap remove_private_dirs EXIT
 
-# go names the effective GOCACHE, GOMODCACHE and GOFLAGS itself: it merges the environment, GOENV's
-# file or the user's env file, and $GOROOT/go.env, which a toolchain may ship with GOFLAGS or a
-# cache in it. It is asked with the call's own environment and -C dir, marked as the go below will
-# be. GOFLAGS comes last, since its value can span lines. When go cannot say, both caches count as
-# shared.
+# go names the GOCACHE, GOMODCACHE and GOFLAGS it reads: it merges the environment, GOENV's file or
+# the user's env file, and $GOROOT/go.env, which a toolchain may ship with GOFLAGS or a cache in it.
+# It is asked once, with the call's environment and its leading -C dir, with GOTOOLCHAIN=local, so
+# the question never downloads a toolchain, and for at most 10 s. GOFLAGS comes last, since its
+# value can span lines.
 #
-# Each flag that clears a cache names it: -cache, -fuzzcache and -testcache act on GOCACHE,
-# -modcache on GOMODCACHE. The shim does not read flags as go does: a flag's value can be "-cache",
-# and GOFLAGS has quoting and newlines, and an earlier version that read them was got past each way.
-# It looks for the words instead, in any letter case: when the arguments after `clean` or GOFLAGS
-# hold "cache" anywhere, a shared GOCACHE gets a new empty directory, and when they hold "modcache",
-# a shared GOMODCACHE does too.
-# Do not make this a flag parser. The check is sound as it stands: go takes a flag's name only as
-# written, with no abbreviation and no response file, and the arguments and GOFLAGS are the only
-# places a flag of go clean comes from, so every flag that clears a cache holds "cache" in one of
-# them. A word that only contains it (a package path) costs one empty directory. A clean whose words
-# hold neither clears no cache, and it keeps the caches it has: an empty module cache would make go
-# fetch every module a package clean loads.
-if go_said="$(DOTFILES_GO_SHIM="$BASHPID $real" exec "$real" "${@:1:sub-1}" env GOCACHE GOMODCACHE GOFLAGS </dev/null 2>/dev/null)"; then
+# The clean then runs with all three set in its environment, which every go.env yields to: also the
+# go.env of a toolchain the clean switches to (`go clean -C dir` reads dir's go.mod only once it
+# runs), and a file that changed after the question.
+#   GOCACHE and GOMODCACHE: the value go named when it is private, else a new empty directory.
+#   GOFLAGS: the value go named, or " " when it named none, since go reads an empty one from its
+#   files again and " " holds no flag.
+# So the shim reads no flag. Whatever flags reach go, from its arguments or from any file, a wipe can
+# only empty a private cache or a new empty one. When go gives no answer in time, both caches get
+# new empty directories. A clean on the box therefore always has an empty module cache, so a
+# package clean that loads modules fetches them first.
+if go_said="$(GOTOOLCHAIN=local command -p timeout -k 2 10 "$real" "${@:1:sub-1}" env GOCACHE GOMODCACHE GOFLAGS </dev/null 2>/dev/null)"; then
     mapfile -t go_values <<< "$go_said"
-    words="${*:sub+1} ${go_values[*]:2}"
-    words="${words,,}"
-    if [[ "$words" == *cache* ]] && ! private_cache "${go_values[0]-}"; then
-        redirect GOCACHE "GOCACHE=${go_values[0]-}"
-    fi
-    if [[ "$words" == *modcache* ]] && ! private_cache "${go_values[1]-}"; then
-        redirect GOMODCACHE "GOMODCACHE=${go_values[1]-}"
-    fi
+    printf -v go_flags '%s\n' "${go_values[@]:2}"
+    go_flags="${go_flags%$'\n'}"
+    for name in GOCACHE GOMODCACHE; do
+        value="${go_values[0]-}"
+        [[ "$name" == GOCACHE ]] || value="${go_values[1]-}"
+        if private_cache "$value"; then
+            export "$name=$value"
+        else
+            redirect "$name" "$name=$value"
+        fi
+    done
+    export GOFLAGS="${go_flags:- }"
 else
-    redirect GOCACHE "GOCACHE (go env failed)"
-    redirect GOMODCACHE "GOMODCACHE (go env failed)"
+    redirect GOCACHE "GOCACHE (no answer from go env)"
+    redirect GOMODCACHE "GOMODCACHE (no answer from go env)"
 fi
 ((${#redirected[@]})) || exec "$real" "$@"
 

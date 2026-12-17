@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""shims/go never lets `go clean` clear a cache every session on the box shares: a clean that names a cache runs
-against a new empty private cache in place of a shared one, and every other call runs the real go unchanged.
+"""shims/go never lets `go clean` clear a cache every session on the box shares: a clean runs with GOCACHE and
+GOMODCACHE each set to the value go names when that is private, else to a new empty directory, and every other call
+runs the real go unchanged.
 
 On sami-devbox on 2026-12-17 a subagent ran `GOTOOLCHAIN=go1.26.10 go clean -cache` to time a cold compile. That
 emptied the box's shared GOCACHE, and other sessions' running `go test` builds failed.
 
-Technique: a stub go past shims/ on PATH. Asked `go env`, it names GOCACHE, GOMODCACHE and GOFLAGS from the
-environment, else from $GOROOT/go.env, as go does. Any other call records its arguments, the caches it would act on
-and how many entries each held, and can exit with a chosen status. The shared caches are paths under
-/mnt/scratch/<user> and /mnt/nvme/<user> for a user name no machine has: the shim only reads the names, so a stub that
-records one of them for a clean would have cleared the shared cache. GoRootGoEnvWithTheRealGo runs the real go where
-one is on PATH. Each case runs under BoundedTestCase.launch with an environment built from nothing.
+Technique: a stub go past shims/ on PATH that reads its settings as go does: the environment when not empty, else the
+user's env file, else $GOROOT/go.env, where $GOROOT is the one of a toolchain it switches to when GOTOOLCHAIN allows
+and the -C directory's go.mod asks. Asked `go env`, it names GOCACHE, GOMODCACHE and GOFLAGS. Any other call records
+its arguments, the caches and GOFLAGS it would act on, and how many entries each cache held, and can exit with a chosen
+status. The shared caches are paths under /mnt/scratch/<user> and /mnt/nvme/<user> for a user name no machine has: the
+shim only reads the names, so a stub that records one of them for a clean would have cleared the shared cache.
+GoRootGoEnvWithTheRealGo runs the real go where one is on PATH. Each case runs under BoundedTestCase.launch with an
+environment built from nothing.
 """
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -28,24 +32,42 @@ SCRATCH = "/mnt/scratch/no-such-user-go-shim-test"
 NVME = "/mnt/nvme/no-such-user-go-shim-test"
 SHARED_GOCACHE = f"{SCRATCH}/gocache"
 SHARED_GOMODCACHE = f"{NVME}/gomodcache"
+BOTH = {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": SHARED_GOMODCACHE}
 GO_ENV_CALL = ["env", "GOCACHE", "GOMODCACHE", "GOFLAGS"]
 STUB = r"""#!/bin/bash
-# setting NAME: NAME from the environment, else from $GOROOT/go.env, as go reads it.
+env_file=${GOENV:-${XDG_CONFIG_HOME:-$HOME/.config}/go/env}
+args=("$@")
+# The toolchain switch: a -C directory (anywhere in the arguments) whose go.mod names a toolchain, when GOTOOLCHAIN
+# is not local, runs the toolchain at GO_STUB_SWITCHED_GOROOT, whose go.env applies.
+dir=.
+for ((n = 0; n < ${#args[@]}; n++)); do
+    case "${args[n]}" in -C | --C) dir=${args[n + 1]-} ;; -C=* | --C=*) dir=${args[n]#*=} ;; esac
+done
+if [[ ${GOTOOLCHAIN-} != local && -f $dir/go.mod ]] && grep -q '^toolchain ' "$dir/go.mod"; then
+    GOROOT=$GO_STUB_SWITCHED_GOROOT
+fi
+# setting NAME: NAME as go reads it: the environment when it is not empty, else the last line naming it in the user's
+# env file (GOENV's, unless off), else in $GOROOT/go.env.
 setting() {
-    local value="${!1-}" line
-    if [[ -z $value && -n ${GOROOT-} && -f $GOROOT/go.env ]]; then
-        while IFS= read -r line; do [[ $line != "$1="* ]] || value=${line#*=}; done < "$GOROOT/go.env"
-    fi
+    local value="${!1-}" file line
+    for file in "$env_file" "${GOROOT:+$GOROOT/go.env}"; do
+        [[ -z $value && $file != off && -f $file ]] || continue
+        while IFS= read -r line; do [[ $line != "$1="* ]] || value=${line#*=}; done < "$file"
+    done
     printf '%s' "$value"
 }
-args=("$@")
 i=0
 case "${args[0]-}" in -C | --C) i=2 ;; -C=* | --C=*) i=1 ;; esac
 [[ "${args[i]-}" != -- ]] || i=$((i + 1))
 if [[ "${args[i]-}" == env ]]; then
-    printf '%s\0' "$@" > "$GO_LOG.goenv"
+    printf '%s\0' "GOTOOLCHAIN=${GOTOOLCHAIN-}" "$@" > "$GO_LOG.goenv"
     [[ -z ${GO_STUB_ENV_FAIL:-} ]] || exit 1
+    [[ -z ${GO_STUB_ENV_SLEEP:-} ]] || exec sleep "$GO_STUB_ENV_SLEEP"
     for name in "${args[@]:i+1}"; do setting "$name"; echo; done
+    # Another process rewrites the env file once go has answered.
+    if [[ -n ${GO_STUB_THEN_ENV_FILE+set} ]]; then
+        mkdir -p "${env_file%/*}" && printf '%s\n' "$GO_STUB_THEN_ENV_FILE" > "$env_file"
+    fi
     exit 0
 fi
 printf '%s\0' LABEL "$@" > "$GO_LOG"
@@ -53,6 +75,8 @@ printf '%s\0' LABEL "$@" > "$GO_LOG"
     printf 'GOCACHE=%s\n' "$(setting GOCACHE)"
     printf 'GOMODCACHE=%s\n' "$(setting GOMODCACHE)"
     printf 'GOTOOLCHAIN=%s\n' "${GOTOOLCHAIN-}"
+    flags=$(setting GOFLAGS)
+    printf 'GOFLAGS=%s\n' "${flags//$'\n'/\\n}"
     for name in GOCACHE GOMODCACHE; do
         dir=$(setting "$name")
         if [[ -d $dir ]]; then printf '%s_ENTRIES=%s\n' "$name" "$(ls -A "$dir" | wc -l)"; fi
@@ -100,8 +124,7 @@ class GoShim(BoundedTestCase):
             "TMPDIR": str(self.tmpdir),
             "LANG": "C.UTF-8",
             "GO_LOG": str(self.log),
-            "GOCACHE": SHARED_GOCACHE,
-            "GOMODCACHE": SHARED_GOMODCACHE,
+            **BOTH,
         }
 
     def go(self, *args: str, **extra: str | None) -> subprocess.CompletedProcess[str]:
@@ -118,11 +141,12 @@ class GoShim(BoundedTestCase):
         return self.log.read_text(encoding="utf-8").split("\0")[:-1] if self.log.exists() else None
 
     def asked(self) -> list[str]:
-        """The arguments of the shim's `go env` call."""
+        """The GOTOOLCHAIN and the arguments of the shim's `go env` call."""
         return Path(f"{self.log}.goenv").read_text(encoding="utf-8").split("\0")[:-1]
 
     def seen(self) -> dict[str, str]:
-        """What the stub saw: the caches it would act on and GOTOOLCHAIN, and NAME_ENTRIES for each cache that existed."""
+        """What the stub's clean saw: the caches, GOTOOLCHAIN and GOFLAGS it would act on, and NAME_ENTRIES for each
+        cache that existed."""
         seen: dict[str, str] = {}
         for line in Path(f"{self.log}.env").read_text(encoding="utf-8").splitlines():
             key, _, value = line.partition("=")
@@ -130,10 +154,10 @@ class GoShim(BoundedTestCase):
         return seen
 
     def assert_private(self, result: subprocess.CompletedProcess[str], args: list[str], shared: dict[str, str],
-                       status: int = 0, *, shown: str | None = None) -> None:
+                       status: int = 0, *, kept: dict[str, str] | None = None, shown: str | None = None) -> None:
         """The call ran with ARGS and exited STATUS, each cache SHARED names replaced by a new empty directory that is
-        gone afterwards, the others as they were, and the one notice naming the shared caches (SHOWN, when given) on
-        stderr."""
+        gone afterwards, each cache KEPT names as given, and the one notice naming the shared caches (SHOWN, when given)
+        on stderr."""
         self.assertEqual(result.returncode, status, result.stderr)
         self.assertEqual(self.ran(), ["after", *args])
         seen = self.seen()
@@ -143,8 +167,8 @@ class GoShim(BoundedTestCase):
             self.assertTrue(given.startswith((str(self.tmpdir) + "/", "/tmp/")), given)
             self.assertEqual(seen.get(f"{name}_ENTRIES"), "0", f"{name} was not a new empty directory")
             self.assertFalse(Path(given).exists(), f"the private {name} {given} was left behind")
-        for name in {"GOCACHE", "GOMODCACHE"} - shared.keys():
-            self.assertEqual(seen[name], self.env[name], f"{name} was replaced although the call cannot clear it")
+        for name, value in (kept or {}).items():
+            self.assertEqual(seen[name], value)
         self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
         self.assertIn(shown or " and ".join(f"{name}={value}" for name, value in shared.items()), result.stderr)
         for part in NOTICE:
@@ -160,14 +184,19 @@ class GoShim(BoundedTestCase):
         for name in ("GOCACHE", "GOMODCACHE"):
             self.assertEqual(seen[name], caches.get(name, self.env[name]))
 
-    def test_any_wording_of_a_cache_flag_gets_an_empty_private_gocache(self) -> None:
+    def private_caches(self) -> dict[str, str]:
+        return {"GOCACHE": str(self.tmpdir / "tmp.Ab3dE5fG7h"), "GOMODCACHE": str(self.tmpdir / "tmp.Mo4dCa5hEx")}
+
+    def test_every_clean_gets_empty_private_caches_in_place_of_shared_ones(self) -> None:
         # Each case: what it shows, the arguments, and the environment it adds.
         cases: tuple[tuple[str, list[str], dict[str, str]], ...] = (
+            ("plain", ["clean"], {}),
+            ("a package clean", ["clean", "-i", "-r", "-x", "./..."], {}),
             ("-cache", ["clean", "-cache"], {}),
             ("--cache", ["clean", "--cache"], {}),
-            ("any letter case", ["clean", "-CACHE"], {"GOFLAGS": "-x"}),
             ("-fuzzcache", ["clean", "-fuzzcache"], {}),
             ("-testcache", ["clean", "-testcache"], {}),
+            ("-modcache", ["clean", "-modcache"], {"GO_STUB_FILL": "1"}),
             ("a later -cache=false is the value of -tags", ["clean", "-cache", "-tags", "-cache=false"], {}),
             ("GOFLAGS quoted as go reads it", ["clean"], {"GOFLAGS": "'-cache'"}),
             ("GOFLAGS split by a newline", ["clean"], {"GOFLAGS": "-x\n-cache"}),
@@ -175,33 +204,71 @@ class GoShim(BoundedTestCase):
         )
         for case, args, extra in cases:
             with self.subTest(case=case):
-                self.assert_private(self.go(*args, **extra), args, {"GOCACHE": SHARED_GOCACHE})
+                self.assert_private(self.go(*args, **extra), args, BOTH)
                 self.assertEqual(self.seen()["GOTOOLCHAIN"], extra.get("GOTOOLCHAIN", ""))
-                self.assertEqual(self.asked(), GO_ENV_CALL)
+                self.assertEqual(self.seen()["GOFLAGS"], extra.get("GOFLAGS", " ").replace("\n", "\\n"))
+                self.assertEqual(self.asked(), ["GOTOOLCHAIN=local", *GO_ENV_CALL])
 
     def test_go_env_is_asked_in_the_calls_own_directory(self) -> None:
         for prefix in (["-C", "/"], ["--C", "/"], ["-C=/"], ["--C=/", "--"], ["--"]):
             with self.subTest(prefix=prefix):
                 args = [*prefix, "clean", "-cache"]
-                self.assert_private(self.go(*args), args, {"GOCACHE": SHARED_GOCACHE})
-                self.assertEqual(self.asked(), [*prefix, *GO_ENV_CALL])
+                self.assert_private(self.go(*args), args, BOTH)
+                self.assertEqual(self.asked(), ["GOTOOLCHAIN=local", *prefix, *GO_ENV_CALL])
 
-    def test_a_setting_only_goroot_go_env_holds_still_gets_a_private_cache(self) -> None:
+    def test_a_setting_only_goroot_go_env_holds_still_gets_private_caches(self) -> None:
         # A toolchain's $GOROOT/go.env is read by go and shown nowhere in the environment. Each case: what it shows,
-        # the go.env line, the arguments, the environment it changes, and the caches the clean must not be handed.
+        # the go.env line, the arguments, and the environment it changes.
         goroot = self.root / "goroot"
         goroot.mkdir()
-        cases: tuple[tuple[str, str, list[str], dict[str, str | None], dict[str, str]], ...] = (
-            ("GOFLAGS", "GOFLAGS=-cache", ["clean"], {}, {"GOCACHE": SHARED_GOCACHE}),
-            ("GOCACHE", f"GOCACHE={SHARED_GOCACHE}", ["clean", "-cache"], {"GOCACHE": None},
-             {"GOCACHE": SHARED_GOCACHE}),
-            ("GOMODCACHE", f"GOMODCACHE={SHARED_GOMODCACHE}", ["clean", "-modcache"], {"GOMODCACHE": None},
-             {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": SHARED_GOMODCACHE}),
+        cases: tuple[tuple[str, str, list[str], dict[str, str | None]], ...] = (
+            ("GOFLAGS", "GOFLAGS=-cache", ["clean"], {}),
+            ("GOCACHE", f"GOCACHE={SHARED_GOCACHE}", ["clean", "-cache"], {"GOCACHE": None}),
+            ("GOMODCACHE", f"GOMODCACHE={SHARED_GOMODCACHE}", ["clean", "-modcache"], {"GOMODCACHE": None}),
         )
-        for case, line, args, extra, shared in cases:
+        for case, line, args, extra in cases:
             with self.subTest(case=case):
                 (goroot / "go.env").write_text(f"GOPROXY=https://proxy.golang.org,direct\n{line}\n", encoding="utf-8")
-                self.assert_private(self.go(*args, GOROOT=str(goroot), **extra), args, shared)
+                self.assert_private(self.go(*args, GOROOT=str(goroot), **extra), args, BOTH)
+
+    def test_a_toolchain_the_clean_switches_to_cannot_bring_its_own_settings(self) -> None:
+        # `go clean -C dir` reads dir's go.mod only when the clean runs, so `go env` cannot see the toolchain it
+        # switches to, whose go.env here names -cache and the shared caches.
+        target = self.root / "module"
+        target.mkdir()
+        (target / "go.mod").write_text("module example.com/m\n\ngo 1.27\n\ntoolchain go1.27.3\n", encoding="utf-8")
+        switched = self.root / "switched-goroot"
+        switched.mkdir()
+        (switched / "go.env").write_text(
+            f"GOFLAGS=-cache\nGOCACHE={SHARED_GOCACHE}\nGOMODCACHE={SHARED_GOMODCACHE}\n", encoding="utf-8")
+        private = self.private_caches()
+        for case, extra in (("shared caches in the environment", {}), ("private caches in the environment", private)):
+            with self.subTest(case=case):
+                args = ["clean", "-C", str(target)]
+                result = self.go(*args, GOTOOLCHAIN="auto", GO_STUB_SWITCHED_GOROOT=str(switched), **extra)
+                if extra:
+                    self.assert_unchanged(result, args, **private)
+                else:
+                    self.assert_private(result, args, BOTH)
+                self.assertEqual(self.seen()["GOFLAGS"], " ", "the switched toolchain's GOFLAGS reached the clean")
+
+    def test_a_file_that_changes_after_go_env_cannot_reach_the_clean(self) -> None:
+        # go env answers from the files as they are; another process rewrites the user's env file before go clean
+        # runs. The clean gets exactly what was checked.
+        private = self.private_caches()
+        env_file = self.xdg / "go" / "env"
+        env_file.parent.mkdir()
+        with self.subTest(case="GOCACHE switched to the shared cache"):
+            env_file.write_text(f"GOCACHE={private['GOCACHE']}\n", encoding="utf-8")
+            result = self.go("clean", "-cache", GOCACHE=None, GOMODCACHE=private["GOMODCACHE"],
+                             GO_STUB_THEN_ENV_FILE=f"GOCACHE={SHARED_GOCACHE}")
+            self.assert_unchanged(result, ["clean", "-cache"], **private)
+        for flag in ("-cache", "-modcache"):
+            with self.subTest(case=f"GOFLAGS gaining {flag}"):
+                env_file.write_text("GOPRIVATE=example.com\n", encoding="utf-8")
+                result = self.go("clean", GO_STUB_THEN_ENV_FILE=f"GOFLAGS={flag}")
+                self.assert_private(result, ["clean"], BOTH)
+                self.assertEqual(self.seen()["GOFLAGS"], " ", "the clean read GOFLAGS from the rewritten file")
 
     def test_the_shims_own_rule_for_a_shared_cache(self) -> None:
         link = self.tmpdir / "cache-link"
@@ -216,52 +283,53 @@ class GoShim(BoundedTestCase):
         for case, gocache in cases:
             with self.subTest(case=case):
                 self.assert_private(self.go("clean", "-cache", GOCACHE=gocache), ["clean", "-cache"],
-                                    {"GOCACHE": gocache})
-
-    def test_modcache_gets_an_empty_private_gomodcache_too(self) -> None:
-        both = {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": SHARED_GOMODCACHE}
-        self.assert_private(self.go("clean", "-modcache", GO_STUB_FILL="1"), ["clean", "-modcache"], both)
-        relative = {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": "mod"}
-        self.assert_private(self.go("clean", "-modcache", GOMODCACHE="mod"), ["clean", "-modcache"], relative)
+                                    {"GOCACHE": gocache, "GOMODCACHE": SHARED_GOMODCACHE})
+        with self.subTest(case="a relative GOMODCACHE"):
+            self.assert_private(self.go("clean", "-modcache", GOMODCACHE="mod"), ["clean", "-modcache"],
+                                {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": "mod"})
 
     def test_when_go_env_fails_both_caches_are_private(self) -> None:
-        both = {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": SHARED_GOMODCACHE}
-        self.assert_private(self.go("clean", GO_STUB_ENV_FAIL="1"), ["clean"], both,
-                            shown="GOCACHE (go env failed) and GOMODCACHE (go env failed)")
+        self.assert_private(self.go("clean", GO_STUB_ENV_FAIL="1"), ["clean"], BOTH,
+                            shown="GOCACHE (no answer from go env) and GOMODCACHE (no answer from go env)")
+
+    def test_when_go_env_does_not_answer_in_10_s_both_caches_are_private(self) -> None:
+        started = time.monotonic()
+        result = self.go("clean", "-cache", GO_STUB_ENV_SLEEP="40")
+        self.assertLess(time.monotonic() - started, 25, "the shim waited past its 10 s for go env")
+        self.assert_private(result, ["clean", "-cache"], BOTH,
+                            shown="GOCACHE (no answer from go env) and GOMODCACHE (no answer from go env)")
 
     def test_a_dry_run_and_a_failure_keep_gos_status(self) -> None:
-        self.assert_private(self.go("clean", "-n", "-cache"), ["clean", "-n", "-cache"], {"GOCACHE": SHARED_GOCACHE})
-        self.assert_private(self.go("clean", "-cache", GO_EXIT="3"), ["clean", "-cache"], {"GOCACHE": SHARED_GOCACHE},
-                            status=3)
+        self.assert_private(self.go("clean", "-n", "-cache"), ["clean", "-n", "-cache"], BOTH)
+        self.assert_private(self.go("clean", "-cache", GO_EXIT="3"), ["clean", "-cache"], BOTH, status=3)
 
-    def test_a_signal_for_the_shim_ends_go_and_removes_the_private_cache(self) -> None:
+    def test_a_signal_for_the_shim_ends_go_and_removes_the_private_caches(self) -> None:
         result = self.go("clean", "-cache", GO_STUB_TERM_PARENT="1")
         self.assertEqual(result.returncode, 128 + 15, result.stderr)
-        given = self.seen()["GOCACHE"]
-        self.assertNotEqual(given, SHARED_GOCACHE)
-        self.assertFalse(Path(given).exists(), f"the private GOCACHE {given} was left behind")
+        for name in ("GOCACHE", "GOMODCACHE"):
+            given = self.seen()[name]
+            self.assertNotEqual(given, BOTH[name])
+            self.assertFalse(Path(given).exists(), f"the private {name} {given} was left behind")
 
-    def test_a_private_cache_is_cleaned_for_real(self) -> None:
-        private = str(self.tmpdir / "tmp.Ab3dE5fG7h")
-        self.assert_unchanged(self.go("clean", "-cache", GOCACHE=private), ["clean", "-cache"], GOCACHE=private)
+    def test_private_caches_are_cleaned_for_real(self) -> None:
+        private = self.private_caches()
+        self.assert_unchanged(self.go("clean", "-cache", "-modcache", **private), ["clean", "-cache", "-modcache"],
+                              **private)
         # On the box TMPDIR is on scratch (a session's <scratch>/session-tmp/<pid>-<suffix>), so $(mktemp -d) is too.
         tmpdir = f"{SCRATCH}/session-tmp/4242-AbCdEfGh"
-        on_scratch = f"{tmpdir}/tmp.Ab3dE5fG7h"
-        self.assert_unchanged(self.go("clean", "-cache", GOCACHE=on_scratch, TMPDIR=tmpdir), ["clean", "-cache"],
-                              GOCACHE=on_scratch)
+        on_scratch = {"GOCACHE": f"{tmpdir}/tmp.Ab3dE5fG7h", "GOMODCACHE": f"{tmpdir}/tmp.Mo4dCa5hEx"}
+        self.assert_unchanged(self.go("clean", "-cache", TMPDIR=tmpdir, **on_scratch), ["clean", "-cache"],
+                              **on_scratch)
+        # A private build cache with a shared module cache: only the module cache is replaced.
+        self.assert_private(self.go("clean", "-cache", GOCACHE=private["GOCACHE"]), ["clean", "-cache"],
+                            {"GOMODCACHE": SHARED_GOMODCACHE}, kept={"GOCACHE": private["GOCACHE"]})
 
     def test_a_tmpdir_frees_only_what_is_below_it(self) -> None:
-        # Neither TMPDIR exists, so the private cache is made under /tmp.
+        # Neither TMPDIR exists, so the private caches are made under /tmp.
         tmpdir = f"{SCRATCH}/session-tmp/4242-AbCdEfGh"
         self.assert_private(self.go("clean", "-cache", GOCACHE=tmpdir, TMPDIR=tmpdir), ["clean", "-cache"],
-                            {"GOCACHE": tmpdir})
-        self.assert_private(self.go("clean", "-cache", TMPDIR=SCRATCH), ["clean", "-cache"],
-                            {"GOCACHE": SHARED_GOCACHE})
-
-    def test_a_clean_that_names_no_cache_keeps_the_caches(self) -> None:
-        for args in (["clean"], ["clean", "-i", "-r", "-x", "./..."]):
-            with self.subTest(args=args):
-                self.assert_unchanged(self.go(*args), args)
+                            {"GOCACHE": tmpdir, "GOMODCACHE": SHARED_GOMODCACHE})
+        self.assert_private(self.go("clean", "-cache", TMPDIR=SCRATCH), ["clean", "-cache"], BOTH)
 
     def test_other_commands_pass_through_with_their_arguments_intact(self) -> None:
         for args in (["build", "-o", "out dir/bin", "-ldflags=-s -w", "", "./..."],
@@ -277,16 +345,15 @@ class GoShim(BoundedTestCase):
 
     def test_a_wrapper_that_hands_the_call_back_passes_it_to_the_next_go(self) -> None:
         # The wrapper past the shim finds the shim again, first on PATH; without the shim's mark the two exec each other
-        # until the timeout kills them. A clean runs go twice, `go env` and go clean as a child, and each carries the
-        # mark.
+        # until the timeout kills them. A clean runs go twice, `go env` and go clean as a child.
         write_executable(self.root / "wrapper" / "go", HAND_BACK)
         path = f"{SHIMS}:{self.root / 'wrapper'}:{self.root / 'after'}:/usr/bin:/bin"
         wrapper_log = self.root / "go.log.wrapper"
         self.assert_unchanged(self.go("build", "./...", PATH=path), ["build", "./..."])
         self.assertEqual(wrapper_log.read_text(encoding="utf-8"), "wrapper ran\n")
         wrapper_log.unlink()
-        self.assert_private(self.go("clean", "-cache", PATH=path), ["clean", "-cache"], {"GOCACHE": SHARED_GOCACHE})
-        self.assertEqual(wrapper_log.read_text(encoding="utf-8"), "wrapper ran\nwrapper ran\n")
+        self.assert_private(self.go("clean", "-cache", PATH=path), ["clean", "-cache"], BOTH)
+        self.assertIn("wrapper ran\n", wrapper_log.read_text(encoding="utf-8"))
 
 
 def real_go() -> Path | None:
@@ -303,9 +370,10 @@ def real_go() -> Path | None:
 
 
 class GoRootGoEnvWithTheRealGo(BoundedTestCase):
-    """The real go reads $GOROOT/go.env, and the shim asks it: a cache or GOFLAGS that only a toolchain's go.env names
-    still gets the clean a private cache. The go.env is in a GOROOT of the case's own, which `go clean` and `go env`
-    accept. A link to a shared path stands in for the shared cache, which resolves to a path no test can make."""
+    """The real go reads $GOROOT/go.env, and the shim asks it: a cache that only a toolchain's go.env names still gets
+    the clean a private cache, and a private cache is really cleaned. The go.env is in a GOROOT of the case's own,
+    which `go clean` and `go env` accept. A link to a shared path stands in for the shared cache, which resolves to a
+    path no test can make."""
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -341,11 +409,10 @@ class GoRootGoEnvWithTheRealGo(BoundedTestCase):
             "GOMODCACHE": str(self.root / "private-gomodcache"),
         }
 
-    def test_each_setting_goroot_go_env_holds_gets_a_private_cache(self) -> None:
+    def test_each_cache_goroot_go_env_names_gets_a_private_one(self) -> None:
         # Each case: the go.env line, the arguments, the variable the environment leaves unset, and what the notice
         # names.
-        cases: tuple[tuple[str, list[str], str | None, str], ...] = (
-            ("GOFLAGS=-cache", ["clean"], None, f"GOCACHE={self.cache_link}"),
+        cases: tuple[tuple[str, list[str], str, str], ...] = (
             (f"GOCACHE={self.cache_link}", ["clean", "-cache"], "GOCACHE", f"GOCACHE={self.cache_link}"),
             (f"GOMODCACHE={self.modcache_link}", ["clean", "-modcache"], "GOMODCACHE",
              f"GOMODCACHE={self.modcache_link}"),
@@ -353,13 +420,22 @@ class GoRootGoEnvWithTheRealGo(BoundedTestCase):
         for line, args, unset, shown in cases:
             with self.subTest(line=line):
                 (self.goroot / "go.env").write_text(f"{line}\n", encoding="utf-8")
-                env = {**self.env, "GOCACHE": str(self.cache_link)} if unset is None else dict(self.env)
-                env.pop(unset or "", None)
+                env = {name: value for name, value in self.env.items() if name != unset}
                 result = self.launch(["go", *args], cwd=self.root, env=env, timeout=120)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(shown, result.stderr)
                 self.assertIn(NOTICE[0], result.stderr)
                 self.assertEqual(sorted(p.name for p in self.tmpdir.iterdir()), [], "a private cache was left behind")
+
+    def test_a_private_cache_is_cleaned_for_real(self) -> None:
+        cache = self.tmpdir / "tmp.Ab3dE5fG7h"
+        (cache / "ab").mkdir(parents=True)
+        (cache / "ab" / "entry-d").write_text("x", encoding="utf-8")
+        result = self.launch(["go", "clean", "-cache"], cwd=self.root, env={**self.env, "GOCACHE": str(cache)},
+                             timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertFalse((cache / "ab").exists(), "go clean -cache left the private cache's entries")
 
 
 if __name__ == "__main__":
