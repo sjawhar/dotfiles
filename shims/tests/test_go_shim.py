@@ -35,7 +35,7 @@ SHARED_GOCACHE = f"{SCRATCH}/gocache"
 SHARED_GOMODCACHE = f"{NVME}/gomodcache"
 BOTH = {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": SHARED_GOMODCACHE}
 BUILD = {"GOCACHE": SHARED_GOCACHE}
-GO_ENV_CALL = ["env", "GOCACHE", "GOMODCACHE", "GOFLAGS"]
+GO_ENV_CALL = ["env", "-json=false", "-u=false", "-w=false", "-changed=false", "GOCACHE", "GOMODCACHE", "GOFLAGS"]
 STUB = r"""#!/bin/bash
 env_file=${GOENV:-${XDG_CONFIG_HOME:-$HOME/.config}/go/env}
 args=("$@")
@@ -61,11 +61,45 @@ setting() {
 i=0
 case "${args[0]-}" in -C | --C) i=2 ;; -C=* | --C=*) i=1 ;; esac
 [[ "${args[i]-}" != -- ]] || i=$((i + 1))
+# go's GOFLAGS words, its quotes taken off, as each command reads them first; go refuses a word that is no flag.
+goflags=()
+for word in $(setting GOFLAGS); do
+    word=${word#[\'\"]} word=${word%[\'\"]}
+    [[ $word == -* ]] || { printf 'go: parsing $GOFLAGS: non-flag "%s"\n' "$word" >&2; exit 1; }
+    goflags+=("$word")
+done
 if [[ "${args[i]-}" == env ]]; then
     printf '%s\0' "GOTOOLCHAIN=${GOTOOLCHAIN-}" "$@" > "$GO_LOG.goenv"
     [[ -z ${GO_STUB_ENV_FAIL:-} ]] || exit 1
     [[ -z ${GO_STUB_ENV_SLEEP:-} ]] || exec sleep "$GO_STUB_ENV_SLEEP"
-    for name in "${args[@]:i+1}"; do setting "$name"; echo; done
+    # go env's flags: GOFLAGS's first, then the command line's, which win; a go without a flag refuses it.
+    json=false unset=false names=()
+    for word in ${goflags[@]+"${goflags[@]}"} "${args[@]:i+1}"; do
+        if [[ -n ${GO_STUB_ENV_UNKNOWN:-} && $word == "$GO_STUB_ENV_UNKNOWN" ]]; then
+            printf 'flag provided but not defined: %s\n' "${word%%=*}" >&2
+            exit 2
+        fi
+        case $word in
+            -json | -json=true) json=true ;;
+            -json=false) json=false ;;
+            -u | -u=true) unset=true ;;
+            -u=false) unset=false ;;
+            -w=false | -changed=false) ;;
+            -*) ;;
+            *) names+=("$word") ;;
+        esac
+    done
+    if $unset; then
+        for name in "${names[@]}"; do sed -i "/^$name=/d" "$env_file"; done
+        exit 0
+    fi
+    if $json; then
+        printf '{\n'
+        for name in "${names[@]}"; do printf '\t"%s": "%s",\n' "$name" "$(setting "$name")"; done
+        printf '}\n'
+        exit 0
+    fi
+    for name in "${names[@]}"; do setting "$name"; echo; done
     # Another process rewrites the env file once go has answered.
     if [[ -n ${GO_STUB_THEN_ENV_FILE+set} ]]; then
         mkdir -p "${env_file%/*}" && printf '%s\n' "$GO_STUB_THEN_ENV_FILE" > "$env_file"
@@ -293,6 +327,29 @@ class GoShim(BoundedTestCase):
             self.assert_private(self.go("clean", "-modcache", GOMODCACHE="mod"), ["clean", "-modcache"],
                                 {"GOCACHE": SHARED_GOCACHE, "GOMODCACHE": "mod"})
 
+    def test_go_envs_own_flags_in_goflags_change_nothing(self) -> None:
+        # go env obeys GOFLAGS as every command does: -u would unset the settings it names in the env file, and -json
+        # would print JSON. The question names those flags false on its command line, which beats GOFLAGS, and the
+        # clean ends as go's own does.
+        private = self.private_caches()
+        env_file = self.xdg / "go" / "env"
+        env_file.parent.mkdir()
+        content = f"GOCACHE={private['GOCACHE']}\nGOMODCACHE={private['GOMODCACHE']}\nGOPRIVATE=example.com\n"
+        env_file.write_text(content, encoding="utf-8")
+        with self.subTest(goflags="-u"):
+            result = self.go("clean", "-cache", GOCACHE=None, GOMODCACHE=None, GOFLAGS="-u")
+            self.assertEqual(env_file.read_text(encoding="utf-8"), content, "the question unset the env file's settings")
+            self.assert_unchanged(result, ["clean", "-cache"], **private)
+            self.assertEqual(self.seen()["GOFLAGS"], "-u")
+        with self.subTest(goflags="-json"):
+            result = self.go("clean", "-cache", GOFLAGS="-json")
+            self.assert_private(result, ["clean", "-cache"], BUILD)
+            self.assertEqual(self.seen()["GOFLAGS"], "-json")
+
+    def test_a_go_without_one_of_the_questions_flags_gets_private_caches(self) -> None:
+        self.assert_private(self.go("clean", GO_STUB_ENV_UNKNOWN="-changed=false"), ["clean"], BOTH,
+                            shown="GOCACHE (no answer from go env) and GOMODCACHE (no answer from go env)")
+
     def test_when_go_env_fails_both_caches_are_private(self) -> None:
         self.assert_private(self.go("clean", GO_STUB_ENV_FAIL="1"), ["clean"], BOTH,
                             shown="GOCACHE (no answer from go env) and GOMODCACHE (no answer from go env)")
@@ -438,6 +495,19 @@ class GoRootGoEnvWithTheRealGo(BoundedTestCase):
                 self.assertIn(shown, result.stderr)
                 self.assertIn(NOTICE[0], result.stderr)
                 self.assertEqual(sorted(p.name for p in self.tmpdir.iterdir()), [], "a private cache was left behind")
+
+    def test_goflags_u_and_json_leave_the_env_file_and_the_clean_as_go_has_them(self) -> None:
+        env_file = self.root / "goenv"
+        content = f"GOCACHE={self.root / 'private-gocache'}\nGOPRIVATE=example.com\n"
+        env_file.write_text(content, encoding="utf-8")
+        for goflags in ("-u", "-json"):
+            with self.subTest(goflags=goflags):
+                env = {name: value for name, value in self.env.items() if name != "GOCACHE"}
+                result = self.launch(["go", "clean", "-cache"], cwd=self.root,
+                                     env={**env, "GOENV": str(env_file), "GOFLAGS": goflags}, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(NOTICE[0], result.stderr)
+                self.assertEqual(env_file.read_text(encoding="utf-8"), content, "the env file's settings changed")
 
     def test_a_private_cache_is_cleaned_for_real(self) -> None:
         cache = self.tmpdir / "tmp.Ab3dE5fG7h"

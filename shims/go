@@ -221,8 +221,12 @@ trap remove_private_dirs EXIT
 # go names the GOCACHE, GOMODCACHE and GOFLAGS it reads: it merges the environment, GOENV's file or
 # the user's env file, and $GOROOT/go.env, which a toolchain may ship with GOFLAGS or a cache in it.
 # It is asked once, with the call's environment and its leading -C dir, with GOTOOLCHAIN=local, so
-# the question never downloads a toolchain, and for at most 10 s. GOFLAGS comes last, since its
-# value can span lines.
+# the question never downloads a toolchain, and for at most 10 s. go env obeys GOFLAGS too: a
+# caller's GOFLAGS=-u would make the question unset those settings in the env file, and -json
+# would change what it prints. Flags on the command line beat GOFLAGS, so the question names each
+# flag of go env that changes what it does as false; a go that lacks one of them gives no answer.
+# GOFLAGS stays in the question's environment, so go still names the caller's value. GOFLAGS comes
+# last in the answer, since its value can span lines.
 #
 # The clean then runs with all three set in its environment, which every go.env yields to: also the
 # go.env of a toolchain the clean switches to (`go clean -C dir` reads dir's go.mod only once it
@@ -240,7 +244,7 @@ trap remove_private_dirs EXIT
 # response file, and with GOFLAGS set the arguments and GOFLAGS are the only places a flag of the
 # clean comes from, so a -modcache holds the word. A word that only contains it (a package path)
 # costs one empty directory. When go gives no answer in time, both caches get new empty directories.
-if go_said="$(GOTOOLCHAIN=local command -p timeout -k 2 10 "$real" "${@:1:sub-1}" env GOCACHE GOMODCACHE GOFLAGS </dev/null 2>/dev/null)"; then
+if go_said="$(GOTOOLCHAIN=local command -p timeout -k 2 10 "$real" "${@:1:sub-1}" env -json=false -u=false -w=false -changed=false GOCACHE GOMODCACHE GOFLAGS </dev/null 2>/dev/null)"; then
     mapfile -t go_values <<< "$go_said"
     printf -v go_flags '%s\n' "${go_values[@]:2}"
     go_flags="${go_flags%$'\n'}"
