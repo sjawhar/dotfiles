@@ -127,7 +127,9 @@ anything, and only to a path a step that stages directories could have chosen, j
 are expanded: a directory the expansion of its setting reaches now is on the way to the path's
 nearest existing ancestor by device and inode, each part below it the expansion also has is the
 same directory on that way, and only below the first part the expansion lacks is the rest matched
-as text, as glob matches it (any other it leaves, and reports). A move back opens the old
+as text, as glob matches it (any other it leaves, and reports). Wherever a test of a path decides a
+move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error reading it (EIO,
+say) keeps what it decides, and says so. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
 its worktrees is staged, by any step or run (by the repository's device and inode, as the .git files
@@ -186,6 +188,7 @@ import base64
 import bisect
 import ctypes
 import datetime
+import errno
 import fcntl
 import fnmatch
 import glob
@@ -419,16 +422,19 @@ def outside(path: str, root: str) -> str | None:
     """Why PATH must not be removed as an entry of ROOT, checked right before its rm: ROOT is a
     symlink now, a directory between ROOT and PATH is one, or PATH does not resolve strictly under
     ROOT's realpath (a root or a parent swapped for a symlink would lead rm out of it)."""
-    if os.path.islink(root):
-        return f"{root} is a symlink now"
     rel = os.path.relpath(path, root)
     if rel == "." or rel.startswith(".." + os.sep) or rel == "..":
         return f"{path} is not under {root}"
     here = root
-    for part in rel.split(os.sep)[:-1]:
-        here = os.path.join(here, part)
-        if os.path.islink(here):
-            return f"{here}, between {root} and it, is a symlink"
+    try:  # an error reading one is a reason too, never "not a symlink"
+        if stat.S_ISLNK(os.lstat(root).st_mode):
+            return f"{root} is a symlink now"
+        for part in rel.split(os.sep)[:-1]:
+            here = os.path.join(here, part)
+            if stat.S_ISLNK(os.lstat(here).st_mode):
+                return f"{here}, between {root} and it, is a symlink"
+    except OSError as e:
+        return f"cannot read {here}: {e}"
     real_root, real = os.path.realpath(root), os.path.realpath(path)
     if not real.startswith(real_root + os.sep):
         return f"it resolves to {real}, outside {real_root}"
@@ -625,8 +631,14 @@ class Scan:
                 self.trees.add(os.path.dirname(d) if os.path.basename(d) == "bin" else d)
             elif kind == "file":
                 self.files.add(os.path.dirname(p))
-            elif os.path.isdir(p):
-                self.named.add(p)
+            else:
+                try:
+                    if stat.S_ISDIR(os.stat(p).st_mode):
+                        self.named.add(p)
+                except (FileNotFoundError, NotADirectoryError):
+                    pass  # not there: a name it holds, no directory
+                except OSError:
+                    self.named.add(p)  # cannot be told: held as a directory too
 
     def finish(self) -> None:
         self.ordered = sorted(self.held)
@@ -1604,8 +1616,14 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> bo
     if writable:
         _ = run(["chmod", "-R", "u+w", "--", path], timeout=3600)
     r = run(["rm", "-rf", "--one-file-system", "--", path], timeout=36000)
-    if os.path.lexists(path):
+    try:
+        _ = os.lstat(path)
         said = r.stderr.strip().splitlines()[-1] if r is not None and r.stderr.strip() else "rm did not finish"
+    except FileNotFoundError:
+        said = ""
+    except OSError as e:
+        said = f"cannot tell whether it is gone: {e}"
+    if said:
         say(f"FAILED to remove all of {path}: {said}")
         return False
     say(f"removed {name or path}")
@@ -1840,7 +1858,17 @@ def stagings() -> list[str]:
     if override:
         return [override]
     points = {m.point for m in mountinfo("/proc/self/mountinfo") if m.root == "/"}
-    return sorted(s for s in {os.path.join(point, STAGING) for point in points} if os.path.lexists(s))
+    return sorted(s for s in {os.path.join(point, STAGING) for point in points} if there(s))
+
+
+def there(path: str) -> bool:
+    """Whether PATH is there (its lstat); OSError for any error but its absence (ENOENT, ENOTDIR),
+    so what cannot be read is never taken for missing."""
+    try:
+        _ = os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def staged() -> list[tuple[str, str]]:
@@ -1848,6 +1876,8 @@ def staged() -> list[tuple[str, str]]:
     whose name does not say its path is left out. OSError when a staging directory cannot be read."""
     found: list[tuple[str, str]] = []
     for staging in stagings():
+        if not there(staging):
+            continue
         for e in sorted(os.listdir(staging)):
             path = quarantined_from(os.path.join(staging, e))
             if path is not None:
@@ -1870,7 +1900,8 @@ def under_a_root(path: str) -> bool:
     and inode (open_dir, following no symlink); below it, each part of PATH the expansion also has is
     the same directory on PATH's way, and only below the first part the expansion lacks is the rest
     matched as text, part by part. So a root gone since, or reached through a symlink or a bind,
-    still counts, and a directory a mount hides, at any depth, does not."""
+    still counts, and a directory a mount hides, at any depth, does not. OSError when a part on the
+    way cannot be read: an error is never taken for a missing part."""
     ancestor = os.path.dirname(path)
     while True:
         try:
@@ -1880,8 +1911,10 @@ def under_a_root(path: str) -> bool:
             if ancestor == "/":
                 return False
             ancestor = os.path.dirname(ancestor)  # gone since: what is left of the way still places it
-        except OSError:
-            return False  # a symlink on the way, say
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                return False  # a symlink on the way
+            raise
     os.close(fd)
     at = {key: n for n, key in enumerate(chain)}  # chain[n] is the directory of PATH's first n parts
     parts = [p for p in path.split("/") if p]
@@ -1891,12 +1924,12 @@ def under_a_root(path: str) -> bool:
         # by identity while the expansion has each one, and as text only below the first it lacks.
         while True:
             rest, need = parts[n:], want[k:]
-            if not need:
-                return bool(rest) and not os.path.islink(d)  # roots() takes no symlink as a root
+            if not need:  # roots() takes no symlink as a root
+                return bool(rest) and not stat.S_ISLNK(os.lstat(d).st_mode)
             if not rest or not root_part(rest[0], need[0]):
                 return False
             child = os.path.join(d, rest[0])
-            if not os.path.lexists(child):  # really missing: the rest is matched as text
+            if not there(child):  # really missing, not unreadable (there raises): the rest is matched as text
                 return len(rest) > len(need) and all(root_part(r, w) for r, w in zip(rest, need))
             try:
                 st = os.stat(child)
@@ -1949,7 +1982,12 @@ def restore_leftovers() -> bool:
         say(f"FAILED: cannot read the mount table to find what earlier runs left staged: {e}")
         return False
     for staging in found_stagings:
-        if not os.path.lexists(staging):
+        try:
+            if not there(staging):
+                continue
+        except OSError as e:
+            say(f"FAILED: cannot read {staging}: {e}; what is staged there is not restored")
+            ok = False
             continue
         why = staging_trusted(staging)
         if why:
@@ -1968,7 +2006,13 @@ def restore_leftovers() -> bool:
                 say(f"FAILED: {q} is staged but does not say its path; left as it is")
                 ok = False
                 continue
-            if not under_a_root(path):
+            try:
+                placed = under_a_root(path)
+            except OSError as e:
+                say(f"FAILED: {q} is staged for {path}, whose way cannot be read ({e}); left as it is")
+                ok = False
+                continue
+            if not placed:
                 say(f"FAILED: {q} is staged for {path}, which is under no root a step stages from; left as it is")
                 ok = False
                 continue
@@ -2316,8 +2360,12 @@ def bazel_running(base: str, at: str | None = None) -> Keep | None:
             return ("unknown", f"cannot tell whether a Bazel server runs ({problems[0]})")
         return ("running", f"a Bazel server runs ({', '.join(servers)})") if servers else None
     pid_file = os.path.join(at or base, "server", "server.pid.txt")
-    if not os.path.lexists(pid_file):
+    try:
+        _ = os.lstat(pid_file)
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as e:
+        return ("unknown", f"its server's pid file cannot be read: {e}")
     try:
         with open(pid_file, encoding="utf-8") as f:
             pid = f.read().strip()

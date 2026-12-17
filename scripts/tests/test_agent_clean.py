@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import http.server
 import importlib.machinery
 import io
@@ -3484,6 +3485,70 @@ class InProcess(unittest.TestCase):
         self.assertTrue(q.exists(), said)
         self.assertFalse(victim.exists())
         self.assertIn(f"{q} is staged for {victim}, which is under no root", said)
+
+    def test_recovery_takes_no_unreadable_part_for_a_missing_one(self) -> None:
+        # Sol's check of b0fd90ba: in the covered-descendant case, an EIO on lstat(allowed/branch) made
+        # os.path.lexists say it was missing, so the rest was matched as text and the hidden
+        # directory moved. Only absence allows that now; any other error keeps the leftover, said.
+        T = self.root
+        (T / "disk" / "outside" / "branch").mkdir(parents=True)
+        (T / "allowed").symlink_to(T / "disk" / "outside")
+        victim = T / "disk" / "outside" / "branch" / ".worktrees" / "victim"
+        q = self.quarantined(victim)
+        q.mkdir()
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(T / "allowed" / "branch"):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(T / "allowed" / "*" / ".worktrees")},
+                            mock.patch("os.lstat", side_effect=lstat))
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(victim.exists())
+        self.assertIn(f"{q} is staged for {victim}, whose way cannot be read", said)
+
+    def test_an_unreadable_path_is_never_taken_for_missing(self) -> None:
+        # Sol's check of b0fd90ba: every other test of a path that decides a move or a delete gets
+        # the same rule. An EIO on lstat or stat of the path:
+        base = self.root / "bazel" / "out"
+        (base / "server").mkdir(parents=True)
+        pid_file = base / "server" / "server.pid.txt"
+        gone = self.root / "gone"
+        gone.mkdir()
+        named = self.root / "named"
+        named.mkdir()
+        cases: dict[str, tuple[Path, Callable[[], Any], Callable[[Any], None]]] = {
+            "an rm counts it removed": (gone, lambda: self.m.remove(str(gone), True),
+                                        lambda r: self.assertFalse(r)),
+            "Bazel takes no pid file for none": (pid_file, lambda: self.m.bazel_running(str(base)),
+                                                 lambda r: self.assertEqual(r[0] if r else None, "unknown")),
+            "outside takes it for no symlink": (self.root, lambda: self.m.outside(str(self.root / "x"), str(self.root)),
+                                                lambda r: self.assertIsNotNone(r)),
+            "the scan holds no named directory": (named, lambda: self.scan_named(str(named)),
+                                                  lambda r: self.assertIsNotNone(r.tree_over(str(named / "f"), str(self.root)))),
+        }
+        for case, (path, call, check) in cases.items():
+            with self.subTest(case=case):
+                real_lstat, real_stat = os.lstat, os.stat
+
+                def fail(real: Any, p: Any, *args: Any, path: Path = path, **kwargs: Any) -> Any:
+                    if os.fsdecode(p) == str(path):
+                        raise OSError(errno.EIO, "Input/output error", os.fsdecode(p))
+                    return real(p, *args, **kwargs)
+
+                with mock.patch("os.lstat", side_effect=lambda p, *a, **k: fail(real_lstat, p, *a, **k)), \
+                        mock.patch("os.stat", side_effect=lambda p, *a, **k: fail(real_stat, p, *a, **k)), \
+                        mock.patch.object(self.m, "run"), contextlib.redirect_stdout(io.StringIO()):
+                    check(call())
+
+    def scan_named(self, path: str) -> Any:
+        """A scan holding PATH as a name in a process's arguments."""
+        scan = self.m.Scan()
+        scan.add(path, "named")
+        scan.finish()
+        return scan
 
     def test_recovery_wildcards_take_no_leading_dot(self) -> None:
         # Only projects/*/.worktrees: glob's * takes no leading dot, so projects/.private is no root.
