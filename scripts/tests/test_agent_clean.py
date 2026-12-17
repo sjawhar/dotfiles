@@ -2729,6 +2729,46 @@ class InProcess(unittest.TestCase):
         self.assertTrue(f.exists())
         self.assertEqual(step.removed, 0)
 
+    def test_a_named_symlink_that_cannot_be_resolved_holds_its_target_by_inode(self) -> None:
+        # Sol's check of f62d3481: a live process names reference -> sessions/active in its
+        # arguments; with EIO when realpath() looked at reference, both reads held only the literal
+        # alias, with no problem, and the target went. A resolution error now holds the object by
+        # its inode (os.stat follows the link), or, when that fails too, makes the scan incomplete.
+        sessions = self.root / "sessions"
+        active = sessions / "active"
+        (active / "work").mkdir(parents=True)
+        reference = self.root / "reference"
+        reference.symlink_to(active)
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(reference):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("os.lstat", side_effect=lstat):
+            scan = self.m.Scan()
+            scan.add(str(reference), "named")
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scan), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                step = self.folders(active)
+        self.assertTrue((active / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+        # Neither the resolution nor the stat can reach it: the scan is incomplete.
+        real_stat = os.stat
+
+        def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(reference):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch("os.lstat", side_effect=lstat), mock.patch("os.stat", side_effect=stat):
+            scan = self.m.Scan()
+            scan.add(str(reference), "named")
+        self.assertTrue(any(str(reference) in p and "cannot be resolved" in p for p in scan.problems), scan.problems)
+
     def held_open(self, path: Path) -> subprocess.Popen[str]:
         """A process that holds PATH open, whatever it is renamed to."""
         p = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); print('in', flush=True); time.sleep(60)",

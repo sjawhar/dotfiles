@@ -129,8 +129,10 @@ nearest existing ancestor by device and inode, each part below it the expansion 
 same directory on that way, and only below the first part the expansion lacks is the rest matched
 as text, as glob matches it (any other it leaves, and reports). Wherever a test of a path decides a
 move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error reading it (EIO,
-say) keeps what it decides, and says so; a root that cannot be read fails its step, and a directory
-stale-tmp cannot read the inode of keeps its files and what is under it. A move back opens the old
+say) keeps what it decides, and says so; a root that cannot be read fails its step, a directory
+stale-tmp cannot read the inode of keeps its files and what is under it, and a path a process holds
+that cannot be resolved for any reason but naming nothing is held by its inode, or else makes the
+read of /proc incomplete. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
 its worktrees is staged, by any step or run (by the repository's device and inode, as the .git files
@@ -591,6 +593,11 @@ def kernel_thread(pid_dir: str) -> bool:
         return False
 
 
+# Errors that say a path names nothing there now: a part missing or not a directory, a symlink loop,
+# a name too long. Any other error resolving it is kept (Scan.names_of).
+NAMES_NOTHING = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG)
+
+
 class Scan:
     """What every process this script can read holds, and why the scan is not complete, if it is not.
 
@@ -632,7 +639,7 @@ class Scan:
             return
         self.seen.add((path, kind))
         path = path.removesuffix(" (deleted)")
-        for p in {os.path.normpath(path), os.path.realpath(path)}:
+        for p in self.names_of(path):
             self.held.add(p)
             if kind == "tree":
                 self.trees.add(p)
@@ -649,6 +656,35 @@ class Scan:
                     pass  # not there: a name it holds, no directory
                 except OSError:
                     self.named.add(p)  # cannot be told: held as a directory too
+
+    def names_of(self, path: str) -> set[str]:
+        """PATH as named, and resolved (realpath). Resolution errors are kept: a path that names
+        nothing there now (a part missing, a symlink loop, a name too long), or, without root, one
+        this user may not see, is held as named and as far as it resolves; any other error (EIO,
+        say) holds the object by its inode when a stat (following the link) can reach it, and
+        otherwise makes the scan incomplete. The part that exists must resolve without error too."""
+        head = os.path.normpath(path)
+        names = {head}
+        while True:
+            try:
+                _ = os.path.realpath(head, strict=True)
+                names.add(os.path.realpath(path))  # what exists resolved without error; the rest as named
+                return names
+            except OSError as e:
+                if e.errno in NAMES_NOTHING and head != "/":
+                    head = os.path.dirname(head)  # a part missing: the part above it must resolve
+                    continue
+                if not ROOT and isinstance(e, PermissionError):
+                    names.add(os.path.realpath(path))  # a path this user may not see, as before
+                    return names
+                error = e
+                break
+        try:
+            st = os.stat(path)
+            self.inodes.setdefault((st.st_dev, st.st_ino), f"{path}, which a process holds and which cannot be resolved ({error})")
+        except OSError:
+            self.problems.append(f"{path}, which a process holds, cannot be resolved: {error}")
+        return names
 
     def finish(self) -> None:
         self.ordered = sorted(self.held)
