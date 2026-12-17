@@ -138,9 +138,10 @@ class AgentClean(unittest.TestCase):
                     "AGENT_CLEAN_GO_ROOTS": "", "AGENT_CLEAN_BAZEL_ROOTS": "", "AGENT_CLEAN_BUCK_ROOTS": "",
                     "AGENT_CLEAN_WORKTREE_ROOTS": "", "AGENT_CLEAN_SESSION_ROOTS": "", "AGENT_CLEAN_SCRATCH_ROOTS": "",
                     "AGENT_CLEAN_STALE_ROOTS": "", "AGENT_CLEAN_DISKS": "",
-                    # The run's lock in the test's tree, and no pressure file: no test waits on this box's memory.
-                    "AGENT_CLEAN_LOCK": str(self.root / "agent-clean.lock"),
-                    "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "no-pressure")}
+                    # The run's lock in the test's tree, and a calm pressure file: no test waits on this box's memory.
+                    "AGENT_CLEAN_LOCK": str(self.root / "run-lock" / "run.lock"),
+                    "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")}
+        _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
 
     def clean(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         """The script with ARGS: as this user, or as root through `sudo -n` when it removes (--apply
@@ -585,26 +586,63 @@ class AgentClean(unittest.TestCase):
         self.assertTrue(holds(m.shares_files))
         self.assertFalse(holds(lambda pid, tid: True))
 
-    def test_a_second_run_walks_nothing_while_one_holds_the_lock(self) -> None:
-        # One run walks at a time: after hand-run walks of these trees drove the box to full memory
-        # pressure, a second run must not add a walk of its own.
-        out = self.buck_outs("old")["old"]
-        code = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT, 0o644); "
-                "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(120)")
-        p = subprocess.Popen([sys.executable, "-c", code, self.env["AGENT_CLEAN_LOCK"]], stdout=subprocess.PIPE, text=True)
+    def hold_lock_as_root(self) -> subprocess.Popen[str]:
+        """A root process holding the run's lock, as a removing run would, until its stdin closes."""
+        if not SUDO:
+            self.skipTest(NEEDS_SUDO)
+        code = ("import fcntl, os, sys; lock = sys.argv[1]; os.makedirs(os.path.dirname(lock), 0o755, exist_ok=True); "
+                "fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644); fcntl.flock(fd, fcntl.LOCK_EX); "
+                "print('held', flush=True); sys.stdin.read()")
+        p = subprocess.Popen(["sudo", "-n", sys.executable, "-c", code, self.env["AGENT_CLEAN_LOCK"]],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert p.stdin is not None and p.stdout is not None
         self.addCleanup(p.wait)
-        self.addCleanup(p.kill)
-        assert p.stdout is not None
+        self.addCleanup(p.stdin.close)
         self.assertEqual(p.stdout.readline().strip(), "held")
-        r = self.clean("buck2")
+        return p
+
+    def test_a_second_removing_run_walks_nothing_while_one_holds_the_lock(self) -> None:
+        # One removing run walks at a time: hand-run walks of these trees drove the box to full memory
+        # pressure, so a second run must not add a walk of its own.
+        out = self.buck_outs("old")["old"]
+        holder = self.hold_lock_as_root()
+        r = self.clean("--apply", "buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"another agent-clean run holds {self.env['AGENT_CLEAN_LOCK']}, so this one walks nothing", r.stdout)
-        self.assertNotIn("buck2 (dry run", r.stdout)
-        p.kill()
-        _ = p.wait()
+        self.assertTrue(out.exists(), r.stdout)
+        assert holder.stdin is not None
+        holder.stdin.close()
+        _ = holder.wait()
+        r = self.clean("--apply", "buck2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(out.exists(), r.stdout)
+
+    def test_a_dry_run_takes_no_lock(self) -> None:
+        # Sol's check of 8d297b71: a user's dry run made /run/lock's lock file first, and then the
+        # sticky-directory rule (fs.protected_regular) denied root's open of it. A dry run removes
+        # nothing, so it takes no lock and makes no file.
+        _ = self.buck_outs("old")
         r = self.clean("buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"would remove {out}", r.stdout)
+        self.assertFalse(Path(self.env["AGENT_CLEAN_LOCK"]).parent.exists())
+
+    def test_the_lock_is_out_of_other_users_reach(self) -> None:
+        # The lock's directory is root's, mode 0755: this user can make no file in it, so it cannot make
+        # or hold the lock first. A directory of this user's in its place makes root's run refuse.
+        out = self.buck_outs("old")["old"]
+        lock = Path(self.env["AGENT_CLEAN_LOCK"])
+        lock.parent.mkdir()
+        r = self.clean("--apply", "buck2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"cannot take the run's lock {lock}", r.stderr)
+        self.assertTrue(out.exists(), r.stdout)
+        lock.parent.rmdir()
+        r = self.clean("--apply", "buck2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = lock.parent.stat()
+        self.assertEqual((st.st_uid, stat.S_IMODE(st.st_mode)), (0, 0o755))
+        with self.assertRaises(PermissionError):
+            _ = os.open(lock.parent / "mine.lock", os.O_RDWR | os.O_CREAT, 0o644)
 
     def test_apply_needs_root(self) -> None:
         if IS_ROOT:
@@ -1139,6 +1177,9 @@ class AgentClean(unittest.TestCase):
         self.assertIn("usage: agent-clean", r.stderr)
 
 
+CALM = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+
+
 def load_agent_clean() -> Any:
     """The script as a module, as this user; its settings are read when it loads."""
     loader = importlib.machinery.SourceFileLoader("agent_clean", str(SCRIPT))
@@ -1320,6 +1361,7 @@ class InProcess(unittest.TestCase):
                                            "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")})
         env.start()
         self.addCleanup(env.stop)
+        self.pressure(0.0)
         self.m = load_agent_clean()
         self.assertFalse(self.m.ROOT, "these tests run as this user")
         self.guard = self.m.Scan()
@@ -1732,6 +1774,64 @@ class InProcess(unittest.TestCase):
         with mock.patch.object(self.m.os, "lstat", slow_lstat):
             why, _, _ = self.m.walk_folder(str(entry), None, None, 1)
         self.assertEqual(why, ("unknown", "the walk of it did not finish in 1 s"))
+
+    def test_a_pressure_it_cannot_read_counts_as_over_the_line(self) -> None:
+        # Sol's check of 8d297b71: a missing, unreadable, malformed or NaN pressure file read as clear.
+        bad = {"missing": None, "malformed": "full avg10=x\n", "no full line": "some avg10=0.00\n",
+               "not a number": "full avg10=nan avg60=0.00 avg300=0.00 total=0\n"}
+        for case, text in bad.items():
+            with self.subTest(case=case):
+                self.m = load_agent_clean()  # a fresh run: its pace and its waiting so far
+                live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False: self.guard)
+                live.start()
+                self.addCleanup(live.stop)
+                folder = self.root / f"bad-{len(text or '')}-{case.replace(' ', '-')}"
+                folder.mkdir()
+                pressure = self.root / "pressure"
+                pressure.unlink()
+                if text is not None:
+                    _ = pressure.write_text(text, encoding="utf-8")
+                slept: list[float] = []
+                out = io.StringIO()
+                self.settle()
+                with mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 30), \
+                        mock.patch.object(self.m.time, "sleep", slept.append), mock.patch.object(self.m, "disks"), \
+                        contextlib.redirect_stdout(out):
+                    step = self.m.Step("session-tmp", True)
+                    self.m.clean_folders(step, [str(folder)])
+                said = out.getvalue()
+                self.assertTrue(folder.exists(), said)
+                self.assertEqual(step.removed, 0, said)
+                self.assertEqual(slept.count(self.m.PRESSURE_SLEEP), 2, said)  # it waited, then stopped at the cap
+                self.assertEqual(said.count("taking it as over 10"), 1, said)  # the read error is said once
+                self.assertIn("paused out on memory pressure: full avg10 unreadable is over 10 after 30 s", said)
+                self.pressure(0.0)
+
+    def test_a_spent_wait_ends_the_run_and_tells(self) -> None:
+        # Sol's check of 8d297b71: main cleared the pause between steps, so stale-tmp deleted on, two
+        # entries after session-tmp's cap ran out, with full avg10 still at 70.7.
+        log = self.root / "log.jsonl"
+        ran: list[str] = []
+
+        def walking(step: Any) -> None:
+            ran.append(step.name)
+            for _ in range(3):
+                if not self.m.PACER.tick():
+                    return
+
+        self.pressure(70.7)
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": walking, "stale-tmp": walking}), \
+                mock.patch.object(self.m, "tell", return_value=True) as tell, mock.patch.object(self.m, "ROOT", True), \
+                mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 0):
+            code = self.m.main(["session-tmp", "stale-tmp", "--apply"])
+        self.assertEqual(code, 1)
+        self.assertEqual(ran, ["session-tmp"])
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual([(s["step"], s["paused"], s["error"]) for s in line["steps"]],
+                         [("session-tmp", True, "paused out on memory pressure")])
+        tell.assert_called_once()
+        self.assertIn("session-tmp (paused out on memory pressure) failed", tell.call_args.args[0])
 
     def test_a_step_that_raises_still_logs_and_tells(self) -> None:
         # Sol's review of 2b28d28f: a run that raised wrote no log line and sent no notice.

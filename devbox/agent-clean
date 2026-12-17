@@ -80,14 +80,15 @@ AGENT_CLEAN_MIN_FDS open files, 10000) or is stale (it took longer than AGENT_CL
 600). The pass is read again every AGENT_CLEAN_LIVE_EVERY folders (100), and whenever it is older
 than AGENT_CLEAN_GUARD_SECONDS. The box user is AGENT_CLEAN_USER, else SUDO_USER, else USER.
 
-One run walks at a time, and its steps run one after another: a run takes an flock on
-AGENT_CLEAN_LOCK (/run/lock/agent-clean.lock), and a second run, by hand or by the timer, says so
-and exits 0. A walk reads millions of dentries and inodes, and they stay in the slab, so every
+One removing run walks at a time, and its steps run one after another: an --apply run takes an
+flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes and only root may
+write), and a second one, by hand or by the timer, says so and exits 0. A dry run takes no lock. A walk reads millions of dentries and inodes, and they stay in the slab, so every
 AGENT_CLEAN_PRESSURE_EVERY entries (500) a walk reads `full avg10` from AGENT_CLEAN_PRESSURE_FILE
-(/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), the walk sleeps
+(/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
+unreadable, malformed or not a number, which counts as over), the walk sleeps
 AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
-in all for the run; past that the step stops, "paused out on memory pressure", and keeps everything
-it had not yet decided.
+in all for the run; past that the step stops, "paused out on memory pressure", keeps everything it
+had not yet decided, and the run ends there: no later step runs, and the run fails.
 
 With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes and
 keeps by reason, and the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme)
@@ -162,12 +163,13 @@ MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
 MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
 GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
 GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
-# One run walks at a time: each takes an flock on this file, and a second run exits 0.
-LOCK = os.environ.get("AGENT_CLEAN_LOCK", "/run/lock/agent-clean.lock")
+# One removing run at a time: each --apply run takes an flock on this file, in a directory only root
+# writes, and a second one exits 0.
+LOCK = os.environ.get("AGENT_CLEAN_LOCK", "/run/agent-clean/run.lock")
 # A walk reads millions of dentries and inodes, which stay in the slab, so it waits while the box's
 # memory is under pressure: every PRESSURE_EVERY entries it reads `full avg10` from PRESSURE_FILE, and
-# while that is over PRESSURE_FULL it sleeps PRESSURE_SLEEP seconds and reads again, up to
-# PRESSURE_WAIT seconds in all for the run. Past that the step stops (Pacer).
+# while that is over PRESSURE_FULL, or cannot be read, it sleeps PRESSURE_SLEEP seconds and reads
+# again, up to PRESSURE_WAIT seconds in all for the run. Past that the run ends (Pacer, main).
 PRESSURE_FILE = os.environ.get("AGENT_CLEAN_PRESSURE_FILE", "/proc/pressure/memory")
 PRESSURE_FULL = setting("AGENT_CLEAN_PRESSURE_FULL", 10)
 PRESSURE_EVERY = max(1, setting("AGENT_CLEAN_PRESSURE_EVERY", 500))
@@ -269,8 +271,9 @@ def say(message: str) -> None:
     print(f"agent-clean: {message}", flush=True)
 
 
-def memory_pressure() -> float | None:
-    """The `full avg10` in PRESSURE_FILE, or None when it cannot be read (a kernel without PSI)."""
+def memory_pressure() -> tuple[float | None, str]:
+    """The `full avg10` in PRESSURE_FILE, or None and why it cannot be read (missing, unreadable,
+    malformed or not a number)."""
     try:
         with open(PRESSURE_FILE, encoding="ascii") as f:
             for line in f:
@@ -278,22 +281,25 @@ def memory_pressure() -> float | None:
                     for field in line.split()[1:]:
                         name, _, value = field.partition("=")
                         if name == "avg10":
-                            return float(value)
-    except (OSError, ValueError, KeyError):
-        return None
-    return None
+                            full = float(value)
+                            return (full, "") if full == full else (None, f"{PRESSURE_FILE} says avg10={value}")
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        return None, f"cannot read {PRESSURE_FILE}: {e}"
+    return None, f"{PRESSURE_FILE} has no `full avg10`"
 
 
 class Pacer:
     """The run's pace: tick() once for each entry a walk reads. Every PRESSURE_EVERY ticks it reads the
-    memory pressure, and while `full avg10` is over PRESSURE_FULL it sleeps and reads again. Once the
-    run has waited PRESSURE_WAIT seconds in all, pressure over the line pauses the walk out: tick()
-    says False, and the step stops, keeping what it had not yet decided."""
+    memory pressure, and while `full avg10` is over PRESSURE_FULL, or cannot be read, it sleeps and
+    reads again. Once the run has waited PRESSURE_WAIT seconds in all, pressure over the line pauses
+    the walk out: tick() says False, the step stops, keeping what it had not yet decided, and the run
+    ends there (main)."""
 
     def __init__(self) -> None:
         self.ticks = 0
         self.waited = 0
         self.paused = False
+        self.unread = ""
 
     def tick(self) -> bool:
         if self.paused:
@@ -302,14 +308,20 @@ class Pacer:
         if self.ticks % PRESSURE_EVERY:
             return True
         began = self.waited
-        while (full := memory_pressure()) is not None and full > PRESSURE_FULL:
+        while True:
+            full, why = memory_pressure()
+            if full is not None and full <= PRESSURE_FULL:
+                break
+            if why and why != self.unread:  # an unreadable pressure counts as over the line
+                self.unread = why
+                say(f"memory pressure: {why}; taking it as over {PRESSURE_FULL}")
             if self.waited >= PRESSURE_WAIT:
                 self.paused = True
-                say(f"paused out on memory pressure: full avg10 {full} is over {PRESSURE_FULL} after "
-                    f"{self.waited} s of waiting in this run; the step stops here")
+                say(f"paused out on memory pressure: full avg10 {'unreadable' if full is None else full} is over "
+                    f"{PRESSURE_FULL} after {self.waited} s of waiting in this run; the run stops here")
                 return False
             if self.waited == began:
-                say(f"memory pressure: full avg10 {full} is over {PRESSURE_FULL}; waiting")
+                say(f"memory pressure: full avg10 {'unreadable' if full is None else full} is over {PRESSURE_FULL}; waiting")
             time.sleep(PRESSURE_SLEEP)
             self.waited += PRESSURE_SLEEP
         if self.waited > began:
@@ -321,9 +333,19 @@ PACER = Pacer()
 
 
 def run_lock() -> int | None:
-    """The run's flock on LOCK, held until it exits, so one run walks at a time; None, said, when
-    another run holds it. OSError when LOCK cannot be opened."""
-    fd = os.open(LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    """The run's flock on LOCK, held until it exits, so one removing run walks at a time; None, said,
+    when another run holds it. LOCK's directory is made if missing (mode 0755) and must be this
+    run's (root's) and writable by nobody else, so no other user can make or hold the file first.
+    OSError when it is not, or LOCK cannot be opened."""
+    directory = os.path.dirname(LOCK)
+    try:
+        os.mkdir(directory, 0o755)
+    except FileExistsError:
+        pass
+    st = os.lstat(directory)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise PermissionError(f"{directory} is not a directory of this run's user that only it may write")
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -1824,7 +1846,7 @@ def main(argv: list[str]) -> int:
         print("agent-clean: --apply removes, and needs every process read whole: run as root (sudo)", file=sys.stderr)
         return 2
     try:
-        if run_lock() is None:
+        if apply and run_lock() is None:  # a dry run removes nothing, so it takes no lock
             return 0
     except OSError as e:
         print(f"agent-clean: cannot take the run's lock {LOCK}: {e}", file=sys.stderr)
@@ -1837,13 +1859,11 @@ def main(argv: list[str]) -> int:
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
         steps.append(step)
-        PACER.paused = False
         # A step that raises, or a SIGTERM (systemd's time limit), still gets its log line and its
         # notice, and the run exits 1, so a crash never reads as a quiet run.
         try:
             disks()
             STEPS[name](step)
-            step.paused = PACER.paused
             disks()
         except Exception as e:  # noqa: BLE001 - any error must be recorded, then the run fails
             step.ok = False
@@ -1852,6 +1872,15 @@ def main(argv: list[str]) -> int:
             say(f"{name}: stopped by {step.error}")
             if isinstance(e, Terminated):
                 break
+        # A spent wait on memory pressure ends the run: no later step walks or removes.
+        if PACER.paused:
+            step.paused = True
+            step.ok = False
+            step.error = "paused out on memory pressure"
+            later = names[names.index(name) + 1:]
+            if later:
+                say(f"paused out on memory pressure: {', '.join(later)} not run")
+            break
     ok = all(s.ok for s in steps)
     record(steps, ok, started, before)
     return 0 if ok else 1
