@@ -13,14 +13,16 @@ of this file. Nothing else cleans the disks.
 sudo /usr/local/sbin/agent-clean session-tmp       # the timer's steps need root; this is its root-owned copy
 ```
 
-Without `--apply` it removes nothing. Each step prints the disks' free space (`df`) before and after
-it: a `du` of these trees does not finish in minutes, and `df` answers at once. It exits 0 when every
+Without `--apply` it removes nothing. A run prints `df -h` of `/mnt/nvme` and `/mnt/scratch` before
+and after it, and a line `removed <path>` for each directory it removes: a `du` of these trees does
+not finish in minutes, and `df` answers at once. It exits 0 when every
 check it ran had an answer and every removal worked, 1 otherwise, and 2 on a step it does not know.
 `session-tmp`, `scratch-mktemp` and `stale-tmp` refuse to run unless the run is root, and exit 1.
 
 ## What it keeps
 
-Whatever its age, it keeps:
+What a directory holds never keeps it: a dead directory goes whole, unpushed commits, uncommitted
+changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
 
 - **anything a running process holds**: a path that is, or is under, the working directory or root
   (of any of its threads), executable, an open file (in any thread's fd table) or a mapped file of a
@@ -36,16 +38,7 @@ Whatever its age, it keeps:
   one in the same ways, both as the box names it and as the host path its mount gives it (with the
   host's root bound at `/workspace`, the box's `/workspace/used` is the host's `/used`). A box that has a parent of the path bound (every box has all of `~/src`)
   does not hold the path by that alone;
-- **uncommitted or unpushed work**: a change or an untracked file `git status` shows, a commit on no
-  remote branch (on `HEAD` or on any local branch; `session-tmp` and `scratch-mktemp` fetch every
-  remote first), a stash, and in a jj workspace a change no remote bookmark has or a file jj has
-  not recorded (one too large to snapshot, or untracked). A submodule's repository, under the
-  parent's `.git/modules` (even after `git submodule deinit`), goes with the parent and is checked
-  as a whole repository;
 - **anything with a filesystem mounted in it**;
-- **a folder with an `OWNER` file**: `scripts/work-dir` writes one for a lane that wants its directory
-  kept. No step here removes it, or enters it to delete a file; owned entries are
-  `devbox/session-scratch-reap`'s. A folder with no `OWNER` goes once the rules below allow it;
 - **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
   give back.
 
@@ -54,10 +47,7 @@ it was about, and the run exits 1. What processes hold is read for this user's p
 `/proc`, and for every process in each running container from inside that container, as root there.
 A process that exits while it is read is skipped. A live one whose read fails, a container whose
 scan fails or does not finish, or a tool the container lacks makes the scan incomplete, and an
-incomplete scan keeps everything its step would remove. One kind of check keeps without failing the
-run: in `session-tmp` and `scratch-mktemp`, a git, jj or fetch call that fails or runs past 60 s,
-and a walk of a folder that does not finish in 120 s, keep the folder as UNKNOWN, which the run's
-log counts.
+incomplete scan keeps everything its step would remove.
 
 The kernel does not let this user inspect some processes: another user's outside a container, and
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
@@ -69,30 +59,30 @@ any error on a live one, a permission error too, makes the scan incomplete.
 
 | step | what goes | and only when |
 | --- | --- | --- |
-| `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers the shared `GOCACHE`, Go's default `~/.cache/go-build`, each worktree's own and each agent box's | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache. It is renamed away first, so a build that starts meanwhile makes a new one |
+| `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers the shared `GOCACHE`, Go's default `~/.cache/go-build`, each worktree's own and each agent box's | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache |
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
-| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, through `git worktree remove`, then `git worktree prune` | nothing holds it and it holds no work: no uncommitted change or untracked file, no commit on HEAD that is on neither a remote branch nor a local one (a detached HEAD's own commits), no commit a detached HEAD left when it moved on that only its HEAD reflog holds, no repository with work anywhere in it, ignored folders too, since `git worktree remove` takes those, and no ignored file outside the build outputs a tool makes again (`node_modules`, `target`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `dist`, `build`, `bazel-*`, `buck-out`, `.gradle`, `.next`, `.turbo`, `.cache`): an ignored `.env`, data file or note keeps it. A branch's commits stay in the repository when its worktree goes. A worktree git refuses to remove without `--force` (locked, changed since the checks, or holding a submodule) is kept, not a failure. The dry run counts the ignored entries in each, which go with it |
-| `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp`, whole; anything else there (a file, a symlink) is left and counted | it passes the folder rule, below |
-| `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole | it passes the folder rule. A named folder (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`), and the mktemp names whose suffix lacks one of the three (about 4 in 10), `gocache` (the shared `GOCACHE` every session uses, on a deny list whatever its name) and anything not a directory (a swap file) are never touched |
+| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then `git worktree prune` in its repository, so its branch can be checked out again | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
+| `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp`, whole; anything else there (a file, a symlink) is left and counted | it is dead, below |
+| `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole | it is dead. A named folder (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`), and the mktemp names whose suffix lacks one of the three (about 4 in 10), `gocache` (the shared `GOCACHE` every session uses, on a deny list whatever its name) and anything not a directory (a swap file) are never touched |
 | `stale-tmp` | as root: each regular file of the box user's under `/tmp`, `/mnt/scratch/<user>/tmp` and `/mnt/nvme/<user>/tmp`, in batches of 5,000 with the count and bytes of each | its mtime and ctime are both over 2 days old, and no process may reach it: it is not a file a process holds, not beside a file a process has open or mapped, and not below a process's working directory, root or tool directory (the parent of its executable's `bin`), or a directory its arguments or environment name. A working directory at a root keeps only the root's own files. It never enters a repository, a folder with an `OWNER` file, another filesystem or a service's private `/tmp` (`systemd-private-*`, `snap-private-tmp`), whose processes name what they hold there as `/tmp/...`. Each directory is opened without following a symlink and checked to be the one listed, and each file is unlinked relative to it, so a directory swapped for a symlink never leads out of the root. Directories stay |
 | `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and the tags of each image no container uses that is over 7 days old and that a registry can give back: the tag's repository names a registry host (`gcr.io/...`, `localhost:5000/...`) and the image holds a digest from that repository | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A local build's tags stay. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
 
-**The folder rule** (`session-tmp`, `scratch-mktemp`): no process holds the folder; it has no `OWNER`
-file (`scripts/work-dir` writes one for a lane that wants its directory kept); nothing in it changed
-(mtime or ctime: the disk is mounted `noatime`) for 2 days; every file in it is the box user's or
-root's; no filesystem is mounted in it and no bare repository is in it; and every git repository and
-jj workspace in it, at any depth, holds no work. Before a commit counts as unpushed, every remote of
-its checkout is fetched, since a remote-tracking branch may be behind what was pushed; a fetch that
-fails keeps the folder. Git and jj run as the checkout's owner (`runuser -u <owner> -- timeout 60`),
-never as root: as root git refuses another user's checkout, and a root fetch would leave root-owned
-objects in the user's `.git`. A commit any reflog of a repository names (HEAD's too) that no remote
-branch has keeps the folder, since a commit made and then reset away is reachable from the reflogs
-alone. Liveness is read again just before the removal, and once more after the folder is renamed
-away: its age and repositories are checked again, and then, last before `rm`, every process is
-read again, the containers' too. A folder a process took up since, or one with a change or work
-new since the first checks, is renamed back and kept. A read of `/proc` that fails its floors or freshness, that last one included, stops
-the step. A folder that passes goes whole, root's leftovers in it too; one that fails keeps everything in it, root's files included.
+**A dead directory** (`session-tmp`, `scratch-mktemp`): no process holds it (no working directory,
+root, open or mapped file, or path named in arguments or environment at or under it, on the host or
+in a box), no filesystem is mounted in it, and the directory itself has not changed for 2 days (its
+own mtime and ctime: an entry made, renamed or removed directly in it changes them; the disk is
+mounted `noatime`). What it holds does not count. A dead directory goes whole, root's and other
+users' files included, with `rm -rf --one-file-system`, one directory at a time.
+
+Every step removes a directory the same way, in this order with nothing slow between: it waits out
+memory pressure; it checks again that nothing holds the directory and nothing is mounted in it,
+against a read of `/proc`, the boxes' too, at most 60 s old (read again when older), and its own
+last check (no Go build, no Bazel server); it checks that the directory is still under its root,
+with no symlink at the root or between, and resolves under the root; then it runs `rm`. A read that
+fails its floors or freshness stops the step; a root setting that is not an absolute path, or a
+directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
+a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
@@ -114,13 +104,13 @@ up a run missed while the box was down. Each run may take 5 hours (`TimeoutStart
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
 second one, the timer's or one by hand, says so and exits 0. A dry run removes nothing and takes no
-lock. Every 500 entries a walk reads `full avg10` from `/proc/pressure/memory`; while it is over
-10, or cannot be read as a finite share from 0 to 100, the walk sleeps 15 s and reads again, up to
-20 minutes in all for the run.
-Past that the step stops, logs "paused out on memory pressure", and keeps everything it had not yet
-decided, and the run ends: no later step runs, and the run fails and tells the box-health lead. The unit
-runs at `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so
-the page cache and slab its walks fill are reclaimed before any other process's memory. The lock,
+lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
+avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
+to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
+stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
+run ends: no later step runs, and the run fails and tells the box-health lead. The unit runs at
+`Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so the
+page cache and slab its walks and removals fill are reclaimed before any other process's memory. The lock,
 the thresholds and the cap are settings (`devbox/agent-clean`'s header).
 
 Root runs a root-owned copy: `installers/agent-clean-timer.sh` copies `devbox/agent-clean` to
@@ -131,11 +121,11 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). It reads again every 100 folders, and whenever its read is 10 minutes
-old. The floors and the limits are settings (`devbox/agent-clean`'s header).
+longer than 10 minutes (stale). Every step reads again right before an `rm`, after any wait on
+memory pressure, whenever its read is over 60 s old. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
-keeps by reason (`held`, `recent`, `work`, `unknown`, `owner-file`, `other-user`, `mount`, ...), the
+keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
 directories `stale-tmp` did not enter and why, and the free and total bytes of `/mnt/scratch` and
 `/mnt/nvme` before and after. `journalctl -u agent-clean` has every line it printed.
 
