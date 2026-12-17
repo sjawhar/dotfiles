@@ -1798,7 +1798,7 @@ class HostScan(unittest.TestCase):
                 with self.subTest(case=case):
                     proc = self.real_mount_proc(Path(tmp) / f"proc-{len(names)}-{fd_mnt}-{case[:6]}", dead / "sub",
                                                 dead / "open", fd_mnt)
-                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp}):
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
                         m = load_agent_clean()
                     real_readlink = os.readlink
 
@@ -1831,7 +1831,7 @@ class HostScan(unittest.TestCase):
             (dead / "sub").mkdir(parents=True)
             _ = (dead / "open").write_text("x", encoding="utf-8")
             proc = self.real_mount_proc(Path(tmp) / "proc", dead / "sub", dead / "open", self.real_mount_id(dead))
-            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp}):
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
                 m = load_agent_clean()
             real_mount_id = m.mount_id
             scan = m.Scan()
@@ -1839,6 +1839,57 @@ class HostScan(unittest.TestCase):
                 m.scan_host(scan)
             scan.finish()
             self.assertTrue(any("/cwd (" in p and "is on mount 999" in p for p in scan.problems), scan.problems)
+
+    def test_a_path_that_vanishes_while_it_is_checked_is_skipped_only_when_that_is_confirmed(self) -> None:
+        # Sol's check of 5d349a7b: a stat, or an O_PATH open, of a live thread's working directory that
+        # gave ENOENT was skipped as gone, so the directory was lost. It is skipped only when its
+        # thread is leaving, or, for an fd, when the fd table no longer lists it.
+        exiting = "4242 (x) R 1 1 1 0 -1 4\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            mnt = self.real_mount_id(dead)
+            for n, (case, failing, link, then, stops) in enumerate((
+                    ("a live thread's working directory: stat", "stat", "task/4242/cwd", None, True),
+                    ("a live thread's working directory: O_PATH", "mount_id", "task/4242/cwd", None, True),
+                    ("a leaving thread's working directory: stat", "stat", "task/4242/cwd", "leave", False),
+                    ("a leaving thread's working directory: O_PATH", "mount_id", "task/4242/cwd", "leave", False),
+                    ("an fd closed after the table was listed", "stat", "fd/3", "close", False),
+                    ("an fd still listed", "stat", "fd/3", None, True))):
+                with self.subTest(case=case):
+                    proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
+                        m = load_agent_clean()
+                    target = str(proc / "4242" / link)
+                    real_stat, real_mount_id = os.stat, m.mount_id
+
+                    def vanish(path: str, then: str | None = then, proc: Path = proc) -> None:
+                        if then == "leave":
+                            _ = (proc / "4242" / "task" / "4242" / "stat").write_text(exiting, encoding="utf-8")
+                        elif then == "close":
+                            (proc / "4242" / "fd" / "3").unlink()
+                        raise FileNotFoundError(2, "No such file or directory", path)
+
+                    def stat(path: Any, *args: Any, target: str = target, failing: str = failing, **kwargs: Any) -> Any:
+                        if failing == "stat" and str(path) == target:
+                            vanish(str(path))
+                        return real_stat(path, *args, **kwargs)
+
+                    def mount_id(link: str, info: str | None = None, target: str = target, failing: str = failing) -> Any:
+                        if failing == "mount_id" and link == target:
+                            vanish(link)
+                        return real_mount_id(link, info)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m, "mount_id", side_effect=mount_id):
+                        m.scan_host(scan)
+                    scan.finish()
+                    if stops:
+                        self.assertTrue(any(f"{target} (" in p and "vanished while its thread lives" in p for p in scan.problems),
+                                        scan.problems)
+                    else:
+                        self.assertEqual(scan.problems, [])
 
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,

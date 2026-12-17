@@ -130,7 +130,8 @@ the run or keeps its log line from being written.
 Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
 AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
-AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
+AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
+links lead to the files, checked as /proc's are); AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
 cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_FILE_BATCH
 (files per stale-tmp batch), and those above.
 """
@@ -164,6 +165,9 @@ USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.
         or pwd.getpwuid(os.getuid()).pw_name)
 PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
 REAL_PROC = os.path.realpath(PROC) == "/proc"
+# A scratch /proc whose fd, cwd, root, exe and map_files links lead to the files themselves, as
+# /proc's magic links do (AGENT_CLEAN_PROC_LINKS=1): only then are they checked (check).
+CHECK_LINKS = REAL_PROC or os.environ.get("AGENT_CLEAN_PROC_LINKS") == "1"
 PF_KTHREAD = 0x00200000
 PF_EXITING = 0x00000004
 # kcmp(2), to tell whether a thread shares its process's fd table, by machine.
@@ -945,7 +949,11 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         for line in f.read().decode(errors="replace").splitlines():
             parts = line.split(None, 5)
             if len(parts) == 6:  # each mapped file is checked once, through its first range
-                add(parts[5], "file", None if parts[5] in mapped else os.path.join(src, "map_files", parts[0]))
+                # map_files is the process's (a thread has none), and names a range without the
+                # leading zeros maps prints.
+                start, _, end = parts[0].partition("-")
+                ranged = f"{int(start, 16):x}-{int(end, 16):x}" if start and end else parts[0]
+                add(parts[5], "file", None if parts[5] in mapped else os.path.join(d, "map_files", ranged))
                 mapped.add(parts[5])
     add_cmdline(scan, src, add)
     with open(os.path.join(src, "environ"), "rb") as f:
@@ -998,10 +1006,37 @@ def scan_host(scan: Scan) -> None:
         inode) at one of HOSTS, the host paths PATH was taken to. A mount the view does not show (a
         lazily detached one names its files from its own root, fs/d_path.c) makes the read incomplete
         for every such filesystem; another file at HOSTS, or none, for that file's filesystem. So a
-        wrong translation of any kind keeps what it might be."""
+        wrong translation of any kind keeps what it might be. LINK vanishing (ENOENT, ESRCH) is
+        skipped only when that is confirmed: an fd its thread's fd table no longer lists, or a thread
+        that is leaving; anything else of a live thread that vanishes makes the read incomplete."""
+
+        def vanished(e: OSError) -> None:
+            owner, name = os.path.split(link)
+            table = os.path.basename(owner)
+            if table in ("fd", "map_files"):
+                if table == "fd":
+                    try:
+                        if name not in os.listdir(owner):
+                            return  # the fd was closed after its table was listed
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass  # the thread is gone or going: asked below
+                    except OSError as err:
+                        scan.problems.append(f"cannot list {owner} again after {link} vanished: {err}")
+                        return
+                owner = os.path.dirname(owner)
+            try:
+                if leaving(owner):
+                    return  # the thread exits, or begins to: it holds nothing it will use
+            except OSError:
+                pass
+            scan.problems.append(f"{link} ({path}) vanished while its thread lives: {e}")
+
+        if not CHECK_LINKS:
+            return
         try:
             st = os.stat(link)
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError) as e:
+            vanished(e)
             return
         except OSError as e:
             if ROOT:
@@ -1012,7 +1047,8 @@ def scan_host(scan: Scan) -> None:
             return
         try:
             mnt = mount_id(link, info)
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError) as e:
+            vanished(e)
             return
         except OSError as e:
             if ROOT:
