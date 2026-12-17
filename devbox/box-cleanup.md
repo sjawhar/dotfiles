@@ -28,8 +28,9 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   (of any of its threads), executable, an open file (in any thread's fd table) or a mapped file of a
   process, or a path in its arguments or environment (a `TMPDIR`, an `AGENT_SESSION_SCRATCH`). An
   argument or environment value is held whole, and in its pieces split at `=`, `:` and `,`, so a name
-  with a space or a comma counts. A process whose main thread has exited is read through its other
-  threads, and a live thread that cannot be read makes the scan incomplete;
+  with a space or a comma counts. A process whose main thread has exited, or is exiting, is read
+  through its other threads, the next one when the one read starts exiting during the read, and a
+  live thread that cannot be read makes the scan incomplete;
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
   ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. The
   table of every network namespace any thread is in is read through a live thread in it, the next
@@ -45,7 +46,8 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
 **Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
 it was about, and the run exits 1. What processes hold is read for this user's processes from
 `/proc`, and for every process in each running container from inside that container, as root there.
-A process that exits while it is read is skipped. A live one whose read fails, a container whose
+A process that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it
+releases its memory, files and working directory), is skipped. A live one whose read fails, a container whose
 scan fails or does not finish, or a tool the container lacks makes the scan incomplete, and an
 incomplete scan keeps everything its step would remove.
 

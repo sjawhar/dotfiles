@@ -14,8 +14,9 @@ thing it was about; a scan of the processes that is not complete keeps everythin
 remove. What a process holds is read from /proc for this user's processes (working directory,
 executable, root, open files, mapped files, paths in its arguments and environment, every live
 thread's working directory and root and every fd table a thread has of its own, a live thread that
-cannot be read making the scan incomplete; a process whose main thread has exited is read through a
-live thread; an argument or environment value is held whole, and in its
+cannot be read making the scan incomplete; a process whose main thread has exited, or is exiting,
+is read through a live thread, the next one when that one starts exiting during the read, and a
+process every thread of which is exiting is skipped; an argument or environment value is held whole, and in its
 pieces split at `=`, `:` and `,`),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a live thread in it, one that is
@@ -125,6 +126,7 @@ USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.
 PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
 REAL_PROC = os.path.realpath(PROC) == "/proc"
 PF_KTHREAD = 0x00200000
+PF_EXITING = 0x00000004
 # kcmp(2), to tell whether a thread shares its process's fd table, by machine.
 KCMP = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
 KCMP_FILES = 2
@@ -466,20 +468,27 @@ def stat_fields(pid_dir: str) -> list[str] | None:
     return raw.rsplit(")", 1)[-1].split()
 
 
-def state_of(pid_dir: str) -> str | None:
-    """The process's one-letter state, or None when it is gone. OSError when it cannot be read."""
-    fields = stat_fields(pid_dir)
-    return fields[0] if fields else None
+def leaving(task_dir: str) -> bool:
+    """True when the process or thread at TASK_DIR is gone or going: no stat, a zombie or dead
+    state, or PF_EXITING in its stat flags. The kernel sets PF_EXITING first thing in do_exit and
+    then releases the task's memory, files and working directory, so its exe, cwd and environ stop
+    reading (ENOENT, ESRCH) while its state still says it runs; it returns to user space no more,
+    so it holds nothing it will use. OSError when its state cannot be read."""
+    fields = stat_fields(task_dir)
+    if fields is None or fields[0] in ("Z", "X"):
+        return True
+    try:
+        return len(fields) > 6 and int(fields[6]) & PF_EXITING != 0
+    except ValueError:
+        return False
 
 
 def live_dir(pid_dir: str) -> str | None:
-    """Where to read a live process: PID_DIR itself; when only its main thread has exited (a zombie
-    leader whose other threads still run, and hold their working directory and files), the
-    directory of one of those threads; None when it is gone. OSError when its state cannot be read."""
-    state = state_of(pid_dir)
-    if state in (None, "X"):
-        return None
-    if state != "Z":
+    """Where to read a live process: PID_DIR itself; when its main thread has exited or is exiting
+    (`leaving`) while its other threads still run, and hold their working directory and files, the
+    directory of one of those threads; None when every thread is leaving. OSError when a state
+    cannot be read."""
+    if not leaving(pid_dir):
         return pid_dir
     try:
         tasks = os.listdir(os.path.join(pid_dir, "task"))
@@ -487,13 +496,14 @@ def live_dir(pid_dir: str) -> str | None:
         return None
     for tid in tasks:
         task = os.path.join(pid_dir, "task", tid)
-        if state_of(task) not in (None, "Z", "X"):
+        if not leaving(task):
             return task
     return None
 
 
 def exited(pid_dir: str) -> bool:
-    """True when the process is gone. One whose state cannot be read counts as alive."""
+    """True when the process is gone or every thread of it is exiting (`live_dir`). One whose
+    state cannot be read counts as alive."""
     try:
         return live_dir(pid_dir) is None
     except OSError:
@@ -614,6 +624,77 @@ def net_namespace(src: str) -> str:
     return os.readlink(os.path.join(src, "ns", "net"))
 
 
+def read_whole(scan: Scan, pid: str, d: str, src: str, own: str, namespaces: dict[str, list[str]]) -> None:
+    """What process PID (its /proc directory D) holds, read through SRC: D itself, or one of its live
+    threads when its main thread is leaving (live_dir). OSError when a read fails."""
+    for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
+        scan.add(os.readlink(os.path.join(src, name)), kind)
+    src_tid = os.path.basename(src) if src != d else pid
+    for tid in os.listdir(os.path.join(d, "task")):
+        task = os.path.join(d, "task", tid)
+        # The state is read keeping its error: a live thread whose state cannot be read is a
+        # process not read whole. A thread that is leaving holds nothing it will use.
+        if leaving(task):
+            continue
+        try:
+            for name in ("cwd", "root"):
+                scan.add(os.readlink(os.path.join(task, name)), "tree")
+            if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
+                namespace = net_namespace(task)
+                if namespace != own:
+                    namespaces.setdefault(namespace, []).append(task)
+            # A thread with an fd table of its own holds files its process's table does not show.
+            if tid == src_tid or shares_files(src_tid, tid):
+                continue
+            fds = os.listdir(os.path.join(task, "fd"))
+            scan.fds += len(fds)
+            for fd in fds:
+                try:
+                    scan.add(os.readlink(os.path.join(task, "fd", fd)), "file")
+                except FileNotFoundError:
+                    continue
+        except FileNotFoundError:
+            if not exited(task):
+                raise  # a live thread that cannot be read: the process is not read whole
+    fd_dir = os.path.join(src, "fd")
+    fds = os.listdir(fd_dir)
+    scan.fds += len(fds)
+    for fd in fds:
+        try:
+            scan.add(os.readlink(os.path.join(fd_dir, fd)), "file")
+        except FileNotFoundError:
+            continue  # closed while the directory was read
+    with open(os.path.join(src, "maps"), "rb") as f:
+        for line in f.read().decode(errors="replace").splitlines():
+            parts = line.split(None, 5)
+            if len(parts) == 6:
+                scan.add(parts[5], "file")
+    add_cmdline(scan, src)
+    with open(os.path.join(src, "environ"), "rb") as f:
+        for word in f.read().split(b"\0"):
+            for path in text_paths(word.decode(errors="replace"), env=True):
+                scan.add(path)
+
+
+def read_live(scan: Scan, pid: str, d: str, src: str, own: str, namespaces: dict[str, list[str]]) -> None:
+    """read_whole, and when SRC starts leaving while the process is read through it (`leaving`:
+    it exits, or begins to, and its exe, cwd and environ stop reading), the same read again
+    through the process's next live thread: the process lives on in its other threads, and what
+    they hold counts. OSError when a read fails otherwise, or every thread of the process is
+    leaving, which the caller skips as an exited process."""
+    while True:
+        try:
+            read_whole(scan, pid, d, src, own, namespaces)
+            return
+        except OSError:
+            if not leaving(src):
+                raise  # a live process or thread that cannot be read: not read whole
+            following = live_dir(d)
+            if following is None:
+                raise
+            src = following
+
+
 def scan_host(scan: Scan) -> None:
     """This user's processes, read whole; of the rest, only their arguments; and every bound unix
     socket of the network namespaces its threads are in: each namespace's table is read through one
@@ -624,10 +705,11 @@ def scan_host(scan: Scan) -> None:
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
     its /proc entries). Such a process is named, and the paths in its arguments are held; any other
     error on a live process makes the scan incomplete. As root, every process is read whole, and any
-    error on a live one, a permission error too, makes the scan incomplete. A process that exits
-    while it is read is skipped, and so is a kernel thread, which holds no path. A process whose main
-    thread has exited is read through a live thread, and every live thread's working directory and
-    root are read (a thread may have unshared them), and its fd table when it has one of its own."""
+    error on a live one, a permission error too, makes the scan incomplete. A process that exits, or
+    begins to (`leaving`), while it is read is skipped, and so is a kernel thread, which holds no
+    path. A process whose main thread is leaving is read through a live thread, the next one when
+    that one starts leaving during the read, and every live thread's working directory and root
+    are read (a thread may have unshared them), and its fd table when it has one of its own."""
     me = os.getuid()
     whose = "" if ROOT else ", this user's"
     seen_self = False
@@ -664,53 +746,7 @@ def scan_host(scan: Scan) -> None:
                 pass  # under hidepid another user's arguments are hidden too
             continue
         try:
-            for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
-                scan.add(os.readlink(os.path.join(src, name)), kind)
-            src_tid = os.path.basename(src) if src != d else pid
-            for tid in os.listdir(os.path.join(d, "task")):
-                task = os.path.join(d, "task", tid)
-                # The state is read keeping its error: a live thread whose state cannot be read is a
-                # process not read whole.
-                if state_of(task) in (None, "Z", "X"):
-                    continue
-                try:
-                    for name in ("cwd", "root"):
-                        scan.add(os.readlink(os.path.join(task, name)), "tree")
-                    if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
-                        namespace = net_namespace(task)
-                        if namespace != own:
-                            namespaces.setdefault(namespace, []).append(task)
-                    # A thread with an fd table of its own holds files its process's table does not show.
-                    if tid == src_tid or shares_files(src_tid, tid):
-                        continue
-                    fds = os.listdir(os.path.join(task, "fd"))
-                    scan.fds += len(fds)
-                    for fd in fds:
-                        try:
-                            scan.add(os.readlink(os.path.join(task, "fd", fd)), "file")
-                        except FileNotFoundError:
-                            continue
-                except FileNotFoundError:
-                    if not exited(task):
-                        raise  # a live thread that cannot be read: the process is not read whole
-            fd_dir = os.path.join(src, "fd")
-            fds = os.listdir(fd_dir)
-            scan.fds += len(fds)
-            for fd in fds:
-                try:
-                    scan.add(os.readlink(os.path.join(fd_dir, fd)), "file")
-                except FileNotFoundError:
-                    continue  # closed while the directory was read
-            with open(os.path.join(src, "maps"), "rb") as f:
-                for line in f.read().decode(errors="replace").splitlines():
-                    parts = line.split(None, 5)
-                    if len(parts) == 6:
-                        scan.add(parts[5], "file")
-            add_cmdline(scan, src)
-            with open(os.path.join(src, "environ"), "rb") as f:
-                for word in f.read().split(b"\0"):
-                    for path in text_paths(word.decode(errors="replace"), env=True):
-                        scan.add(path)
+            read_live(scan, pid, d, src, own, namespaces)
         except PermissionError as e:
             if exited(d):
                 continue

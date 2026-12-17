@@ -1240,6 +1240,91 @@ class HostScan(unittest.TestCase):
         self.assertEqual(len(scan.problems), 1, scan.problems)
         self.assertRegex(scan.problems[0], r"process 4242 could not be read whole: \[Errno 13\].*/task/4243/stat")
 
+    def test_a_process_that_leaves_while_it_is_read(self) -> None:
+        # On a busy machine a process, or the thread it is read through, often exits while it is
+        # read: the kernel sets PF_EXITING and releases its memory, files and working directory
+        # while its state still says it runs, so exe, cwd and environ give ENOENT or ESRCH. Such a
+        # read made the whole scan incomplete. Now a process whose reading thread leaves is read
+        # again through its next live thread, a process every thread of which leaves is skipped,
+        # and any other error on a live one still makes the scan incomplete.
+        exiting = 0x00000004
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            (proc / "net").mkdir(parents=True)
+            _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+            d = proc / "4242"
+
+            def task(where: Path, tid: str, state: str = "S", flags: int = 0) -> None:
+                """A task whose working directory, executable and root are a directory of its own."""
+                held = Path(tmp) / "held" / tid
+                held.mkdir(parents=True, exist_ok=True)
+                (where / "fd").mkdir(parents=True, exist_ok=True)
+                _ = (where / "stat").write_text(f"{tid} (x) {state} 1 1 1 0 -1 {flags}\n", encoding="utf-8")
+                for name in ("cmdline", "environ", "maps"):
+                    _ = (where / name).write_text("", encoding="utf-8")
+                for name in ("cwd", "exe", "root"):
+                    (where / name).symlink_to(held)
+
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            real_readlink = os.readlink
+            read_through: list[str] = []
+
+            def leave(case: str, p: str) -> None:
+                """What happens to process 4242 as the exe of the task at P is read, in CASE."""
+                where = Path(p).parent
+                if case == "its reading thread exits":
+                    shutil.rmtree(where)
+                elif case == "its reading thread begins to exit":
+                    _ = (where / "stat").write_text(f"{where.name} (x) R 1 1 1 0 -1 {exiting}\n", encoding="utf-8")
+                elif case == "it exits whole":
+                    shutil.rmtree(d)
+                elif case == "it begins to exit whole":
+                    for stat in d.rglob("stat"):
+                        tid = stat.parent.name
+                        _ = stat.write_text(f"{tid} (x) R 1 1 1 0 -1 {exiting}\n", encoding="utf-8")
+                else:  # "a live thread cannot be read"
+                    raise OSError(5, "Input/output error", p)
+                raise FileNotFoundError(2, "No such file or directory", p)
+
+            cases = {
+                # case: (the leader's state and flags, the threads, whether it is held, problems)
+                "its reading thread exits": (("Z", 0), ("4243", "4244"), True, 0),
+                "its reading thread begins to exit": (("Z", 0), ("4243", "4244"), True, 0),
+                "it exits whole": (("S", 0), ("4242",), False, 0),
+                "it begins to exit whole": (("S", 0), ("4242",), False, 0),
+                "a live thread cannot be read": (("S", 0), ("4242",), False, 1),
+            }
+            for case, ((state, flags), tids, held, problems) in cases.items():
+                for root in (False, True):
+                    with self.subTest(case=case, root=root):
+                        shutil.rmtree(d, ignore_errors=True)
+                        task(d, "4242", state, flags)
+                        for tid in tids:
+                            task(d / "task" / tid, tid)
+                        read_through.clear()
+
+                        def readlink(path: Any, *args: Any, case: str = case, **kwargs: Any) -> Any:
+                            p = str(path)
+                            if not read_through and p.endswith("/exe") and str(d) in p:
+                                read_through.append(Path(p).parent.name)
+                                leave(case, p)
+                            return real_readlink(path, *args, **kwargs)
+
+                        scan = m.Scan()
+                        with mock.patch.object(m, "ROOT", root), mock.patch.object(m.os, "readlink", readlink):
+                            m.scan_host(scan)
+                        scan.finish()
+                        self.assertEqual(len(read_through), 1, "4242 was never read, so the case shows nothing")
+                        self.assertEqual(len(scan.problems), problems, scan.problems)
+                        if problems:
+                            self.assertIn("process 4242", scan.problems[0])
+                            self.assertIn("could not be read whole: [Errno 5]", scan.problems[0])
+                        if held:
+                            survivor = next(t for t in tids if t != read_through[0])
+                            self.assertIsNotNone(scan.user_of(str(Path(tmp) / "held" / survivor)),
+                                                 "the process was not read through its live thread")
+
 
 FAKE_NS = "net:[4026599999]"
 
