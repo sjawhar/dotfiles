@@ -3013,6 +3013,44 @@ class InProcess(unittest.TestCase):
         self.live_process(["import time; print('in', flush=True); time.sleep(60)", f"{up}/proc/self/cwd/../active"], here)
         self.scanned_keeps(active)
 
+    def test_a_walk_through_procfs_self_is_never_shared(self) -> None:
+        # Sol's check of ecb87a5d: two live processes, in a/here and b/here, name
+        # /proc/self/cwd/../active; each reaches its own active, but the walk of the same absolute text
+        # was shared, and b's active went. A walk through procfs's self or a process's link is the
+        # thread's own now.
+        actives = []
+        for name in ("a", "b"):
+            (self.root / name / "here").mkdir(parents=True)
+            active = self.root / name / "active"
+            (active / "work").mkdir(parents=True)
+            actives.append(active)
+            self.live_process(["import time; print('in', flush=True); time.sleep(60)", "/proc/self/cwd/../active"],
+                              self.root / name / "here")
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(*actives)
+        self.assertTrue(all((a / "work").is_dir() for a in actives))
+        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+
+    def test_procfs_self_is_placed_by_its_nspid_as_well_as_its_start_time(self) -> None:
+        # Sol's check of ecb87a5d: the target is NSpid 1001 42; an inner procfs shows it as 42, and an
+        # unrelated 1001 with the same start time; the start time alone picked 1001. The candidate's
+        # own NSpid there must also be the rest of the target's.
+        def entry(at: Path, nspid: str) -> None:
+            at.mkdir(parents=True)
+            _ = (at / "status").write_text(f"Name:\tx\nNSpid:\t{nspid}\n", encoding="utf-8")
+            _ = (at / "stat").write_text("7 (x) S " + " ".join(["0"] * 18) + " 500 0 0\n", encoding="utf-8")
+
+        host, inner = self.root / "host" / "77", self.root / "inner"
+        entry(host, "1001\t42")
+        entry(inner / "1001", "1001")  # unrelated, the same number and start time
+        entry(inner / "42", "42")  # the target
+        fd = os.open(inner, os.O_PATH | os.O_DIRECTORY)
+        try:
+            self.assertEqual(self.m.proc_numbers(fd, str(host)), ("42", "42"))
+        finally:
+            os.close(fd)
+
     def test_a_thread_that_moves_while_it_is_read_never_stands_for_another(self) -> None:
         # Sol's check of 2b91fbc8: two processes name ../active from a/here; one moves to b/here between
         # the stat that keyed the shared walk and the walk itself, so what it reached from b/here was
