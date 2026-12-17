@@ -2727,7 +2727,8 @@ class InProcess(unittest.TestCase):
         os.chmod(candidate, 0o755)
 
         def enter(path: Path) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(["sudo", "-n", "-u", "nobody", "sh", "-c", 'cd "$1"', "sh", str(path)],
+            # bash, not sh: dash's cd says "can't cd to" with no errno.
+            return subprocess.run(["sudo", "-n", "-u", "nobody", "bash", "-c", 'cd "$1"', "bash", str(path)],
                                   capture_output=True, text=True, check=False)
 
         if enter(candidate / "sub").returncode != 0:
