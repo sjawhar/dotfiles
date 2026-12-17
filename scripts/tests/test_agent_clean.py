@@ -361,7 +361,7 @@ class AgentClean(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertTrue(out.exists(), r.stdout)
         self.assertRegex(r.stdout, r"process \d+ could not be read whole: \[Errno 13\]")
-        self.assertIn("the scan of what processes hold is not complete", r.stdout)
+        self.assertIn("buck2: the read of /proc is not complete", r.stdout)  # live_read stops the step
 
     @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_as_root_every_process_is_read_and_a_kernel_thread_is_no_failure(self) -> None:
