@@ -1582,7 +1582,7 @@ class HostScan(unittest.TestCase):
     STACKS = {
         # ab0fe8b4: a tmpfs stacked on a bind at the same point hid the bind, which went unheld.
         "a bind under a tmpfs stacked on its point": (
-            "12 11 8:9 /sami/dead /workspace/stack\n13 12 0:88 / /workspace/stack tmpfs\n", "/", "/srv/sami/dead"),
+            "12 11 8:9 /sami/dead /workspace/stack\n13 12 0:88 / /workspace/stack tmpfs\n", "/workspace/stack/f", "/srv/sami/dead"),
         # 23a3dd62: a child on the top bind (new) made the bind under it (old) the top.
         "a child on the top mount": (
             "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
@@ -1644,8 +1644,8 @@ class HostScan(unittest.TestCase):
 
     def test_a_hidden_mount_on_a_cleaned_filesystem_keeps_everything(self) -> None:
         # Option (b) of Sol's check of fb2ad0b2: the resolver stays, but where a box hides a mount of a
-        # filesystem a step cleans (here /mnt/scratch's, 259:3), its paths' host places are not taken
-        # on trust: the read is not complete, and the steps remove nothing.
+        # filesystem a step cleans (here /mnt/scratch's, 259:3), a path a process holds there may be on
+        # the hidden mount: the read is not complete, and the steps remove nothing.
         with tempfile.TemporaryDirectory() as tmp:
             for case, (rows, cwd, _) in self.STACKS.items():
                 with self.subTest(case=case):
@@ -1660,6 +1660,37 @@ class HostScan(unittest.TestCase):
                     scan.finish()
                     self.assertTrue(scan.problems)
                     self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
+
+    def test_a_service_with_a_private_tmp_doubts_only_what_it_holds_under_a_hidden_mount(self) -> None:
+        # CI at dcbda4b3: a root run's own bind mount under /tmp propagated into services whose /tmp is
+        # a private bind mounted over it, so in their views the bind was hidden, and every run there
+        # stopped. Such a view doubts only a path its process holds under the hidden mount's point.
+        # A namespace made before the bind with private propagation lacks it, and doubts nothing.
+        bind = "/tmp/x/session-tmp/dead/mnt"
+        private_tmp = ("20 19 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                       "21 20 8:1 /tmp/systemd-private-abc/tmp /tmp rw - ext4 /dev/sda1 rw\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, mounts, cwd, doubted in (
+                    ("a private tmp over the bind, holding a private file", private_tmp + f"22 20 8:1 /src {bind} rw - ext4 /dev/sda1 rw\n",
+                     "/tmp/own-file", False),
+                    ("a private tmp over the bind, holding a path under it", private_tmp + f"22 20 8:1 /src {bind} rw - ext4 /dev/sda1 rw\n",
+                     f"{bind}/f", True),
+                    ("a namespace that lacks the bind", private_tmp, "/tmp/own-file", False)):
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    proc.mkdir()
+                    self.fake_view_process(proc, mounts, mounts, cwd)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    if doubted:
+                        self.assertTrue(scan.problems)
+                        self.assertIn(f"holds {bind}/f, where its mounts hide a mount on a filesystem this cleans, at {bind}",
+                                      scan.problems[0])
+                    else:
+                        self.assertEqual((scan.problems, scan.scoped), ([], []))
 
     def test_a_root_a_glob_finds_on_another_filesystem_counts_as_cleaned(self) -> None:
         # Sol's check of f36c6d97: the cleaned filesystems came from each root glob cut at its first

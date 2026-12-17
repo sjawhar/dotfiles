@@ -31,9 +31,10 @@ outside it has no known host path and makes the scan incomplete. Each mount of s
 as in use, one another is stacked on too, and so is the directory it is mounted on (through its
 parent mount, by mount ID); a path is on the mount the kernel's walk reaches: from the root, into
 the mount mounted at each prefix on the mount reached so far, and onto each mount stacked there
-(proc_pid_mountinfo(5), field 2). A view that hides a mount of a filesystem a step cleans (one
-stacked over, or on one stacked over) makes the scan incomplete: where its paths are on the host is
-not taken on trust. An overlay's lower, upper, work and data directories are held as trees in use,
+(proc_pid_mountinfo(5), field 2). A path a process holds at or under a mount of a filesystem a step
+cleans that its view hides (stacked over, or on one stacked over) makes the scan incomplete: it may
+be on the hidden mount or on what covers it. A view that only lacks a host mount, or hides one
+where its processes hold nothing, doubts nothing. An overlay's lower, upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
@@ -749,7 +750,7 @@ class MountSpaces:
         # A view's mounts by the mount they are mounted on ("" for one whose parent the view does not
         # show: its root, or what a chroot shows) and their mount point.
         self.kids: dict[tuple[str, int, int], dict[tuple[str, str], list[Mount]]] = {}
-        self.doubts: dict[tuple[str, int, int], str] = {}  # a view's hidden mount on a cleaned filesystem
+        self.doubts: dict[tuple[str, int, int], list[str]] = {}  # the points of a view's hidden cleaned mounts
         self.roots: dict[tuple[str, int, int], str] = {}  # a view's root, from its namespace's root
         self.cache: dict[tuple[tuple[str, int, int], str], list[str]] = {}
 
@@ -764,18 +765,25 @@ class MountSpaces:
     def table(self, key: tuple[str, int, int], pid_dir: str) -> list[Mount]:
         """KEY's mounts, read through the process at PID_DIR the first time, with KEY's root. OSError
         when they cannot be. A mount on a filesystem the steps clean that the walk from the root does
-        not reach at its own point (stacked over, or on a mount stacked over) is a doubt: where the
-        view's paths are on the host is then not certain, and the caller keeps everything."""
+        not reach at its own point (stacked over, or on a mount stacked over) is a doubt at that
+        point: a path the view's process holds there may be on it or on what covers it (doubt)."""
         if key not in self.tables:
             self.roots[key] = os.readlink(os.path.join(pid_dir, "root"))
             mounts = mountinfo(os.path.join(pid_dir, "mountinfo"))
             self.tables[key] = mounts
             ids = self.ids[key] = {m.id: m for m in mounts}
             self.kids[key] = mount_tree(mounts)
-            hidden = next((m for m in mounts if m.dev in self.cleaned and self.seen(key, m.point) is not m), None)
-            if hidden is not None:
-                self.doubts[key] = hidden.point
+            hidden = sorted({m.point for m in mounts if m.dev in self.cleaned and self.seen(key, m.point) is not m})
+            if hidden:
+                self.doubts[key] = hidden
         return self.tables[key]
+
+    def doubt(self, key: tuple[str, int, int], path: str) -> str | None:
+        """The point of a hidden cleaned mount of KEY (table) at or above PATH, as KEY's mountinfo
+        names it, or None. A view that merely lacks a host mount, or hides one under a mount of its
+        own (a service's private /tmp over a bind that propagated in), doubts nothing it does not
+        hold there."""
+        return next((p for p in self.doubts.get(key, ()) if path == p or path.startswith(p.rstrip("/") + "/")), None)
 
     def seen(self, key: tuple[str, int, int], path: str) -> Mount | None:
         """The mount PATH is on in KEY (walk)."""
@@ -958,9 +966,6 @@ def scan_host(scan: Scan) -> None:
             return scan.add
         fresh = view not in spaces.tables
         table = spaces.table(view, through)
-        if fresh and view in spaces.doubts:
-            scan.problems.append(f"the mounts of {through} hide a mount on a filesystem this cleans, at "
-                                 f"{spaces.doubts[view]}: where its paths are on the host is not certain")
         if fresh:  # a bind mount into a container is in use while the container runs
             for mount in table:
                 # Every mount, one another hides too: its own directory, and the one it is mounted
@@ -986,6 +991,11 @@ def scan_host(scan: Scan) -> None:
                     scan.problems.append(f"the process at {through} holds {path}, outside its root "
                                          f"{spaces.roots[view]}: where that is on the host is not known")
                     return
+            hidden = spaces.doubt(view, where)
+            if hidden is not None:
+                scan.problems.append(f"the process at {through} holds {path}, where its mounts hide a mount on a "
+                                     f"filesystem this cleans, at {hidden}: where it is on the host is not certain")
+                return
             for host in spaces.to_host(view, where):
                 scan.add(host, kind)
         return translated
