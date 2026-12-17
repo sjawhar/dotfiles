@@ -91,10 +91,12 @@ before and after. With AGENT_CLEAN_NOTIFY=1 it tells the box-health lead over En
 AGENT_CLEAN_FREE_GIB (300) GiB free after it. AGENT_CLEAN_ENVOY_URL overrides the box user's
 ~/.config/legion/envoy.json.
 
-Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
+Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), AGENT_CLEAN_BOX_PROC
+(the /proc the in-container scan reads), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
 AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
-AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_FILE_BATCH
+AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
+cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_FILE_BATCH
 (files per stale-tmp batch), and those above.
 """
 
@@ -124,6 +126,8 @@ ROOT = os.geteuid() == 0
 USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
         or pwd.getpwuid(os.getuid()).pw_name)
 PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
+# The /proc the in-container scan reads (BOX_SCRIPT): a container's own, or a scratch one in a test.
+BOX_PROC = os.environ.get("AGENT_CLEAN_BOX_PROC", "/proc")
 REAL_PROC = os.path.realpath(PROC) == "/proc"
 PF_KTHREAD = 0x00200000
 PF_EXITING = 0x00000004
@@ -152,6 +156,16 @@ MESSAGE_LIMIT = 600
 
 def setting(name: str, default: int) -> int:
     return int(os.environ.get(name, str(default)))
+
+
+def temp_cutoff() -> float:
+    """The moment before which a thing that has not changed since counts as old: AGENT_CLEAN_TEMP_AGE
+    seconds ago (2 days), or the moment AGENT_CLEAN_TEMP_BEFORE names, a test's, so that the time
+    a run takes to start cannot turn a file it made just now into an old one."""
+    before = os.environ.get("AGENT_CLEAN_TEMP_BEFORE")
+    if before:
+        return float(before)
+    return time.time() - setting("AGENT_CLEAN_TEMP_AGE", 172800)
 
 
 MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
@@ -183,8 +197,10 @@ Keep = tuple[str, str]
 # entry. A process whose main thread has exited is read through one of its live threads. A process
 # whose state cannot be read, one it cannot read whole while it is still alive (a live thread of it
 # too), or a tool it lacks, gives a MARK-ERR line; a process or thread that exits while it is read is
-# skipped.
+# skipped. Its one argument is the /proc it reads: /proc in a container, a scratch one in a test
+# (AGENT_CLEAN_BOX_PROC).
 BOX_SCRIPT = r"""
+p=${1:-/proc}
 for t in cat ls readlink tr; do
     command -v "$t" >/dev/null 2>&1 || { echo "AGENT-CLEAN-ERR the container has no $t"; exit 0; }
 done
@@ -235,31 +251,31 @@ dump() {
     e=$(tr '\0' '\n' <"$2/environ") || return 1
     printf '%s\n' "$e" | tag E
 }
-for d in /proc/[0-9]*; do
+for d in "$p"/[0-9]*; do
     st=$(state "$d")
     case $st in
         "" | X) continue ;;
-        "?") echo "AGENT-CLEAN-ERR the state of process ${d#/proc/} could not be read"; continue ;;
+        "?") echo "AGENT-CLEAN-ERR the state of process ${d#"$p"/} could not be read"; continue ;;
     esac
     src=$(live "$d" "$st"); rc=$?
     [ "$rc" = 1 ] && continue
     if [ "$rc" = 2 ]; then
-        echo "AGENT-CLEAN-ERR the state of a thread of process ${d#/proc/} could not be read"
+        echo "AGENT-CLEAN-ERR the state of a thread of process ${d#"$p"/} could not be read"
         continue
     fi
     if out=$(dump "$d" "$src" 2>/dev/null); then
         printf '%s\n' "$out"
     else
         live "$d" "$(state "$d")" >/dev/null
-        [ $? = 1 ] || echo "AGENT-CLEAN-ERR process ${d#/proc/} could not be read"
+        [ $? = 1 ] || echo "AGENT-CLEAN-ERR process ${d#"$p"/} could not be read"
     fi
 done
-if sockets=$(cat /proc/net/unix); then
+if sockets=$(cat "$p"/net/unix); then
     printf '%s\n' "$sockets" | while read -r _1 _2 _3 _4 _5 _6 _7 path; do
         case $path in /*) printf 'U %s\n' "$path";; esac
     done
 else
-    echo "AGENT-CLEAN-ERR /proc/net/unix could not be read"
+    echo "AGENT-CLEAN-ERR $p/net/unix could not be read"
 fi
 echo AGENT-CLEAN-DONE
 """
@@ -834,7 +850,7 @@ def scan_boxes(scan: Scan) -> None:
             scan.problems.append(f"docker inspect {cid[:12]} failed: {e}")
             continue
         mounts.sort(key=lambda mount: len(mount[0]), reverse=True)
-        x = run(["docker", "exec", "-u", "0", cid, "sh", "-c", BOX_SCRIPT], timeout=300)
+        x = run(["docker", "exec", "-u", "0", cid, "sh", "-c", BOX_SCRIPT, "sh", BOX_PROC], timeout=300)
         if x is None or x.returncode != 0:
             scan.problems.append(f"the scan inside {cid[:12]} failed: {x.stderr.strip() if x else 'could not run it'}")
             continue
@@ -1243,7 +1259,7 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
         return
     step.scan = live
     step.read = lambda: live_read(step, quiet=True)
-    cutoff = time.time() - setting("AGENT_CLEAN_TEMP_AGE", 172800)
+    cutoff = temp_cutoff()
     stopped = ""
     for n, (root, entry) in enumerate(entries):
         why = step.guarded(entry, step.scan) or dir_age(entry, cutoff)
@@ -1316,7 +1332,7 @@ def step_stale_tmp(step: Step) -> None:
     if guard is None:
         return
     batch = setting("AGENT_CLEAN_FILE_BATCH", 5000)
-    cutoff = time.time() - setting("AGENT_CLEAN_TEMP_AGE", 172800)
+    cutoff = temp_cutoff()
     uid = box_uid()
     scanned = batches = batch_bytes = 0
     verb = "removed" if step.apply else "would remove"

@@ -55,7 +55,7 @@ case "$1 $2" in
     "inspect --format") fail mounts; echo "${STUB_DOCKER_MOUNTS:-[]}" ;;
     "exec -u")
         fail exec
-        if [[ -n "${STUB_DOCKER_EXEC_REAL:-}" ]]; then exec env PATH="$STUB_DOCKER_EXEC_PATH" sh -c "$7"; fi
+        if [[ -n "${STUB_DOCKER_EXEC_REAL:-}" ]]; then exec env PATH="$STUB_DOCKER_EXEC_PATH" sh -c "$7" "${@:8}"; fi
         printf '%b' "${STUB_DOCKER_EXEC_OUT:-AGENT-CLEAN-DONE\n}" ;;
     "image ls") fail image-ls; printf '%s\n' ${STUB_DOCKER_IMAGES:-} ;;
     "image inspect") fail image-inspect; echo "${STUB_DOCKER_IMAGES_JSON:-[]}" ;;
@@ -195,38 +195,56 @@ class AgentClean(unittest.TestCase):
                          str(path))
 
     def fake_proc(self, pid: int, state: str = "S", comm: str = "x", cmdline: bytes = b"x\0",
-                  fd: str = "dir") -> Path:
-        """A process of this user, with one thread, in a scratch /proc that has an empty unix socket
-        table. FD "protected" makes its fd directory one this user may not list, as the kernel makes it
-        for a process this user may not inspect; "broken" makes it a file, a read that fails for any
-        other reason."""
-        proc = self.root / "proc"
+                  fd: str = "dir", *, name: str = "proc", cwd: Path = Path("/"), exe: Path = Path("/"),
+                  files: tuple[Path, ...] = (), thread_root: Path | None = None) -> Path:
+        """A process of this user, with one thread, in a scratch /proc (ROOT/NAME) that has an empty
+        unix socket table; its working directory, executable and open FILES as named. FD "protected"
+        makes its fd directory one this user may not list, as the kernel makes it for a process this
+        user may not inspect; "broken" makes it a file, a read that fails for any other reason.
+        THREAD_ROOT adds a second, live thread whose root is that path, as one that unshared its
+        filesystem attributes and chrooted. A row reads this /proc, not the machine's, so what else
+        runs on the machine cannot change its answer."""
+        proc = self.root / name
         (proc / "net").mkdir(parents=True, exist_ok=True)
         _ = (proc / "net" / "unix").write_text("Num       RefCount Protocol Flags    Type St Inode Path\n", encoding="utf-8")
         d = proc / str(pid)
-        d.mkdir(parents=True)
-        if fd == "broken":
-            _ = (d / "fd").write_text("", encoding="utf-8")
-        else:
-            (d / "fd").mkdir()
-        _ = (d / "stat").write_text(f"{pid} ({comm}) {state} 1 1 1\n", encoding="utf-8")
+        # The main thread's own entry, as /proc has one: its state, working directory, root and fds.
+        main = d / "task" / str(pid)
+        main.mkdir(parents=True)
+        for where in (d, main):
+            if fd == "broken":
+                _ = (where / "fd").write_text("", encoding="utf-8")
+            else:
+                (where / "fd").mkdir()
+                for n, path in enumerate(files, start=3):
+                    (where / "fd" / str(n)).symlink_to(path)
+            _ = (where / "stat").write_text(f"{pid} ({comm}) {state} 1 1 1\n", encoding="utf-8")
+            (where / "cwd").symlink_to(cwd)
+            (where / "root").symlink_to("/")
+            if fd == "protected":
+                (where / "fd").chmod(0)
+                self.addCleanup((where / "fd").chmod, 0o755)
         _ = (d / "comm").write_text(comm + "\n", encoding="utf-8")
         _ = (d / "cmdline").write_bytes(cmdline)
         _ = (d / "environ").write_bytes(b"")
         _ = (d / "maps").write_text("", encoding="utf-8")
-        for name in ("cwd", "exe", "root"):
-            (d / name).symlink_to("/")
-        (d / "task" / str(pid)).mkdir(parents=True)
-        (d / "task" / str(pid) / "cwd").symlink_to("/")
-        if fd == "protected":
-            (d / "fd").chmod(0)
-            self.addCleanup((d / "fd").chmod, 0o755)
+        (d / "exe").symlink_to(exe)
+        if thread_root is not None:
+            task = d / "task" / str(pid + 1)
+            (task / "fd").mkdir(parents=True)
+            _ = (task / "stat").write_text(f"{pid + 1} ({comm}) S 1 1 1\n", encoding="utf-8")
+            (task / "cwd").symlink_to("/")
+            (task / "root").symlink_to(thread_root)
         return proc
 
     def aged(self) -> dict[str, str]:
-        """An age short enough that what the test made is already old."""
-        time.sleep(1.2)
-        return {"AGENT_CLEAN_TEMP_AGE": "1"}
+        """What the test made so far counts as old, and what it makes after this call as recent, however
+        long the run then takes to start: the cutoff is the moment of the call (AGENT_CLEAN_TEMP_BEFORE).
+        A file's times come from the kernel's coarse clock, which lags by up to a tick, so the call
+        returns only once that clock has passed the moment."""
+        moment = time.time()
+        time.sleep(0.05)
+        return {"AGENT_CLEAN_TEMP_BEFORE": repr(moment)}
 
     def git(self, *args: str, cwd: Path) -> str:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
@@ -358,8 +376,8 @@ class AgentClean(unittest.TestCase):
                 self.assertIn(said, r.stdout)
 
     def test_the_container_scan_fails_on_a_missing_tool_and_on_a_process_it_cannot_read(self) -> None:
-        # The real in-container scan, run here: without readlink it says so; as this user, every other
-        # user's live process is one it cannot read.
+        # The real in-container scan, run here over a scratch /proc: without readlink it says so, and a
+        # live process whose fds it may not list, as another user's, is one it cannot read.
         out = self.buck_outs("old")["old"]
         bare = self.root / "bare-bin"
         bare.mkdir()
@@ -367,13 +385,15 @@ class AgentClean(unittest.TestCase):
             found = shutil.which(tool)
             assert found is not None
             (bare / tool).symlink_to(found)
+        host = self.fake_proc(4242, name="host-proc")
+        box = self.fake_proc(4343, name="box-proc", fd="protected")
         cases = [("no readlink", str(bare), "the container has no readlink")]
-        if not IS_ROOT and any(os.stat(f"/proc/{p}").st_uid != os.getuid() for p in os.listdir("/proc") if p.isdigit()):
-            cases.append(("another user's process", os.environ["PATH"], "could not be read"))
+        if not IS_ROOT:
+            cases.append(("a process it cannot read", os.environ["PATH"], "process 4343 could not be read"))
         for case, path, said in cases:
             with self.subTest(case=case):
-                r = self.clean("buck2", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1",
-                               STUB_DOCKER_EXEC_PATH=path)
+                r = self.clean("buck2", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1", STUB_DOCKER_EXEC_PATH=path,
+                               AGENT_CLEAN_PROC=str(host), AGENT_CLEAN_BOX_PROC=str(box))
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertTrue(out.exists(), r.stdout)
                 self.assertIn(said, r.stdout)
@@ -483,12 +503,15 @@ class AgentClean(unittest.TestCase):
     def test_the_box_scan_is_incomplete_when_a_state_or_a_thread_cannot_be_read(self) -> None:
         # Sol's review of 2461c423: a box process whose stat could not be read was taken for gone. Sol's
         # re-review of 4b7b3815: a live thread whose working directory could not be read, or whose
-        # state read as unreadable, was passed over, and no thread's root was read at all.
+        # state read as unreadable, was passed over, and no thread's root was read at all. The box's
+        # /proc is a scratch one holding a process with a second, live thread.
         out = self.buck_outs("old")["old"]
-        cases = (("a process's state", "cat", "*/stat", r"the state of process \d+ could not be read"),
-                 ("a thread's state", "cat", "*/task/*/stat", r"(the state of a thread of )?process \d+ could not be read"),
-                 ("a thread's working directory", "readlink", "*/task/*/cwd", r"process \d+ could not be read"),
-                 ("a thread's root", "readlink", "*/task/*/root", r"process \d+ could not be read"))
+        host = self.fake_proc(4242, name="host-proc")
+        box = self.fake_proc(4343, name="box-proc", thread_root=Path("/"))
+        cases = (("a process's state", "cat", "*/4343/stat", r"the state of process 4343 could not be read"),
+                 ("a thread's state", "cat", "*/task/*/stat", r"(the state of a thread of )?process 4343 could not be read"),
+                 ("a thread's working directory", "readlink", "*/task/*/cwd", r"process 4343 could not be read"),
+                 ("a thread's root", "readlink", "*/task/*/root", r"process 4343 could not be read"))
         for case, failing, pattern, said in cases:
             with self.subTest(case=case):
                 tools = self.root / f"box-bin-{failing}-{len(pattern)}"
@@ -502,45 +525,24 @@ class AgentClean(unittest.TestCase):
                         _ = (tools / tool).write_text(f'#!/bin/sh\ncase "$1" in {pattern}) exit 1 ;; esac\nexec {found} "$@"\n',
                                                       encoding="utf-8")
                         (tools / tool).chmod(0o755)
-                # As root, so every other read of the real /proc this scan runs against works.
-                r = self.as_root("buck2", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1", STUB_DOCKER_EXEC_PATH=str(tools))
+                r = self.clean("buck2", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1", STUB_DOCKER_EXEC_PATH=str(tools),
+                               AGENT_CLEAN_PROC=str(host), AGENT_CLEAN_BOX_PROC=str(box))
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertRegex(r.stdout, f"the scan inside c1 is not complete: AGENT-CLEAN-ERR {said}")
                 self.assertTrue(out.exists(), r.stdout)
 
     def test_a_thread_with_a_root_of_its_own_keeps_it(self) -> None:
         # Sol's re-review of 4b7b3815: a thread that unshared its filesystem attributes and chrooted
-        # held its root unseen, on the host and in a box.
+        # held its root unseen, on the host and in a box. The process is one of a scratch /proc whose
+        # second thread's root is the path; nothing else names it.
         out = self.buck_outs("chroot-of-a-thread")["chroot-of-a-thread"]
-        if not SUDO:
-            self.skipTest(NEEDS_SUDO)
-        # The path comes on stdin, so no argument or environment names it; the process ends when its
-        # stdin closes.
-        code = ("import ctypes, os, sys, threading\n"
-                "path = sys.stdin.readline().strip()\n"
-                "def work():\n"
-                "    if ctypes.CDLL(None, use_errno=True).unshare(0x200) != 0:  # CLONE_FS\n"
-                "        print('no unshare', flush=True); return\n"
-                "    os.chroot(path); print('ok', flush=True); threading.Event().wait()\n"
-                "threading.Thread(target=work, daemon=True).start()\n"
-                "sys.stdin.read(); os._exit(0)\n")
-        p = subprocess.Popen(["sudo", "-n", sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, text=True)
-        assert p.stdin is not None and p.stdout is not None
-        self.addCleanup(p.wait)
-        self.addCleanup(p.stdin.close)
-        _ = p.stdin.write(f"{out}\n")
-        p.stdin.flush()
-        said = p.stdout.readline().strip()
-        if said == "no unshare":
-            self.skipTest("this machine refuses unshare(CLONE_FS)")
-        self.assertEqual(said, "ok")
-        r = self.as_root("buck2")
+        proc = self.fake_proc(4242, thread_root=out)
+        r = self.clean("buck2", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep {out}: a process holds {out}", r.stdout)
-        # The scan a box runs, run here as root against this machine's /proc, names the thread's root.
-        box = subprocess.run(["sudo", "-n", "sh", "-c", load_agent_clean().BOX_SCRIPT], capture_output=True, text=True,
-                             timeout=300, check=False)
+        # The scan a box runs, over the same /proc, names the thread's root.
+        box = subprocess.run(["sh", "-c", load_agent_clean().BOX_SCRIPT, "sh", str(proc)], capture_output=True,
+                             text=True, timeout=60, check=False)
         self.assertIn(f"C {out}\n", box.stdout)
 
     def test_a_thread_with_an_fd_table_of_its_own_keeps_what_it_has_open(self) -> None:
@@ -804,10 +806,10 @@ class AgentClean(unittest.TestCase):
         self.root_file(t / "roots")
         age = self.aged()
         _ = (t / "recent").write_text("x", encoding="utf-8")
-        self.hold(t / "cwd", "cwd")
-        self.hold(files["open/held"], "file")
-        self.started([str(tool), "120"], str(tool))
-        r = self.as_root("--apply", "stale-tmp", **age)
+        # One process of a scratch /proc holds the rest: its working directory, an open file, and an
+        # executable whose tool directory it may reach. The machine's own processes play no part.
+        proc = self.fake_proc(4242, cwd=t / "cwd", exe=tool, files=(files["open/held"],))
+        r = self.as_root("--apply", "stale-tmp", AGENT_CLEAN_PROC=str(proc), **age)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for gone in ("loose", "open/sub/deeper", "plain/f"):
             self.assertFalse(files[gone].exists(), (gone, r.stdout))
@@ -926,8 +928,9 @@ class AgentClean(unittest.TestCase):
 
     def test_go_caches_go_whole_unless_a_go_build_runs_or_a_file_is_open(self) -> None:
         free, held = self.go_cache("a"), self.go_cache("b")
-        self.hold(held / "ab" / "entry-d", "file")
-        r = self.clean("--apply", "go-caches")
+        # A scratch /proc with one process, no Go build, which has a file of HELD open.
+        proc = self.fake_proc(4242, comm="sleep", files=(held / "ab" / "entry-d",))
+        r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(free.exists(), r.stdout)
         self.assertEqual(list(free.parent.iterdir()), [], "it went whole, in place")
@@ -991,7 +994,9 @@ class AgentClean(unittest.TestCase):
         r = self.clean("--apply", "bazel", AGENT_CLEAN_PROC=str(proc))
         self.assertTrue(shared.exists(), r.stdout)
         self.assertIn(f"keep {shared}: a Bazel server runs (4242 x)", r.stdout)
-        r = self.clean("--apply", "bazel")
+        # The same scratch /proc with the server gone: its one process is no Bazel server.
+        _ = (proc / "4242" / "cmdline").write_bytes(b"sleep\x00120\x00")
+        r = self.clean("--apply", "bazel", AGENT_CLEAN_PROC=str(proc))
         self.assertFalse(shared.exists(), r.stdout)
 
     # --- buck2 ---------------------------------------------------------------------------------
