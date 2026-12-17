@@ -2,16 +2,20 @@ name: omp-extensions-test
 
 # A bad gate file stops every feature of omp/extensions/experiments on the dev box, so every change
 # to omp/extensions runs its tests. The push trigger covers a change pushed to main with no pull
-# request, such as the one-line change that turns a gate off.
+# request, such as the one-line change that turns a gate off. The bash gate's tests load the omp
+# release mise.toml's omp pin builds on (omp/extensions/__tests__/omp-interceptor.ts), so a change
+# to mise.toml runs them too.
 on:
   push:
     branches: [main]
     paths:
       - "omp/extensions/**"
+      - "mise.toml"
       - ".github/workflows/omp-extensions-test.yml"
   pull_request:
     paths:
       - "omp/extensions/**"
+      - "mise.toml"
       - ".github/workflows/omp-extensions-test.yml"
 
 permissions:

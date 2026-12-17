@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { intercept } from "../experiments/bash-gate-core";
-import { DEFAULT_RULES, OMP } from "./omp-interceptor";
+import { DEFAULT_RULES, LOADED_OMP_VERSION, OMP, OMP_VERSION } from "./omp-interceptor";
 
 // Every tool a rule of omp's defaults names, so each rule can block.
 const TOOLS = ["bash", "read", "grep", "glob", "edit", "write", "hub"];
@@ -9,6 +9,12 @@ const ARMS = [
 	["on", true],
 	["off", false],
 ] as const;
+
+// omp's defaults change between releases (19.4.10 dropped the `nohup` and trailing `&` rule), so the
+// rows below hold only for the omp the dev box runs.
+test("the omp under test is the release mise.toml's omp pin builds on", () => {
+	expect(LOADED_OMP_VERSION).toBe(OMP_VERSION);
+});
 
 describe("a read-only rule (read, grep, glob)", () => {
 	test("on: blocks only when it matches the leading segment", () => {
