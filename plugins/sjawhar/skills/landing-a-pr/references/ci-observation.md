@@ -1,6 +1,6 @@
 # Observe CI before acting
 
-Read for red, missing or misleading checks, incomplete API responses, choosing the tests to run before a push, starting a CI run by hand, or reproducing CI locally. Find the checks from the `pr-snapshot` output; decide what ran from each job's own log and step list.
+Read for red, missing or misleading checks, incomplete API responses, starting a CI run by hand, or reproducing CI locally. Find the checks from the `pr-snapshot` output; decide what ran from each job's own log and step list.
 
 ## A complete current-head population
 
@@ -43,17 +43,16 @@ gh run rerun <run-id> -R <owner>/<repo> --failed
 
 - Checks can run a cached test-merge. When the PR's result depends on what the base holds (a migration chain, or a file both the PR and the base change), read the checkout line and the test-merge parents. A test-merge on an older base is normal, so do not hold every PR until its test-merge uses the latest base; act only when the base commits it lacks touch those files.
 - A rerun can replay the cached merge with its old base and workflow. Compare the tested head and base with the intended ones before another retry. An identical failure is a reason to inspect that input, not proof of a stale base or a flake. For failures in untouched files, reproduce at the exact head and a pristine base.
-- A conflicted PR can get no `pull_request` run: read mergeability before you blame webhooks. A mergeable head with zero runs: check trigger and path filters and commit-message skip directives. To get a run, add commits on top.
+- A conflicted PR can get no `pull_request` run: read mergeability before you blame webhooks. A mergeable head with zero runs: check trigger and path filters and commit-message skip directives. To get a run, close and reopen the PR; a skip directive in the head's message waits for the next round's push.
 - Count the CI app's suites, not another integration's queued empty suite. Re-snapshot after UNKNOWN mergeability computes. Read the gate's code before you claim how it treats UNKNOWN.
 
 ## Reproduce the workflow literally
 
-- Before the push, run the fast checks and the affected suites. The fast checks are the lint, format and typecheck commands the CI workflow runs. The affected suites are the tests of each changed file, callers' tests, and tests that list or count members (registries, inventories) touched by an addition, deletion, move or shared-factory argument; search for a sibling entry and the old module name to find them. When every render or import reads the changed config or helper, run the whole package once.
 - Use the workflow's own invocation, cwd, interpreter, arguments, heap and environment. For moved modules, collect every affected package and run each import-boundary and import-graph gate by name.
 - Compare a failing file at head, pristine base and main before you regenerate a fixture. Dirty working-copy results are not main.
 - Typecheck proof is its summary (`0 errors, 0 warnings` or the equivalent JSON), not the exit status. Before you rerun a typecheck that reported errors, read its first diagnostics: a rerun of the same command on the same tree gives the same count. Unresolved imports can mean the wrong interpreter. A typecheck that prints nothing at its heap limit is often on the wrong cwd or config: check both before you wait longer, because silence is not progress. Do not weaken the check.
 - Do not edit a tree a long run is reading. After the push, run a full local lane only for a named question, such as a merge-with-main interaction.
-- Start no whole CI run by hand on the PR's branch (a workflow dispatch, a rerun of a run that passed, an empty commit) to get the suites the PR's run skips, or to test its head again: the merge group runs those suites on the tree that lands (`developing-ci`). Check their targets first with the build tool's test of the targets the change reaches. A plan, brief or review that asks for such a run has wrong words: tell its author.
+- Start no whole CI run by hand on the PR's branch (a workflow dispatch, a rerun of a run that passed, an empty commit) to get the suites the PR's run skips, or to test its head again: the merge group runs those suites on the tree that lands (`developing-ci`). A plan, brief or review that asks for such a run has wrong words: tell its author.
 
 ## Shell and gh traps
 
