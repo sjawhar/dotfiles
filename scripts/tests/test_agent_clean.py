@@ -2998,7 +2998,8 @@ class InProcess(unittest.TestCase):
         through_link = self.quarantined(self.root / "link" / "c", "def")
         through_link.mkdir()
         out = io.StringIO()
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), contextlib.redirect_stdout(out):
+        roots = {"AGENT_CLEAN_SESSION_ROOTS": f"{root} {self.root / 'link'}"}
+        with mock.patch.dict(os.environ, roots), contextlib.redirect_stdout(out):
             self.assertFalse(self.m.restore_leftovers())  # the one through a symlink stays
         self.assertTrue((candidate / "work").is_dir(), out.getvalue())
         self.assertFalse(q.exists())
@@ -3060,7 +3061,7 @@ class InProcess(unittest.TestCase):
         q = self.quarantined(candidate)
         q.mkdir()
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "private")}), contextlib.redirect_stdout(out):
             self.assertTrue(self.m.restore_leftovers())
         self.assertTrue(candidate.is_dir())
         self.assertEqual(os.stat(self.root / "private").st_mode & 0o777, 0o700)
@@ -3086,7 +3087,8 @@ class InProcess(unittest.TestCase):
                 swapped.append(True)
             return real_mkdir(path, *args, **kwargs)
 
-        with mock.patch("os.mkdir", side_effect=mkdir), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "p1")}), \
+                mock.patch("os.mkdir", side_effect=mkdir), contextlib.redirect_stdout(io.StringIO()):
             _ = self.m.restore_leftovers()
         self.assertTrue(swapped)
         self.assertEqual(list(elsewhere.iterdir()), [], "the move back followed the symlink")
@@ -3113,6 +3115,113 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
         r = subprocess.run(["git", "-C", str(trees / "b"), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def worktree_rm_fails(self, trees: Path, drop_git: bool, *patches: Any) -> tuple[Any, str]:
+        """Run the worktree step on a and b of TREES with b's rm failing (after removing b's .git, with
+        DROP_GIT), under PATCHES; the step and what it said."""
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("name") == str(trees / "b"):
+                if drop_git:
+                    (Path(path) / ".git").unlink()  # the rm got as far as b's .git
+                return False
+            return real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}),
+                          mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out), *patches):
+                _ = stack.enter_context(patch)
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        return step, out.getvalue()
+
+    def test_a_staged_worktree_without_its_git_file_blocks_the_prune(self) -> None:
+        # Review of 76c5d6b5: the prune guard read the staged worktree's .git again, so once b's failed
+        # rm had removed it, b counted as of no repository and the prune forgot b. Each staged
+        # worktree's repository is now recorded, by device and inode, when it is staged.
+        main, trees = self.worktrees("a", "b")
+        step, out = self.worktree_rm_fails(trees, True)
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run while {trees / 'b'} is staged", out)
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    def test_a_staged_worktree_recorded_through_another_path_blocks_the_prune(self) -> None:
+        # Review of 76c5d6b5: a relative gitdir (git 2.48 --relative-paths) read from a staged name
+        # that records the worktree through another path to the same repository (/home bound from
+        # /mnt/nvme/home) gave another string, and the prune ran. The repositories are compared by
+        # device and inode now.
+        main, trees = self.worktrees("a", "b")
+        _ = (trees / "b" / ".git").write_text("gitdir: ../../.git/worktrees/b\n", encoding="utf-8")
+        top = main.parent  # the test's "src"
+        alias = self.root / "alias"
+        alias.symlink_to(top)
+        real_name = self.m.quarantine_name
+
+        def name(source: str, staging: str) -> Any:
+            return real_name(source.replace(str(top), str(alias), 1), staging)
+
+        step, out = self.worktree_rm_fails(trees, False, mock.patch.object(self.m, "quarantine_name", side_effect=name))
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run while {alias / 'repo' / '.worktrees' / 'b'} is staged", out)
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    def test_bazel_judges_an_output_base_by_its_staged_pid_file(self) -> None:
+        # Review of 76c5d6b5: after the move, the output base's own check read the pid file at the old
+        # path, which is gone, so a server that started meanwhile never kept it. It reads the staged
+        # one now.
+        root = self.root / "bazel"
+        base = root / "out"
+        (base / "server").mkdir(parents=True)
+        real_stage = self.m.stage
+
+        def stage(source: str, under: str, staging: str, name: str) -> None:
+            real_stage(source, under, staging, name)
+            _ = (Path(name) / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")  # it started
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), mock.patch.object(self.m, "stage", side_effect=stage), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("bazel", True)
+            self.m.step_bazel(step)
+        self.assertTrue((base / "server" / "server.pid.txt").exists())
+        self.assertEqual((step.removed, step.kept["running"]), (0, 1))
+
+    def test_a_staging_directory_changed_after_its_check_is_not_used(self) -> None:
+        # Review of 76c5d6b5: the staging directory was checked by path (staging_for), then used. Its
+        # handle, as opened for the move, must still be the run's user's, mode 0700, on the
+        # candidate's filesystem; else the candidate is kept and the step fails.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        opened = self.root / "opened"
+        opened.mkdir()
+        os.chmod(opened, 0o755)  # what the staging directory became after its check
+        with mock.patch.object(self.m, "staging_for", return_value=(str(opened), str(candidate), None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(candidate)
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual(list(opened.iterdir()), [])
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False))
+
+    def test_a_leftover_for_a_path_under_no_root_is_left(self) -> None:
+        # Review of 76c5d6b5: recovery moved back whatever path a staged name decoded to. Only a path
+        # under a root of a step that stages directories goes back; any other is left, and said.
+        inside = self.root / "session" / "ok"
+        q_in = self.quarantined(inside)
+        q_in.mkdir()
+        (self.root / "session").mkdir()
+        elsewhere = self.root / "etc" / "cron.d"
+        q_out = self.quarantined(elsewhere, "def")
+        q_out.mkdir()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "session")}), contextlib.redirect_stdout(out):
+            self.assertFalse(self.m.restore_leftovers())
+        self.assertTrue(inside.is_dir())
+        self.assertFalse(elsewhere.exists())
+        self.assertTrue(q_out.exists())
+        self.assertIn(f"{q_out} is staged for {elsewhere}, which is under no root", out.getvalue())
 
     def test_a_directory_on_a_bind_is_staged_at_its_filesystems_root(self) -> None:
         # Sol's check of 146e2c43: staged under a bind of part of a filesystem, a directory was left

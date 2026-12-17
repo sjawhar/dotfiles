@@ -121,10 +121,12 @@ reads held; then rm, or it is moved back. A directory goes only after a read beg
 and still within the guard age when its rm starts (read again, up to READS times, else kept), with
 the memory pressure waited out first. The next removing run moves back what a run left staged, found
 in .agent-clean-staging at every filesystem's root mount whatever the roots are now, never over
-anything. A move back opens the old path's parent part by part from / without following a symlink,
+anything, and only to a path under a root of a step that stages directories (any other it leaves,
+and reports). A move back opens the old path's parent part by part from / without following a symlink,
 making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
-its worktrees is staged. stale-tmp unlinks single files
+its worktrees is staged (by the repository's device and inode, recorded when each was staged; a
+staged directory of a repository not known, an earlier run's say, counts as one of them). stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -178,6 +180,7 @@ import bisect
 import ctypes
 import datetime
 import fcntl
+import fnmatch
 import glob
 import json
 import os
@@ -1781,8 +1784,9 @@ def restore(q: str, name: str) -> bool:
 def stage(source: str, root: str, staging: str, name: str) -> None:
     """Move the directory SOURCE, an entry under ROOT, to NAME in STAGING, never over anything,
     relative to SOURCE's parent and STAGING as opened by open_dir, and only when that parent is still
-    under ROOT: ROOT, opened the same way, is the device and inode of a directory on the parent's way
-    from /. A root or a parent swapped for a symlink since the checks leads nowhere. OSError
+    under ROOT (ROOT, opened the same way, is the device and inode of a directory on the parent's way
+    from /) and STAGING, as opened, is still the run's user's, mode 0700, on SOURCE's filesystem. A
+    root or a parent swapped for a symlink since the checks leads nowhere. OSError
     (FileExistsError when NAME is taken; PermissionError when the parent is not under ROOT now)."""
     rootfd, root_chain = open_dir(root)
     os.close(rootfd)
@@ -1792,6 +1796,10 @@ def stage(source: str, root: str, staging: str, name: str) -> None:
             raise PermissionError(1, f"{os.path.dirname(source)} is not under {root} now", source)
         to, _ = open_dir(staging)
         try:
+            st, st_source = os.fstat(to), os.stat(os.path.basename(source), dir_fd=parent, follow_symlinks=False)
+            if st.st_uid != os.geteuid() or st.st_mode & 0o777 != 0o700 or st.st_dev != st_source.st_dev:
+                raise PermissionError(1, f"{staging}, as opened, is not a directory of uid {os.geteuid()} with mode 0700 "
+                                         "on its filesystem", staging)
             rename_noreplace(os.path.basename(source), os.path.basename(name), dst_dir=to, src_dir=parent)
         finally:
             os.close(to)
@@ -1821,6 +1829,35 @@ def staged() -> list[tuple[str, str]]:
             if path is not None:
                 found.append((os.path.join(staging, e), path))
     return found
+
+
+def under_a_root(path: str) -> bool:
+    """True when PATH is under a root of a step that stages directories: under a word of its setting
+    (root_words; a glob matched part by part), so a root gone since still counts, or with one of its
+    roots there now (roots) on the way to PATH's parent from / (open_dir), so a path through a
+    filesystem's root mount (staging_dir) counts too."""
+    parts = [p for p in path.split("/") if p]
+    ids: set[tuple[int, int]] = set()
+    for name in ROOT_SETTINGS:
+        if name == "AGENT_CLEAN_STALE_ROOTS":
+            continue  # stale-tmp removes files, never stages a directory
+        for word in root_words(name):
+            want = [w for w in word.split("/") if w]
+            if os.path.isabs(word) and len(parts) > len(want) and all(fnmatch.fnmatchcase(p, w) for p, w in zip(parts, want)):
+                return True
+        try:
+            for root in roots(name):
+                fd, chain = open_dir(root)
+                os.close(fd)
+                ids.add(chain[-1])
+        except (ValueError, OSError):
+            continue
+    try:
+        fd, chain = open_dir(os.path.dirname(path))
+    except OSError:
+        return False
+    os.close(fd)
+    return bool(ids & set(chain))
 
 
 def restore_leftovers() -> bool:
@@ -1853,6 +1890,10 @@ def restore_leftovers() -> bool:
                 say(f"FAILED: {q} is staged but does not say its path; left as it is")
                 ok = False
                 continue
+            if not under_a_root(path):
+                say(f"FAILED: {q} is staged for {path}, which is under no root a step stages from; left as it is")
+                ok = False
+                continue
             if restore(q, path):
                 say(f"restored {path}, left staged by an earlier run")
             else:
@@ -1872,7 +1913,13 @@ def dir_age(path: str, cutoff: float) -> Keep | None:
     return None
 
 
-Pending = tuple[str, str, str, str, bool, Callable[[], Keep | None] | None, Callable[[], None] | None]
+Pending = tuple[str, str, str, str, bool, Callable[[str], Keep | None] | None, Callable[[], None] | None]
+
+# The repository of each directory this run staged (Step.take), by its directory's device and inode:
+# None for one that is no worktree, UNKNOWN_REPO for a worktree whose repository was not found. A
+# staged directory not listed here (an earlier run's) is of an unknown repository too (step_worktrees).
+STAGED_REPO: dict[str, tuple[int, int] | None] = {}
+UNKNOWN_REPO = (-1, -1)
 
 
 class Step:
@@ -1922,7 +1969,8 @@ class Step:
         say(f"keep {path}: {why[1]}")
 
     def take(self, path: str, root: str, writable: bool = False,
-             also: Callable[[], Keep | None] | None = None, after: Callable[[], None] | None = None) -> bool:
+             also: Callable[[str], Keep | None] | None = None, after: Callable[[], None] | None = None,
+             repo: tuple[int, int] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: wait out the memory pressure (a run
         paused out on it removes nothing more); the guard, against a read of what processes hold at
         most RECHECK_SECONDS old (read again when older, and after any wait on the pressure, however
@@ -1944,7 +1992,7 @@ class Step:
                 self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
                 return False
             self.scan = fresh
-        why = self.guarded(path, self.scan) or (also() if also else None) or inode_held(path, self.scan)
+        why = self.guarded(path, self.scan) or (also(path) if also else None) or inode_held(path, self.scan)
         if why:  # held already: not quarantined at all
             self.keep(path, why)
             return False
@@ -1986,6 +2034,7 @@ class Step:
             self.ok = False  # no free name after 5 tries, or one of the reasons above
             self.keep(path, why)
             return False
+        STAGED_REPO[q] = repo
         self.pending.append((q, path, source, staging, writable, also, after))
         if len(self.pending) >= QUARANTINE_BATCH:
             self.flush()
@@ -2027,7 +2076,7 @@ class Step:
                     fresh.inodes.setdefault(key, held)
                 self.batch_inodes.update(fresh.inodes)
                 self.scan = fresh
-                why = self.guarded(path, fresh) or self.guarded(q, fresh) or (also() if also else None)
+                why = self.guarded(path, fresh) or self.guarded(q, fresh) or (also(q) if also else None)
                 walks = not why and bool(set(fresh.inodes) - walked)
                 if walks:
                     why = inode_held(q, fresh)
@@ -2175,20 +2224,20 @@ def step_go_caches(step: Step) -> None:
         if why:
             step.keep(cache, why)
             continue
-        _ = step.take(cache, root, also=no_build)  # no Go build started while it waited
+        _ = step.take(cache, root, also=lambda _: no_build())  # no Go build started while it waited
     step.flush()
 
 
-def bazel_running(base: str) -> Keep | None:
+def bazel_running(base: str, at: str | None = None) -> Keep | None:
     """Why the Bazel directory BASE stays for a server: for the repository cache and the unpacked
     releases, any Bazel server running; for an output base, its own (a pid file it cannot read keeps
-    it)."""
+    it), read at AT, where BASE is staged, when given."""
     if os.path.basename(base) in ("cache", "install"):
         servers, problems = running("bazel")
         if problems:
             return ("unknown", f"cannot tell whether a Bazel server runs ({problems[0]})")
         return ("running", f"a Bazel server runs ({', '.join(servers)})") if servers else None
-    pid_file = os.path.join(base, "server", "server.pid.txt")
+    pid_file = os.path.join(at or base, "server", "server.pid.txt")
     if not os.path.lexists(pid_file):
         return None
     try:
@@ -2221,7 +2270,7 @@ def step_bazel(step: Step) -> None:
                     step.ok = False
                 step.keep(base, why)
                 continue
-            _ = step.take(base, root, writable=True, also=lambda base=base: bazel_running(base))
+            _ = step.take(base, root, writable=True, also=lambda at, base=base: bazel_running(base, at))
     step.flush()
 
 
@@ -2259,16 +2308,26 @@ def step_worktrees(step: Step) -> None:
     commons = {tree: worktree_common_dir(tree) for _, tree in trees}
     prunes: dict[str, Callable[[], None]] = {}
 
+    def repo_of(common: str | None) -> tuple[int, int]:
+        try:
+            st = os.stat(common) if common is not None else None
+        except OSError:
+            st = None
+        return (st.st_dev, st.st_ino) if st is not None else UNKNOWN_REPO
+
     def pruner(common: str) -> Callable[[], None]:
         # The repository forgets its removed worktrees, so their branches can be checked out again;
         # until it does, each counts as checked out at its removed path. Step.flush runs it once its
         # batch is decided, when none of the repository's trees is staged (`git worktree prune` would
         # forget a staged one, absent from its path, and it would come back broken); while any of
         # them is staged, whatever left it there (a failed rm or move back, an earlier run), it
-        # does not run.
+        # does not run: by the repository's device and inode, recorded when each was staged
+        # (STAGED_REPO), and a staged directory of an unknown repository counts as one of them.
         def prune() -> None:
+            repo = repo_of(common)
             try:
-                left = sorted(path for q, path in staged() if worktree_common_dir(path, q) == common)
+                left = sorted(path for q, path in staged()
+                              if STAGED_REPO.get(q, UNKNOWN_REPO) in (repo, UNKNOWN_REPO))
             except OSError as e:
                 say(f"FAILED: `git worktree prune` in {common} not run: cannot list what is staged: {e}")
                 step.ok = False
@@ -2290,15 +2349,14 @@ def step_worktrees(step: Step) -> None:
             step.keep(tree, why)
             continue
         common = commons[tree]
-        _ = step.take(tree, root, after=pruner(common) if common is not None else None)
+        _ = step.take(tree, root, after=pruner(common) if common is not None else None, repo=repo_of(common))
     step.flush()
 
 
-def worktree_common_dir(tree: str, at: str | None = None) -> str | None:
-    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`),
-    read at AT (where it is staged) when given, a relative gitdir taken from TREE."""
+def worktree_common_dir(tree: str) -> str | None:
+    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`)."""
     try:
-        with open(os.path.join(at or tree, ".git"), encoding="utf-8") as f:
+        with open(os.path.join(tree, ".git"), encoding="utf-8") as f:
             line = f.readline().strip()
     except OSError:
         return None
