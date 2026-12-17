@@ -920,28 +920,35 @@ class AgentClean(unittest.TestCase):
 
 @final
 class HostScan(unittest.TestCase):
-    """The host scan's socket tables, called in this process with two `sleep`s put in a network
-    namespace of their own by a replaced net_namespace."""
+    """The host scan, called in this process: its socket tables, with `sleep`s or a thread put in a
+    network namespace of their own by a replaced net_namespace, and a thread it cannot read."""
 
-    def run_scan(self, add: Any) -> tuple[Any, str]:
+    def run_scan(self, add: Any, kids: list[subprocess.Popen[bytes]], fake_for: Any) -> tuple[Any, str]:
+        """The scan, with FAKE_FOR(pid, task directory) saying which thread of KIDS is in the fake
+        namespace (a string naming its namespace instead, or None for the real one) and ADD reading the
+        socket table of each such thread."""
         m = load_agent_clean()
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
-        kids = [subprocess.Popen(["sleep", "120"]) for _ in range(2)]
         for k in kids:
             self.addCleanup(k.wait)
             self.addCleanup(k.kill)
-        fake = "net:[4026599999]"
-        dirs = {os.path.join(m.PROC, str(k.pid)): k for k in kids}
+        pids = {str(k.pid): k for k in kids}
         real_ns, real_add = m.net_namespace, m.add_unix_sockets
 
+        def kid_of(src: str) -> subprocess.Popen[bytes] | None:
+            return pids.get(os.path.relpath(src, m.PROC).split(os.sep)[0])
+
         def ns(src: str) -> str:
-            return fake if src in dirs else real_ns(src)
+            kid = kid_of(src)
+            found = fake_for(kid, src) if kid else None
+            return found or real_ns(src)
 
         def add_unix(scan: Any, table: str) -> None:
             src = os.path.dirname(os.path.dirname(table))
-            if src in dirs:
-                add(scan, table, dirs[src])
+            kid = kid_of(src)
+            if kid and fake_for(kid, src):
+                add(scan, table, kid)
             else:
                 real_add(scan, table)
 
@@ -949,7 +956,10 @@ class HostScan(unittest.TestCase):
         with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "add_unix_sockets", add_unix):
             m.scan_host(scan)
         scan.finish()
-        return scan, fake
+        return scan, FAKE_NS
+
+    def sleeps(self) -> list[subprocess.Popen[bytes]]:
+        return [subprocess.Popen(["sleep", "120"]) for _ in range(2)]
 
     def test_a_namespace_is_read_through_another_process_when_its_first_has_exited(self) -> None:
         # Sol's re-review of 4b7b3815: a namespace was dropped when the process chosen to read it exited,
@@ -964,7 +974,7 @@ class HostScan(unittest.TestCase):
                 raise FileNotFoundError(2, "No such file or directory", table)
             scan.add("/run/elsewhere/agent.1")
 
-        scan, fake = self.run_scan(add)
+        scan, fake = self.run_scan(add, self.sleeps(), lambda kid, src: FAKE_NS)
         self.assertEqual(len(read), 2, read)
         self.assertIsNotNone(scan.user_of("/run/elsewhere/agent.1"), scan.problems)
         self.assertEqual([p for p in scan.problems if fake in p], [])
@@ -973,8 +983,91 @@ class HostScan(unittest.TestCase):
         def add(scan: Any, table: str, kid: subprocess.Popen[bytes]) -> None:
             raise PermissionError(13, "Permission denied", table)
 
-        scan, fake = self.run_scan(add)
+        scan, fake = self.run_scan(add, self.sleeps(), lambda kid, src: FAKE_NS)
         self.assertEqual(len([p for p in scan.problems if fake in p]), 1, scan.problems)
+
+    def test_a_reader_that_leaves_the_namespace_gives_way_to_the_next(self) -> None:
+        # Sol's re-review of 586869e6: a reader that changed network namespace without exiting gave
+        # the other namespace's table.
+        for case in ("the next stays", "every one leaves"):
+            with self.subTest(case=case):
+                moved: set[int] = set()
+                read: list[str] = []
+
+                def add(scan: Any, table: str, kid: subprocess.Popen[bytes], case: str = case,
+                        moved: set[int] = moved, read: list[str] = read) -> None:
+                    read.append(table)
+                    if len(read) == 1 or case == "every one leaves":
+                        moved.add(kid.pid)  # it joins another namespace while its table is read
+                        scan.add("/run/wrong-namespace/agent.1")
+                        return
+                    scan.add("/run/elsewhere/agent.1")
+
+                def fake_for(kid: subprocess.Popen[bytes], src: str, moved: set[int] = moved) -> str:
+                    return "net:[4026500001]" if kid.pid in moved else FAKE_NS
+
+                scan, fake = self.run_scan(add, self.sleeps(), fake_for)
+                self.assertEqual(len(read), 2, read)
+                problems = [p for p in scan.problems if fake in p]
+                if case == "the next stays":
+                    self.assertIsNotNone(scan.user_of("/run/elsewhere/agent.1"), scan.problems)
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertEqual(len(problems), 1, scan.problems)
+                    self.assertIn("left it", problems[0])
+
+    def test_a_thread_in_a_namespace_of_its_own_has_its_table_read(self) -> None:
+        # Sol's re-review of 586869e6: only the main thread's network namespace was read.
+        code = ("import threading, time\n"
+                "threading.Thread(target=time.sleep, args=(120,)).start(); print('ok', flush=True); time.sleep(120)\n")
+        kid = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        assert kid.stdout is not None
+        self.assertEqual(kid.stdout.readline().strip(), b"ok")
+        worker = next(t for t in os.listdir(f"/proc/{kid.pid}/task") if t != str(kid.pid))
+        read: list[str] = []
+
+        def add(scan: Any, table: str, kid: subprocess.Popen[bytes]) -> None:
+            read.append(table)
+            scan.add("/run/thread-namespace/agent.1")
+
+        scan, _ = self.run_scan(add, [kid], lambda k, src: FAKE_NS if os.path.basename(src) == worker else None)
+        self.assertEqual(len(read), 1, read)
+        self.assertTrue(read[0].endswith(f"/task/{worker}/net/unix"), read)
+        self.assertIsNotNone(scan.user_of("/run/thread-namespace/agent.1"), scan.problems)
+
+    @unittest.skipIf(IS_ROOT, "root reads every file")
+    def test_as_root_a_live_thread_whose_state_cannot_be_read_fails_the_scan(self) -> None:
+        # Sol's re-review of 586869e6: exited() took a thread whose state could not be read for a live
+        # one and read on, so the error was lost. The rule is root's, so ROOT is set here, and the
+        # thread's stat is one this user may not read.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            (proc / "net").mkdir(parents=True)
+            _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+            d = proc / "4242"
+            task = d / "task" / "4243"
+            task.mkdir(parents=True)
+            (d / "fd").mkdir()
+            _ = (d / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+            for name in ("cmdline", "environ", "maps"):
+                _ = (d / name).write_text("", encoding="utf-8")
+            for name in ("cwd", "exe", "root"):
+                (d / name).symlink_to("/")
+            for name in ("cwd", "root"):
+                (task / name).symlink_to("/")
+            (task / "fd").mkdir()  # the rest of the thread reads cleanly
+            _ = (task / "stat").write_text("4243 (x) S 1 1 1\n", encoding="utf-8")
+            (task / "stat").chmod(0)
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            with mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+        self.assertEqual(len(scan.problems), 1, scan.problems)
+        self.assertRegex(scan.problems[0], r"process 4242 could not be read whole: \[Errno 13\].*/task/4243/stat")
+
+
+FAKE_NS = "net:[4026599999]"
 
 
 @final

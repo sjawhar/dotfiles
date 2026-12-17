@@ -29,8 +29,9 @@ Whatever its age, it keeps:
   with a space or a comma counts. A process whose main thread has exited is read through its other
   threads, and a live thread that cannot be read makes the scan incomplete;
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
-  ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. Each
-  network namespace's table is read through a live process in it, the next one if that one exits;
+  ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. The
+  table of every network namespace any thread is in is read through a live thread in it, the next
+  one if that one exits or is no longer in the namespace after the read;
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount gives it (with the
   host's root bound at `/workspace`, the box's `/workspace/used` is the host's `/used`). A box that has a parent of the path bound (every box has all of `~/src`)

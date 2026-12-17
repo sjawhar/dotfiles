@@ -15,8 +15,9 @@ thread's working directory and root and every fd table a thread has of its own, 
 cannot be read making the scan incomplete; a process whose main thread has exited is read through a
 live thread; an argument or environment value is held whole, and in its
 pieces split at `=`, `:` and `,`),
-the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; each
-network namespace's table is read through a live process in it) and,
+the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
+table of every network namespace any thread is in is read through a live thread in it, one that is
+still in it after the read) and,
 inside each running container (every agent box is one), the same for every process there, as root
 in that container, each path held both as the container names it and as the host path the mount
 with the longest destination above it gives. Of a process the kernel does not let this user inspect (another user's outside a
@@ -359,9 +360,9 @@ def net_namespace(src: str) -> str:
 
 def scan_host(scan: Scan) -> None:
     """This user's processes, read whole; of the rest, only their arguments; and every bound unix
-    socket of the network namespaces read: each namespace's table is read through one of the
-    processes read in it, the next one when that one has exited, and a table that cannot be read
-    while its process lives makes the scan incomplete.
+    socket of the network namespaces its threads are in: each namespace's table is read through one
+    of the threads read in it, the next one when that one has exited or left the namespace, and a
+    table that cannot be read while its thread lives makes the scan incomplete.
 
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
@@ -411,11 +412,17 @@ def scan_host(scan: Scan) -> None:
             src_tid = os.path.basename(src) if src != d else pid
             for tid in os.listdir(os.path.join(d, "task")):
                 task = os.path.join(d, "task", tid)
-                if exited(task):
+                # The state is read keeping its error: a live thread whose state cannot be read is a
+                # process not read whole.
+                if state_of(task) in (None, "Z", "X"):
                     continue
                 try:
                     for name in ("cwd", "root"):
                         scan.add(os.readlink(os.path.join(task, name)))
+                    if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
+                        namespace = net_namespace(task)
+                        if namespace != own:
+                            namespaces.setdefault(namespace, []).append(task)
                     # A thread with an fd table of its own holds files its process's table does not show.
                     if tid == src_tid or shares_files(src_tid, tid):
                         continue
@@ -443,10 +450,6 @@ def scan_host(scan: Scan) -> None:
                 for word in f.read().split(b"\0"):
                     for path in text_paths(word.decode(errors="replace"), env=True):
                         scan.add(path)
-            if REAL_PROC:
-                namespace = net_namespace(src)
-                if namespace != own:
-                    namespaces.setdefault(namespace, []).append(src)
         except PermissionError as e:
             if exited(d):
                 continue
@@ -474,16 +477,25 @@ def scan_host(scan: Scan) -> None:
     except OSError as e:
         scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
     for namespace, members in namespaces.items():
+        # A thread's table is its namespace's only while it stays in it, so its namespace is read
+        # before and after; one that left gives way to the next thread. When every thread read in it
+        # has exited, nobody is left to hold a socket there.
+        done, why = False, ""
         for src in members:
             table = os.path.join(src, "net", "unix")
             try:
-                add_unix_sockets(scan, table)
-                break
+                if net_namespace(src) == namespace:
+                    add_unix_sockets(scan, table)
+                    if net_namespace(src) == namespace:
+                        done = True
+                        break
+                why = f"{src} left it"
             except OSError as e:
                 if not exited(src):
-                    scan.problems.append(f"cannot read the unix sockets of {namespace} in {table}: {e}")
+                    why = f"{table}: {e}"
                     break
-        # When every process read in it has exited, no process is left to hold a socket there.
+        if not done and why:
+            scan.problems.append(f"cannot read the unix sockets of {namespace}: {why}")
     if REAL_PROC and not seen_self:
         scan.problems.append("the scan of /proc did not list this process")
 
