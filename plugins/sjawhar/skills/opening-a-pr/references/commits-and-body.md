@@ -36,7 +36,6 @@ This section is for our own repositories. An upstream PR body follows "The upstr
 - Show material risks, migration order, rollout and test coverage. Leave out internal gate checklists, except the checklist evidence and affirmation line that the repository's checklists ask for (above), and any caveat that is not a material risk. Link docs only to make intent clear.
 - Name each downstream surface of a producer change, as the census rule in SKILL.md says.
 - A unify or dedupe PR shows a net loss of source lines in the unified files, or says why not.
-- A review verdict links the review comment posted at the current head SHA by the GitHub App your `gh` posts as (author login ending in `[bot]`), not by a human account.
 - A repository someone else maintains: say what changes on their production, the benefit you measured on their setup (the figure and the command that produced it), and the rollback. Put `## Verification` and any census on the issue that already tracks this work, such as its Dispatch issue (open no new issue for them), and link it from the body in one line.
 - Last, give only the body, without the diff, to a fresh agent and ask it what failed, what changed, and which observation supports that. Add each part it cannot answer from the body.
 
