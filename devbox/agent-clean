@@ -20,14 +20,24 @@ process every thread of which is exiting is skipped; an argument or environment 
 pieces split at `=`, `:` and `,`),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a live thread in it, one that is
-still in it after the read) and,
-inside each running container (every agent box is one), the same for every process there, as root
-in that container, each path held both as the container names it and as the host path the mount
-with the longest destination above it gives. Of a process the kernel does not let this user inspect (another user's outside a
-container, or one of this user's that holds capabilities or is not dumpable) only the paths in its
-arguments are read, and the run names this user's such processes. Run as root, it reads every
-process whole, containers' too, and any error on a live one makes the scan incomplete. A path is in
-use when a held path is that path or under it.
+still in it after the read). Run as root, that one read of the host's /proc covers every
+container's processes too (every agent box is one): a process in another mount namespace names its
+paths as that namespace sees them, so each is held both as named and as the host path its view's
+mountinfo gives it (the mount at or above it, to the same device's directory wherever the host
+mounts it); a view is a mount namespace and a root, and each thread is read through its own. Each
+mount of such a view is held as in use, and an overlay's lower, upper and work directories as a
+tree in use. Of a process the kernel does not let this user inspect
+(another user's outside a container, or one of this user's that holds capabilities or is not
+dumpable) only the paths in its arguments are read, and the run names this user's such processes.
+Run as root, it reads every process whole, containers' too. A process every thread of which has
+exited, or is exiting (PF_EXITING), holds nothing and is skipped. Any other error on a live
+process makes the scan incomplete, and how far that reaches decides what it keeps: a process in
+another mount namespace blocks only the directories at, under or above what its view's mounts
+reach (the host paths they show, a host mount of part of one, an overlay's lower, upper and work
+directories; a thread that cannot be read, what its own view reaches), each kept and logged with
+what blocked it; one in this mount namespace, or one whose
+reach is not known (no mount data, an overlay that names none of its directories), keeps
+everything. A path is in use when a held path is that path or under it.
 
 The steps, biggest first:
   go-caches       each Go build cache (a directory holding trim.txt and Go's README) goes whole,
@@ -62,12 +72,14 @@ goes whole, with `rm -rf --one-file-system`, one at a time.
 
 Every directory any step removes goes through the same last steps, in this order and with nothing
 slow between: the run waits out memory pressure (below); then the final guard checks that nothing
-holds the directory and nothing is mounted in it, against a read of /proc, the boxes' too, at most
-AGENT_CLEAN_RECHECK_SECONDS (60) old (read again when older), and the step's own last check (no Go
+holds the directory and nothing is mounted in it, against a read of /proc at most a step's guard
+age old (read again when older), and the step's own last check (no Go
 build, no Bazel server); then the directory must still be under its root, with neither the root nor
 any directory between them a symlink, and must resolve strictly under the root's realpath; then rm.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
-(realpath) when read.
+(realpath) when read. The guard age is AGENT_CLEAN_RECHECK_SECONDS (60), or more when the step's
+first read took longer: that read's time and half again, plus 10 s, so a fresh read is never too
+old for it; the step says the age it uses. AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is.
 
 The steps that run as root refuse to run otherwise, and stop when their pass over /proc did not
 finish, is blind (it read fewer than AGENT_CLEAN_MIN_PROCESSES processes, 1000, or
@@ -89,11 +101,13 @@ With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's 
 keeps by reason, and the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme)
 before and after. With AGENT_CLEAN_NOTIFY=1 it tells the box-health lead over Envoy, as the
 15-minute pass did for a disk under its floor, when the run fails or a disk has under
-AGENT_CLEAN_FREE_GIB (300) GiB free after it. AGENT_CLEAN_ENVOY_URL overrides the box user's
-~/.config/legion/envoy.json.
+AGENT_CLEAN_FREE_GIB (300) GiB free after it. AGENT_CLEAN_ENVOY_URL and AGENT_CLEAN_ENVOY_TOKEN override
+the url and token in the box user's ~/.config/legion/envoy.json; a root service has no session to
+trade for a token, so the hub sees it only with one named there. A notice that cannot be sent says
+what each call answered (its status, never a reply's body, which may echo the token), and never fails
+the run or keeps its log line from being written.
 
-Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), AGENT_CLEAN_BOX_PROC
-(the /proc the in-container scan reads), and the
+Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
 AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
 AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
@@ -119,6 +133,7 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
@@ -127,8 +142,6 @@ ROOT = os.geteuid() == 0
 USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
         or pwd.getpwuid(os.getuid()).pw_name)
 PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
-# The /proc the in-container scan reads (BOX_SCRIPT): a container's own, or a scratch one in a test.
-BOX_PROC = os.environ.get("AGENT_CLEAN_BOX_PROC", "/proc")
 REAL_PROC = os.path.realpath(PROC) == "/proc"
 PF_KTHREAD = 0x00200000
 PF_EXITING = 0x00000004
@@ -138,7 +151,6 @@ KCMP_FILES = 2
 GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
 BAZEL_SERVER = b"A-server.jar"
 GO_README = "This directory holds cached build artifacts from the Go build system"
-MARK = "AGENT-CLEAN"
 # The name `mktemp -d NAME.XXXXXX` makes: a name, a dot, then 6 to 10 letters and digits that look
 # random: a lowercase letter, a capital and a digit among them, so project.backup, name.20261216,
 # project.backup2026 and project.Backup are not ones. A random suffix that lacks one of the three
@@ -177,8 +189,10 @@ MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
 MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
 GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
 GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
-# How old the read of /proc may be when a directory is checked for the last time, right before its rm.
+# How old the read of /proc may be when a directory is checked for the last time, right before its rm:
+# at least this, and more when the step's first read took longer (Step.timed). Set, it is used as is.
 RECHECK_SECONDS = setting("AGENT_CLEAN_RECHECK_SECONDS", 60)
+RECHECK_SET = "AGENT_CLEAN_RECHECK_SECONDS" in os.environ
 # One removing run at a time: each --apply run takes an flock on this file, in a directory only root
 # writes, and a second one exits 0.
 LOCK = os.environ.get("AGENT_CLEAN_LOCK", "/run/agent-clean/run.lock")
@@ -198,95 +212,6 @@ Keep = tuple[str, str]
 SHARED_GOCACHE_KEEP: Keep = ("never", "never touched (the shared GOCACHE): every session builds in it, and removing it "
                              + "takes minutes and fails every build that starts meanwhile")
 
-# Run as root inside a container: what every process there holds, one tagged line each, then
-# MARK-DONE. C is a working directory or root, X an executable, F an open or mapped file (every
-# live thread's working directory, root and fd table are read), U the path a live unix socket is
-# bound to; each is a whole path, as the container sees it. T is one argument and E one environment
-# entry. A process whose main thread has exited is read through one of its live threads. A process
-# whose state cannot be read, one it cannot read whole while it is still alive (a live thread of it
-# too), or a tool it lacks, gives a MARK-ERR line; a process or thread that exits while it is read is
-# skipped. Its one argument is the /proc it reads: /proc in a container, a scratch one in a test
-# (AGENT_CLEAN_BOX_PROC).
-BOX_SCRIPT = r"""
-p=${1:-/proc}
-for t in cat ls readlink tr; do
-    command -v "$t" >/dev/null 2>&1 || { echo "AGENT-CLEAN-ERR the container has no $t"; exit 0; }
-done
-state() {
-    if stat=$(cat "$1/stat" 2>/dev/null); then
-        s=${stat##*) }
-        printf '%s' "${s%% *}"
-    elif [ -e "$1/stat" ]; then
-        printf '?'
-    fi
-}
-gone() { case $(state "$1") in "" | Z | X) return 0 ;; esac; return 1; }
-live() {
-    case $2 in
-        "" | X) return 1 ;;
-        Z) for t in "$1"/task/*; do
-               case $(state "$t") in "" | Z | X) ;; "?") return 2 ;; *) printf '%s' "$t"; return 0 ;; esac
-           done
-           return 1 ;;
-    esac
-    printf '%s' "$1"
-}
-tag() { while IFS= read -r line; do printf '%s %s\n' "$1" "$line"; done; }
-links() {
-    out=$(ls -l "$1/fd" 2>/dev/null) || { [ -d "$1" ] && return 1; return 0; }
-    printf '%s\n' "$out" | while IFS= read -r line; do
-        case $line in *" -> "*) printf 'F %s\n' "${line#* -> }";; esac
-    done
-}
-dump() {
-    t=$(readlink "$2/cwd") || return 1; printf 'C %s\n' "$t"
-    t=$(readlink "$2/root") || return 1; printf 'C %s\n' "$t"
-    t=$(readlink "$2/exe") || return 1; printf 'X %s\n' "$t"
-    for task in "$1"/task/*; do
-        [ -d "$task" ] || continue
-        case $(state "$task") in "" | Z | X) continue ;; "?") return 1 ;; esac
-        for n in cwd root; do
-            t=$(readlink "$task/$n") || { gone "$task" && continue 2; return 1; }
-            printf 'C %s\n' "$t"
-        done
-        links "$task" || { gone "$task" && continue; return 1; }
-    done
-    while read -r _a _b _c _d _e path; do
-        case $path in /*) printf 'F %s\n' "$path";; esac
-    done <"$2/maps" || return 1
-    c=$(tr '\0' '\n' <"$2/cmdline") || return 1
-    printf '%s\n' "$c" | tag T
-    e=$(tr '\0' '\n' <"$2/environ") || return 1
-    printf '%s\n' "$e" | tag E
-}
-for d in "$p"/[0-9]*; do
-    st=$(state "$d")
-    case $st in
-        "" | X) continue ;;
-        "?") echo "AGENT-CLEAN-ERR the state of process ${d#"$p"/} could not be read"; continue ;;
-    esac
-    src=$(live "$d" "$st"); rc=$?
-    [ "$rc" = 1 ] && continue
-    if [ "$rc" = 2 ]; then
-        echo "AGENT-CLEAN-ERR the state of a thread of process ${d#"$p"/} could not be read"
-        continue
-    fi
-    if out=$(dump "$d" "$src" 2>/dev/null); then
-        printf '%s\n' "$out"
-    else
-        live "$d" "$(state "$d")" >/dev/null
-        [ $? = 1 ] || echo "AGENT-CLEAN-ERR process ${d#"$p"/} could not be read"
-    fi
-done
-if sockets=$(cat "$p"/net/unix); then
-    printf '%s\n' "$sockets" | while read -r _1 _2 _3 _4 _5 _6 _7 path; do
-        case $path in /*) printf 'U %s\n' "$path";; esac
-    done
-else
-    echo "AGENT-CLEAN-ERR $p/net/unix could not be read"
-fi
-echo AGENT-CLEAN-DONE
-"""
 
 def say(message: str) -> None:
     print(f"agent-clean: {message}", flush=True)
@@ -558,7 +483,13 @@ class Scan:
         self.trees: set[str] = set()
         self.named: set[str] = set()
         self.files: set[str] = set()
+        # An overlay's lower, upper and work directories, which hold everything inside them.
+        self.backing: set[str] = set()
         self.problems: list[str] = []
+        # A process that cannot be read whose reach is known (a container's): the problem, and the
+        # host paths its processes can reach (the container's mount sources). It blocks only the
+        # directories at, under or above one of them.
+        self.scoped: list[tuple[str, list[str]]] = []
         self.unread: list[str] = []
         self.ordered: list[str] = []
         self.processes = 0
@@ -599,6 +530,29 @@ class Scan:
                 return self.ordered[i]
         return None
 
+    def backing_over(self, path: str) -> str | None:
+        """An overlay directory a live process's view is made of, at or above PATH, or None. Only these
+        hold what is inside them: a working directory or root above PATH does not hold PATH."""
+        for p in {os.path.realpath(path), os.path.normpath(path)}:
+            while True:
+                if p in self.backing:
+                    return p
+                if p == "/":
+                    break
+                p = os.path.dirname(p)
+        return None
+
+    def blocker(self, path: str) -> str | None:
+        """The scoped problem whose reach meets PATH (a path it can reach is at, under or above PATH),
+        or None."""
+        p = os.path.realpath(path)
+        for problem, reach in self.scoped:
+            for r in reach:
+                r = os.path.realpath(r)
+                if p == r or p.startswith(r.rstrip("/") + "/") or r.startswith(p + "/"):
+                    return problem
+        return None
+
     def tree_over(self, path: str, root: str) -> str | None:
         """A directory strictly under ROOT, at or above PATH, whose whole tree a process may reach.
         One at ROOT or above it reaches none of ROOT's entries by that alone."""
@@ -616,12 +570,13 @@ class Scan:
         return directory in self.files or (directory == root and root in self.trees)
 
 
-def add_cmdline(scan: Scan, pid_dir: str) -> None:
-    """The paths in a process's arguments, which every user may read. OSError when they cannot be."""
+def add_cmdline(scan: Scan, pid_dir: str, add: Callable[[str, str], None] | None = None) -> None:
+    """The paths in a process's arguments, which every user may read, given to ADD (else held as
+    they are). OSError when they cannot be."""
     with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="replace")):
-                scan.add(path)
+                (add or scan.add)(path, "named")
 
 
 def shares_files(pid: str, tid: str) -> bool:
@@ -648,25 +603,141 @@ def net_namespace(src: str) -> str:
     return os.readlink(os.path.join(src, "ns", "net"))
 
 
-def read_whole(scan: Scan, pid: str, d: str, src: str, own: str, namespaces: dict[str, list[str]]) -> None:
-    """What process PID (its /proc directory D) holds, read through SRC: D itself, or one of its live
-    threads when its main thread is leaving (live_dir). OSError when a read fails."""
+def unescape(field: str) -> str:
+    """A mountinfo field with its octal escapes (\\040 for a space) undone."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+# A mount: its device, the directory of that device's filesystem mounted there, and, for an overlay,
+# the directories it is made of (lowerdir, upperdir, workdir; None when its options do not say).
+Mount = tuple[str, str, list[str] | None]
+
+
+def mountinfo(path: str) -> dict[str, Mount]:
+    """The mounts in the mountinfo file at PATH, by mount point (the last mount at a point is the one
+    on top). OSError when it cannot be read."""
+    found: dict[str, Mount] = {}
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) < 5:
+                continue
+            backing: list[str] | None = []
+            if " - " in line:
+                fstype, _, rest = line.split(" - ", 1)[1].partition(" ")
+                if fstype == "overlay":
+                    options = rest.split()[1] if len(rest.split()) > 1 else ""
+                    dirs = [unescape(d) for option in options.split(",") for name, _, value in [option.partition("=")]
+                            if name in ("lowerdir", "upperdir", "workdir") for d in value.split(":") if d]
+                    backing = dirs or None
+            found[unescape(fields[4])] = (fields[2], unescape(fields[3]), backing)
+    return found
+
+
+class MountSpaces:
+    """Where a path a process in another mount namespace (a container's) names is on the host: through
+    the mount at or above it in that namespace's mountinfo, to the same device's directory wherever
+    this process's mountinfo shows it (a directory bound at two host paths is at both). A path no host
+    mount shows (a container's own tmpfs) is at none."""
+
+    def __init__(self) -> None:
+        self.own = os.readlink(os.path.join(PROC, "self", "ns", "mnt")) if REAL_PROC else ""
+        self.host: dict[str, list[tuple[str, str]]] = {}  # device: (directory of its filesystem, host mount point)
+        own = os.path.join(PROC, "self", "mountinfo")
+        if REAL_PROC or os.path.exists(own):  # a test's scratch /proc may have none
+            for point, (dev, root, _) in mountinfo(own).items():
+                self.host.setdefault(dev, []).append((root, point))
+        self.tables: dict[tuple[str, int, int], dict[str, Mount]] = {}
+        self.cache: dict[tuple[tuple[str, int, int], str], list[str]] = {}
+
+    def key(self, src: str) -> tuple[str, int, int]:
+        """The view the process at SRC has of the mounts: its mount namespace and its root (a chrooted
+        process in the same namespace sees other paths, and its mountinfo shows them so). OSError when
+        either cannot be read."""
+        ns = os.readlink(os.path.join(src, "ns", "mnt")) if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")) else self.own
+        root = os.stat(os.path.join(src, "root"))
+        return ns, root.st_dev, root.st_ino
+
+    def table(self, key: tuple[str, int, int], pid_dir: str) -> dict[str, Mount]:
+        """KEY's mounts, read through the process at PID_DIR the first time. OSError when they cannot be."""
+        if key not in self.tables:
+            self.tables[key] = mountinfo(os.path.join(pid_dir, "mountinfo"))
+        return self.tables[key]
+
+    def to_host(self, key: tuple[str, int, int], path: str) -> list[str]:
+        cached = (key, path)
+        if cached in self.cache:
+            return self.cache[cached]
+        found: list[str] = []
+        table = self.tables[key]
+        point = os.path.normpath(path)
+        while point not in table and point != "/":
+            point = os.path.dirname(point)
+        if point in table:
+            dev, root, _ = table[point]
+            within = (root.rstrip("/") + (path if point == "/" else path[len(point):])) or "/"
+            for host_root, host_point in self.host.get(dev, []):
+                if host_root == "/" or within == host_root or within.startswith(host_root + "/"):
+                    tail = within if host_root == "/" else within[len(host_root):]
+                    found.append((host_point.rstrip("/") + tail) or "/")
+        self.cache[cached] = found
+        return found
+
+    def reach(self, key: tuple[str, int, int]) -> list[str] | None:
+        """The host paths KEY's mounts show, all a process there can reach of the host: each mount's
+        directory wherever the host shows it, every host mount of the same device that shows only a
+        part of it (a host mount of a subdirectory), and the directories an overlay is made of. None
+        when that is not known: no mount data, or an overlay whose options do not name its
+        directories; the caller must then keep everything."""
+        table = self.tables[key]
+        if not table:
+            return None
+        found = {h for point in table for h in self.to_host(key, point)}
+        for dev, root, backing in table.values():
+            for host_root, host_point in self.host.get(dev, []):
+                if root == "/" or host_root.startswith(root.rstrip("/") + "/"):
+                    found.add(host_point)
+            if backing is None:
+                return None
+            found.update(backing)
+        return sorted(found) or None
+
+
+class UnreadThread(Exception):
+    """A live thread of a process that could not be read: TASK, its directory, and ERROR, why."""
+
+    def __init__(self, task: str, error: OSError) -> None:
+        super().__init__(f"thread {os.path.basename(task)}: {error}")
+        self.task = task
+        self.error = error
+
+
+def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[[str, str], None],
+               threads: Callable[[str], None] | None = None,
+               view_of: Callable[[str], Callable[[str, str], None]] | None = None) -> None:
+    """Every path the process at D (read through SRC, a live thread when its main thread has exited)
+    holds, given to ADD with its kind: working directory, executable and root; each live thread's
+    working directory and root, and its fd table when it has one of its own, given to the adder
+    VIEW_OF names for that thread (a thread may have a mount namespace or root of its own); open fds,
+    mapped files, and the paths in its arguments and environment. THREADS is given each live thread's
+    directory. OSError when a part read through SRC cannot be read; UnreadThread when a live thread
+    cannot be read (or its view). A thread that is leaving, or leaves while it is read, holds nothing
+    it will use and is skipped."""
     for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
-        scan.add(os.readlink(os.path.join(src, name)), kind)
+        add(os.readlink(os.path.join(src, name)), kind)
     src_tid = os.path.basename(src) if src != d else pid
     for tid in os.listdir(os.path.join(d, "task")):
         task = os.path.join(d, "task", tid)
-        # The state is read keeping its error: a live thread whose state cannot be read is a
-        # process not read whole. A thread that is leaving holds nothing it will use.
-        if leaving(task):
-            continue
         try:
+            # The state is read keeping its error: a live thread whose state cannot be read is a
+            # process not read whole, scoped by that thread's own view (UnreadThread).
+            if leaving(task):
+                continue
+            task_add = view_of(task) if view_of else add
             for name in ("cwd", "root"):
-                scan.add(os.readlink(os.path.join(task, name)), "tree")
-            if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
-                namespace = net_namespace(task)
-                if namespace != own:
-                    namespaces.setdefault(namespace, []).append(task)
+                task_add(os.readlink(os.path.join(task, name)), "tree")
+            if threads:
+                threads(task)
             # A thread with an fd table of its own holds files its process's table does not show.
             if tid == src_tid or shares_files(src_tid, tid):
                 continue
@@ -674,49 +745,31 @@ def read_whole(scan: Scan, pid: str, d: str, src: str, own: str, namespaces: dic
             scan.fds += len(fds)
             for fd in fds:
                 try:
-                    scan.add(os.readlink(os.path.join(task, "fd", fd)), "file")
+                    task_add(os.readlink(os.path.join(task, "fd", fd)), "file")
                 except FileNotFoundError:
                     continue
-        except FileNotFoundError:
-            if not exited(task):
-                raise  # a live thread that cannot be read: the process is not read whole
+        except OSError as e:
+            if isinstance(e, (FileNotFoundError, ProcessLookupError)) and exited(task):
+                continue  # the thread exited, or began to, while it was read: it holds nothing
+            raise UnreadThread(task, e) from e
     fd_dir = os.path.join(src, "fd")
     fds = os.listdir(fd_dir)
     scan.fds += len(fds)
     for fd in fds:
         try:
-            scan.add(os.readlink(os.path.join(fd_dir, fd)), "file")
+            add(os.readlink(os.path.join(fd_dir, fd)), "file")
         except FileNotFoundError:
             continue  # closed while the directory was read
     with open(os.path.join(src, "maps"), "rb") as f:
         for line in f.read().decode(errors="replace").splitlines():
             parts = line.split(None, 5)
             if len(parts) == 6:
-                scan.add(parts[5], "file")
-    add_cmdline(scan, src)
+                add(parts[5], "file")
+    add_cmdline(scan, src, add)
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="replace"), env=True):
-                scan.add(path)
-
-
-def read_live(scan: Scan, pid: str, d: str, src: str, own: str, namespaces: dict[str, list[str]]) -> None:
-    """read_whole, and when SRC starts leaving while the process is read through it (`leaving`:
-    it exits, or begins to, and its exe, cwd and environ stop reading), the same read again
-    through the process's next live thread: the process lives on in its other threads, and what
-    they hold counts. OSError when a read fails otherwise, or every thread of the process is
-    leaving, which the caller skips as an exited process."""
-    while True:
-        try:
-            read_whole(scan, pid, d, src, own, namespaces)
-            return
-        except OSError:
-            if not leaving(src):
-                raise  # a live process or thread that cannot be read: not read whole
-            following = live_dir(d)
-            if following is None:
-                raise
-            src = following
+                add(path, "named")
 
 
 def scan_host(scan: Scan) -> None:
@@ -732,8 +785,13 @@ def scan_host(scan: Scan) -> None:
     error on a live one, a permission error too, makes the scan incomplete. A process that exits, or
     begins to (`leaving`), while it is read is skipped, and so is a kernel thread, which holds no
     path. A process whose main thread is leaving is read through a live thread, the next one when
-    that one starts leaving during the read, and every live thread's working directory and root
-    are read (a thread may have unshared them), and its fd table when it has one of its own."""
+    that one starts leaving during the read (read_whole).
+
+    As root this covers every container's processes too, read from here: a process in another mount
+    namespace names its paths as its namespace sees them, so each is held both as named and as the
+    host path its namespace's mounts give it (MountSpaces), and each mount of such a namespace is held
+    as used. Such a process that cannot be read blocks only what its namespace's mounts reach
+    (Scan.scoped); one whose namespace cannot be read, or one in this namespace, blocks everything."""
     me = os.getuid()
     whose = "" if ROOT else ", this user's"
     seen_self = False
@@ -745,6 +803,42 @@ def scan_host(scan: Scan) -> None:
             own = net_namespace(os.path.join(PROC, "self"))
         except OSError as e:
             scan.problems.append(f"cannot read this process's network namespace: {e}")
+
+    try:
+        spaces = MountSpaces()
+    except OSError as e:
+        scan.problems.append(f"cannot read this process's mounts: {e}")
+        return
+
+    def adder(view: tuple[str, int, int] | None, through: str) -> Callable[[str, str], None]:
+        """How to hold a path seen in VIEW (read through the thread at THROUGH): as it is, in this mount
+        namespace; else also at each host path VIEW's mounts give it, VIEW's own mounts held as in use."""
+        if view is None or view[0] == spaces.own:
+            return scan.add
+        fresh = view not in spaces.tables
+        table = spaces.table(view, through)
+        if fresh:  # a bind mount into a container is in use while the container runs
+            for point, (_, _, backing) in table.items():
+                for used in spaces.to_host(view, point):
+                    if used != "/":
+                        scan.add(used)
+                for under in backing or []:  # an overlay's directories hold its files: a tree in use
+                    scan.add(under, "tree")
+                    scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
+
+        def translated(path: str, kind: str = "named") -> None:
+            scan.add(path, kind)
+            if path.startswith("/"):
+                for host in spaces.to_host(view, path.removesuffix(" (deleted)")):
+                    scan.add(host, kind)
+        return translated
+
+    def thread_namespace(task: str) -> None:
+        if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
+            namespace = net_namespace(task)
+            if namespace != own:
+                namespaces.setdefault(namespace, []).append(task)
+
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
     except OSError as e:
@@ -756,7 +850,7 @@ def scan_host(scan: Scan) -> None:
         try:
             mine = ROOT or os.stat(d).st_uid == me
             src = live_dir(d)
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError as e:
             scan.problems.append(f"cannot read the state of process {pid}: {e}")
@@ -769,13 +863,62 @@ def scan_host(scan: Scan) -> None:
             except OSError:
                 pass  # under hidepid another user's arguments are hidden too
             continue
+        view: tuple[str, int, int] | None = None
+
+        def unread(problem: str, through: str | None = None) -> None:
+            """A process that cannot be read: it blocks what the view it was read through reaches, when
+            that is known (THROUGH, a thread's directory, when that thread could not be read)."""
+            seen = view
+            if through is not None:
+                try:
+                    seen = spaces.key(through)
+                    _ = spaces.table(seen, through)
+                except OSError:
+                    seen = None
+            reach = spaces.reach(seen) if seen is not None and seen[0] != spaces.own and seen in spaces.tables else None
+            if reach:
+                scan.scoped.append((problem, reach))
+            else:
+                scan.problems.append(problem)
+
         try:
-            read_live(scan, pid, d, src, own, namespaces)
+            # The thread read through may exit, or begin to (`leaving`), while it is read: the
+            # process lives on in its other threads, so it is read again through the next live one,
+            # and only when every thread is leaving is it gone.
+            while True:
+                try:
+                    if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
+                        view = spaces.key(src)
+                    add = adder(view, src)
+
+                    def view_of(task: str) -> Callable[[str, str], None]:
+                        """The adder of TASK's own view: a thread may have unshared its mounts or root."""
+                        if not (REAL_PROC or os.path.islink(os.path.join(task, "ns", "mnt"))):
+                            return add
+                        own_view = spaces.key(task)
+                        return add if own_view == view else adder(own_view, task)
+                    read_whole(scan, d, src, pid, add, thread_namespace, view_of)
+                    break
+                except OSError:
+                    if not leaving(src):
+                        raise  # a live process or thread that cannot be read: not read whole
+                    following = live_dir(d)
+                    if following is None:
+                        raise  # every thread is leaving: the handlers below skip it as exited
+                    src = following
+        except UnreadThread as e:
+            if exited(d):
+                continue
+            if ROOT or not isinstance(e.error, PermissionError):
+                unread(f"process {pid}{whose + ',' if whose else ''} could not be read whole: {e}", e.task)
+                continue
+            scan.unread.append(f"{pid} (a thread of it)")
+            continue
         except PermissionError as e:
             if exited(d):
                 continue
             if ROOT:
-                scan.problems.append(f"process {pid} could not be read whole: {e}")
+                unread(f"process {pid} could not be read whole: {e}")
                 continue
             try:
                 add_cmdline(scan, src)
@@ -788,8 +931,9 @@ def scan_host(scan: Scan) -> None:
             scan.unread.append(f"{pid} ({comm})")
             continue
         except OSError as e:
-            if not exited(d):
-                scan.problems.append(f"process {pid}{whose}, could not be read whole: {e}")
+            if exited(d):
+                continue
+            unread(f"process {pid}{whose}, could not be read whole: {e}")
             continue
         if int(pid) == os.getpid():
             seen_self = True
@@ -821,72 +965,16 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append("the scan of /proc did not list this process")
 
 
-# The kind of what each tagged line of BOX_SCRIPT holds; T and E are text, in which paths are looked for.
-BOX_KINDS = {"C": "tree", "X": "exe", "F": "file", "U": "file"}
-
-
-def host_paths(path: str, mounts: list[tuple[str, str]]) -> list[str]:
-    """PATH as a container sees it, and the host path the mount with the longest destination at or
-    above it (MOUNTS: destination, source) gives it: with the host's root bound at /workspace, the
-    box's /workspace/used is the host's /used."""
-    for dest, source in mounts:
-        if dest == "/" or path == dest or path.startswith(dest + "/"):
-            return [path, source.rstrip("/") + path[len(dest.rstrip("/")):] or "/"]
-    return [path]
-
-
-def scan_boxes(scan: Scan) -> None:
-    """Every process inside each running container, and the paths bound into it. A path a process
-    there holds is held both as the container names it and as the host path its mount gives it. As
-    root too: the host pass reads a container's processes only as the container names their paths."""
-    r = run(["docker", "ps", "-q", "--no-trunc"], timeout=120)
-    if r is None or r.returncode != 0:
-        scan.problems.append(f"docker ps failed: {r.stderr.strip() if r else 'could not run it'}")
-        return
-    for cid in r.stdout.split():
-        m = run(["docker", "inspect", "--format", "{{json .Mounts}}", cid], timeout=120)
-        mounts: list[tuple[str, str]] = []
-        try:
-            if m is None or m.returncode != 0:
-                raise ValueError(m.stderr.strip() if m else "could not run it")
-            for mount in json.loads(m.stdout) or []:
-                source = str(mount.get("Source", ""))
-                scan.add(source)
-                if source.startswith("/") and str(mount.get("Destination", "")).startswith("/"):
-                    mounts.append((str(mount["Destination"]), source))
-        except (ValueError, AttributeError, TypeError) as e:
-            scan.problems.append(f"docker inspect {cid[:12]} failed: {e}")
-            continue
-        mounts.sort(key=lambda mount: len(mount[0]), reverse=True)
-        x = run(["docker", "exec", "-u", "0", cid, "sh", "-c", BOX_SCRIPT, "sh", BOX_PROC], timeout=300)
-        if x is None or x.returncode != 0:
-            scan.problems.append(f"the scan inside {cid[:12]} failed: {x.stderr.strip() if x else 'could not run it'}")
-            continue
-        lines = x.stdout.splitlines()
-        errors = [line for line in lines if line.startswith(f"{MARK}-ERR")]
-        unknown = [line for line in lines[:-1] if line[:2] not in ("C ", "X ", "F ", "U ", "T ", "E ")]
-        if errors or unknown or not lines or lines[-1] != f"{MARK}-DONE":
-            why = errors[0] if errors else f"a line it cannot read: {unknown[0]!r}" if unknown else "it did not finish"
-            scan.problems.append(f"the scan inside {cid[:12]} is not complete: {why}")
-            continue
-        for line in lines[:-1]:
-            # A path line is held whole: a name may hold a space, a comma, a colon or `=`.
-            kind = BOX_KINDS.get(line[0], "named")
-            found = text_paths(line[2:], env=line[0] == "E") if line[0] in "TE" else [line[2:]]
-            for path in found:
-                for held in host_paths(path, mounts):
-                    scan.add(held, kind)
-
-
 def scan_processes() -> Scan:
     scan = Scan()
     scan_host(scan)
-    scan_boxes(scan)
     scan.finish()
     if scan.unread:
         say(f"the kernel does not let this user read what these processes of its own hold, beyond their arguments: {', '.join(scan.unread)}")
     for problem in scan.problems:
         say(f"cannot tell what holds what: {problem}")
+    for problem, reach in scan.scoped:
+        say(f"cannot tell what holds what under {', '.join(reach) or 'none of the host'}: {problem}")
     return scan
 
 
@@ -911,8 +999,9 @@ def live_read(step: Step, quiet: bool = False) -> Scan | None:
     took = time.monotonic() - started
     if not quiet:
         say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s")
+        step.timed(took)
     why = None
-    if scan.problems:
+    if scan.problems:  # a problem whose reach is not known; a container's alone blocks only its reach
         why = f"not complete ({scan.problems[0]})"
     elif scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS:
         why = f"blind: under {MIN_PROCESSES} processes or {MIN_FDS} open files"
@@ -1049,9 +1138,25 @@ class Step:
         self.error = ""
         self.stopped = False
         self.paused = False
-        # The read of what processes hold that the final guard checks against, and how to read it again.
+        # The read of what processes hold that the final guard checks against, how to read it again,
+        # and how old it may be.
         self.scan: Scan | None = None
         self.read: Callable[[], Scan | None] = scan_processes
+        self.recheck: float = RECHECK_SECONDS
+
+    def timed(self, took: float) -> None:
+        """Set how old a read may be at the final guard from how long the step's first read took: at
+        least RECHECK_SECONDS, else the read's time and half again, plus 10 s, so a fresh read is never
+        already too old for it. AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is."""
+        if not RECHECK_SET:
+            self.recheck = max(RECHECK_SECONDS, round(took * 1.5 + 10))
+        say(f"{self.name}: the final guard takes a read of /proc at most {self.recheck:g} s old (the read took {took:.1f} s)")
+
+    def first_scan(self) -> Scan:
+        started = time.monotonic()
+        scan = scan_processes()
+        self.timed(time.monotonic() - started)
+        return scan
 
     def keep(self, path: str, why: Keep) -> None:
         self.kept[why[0]] += 1
@@ -1067,7 +1172,7 @@ class Step:
         if not PACER.check():
             self.keep(path, ("unknown", "paused out on memory pressure"))
             return False
-        if self.scan is None or time.monotonic() - self.scan.taken > RECHECK_SECONDS:
+        if self.scan is None or time.monotonic() - self.scan.taken > self.recheck:
             fresh = self.read()
             if fresh is None:  # a read that fails its floors or freshness stops the step (live_read)
                 self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
@@ -1090,14 +1195,22 @@ class Step:
 
     def guarded(self, path: str, scan: Scan) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
-        complete keeps PATH and fails the step."""
+        complete keeps PATH and fails the step. A mount in this namespace is named before what
+        processes hold: another mount namespace that receives it (a service's, a container's) holds
+        it too, and the mount is the reason."""
         if scan.problems:
             self.ok = False
             return ("unknown", "the scan of what processes hold is not complete")
-        user = scan.user_of(path)
+        blocker = scan.blocker(path)
+        if blocker:
+            return ("blocked", f"a process that may reach it could not be read: {blocker}")
+        mount = mounts_inside(path)
+        if mount is not None:
+            return mount
+        user = scan.user_of(path) or scan.backing_over(path)
         if user is not None:
             return ("held", f"a process holds {user}")
-        return mounts_inside(path)
+        return None
 
 
 def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = ()) -> list[str]:
@@ -1144,7 +1257,7 @@ def step_go_caches(step: Step) -> None:
     if not caches:
         say(f"go-caches: no {'other ' if step.kept else ''}Go build cache found")
         return
-    step.scan = scan_processes()
+    step.scan = step.first_scan()
 
     def no_build() -> Keep | None:
         builds, problems = running("go")
@@ -1184,7 +1297,7 @@ def bazel_running(base: str) -> Keep | None:
 
 
 def step_bazel(step: Step) -> None:
-    step.scan = scan_processes()
+    step.scan = step.first_scan()
     for root in roots("AGENT_CLEAN_BAZEL_ROOTS", f"~/.cache/bazel/_bazel_{USER}"):
         try:
             entries = sorted(e.path for e in os.scandir(root) if e.is_dir(follow_symlinks=False))
@@ -1211,7 +1324,7 @@ def step_buck2(step: Step) -> None:
     if not outs:
         say("buck2: no buck-out found")
         return
-    step.scan = scan_processes()
+    step.scan = step.first_scan()
     for root, out in outs:
         why = step.guarded(out, step.scan)
         if why:
@@ -1232,7 +1345,7 @@ def step_worktrees(step: Step) -> None:
     if not trees:
         say("worktrees: no linked worktree found")
         return
-    step.scan = scan_processes()
+    step.scan = step.first_scan()
     for root, tree in trees:
         why = step.guarded(tree, step.scan)
         if why:
@@ -1438,6 +1551,9 @@ def step_stale_tmp(step: Step) -> None:
                 if path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root):
                     step.kept["held"] += 1
                     continue
+                if guard.blocker(path):
+                    step.kept["blocked"] += 1  # a container that may reach it could not be read whole
+                    continue
                 if not still_at(dir_fd, here):
                     step.not_entered["moved"] += 1
                     dirs[:] = []
@@ -1562,47 +1678,66 @@ def free_space() -> dict[str, tuple[int, int]]:
     return found
 
 
-def envoy_url() -> str:
-    """AGENT_CLEAN_ENVOY_URL, else the URL the box user's ~/.config/legion/envoy.json names, the file
-    the `envoy` CLI reads; empty when neither names one."""
-    url = os.environ.get("AGENT_CLEAN_ENVOY_URL", "")
-    if not url:
+def envoy_settings() -> tuple[str, str]:
+    """The Envoy URL and bearer token: AGENT_CLEAN_ENVOY_URL and AGENT_CLEAN_ENVOY_TOKEN, else what the
+    box user's ~/.config/legion/envoy.json names (envoy.url, envoy.token), the file the `envoy` CLI
+    reads. A root service has no session, so it has no broker token to trade: the hub sees it only with
+    a token named here. Each is empty when nothing names it."""
+    url, token = os.environ.get("AGENT_CLEAN_ENVOY_URL", ""), os.environ.get("AGENT_CLEAN_ENVOY_TOKEN", "")
+    if not url or not token:
         try:
             with open(os.path.join(pwd.getpwnam(USER).pw_dir, ".config", "legion", "envoy.json"), encoding="utf-8") as f:
-                url = str(json.load(f).get("envoy", {}).get("url", ""))
+                section = json.load(f).get("envoy", {})
+            url = url or str(section.get("url", ""))
+            token = token or str(section.get("token", ""))
         except (OSError, KeyError, ValueError, AttributeError):
-            url = ""
-    return url.rstrip("/")
+            pass
+    return url.rstrip("/"), token
 
 
-def posted(url: str, body: dict[str, str]) -> bool:
-    """True only when the listener answers 200: a role publish no live session holds is answered 202,
-    and nobody has the message now."""
-    request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
+ENVOY_SECONDS = setting("AGENT_CLEAN_ENVOY_SECONDS", 10)
+
+
+def posted(url: str, token: str, body: dict[str, str]) -> str:
+    """Empty when the listener answers 200; else what it answered, or why it could not be reached. A
+    role publish no live session holds is answered 202, and nobody has the message now. It never
+    raises, and nothing it says holds the token or the header that carries it."""
+    if token and not re.fullmatch(r"[\x21-\x7e]+", token):
+        return f"{url}: the Envoy token is not a valid header value, so it was not sent"
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as response:
-            return response.status == 200
-    except (OSError, ValueError):
-        return False
+        request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers=headers)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=ENVOY_SECONDS) as response:
+            said = "" if response.status == 200 else f"{url} answered {response.status}"
+    except urllib.error.HTTPError as e:
+        # Only the status: a reply's body may echo the request, the token's header included.
+        said = f"{url} answered {e.code}"
+    except ValueError:
+        said = f"{url}: the request could not be made (a bad URL or header)"
+    except Exception as e:  # noqa: BLE001 - the report never fails the run
+        said = f"{url}: {type(e).__name__}{f' ({e.strerror})' if isinstance(e, OSError) and e.strerror else ''}"
+    return said
 
 
 def tell(message: str) -> bool:
     """MESSAGE to the box-health lead's role topic, and to the SRE's session when nothing holds the
     role. A failure to send is said, never swallowed."""
     message = message[:MESSAGE_LIMIT]
-    url = envoy_url()
+    url, token = envoy_settings()
     if not url:
         print(f"agent-clean: COULD NOT SEND: no Envoy URL (AGENT_CLEAN_ENVOY_URL, or the box user's "
               f"~/.config/legion/envoy.json): {message}", file=sys.stderr, flush=True)
         return False
-    if (posted(f"{url}/v1/messages/publish", {"topic": BOX_HEALTH_TOPIC, "message": message, "source": "envoy"})
-            or posted(f"{url}/v1/messages/send", {"target_session": BOX_HEALTH_FALLBACK_SESSION, "message": message,
-                                                  "source": "envoy"})):
-        say(f"told the box-health lead: {message}")
-        return True
-    print(f"agent-clean: COULD NOT SEND over Envoy at {url}: {message}", file=sys.stderr, flush=True)
-    return False
+    published = posted(f"{url}/v1/messages/publish", token, {"topic": BOX_HEALTH_TOPIC, "message": message, "source": "envoy"})
+    # Not taken by the role (202), or not sent at all: the SRE's session is told instead.
+    sent = published and posted(f"{url}/v1/messages/send", token, {"target_session": BOX_HEALTH_FALLBACK_SESSION,
+                                                                   "message": message, "source": "envoy"})
+    if sent:
+        print(f"agent-clean: COULD NOT SEND over Envoy ({'with' if token else 'without'} a token): publish: "
+              f"{published}; send: {sent}: {message}", file=sys.stderr, flush=True)
+        return False
+    say(f"told the box-health lead: {message}")
+    return True
 
 
 def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]]) -> None:
@@ -1614,6 +1749,15 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
     log = os.environ.get("AGENT_CLEAN_LOG", "")
     told: str | None = None
     if os.environ.get("AGENT_CLEAN_NOTIFY") == "1" and (not ok or low):
+        told = notice(steps, low, floor, log)
+    if not log:
+        return
+    record_line(steps, ok, started, before, after, told, log)
+
+
+def notice(steps: list[Step], low: list[str], floor: int, log: str) -> str:
+    """The run's notice, sent, and what the log records of it. Sending it never fails the run."""
+    try:
         failed = [f"{s.name} ({s.error})" if s.error else s.name for s in steps if not s.ok]
         kept = Counter[str]()
         for s in steps:
@@ -1624,9 +1768,15 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
         message = (f"{head} on {socket.gethostname().split('.')[0]}: {'; '.join(facts)}. It removed "
                    f"{sum(s.removed for s in steps)}{f' ({gb(files)} GB of files)' if files else ''} and kept "
                    f"{dict(kept.most_common(4))}. Read {log or 'its output'} and `journalctl -u agent-clean`.")
-        told = message if tell(message) else f"COULD NOT SEND: {message}"
-    if not log:
-        return
+        return message if tell(message) else f"COULD NOT SEND: {message}"
+    except Exception as e:  # noqa: BLE001 - the report never fails the run, and the log line is still written
+        print(f"agent-clean: COULD NOT SEND the notice: {type(e).__name__}", file=sys.stderr, flush=True)
+        return f"COULD NOT SEND: {type(e).__name__} while it was sent"
+
+
+def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]],
+                after: dict[str, tuple[int, int]], told: str | None, log: str) -> None:
+    """The run's line in LOG."""
     line = {
         "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "seconds": int(time.time() - started),
