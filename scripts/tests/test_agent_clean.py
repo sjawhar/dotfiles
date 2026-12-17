@@ -2152,6 +2152,39 @@ class HostScan(unittest.TestCase):
             self.assertEqual(scan.problems, [])
             self.assertEqual(m.inode_held(str(b), scan)[0], "held")
 
+    def test_a_text_path_in_another_namespace_is_looked_up_as_its_kernel_would(self) -> None:
+        # Sol's check of 26d56ef4, in another mount namespace: /workspace/reference/../active, taken
+        # to the host as text (normalized), named another place than the process's kernel reaches,
+        # /sessions/active in its view. That is looked up through its root now and held by its inode.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace").mkdir()
+            (view / "workspace" / "reference").symlink_to("/sessions/active")  # absolute: right only inside the view
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/reference/../active\0")
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+            self.assertEqual(m.inode_held(str(active), scan)[0], "held")
+
     def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
         # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
         # ENOENT through a live thread's root (/proc/<tid>/root/...) names a path not there yet, a
@@ -2829,6 +2862,18 @@ class InProcess(unittest.TestCase):
         self.assertEqual(os.stat(named).st_ino, os.stat(active).st_ino)
         with self.assertRaises(OSError):
             _ = os.path.realpath(named, strict=True)
+        self.keeps_what_a_named_path_reaches(named, active)
+
+    def test_a_named_path_is_looked_up_as_spelled(self) -> None:
+        # Sol's check of 26d56ef4: reference -> sessions/active, and a live process names
+        # reference/../active. The kernel reaches sessions/active; normpath gave <temp>/active, which
+        # was looked up instead, and the target went. The spelling is looked up as it is now.
+        active = self.root / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        (self.root / "reference").symlink_to(active)
+        named = Path(f"{self.root}/reference/../active")
+        self.assertEqual(os.stat(named).st_ino, os.stat(active).st_ino)
+        self.assertFalse((self.root / "active").exists())
         self.keeps_what_a_named_path_reaches(named, active)
 
     def held_open(self, path: Path) -> subprocess.Popen[str]:

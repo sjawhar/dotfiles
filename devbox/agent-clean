@@ -131,9 +131,11 @@ as text, as glob matches it (any other it leaves, and reports). Wherever a test 
 move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error reading it (EIO,
 say) keeps what it decides, and says so; a root that cannot be read fails its step, a directory
 stale-tmp cannot read the inode of keeps its files and what is under it, and a path a process holds
-is first stat'ed by the kernel: one it reaches is held as resolved once (realpath, checked), or by
-its inode when that resolution fails; one it cannot read for any reason but naming nothing makes the
-read of /proc incomplete. A move back opens the old
+is first stat'ed by the kernel, as spelled (`..` after a symlink means what the kernel makes it
+mean; in another mount namespace, through the process's root): one it reaches is held as resolved
+once (realpath, checked), or by its inode when that resolution fails or the path's spelling taken to
+the host names another object; one it cannot read for any reason but naming nothing makes the read
+of /proc incomplete. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
 its worktrees is staged, by any step or run (by the repository's device and inode, as the .git files
@@ -669,28 +671,30 @@ class Scan:
         object is held by its inode. When the stat says PATH names nothing there now (names_nothing),
         it can appear only under its nearest part that is there, which is held the same way, with
         the rest as named. Any other stat error makes the scan incomplete; without root, a path this
-        user may not see is held as named only."""
+        user may not see is held as named only. Every lookup takes PATH as spelled, never normalized:
+        `..` after a symlink means what the kernel makes it mean (normpath is an extra name only)."""
         named = os.path.normpath(path)
         names = {named}
-        reached = named
+        reached = path
         while True:
             try:
                 st = os.stat(reached)
                 break
             except OSError as e:
                 if names_nothing(e, reached) and reached != "/":
-                    reached = os.path.dirname(reached)  # it can appear only under what is there
+                    reached = os.path.dirname(reached.rstrip("/")) or "/"  # as spelled: it can appear only under what is there
                     continue
                 if not (not ROOT and isinstance(e, PermissionError)):
                     self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
                 return names
         try:
-            real = os.path.realpath(reached, strict=True)  # the one resolution, checked
+            real = os.path.realpath(reached, strict=True)  # the one resolution, checked; symlinks before `..`
         except OSError as e:
-            what = path if reached == named else f"{path}, which can appear only under {reached},"
+            what = path if reached == path else f"{path}, which can appear only under {reached},"
             self.inodes.setdefault((st.st_dev, st.st_ino), f"{what} held by a process and not resolved ({e})")
             return names
-        names.add(real if reached == named else os.path.join(real, os.path.relpath(named, reached)))
+        rest = path[len(reached):].lstrip("/")  # what is not there yet, as spelled
+        names.add(os.path.normpath(os.path.join(real, rest)) if rest else real)
         return names
 
     def finish(self) -> None:
@@ -1345,7 +1349,33 @@ def scan_host(scan: Scan) -> None:
                 scan.add(host, kind)
             if link is not None and not path.endswith(" (deleted)"):
                 check(path, hosts, link, info, ids, through, kind)
+            elif link is None and kind == "named":
+                looked_up(where, hosts, through)
         return translated
+
+    def looked_up(text: str, hosts: list[str], through: str) -> None:
+        """TEXT, a path a process in another mount namespace names, as its kernel looks it up: through
+        its root (stat_in_root), `..` and symlinks as they are there, where HOSTS took its spelling to
+        the host as text. What that reaches, when it is none of HOSTS, is held by its inode. A path
+        that names nothing there now adds nothing; any other error on a live thread makes the scan
+        incomplete (without root, one it may not see, and without openat2, the text alone is held)."""
+        try:
+            st = stat_in_root(os.path.join(through, "root"), text)
+        except OSError as e:
+            if names_nothing(e, text) or e.errno == errno.ENOSYS or (not ROOT and isinstance(e, PermissionError)):
+                return
+            if not leaving_or_unread(through):
+                scan.problems.append(f"{text}, which the process at {through} names, cannot be looked up in its view: {e}")
+            return
+        for host in hosts:
+            try:
+                here = os.stat(host)
+            except OSError:
+                continue
+            if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
+                return
+        scan.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, as the process at {through} names it, is not "
+                               f"{', '.join(hosts) or 'at any host path its spelling gives'}")
 
     def thread_namespace(task: str) -> None:
         if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
