@@ -57,11 +57,16 @@ bash "${DOTFILES_DIR}/installers/gh-app-host.sh"
 bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
 
 # The box's daily temporary-file sweeps run from one timer, box-cleanup.timer (tmp-empty-prune,
-# tmp-stale-reap, session-tmp-reap; devbox/box-cleanup.md). Every other cleaning is an agent's, by
-# hand, as devbox/box-cleanup.md says. A box that still has a cleaner's own timer, or the timer of
-# the removed 15-minute pass, loses it here; scripts/dotfiles-sync does the same after every update
-# (installers/expected-timers.sh), for any timer whose unit file this repository removed.
+# tmp-stale-reap, session-tmp-reap; devbox/box-cleanup.md). Every 6 hours a root timer,
+# agent-clean.timer, runs devbox/agent-clean's session-tmp, scratch-mktemp and stale-tmp steps; its
+# installer copies the script and units into /usr/local/sbin and /etc/systemd/system through
+# `sudo -n`, on a box with /mnt/scratch/<user> only. Every other cleaning is an agent's, by hand, as
+# devbox/box-cleanup.md says. A box that still has a cleaner's own timer, or the timer of the removed
+# 15-minute pass, loses it here; scripts/dotfiles-sync does the same after every update
+# (installers/expected-timers.sh), for any timer whose unit file this repository removed, and
+# re-runs the root timer's installer.
 arm_user_timer devbox box-cleanup
+bash "${DOTFILES_DIR}/installers/agent-clean-timer.sh"
 for retired in tmp-empty-prune tmp-stale-reap session-tmp-reap session-scratch-reap gocache-cap \
     nvme-cache-cap docker-cap box-cleanup-caps; do
     disarm_user_timer devbox "$retired"

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""agent-clean: the disk cleanup an agent runs by hand on a dev box (devbox/box-cleanup.md).
+"""agent-clean: the disk cleanup of a dev box (devbox/box-cleanup.md). An agent runs it by hand, and
+agent-clean.timer runs its session-tmp, scratch-mktemp and stale-tmp steps as root every 6 hours.
 
-    agent-clean [--apply] STEP...     STEP: go-caches bazel buck2 worktrees temp docker, or all
+    agent-clean [--apply] STEP...     STEP: go-caches bazel buck2 worktrees session-tmp
+                                      scratch-mktemp stale-tmp docker, or all
 
 Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
-the rest. Each step prints the disks' free space before and after it. --apply needs root (sudo):
-only root reads every process whole, so as any other user it exits 2; a dry run works as anyone.
+the rest. Each step prints the disks' free space before and after it.
 
 Every check fails closed. A check that fails, or an answer that cannot be read whole, keeps the
 thing it was about; a scan of the processes that is not complete keeps everything its step would
@@ -23,71 +24,160 @@ in that container, each path held both as the container names it and as the host
 with the longest destination above it gives. Of a process the kernel does not let this user inspect (another user's outside a
 container, or one of this user's that holds capabilities or is not dumpable) only the paths in its
 arguments are read, and the run names this user's such processes. Run as root, it reads every
-process whole, and any error on a live one makes the scan incomplete. A path is in use when a held
-path is that path or under it.
+process whole, containers' too, and any error on a live one makes the scan incomplete. A path is in
+use when a held path is that path or under it.
 
 The steps, biggest first:
-  go-caches  each Go build cache (a directory holding trim.txt and Go's README) goes whole, renamed
-             away first, but only while no go, compile or link process runs on the box for any user
-  bazel      each Bazel output base whose server is not running; the repository cache and the
-             unpacked releases only while no Bazel server runs at all
-  buck2      each buck-out directory
-  worktrees  each linked git worktree with no uncommitted change, no untracked file, no commit on
-             HEAD that is on neither a remote branch nor a local one, no commit its HEAD reflog names
-             that no branch, tag or remote branch has, no repository with work anywhere in it (ignored folders
-             too), no ignored file outside the build outputs REGENERABLE names (node_modules,
-             target, .venv, dist, build, bazel-*, ...), and, in a jj workspace, no unpushed change,
-             through `git worktree remove`; one
-             git refuses to remove (locked, changed since, holding a submodule) is kept
-  temp       each top-level entry of the temporary and session roots in which nothing changed for
-             AGENT_CLEAN_TEMP_AGE seconds (2 days), with no OWNER file (one keeps the entry: a lane
-             asked to keep it), owned by this user throughout, and holding no git or jj repository
-             with work in it (a submodule's repository under .git/modules is checked whole); the
-             processes are read again before each batch, and every check of an entry runs just
-             before its removal
-  docker     build records unused for 7 days, untagged images over 7 days old, and the tags of images
-             no container uses that are over 7 days old, tagged neither :pin nor :keep, and that a
-             registry can give back (the repository names a registry host and the image holds a
-             digest from it); a local build's tags stay
+  go-caches       each Go build cache (a directory holding trim.txt and Go's README) goes whole,
+                  renamed away first, but only while no go, compile or link process runs on the box
+                  for any user
+  bazel           each Bazel output base whose server is not running; the repository cache and the
+                  unpacked releases only while no Bazel server runs at all
+  buck2           each buck-out directory
+  worktrees       each linked git worktree with no uncommitted change, no untracked file, no commit
+                  on HEAD that is on neither a remote branch nor a local one, no commit a detached
+                  HEAD left that only its reflog holds, no repository with work anywhere in it
+                  (ignored folders too), no ignored file outside the build outputs REGENERABLE names
+                  (node_modules, target, .venv, dist, build, bazel-*, ...), and, in a jj workspace,
+                  no unpushed change, through `git worktree remove`; one git refuses to remove is kept
+  session-tmp     as root: each top-level directory of the session roots that passes the folder rule;
+                  anything else there is not this step's
+  scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
+                  names one (a name, a dot, then 6 to 10 letters and digits with a lowercase letter,
+                  a capital and a digit among them: ci5r15.azZ292) that passes the folder rule;
+                  never gocache, a named folder (project.backup, project.Backup) or anything not a
+                  directory
+  stale-tmp       as root: each regular file of the box user's under /tmp and the box user's tmp
+                  roots unchanged for 2 days (mtime and ctime), except one a process holds, one
+                  beside a file a process has open or mapped, one below a process's working
+                  directory, root or tool directory (the parent of its executable's bin), and one in
+                  a repository or under an OWNER file; deleted in batches of 5000, each directory
+                  opened without following a symlink and each file unlinked relative to it
+  docker          build records unused for 7 days, untagged images over 7 days old, and the tags of
+                  images no container uses that are over 7 days old, tagged neither :pin nor :keep,
+                  and that a registry can give back; a local build's tags stay
+
+The folder rule: no process holds the folder; it has no OWNER file; nothing in it changed (mtime or
+ctime) for AGENT_CLEAN_TEMP_AGE seconds (2 days); every file in it is the box user's or root's; no
+filesystem is mounted in it and no bare repository is in it; and every git repository or jj
+workspace in it holds no work: no uncommitted change or untracked file, no commit on HEAD or a local
+branch that no remote branch has once every remote has been fetched, no commit any of its reflogs
+names that no remote branch has, no stash, and no jj change no remote bookmark has or file jj has
+not recorded. A submodule's repository under .git/modules goes
+with the folder and is checked whole. Git and jj run as the repository's owner (runuser), never as
+root. A walk that does not finish in AGENT_CLEAN_WALK_SECONDS (120), or a git, jj or fetch call that
+fails or runs past AGENT_CLEAN_GIT_SECONDS (60), keeps the folder as UNKNOWN; it does not fail the
+run. Liveness is read again just before each removal, from a read at most AGENT_CLEAN_GUARD_SECONDS
+old, and once more, for that folder alone, after it is renamed away: its age and repositories are
+checked again, and then, last before rm, every process is read again, the containers' too, held to
+the same floors and freshness (a read that fails stops the step). A process that took it up since, or a change or work new
+since the first checks, gets it renamed back and kept. A folder that passes goes whole, root's
+files in it too.
+
+The steps that run as root refuse to run otherwise, and stop when their pass over /proc did not
+finish, is blind (it read fewer than AGENT_CLEAN_MIN_PROCESSES processes, 1000, or
+AGENT_CLEAN_MIN_FDS open files, 10000) or is stale (it took longer than AGENT_CLEAN_GUARD_SECONDS,
+600). The pass is read again every AGENT_CLEAN_LIVE_EVERY folders (100), and whenever it is older
+than AGENT_CLEAN_GUARD_SECONDS. The box user is AGENT_CLEAN_USER, else SUDO_USER, else USER.
+
+One removing run walks at a time, and its steps run one after another: an --apply run takes an
+flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes and only root may
+write), and a second one, by hand or by the timer, says so and exits 0. A dry run takes no lock. A walk reads millions of dentries and inodes, and they stay in the slab, so every
+AGENT_CLEAN_PRESSURE_EVERY entries (500) a walk reads `full avg10` from AGENT_CLEAN_PRESSURE_FILE
+(/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
+unreadable, malformed or not a number, which counts as over), the walk sleeps
+AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
+in all for the run; past that the step stops, "paused out on memory pressure", keeps everything it
+had not yet decided, and the run ends there: no later step runs, and the run fails.
+
+With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes and
+keeps by reason, and the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme)
+before and after. With AGENT_CLEAN_NOTIFY=1 it tells the box-health lead over Envoy, as the
+15-minute pass did for a disk under its floor, when the run fails or a disk has under
+AGENT_CLEAN_FREE_GIB (300) GiB free after it. AGENT_CLEAN_ENVOY_URL overrides the box user's
+~/.config/legion/envoy.json.
 
 Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
-AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_TEMP_ROOTS; AGENT_CLEAN_TEMP_AGE
-(seconds), AGENT_CLEAN_WALK_SECONDS (how long the walk of one entry or worktree may take, 120; one
-that does not finish keeps it), AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_BATCH (entries per temp batch).
+AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
+AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_FILE_BATCH
+(files per stale-tmp batch), and those above.
 """
 
 from __future__ import annotations
 
 import bisect
-import datetime
-import glob
 import ctypes
+import datetime
+import fcntl
+import glob
 import json
 import os
 import pwd
 import re
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import time
+import traceback
+import urllib.request
+from collections import Counter
 from collections.abc import Callable
 
 ROOT = os.geteuid() == 0
-# The box user, whose folders these are: AGENT_CLEAN_USER, else the user sudo ran this for, else USER.
 USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
         or pwd.getpwuid(os.getuid()).pw_name)
 PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
 REAL_PROC = os.path.realpath(PROC) == "/proc"
-GIT_SECONDS = int(os.environ.get("AGENT_CLEAN_GIT_SECONDS", "60"))
+PF_KTHREAD = 0x00200000
 # kcmp(2), to tell whether a thread shares its process's fd table, by machine.
 KCMP = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
 KCMP_FILES = 2
-PF_KTHREAD = 0x00200000
 GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
 BAZEL_SERVER = b"A-server.jar"
 GO_README = "This directory holds cached build artifacts from the Go build system"
 MARK = "AGENT-CLEAN"
+# The name `mktemp -d NAME.XXXXXX` makes: a name, a dot, then 6 to 10 letters and digits that look
+# random: a lowercase letter, a capital and a digit among them, so project.backup, name.20261216,
+# project.backup2026 and project.Backup are not ones. A random suffix that lacks one of the three
+# (fork-peer.qybgNC) is kept too, which is the safe side: about 4 in 10 mktemp names.
+MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{6,10}")
+# Never touched by scratch-mktemp whatever its name: the shared GOCACHE scripts/agent-session
+# exports for every session, always in use.
+SCRATCH_NEVER = ("gocache",)
+
+# Envoy, as devbox/box-cleanup's tell() reaches it: the box-health lead's role topic, and the SRE's
+# session when nothing holds the role.
+BOX_HEALTH_TOPIC = "notifications.role.lead-box-health"
+BOX_HEALTH_FALLBACK_SESSION = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+MESSAGE_LIMIT = 600
+
+
+def setting(name: str, default: int) -> int:
+    return int(os.environ.get(name, str(default)))
+
+
+MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
+MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
+GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
+GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
+# One removing run at a time: each --apply run takes an flock on this file, in a directory only root
+# writes, and a second one exits 0.
+LOCK = os.environ.get("AGENT_CLEAN_LOCK", "/run/agent-clean/run.lock")
+# A walk reads millions of dentries and inodes, which stay in the slab, so it waits while the box's
+# memory is under pressure: every PRESSURE_EVERY entries it reads `full avg10` from PRESSURE_FILE, and
+# while that is over PRESSURE_FULL, or cannot be read, it sleeps PRESSURE_SLEEP seconds and reads
+# again, up to PRESSURE_WAIT seconds in all for the run. Past that the run ends (Pacer, main).
+PRESSURE_FILE = os.environ.get("AGENT_CLEAN_PRESSURE_FILE", "/proc/pressure/memory")
+PRESSURE_FULL = setting("AGENT_CLEAN_PRESSURE_FULL", 10)
+PRESSURE_EVERY = max(1, setting("AGENT_CLEAN_PRESSURE_EVERY", 500))
+PRESSURE_SLEEP = max(1, setting("AGENT_CLEAN_PRESSURE_SLEEP", 15))
+PRESSURE_WAIT = setting("AGENT_CLEAN_PRESSURE_WAIT", 1200)
+
+# Why a path stays: (kind, reason). The kind is what the run's log counts.
+Keep = tuple[str, str]
 
 # Run as root inside a container: what every process there holds, one tagged line each, then
 # MARK-DONE. C is a working directory or root, X an executable, F an open or mapped file (every
@@ -181,6 +271,90 @@ def say(message: str) -> None:
     print(f"agent-clean: {message}", flush=True)
 
 
+def memory_pressure() -> tuple[float | None, str]:
+    """The `full avg10` in PRESSURE_FILE, or None and why it cannot be read (missing, unreadable,
+    malformed or not a number)."""
+    try:
+        with open(PRESSURE_FILE, encoding="ascii") as f:
+            for line in f:
+                if line.startswith("full "):
+                    for field in line.split()[1:]:
+                        name, _, value = field.partition("=")
+                        if name == "avg10":
+                            full = float(value)
+                            return (full, "") if full == full else (None, f"{PRESSURE_FILE} says avg10={value}")
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        return None, f"cannot read {PRESSURE_FILE}: {e}"
+    return None, f"{PRESSURE_FILE} has no `full avg10`"
+
+
+class Pacer:
+    """The run's pace: tick() once for each entry a walk reads. Every PRESSURE_EVERY ticks it reads the
+    memory pressure, and while `full avg10` is over PRESSURE_FULL, or cannot be read, it sleeps and
+    reads again. Once the run has waited PRESSURE_WAIT seconds in all, pressure over the line pauses
+    the walk out: tick() says False, the step stops, keeping what it had not yet decided, and the run
+    ends there (main)."""
+
+    def __init__(self) -> None:
+        self.ticks = 0
+        self.waited = 0
+        self.paused = False
+        self.unread = ""
+
+    def tick(self) -> bool:
+        if self.paused:
+            return False
+        self.ticks += 1
+        if self.ticks % PRESSURE_EVERY:
+            return True
+        began = self.waited
+        while True:
+            full, why = memory_pressure()
+            if full is not None and full <= PRESSURE_FULL:
+                break
+            if why and why != self.unread:  # an unreadable pressure counts as over the line
+                self.unread = why
+                say(f"memory pressure: {why}; taking it as over {PRESSURE_FULL}")
+            if self.waited >= PRESSURE_WAIT:
+                self.paused = True
+                say(f"paused out on memory pressure: full avg10 {'unreadable' if full is None else full} is over "
+                    f"{PRESSURE_FULL} after {self.waited} s of waiting in this run; the run stops here")
+                return False
+            if self.waited == began:
+                say(f"memory pressure: full avg10 {'unreadable' if full is None else full} is over {PRESSURE_FULL}; waiting")
+            time.sleep(PRESSURE_SLEEP)
+            self.waited += PRESSURE_SLEEP
+        if self.waited > began:
+            say(f"memory pressure is down again after {self.waited - began} s; going on")
+        return True
+
+
+PACER = Pacer()
+
+
+def run_lock() -> int | None:
+    """The run's flock on LOCK, held until it exits, so one removing run walks at a time; None, said,
+    when another run holds it. LOCK's directory is made if missing (mode 0755) and must be this
+    run's (root's) and writable by nobody else, so no other user can make or hold the file first.
+    OSError when it is not, or LOCK cannot be opened."""
+    directory = os.path.dirname(LOCK)
+    try:
+        os.mkdir(directory, 0o755)
+    except FileExistsError:
+        pass
+    st = os.lstat(directory)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise PermissionError(f"{directory} is not a directory of this run's user that only it may write")
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        say(f"another agent-clean run holds {LOCK}, so this one walks nothing and exits 0")
+        return None
+    return fd
+
+
 def roots(name: str, default: str) -> list[str]:
     """The directories setting NAME names, globs expanded, that exist."""
     found: list[str] = []
@@ -191,21 +365,6 @@ def roots(name: str, default: str) -> list[str]:
             if os.path.isdir(path) and not os.path.islink(path):
                 found.append(path)
     return found
-
-
-def box_home() -> str:
-    """The box user's home: where a root run finds the user's caches and checkouts."""
-    try:
-        return pwd.getpwnam(USER).pw_dir
-    except KeyError:
-        return os.path.expanduser("~")
-
-
-def box_uid() -> int | None:
-    try:
-        return pwd.getpwnam(USER).pw_uid
-    except KeyError:
-        return None
 
 
 def run(args: list[str], cwd: str | None = None, timeout: int = 600,
@@ -222,6 +381,26 @@ def disks() -> None:
     paths = [p for p in ("/", "/mnt/scratch", "/mnt/nvme") if os.path.isdir(p)]
     r = run(["df", "-h", "--output=target,avail,pcent", *paths], timeout=60)
     print(r.stdout.rstrip() if r is not None and r.returncode == 0 else "agent-clean: df failed", flush=True)
+
+
+def gb(size: int) -> str:
+    return f"{size / 1e9:.1f}"
+
+
+def box_home() -> str:
+    """The box user's home: where a root run finds the user's caches and checkouts."""
+    try:
+        return pwd.getpwnam(USER).pw_dir
+    except KeyError:
+        return os.path.expanduser("~")
+
+
+def box_uid() -> int | None:
+    """The box user's uid, or None when the box user has no account."""
+    try:
+        return pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        return None
 
 
 # --- what the processes hold --------------------------------------------------------------------
@@ -300,18 +479,45 @@ def kernel_thread(pid_dir: str) -> bool:
 
 
 class Scan:
-    """What every process this script can read holds, and why the scan is not complete, if it is not."""
+    """What every process this script can read holds, and why the scan is not complete, if it is not.
+
+    HELD is every path a process holds, of any kind. For stale-tmp, which removes single files,
+    TREES are the directories whose whole tree a process may reach (a working directory, a root, the
+    tool directory of a running executable: the parent of its bin, else its own directory), NAMED
+    the directories its arguments or environment, or a container's mounts, name, and FILES the
+    directories holding a file it has open or mapped, whose files it may open again by name."""
 
     def __init__(self) -> None:
         self.held: set[str] = set()
+        self.trees: set[str] = set()
+        self.named: set[str] = set()
+        self.files: set[str] = set()
         self.problems: list[str] = []
         self.unread: list[str] = []
         self.ordered: list[str] = []
+        self.processes = 0
+        self.fds = 0
+        self.taken = time.monotonic()
+        self.seen: set[tuple[str, str]] = set()
 
-    def add(self, path: str) -> None:
-        if path.startswith("/"):
-            self.held.add(os.path.normpath(path))
-            self.held.add(os.path.realpath(path))
+    def add(self, path: str, kind: str = "named") -> None:
+        """PATH, as a process holds it: KIND "tree" (its working directory or root), "exe", "file"
+        (open or mapped), or "named" (in its arguments or environment, or a container's mount)."""
+        if not path.startswith("/") or (path, kind) in self.seen:
+            return
+        self.seen.add((path, kind))
+        path = path.removesuffix(" (deleted)")
+        for p in {os.path.normpath(path), os.path.realpath(path)}:
+            self.held.add(p)
+            if kind == "tree":
+                self.trees.add(p)
+            elif kind == "exe":
+                d = os.path.dirname(p)
+                self.trees.add(os.path.dirname(d) if os.path.basename(d) == "bin" else d)
+            elif kind == "file":
+                self.files.add(os.path.dirname(p))
+            elif os.path.isdir(p):
+                self.named.add(p)
 
     def finish(self) -> None:
         self.ordered = sorted(self.held)
@@ -326,6 +532,22 @@ class Scan:
             if i < len(self.ordered) and self.ordered[i].startswith(q + "/"):
                 return self.ordered[i]
         return None
+
+    def tree_over(self, path: str, root: str) -> str | None:
+        """A directory strictly under ROOT, at or above PATH, whose whole tree a process may reach.
+        One at ROOT or above it reaches none of ROOT's entries by that alone."""
+        p = path
+        while p.startswith(root + "/"):
+            if p in self.trees or p in self.named:
+                return p
+            p = os.path.dirname(p)
+        return None
+
+    def files_held_in(self, directory: str, root: str) -> bool:
+        """True when a process may open DIRECTORY's files again by name: it has one open there, or
+        its working directory or root is ROOT itself, which keeps the root's own files only, so one
+        process sitting in /tmp does not keep all of /tmp."""
+        return directory in self.files or (directory == root and root in self.trees)
 
 
 def add_cmdline(scan: Scan, pid_dir: str) -> None:
@@ -352,7 +574,7 @@ def add_unix_sockets(scan: Scan, table: str) -> None:
         for line in f.read().decode(errors="replace").splitlines()[1:]:
             parts = line.split(None, 7)
             if len(parts) == 8:
-                scan.add(parts[7])
+                scan.add(parts[7], "file")
 
 
 def net_namespace(src: str) -> str:
@@ -392,6 +614,7 @@ def scan_host(scan: Scan) -> None:
         return
     for pid in pids:
         d = os.path.join(PROC, pid)
+        scan.processes += 1
         try:
             mine = ROOT or os.stat(d).st_uid == me
             src = live_dir(d)
@@ -409,8 +632,8 @@ def scan_host(scan: Scan) -> None:
                 pass  # under hidepid another user's arguments are hidden too
             continue
         try:
-            for name in ("cwd", "exe", "root"):
-                scan.add(os.readlink(os.path.join(src, name)))
+            for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
+                scan.add(os.readlink(os.path.join(src, name)), kind)
             src_tid = os.path.basename(src) if src != d else pid
             for tid in os.listdir(os.path.join(d, "task")):
                 task = os.path.join(d, "task", tid)
@@ -420,7 +643,7 @@ def scan_host(scan: Scan) -> None:
                     continue
                 try:
                     for name in ("cwd", "root"):
-                        scan.add(os.readlink(os.path.join(task, name)))
+                        scan.add(os.readlink(os.path.join(task, name)), "tree")
                     if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
                         namespace = net_namespace(task)
                         if namespace != own:
@@ -428,25 +651,29 @@ def scan_host(scan: Scan) -> None:
                     # A thread with an fd table of its own holds files its process's table does not show.
                     if tid == src_tid or shares_files(src_tid, tid):
                         continue
-                    for fd in os.listdir(os.path.join(task, "fd")):
+                    fds = os.listdir(os.path.join(task, "fd"))
+                    scan.fds += len(fds)
+                    for fd in fds:
                         try:
-                            scan.add(os.readlink(os.path.join(task, "fd", fd)))
+                            scan.add(os.readlink(os.path.join(task, "fd", fd)), "file")
                         except FileNotFoundError:
                             continue
                 except FileNotFoundError:
                     if not exited(task):
                         raise  # a live thread that cannot be read: the process is not read whole
             fd_dir = os.path.join(src, "fd")
-            for fd in os.listdir(fd_dir):
+            fds = os.listdir(fd_dir)
+            scan.fds += len(fds)
+            for fd in fds:
                 try:
-                    scan.add(os.readlink(os.path.join(fd_dir, fd)))
+                    scan.add(os.readlink(os.path.join(fd_dir, fd)), "file")
                 except FileNotFoundError:
                     continue  # closed while the directory was read
             with open(os.path.join(src, "maps"), "rb") as f:
                 for line in f.read().decode(errors="replace").splitlines():
                     parts = line.split(None, 5)
                     if len(parts) == 6:
-                        scan.add(parts[5])
+                        scan.add(parts[5], "file")
             add_cmdline(scan, src)
             with open(os.path.join(src, "environ"), "rb") as f:
                 for word in f.read().split(b"\0"):
@@ -502,6 +729,10 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append("the scan of /proc did not list this process")
 
 
+# The kind of what each tagged line of BOX_SCRIPT holds; T and E are text, in which paths are looked for.
+BOX_KINDS = {"C": "tree", "X": "exe", "F": "file", "U": "file"}
+
+
 def host_paths(path: str, mounts: list[tuple[str, str]]) -> list[str]:
     """PATH as a container sees it, and the host path the mount with the longest destination at or
     above it (MOUNTS: destination, source) gives it: with the host's root bound at /workspace, the
@@ -514,7 +745,8 @@ def host_paths(path: str, mounts: list[tuple[str, str]]) -> list[str]:
 
 def scan_boxes(scan: Scan) -> None:
     """Every process inside each running container, and the paths bound into it. A path a process
-    there holds is held both as the container names it and as the host path its mount gives it."""
+    there holds is held both as the container names it and as the host path its mount gives it. As
+    root too: the host pass reads a container's processes only as the container names their paths."""
     r = run(["docker", "ps", "-q", "--no-trunc"], timeout=120)
     if r is None or r.returncode != 0:
         scan.problems.append(f"docker ps failed: {r.stderr.strip() if r else 'could not run it'}")
@@ -547,10 +779,11 @@ def scan_boxes(scan: Scan) -> None:
             continue
         for line in lines[:-1]:
             # A path line is held whole: a name may hold a space, a comma, a colon or `=`.
+            kind = BOX_KINDS.get(line[0], "named")
             found = text_paths(line[2:], env=line[0] == "E") if line[0] in "TE" else [line[2:]]
             for path in found:
                 for held in host_paths(path, mounts):
-                    scan.add(held)
+                    scan.add(held, kind)
 
 
 def scan_processes() -> Scan:
@@ -562,6 +795,42 @@ def scan_processes() -> Scan:
         say(f"the kernel does not let this user read what these processes of its own hold, beyond their arguments: {', '.join(scan.unread)}")
     for problem in scan.problems:
         say(f"cannot tell what holds what: {problem}")
+    return scan
+
+
+def live_read(step: Step, quiet: bool = False) -> Scan | None:
+    """The pass over /proc of a step that runs as root, with the containers' scans; QUIET says it only
+    when it fails. None, said, when the run is not root, or the pass did not finish, is blind (fewer
+    processes or open files read than the floors) or is stale (it took longer than GUARD_SECONDS):
+    the step then removes nothing more."""
+    if not ROOT:
+        say(f"{step.name}: refused: it reads what every process holds, as root, and this run is not root "
+            "(run it with sudo, or leave it to agent-clean.timer)")
+        step.ok = False
+        return None
+    uid = box_uid()
+    if uid is None or uid == 0:
+        say(f"{step.name}: refused: the box user is {USER}; set AGENT_CLEAN_USER to the user whose folders these are")
+        step.ok = False
+        return None
+    started = time.monotonic()
+    scan = scan_processes()
+    scan.taken = started
+    took = time.monotonic() - started
+    if not quiet:
+        say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s")
+    why = None
+    if scan.problems:
+        why = f"not complete ({scan.problems[0]})"
+    elif scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS:
+        why = f"blind: under {MIN_PROCESSES} processes or {MIN_FDS} open files"
+    elif took > GUARD_SECONDS:
+        why = f"stale: it took longer than {GUARD_SECONDS} s"
+    if why:
+        say(f"{step.name}: the read of /proc is {why}; removing nothing more")
+        step.ok = False
+        step.stopped = True
+        return None
     return scan
 
 
@@ -593,7 +862,7 @@ def running(predicate: str) -> tuple[list[str], list[str]]:
     return found, problems
 
 
-def mounts_inside(path: str) -> str | None:
+def mounts_inside(path: str) -> Keep | None:
     """A mount point at or under PATH, from this process's mount table, or None (or the reason the
     table cannot be read, which keeps PATH too)."""
     p = os.path.realpath(path)
@@ -601,14 +870,14 @@ def mounts_inside(path: str) -> str | None:
         with open("/proc/self/mountinfo", "rb") as f:
             table = f.read().decode(errors="replace")
     except OSError as e:
-        return f"the mount table cannot be read: {e}"
+        return ("unknown", f"the mount table cannot be read: {e}")
     for line in table.splitlines():
         fields = line.split()
         if len(fields) < 5:
             continue
         point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
         if point == p or point.startswith(p + "/"):
-            return f"a filesystem is mounted at {point}"
+            return ("mount", f"a filesystem is mounted at {point}")
     return None
 
 
@@ -617,8 +886,8 @@ def mounts_inside(path: str) -> str | None:
 
 def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
     """How to run a git or jj command on REPO. As root: as the user who owns REPO, through runuser,
-    under `timeout`, never as root, since git refuses another user's repository as root and would leave
-    root-owned files in it; a string says why it cannot run. Otherwise as this user."""
+    under `timeout`, never as root, since git refuses another user's repository as root and a root
+    fetch leaves root-owned objects in it; a string says why it cannot run. Otherwise as this user."""
     if not ROOT:
         return []
     try:
@@ -634,110 +903,168 @@ def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
             "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
 
 
-def as_owner(repo: str, args: list[str], timeout: int = 300, stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
+def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | None:
     """ARGS run on REPO's behalf (owner_prefix), or None when it could not run."""
     prefix = owner_prefix(repo, timeout)
     if isinstance(prefix, str):
         say(f"cannot run `{args[0]}` in {repo}: {prefix}")
         return None
-    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout, stdin=stdin)
+    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout)
 
 
-def git_work(repo: str, whole: bool, gitdir: bool = False) -> str | None:
+def git_work(repo: str, whole: bool, fetch: bool = False, gitdir: bool = False) -> Keep | None:
     """Why the git repository or worktree at REPO holds work, or None when it holds none: a change or
     an untracked file, or a HEAD commit no remote branch has. WHOLE, for a repository whose own .git
-    directory goes with it, also counts its other local branches and its stashes. A linked worktree's
+    directory goes with it, also counts its other local branches, its stashes, and every commit any of
+    its reflogs names (HEAD's too) that no remote branch has: a commit made and then reset away is
+    reachable from its reflogs alone, and they go with the repository. A linked worktree's
     removal leaves those in the repository it belongs to, so there only a HEAD commit on no local
     branch either counts, and every commit this worktree's HEAD reflog names that no branch, tag or
-    remote branch has: removal deletes that reflog, its only reference. GITDIR: REPO is a repository
-    directory with no worktree (a submodule's, under .git/modules), so there is no status to read."""
-    git = ["git", "--no-optional-locks", f"--git-dir={repo}"] if gitdir else ["git", "--no-optional-locks", "-C", repo]
-    head = ["log", "--oneline", "-1", "HEAD", "--not", "--remotes"]
-    checks = [] if gitdir else [(["status", "--porcelain=v1", "--untracked-files=all"], "it has uncommitted changes or untracked files")]
-    if whole:
-        checks += [(head, "HEAD has commits no remote branch has"),
-                   (["log", "--oneline", "-1", "--branches", "--not", "--remotes"], "a local branch has commits no remote branch has"),
-                   (["stash", "list"], "it has a stash")]
-    else:
-        checks += [([*head, "--branches"], "HEAD has commits on no branch and no remote branch")]
-    for args, reason in checks:
-        r = as_owner(repo, git + args, timeout=GIT_SECONDS)
+    remote branch has: removal deletes that reflog, its only reference. FETCH: before a commit counts as unpushed,
+    every remote is fetched, since a remote-tracking branch may be behind what was pushed; a fetch
+    that fails keeps the repository. GITDIR: REPO is a repository directory with no worktree (a
+    submodule's, under .git/modules), so there is no status to read."""
+    prefix = owner_prefix(repo)
+    if isinstance(prefix, str):
+        return ("unknown", prefix)
+    limit = GIT_SECONDS + 30 if ROOT else 300
+    base = ["git", "--no-optional-locks", f"--git-dir={repo}" if gitdir else "-C", *([] if gitdir else [repo])]
+
+    def git(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
+        return run([*prefix, *base, *args], timeout=limit, stdin=stdin)
+
+    def failed(args: list[str]) -> Keep:
+        return ("unknown", f"`git {' '.join(args)}` failed in {repo}")
+
+    if not gitdir:
+        status = ["status", "--porcelain=v1", "--untracked-files=all"]
+        r = git(status)
         if r is None or r.returncode != 0:
-            return f"`git {' '.join(args)}` failed in {repo}"
+            return failed(status)
         if r.stdout.strip():
-            return f"{repo}: {reason}"
-    if not whole:
-        r = as_owner(repo, git + ["reflog", "show", "--format=%H", "HEAD"], timeout=GIT_SECONDS)
+            return ("work", f"{repo}: it has uncommitted changes or untracked files")
+    if whole:  # before the reflogs, which name a stash's commits too, so the specific reason is said
+        stash = ["stash", "list"]
+        r = git(stash)
         if r is None or r.returncode != 0:
-            return f"`git reflog show HEAD` failed in {repo}"
+            return failed(stash)
+        if r.stdout.strip():
+            return ("work", f"{repo}: it has a stash")
+    head = ["log", "--oneline", "-1", "HEAD", "--not", "--remotes"]
+    unpushed: list[tuple[list[str], str, str | None]]
+    if whole:
+        logs = ["reflog", "show", "--all", "--format=%H"]
+        r = git(logs)
+        if r is None or r.returncode != 0:
+            return failed(logs)
+        named = sorted(set(r.stdout.split()))
+        unpushed = [(head, "HEAD has commits no remote branch has", None),
+                    (["log", "--oneline", "-1", "--branches", "--not", "--remotes"], "a local branch has commits no remote branch has", None)]
+        if named:
+            unpushed.append((["rev-list", "-1", "--stdin", "--not", "--remotes"],
+                             "a reflog names a commit no remote branch has", "\n".join(named) + "\n"))
+    else:
+        unpushed = [([*head, "--branches"], "HEAD has commits on no branch and no remote branch", None)]
+    fetched = False
+    for args, reason, stdin in unpushed:
+        r = git(args, stdin)
+        if r is None or r.returncode != 0:
+            return failed(args)
+        if r.stdout.strip() and fetch and not fetched:
+            f = git(["-c", "fetch.prune=false", "-c", "fetch.pruneTags=false", "fetch", "--all", "--quiet",
+                     "--no-recurse-submodules"])
+            if f is None or f.returncode != 0:
+                said = f.stderr.strip().splitlines()[-1] if f is not None and f.stderr.strip() else "it did not finish"
+                return ("unknown", f"`git fetch --all` failed in {repo}: {said}")
+            fetched = True
+            say(f"fetched every remote of {repo}")
+            r = git(args, stdin)
+            if r is None or r.returncode != 0:
+                return failed(args)
+        if r.stdout.strip():
+            return ("work", f"{repo}: {reason}{' after a fetch' if fetched else ''}")
+    if not whole:
+        r = git(["reflog", "show", "--format=%H", "HEAD"])
+        if r is None or r.returncode != 0:
+            return ("unknown", f"`git reflog show HEAD` failed in {repo}")
         named = sorted(set(r.stdout.split()))
         if named:
-            r = as_owner(repo, git + ["rev-list", "-1", "--stdin", "--not", "--branches", "--remotes", "--tags"],
-                         timeout=GIT_SECONDS, stdin="\n".join(named) + "\n")
+            r = git(["rev-list", "-1", "--stdin", "--not", "--branches", "--remotes", "--tags"], stdin="\n".join(named) + "\n")
             if r is None or r.returncode != 0:
-                return f"`git rev-list` of the commits its HEAD reflog names failed in {repo}"
+                return ("unknown", f"`git rev-list` of the commits its HEAD reflog names failed in {repo}")
             if r.stdout.strip():
-                return f"{repo}: its HEAD reflog names a commit that no branch, tag or remote branch has"
+                return ("work", f"{repo}: its HEAD reflog names a commit that no branch, tag or remote branch has")
     return None
 
 
-def jj_work(repo: str) -> str | None:
+def jj_work(repo: str) -> Keep | None:
     """Why the jj workspace at REPO holds work: a non-empty change no remote bookmark has, or a file jj
     did not record: one it refused to snapshot (a new file over its size limit) or lists as untracked."""
-    jj = ["jj", "-R", repo, "--color=never"]
-    r = as_owner(repo, [*jj, "log", "--no-graph", "-r", "(::visible_heads() ~ ::remote_bookmarks()) ~ empty()",
-                        "-T", 'commit_id ++ "\\n"'], timeout=GIT_SECONDS)
+    prefix = owner_prefix(repo)
+    if isinstance(prefix, str):
+        return ("unknown", prefix)
+    limit = GIT_SECONDS + 30 if ROOT else 300
+    jj = [*prefix, "jj", "-R", repo, "--color=never"]
+    r = run([*jj, "log", "--no-graph", "-r", "(::visible_heads() ~ ::remote_bookmarks()) ~ empty()",
+             "-T", 'commit_id ++ "\\n"'], timeout=limit)
     if r is None or r.returncode != 0:
-        return f"`jj log` failed in {repo}"
+        return ("unknown", f"`jj log` failed in {repo}")
     if r.stdout.strip():
-        return f"{repo}: a jj change no remote bookmark has"
-    s = as_owner(repo, [*jj, "status"], timeout=GIT_SECONDS)
+        return ("work", f"{repo}: a jj change no remote bookmark has")
+    s = run([*jj, "status"], timeout=limit)
     if s is None or s.returncode != 0:
-        return f"`jj status` failed in {repo}"
+        return ("unknown", f"`jj status` failed in {repo}")
     if "Refused to snapshot" in r.stderr + s.stderr or "Untracked paths" in s.stdout:
-        return f"{repo}: jj has not recorded a file in it (too large to snapshot, or untracked)"
+        return ("work", f"{repo}: jj has not recorded a file in it (too large to snapshot, or untracked)")
     return None
 
 
-def walk_folder(entry: str, cutoff: float | None, owners: set[int] | None,
-                seconds: int) -> tuple[str | None, list[tuple[str, str]], int]:
+def walk_folder(entry: str, cutoff: float | None, owners: set[int] | None, seconds: int,
+                again: bool = False) -> tuple[Keep | None, list[tuple[str, str]], int]:
     """What a walk of ENTRY finds: why it stays (a change after CUTOFF, a file of a user not in
     OWNERS, a mount, a bare repository, a path it cannot read, or a walk past SECONDS), the
     repositories in it, and the bytes it holds. Each repository is ("git", a directory whose .git
     directory goes with it), ("worktree", a directory with a .git file), ("jj", a directory with a
-    .jj) or ("gitdir", a repository directory inside a .git: a submodule's, even one deinitialized)."""
+    .jj) or ("gitdir", a repository directory inside a .git: a submodule's, even one deinitialized).
+    AGAIN, for the walk of a folder just renamed for its removal: its own ctime does not count (the
+    rename set it), nor do the files inside a .git or .jj (this run's fetch and jj's snapshot wrote
+    them; the repository checks that follow read what they hold)."""
     deadline = time.monotonic() + seconds
     repos: list[tuple[str, str]] = []
     size = 0
     try:
         top = os.lstat(entry)
     except OSError as e:
-        return f"cannot read it: {e}", repos, size
+        return ("unknown", f"cannot read it: {e}"), repos, size
     # Each path, and the .git or .jj directory it is inside, if any: their own files are not read as
     # repositories of their own, except a repository directory inside a .git.
     stack = [(entry, "")]
-    late = f"the walk of it did not finish in {seconds} s"
+    late: Keep = ("unknown", f"the walk of it did not finish in {seconds} s")
     while stack:
         path, inside = stack.pop()
         try:
             st = os.lstat(path)
         except OSError as e:
-            return f"cannot read {path}: {e}", repos, size
-        # After each call that may block: anything finished past the limit keeps the entry.
+            return ("unknown", f"cannot read {path}: {e}"), repos, size
+        # After each call that may block: anything finished past the limit keeps the folder.
         if time.monotonic() > deadline:
             return late, repos, size
+        if not PACER.tick():
+            return ("unknown", "paused out on memory pressure"), repos, size
         if owners is not None and st.st_uid not in owners:
-            return f"{path} is another user's (uid {st.st_uid})", repos, size
-        if cutoff is not None and (st.st_mtime > cutoff or st.st_ctime > cutoff):
-            return f"{path} changed in the last {int((time.time() - cutoff) // 3600)} h", repos, size
-        size += st.st_blocks * 512
+            return ("other-user", f"{path} is another user's (uid {st.st_uid})"), repos, size
         name = os.path.basename(path)
+        ctime = 0 if again and path == entry else st.st_ctime
+        ours = again and (inside or (name in (".git", ".jj") and stat.S_ISDIR(st.st_mode)))
+        if cutoff is not None and not ours and (st.st_mtime > cutoff or ctime > cutoff):
+            return ("recent", f"{path} changed in the last {int((time.time() - cutoff) // 3600)} h"), repos, size
+        size += st.st_blocks * 512
         if not stat.S_ISDIR(st.st_mode):
             if name == ".git" and not inside:
                 repos.append(("worktree", os.path.dirname(path)))  # a linked worktree's or a submodule's .git file
             continue
         if st.st_dev != top.st_dev:
-            return f"a filesystem is mounted at {path}", repos, size
+            return ("mount", f"a filesystem is mounted at {path}"), repos, size
         is_repo = all(os.path.exists(os.path.join(path, x)) for x in ("HEAD", "objects", "refs"))
         if not inside:
             if name == ".git":
@@ -745,19 +1072,19 @@ def walk_folder(entry: str, cutoff: float | None, owners: set[int] | None,
             elif name == ".jj":
                 repos.append(("jj", os.path.dirname(path)))
             elif is_repo:
-                return f"{path} is a bare git repository", repos, size
+                return ("work", f"{path} is a bare git repository"), repos, size
         elif inside == ".git" and is_repo:
             repos.append(("gitdir", path))
         try:
             stack.extend((e.path, inside or (name if name in (".git", ".jj") else "")) for e in os.scandir(path))
         except OSError as e:
-            return f"cannot read {path}: {e}", repos, size
+            return ("unknown", f"cannot read {path}: {e}"), repos, size
         if time.monotonic() > deadline:
             return late, repos, size
     return None, repos, size
 
 
-def repos_work(entry: str, repos: list[tuple[str, str]]) -> str | None:
+def repos_work(entry: str, repos: list[tuple[str, str]], fetch: bool) -> Keep | None:
     """Why one of REPOS, which walk_folder found in ENTRY, holds work. A .git file's repository whose
     common directory is inside ENTRY (a submodule's, under .git/modules) goes with ENTRY and is checked
     whole; one whose common directory is outside (a linked worktree's) is checked as a worktree."""
@@ -769,16 +1096,20 @@ def repos_work(entry: str, repos: list[tuple[str, str]]) -> str | None:
         elif kind == "gitdir":
             if os.path.realpath(repo) in checked:
                 continue
-            why = git_work(repo, whole=True, gitdir=True)
+            why = git_work(repo, whole=True, fetch=fetch, gitdir=True)
         elif kind == "worktree":
-            r = as_owner(repo, ["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=GIT_SECONDS)
+            prefix = owner_prefix(repo)
+            if isinstance(prefix, str):
+                return ("unknown", prefix)
+            r = run([*prefix, "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    timeout=GIT_SECONDS + 30 if ROOT else 300)
             if r is None or r.returncode != 0:
-                return f"`git rev-parse --git-common-dir` failed in {repo}"
+                return ("unknown", f"`git rev-parse --git-common-dir` failed in {repo}")
             common = os.path.realpath(r.stdout.strip())
             checked.add(common)
-            why = git_work(repo, whole=common == inside or common.startswith(inside + "/"))
+            why = git_work(repo, whole=common == inside or common.startswith(inside + "/"), fetch=fetch)
         else:
-            why = git_work(repo, whole=True)
+            why = git_work(repo, whole=True, fetch=fetch)
         if why:
             return why
     return None
@@ -787,9 +1118,12 @@ def repos_work(entry: str, repos: list[tuple[str, str]]) -> str | None:
 # --- removal -----------------------------------------------------------------------------------
 
 
-def remove(path: str, apply: bool, writable: bool = False) -> bool:
+def remove(path: str, apply: bool, writable: bool = False,
+           recheck: Callable[[str], Keep | None] | None = None) -> bool | Keep:
     """Remove PATH: renamed to a sibling first, so a reader sees all of it or none, then rm -rf on
-    its own filesystem only. WRITABLE gives write access back first (Bazel makes parts read-only)."""
+    its own filesystem only. WRITABLE gives write access back first (Bazel makes parts read-only).
+    RECHECK, given the sibling, says why PATH must stay after all: it is then renamed back, and that
+    reason is the answer."""
     if not apply:
         say(f"would remove {path}")
         return True
@@ -799,6 +1133,14 @@ def remove(path: str, apply: bool, writable: bool = False) -> bool:
     except OSError as e:
         say(f"FAILED to remove {path}: {e}")
         return False
+    why = recheck(sibling) if recheck else None
+    if why:
+        try:
+            os.rename(sibling, path)
+        except OSError as e:
+            say(f"FAILED to put back {path}, which {why[1]}: it is at {sibling}: {e}")
+            return False
+        return why
     if writable:
         _ = run(["chmod", "-R", "u+w", "--", sibling], timeout=3600)
     _ = run(["rm", "-rf", "--one-file-system", "--", sibling], timeout=36000)
@@ -809,23 +1151,78 @@ def remove(path: str, apply: bool, writable: bool = False) -> bool:
     return True
 
 
+def folder_reason(path: str, cutoff: float, owners: set[int], seconds: int, fetch: bool,
+                  again: bool = False) -> tuple[Keep | None, int]:
+    """Why the folder at PATH stays, from what is in it, and the bytes it holds: an OWNER file, a
+    change after CUTOFF, a file of a user not in OWNERS, a mount, a bare repository, a walk past
+    SECONDS, or a repository with work in it (FETCH: its remotes fetched first). The folder rule runs
+    it before a removal and, on the renamed folder, AGAIN just before rm (walk_folder says what that
+    leaves out)."""
+    if os.path.lexists(os.path.join(path, "OWNER")):
+        return ("owner-file", "it has an OWNER file"), 0
+    why, repos, size = walk_folder(path, cutoff, owners, seconds, again)
+    return why or repos_work(path, repos, fetch=fetch), size
+
+
+def recheck_after_rename(step: Step, path: str, cutoff: float, owners: set[int],
+                         seconds: int) -> Callable[[str], Keep | None]:
+    """A recheck for remove(): on the folder renamed to SIBLING, the folder's age and repositories
+    again (new work written since the first checks keeps it), then, last before rm, a fresh read of
+    every process, the containers' too (its floors and freshness checked; one that fails stops the
+    step), for one that holds PATH or SIBLING (a working directory or an open file there follows the
+    rename). The read comes last, so a process that started during the slower checks is seen."""
+    def check(sibling: str) -> Keep | None:
+        why, _ = folder_reason(sibling, cutoff, owners, seconds, fetch=False, again=True)
+        if why:
+            return (why[0], f"since the first checks: {why[1]}")
+        fresh = live_read(step, quiet=True)
+        if fresh is None:
+            return ("unknown", "the read of /proc after its rename failed its checks")
+        user = fresh.user_of(sibling) or fresh.user_of(path)
+        return ("held", f"a process took it up since the live read ({user})") if user else None
+    return check
+
+
 class Step:
-    def __init__(self, apply: bool) -> None:
+    def __init__(self, name: str, apply: bool) -> None:
+        self.name = name
         self.apply = apply
         self.ok = True
+        self.removed = 0
+        self.bytes = 0
+        self.kept: Counter[str] = Counter()
+        self.not_entered: Counter[str] = Counter()
+        self.error = ""
+        self.stopped = False
+        self.paused = False
 
-    def keep(self, path: str, why: str) -> None:
-        say(f"keep {path}: {why}")
+    def keep(self, path: str, why: Keep) -> None:
+        self.kept[why[0]] += 1
+        say(f"keep {path}: {why[1]}")
 
-    def guarded(self, path: str, scan: Scan) -> str | None:
+    def take(self, path: str, writable: bool = False, size: int = 0,
+             recheck: Callable[[str], Keep | None] | None = None) -> bool:
+        """Remove PATH, counted; a failure fails the step, and a recheck's reason keeps PATH."""
+        done = remove(path, self.apply, writable, recheck)
+        if isinstance(done, tuple):
+            self.keep(path, done)
+            return False
+        if done:
+            self.removed += 1
+            self.bytes += size
+            return True
+        self.ok = False
+        return False
+
+    def guarded(self, path: str, scan: Scan) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
         complete keeps PATH and fails the step."""
         if scan.problems:
             self.ok = False
-            return "the scan of what processes hold is not complete"
+            return ("unknown", "the scan of what processes hold is not complete")
         user = scan.user_of(path)
         if user is not None:
-            return f"a process holds {user}"
+            return ("held", f"a process holds {user}")
         return mounts_inside(path)
 
 
@@ -878,17 +1275,17 @@ def step_go_caches(step: Step) -> None:
             builds, problems = running("go")
             checked = time.monotonic()
         if problems:
-            step.keep(cache, f"cannot tell whether a Go build runs ({problems[0]})")
+            step.keep(cache, ("unknown", f"cannot tell whether a Go build runs ({problems[0]})"))
             step.ok = False
             continue
         if builds:
-            step.keep(cache, f"a Go build runs ({', '.join(builds)})")
+            step.keep(cache, ("running", f"a Go build runs ({', '.join(builds)})"))
             continue
         why = step.guarded(cache, scan)
         if why:
             step.keep(cache, why)
             continue
-        step.ok = remove(cache, step.apply) and step.ok
+        _ = step.take(cache)
         checked = 0.0
 
 
@@ -906,8 +1303,8 @@ def step_bazel(step: Step) -> None:
             if name in ("cache", "install"):
                 servers, problems = running("bazel")
                 if problems or servers:
-                    step.keep(base, f"a Bazel server runs ({', '.join(servers)})" if servers
-                              else f"cannot tell whether a Bazel server runs ({problems[0]})")
+                    step.keep(base, ("running", f"a Bazel server runs ({', '.join(servers)})") if servers
+                              else ("unknown", f"cannot tell whether a Bazel server runs ({problems[0]})"))
                     step.ok = step.ok and not problems
                     continue
             elif not (os.path.isdir(os.path.join(base, "server")) or os.path.isdir(os.path.join(base, "execroot"))):
@@ -919,19 +1316,19 @@ def step_bazel(step: Step) -> None:
                         with open(pid_file, encoding="utf-8") as f:
                             pid = f.read().strip()
                     except OSError as e:
-                        step.keep(base, f"its server's pid cannot be read: {e}")
+                        step.keep(base, ("unknown", f"its server's pid cannot be read: {e}"))
                         continue
                     if not pid.isdigit():
-                        step.keep(base, f"its server.pid.txt holds no pid ({pid!r})")
+                        step.keep(base, ("unknown", f"its server.pid.txt holds no pid ({pid!r})"))
                         continue
                     if not exited(os.path.join(PROC, pid)):
-                        step.keep(base, f"its server, pid {pid}, runs")
+                        step.keep(base, ("running", f"its server, pid {pid}, runs"))
                         continue
             why = step.guarded(base, scan)
             if why:
                 step.keep(base, why)
                 continue
-            step.ok = remove(base, step.apply, writable=True) and step.ok
+            _ = step.take(base, writable=True)
 
 
 def step_buck2(step: Step) -> None:
@@ -946,7 +1343,7 @@ def step_buck2(step: Step) -> None:
         if why:
             step.keep(out, why)
             continue
-        step.ok = remove(out, step.apply) and step.ok
+        _ = step.take(out)
 
 
 # What an ignored entry of a worktree may be and still go with it: outputs a build or tool makes
@@ -955,17 +1352,17 @@ REGENERABLE = {"node_modules", "target", ".venv", "venv", "__pycache__", ".pytes
                "build", "buck-out", ".gradle", ".next", ".turbo", ".cache"}
 
 
-def ignored_keep(tree: str) -> str | None:
+def ignored_keep(tree: str) -> Keep | None:
     """Why the worktree at TREE stays for its ignored files, which `git status` does not show and
     `git worktree remove` deletes: one that lies in none of the REGENERABLE outputs (nor a bazel-*)."""
     args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]
     r = as_owner(tree, ["git", "--no-optional-locks", "-C", tree, *args], timeout=GIT_SECONDS)
     if r is None or r.returncode != 0:
-        return f"`git {' '.join(args)}` failed in {tree}"
+        return ("unknown", f"`git {' '.join(args)}` failed in {tree}")
     others = [e.rstrip("/") for e in r.stdout.splitlines()
               if e and not any(part in REGENERABLE or part.startswith("bazel-") for part in e.rstrip("/").split("/"))]
     if others:
-        return f"ignored files that are not build outputs: {', '.join(others[:5])}{' ...' if len(others) > 5 else ''}"
+        return ("work", f"ignored files that are not build outputs: {', '.join(others[:5])}{' ...' if len(others) > 5 else ''}")
     return None
 
 
@@ -982,7 +1379,7 @@ def step_worktrees(step: Step) -> None:
         say("worktrees: no linked worktree found")
         return
     scan = scan_processes()
-    walk_seconds = int(os.environ.get("AGENT_CLEAN_WALK_SECONDS", "120"))
+    walk_seconds = setting("AGENT_CLEAN_WALK_SECONDS", 120)
     for tree in trees:
         why = step.guarded(tree, scan) or git_work(tree, whole=False)
         if not why and os.path.isdir(os.path.join(tree, ".jj")):
@@ -990,7 +1387,7 @@ def step_worktrees(step: Step) -> None:
         if not why:
             # `git worktree remove` takes ignored files too, and a repository may sit in one.
             found, nested, _ = walk_folder(tree, None, None, walk_seconds)
-            why = found or repos_work(tree, [(kind, repo) for kind, repo in nested if repo != tree])
+            why = found or repos_work(tree, [(kind, repo) for kind, repo in nested if repo != tree], fetch=False)
         why = why or ignored_keep(tree)
         if why:
             step.keep(tree, why)
@@ -1004,59 +1401,252 @@ def step_worktrees(step: Step) -> None:
             said = r.stderr.strip() if r else "git did not run"
             # Without --force git refuses a worktree that changed since the checks, or holds a submodule.
             if r is not None and any(s in said for s in ("contains modified or untracked files", "locked working tree", "submodules")):
-                step.keep(tree, f"git worktree remove refused it: {said}")
+                step.keep(tree, ("work", f"git worktree remove refused it: {said}"))
                 continue
             say(f"FAILED to remove {tree}: {said}")
             step.ok = False
             continue
+        step.removed += 1
         say(f"removed {tree}")
         if common is not None and common.returncode == 0:
             _ = as_owner(common.stdout.strip(), ["git", "--git-dir", common.stdout.strip(), "worktree", "prune"], timeout=600)
 
 
-def temp_reason(entry: str, cutoff: float) -> str | None:
-    """Why ENTRY stays, from what is in it: an OWNER file (owned entries are
-    devbox/session-scratch-reap's), a change after CUTOFF, a file of a user other than the box user
-    and root, a mount, a file that cannot be read, a walk that does not finish in
-    AGENT_CLEAN_WALK_SECONDS, or a repository with work in it."""
-    if os.path.lexists(os.path.join(entry, "OWNER")):
-        return "it has an OWNER file"
-    uid = box_uid()
-    if uid is None:
-        return f"the box user {USER} has no account"
-    why, repos, _ = walk_folder(entry, cutoff, {uid, 0}, int(os.environ.get("AGENT_CLEAN_WALK_SECONDS", "120")))
-    return why or repos_work(entry, repos)
+# --- the folder rule (session-tmp, scratch-mktemp) ----------------------------------------------
 
 
-def step_temp(step: Step) -> None:
-    age = int(os.environ.get("AGENT_CLEAN_TEMP_AGE", "172800"))
-    batch = int(os.environ.get("AGENT_CLEAN_BATCH", "200"))
-    for root in roots("AGENT_CLEAN_TEMP_ROOTS", f"/mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp "
-                                                f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp"):
+def clean_folders(step: Step, entries: list[str]) -> None:
+    """Remove each of ENTRIES that passes the folder rule (header), as root."""
+    live = live_read(step)
+    if live is None:
+        return
+    age = setting("AGENT_CLEAN_TEMP_AGE", 172800)
+    every = setting("AGENT_CLEAN_LIVE_EVERY", 100)
+    walk_seconds = setting("AGENT_CLEAN_WALK_SECONDS", 120)
+    owners = {box_uid() or 0, 0}
+    stopped = ""
+    for n, entry in enumerate(entries):
+        if n and n % every == 0:
+            fresh = live_read(step)
+            if fresh is None:
+                stopped = f"; stopped before entry {n + 1}"
+                break
+            live = fresh
+        why = step.guarded(entry, live)
+        size = 0
+        cutoff = time.time() - age
+        if not why:
+            why, size = folder_reason(entry, cutoff, owners, walk_seconds, fetch=True)
+        if not why:
+            # Liveness once more just before the removal, from a read at most GUARD_SECONDS old.
+            if time.monotonic() - live.taken > GUARD_SECONDS:
+                fresh = live_read(step)
+                if fresh is None:
+                    stopped = f"; stopped at entry {n + 1}"
+                    break
+                live = fresh
+            why = step.guarded(entry, live)
+        if why:
+            step.keep(entry, why)
+            if PACER.paused:
+                stopped = f"; paused out on memory pressure at entry {n + 1}"
+                break
+            continue
+        # The recheck after the rename keeps the same line, less a tenth of a second: the kernel stamps
+        # a file from a clock up to a tick (10 ms at most) behind time.time(), so with a short age a
+        # file written just after the first checks could still read as older than the line.
+        recheck = recheck_after_rename(step, entry, cutoff - 0.1, owners, walk_seconds)
+        took = step.take(entry, size=size, recheck=recheck)
+        if step.stopped:
+            stopped = f"; stopped at entry {n + 1}"
+            break
+        if PACER.paused:
+            stopped = f"; paused out on memory pressure at entry {n + 1}"
+            break
+        if took and step.removed % 25 == 0:
+            say(f"{step.name}: {step.removed} removed, {sum(step.kept.values())} kept, {n + 1} of {len(entries)} seen")
+            if step.apply:
+                disks()
+    say(f"{step.name}: {'removed' if step.apply else 'would remove'} {step.removed} of {len(entries)}, "
+        f"{gb(step.bytes)} GB; kept {dict(sorted(step.kept.items()))}{stopped}")
+
+
+def step_session_tmp(step: Step) -> None:
+    entries: list[str] = []
+    for root in roots("AGENT_CLEAN_SESSION_ROOTS", f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp"):
         root = os.path.realpath(root)
         try:
-            entries = sorted(e.path for e in os.scandir(root))
+            found = sorted(os.scandir(root), key=lambda e: e.name)
         except OSError as e:
-            say(f"temp: cannot read {root}: {e}")
+            say(f"session-tmp: cannot read {root}: {e}")
             step.ok = False
             continue
-        say(f"temp: {len(entries)} entries in {root}")
-        going = 0
-        for i in range(0, len(entries), batch):
-            # The processes again before each batch, and every check of an entry just before its
-            # removal: something may have taken it up, or written work into it, since.
-            scan = scan_processes()
-            for entry in entries[i:i + batch]:
-                why = step.guarded(entry, scan) or temp_reason(entry, datetime.datetime.now().timestamp() - age)
-                if why:
-                    step.keep(entry, why)
+        for e in found:
+            if e.is_dir(follow_symlinks=False):
+                entries.append(e.path)
+            else:
+                step.keep(e.path, ("not-a-directory", "not a directory, so not a session's folder"))
+    clean_folders(step, entries)
+
+
+def step_scratch_mktemp(step: Step) -> None:
+    entries: list[str] = []
+    for root in roots("AGENT_CLEAN_SCRATCH_ROOTS", f"/mnt/scratch/{USER}"):
+        root = os.path.realpath(root)
+        try:
+            found = sorted(os.scandir(root), key=lambda e: e.name)
+        except OSError as e:
+            say(f"scratch-mktemp: cannot read {root}: {e}")
+            step.ok = False
+            continue
+        for e in found:
+            if e.name in SCRATCH_NEVER:
+                step.keep(e.path, ("never", "never touched (the shared GOCACHE)"))
+            elif not e.is_dir(follow_symlinks=False):
+                continue  # a swapfile or anything else not a directory is not this step's
+            elif MKTEMP_NAME.fullmatch(e.name):
+                entries.append(e.path)
+            else:
+                step.kept["named"] += 1
+    say(f"scratch-mktemp: {len(entries)} directories named as mktemp names them; {step.kept['named']} named folders left alone")
+    clean_folders(step, entries)
+
+
+# --- stale-tmp ---------------------------------------------------------------------------------
+
+
+def still_at(dir_fd: int, path: str) -> bool:
+    """True when the directory open as DIR_FD is still at PATH (/proc/self/fd says where it is now)."""
+    try:
+        return os.readlink(f"/proc/self/fd/{dir_fd}") == path
+    except OSError:
+        return False
+
+
+def step_stale_tmp(step: Step) -> None:
+    guard = live_read(step)
+    if guard is None:
+        return
+    batch = setting("AGENT_CLEAN_FILE_BATCH", 5000)
+    cutoff = time.time() - setting("AGENT_CLEAN_TEMP_AGE", 172800)
+    uid = box_uid()
+    scanned = batches = batch_bytes = 0
+    verb = "removed" if step.apply else "would remove"
+
+    def summary(stopped: str = "") -> None:
+        say(f"stale-tmp: {verb} {step.removed} files, {gb(step.bytes)} GB, in {batches} full batches of {batch} and "
+            f"{step.removed - batches * batch} more{stopped}; {scanned} files looked at; files kept "
+            f"{dict(sorted(step.kept.items()))}; directories not entered {dict(sorted(step.not_entered.items()))}")
+
+    for root in roots("AGENT_CLEAN_STALE_ROOTS", f"/tmp /mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp"):
+        root = os.path.realpath(root)
+        try:
+            dev = os.lstat(root).st_dev
+        except OSError as e:
+            say(f"stale-tmp: cannot read {root}: {e}")
+            step.ok = False
+            continue
+
+        def unreadable(_: OSError) -> None:
+            step.not_entered["unreadable"] += 1
+
+        # os.fwalk opens each directory it enters and checks it is the one it listed, so a directory
+        # swapped for a symlink is not followed out of the root; each file is read and unlinked
+        # relative to the directory it was listed in, never through a path.
+        for here, dirs, files, dir_fd in os.fwalk(root, onerror=unreadable, follow_symlinks=False):
+            if not PACER.tick():
+                summary("; paused out on memory pressure")
+                return
+            # A directory moved after the walk opened it (under a held working directory, say) is
+            # no longer where its path says: the guard would judge the wrong place.
+            if not still_at(dir_fd, here):
+                step.not_entered["moved"] += 1
+                dirs[:] = []
+                continue
+            names = set(dirs) | set(files)
+            if here != root:
+                if names & {".git", ".jj"} or {"HEAD", "objects", "refs"} <= names:
+                    step.not_entered["repository"] += 1
+                    dirs[:] = []
                     continue
-                going += 1
-                step.ok = remove(entry, step.apply) and step.ok
-            if step.apply:
-                say(f"temp: {min(i + batch, len(entries))} of {len(entries)} looked at, {going} removed")
-                disks()
-        say(f"temp: {going} of {len(entries)} entries of {root} {'removed' if step.apply else 'to remove'}")
+                if "OWNER" in names:
+                    step.not_entered["owner-file"] += 1
+                    dirs[:] = []
+                    continue
+            entered: list[str] = []
+            for name in dirs:
+                path = os.path.join(here, name)
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue  # gone since the directory was read
+                if not stat.S_ISDIR(st.st_mode):
+                    continue  # a symlink to a directory is never followed
+                if st.st_dev != dev:
+                    step.not_entered["mount"] += 1
+                elif name in (".git", ".jj"):
+                    step.not_entered["repository"] += 1
+                elif here == root and (name.startswith("systemd-private-") or name == "snap-private-tmp"):
+                    # A service's private /tmp: its processes name what they hold there as /tmp/..., so
+                    # nothing read from /proc can say what in it is held.
+                    step.not_entered["private-tmp"] += 1
+                elif guard.tree_over(path, root):
+                    step.not_entered["held"] += 1
+                else:
+                    entered.append(name)
+            dirs[:] = entered
+            for name in files:
+                if not PACER.tick():
+                    summary("; paused out on memory pressure")
+                    return
+                path = os.path.join(here, name)
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue  # gone since the directory was read
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                scanned += 1
+                if st.st_uid != uid:
+                    step.kept["other-user"] += 1
+                    continue
+                if st.st_mtime > cutoff or st.st_ctime > cutoff:
+                    step.kept["recent"] += 1
+                    continue
+                if time.monotonic() - guard.taken > GUARD_SECONDS:
+                    fresh = live_read(step)
+                    if fresh is None:
+                        summary("; stopped")
+                        return
+                    guard = fresh
+                if path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root):
+                    step.kept["held"] += 1
+                    continue
+                if not still_at(dir_fd, here):
+                    step.not_entered["moved"] += 1
+                    dirs[:] = []
+                    break
+                if step.apply:
+                    try:
+                        os.unlink(name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as err:
+                        say(f"FAILED to remove {path}: {err}")
+                        step.kept["failed"] += 1
+                        step.ok = False
+                        continue
+                step.removed += 1
+                step.bytes += st.st_blocks * 512
+                batch_bytes += st.st_blocks * 512
+                if step.removed % batch == 0:
+                    batches += 1
+                    say(f"stale-tmp: batch {batches}: {verb} {batch} files, {gb(batch_bytes)} GB; "
+                        f"{step.removed} files, {gb(step.bytes)} GB in all; {scanned} files looked at")
+                    batch_bytes = 0
+                    if step.apply:
+                        disks()
+    summary()
 
 
 def docker_json(args: list[str]) -> list[dict[str, object]]:
@@ -1135,10 +1725,111 @@ def step_docker(step: Step) -> None:
         r = run(["docker", "image", "rm", *group], timeout=3600)
         say(f"docker image rm {' '.join(group)}: {'done' if r and r.returncode == 0 else 'FAILED'}")
         step.ok = step.ok and r is not None and r.returncode == 0
+        step.removed += len(group) if r is not None and r.returncode == 0 else 0
 
 
-STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2,
-         "worktrees": step_worktrees, "temp": step_temp, "docker": step_docker}
+STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2, "worktrees": step_worktrees,
+         "session-tmp": step_session_tmp, "scratch-mktemp": step_scratch_mktemp, "stale-tmp": step_stale_tmp,
+         "docker": step_docker}
+
+
+# --- the run's record and its notice -----------------------------------------------------------
+
+
+def free_space() -> dict[str, tuple[int, int]]:
+    """Each disk of AGENT_CLEAN_DISKS that is here: its free and total bytes."""
+    found: dict[str, tuple[int, int]] = {}
+    for mount in os.environ.get("AGENT_CLEAN_DISKS", "/mnt/scratch /mnt/nvme").split():
+        try:
+            s = os.statvfs(mount)
+        except OSError:
+            continue
+        found[mount] = (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize)
+    return found
+
+
+def envoy_url() -> str:
+    """AGENT_CLEAN_ENVOY_URL, else the URL the box user's ~/.config/legion/envoy.json names, the file
+    the `envoy` CLI reads; empty when neither names one."""
+    url = os.environ.get("AGENT_CLEAN_ENVOY_URL", "")
+    if not url:
+        try:
+            with open(os.path.join(pwd.getpwnam(USER).pw_dir, ".config", "legion", "envoy.json"), encoding="utf-8") as f:
+                url = str(json.load(f).get("envoy", {}).get("url", ""))
+        except (OSError, KeyError, ValueError, AttributeError):
+            url = ""
+    return url.rstrip("/")
+
+
+def posted(url: str, body: dict[str, str]) -> bool:
+    """True only when the listener answers 200: a role publish no live session holds is answered 202,
+    and nobody has the message now."""
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def tell(message: str) -> bool:
+    """MESSAGE to the box-health lead's role topic, and to the SRE's session when nothing holds the
+    role. A failure to send is said, never swallowed."""
+    message = message[:MESSAGE_LIMIT]
+    url = envoy_url()
+    if not url:
+        print(f"agent-clean: COULD NOT SEND: no Envoy URL (AGENT_CLEAN_ENVOY_URL, or the box user's "
+              f"~/.config/legion/envoy.json): {message}", file=sys.stderr, flush=True)
+        return False
+    if (posted(f"{url}/v1/messages/publish", {"topic": BOX_HEALTH_TOPIC, "message": message, "source": "envoy"})
+            or posted(f"{url}/v1/messages/send", {"target_session": BOX_HEALTH_FALLBACK_SESSION, "message": message,
+                                                  "source": "envoy"})):
+        say(f"told the box-health lead: {message}")
+        return True
+    print(f"agent-clean: COULD NOT SEND over Envoy at {url}: {message}", file=sys.stderr, flush=True)
+    return False
+
+
+def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]]) -> None:
+    """The run's notice, when AGENT_CLEAN_NOTIFY=1 and it failed or left a disk low, and its line in
+    AGENT_CLEAN_LOG, when that is set."""
+    after = free_space()
+    floor = setting("AGENT_CLEAN_FREE_GIB", 300)
+    low = [f"{m} {a / 2**30:.0f} GiB free" for m, (a, _) in after.items() if a < floor * 2**30]
+    log = os.environ.get("AGENT_CLEAN_LOG", "")
+    told: str | None = None
+    if os.environ.get("AGENT_CLEAN_NOTIFY") == "1" and (not ok or low):
+        failed = [f"{s.name} ({s.error})" if s.error else s.name for s in steps if not s.ok]
+        kept = Counter[str]()
+        for s in steps:
+            kept.update(s.kept)
+        facts = ([f"{', '.join(failed)} failed"] if failed else []) + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
+        head = "AGENT-CLEAN FAILED" if failed else f"DISK UNDER {floor} GiB FREE AFTER AGENT-CLEAN"
+        message = (f"{head} on {socket.gethostname().split('.')[0]}: {'; '.join(facts)}. It removed "
+                   f"{sum(s.removed for s in steps)} ({gb(sum(s.bytes for s in steps))} GB) and kept "
+                   f"{dict(kept.most_common(4))}. Read {log or 'its output'} and `journalctl -u agent-clean`.")
+        told = message if tell(message) else f"COULD NOT SEND: {message}"
+    if not log:
+        return
+    line = {
+        "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "seconds": int(time.time() - started),
+        "apply": bool(steps and steps[0].apply),
+        "ok": ok,
+        "steps": [{"step": s.name, "ok": s.ok, "removed": s.removed, "bytes": s.bytes, "kept": dict(s.kept),
+                   "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused} for s in steps],
+        "disks": [{"mount": m, "total": total, "free_before": before.get(m, (None, None))[0], "free_after": free}
+                  for m, (free, total) in after.items()],
+        "told": told,
+    }
+    try:
+        os.makedirs(os.path.dirname(log) or ".", exist_ok=True)
+        with open(log, "a", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            _ = f.write(json.dumps(line, sort_keys=True) + "\n")
+    except OSError as e:
+        print(f"agent-clean: cannot append to {log}: {e}", file=sys.stderr, flush=True)
 
 
 def main(argv: list[str]) -> int:
@@ -1154,15 +1845,53 @@ def main(argv: list[str]) -> int:
         # that is not dumpable, say) could hold a folder unseen.
         print("agent-clean: --apply removes, and needs every process read whole: run as root (sudo)", file=sys.stderr)
         return 2
-    ok = True
-    for name in names:
+    try:
+        if apply and run_lock() is None:  # a dry run removes nothing, so it takes no lock
+            return 0
+    except OSError as e:
+        print(f"agent-clean: cannot take the run's lock {LOCK}: {e}", file=sys.stderr)
+        return 1
+    started = time.time()
+    before = free_space()
+    steps: list[Step] = []
+    signal.signal(signal.SIGTERM, terminated)
+    for name in names:  # one step at a time
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
-        disks()
-        step = Step(apply)
-        STEPS[name](step)
-        disks()
-        ok = ok and step.ok
+        step = Step(name, apply)
+        steps.append(step)
+        # A step that raises, or a SIGTERM (systemd's time limit), still gets its log line and its
+        # notice, and the run exits 1, so a crash never reads as a quiet run.
+        try:
+            disks()
+            STEPS[name](step)
+            disks()
+        except Exception as e:  # noqa: BLE001 - any error must be recorded, then the run fails
+            step.ok = False
+            step.error = f"{type(e).__name__}: {e}"
+            traceback.print_exc()
+            say(f"{name}: stopped by {step.error}")
+            if isinstance(e, Terminated):
+                break
+        # A spent wait on memory pressure ends the run: no later step walks or removes.
+        if PACER.paused:
+            step.paused = True
+            step.ok = False
+            step.error = "paused out on memory pressure"
+            later = names[names.index(name) + 1:]
+            if later:
+                say(f"paused out on memory pressure: {', '.join(later)} not run")
+            break
+    ok = all(s.ok for s in steps)
+    record(steps, ok, started, before)
     return 0 if ok else 1
+
+
+class Terminated(Exception):
+    """The run was sent SIGTERM."""
+
+
+def terminated(signum: int, _frame: object) -> None:
+    raise Terminated(f"signal {signum}")
 
 
 if __name__ == "__main__":
