@@ -1,7 +1,7 @@
 name: the dev box's tools
 description: >-
   Gives an ubuntu-24.04 runner the tools sami-devbox has, where sami-devbox keeps them, for a test
-  suite of this repository: git from Ubuntu noble; mise as installers/mise.sh installs it, with
+  suite of this repository: git as installers/git.sh installs it; mise as installers/mise.sh installs it, with
   mise.toml as its global configuration; uv and the suite's pins from mise.toml, each on
   PATH ahead of the runner's own; the Google Cloud SDK installers/gcloud-sdk.sh pins, at
   ~/.gcloud/google-cloud-sdk; and no runner copy of a pinned command line in the system directories.
@@ -25,10 +25,11 @@ inputs:
 runs:
   using: composite
   steps:
-    # git from Ubuntu noble (2.43.0 on sami-devbox), in place of the runner's newer one from
-    # git-core's PPA (run 44964156792 downgraded it from 1:2.56.1-0ppa1~ubuntu24.04.1): git's options,
-    # hooks and messages differ between them, and the shims and scripts handle them as 2.43 does.
-    - name: git from Ubuntu noble, and the suite's Ubuntu packages
+    # git as installers/git.sh installs it on sami-devbox: ppa:git-core/ppa at its GIT_LINE, the release
+    # shims/git reads as. The runner's own git comes from that PPA, at the release its image was built
+    # with (1:2.56.1-0ppa1~ubuntu24.04.1 in run 44964156792); installers/git.sh upgrades an older one and
+    # fails on a newer one, as it would on a dev box.
+    - name: git as installers/git.sh installs it, and the suite's Ubuntu packages
       shell: bash
       env:
         APT: ${{ inputs.apt }}
@@ -36,15 +37,15 @@ runs:
         set -euo pipefail
         # -d '': every line of the input, not only the first.
         read -r -d '' -a packages <<< "$APT" || true
-        sudo apt-get update -q
-        # The newest git of Ubuntu's own noble suites (noble-updates, noble-security, noble), as
-        # apt-cache lists them, past any PPA's (git-core's ships noble/main too).
-        noble="$(apt-cache madison git | awk -F ' [|] ' '$3 ~ / noble(-updates|-security)?\/main / && $3 !~ /launchpad/ { print $2; exit }')"
-        [[ -n "$noble" ]] || { echo "apt offers no git from Ubuntu noble" >&2; apt-cache madison git >&2; exit 1; }
-        sudo apt-get install -y -q --allow-downgrades "git=$noble" "git-man=$noble" "${packages[@]}"
+        bash installers/git.sh
+        line="$(sed -n 's/^GIT_LINE=//p' installers/git.sh)"
         version="$(git --version)"
-        [[ "$(command -v git)" == /usr/bin/git && "$version" == "git version 2.43."* ]] ||
-          { echo "the runner's git is $(command -v git), $version, not noble's 2.43" >&2; exit 1; }
+        [[ -n "$line" && "$(command -v git)" == /usr/bin/git && "$version" == "git version $line."* ]] ||
+          { echo "the runner's git is $(command -v git), $version, not installers/git.sh's $line" >&2; exit 1; }
+        if ((${#packages[@]})); then
+          sudo apt-get update -q
+          sudo apt-get install -y -q "${packages[@]}"
+        fi
     # mise as installers/mise.sh installs it on a dev box: at the version it pins, into bin/, with
     # mise.toml linked as its global configuration, so a test that resolves a pin from outside the
     # checkout finds it. --skip-mise: the next step installs only the pins the suite calls. MISE_DATA_DIR

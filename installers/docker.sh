@@ -42,32 +42,6 @@ set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-# Write $3 and a newline, as root, with mode $2, to a new file in $1's directory, and print its
-# path. The caller moves it over $1 (one rename, so no reader sees half a file) or removes it.
-docker_stage() {
-    local path="$1" mode="$2" content="$3" dir staged
-    dir="${path%/*}"
-    if [[ ! -d "$dir" ]]; then
-        sudo install -d -m 0755 "$dir" || return 1
-    fi
-    staged="$(sudo mktemp "$dir/.${path##*/}.XXXXXX")" || return 1
-    if ! printf '%s\n' "$content" | sudo tee "$staged" >/dev/null || ! sudo chmod "$mode" "$staged"; then
-        sudo rm -f -- "$staged"
-        return 1
-    fi
-    printf '%s\n' "$staged"
-}
-
-# Replace $1 with $3 and a newline, mode $2, in one rename.
-docker_write() {
-    local staged
-    staged="$(docker_stage "$@")" || return 1
-    if ! sudo mv -f -- "$staged" "$1"; then
-        sudo rm -f -- "$staged"
-        return 1
-    fi
-}
-
 # True when the running dockerd reports live-restore on. A dockerd that gives no answer in 10 s
 # does not.
 docker_live_restore_running() {
@@ -96,7 +70,7 @@ docker_live_restore() {
         else
             merged="$(jq -n --indent 4 '{"live-restore": true}')" || return 1
         fi
-        staged="$(docker_stage "$conf" 0644 "$merged")" || return 1
+        staged="$(stage_root_file "$conf" 0644 "$merged")" || return 1
         if command -v dockerd >/dev/null && ! sudo dockerd --validate --config-file "$staged"; then
             sudo rm -f -- "$staged"
             echo "docker.sh: dockerd --validate refused live-restore in $conf; changed nothing" >&2
@@ -165,11 +139,11 @@ docker_ce_pin() {
     }
     if [[ ! -s "$root$keyring" ]]; then
         key="$(curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg)" || return 1
-        docker_write "$root$keyring" 0644 "$key" || return 1
+        write_root_file "$root$keyring" 0644 "$key" || return 1
     fi
     if [[ ! -e "$sources" ]]; then
         arch="$(dpkg --print-architecture)" || return 1
-        docker_write "$sources" 0644 \
+        write_root_file "$sources" 0644 \
             "deb [arch=$arch signed-by=$keyring] https://download.docker.com/linux/ubuntu $codename stable" || return 1
     fi
     pin="# Pinned by installers/docker.sh (DOCKER_CE_VERSION, set by devbox/gce-host.sh); to upgrade, change docker_ce_version in devbox/gce-host.sh and run it again.
@@ -177,7 +151,7 @@ Package: docker-ce docker-ce-cli
 Pin: version $version
 Pin-Priority: 1001"
     if [[ ! -f "$preferences" || "$(<"$preferences")" != "$pin" ]]; then
-        docker_write "$preferences" 0644 "$pin" || return 1
+        write_root_file "$preferences" 0644 "$pin" || return 1
     fi
 
     if docker_ce_at "$version"; then

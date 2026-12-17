@@ -84,6 +84,32 @@ ensure_json() {
     jq "$transform" "$file" > "$tmp" && mv "$tmp" "$real"
 }
 
+# Write $3 and a newline, as root, with mode $2, to a new file in $1's directory, and print its
+# path. The caller moves it over $1 (one rename, so no reader sees half a file) or removes it.
+stage_root_file() {
+    local path="$1" mode="$2" content="$3" dir staged
+    dir="${path%/*}"
+    if [[ ! -d "$dir" ]]; then
+        sudo install -d -m 0755 "$dir" || return 1
+    fi
+    staged="$(sudo mktemp "$dir/.${path##*/}.XXXXXX")" || return 1
+    if ! printf '%s\n' "$content" | sudo tee "$staged" >/dev/null || ! sudo chmod "$mode" "$staged"; then
+        sudo rm -f -- "$staged"
+        return 1
+    fi
+    printf '%s\n' "$staged"
+}
+
+# Replace $1 with $3 and a newline, mode $2, as root, in one rename.
+write_root_file() {
+    local staged
+    staged="$(stage_root_file "$@")" || return 1
+    if ! sudo mv -f -- "$staged" "$1"; then
+        sudo rm -f -- "$staged"
+        return 1
+    fi
+}
+
 # Installs the sysctl.d file $1 at $2 and applies it, for a role installer that sets kernel values
 # (installers/docker.sh's conntrack step, devbox/gce-host.sh's pipe limit); $3 is the key $1 must
 # set. $2 is replaced unless it holds $1 byte for byte, so a file written there by hand is replaced
