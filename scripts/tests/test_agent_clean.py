@@ -2902,20 +2902,19 @@ class InProcess(unittest.TestCase):
         candidate = self.root / "candidate"
         (candidate / "sub").mkdir(parents=True)
         started: list[subprocess.Popen[bytes]] = []
-        real_rename = self.m.rename_noreplace
+        real_stage = self.m.stage
 
-        def rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
-            done = real_rename(src, dst, *args, **kwargs)
-            if not started and Path(str(dst)).parent == self.staging:
-                started.append(subprocess.Popen(["sleep", "60"], cwd=Path(str(dst)) / "sub"))  # a handle inside
+        def stage(source: str, root: str, staging: str, name: str) -> None:
+            real_stage(source, root, staging, name)
+            if not started:
+                started.append(subprocess.Popen(["sleep", "60"], cwd=Path(name) / "sub"))  # a handle inside
                 for _ in range(100):
                     if os.path.exists(f"/proc/{started[0].pid}/cwd") and os.readlink(f"/proc/{started[0].pid}/cwd").endswith("/sub"):
                         break
                     time.sleep(0.05)
-            return done
 
         with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
-                mock.patch.object(self.m, "rename_noreplace", side_effect=rename):
+                mock.patch.object(self.m, "stage", side_effect=stage):
             step = self.folders(candidate)
         for p in started:
             p.kill()
@@ -3021,6 +3020,37 @@ class InProcess(unittest.TestCase):
         mounts.append(self.m.Mount("3", "1", str(bind), "0:1", "/sub", None))
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts):
             self.assertEqual(self.m.stagings(), [str(point / ".agent-clean-staging")])
+
+    def test_a_root_swapped_for_a_symlink_before_the_move_leads_nowhere(self) -> None:
+        # The staging move used the candidate's path: a box user who swapped the root for a symlink
+        # between the check that the candidate is under it (outside) and the move made root stage,
+        # then remove, the same-named directory the symlink led to. Now the move is relative to the
+        # parent as opened without following a symlink, and only while it is still under the root.
+        root = self.root / "session"
+        candidate = root / "victim"
+        candidate.mkdir(parents=True)
+        precious = self.root / "precious"
+        _ = (precious / "victim").mkdir(parents=True)
+        _ = (precious / "victim" / "data").write_text("not the root's", encoding="utf-8")
+        real_outside = self.m.outside
+        swapped: list[bool] = []
+
+        def outside(path: str, under: str) -> Any:
+            why = real_outside(path, under)
+            if path == str(candidate) and not swapped:  # checked: now the root becomes a symlink
+                os.rename(root, self.root / "session-real")
+                root.symlink_to(precious)
+                swapped.append(True)
+            return why
+
+        out = io.StringIO()
+        with mock.patch.object(self.m, "outside", side_effect=outside), contextlib.redirect_stdout(out):
+            step = self.folders(candidate)
+        self.assertTrue(swapped)
+        self.assertEqual((precious / "victim" / "data").read_text(encoding="utf-8"), "not the root's")
+        self.assertTrue((self.root / "session-real" / "victim").is_dir())
+        self.assertEqual(self.staged(), [])
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), out.getvalue())
 
     def test_a_parent_made_again_is_private(self) -> None:
         # Sol's check of 146e2c43: a parent made again for a move back was 0755, whatever it had been,
@@ -3363,10 +3393,10 @@ class InProcess(unittest.TestCase):
         # (`git -C b rev-parse` exited 128). The prune now runs once the batch is decided.
         main, trees = self.worktrees("a", "b")
         started: list[subprocess.Popen[bytes]] = []
-        real_rename = self.m.rename_noreplace
+        real_stage = self.m.stage
 
-        def rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
-            if str(src) == str(trees / "b") and not started:  # just before b's move, a process starts in it
+        def stage(source: str, *args: Any) -> None:
+            if source == str(trees / "b") and not started:  # just before b's move, a process starts in it
                 p = subprocess.Popen(["sleep", "60"], cwd=trees / "b")
                 self.addCleanup(p.wait)
                 self.addCleanup(p.kill)
@@ -3375,11 +3405,11 @@ class InProcess(unittest.TestCase):
                     if os.readlink(f"/proc/{p.pid}/cwd") == str(trees / "b"):
                         break
                     time.sleep(0.05)
-            return real_rename(src, dst, *args, **kwargs)
+            real_stage(source, *args)
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
                 mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
-                mock.patch.object(self.m, "rename_noreplace", side_effect=rename), contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(self.m, "stage", side_effect=stage), contextlib.redirect_stdout(io.StringIO()):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertTrue(started)

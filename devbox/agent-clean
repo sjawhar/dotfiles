@@ -97,7 +97,9 @@ it, against a read of /proc at most a step's guard age old (read again when olde
 wait on memory pressure, however short), the step's own last check (no Go build, no Bazel server),
 and the walk for objects held by their inode; the directory must be under its root, with neither
 the root nor any directory between them a symlink, and resolve strictly under the root's realpath.
-Then, removing, it is staged: moved, never over anything (renameat2 RENAME_NOREPLACE), into
+Then, removing, it is staged: moved, never over anything (renameat2 RENAME_NOREPLACE), relative to
+its parent as opened from / one part at a time without following a symlink, and only while that
+parent is still under its root (the root's device and inode on the parent's way), into
 .agent-clean-staging at the mount of its filesystem's own root (mountinfo's root field "/"; for a
 directory under a bind of part of a filesystem, through that filesystem's root mount, and kept when
 that is not mounted), a directory of the run's user (root) with mode 0700 (made when missing; one
@@ -1627,14 +1629,14 @@ def stat_in_root(root_link: str, path: str) -> os.stat_result:
         os.close(rootfd)
 
 
-def rename_noreplace(src: str, dst: str, dst_dir: int = AT_FDCWD) -> None:
-    """Rename SRC to DST (relative to the directory DST_DIR when given), never replacing DST:
-    renameat2(2) with RENAME_NOREPLACE. FileExistsError when DST is there; OSError (ENOSYS, EINVAL)
-    when the C library, kernel or filesystem cannot."""
+def rename_noreplace(src: str, dst: str, dst_dir: int = AT_FDCWD, src_dir: int = AT_FDCWD) -> None:
+    """Rename SRC to DST (each relative to the directory SRC_DIR or DST_DIR when given), never
+    replacing DST: renameat2(2) with RENAME_NOREPLACE. FileExistsError when DST is there; OSError
+    (ENOSYS, EINVAL) when the C library, kernel or filesystem cannot."""
     renameat2 = getattr(LIBC, "renameat2", None)
     if renameat2 is None:
         raise OSError(38, "renameat2 is not in this C library", dst)
-    if renameat2(AT_FDCWD, os.fsencode(src), dst_dir, os.fsencode(dst), RENAME_NOREPLACE) != 0:
+    if renameat2(src_dir, os.fsencode(src), dst_dir, os.fsencode(dst), RENAME_NOREPLACE) != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), dst)
 
@@ -1723,30 +1725,50 @@ def quarantined_from(q: str) -> str | None:
     return path if os.path.isabs(path) and os.path.normpath(path) == path and path != "/" else None
 
 
-def restore(q: str, name: str) -> bool:
-    """Move the staged directory Q back to NAME, never over anything, into NAME's parent as opened
-    part by part from / without following a symlink, each missing part made again (mode 0700, the
-    owner and group of Q; said, so a person can widen it): a part swapped for a symlink meanwhile
-    leads nowhere. False, said, when it cannot be: Q then stays staged, under its name, which the
-    next removing run finds again."""
+def open_dir(path: str, like: os.stat_result | None = None, purpose: str = "") -> tuple[int, list[tuple[int, int]]]:
+    """An O_PATH fd on the directory PATH, opened from / one part at a time without following a
+    symlink, so a part swapped for one leads nowhere, and the device and inode of each directory on
+    the way, / first, then PATH's own last. With LIKE, a missing part is made (mode 0700, LIKE's owner
+    and group; said, with PURPOSE, so a person can widen it). OSError, with nothing left open."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        st_q = os.lstat(q)
+        st = os.fstat(fd)
+        chain = [(st.st_dev, st.st_ino)]
         here = "/"
-        for part in os.path.dirname(name).strip("/").split("/"):
+        for part in path.strip("/").split("/"):
             if not part:
                 continue
             here = os.path.join(here, part)
-            flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             try:
                 down = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
+                if like is None:
+                    raise
                 os.mkdir(part, 0o700, dir_fd=fd)
-                os.chown(part, st_q.st_uid, st_q.st_gid, dir_fd=fd, follow_symlinks=False)
-                say(f"made {here} again, with mode 0700, to move {name} back; widen it if it was wider")
+                os.chown(part, like.st_uid, like.st_gid, dir_fd=fd, follow_symlinks=False)
+                say(f"made {here} again, with mode 0700, {purpose}; widen it if it was wider")
                 down = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = down
+            st = os.fstat(fd)
+            chain.append((st.st_dev, st.st_ino))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, chain
+
+
+def restore(q: str, name: str) -> bool:
+    """Move the staged directory Q back to NAME, never over anything, into NAME's parent as opened by
+    open_dir, each missing part made again with Q's owner and group. False, said, when it cannot be:
+    Q then stays staged, under its name, which the next removing run finds again."""
+    try:
+        fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
+    except OSError as e:
+        say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
+        return False
+    try:
         rename_noreplace(q, os.path.basename(name), dst_dir=fd)
         return True
     except OSError as e:
@@ -1754,6 +1776,27 @@ def restore(q: str, name: str) -> bool:
         return False
     finally:
         os.close(fd)
+
+
+def stage(source: str, root: str, staging: str, name: str) -> None:
+    """Move the directory SOURCE, an entry under ROOT, to NAME in STAGING, never over anything,
+    relative to SOURCE's parent and STAGING as opened by open_dir, and only when that parent is still
+    under ROOT: ROOT, opened the same way, is the device and inode of a directory on the parent's way
+    from /. A root or a parent swapped for a symlink since the checks leads nowhere. OSError
+    (FileExistsError when NAME is taken; PermissionError when the parent is not under ROOT now)."""
+    rootfd, root_chain = open_dir(root)
+    os.close(rootfd)
+    parent, chain = open_dir(os.path.dirname(source))
+    try:
+        if root_chain[-1] not in chain:
+            raise PermissionError(1, f"{os.path.dirname(source)} is not under {root} now", source)
+        to, _ = open_dir(staging)
+        try:
+            rename_noreplace(os.path.basename(source), os.path.basename(name), dst_dir=to, src_dir=parent)
+        finally:
+            os.close(to)
+    finally:
+        os.close(parent)
 
 
 def stagings() -> list[str]:
@@ -1930,14 +1973,14 @@ class Step:
                 why = ("unknown", "its path is too long to carry in a staged name")
                 break
             try:
-                rename_noreplace(source, name)
+                stage(source, root, staging, name)
                 q = name
                 break
             except FileExistsError:
                 continue  # that name is taken: never rename over it, take another
-            except OSError as e:  # EXDEV (another mount), ENOSYS, EINVAL: kept
+            except OSError as e:  # EXDEV (another mount), ENOSYS, EINVAL, a root or parent swapped: kept
                 self.ok = False
-                why = ("unknown", f"cannot stage it without replacing what may be there: {e}")
+                why = ("unknown", f"cannot stage it: {e}")
                 break
         if not q:
             self.ok = False  # no free name after 5 tries, or one of the reasons above
