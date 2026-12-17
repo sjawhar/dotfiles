@@ -1,5 +1,5 @@
 #!/bin/bash
-# git-worktree-shim: locate Git 2.43 global options and expand its non-shell aliases before
+# git-worktree-shim: locate Git 2.56 global options and expand its non-shell aliases before
 # dispatching; in an agent session, refuse a bare `git worktree prune` outside a
 # throwaway repository, lock every `git worktree add`, let `git worktree remove` past a
 # lock of ours and no further, give every commit an omp session makes its Omp-Session trailer
@@ -150,8 +150,9 @@ agent_context() {
     fi
     return 1
 }
-# Git 2.43's handle_options() globals. Each value is value syntax|changes environment|value
-# collection. The reader below is the one place that applies this grammar before a subcommand.
+# Git 2.56's handle_options() globals, the release installers/git.sh installs (its GIT_LINE). Each
+# value is value syntax|changes environment|value collection. The reader below is the one place that
+# applies this grammar before a subcommand.
 declare -A git_global_options=(
     [-p]='no-value|0|'
     [--paginate]='no-value|0|'
@@ -165,6 +166,8 @@ declare -A git_global_options=(
     [--noglob-pathspecs]='no-value|1|'
     [--icase-pathspecs]='no-value|1|'
     [--no-optional-locks]='no-value|1|'
+    [--no-lazy-fetch]='no-value|1|'
+    [--no-advice]='no-value|1|'
     [-C]='separate|1|directory'
     [-c]='separate|0|config'
     [--shallow-file]='separate|1|'
@@ -184,7 +187,7 @@ declare -A git_global_options=(
     [--version]='stop|0|'
 )
 
-# Read Git 2.43's global options from the array named by $1. It leaves i at the subcommand,
+# Read Git 2.56's global options from the array named by $1. It leaves i at the subcommand,
 # records the effective configuration entries and -C directories in their order, and says whether
 # an alias changed Git's environment. A query, an unknown option, or a missing value has no
 # subcommand; help and version retain Git's historical index for their caller.
@@ -275,25 +278,36 @@ git_read_global_options() {
     return 0
 }
 
-# Git v2.43's commands[] table in git.c. Builtins run before aliases, and avoiding the alias
-# lookup keeps ordinary commands at their existing process cost.
+# Git v2.56's commands[] table in git.c, as `git --list-cmds=builtins` lists it. Builtins run before
+# aliases, and avoiding the alias lookup keeps ordinary commands at their existing process cost.
 git_builtin() {
     case "$1" in
-        --help | -h | --version | -v | add | am | annotate | apply | archive | bisect | blame | branch | bugreport | bundle | cat-file | \
-            check-attr | check-ignore | check-mailmap | check-ref-format | checkout | checkout--worker | checkout-index | cherry | \
-            cherry-pick | clean | clone | column | commit | commit-graph | commit-tree | config | count-objects | credential | \
-            credential-cache | credential-cache--daemon | credential-store | describe | diagnose | diff | diff-files | diff-index | \
-            diff-tree | difftool | fast-export | fast-import | fetch | fetch-pack | fmt-merge-msg | for-each-ref | for-each-repo | \
-            format-patch | fsck | fsck-objects | fsmonitor--daemon | gc | get-tar-commit-id | grep | hash-object | help | hook | \
-            index-pack | init | init-db | interpret-trailers | log | ls-files | ls-remote | ls-tree | mailinfo | mailsplit | maintenance | \
-            merge | merge-base | merge-file | merge-index | merge-ours | merge-recursive | merge-recursive-ours | merge-recursive-theirs | \
-            merge-subtree | merge-tree | mktag | mktree | multi-pack-index | mv | name-rev | notes | pack-objects | pack-redundant | \
-            pack-refs | patch-id | pickaxe | prune | prune-packed | pull | push | range-diff | read-tree | rebase | receive-pack | reflog | \
-            remote | remote-ext | remote-fd | repack | replace | rerere | reset | restore | rev-list | rev-parse | revert | rm | send-pack | \
-            shortlog | show | show-branch | show-index | show-ref | sparse-checkout | stage | stash | status | stripspace | \
-            submodule--helper | switch | symbolic-ref | tag | unpack-file | unpack-objects | update-index | update-ref | \
-            update-server-info | upload-archive | upload-archive--writer | upload-pack | var | verify-commit | verify-pack | verify-tag | \
+        --help | -h | --version | -v | add | am | annotate | apply | archive | backfill | bisect | blame | branch | bugreport | \
+            bundle | cat-file | check-attr | check-ignore | check-mailmap | check-ref-format | checkout | checkout--worker | \
+            checkout-index | cherry | cherry-pick | clean | clone | column | commit | commit-graph | commit-tree | config | \
+            count-objects | credential | credential-cache | credential-cache--daemon | credential-store | describe | diagnose | \
+            diff | diff-files | diff-index | diff-pairs | diff-tree | difftool | fast-export | fast-import | fetch | fetch-pack | \
+            fmt-merge-msg | for-each-ref | for-each-repo | format-patch | format-rev | fsck | fsck-objects | fsmonitor--daemon | \
+            gc | get-tar-commit-id | grep | hash-object | help | history | hook | index-pack | init | init-db | \
+            interpret-trailers | last-modified | log | ls-files | ls-remote | ls-tree | mailinfo | mailsplit | maintenance | \
+            merge | merge-base | merge-file | merge-index | merge-ours | merge-recursive | merge-recursive-ours | \
+            merge-recursive-theirs | merge-subtree | merge-tree | mktag | mktree | multi-pack-index | mv | name-rev | notes | \
+            pack-objects | pack-redundant | pack-refs | patch-id | pickaxe | prune | prune-packed | pull | push | range-diff | \
+            read-tree | rebase | receive-pack | reflog | refs | remote | remote-ext | remote-fd | repack | replace | replay | \
+            repo | rerere | reset | restore | rev-list | rev-parse | revert | rm | send-pack | shortlog | show | show-branch | \
+            show-index | show-ref | sparse-checkout | stage | stash | status | stripspace | submodule--helper | switch | \
+            symbolic-ref | tag | unpack-file | unpack-objects | update-index | update-ref | update-server-info | \
+            upload-archive | upload-archive--writer | upload-pack | url-parse | var | verify-commit | verify-pack | verify-tag | \
             version | whatchanged | worktree | write-tree) return 0 ;;
+    esac
+    return 1
+}
+
+# The builtins of that table marked DEPRECATED, as `git --list-cmds=deprecated` lists them. Git
+# 2.56's run_argv reads an alias of such a name before it runs the builtin.
+git_deprecated_builtin() {
+    case "$1" in
+        pack-redundant | whatchanged) return 0 ;;
     esac
     return 1
 }
@@ -312,10 +326,10 @@ git_alias_changes_environment() {
 }
 
 # Expand ordinary aliases with Git's split_cmdline rules. A shell alias starts with `!`; Git
-# delegates it to a shell, so it stays outside this shim's commit and push dispatch. Git 2.43's
-# run_argv (git.c) tries a builtin, then an external `git-<name>` from its exec path or PATH,
-# and reads alias.<name> only when neither exists, so a name that is an external command is
-# left to git unexpanded.
+# delegates it to a shell, so it stays outside this shim's commit and push dispatch. Git 2.56's
+# run_argv (git.c) reads the alias of a deprecated builtin first; for any other name it tries a
+# builtin, then an external `git-<name>` from its exec path or PATH, and reads the alias only when
+# neither exists, so a name that is an external command is left to git unexpanded.
 git_external_command() {
     local exec_path
     exec_path="$("$_real" "${args[@]:0:i}" --exec-path 2> /dev/null)" || exec_path="$("$_real" --exec-path 2> /dev/null)" || exec_path=""
@@ -333,8 +347,10 @@ git_expand_aliases() {
     local -A seen=()
     while ((i < ${#args[@]})); do
         name="${args[i]}"
-        git_builtin "$name" && return
-        git_external_command "$name" && return
+        if ! git_deprecated_builtin "$name"; then
+            git_builtin "$name" && return
+            git_external_command "$name" && return
+        fi
         [[ -z "${seen[$name]:-}" ]] || {
             args=("${original_args[@]}")
             git_read_global_options args
@@ -350,7 +366,7 @@ import sys
 real, name, *globals_ = sys.argv[1:]
 try:
     completed = subprocess.run(
-        [real, *globals_, "config", "--null", "--get", f"alias.{name}"],
+        [real, *globals_, "config", "--null", "--get-regexp", r"^alias\."],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -362,13 +378,34 @@ except OSError:
 if completed.returncode == 1:
     sys.stdout.buffer.write(b"missing\0")
     raise SystemExit
-if completed.returncode:
+if completed.returncode or not completed.stdout.endswith(b"\0"):
     sys.stdout.buffer.write(b"error\0")
     raise SystemExit
-if completed.stdout.count(b"\0") != 1 or not completed.stdout.endswith(b"\0"):
-    sys.stdout.buffer.write(b"error\0")
+
+# Git 2.56's alias_lookup (alias.c) reads two forms: `alias.<name>`, whose name matches in any
+# case, and `[alias "<name>"] command`, whose subsection matches exactly; an empty subsection is
+# none, and any other key under a subsection is the whole `<subsection>.<key>` name. The last entry
+# that matches wins, and one that matches with no value fails git's config read wherever it is.
+# git prints each entry as `<key>\n<value>\0`, or `<key>\0` with no value, the key's section and
+# last part in lower case and its subsection as written.
+wanted = os.fsencode(name)
+value = None
+for entry in completed.stdout[:-1].split(b"\0"):
+    key, newline, entry_value = entry.partition(b"\n")
+    rest = key[len(b"alias."):]
+    subsection, _, last = rest.rpartition(b".")
+    if subsection and last == b"command":
+        matches = subsection == wanted
+    else:
+        matches = (rest if subsection else last).lower() == wanted.lower()
+    if matches:
+        if not newline:
+            sys.stdout.buffer.write(b"error\0")
+            raise SystemExit
+        value = entry_value
+if value is None:
+    sys.stdout.buffer.write(b"missing\0")
     raise SystemExit
-value = completed.stdout[:-1]
 if value.startswith(b"!"):
     sys.stdout.buffer.write(b"shell\0")
     raise SystemExit
@@ -464,7 +501,7 @@ shim_hooks_dir() {
     [[ "$header" == *git-worktree-shim* ]]
 }
 for config in "${git_global_configs[@]}"; do
-    [[ "$config" == core.hooksPath=* ]] && shim_hooks_dir "${config#*=}" || continue
+    if [[ "$config" != core.hooksPath=* ]] || ! shim_hooks_dir "${config#*=}"; then continue; fi
     kept=() k=0
     while ((k < i)); do
         entry="${git_global_options[${args[k]}]:-}"
@@ -545,8 +582,8 @@ esac
 # deletes the destination of a command-line refspec whose source is not a full ref
 # name, such as `git fetch origin b:refs/remotes/origin/b`, instead of updating it,
 # whenever that destination already exists, and exits 0: every second run leaves it
-# missing (git 2.43.0, 2026-11-02; `+b:…`, tags, `HEAD:…` and a refs/heads/
-# destination too). Prune never deletes anything else for refspecs without a `*`:
+# missing (git 2.43.0, 2026-11-02, and 2.56.1, 2026-12-17; `+b:…`, tags, `HEAD:…` and a
+# refs/heads/ destination too). Prune never deletes anything else for refspecs without a `*`:
 # a source the remote lacks fails the fetch first. So when every command-line
 # refspec is such a one and one of them has that form, the fetch runs with a last
 # --no-prune, and no refspec changes. A glob or negative refspec beside it, refspecs

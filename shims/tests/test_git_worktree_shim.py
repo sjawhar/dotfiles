@@ -620,7 +620,7 @@ class GitAliasesTest(BoundedTestCase):
         self.assertEqual(sorted(path.name for path in markers.iterdir()), ["python", "source"])
 
     def test_git_alias_expansion_leaves_a_dashed_external_command_to_git(self) -> None:
-        # Git 2.43's run_argv runs an external `git-<name>` from the exec path or PATH before it reads `alias.<name>`,
+        # Git's run_argv runs an external `git-<name>` from the exec path or PATH before it reads `alias.<name>`,
         # so a command whose name is both an alias and an external command runs the external one. The shim's alias
         # expansion must keep that order: expanding the alias first runs a different program than git would.
         external = self.root / "external-commands"
@@ -640,6 +640,92 @@ class GitAliasesTest(BoundedTestCase):
                 # The control: with no external command the alias runs, through the shim as through git.
                 result = self.git_run(repository, "zz", agent=agent)
                 self.assertEqual((result.returncode, result.stdout), (0, ".git\n"), result.stderr)
+
+    def message(self, repository: Path) -> str:
+        """HEAD's message, without the newline `log` ends each entry with."""
+        result = self.git_run(repository, "log", "-1", "--format=%B", agent=False, real=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.rstrip("\n")
+
+    def assert_alias_commits_as_git_does(self, entries: tuple[tuple[str, str], ...], name: str, written: str = "") -> None:
+        """An agent's `git NAME` under the config ENTRIES, after the config text WRITTEN by hand, commits with the
+        session trailer the shim gives a commit, so the shim read NAME as git does; the control, the same call to git
+        itself, commits without it."""
+        repository = self.repository(True)
+        if written:
+            with (repository / ".git" / "config").open("a", encoding="utf-8") as stream:
+                _ = stream.write(written)
+        for key, value in entries:
+            configured = self.git_run(repository, "config", "--add", key, value, agent=False, real=True)
+            self.assertEqual(configured.returncode, 0, configured.stderr)
+        trailer = f"Omp-Session: {self.session}"
+        self.stage(repository, "through-shim.txt", "shim\n", True)
+        result = self.git_run(repository, name, "-m", "through the shim", agent=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.message(repository), f"through the shim\n\n{trailer}")
+        self.stage(repository, "through-git.txt", "git\n", True)
+        control = self.git_run(repository, name, "-m", "through git", agent=True, real=True)
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertEqual(self.message(repository), "through git")
+
+    def test_git_alias_of_either_config_form_is_read_as_git_reads_it(self) -> None:
+        # Git 2.56 reads `alias.<name>`, whose name matches in any case, and `[alias "<name>"] command`, whose name
+        # matches exactly; any other key under a subsection names `<subsection>.<key>`, and the last entry that
+        # matches wins. Reading `alias.<name>` alone, the shim missed the subsection form and ran git's commit without
+        # its trailer, and an alias of push past its branch-name check.
+        cases = (
+            ("subsection", (("alias.Ci.command", "commit"),), "Ci"),
+            ("subsection after plain", (("alias.ci", "status"), ("alias.ci.command", "commit")), "ci"),
+            ("plain after subsection", (("alias.ci.command", "status"), ("alias.ci", "commit")), "ci"),
+            ("plain after subsection, in another case", (("alias.ci.command", "status"), ("alias.ci", "commit")), "CI"),
+            ("dotted name", (("alias.c.i", "commit"),), "C.I"),
+        )
+        for case, entries, name in cases:
+            with self.subTest(case=case):
+                self.assert_alias_commits_as_git_does(entries, name)
+
+    def test_git_subsection_alias_in_another_case_is_no_alias(self) -> None:
+        repository = self.repository(True)
+        configured = self.git_run(repository, "config", "alias.Ci.command", "commit", agent=False, real=True)
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        self.stage(repository, "a.txt", "a\n", True)
+        expected = self.git_run(repository, "ci", "-m", "x", agent=True, real=True)
+        self.assertNotEqual(expected.returncode, 0)
+        self.assertIn("'ci' is not a git command", expected.stderr)
+        result = self.git_run(repository, "ci", "-m", "x", agent=True)
+        self.assertEqual((result.returncode, result.stderr), (expected.returncode, expected.stderr))
+        self.assertEqual(self.head(repository, True)[0], 128)
+
+    def test_git_alias_of_a_deprecated_builtin_is_read_first(self) -> None:
+        # Git 2.56 reads the alias of a deprecated builtin (git --list-cmds=deprecated) before the builtin.
+        self.assert_alias_commits_as_git_does((("alias.whatchanged", "commit"),), "whatchanged")
+
+    def test_git_alias_beside_another_with_no_value_is_read(self) -> None:
+        # Only a matching entry with no value fails git's read; another name's runs.
+        self.assert_alias_commits_as_git_does((("alias.ci", "commit"),), "ci", written="[alias]\n\tunused\n")
+
+    def test_git_alias_with_no_value_is_refused_as_git_refuses_it(self) -> None:
+        # A matching alias entry with no value fails git 2.56's config read even when a later entry gives the name a
+        # value; `git config --get` answers the later value. `git config` writes no valueless key, so the file is
+        # written by hand.
+        cases = (
+            ("[alias]\n\tci\n\tci = commit\n", "ci", "alias.ci"),
+            ('[alias "Ci"]\n\tcommand\n\tcommand = commit\n', "Ci", "alias.Ci.command"),
+        )
+        for config, name, key in cases:
+            for agent in (False, True):
+                with self.subTest(config=config, agent=agent):
+                    repository = self.repository(agent)
+                    with (repository / ".git" / "config").open("a", encoding="utf-8") as stream:
+                        _ = stream.write(config)
+                    self.stage(repository, "a.txt", "a\n", agent)
+                    control = self.git_run(repository, name, "-m", "x", agent=agent, real=True)
+                    self.assertEqual(control.returncode, 128, control.stderr)
+                    self.assertIn(f"missing value for '{key}'", control.stderr)
+                    result = self.git_run(repository, name, "-m", "x", agent=agent)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(f"cannot read alias {name}", result.stderr)
+                    self.assertEqual(self.head(repository, agent)[0], 128)
 
 
 if __name__ == "__main__":
