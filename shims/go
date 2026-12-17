@@ -1,0 +1,278 @@
+#!/bin/bash
+# go, except a `go clean` that would clear a cache every session on the box shares: -cache or
+# -fuzzcache on a shared GOCACHE, -modcache on a shared GOMODCACHE. That call is refused with exit 2
+# and one line on stderr, and the real go never runs. Every other call runs the real go with the
+# same arguments, and with DOTFILES_GO_SHIM set (below).
+#
+# The box's sessions share one Go build cache (GOCACHE=<scratch>/gocache, from .bashrc,
+# scripts/agent-session and installers/go-env.sh) and one module cache
+# (GOMODCACHE=/mnt/nvme/<user>/gomodcache). On sami-devbox on 2026-12-17 at 12:15:18Z a subagent
+# ran `GOTOOLCHAIN=go1.26.10 go clean -cache` to time a cold compile. That emptied the shared build
+# cache, and other sessions' running `go test` builds failed around 12:2xZ. A cold build needs only
+# a cache of its own: GOCACHE=$(mktemp -d).
+#
+# A cache is shared when its directory, symlinks resolved, is at or under /mnt/scratch/<user> or
+# /mnt/nvme/<user>, for any user. A directory below the caller's own TMPDIR is private when that
+# TMPDIR is itself below such a user directory: on the box TMPDIR is <scratch>/tmp, or a session's
+# <scratch>/session-tmp/<pid>-<suffix>, so that is where $(mktemp -d) makes a private cache.
+#
+# GOCACHE and GOMODCACHE are read as `go env` reads them: the variable when it is set and not
+# empty, else the last line naming it in Go's env file (GOENV, else $XDG_CONFIG_HOME/go/env, else
+# ~/.config/go/env; GOENV=off names none), else Go's default ($XDG_CACHE_HOME/go-build or
+# ~/.cache/go-build; pkg/mod in the first GOPATH entry, which is ~/go by default). The flags are
+# read as go's flag package reads them: one or two dashes, no value or one strconv.ParseBool takes
+# for true, the last setting winning, GOFLAGS's before the command line's. Every argument up to a
+# `--` counts, not only those before the first package, so a flag's value cannot hide one.
+#
+# In the box's own shells (DOTFILES_DIR set, mise's config under HOME) an ordinary call starts no
+# process before the real go: the lookups and the subcommand test are bash builtins. Only a
+# `go clean` with one of the three flags reads the env file and runs readlink.
+set -euo pipefail
+
+# This file, a link resolved: a test pane runs a shim through a link in its own bin dir
+# (shims/tests/test_shim_moved_home.py).
+self="${BASH_SOURCE[0]}"
+[[ ! -L "$self" ]] || self="$(command -p readlink -f -- "$self")"
+case "$self" in
+    */*) self_dir="${self%/*}" ;;
+    *) self_dir=. ;;
+esac
+self_dir="${self_dir:-/}"
+
+# A go past this shim can hand the call back to it in the same process: a wrapper that execs the
+# first go on PATH other than itself (a super fan pod's /work/fan-bin/go does) finds this shim
+# again when shims/ comes first, and the two would exec each other without end. So the shim marks
+# the process with the go it hands the call to (DOTFILES_GO_SHIM="<pid> <go>"), and when it finds
+# its own pid there, it looks past that go: the wrapper has had the call, and the next go gets it.
+handed=""
+read -r mark_pid mark_go <<< "${DOTFILES_GO_SHIM:-}"
+[[ "$mark_pid" != "$$" ]] || handed="$mark_go"
+
+# The first go past this shim's own PATH entry, and past the go that handed the call back; from the
+# top, skipping this file, when the shim was run by path from outside PATH. This is
+# shims/ssh-keygen's lookup, with bash's -ef in place of readlink, so it starts no process.
+real=""
+past_self=false
+IFS=: read -ra path_dirs <<< "${PATH:-}"
+for pass in after-self from-top; do
+    for d in ${path_dirs[@]+"${path_dirs[@]}"}; do
+        [[ -n "$d" ]] || continue
+        if [[ "$d" -ef "$self_dir" ]]; then
+            past_self=true
+            continue
+        fi
+        [[ "$pass" == from-top ]] || $past_self || continue
+        if [[ -x "$d/go" && ! -d "$d/go" && ! "$d/go" -ef "$self" ]]; then
+            if [[ -n "$handed" ]]; then
+                [[ ! "$d/go" -ef "$handed" ]] || handed=""
+                continue
+            fi
+            real="$d/go"
+            break 2
+        fi
+    done
+    $past_self && break
+done
+
+# mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
+# (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
+# temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
+# path under HOME names nothing. Sets, once per process:
+#   _mise_bin     mise on PATH, else the dotfiles checkout's bin/mise, else the
+#                 mise the shims in a data dir link to (a copy or a worktree of
+#                 the checkout has no bin/, which is not committed)
+#   _mise_config  mise's global configuration: MISE_GLOBAL_CONFIG_FILE, else the
+#                 file under HOME when it is readable, else the checkout's
+#                 mise.toml, which installers link that file to
+#   _mise_datas   the data dirs a tool may be installed in: MISE_DATA_DIR and mise's
+#                 default ~/.local/share/mise under HOME; with no MISE_DATA_DIR,
+#                 ~/.mise (.bashrc's) and that default, under HOME, then the passwd home's
+#   _mise_data    the one to give mise: MISE_DATA_DIR, else the first that exists
+# The checkout is DOTFILES_DIR, else the one this file's own path is in.
+mise_paths() {
+    local IFS=$' \t\n'
+    local self dotfiles home dir data seen=""
+    local -a all=()
+    [[ -z "${_mise_config:-}" ]] || return 0
+    _mise_bin=""
+    IFS=':'
+    for dir in ${PATH:-}; do
+        if [[ -n "$dir" && -f "$dir/mise" && -x "$dir/mise" ]]; then
+            _mise_bin="$dir/mise"
+            break
+        fi
+    done
+    IFS=$' \t\n'
+    _mise_config="${MISE_GLOBAL_CONFIG_FILE:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml}"
+    if [[ -z "$_mise_bin" || ( -z "${MISE_GLOBAL_CONFIG_FILE:-}" && ! -r "$_mise_config" ) ]]; then
+        dotfiles="${DOTFILES_DIR:-}"
+        if [[ -z "$dotfiles" ]]; then
+            self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")" || self=""
+            dotfiles="${self%/shims/*}"
+        fi
+        [[ -n "$_mise_bin" ]] || _mise_bin="$dotfiles/bin/mise"
+        [[ -n "${MISE_GLOBAL_CONFIG_FILE:-}" || -r "$_mise_config" ]] || _mise_config="$dotfiles/mise.toml"
+    fi
+    if [[ -n "${MISE_DATA_DIR:-}" ]]; then
+        all=("$MISE_DATA_DIR" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
+    else
+        all=("${HOME:-}/.mise" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
+        # With HOME unset, ~ is the uid's home in the passwd database, which HOME does not move.
+        local HOME
+        unset HOME
+        home=~
+        [[ "$home" != /?* ]] || all+=("$home/.mise" "$home/.local/share/mise")
+    fi
+    _mise_datas=() _mise_data="${MISE_DATA_DIR:-}"
+    for data in "${all[@]}"; do
+        [[ "$data" == /?* && ":$seen:" != *":$data:"* ]] || continue
+        seen+=":$data"
+        _mise_datas+=("$data")
+        [[ -n "$_mise_data" || ! -d "$data" ]] || _mise_data="$data"
+    done
+    if [[ ! -f "$_mise_bin" || ! -x "$_mise_bin" ]]; then
+        for data in ${_mise_datas[@]+"${_mise_datas[@]}"}; do
+            for dir in "$data"/shims/*; do
+                [[ -L "$dir" ]] || continue
+                dir="$(command -p readlink -f -- "$dir")" || dir=""
+                [[ "$dir" != */mise || ! -f "$dir" || ! -x "$dir" ]] || _mise_bin="$dir"
+                break
+            done
+            [[ ! -x "$_mise_bin" ]] || break
+        done
+    fi
+    : "${_mise_data:=${_mise_datas[0]:-}}"
+}
+
+# is_mise_shim FILE: whether FILE is mise's own shim, a file in the shims dir of
+# one of mise's data dirs or a link to mise. It reaches its tool only where mise
+# reads its config and trust list under HOME, which a moved HOME hides.
+is_mise_shim() {
+    local IFS=$' \t\n'
+    local data
+    mise_paths
+    for data in ${_mise_datas[@]+"${_mise_datas[@]}"}; do
+        [[ "${1%/*}" -ef "$data/shims" ]] && return 0
+    done
+    [[ -L "$1" && "$(command -p readlink -f -- "$1")" == */mise ]]
+}
+
+# mise off PATH: go is a mise-managed tool (`go` in mise.toml), and a unit's or a test harness's
+# PATH can hold this dir without mise's shims dir. mise's own shim on PATH under a HOME that holds
+# no mise configuration (a moved HOME) would refuse, so mise is asked here too (shims/pulumi's
+# lookup): the directory's own pin first, then the machine's (`-C /`). In a shell of the box's own,
+# whose go is mise's shim or its install, neither test starts a process.
+if [[ -z "$real" ]] || { is_mise_shim "$real" && [[ "$_mise_config" != "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ]]; }; then
+    mise_paths
+    found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which go 2>/dev/null)" \
+        || found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / go 2>/dev/null)" || found=""
+    if [[ -n "$found" && -x "$found" && ! "$found" -ef "$self" ]]; then
+        real="$found"
+    fi
+fi
+[[ -n "$real" ]] || { echo "shims/go: no real go on PATH ($PATH), and $_mise_bin, given $_mise_config and the data dir $_mise_data, names none" >&2; exit 127; }
+export DOTFILES_GO_SHIM="$$ $real"
+
+# The subcommand: the first argument, after the -C <dir> go also takes ahead of it, and a `--`.
+sub=1
+case "${1-}" in
+    -C | --C) sub=3 ;;
+    -C=* | --C=*) sub=2 ;;
+esac
+[[ "${!sub-}" != -- ]] || sub=$((sub + 1))
+[[ "${!sub-}" == clean ]] || exec "$real" "$@"
+
+# Go's env file, found as `go env` finds it, and the values it names (the last line naming one wins).
+env_file=""
+if [[ -n "${GOENV:-}" ]]; then
+    [[ "$GOENV" == off ]] || env_file="$GOENV"
+elif [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+    [[ "$XDG_CONFIG_HOME" != /* ]] || env_file="$XDG_CONFIG_HOME/go/env"
+elif [[ -n "${HOME:-}" ]]; then
+    env_file="$HOME/.config/go/env"
+fi
+declare -A file_env=()
+if [[ -n "$env_file" && -f "$env_file" && -r "$env_file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == [A-Z]*=* ]] || continue
+        file_env["${line%%=*}"]="${line#*=}"
+    done < "$env_file"
+fi
+
+# go_env NAME: NAME as `go env` reads it before its default, in REPLY.
+go_env() {
+    REPLY="${!1:-}"
+    [[ -n "$REPLY" ]] || REPLY="${file_env[$1]:-}"
+}
+
+# clean_flag ARG: records ARG when it sets -cache, -fuzzcache or -modcache: true with no value or a
+# value strconv.ParseBool takes for true, false with any other value.
+clean_cache=false clean_fuzzcache=false clean_modcache=false
+clean_flag() {
+    local name="${1#-}" value=true
+    [[ "$1" == -* ]] || return 0
+    name="${name#-}"
+    if [[ "$name" == *=* ]]; then
+        value="${name#*=}"
+        name="${name%%=*}"
+    fi
+    case "$value" in
+        1 | t | T | TRUE | true | True) value=true ;;
+        *) value=false ;;
+    esac
+    case "$name" in
+        cache) clean_cache=$value ;;
+        fuzzcache) clean_fuzzcache=$value ;;
+        modcache) clean_modcache=$value ;;
+    esac
+}
+go_env GOFLAGS
+read -ra goflags <<< "$REPLY"
+for arg in ${goflags[@]+"${goflags[@]}"}; do
+    clean_flag "$arg"
+done
+for arg in "${@:sub+1}"; do
+    [[ "$arg" != -- ]] || break
+    clean_flag "$arg"
+done
+
+# refuse_if_shared NAME FLAG DIR: exits 2 when DIR, the cache NAME names, is a shared one (above).
+refuse_if_shared() {
+    local name=$1 flag=$2 dir=$3 root tmp=""
+    local -a resolved
+    [[ "$dir" == /* ]] || return 0 # off, or a relative path go itself refuses
+    [[ "${TMPDIR:-}" != /* ]] || tmp="$TMPDIR"
+    mapfile -d '' -t resolved < <(command -p readlink -mz -- /mnt/scratch /mnt/nvme "$dir" ${tmp:+"$tmp"})
+    for root in "${resolved[0]}" "${resolved[1]}"; do
+        [[ "${resolved[2]}" == "$root"/?* ]] || continue
+        if [[ -n "$tmp" && "${resolved[3]}" == "$root"/?*/?* && "${resolved[2]}" == "${resolved[3]}"/?* ]]; then
+            return 0
+        fi
+        echo "shims/go: refusing go clean $flag: $name=$dir is shared by every session on this box; for a cold build use $name=\$(mktemp -d)" >&2
+        exit 2
+    done
+}
+
+if $clean_cache || $clean_fuzzcache; then
+    go_env GOCACHE
+    if [[ -z "$REPLY" ]]; then
+        if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+            [[ "$XDG_CACHE_HOME" != /* ]] || REPLY="$XDG_CACHE_HOME/go-build"
+        elif [[ -n "${HOME:-}" ]]; then
+            REPLY="$HOME/.cache/go-build"
+        fi
+    fi
+    if $clean_cache; then flag=-cache; else flag=-fuzzcache; fi
+    refuse_if_shared GOCACHE "$flag" "$REPLY"
+fi
+if $clean_modcache; then
+    go_env GOMODCACHE
+    if [[ -z "$REPLY" ]]; then
+        go_env GOPATH
+        [[ -n "$REPLY" || -z "${HOME:-}" ]] || REPLY="$HOME/go"
+        REPLY="${REPLY%%:*}"
+        [[ -z "$REPLY" ]] || REPLY="$REPLY/pkg/mod"
+    fi
+    refuse_if_shared GOMODCACHE -modcache "$REPLY"
+fi
+exec "$real" "$@"

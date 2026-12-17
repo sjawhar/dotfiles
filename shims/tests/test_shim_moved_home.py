@@ -282,6 +282,11 @@ class SiblingShimsInATestPane(MovedHome):
     def test_secrets(self) -> None:
         self.assert_runs_the_real("secrets", mise_which("secrets"), "--help")
 
+    def test_go_past_a_path_with_no_go_on_it(self) -> None:
+        # The pane's PATH may hold a system go; this one holds only the pane's bin (the shim's `#!/bin/bash` needs no
+        # PATH), so the go that answers is the one mise pins.
+        self.assert_runs_the_real("go", mise_which("go"), "version", path=str(self.bin))
+
     def test_bq(self) -> None:
         self.assert_runs_the_real("bq", sdk_binary("bq"), "version")
 
@@ -334,8 +339,9 @@ class SharedFunctionCopies(unittest.TestCase):
     and kept identical by hand, as agent_context is (test_shim_agent_context.py)."""
 
     HOLDERS = {
-        "mise_paths": ("jj", "tmux", "gh", "knives", "az", "claude", "ctx", "pyright", "basedpyright", "secrets", "pulumi", "omp"),
-        "is_mise_shim": ("jj", "tmux", "gh", "az", "claude", "secrets", "pulumi"),
+        "mise_paths": ("jj", "tmux", "gh", "knives", "az", "claude", "ctx", "pyright", "basedpyright", "secrets", "pulumi", "omp",
+                       "go"),
+        "is_mise_shim": ("jj", "tmux", "gh", "az", "claude", "secrets", "pulumi", "go"),
         "mise_pinned": ("jj", "tmux", "gh"),
     }
 
