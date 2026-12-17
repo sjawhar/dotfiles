@@ -96,6 +96,16 @@ auto_prune = false
 [settings.go]
 set_goroot = false
 
+# Where rustup keeps its toolchains, named here so mise does not have to work it out. With
+# neither RUSTUP_HOME nor CARGO_HOME in the environment, mise's rust backend checks the rustup
+# proxies it recorded by running rustup, rustc and cargo --version, twice, on every mise run: 8
+# extra processes behind every shim, `jq` included. Tests that pass only PATH, HOME and TMPDIR to
+# their children hit that, and on a loaded dev box each shim call then cost 0.4-1.2 s against
+# about 20 ms for the binary (dispatch://INFRA-7852/comment/3bd47122-0d64-41b5-948e-962fb2ee3659).
+# ~/.rustup is rustup's own default, and RUSTUP_HOME, where a machine sets it, still wins.
+[settings.rust]
+rustup_home = "~/.rustup"
+
 # mise's GitHub API calls (release lookups) need a token: this box exhausts the shared 60/h
 # anonymous limit. gh-app-token mints the box's GitHub App installation token, which lives one
 # hour, so it is fetched per mise run here rather than exported once by .bashrc, where a
