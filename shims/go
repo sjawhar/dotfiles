@@ -1,8 +1,9 @@
 #!/bin/bash
-# go, except that `go clean` never clears a cache every session on the box shares. A clean whose
-# build or module cache is shared runs against a new empty cache in place of each; the shim says so
-# in one line on stderr, removes those caches and exits with go's status. Every other call runs the
-# real go with the same arguments, and with DOTFILES_GO_SHIM set (below).
+# go, except that `go clean` never clears a cache every session on the box shares. A clean with a
+# shared build cache, or with a shared module cache and words that can name -modcache (below), runs
+# against a new empty cache in place of each; the shim says so in one line on stderr, removes those
+# caches and exits with go's status. Every other call runs the real go with the same arguments, and
+# with DOTFILES_GO_SHIM set (below).
 #
 # The box's sessions share one Go build cache (GOCACHE=<scratch>/gocache, from .bashrc,
 # scripts/agent-session and installers/go-env.sh) and one module cache
@@ -226,27 +227,36 @@ trap remove_private_dirs EXIT
 # The clean then runs with all three set in its environment, which every go.env yields to: also the
 # go.env of a toolchain the clean switches to (`go clean -C dir` reads dir's go.mod only once it
 # runs), and a file that changed after the question.
-#   GOCACHE and GOMODCACHE: the value go named when it is private, else a new empty directory.
 #   GOFLAGS: the value go named, or " " when it named none, since go reads an empty one from its
-#   files again and " " holds no flag.
-# So the shim reads no flag. Whatever flags reach go, from its arguments or from any file, a wipe can
-# only empty a private cache or a new empty one. When go gives no answer in time, both caches get
-# new empty directories. A clean on the box therefore always has an empty module cache, so a
-# package clean that loads modules fetches them first.
+#   files again and " " holds no flag. So the clean's flags are exactly its arguments and this.
+#   GOCACHE: the value go named when it is private, else a new empty directory. -cache, -fuzzcache
+#   and -testcache can then only act on a private cache or an empty one.
+#   GOMODCACHE: a new empty directory when the value go named is shared and the words of the clean
+#   (its arguments after `clean` and that GOFLAGS) hold "modcache" in any letter case; else the
+#   value go named, shared or not, so a package clean fetches no module.
+# Do not make the word test a flag parser. A flag's value can be "-modcache", and GOFLAGS has
+# quoting and newlines, and an earlier version that read flags was got past each way. The word test
+# is sound as it stands: go takes a flag's name only as written, with no abbreviation and no
+# response file, and with GOFLAGS set the arguments and GOFLAGS are the only places a flag of the
+# clean comes from, so a -modcache holds the word. A word that only contains it (a package path)
+# costs one empty directory. When go gives no answer in time, both caches get new empty directories.
 if go_said="$(GOTOOLCHAIN=local command -p timeout -k 2 10 "$real" "${@:1:sub-1}" env GOCACHE GOMODCACHE GOFLAGS </dev/null 2>/dev/null)"; then
     mapfile -t go_values <<< "$go_said"
     printf -v go_flags '%s\n' "${go_values[@]:2}"
     go_flags="${go_flags%$'\n'}"
-    for name in GOCACHE GOMODCACHE; do
-        value="${go_values[0]-}"
-        [[ "$name" == GOCACHE ]] || value="${go_values[1]-}"
-        if private_cache "$value"; then
-            export "$name=$value"
-        else
-            redirect "$name" "$name=$value"
-        fi
-    done
     export GOFLAGS="${go_flags:- }"
+    if private_cache "${go_values[0]-}"; then
+        export GOCACHE="${go_values[0]}"
+    else
+        redirect GOCACHE "GOCACHE=${go_values[0]-}"
+    fi
+    words="${*:sub+1} $GOFLAGS"
+    words="${words,,}"
+    if [[ "$words" != *modcache* ]] || private_cache "${go_values[1]-}"; then
+        export GOMODCACHE="${go_values[1]-}"
+    else
+        redirect GOMODCACHE "GOMODCACHE=${go_values[1]-}"
+    fi
 else
     redirect GOCACHE "GOCACHE (no answer from go env)"
     redirect GOMODCACHE "GOMODCACHE (no answer from go env)"
