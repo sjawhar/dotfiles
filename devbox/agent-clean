@@ -131,7 +131,8 @@ as text, as glob matches it (any other it leaves, and reports). Wherever a test 
 move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error reading it (EIO,
 say) keeps what it decides, and says so; a root that cannot be read fails its step, a directory
 stale-tmp cannot read the inode of keeps its files and what is under it, and a path a process holds
-that cannot be resolved for any reason but naming nothing is held by its inode, or else makes the
+is first stat'ed by the kernel: one it reaches is held as resolved once (realpath, checked), or by
+its inode when that resolution fails; one it cannot read for any reason but naming nothing makes the
 read of /proc incomplete. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
@@ -593,9 +594,13 @@ def kernel_thread(pid_dir: str) -> bool:
         return False
 
 
-# Errors that say a path names nothing there now: a part missing or not a directory, a symlink loop,
-# a name too long. Any other error resolving it is kept (Scan.names_of).
-NAMES_NOTHING = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG)
+def names_nothing(e: OSError, path: str) -> bool:
+    """Whether the kernel's error E for a stat of PATH says PATH names nothing there now: a part
+    missing or not a directory, a symlink loop, or a part longer than any name can be (NAME_MAX). A
+    path too long as a whole may still name an object, reached part by part: not this."""
+    if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        return True
+    return e.errno == errno.ENAMETOOLONG and any(len(os.fsencode(part)) > 255 for part in path.split("/"))
 
 
 class Scan:
@@ -658,32 +663,34 @@ class Scan:
                     self.named.add(p)  # cannot be told: held as a directory too
 
     def names_of(self, path: str) -> set[str]:
-        """PATH as named, and resolved (realpath). Resolution errors are kept: a path that names
-        nothing there now (a part missing, a symlink loop, a name too long), or, without root, one
-        this user may not see, is held as named and as far as it resolves; any other error (EIO,
-        say) holds the object by its inode when a stat (following the link) can reach it, and
-        otherwise makes the scan incomplete. The part that exists must resolve without error too."""
-        head = os.path.normpath(path)
-        names = {head}
+        """PATH as named, and resolved once (realpath, strict). The kernel decides first: a stat of
+        PATH (following the link). When it reaches an object, PATH is held as resolved; if that one
+        checked resolution fails all the same (an error, a name longer than Python resolves), the
+        object is held by its inode. When the stat says PATH names nothing there now (names_nothing),
+        it can appear only under its nearest part that is there, which is held the same way, with
+        the rest as named. Any other stat error makes the scan incomplete; without root, a path this
+        user may not see is held as named only."""
+        named = os.path.normpath(path)
+        names = {named}
+        reached = named
         while True:
             try:
-                _ = os.path.realpath(head, strict=True)
-                names.add(os.path.realpath(path))  # what exists resolved without error; the rest as named
-                return names
-            except OSError as e:
-                if e.errno in NAMES_NOTHING and head != "/":
-                    head = os.path.dirname(head)  # a part missing: the part above it must resolve
-                    continue
-                if not ROOT and isinstance(e, PermissionError):
-                    names.add(os.path.realpath(path))  # a path this user may not see, as before
-                    return names
-                error = e
+                st = os.stat(reached)
                 break
+            except OSError as e:
+                if names_nothing(e, reached) and reached != "/":
+                    reached = os.path.dirname(reached)  # it can appear only under what is there
+                    continue
+                if not (not ROOT and isinstance(e, PermissionError)):
+                    self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
+                return names
         try:
-            st = os.stat(path)
-            self.inodes.setdefault((st.st_dev, st.st_ino), f"{path}, which a process holds and which cannot be resolved ({error})")
-        except OSError:
-            self.problems.append(f"{path}, which a process holds, cannot be resolved: {error}")
+            real = os.path.realpath(reached, strict=True)  # the one resolution, checked
+        except OSError as e:
+            what = path if reached == named else f"{path}, which can appear only under {reached},"
+            self.inodes.setdefault((st.st_dev, st.st_ino), f"{what} held by a process and not resolved ({e})")
+            return names
+        names.add(real if reached == named else os.path.join(real, os.path.relpath(named, reached)))
         return names
 
     def finish(self) -> None:

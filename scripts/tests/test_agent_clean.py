@@ -2767,7 +2767,69 @@ class InProcess(unittest.TestCase):
         with mock.patch("os.lstat", side_effect=lstat), mock.patch("os.stat", side_effect=stat):
             scan = self.m.Scan()
             scan.add(str(reference), "named")
-        self.assertTrue(any(str(reference) in p and "cannot be resolved" in p for p in scan.problems), scan.problems)
+        self.assertTrue(any(str(reference) in p and "cannot be read" in p for p in scan.problems), scan.problems)
+
+    def keeps_what_a_named_path_reaches(self, named: Path, target: Path, *patches: Any) -> None:
+        """A scan that holds NAMED, built under PATCHES, keeps TARGET (a session-tmp candidate) in
+        session-tmp, with no scan problem."""
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                _ = stack.enter_context(patch)
+            scan = self.m.Scan()
+            scan.add(str(named), "named")
+            scan.finish()
+        self.assertEqual(scan.problems, [])
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scan), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(target)
+        self.assertTrue((target / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def test_a_named_symlink_is_resolved_once_and_checked(self) -> None:
+        # Sol's check of 8645b5a3: the checked resolution succeeded, then a second, unchecked one
+        # swallowed an EIO on lstat(reference) and held the literal alias only. One checked
+        # resolution is used now.
+        active = self.root / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        reference = self.root / "reference"
+        reference.symlink_to(active)
+        real_lstat = os.lstat
+        calls = [0]
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(reference):
+                calls[0] += 1
+                if calls[0] % 2 == 0:  # every second look at it fails
+                    raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        self.keeps_what_a_named_path_reaches(reference, active, mock.patch("os.lstat", side_effect=lstat))
+
+    def test_a_path_the_kernel_reaches_is_held_though_python_cannot_resolve_it(self) -> None:
+        # Sol's check of 8645b5a3: three short symlinks lead through a tree deeper than PATH_MAX and
+        # back to sessions/active; the kernel's stat reaches it, Python's realpath raises
+        # ENAMETOOLONG, and the target went. The object the kernel reaches is held by its inode now.
+        active = self.root / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        part = "d" * 200
+        fd = os.open(self.root, os.O_DIRECTORY)
+        try:
+            for level in range(30):
+                os.mkdir(part, dir_fd=fd)
+                down = os.open(part, os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = down
+                if level == 14:
+                    os.symlink("/".join([part] * 15), "s2", dir_fd=fd)  # on to the 30th level
+            os.symlink("/".join([".."] * 30) + "/sessions/active", "s3", dir_fd=fd)  # back up, to active
+        finally:
+            os.close(fd)
+        os.symlink("/".join([part] * 15), self.root / "s1")
+        named = self.root / "s1" / "s2" / "s3"
+        self.assertEqual(os.stat(named).st_ino, os.stat(active).st_ino)
+        with self.assertRaises(OSError):
+            _ = os.path.realpath(named, strict=True)
+        self.keeps_what_a_named_path_reaches(named, active)
 
     def held_open(self, path: Path) -> subprocess.Popen[str]:
         """A process that holds PATH open, whatever it is renamed to."""
