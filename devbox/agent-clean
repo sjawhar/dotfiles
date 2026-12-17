@@ -24,9 +24,12 @@ still in it after the read). Run as root, that one read of the host's /proc cove
 container's processes too (every agent box is one): a process in another mount namespace names its
 paths as that namespace sees them, so each is held both as named and as the host path its view's
 mountinfo gives it (the mount at or above it, to the same device's directory wherever the host
-mounts it); a view is a mount namespace and a root, and each thread is read through its own. Each
-mount of such a view is held as in use, and an overlay's lower, upper and work directories as a
-tree in use. Of a process the kernel does not let this user inspect
+mounts it); a view is a mount namespace and a root, and each thread is read through its own. The
+kernel names a working directory, root, fd or map from the namespace's root, and a chrooted view's
+mountinfo is from under its root, so such a path is first taken from under the view's root; one
+outside it has no known host path and makes the scan incomplete. Each mount of such a view is held
+as in use, and an overlay's lower, upper, work and data directories as trees in use, as its options
+name them and at their host paths. Of a process the kernel does not let this user inspect
 (another user's outside a container, or one of this user's that holds capabilities or is not
 dumpable) only the paths in its arguments are read, and the run names this user's such processes.
 Run as root, it reads every process whole, containers' too. A process every thread of which has
@@ -81,10 +84,14 @@ A root setting that is not an absolute path is refused, and fails the step; root
 first read took longer: that read's time and half again, plus 10 s, so a fresh read is never too
 old for it; the step says the age it uses. AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is.
 
-The steps that run as root refuse to run otherwise, and stop when their pass over /proc did not
-finish, is blind (it read fewer than AGENT_CLEAN_MIN_PROCESSES processes, 1000, or
-AGENT_CLEAN_MIN_FDS open files, 10000) or is stale (it took longer than AGENT_CLEAN_GUARD_SECONDS,
-600). The box user is AGENT_CLEAN_USER, else SUDO_USER, else USER.
+--apply needs root, and every step that removes reads /proc as root first (live_read): it stops,
+removing nothing, when that read is not complete, is blind (it read fewer than
+AGENT_CLEAN_MIN_PROCESSES processes, 1000, or AGENT_CLEAN_MIN_FDS open files, 10000) or is stale
+(it took longer than AGENT_CLEAN_GUARD_SECONDS, 600). The box user is AGENT_CLEAN_USER, else
+SUDO_USER, else USER. Without root, session-tmp, scratch-mktemp and stale-tmp refuse to run; a dry
+run of go-caches, bazel, buck2 or worktrees reads what this user's processes hold, and stops while
+a container runs or `docker ps` fails: a box's processes run as other users (Sysbox maps its uids),
+so only root reads them and what is bound into the box.
 
 One removing run walks at a time, and its steps run one after another: an --apply run takes an
 flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes and only root may
@@ -613,6 +620,9 @@ def unescape(field: str) -> str:
 Mount = tuple[str, str, list[str] | None]
 
 
+OVERLAY_DIRS = ("lowerdir", "lowerdir+", "datadir+", "upperdir", "workdir")
+
+
 def mountinfo(path: str) -> dict[str, Mount]:
     """The mounts in the mountinfo file at PATH, by mount point (the last mount at a point is the one
     on top). OSError when it cannot be read."""
@@ -626,9 +636,11 @@ def mountinfo(path: str) -> dict[str, Mount]:
             if " - " in line:
                 fstype, _, rest = line.split(" - ", 1)[1].partition(" ")
                 if fstype == "overlay":
+                    # lowerdir lists its layers split at `:`; lowerdir+ and datadir+ (the new mount
+                    # API's keys) name one layer each.
                     options = rest.split()[1] if len(rest.split()) > 1 else ""
                     dirs = [unescape(d) for option in options.split(",") for name, _, value in [option.partition("=")]
-                            if name in ("lowerdir", "upperdir", "workdir") for d in value.split(":") if d]
+                            if name in OVERLAY_DIRS for d in (value.split(":") if name == "lowerdir" else [value]) if d]
                     backing = dirs or None
             found[unescape(fields[4])] = (fields[2], unescape(fields[3]), backing)
     return found
@@ -638,7 +650,11 @@ class MountSpaces:
     """Where a path a process in another mount namespace (a container's) names is on the host: through
     the mount at or above it in that namespace's mountinfo, to the same device's directory wherever
     this process's mountinfo shows it (a directory bound at two host paths is at both). A path no host
-    mount shows (a container's own tmpfs) is at none."""
+    mount shows (a container's own tmpfs) is at none.
+
+    A view's mountinfo is from its process's root, and leaves out the mounts outside it; the kernel
+    names that process's working directory, root, files and maps to this process from its namespace's
+    root. So such a path is first taken from under the view's root (in_root)."""
 
     def __init__(self) -> None:
         self.own = os.readlink(os.path.join(PROC, "self", "ns", "mnt")) if REAL_PROC else ""
@@ -648,6 +664,7 @@ class MountSpaces:
             for point, (dev, root, _) in mountinfo(own).items():
                 self.host.setdefault(dev, []).append((root, point))
         self.tables: dict[tuple[str, int, int], dict[str, Mount]] = {}
+        self.roots: dict[tuple[str, int, int], str] = {}  # a view's root, from its namespace's root
         self.cache: dict[tuple[tuple[str, int, int], str], list[str]] = {}
 
     def key(self, src: str) -> tuple[str, int, int]:
@@ -659,10 +676,23 @@ class MountSpaces:
         return ns, root.st_dev, root.st_ino
 
     def table(self, key: tuple[str, int, int], pid_dir: str) -> dict[str, Mount]:
-        """KEY's mounts, read through the process at PID_DIR the first time. OSError when they cannot be."""
+        """KEY's mounts, read through the process at PID_DIR the first time, with KEY's root. OSError
+        when they cannot be."""
         if key not in self.tables:
+            self.roots[key] = os.readlink(os.path.join(pid_dir, "root"))
             self.tables[key] = mountinfo(os.path.join(pid_dir, "mountinfo"))
         return self.tables[key]
+
+    def in_root(self, key: tuple[str, int, int], path: str) -> str | None:
+        """PATH, as the kernel names it from KEY's namespace's root (a working directory, an fd, a
+        map), as KEY's mountinfo names it: from under KEY's root. None when PATH is outside that
+        root (an fd a chrooted process opened before its chroot, say): where it is is not known."""
+        root = self.roots[key].rstrip("/")
+        if not root:  # the namespace's own root
+            return path
+        if path == root:
+            return "/"
+        return path[len(root):] if path.startswith(root + "/") else None
 
     def to_host(self, key: tuple[str, int, int], path: str) -> list[str]:
         cached = (key, path)
@@ -699,7 +729,9 @@ class MountSpaces:
                     found.add(host_point)
             if backing is None:
                 return None
-            found.update(backing)
+            for under in backing:
+                found.add(under)
+                found.update(self.to_host(key, under))
         return sorted(found) or None
 
 
@@ -822,15 +854,26 @@ def scan_host(scan: Scan) -> None:
                 for used in spaces.to_host(view, point):
                     if used != "/":
                         scan.add(used)
-                for under in backing or []:  # an overlay's directories hold its files: a tree in use
-                    scan.add(under, "tree")
-                    scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
+                # An overlay's directories hold its files: a tree in use, as its options name it and
+                # at each host path the view's mounts give it.
+                for named in backing or []:
+                    for under in (named, *spaces.to_host(view, named)):
+                        scan.add(under, "tree")
+                        scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
 
         def translated(path: str, kind: str = "named") -> None:
             scan.add(path, kind)
-            if path.startswith("/"):
-                for host in spaces.to_host(view, path.removesuffix(" (deleted)")):
-                    scan.add(host, kind)
+            if not path.startswith("/"):
+                return
+            where: str | None = path.removesuffix(" (deleted)")
+            if kind != "named":  # the kernel's name, from the namespace's root; text is the process's own
+                where = spaces.in_root(view, where)
+                if where is None:
+                    scan.problems.append(f"the process at {through} holds {path}, outside its root "
+                                         f"{spaces.roots[view]}: where that is on the host is not known")
+                    return
+            for host in spaces.to_host(view, where):
+                scan.add(host, kind)
         return translated
 
     def thread_namespace(task: str) -> None:
@@ -978,23 +1021,48 @@ def scan_processes() -> Scan:
     return scan
 
 
-def live_read(step: Step, quiet: bool = False) -> Scan | None:
-    """The pass over /proc of a step that runs as root, with the containers' scans; QUIET says it only
-    when it fails. None, said, when the run is not root, or the pass did not finish, is blind (fewer
-    processes or open files read than the floors) or is stale (it took longer than GUARD_SECONDS):
-    the step then removes nothing more."""
-    if not ROOT:
+def containers_running() -> str | None:
+    """Why a read of /proc without root cannot tell what the containers hold: one runs, or whether
+    one runs cannot be told (`docker ps` fails). A box's processes run as other users (Sysbox maps its
+    uids), so only their arguments are read, and what is bound into a box at the host's own path is
+    not seen at all. None when no container runs."""
+    r = run(["docker", "ps", "-q", "--no-trunc"], timeout=120)
+    if r is None or r.returncode != 0:
+        return f"cannot tell whether a container runs: docker ps failed: {r.stderr.strip() if r and r.stderr.strip() else 'could not run it'}"
+    ids = r.stdout.split()
+    if not ids:
+        return None
+    named = ", ".join(i[:12] for i in ids[:3]) + (f" and {len(ids) - 3} more" if len(ids) > 3 else "")
+    return f"a container runs ({named}), and only root reads its processes and what is bound into it"
+
+
+def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Scan | None:
+    """The read of /proc a step removes by; QUIET says it only when it fails. None, said, when it is
+    refused, or the read is not complete, is blind (as root, fewer processes or open files read than
+    the floors) or is stale (it took longer than GUARD_SECONDS): the step then removes nothing more.
+
+    It needs root, which reads every process whole, containers' too. Without root it is refused,
+    except for a dry run of a step that allows one (DRY_AS_USER: go-caches, bazel, buck2,
+    worktrees). That reads what this user's processes hold, and is not complete while a container
+    runs (containers_running). --apply never runs without root (main)."""
+    if not ROOT and not dry_as_user:
         say(f"{step.name}: refused: it reads what every process holds, as root, and this run is not root "
             "(run it with sudo, or leave it to agent-clean.timer)")
         step.ok = False
         return None
-    uid = box_uid()
-    if uid is None or uid == 0:
-        say(f"{step.name}: refused: the box user is {USER}; set AGENT_CLEAN_USER to the user whose folders these are")
-        step.ok = False
-        return None
+    if ROOT:
+        uid = box_uid()
+        if uid is None or uid == 0:
+            say(f"{step.name}: refused: the box user is {USER}; set AGENT_CLEAN_USER to the user whose folders these are")
+            step.ok = False
+            return None
     started = time.monotonic()
     scan = scan_processes()
+    if not ROOT:
+        boxes = containers_running()
+        if boxes:
+            say(f"cannot tell what holds what: {boxes}")
+            scan.problems.append(boxes)
     scan.taken = started
     took = time.monotonic() - started
     if not quiet:
@@ -1003,7 +1071,7 @@ def live_read(step: Step, quiet: bool = False) -> Scan | None:
     why = None
     if scan.problems:  # a problem whose reach is not known; a container's alone blocks only its reach
         why = f"not complete ({scan.problems[0]})"
-    elif scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS:
+    elif ROOT and (scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS):
         why = f"blind: under {MIN_PROCESSES} processes or {MIN_FDS} open files"
     elif took > GUARD_SECONDS:
         why = f"stale: it took longer than {GUARD_SECONDS} s"
@@ -1139,9 +1207,9 @@ class Step:
         self.stopped = False
         self.paused = False
         # The read of what processes hold that the final guard checks against, how to read it again,
-        # and how old it may be.
+        # and how old it may be (first_read).
         self.scan: Scan | None = None
-        self.read: Callable[[], Scan | None] = scan_processes
+        self.read: Callable[[], Scan | None] = lambda: live_read(self, quiet=True)
         self.recheck: float = RECHECK_SECONDS
 
     def timed(self, took: float) -> None:
@@ -1152,11 +1220,13 @@ class Step:
             self.recheck = max(RECHECK_SECONDS, round(took * 1.5 + 10))
         say(f"{self.name}: the final guard takes a read of /proc at most {self.recheck:g} s old (the read took {took:.1f} s)")
 
-    def first_scan(self) -> Scan:
-        started = time.monotonic()
-        scan = scan_processes()
-        self.timed(time.monotonic() - started)
-        return scan
+    def first_read(self, dry_as_user: bool = False) -> bool:
+        """Read what processes hold (live_read; DRY_AS_USER is its), and read the same way again
+        before an rm whenever that read is older than the guard age. False when the read is refused
+        or fails its checks, which live_read says: the step then removes nothing."""
+        self.scan = live_read(self, dry_as_user=dry_as_user)
+        self.read = lambda: live_read(self, quiet=True, dry_as_user=dry_as_user)
+        return self.scan is not None
 
     def keep(self, path: str, why: Keep) -> None:
         self.kept[why[0]] += 1
@@ -1193,12 +1263,12 @@ class Step:
         self.ok = False
         return False
 
-    def guarded(self, path: str, scan: Scan) -> Keep | None:
+    def guarded(self, path: str, scan: Scan | None) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
-        complete keeps PATH and fails the step. A mount in this namespace is named before what
+        complete, or none, keeps PATH and fails the step. A mount in this namespace is named before what
         processes hold: another mount namespace that receives it (a service's, a container's) holds
         it too, and the mount is the reason."""
-        if scan.problems:
+        if scan is None or scan.problems:
             self.ok = False
             return ("unknown", "the scan of what processes hold is not complete")
         blocker = scan.blocker(path)
@@ -1257,7 +1327,8 @@ def step_go_caches(step: Step) -> None:
     if not caches:
         say(f"go-caches: no {'other ' if step.kept else ''}Go build cache found")
         return
-    step.scan = step.first_scan()
+    if not step.first_read(dry_as_user=True):
+        return
 
     def no_build() -> Keep | None:
         builds, problems = running("go")
@@ -1297,7 +1368,8 @@ def bazel_running(base: str) -> Keep | None:
 
 
 def step_bazel(step: Step) -> None:
-    step.scan = step.first_scan()
+    if not step.first_read(dry_as_user=True):
+        return
     for root in roots("AGENT_CLEAN_BAZEL_ROOTS", f"~/.cache/bazel/_bazel_{USER}"):
         try:
             entries = sorted(e.path for e in os.scandir(root) if e.is_dir(follow_symlinks=False))
@@ -1324,7 +1396,8 @@ def step_buck2(step: Step) -> None:
     if not outs:
         say("buck2: no buck-out found")
         return
-    step.scan = step.first_scan()
+    if not step.first_read(dry_as_user=True):
+        return
     for root, out in outs:
         why = step.guarded(out, step.scan)
         if why:
@@ -1345,7 +1418,8 @@ def step_worktrees(step: Step) -> None:
     if not trees:
         say("worktrees: no linked worktree found")
         return
-    step.scan = step.first_scan()
+    if not step.first_read(dry_as_user=True):
+        return
     for root, tree in trees:
         why = step.guarded(tree, step.scan)
         if why:
@@ -1380,11 +1454,8 @@ def worktree_common_dir(tree: str) -> str | None:
 
 def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
     """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root."""
-    live = live_read(step)
-    if live is None:
+    if not step.first_read():
         return
-    step.scan = live
-    step.read = lambda: live_read(step, quiet=True)
     cutoff = temp_cutoff()
     stopped = ""
     for n, (root, entry) in enumerate(entries):

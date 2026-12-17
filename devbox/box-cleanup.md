@@ -8,16 +8,22 @@ of this file. Nothing else cleans the disks.
 ## How to run it
 
 ```bash
-~/.dotfiles/devbox/agent-clean all                  # what each step would remove, and why it keeps the rest
-~/.dotfiles/devbox/agent-clean --apply go-caches    # remove; one step or several, in the order given
-sudo /usr/local/sbin/agent-clean session-tmp       # the timer's steps need root; this is its root-owned copy
+sudo /usr/local/sbin/agent-clean all                # what each step would remove, and why it keeps the rest
+sudo /usr/local/sbin/agent-clean --apply go-caches  # remove; one step or several, in the order given
 ```
+
+`/usr/local/sbin/agent-clean` is the root-owned copy the timer runs.
 
 Without `--apply` it removes nothing. A run prints `df -h` of `/mnt/nvme` and `/mnt/scratch` before
 and after it, and a line `removed <path>` for each directory it removes: a `du` of these trees does
 not finish in minutes, and `df` answers at once. It exits 0 when every
 check it ran had an answer and every removal worked, 1 otherwise, and 2 on a step it does not know.
-`session-tmp`, `scratch-mktemp` and `stale-tmp` refuse to run unless the run is root, and exit 1.
+
+It needs root: `--apply` refuses to run without it, and every step that removes reads `/proc` as
+root first. Without root, `session-tmp`, `scratch-mktemp` and `stale-tmp` refuse to run, and exit 1.
+A dry run of the other steps reads only this user's processes, and stops, exiting 1, while a
+container runs or `docker ps` fails: an agent box's processes run as other users, so only root
+reads them and what is bound into the box.
 
 ## What it keeps
 
@@ -38,8 +44,10 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount namespace gives it
   (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the
-  host's `/mnt/scratch/sami/used`). A box that has a parent of the path bound (every box has all of
-  `~/src`) does not hold the path by that alone;
+  host's `/mnt/scratch/sami/used`). A chrooted process's paths are taken from under its root, and
+  one outside it makes the read incomplete. An overlay's lower, upper, work and data directories
+  are held as its options name them and at their host paths. A box that has a parent of the path
+  bound (every box has all of `~/src`) does not hold the path by that alone;
 - **anything with a filesystem mounted in it**;
 - **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
   give back.
