@@ -15,17 +15,15 @@
 # /mnt/nvme/<user>, for any user. A directory below the caller's own TMPDIR is private when that
 # TMPDIR is itself below such a user directory: on the box TMPDIR is <scratch>/tmp, or a session's
 # <scratch>/session-tmp/<pid>-<suffix>, so that is where $(mktemp -d) makes a private cache. A
-# cache that is not an absolute path counts as shared: go resolves it from a directory the shim
-# does not check.
+# cache that is not an absolute path counts as shared ("off" among them): go resolves it from a
+# directory the shim does not check.
 #
-# GOCACHE and GOMODCACHE are read as `go env` reads them: the variable when it is set and not
-# empty, else the last line naming it in Go's env file (GOENV, else $XDG_CONFIG_HOME/go/env, else
-# ~/.config/go/env; GOENV=off names none), else Go's default ($XDG_CACHE_HOME/go-build or
-# ~/.cache/go-build; pkg/mod in the first GOPATH entry, which is ~/go by default).
+# The shim takes GOCACHE, GOMODCACHE and GOFLAGS from `go env` itself, which merges every place go
+# reads them from, $GOROOT/go.env included.
 #
 # In the box's own shells (DOTFILES_DIR set, mise's config under HOME) an ordinary call starts no
 # process before the real go: the lookups and the subcommand test are bash builtins. Only a
-# `go clean` reads the env file, and only one that names a cache runs readlink and mktemp.
+# `go clean` runs `go env` first, and only one that names a shared cache runs mktemp.
 set -euo pipefail
 
 # This file, a link resolved: a test pane runs a shim through a link in its own bin dir
@@ -181,32 +179,6 @@ esac
 [[ "${!sub-}" != -- ]] || sub=$((sub + 1))
 [[ "${!sub-}" == clean ]] || exec "$real" "$@"
 
-# Go's env file, found as `go env` finds it, and the values it names (the last line naming one
-# wins), with every GOFLAGS line kept besides.
-env_file=""
-if [[ -n "${GOENV:-}" ]]; then
-    [[ "$GOENV" == off ]] || env_file="$GOENV"
-elif [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-    [[ "$XDG_CONFIG_HOME" != /* ]] || env_file="$XDG_CONFIG_HOME/go/env"
-elif [[ -n "${HOME:-}" ]]; then
-    env_file="$HOME/.config/go/env"
-fi
-declare -A file_env=()
-file_goflags=""
-if [[ -n "$env_file" && -f "$env_file" && -r "$env_file" ]]; then
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" == [A-Z]*=* ]] || continue
-        file_env["${line%%=*}"]="${line#*=}"
-        [[ "$line" != GOFLAGS=* ]] || file_goflags+=" ${line#*=}"
-    done < "$env_file"
-fi
-
-# go_env NAME: NAME as `go env` reads it before its default, in REPLY.
-go_env() {
-    REPLY="${!1:-}"
-    [[ -n "$REPLY" ]] || REPLY="${file_env[$1]:-}"
-}
-
 # private_cache DIR: whether go clean may clear DIR: an absolute path that is not a shared cache.
 private_cache() {
     local dir=$1 root tmp=""
@@ -224,15 +196,14 @@ private_cache() {
     return 0
 }
 
-# use_private NAME DIR: unless DIR, the cache NAME names, is private, points NAME at a new empty
-# directory for this one call: under TMPDIR, else under /tmp when TMPDIR is no usable directory.
+# redirect NAME SHOWN: points NAME at a new empty directory for this one call, under TMPDIR, else
+# under /tmp when TMPDIR is no usable directory. SHOWN names the cache it replaces in the notice.
 redirected=() private_dirs=()
-use_private() {
+redirect() {
     local dir
-    ! private_cache "$2" || return 0
     dir="$(command -p mktemp -d 2>/dev/null || TMPDIR=/tmp command -p mktemp -d)"
     private_dirs+=("$dir")
-    redirected+=("$1=$2")
+    redirected+=("$2")
     export "$1=$dir"
 }
 # go makes the module cache read-only, so write access comes back before rm.
@@ -246,40 +217,37 @@ remove_private_dirs() {
 }
 trap remove_private_dirs EXIT
 
+# go names the effective GOCACHE, GOMODCACHE and GOFLAGS itself: it merges the environment, GOENV's
+# file or the user's env file, and $GOROOT/go.env, which a toolchain may ship with GOFLAGS or a
+# cache in it. It is asked with the call's own environment and -C dir, marked as the go below will
+# be. GOFLAGS comes last, since its value can span lines. When go cannot say, both caches count as
+# shared.
+#
 # Each flag that clears a cache names it: -cache, -fuzzcache and -testcache act on GOCACHE,
 # -modcache on GOMODCACHE. The shim does not read flags as go does: a flag's value can be "-cache",
 # and GOFLAGS has quoting and newlines, and an earlier version that read them was got past each way.
-# It looks for the words instead, in any letter case: when the arguments after `clean`, GOFLAGS or
-# a GOFLAGS line of Go's env file hold "cache" anywhere, GOCACHE gets a new empty directory, and
-# when they hold "modcache", GOMODCACHE does too.
+# It looks for the words instead, in any letter case: when the arguments after `clean` or GOFLAGS
+# hold "cache" anywhere, a shared GOCACHE gets a new empty directory, and when they hold "modcache",
+# a shared GOMODCACHE does too.
 # Do not make this a flag parser. The check is sound as it stands: go takes a flag's name only as
-# written, with no abbreviation and no response file, and those three places are the only ones a
-# flag of go clean comes from, so every flag that clears a cache holds "cache" in one of them. A
-# word that only contains it (a package path) costs one empty directory. A clean whose words hold
-# neither clears no cache, and it keeps the caches it has: an empty module cache would make go
+# written, with no abbreviation and no response file, and the arguments and GOFLAGS are the only
+# places a flag of go clean comes from, so every flag that clears a cache holds "cache" in one of
+# them. A word that only contains it (a package path) costs one empty directory. A clean whose words
+# hold neither clears no cache, and it keeps the caches it has: an empty module cache would make go
 # fetch every module a package clean loads.
-words="${*:sub+1} ${GOFLAGS:-} $file_goflags"
-words="${words,,}"
-if [[ "$words" == *cache* ]]; then
-    go_env GOCACHE
-    if [[ -z "$REPLY" ]]; then
-        if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
-            [[ "$XDG_CACHE_HOME" != /* ]] || REPLY="$XDG_CACHE_HOME/go-build"
-        elif [[ -n "${HOME:-}" ]]; then
-            REPLY="$HOME/.cache/go-build"
-        fi
+if go_said="$(DOTFILES_GO_SHIM="$BASHPID $real" exec "$real" "${@:1:sub-1}" env GOCACHE GOMODCACHE GOFLAGS </dev/null 2>/dev/null)"; then
+    mapfile -t go_values <<< "$go_said"
+    words="${*:sub+1} ${go_values[*]:2}"
+    words="${words,,}"
+    if [[ "$words" == *cache* ]] && ! private_cache "${go_values[0]-}"; then
+        redirect GOCACHE "GOCACHE=${go_values[0]-}"
     fi
-    use_private GOCACHE "$REPLY"
-fi
-if [[ "$words" == *modcache* ]]; then
-    go_env GOMODCACHE
-    if [[ -z "$REPLY" ]]; then
-        go_env GOPATH
-        [[ -n "$REPLY" || -z "${HOME:-}" ]] || REPLY="$HOME/go"
-        REPLY="${REPLY%%:*}"
-        [[ -z "$REPLY" ]] || REPLY="$REPLY/pkg/mod"
+    if [[ "$words" == *modcache* ]] && ! private_cache "${go_values[1]-}"; then
+        redirect GOMODCACHE "GOMODCACHE=${go_values[1]-}"
     fi
-    use_private GOMODCACHE "$REPLY"
+else
+    redirect GOCACHE "GOCACHE (go env failed)"
+    redirect GOMODCACHE "GOMODCACHE (go env failed)"
 fi
 ((${#redirected[@]})) || exec "$real" "$@"
 
