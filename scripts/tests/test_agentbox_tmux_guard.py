@@ -363,6 +363,7 @@ class TmuxGuard(unittest.TestCase):
         """if-shell runs its branch in the server, where no marker of the box's follows it, and
         a binding or a hook a box installs outlives the box (round 5 of INFRA-1538)."""
         for command in (["if-shell", "true", "new-window"],
+                        ["if-shell", "-F", "1", "new-window"],
                         ["bind-key", "X", "new-window"],
                         ["set-hook", "-g", "pane-died", "new-window"],
                         ["confirm-before", "kill-pane"],
@@ -375,6 +376,73 @@ class TmuxGuard(unittest.TestCase):
                 self.assertEqual(done.returncode, 1, done.stdout)
                 self.assertIn("refusing `tmux", done.stderr)
                 self.assertEqual(self.panes(), before, "the refused command still made a pane")
+
+    def test_an_if_shell_that_runs_no_shell_and_makes_no_pane_passes(self) -> None:
+        """Claude Code's Esc from Dispatch's live view checks the pane on the server and writes
+        the key in the same command queue: `if-shell -F <format> 'send-keys … ; display-message …'`
+        (packages/claude-envoy/src/session-title.ts in cybermonklabs/legion). A format condition
+        runs no shell, and send-keys and display-message make no pane."""
+        pane = self.box_pane
+        typed = f"send-keys -t {pane} -l hello ; send-keys -t {pane} Enter"
+        done = self.box("if-shell", "-F", "-t", pane, f"#{{==:#{{pane_id}},{pane}}}",
+                        f"{typed} ; display-message -p -t {pane} sent")
+        self.assertEqual((done.returncode, done.stdout), (0, "sent\n"), done.stderr)
+        for _ in range(100):
+            if "hello" in self.srv("capture-pane", "-p", "-t", pane):
+                break
+            time.sleep(0.1)
+        self.assertIn("hello", self.srv("capture-pane", "-p", "-t", pane))
+        for name in ("i", "if", "if-s"):
+            with self.subTest(name=name):
+                done = self.box(name, "-F", "1", "display-message -p ok", "display -p no")
+                self.assertEqual((done.returncode, done.stdout), (0, "ok\n"), done.stderr)
+        # `||:`, `!=:` and `!:` expand their operands once; both are false here, so tmux takes the
+        # second branch.
+        done = self.box("if-shell", "-F", "-t", pane, f"#{{||:#{{!=:#{{pane_id}},{pane}}},#{{!:1}}}}",
+                        "display-message -p differs", "display-message -p same")
+        self.assertEqual((done.returncode, done.stdout), (0, "same\n"), done.stderr)
+
+    def test_every_other_if_shell_is_refused(self) -> None:
+        sentinel = self.root / "ran"
+        for command in (["if-shell", f"touch {sentinel}", "display-message -p x"],
+                        ["i", "-b", f"touch {sentinel}", "display-message -p x"],
+                        ["if-shell", "-F", f"#(touch {sentinel})", "display-message -p x"],
+                        ["if-shell", "-F", "#{E:@x}", "display-message -p x"],
+                        ["if-shell", "-F", "#{q;E:@x}", "display-message -p x"],
+                        ["if-shell", "-F", "#{T:@x}", "display-message -p x"],
+                        # format.c expands an s modifier's arguments twice: `#####{l:(}` becomes
+                        # `#(` and the second expansion starts the job.
+                        ["if-shell", "-F", f"#{{s|a|#####{{l:(}}touch {sentinel})|:pane_id}}",
+                         "display-message -p x"],
+                        ["if-shell", "-F", "#{s|a|#{@x}|:pane_id}", "display-message -p x"],
+                        # Refused for its s opener alone: `#{foo}` is a plain variable, and a box
+                        # can set foo to `#(…)` with set-environment.
+                        ["if-shell", "-F", "#{s|a|#{foo}|:pane_id}", "display-message -p x"],
+                        ["if-shell", "-F", "#{@x}", "display-message -p x"],
+                        ["if-shell", "-F", "1", "display -p a", "display -p b", "display -p c"],
+                        ["if-shell", "-F", "1", "send-keys -t %x1 y"],
+                        ["if-shell", "-F", "1", "run-shell true"],
+                        ["if-shell", "-F", "1", "if-shell -F 1 new-window"],
+                        ["if-shell", "-F", "1", "display-message -p x", "split-window"],
+                        ["if-shell", "-F", "1", "send-keys x ; new-window"],
+                        ["if-shell", "-F", "1", "send-keys x;new-window"],
+                        ["if-shell", "-F", "1", "send-keys x \\; new-window"],
+                        ["if-shell", "-F", "1", "send-keys 'x'"],
+                        ["if-shell", "-F", "1", "FOO=1 send-keys x"],
+                        ["if-shell", "-F", "1", "%if 1"],
+                        ["if-shell", "-F", "1", "send-keys -X copy-pipe-and-cancel true"],
+                        ["if-shell", "-F", "1", "send-keys -K -c c C-b"],
+                        ["if-shell", "-F", "-t", "#{pane_id}", "1", "display-message -p x"],
+                        ["if-shell", "-F", "1"],
+                        ["if-shell;", "-F", "1", "display-message -p x"]):
+            with self.subTest(command=command):
+                before = self.panes()
+                done = self.box(*command)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("refusing `tmux", done.stderr)
+                self.assertEqual(done.stdout, "", "the refused command reached tmux")
+                self.assertEqual(self.panes(), before, "the refused command still made a pane")
+        self.assertFalse(sentinel.exists(), "a refused condition ran a shell")
 
     def test_a_capture_pane_start_line_is_not_read_as_a_socket_option(self) -> None:
         done = self.box("capture-pane", "-p", "-S", "-5", "-t", self.other_pane)
