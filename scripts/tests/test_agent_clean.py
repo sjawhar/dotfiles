@@ -2218,10 +2218,10 @@ class HostScan(unittest.TestCase):
             self.assertEqual(scan.problems, [])
             self.assertIsNotNone(scan.user_of(str(active)))
 
-    def scratch_view_process(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False) -> Any:
+    def scratch_view_process(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"") -> Any:
         """A scan of a scratch /proc holding process 4242, its root the scratch viewroot under TMP, its
-        working directory CWD, its arguments ARGS; in another mount namespace, or with SAME_NAMESPACE
-        this one, chrooted."""
+        working directory CWD, its arguments ARGS and environment ENVIRON; in another mount namespace,
+        or with SAME_NAMESPACE this one, chrooted."""
         view = Path(tmp) / "viewroot"
         st = os.stat(tmp)
         dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
@@ -2236,6 +2236,7 @@ class HostScan(unittest.TestCase):
             (at / "cwd").unlink()
             (at / "cwd").symlink_to(cwd)
         _ = (d / "cmdline").write_bytes(args)
+        _ = (d / "environ").write_bytes(environ)
         _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
                                          encoding="utf-8")
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
@@ -2256,6 +2257,23 @@ class HostScan(unittest.TestCase):
             gone = view / "workspace" / "gone (deleted)"
             gone.mkdir()
             scan = self.scratch_view_process(tmp, gone, b"tool\0../sessions/active\0")
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.user_of(str(active)))
+
+    def test_an_environment_path_not_there_yet_holds_its_existing_part_in_its_view(self) -> None:
+        # Sol's check of 525c6431: LOOKUP=/workspace/reference/../active/not-created in another
+        # namespace, where the view's absolute symlink makes the existing part sessions/active and the
+        # host text translation differs; the lookup returned on ENOENT. Environment paths are walked
+        # from the thread's root as arguments are now, a missing tail held under what is there.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "sessions" / "x").mkdir()
+            (view / "workspace").mkdir()
+            (view / "workspace" / "reference").symlink_to("/sessions/x")  # absolute: right only inside the view
+            scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0",
+                                             environ=b"LOOKUP=/workspace/reference/../active/not-created\0")
             self.assertEqual(scan.problems, [])
             self.assertIsNotNone(scan.user_of(str(active)))
 
@@ -3899,6 +3917,35 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"`git worktree prune` in {main_b / '.git'} not run while {trees / 'a-swap'} is staged", out.getvalue())
         self.assertIn("b-in", sorted(e.name for e in (main_b / ".git" / "worktrees").iterdir()))
 
+    def test_the_prune_follows_the_repository_the_staged_copy_names(self) -> None:
+        # Sol's check of 525c6431: the prune was chosen from what the worktree root held before the
+        # move; A's candidate replaced by a worktree of B, the removal pruned A only, and B kept its
+        # registration of the removed worktree. The repositories the staged copy names are pruned now.
+        main_a = self.pushed_clone(self.root / "src" / "A")
+        main_b = self.pushed_clone(self.root / "src" / "B")
+        trees, aside = self.root / "trees", self.root / "aside"
+        aside.mkdir()
+        _ = self.git("worktree", "add", "-q", "--detach", str(trees / "tree"), cwd=main_a)
+        _ = self.git("worktree", "add", "-q", "--detach", str(aside / "b-in"), cwd=main_b)
+        real_outside = self.m.outside
+        swapped: list[bool] = []
+
+        def outside(path: str, under: str) -> Any:
+            why = real_outside(path, under)
+            if path == str(trees / "tree") and not swapped:  # after the check: B's worktree in its place
+                os.rename(trees / "tree", aside / "a-orig")
+                os.rename(aside / "b-in", trees / "tree")
+                swapped.append(True)
+            return why
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "outside", side_effect=outside), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertTrue(swapped)
+        self.assertEqual(step.removed, 1)
+        self.assertFalse((main_b / ".git" / "worktrees" / "b-in").exists(), "B kept the removed worktree registered")
+
     def test_a_staged_worktree_without_its_git_file_blocks_the_prune(self) -> None:
         # Review of 76c5d6b5: the prune guard read the staged worktree's .git again, so once b's failed
         # rm had removed it, b counted as of no repository and the prune forgot b. Each staged
@@ -4416,12 +4463,12 @@ class InProcess(unittest.TestCase):
                     if os.readlink(f"/proc/{started[0].pid}/cwd") == str(b):
                         break
                     time.sleep(0.05)
-                time.sleep(0.6)  # a slow rm: the batch's read is older than the guard age by b's turn
+                time.sleep(2.1)  # a slow rm: the batch's read is older than the guard age by b's turn
             return done
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
                 mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scans.pop() if scans else self.host_scan()), \
-                mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 0.5), \
+                mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 2), \
                 mock.patch.object(self.m, "RECHECK_SET", True):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)

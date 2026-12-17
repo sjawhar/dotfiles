@@ -68,9 +68,9 @@ The steps, biggest first:
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   buck2           each buck-out directory
-  worktrees       each linked git worktree nothing holds, whole, whatever it holds; then its
-                  repository forgets it (`git worktree prune`), once the batch it was removed in
-                  is decided and none of that repository's worktrees is staged
+  worktrees       each linked git worktree nothing holds, whole, whatever it holds; then the
+                  repositories its staged copy names forget it (`git worktree prune`), once the
+                  batch it was removed in is decided and none of their worktrees is staged
   session-tmp     as root: each dead top-level directory of the session roots; anything else there
                   is not this step's
   scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
@@ -136,11 +136,12 @@ mean; in another mount namespace, through the process's root): one it reaches is
 once (realpath, checked), or by its inode when that resolution fails or the path's spelling taken to
 the host names another object; one it cannot read for any reason but naming nothing makes the read
 of /proc incomplete. Every path in a process's arguments (every piece, relative or absolute, one
-that looks like a flag too) is also walked as each of its live threads' kernel walks it: on that
-thread's working directory and root handles, opened once, from the working directory (a deleted one
-too, whose `..` still leads to its parent) or the root, never above
-the root (a chrooted process of this namespace too), symlinks followed, an absolute one from that
-root. On a procfs, `self` and `thread-self` are that process's and thread's numbers there (by their
+that looks like a flag too), and every absolute path in its environment, is also walked as its
+kernel walks it, from each working directory and root its live threads have (one per fs_struct, so
+a thread that unshared CLONE_FS too): on that thread's working directory and root handles, opened
+once, from the working directory (a deleted one too, whose `..` still leads to its parent) or the
+root, never above the root (a chrooted process of this namespace too), symlinks followed, an
+absolute one from that root. On a procfs, `self` and `thread-self` are that process's and thread's numbers there (by their
 NSpid and start time), and a process's own links (cwd, root, exe, fd/N, so /dev/fd/63 too) are
 followed as the kernel follows them; a procfs `self` whose process cannot be placed there makes the
 read incomplete. No walk or resolution stands for another's: every occurrence of a path, in every
@@ -247,6 +248,7 @@ PF_EXITING = 0x00000004
 # kcmp(2), to tell whether a thread shares its process's fd table, by machine.
 KCMP = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
 KCMP_FILES = 2
+KCMP_FS = 3
 GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
 BAZEL_SERVER = b"A-server.jar"
 GO_README = "This directory holds cached build artifacts from the Go build system"
@@ -964,6 +966,15 @@ def add_cmdline(scan: Scan, pid_dir: str, add: Callable[[str, str], None] | None
                 (add or scan.add)(path, "named")
 
 
+def shares_fs(pid: str, tid: str) -> bool:
+    """True when thread TID has the same working directory and root object as thread PID (kcmp
+    KCMP_FS: one fs_struct, which the threads of a process share unless one unshared CLONE_FS); False
+    when it has its own, or when that cannot be told."""
+    if KCMP is None or not REAL_PROC:
+        return False
+    return int(ctypes.CDLL(None, use_errno=True).syscall(KCMP, int(pid), int(tid), KCMP_FS, 0, 0)) == 0
+
+
 def shares_files(pid: str, tid: str) -> bool:
     """True when thread TID uses the same fd table as thread PID (kcmp KCMP_FILES); False when it has
     its own (a thread that unshared CLONE_FILES), or when that cannot be told."""
@@ -1284,7 +1295,9 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         link = os.path.join(src, name)
         add(os.readlink(link), kind, link)
     src_tid = os.path.basename(src) if src != d else pid
-    live = [src]  # the live threads, each with the working directory and root its relative names start from
+    # The live threads whose working directory and root the paths it names are walked from: the one
+    # read through, and each with an fs of its own (one fs_struct is one working directory and root).
+    live = [src]
     for tid in os.listdir(os.path.join(d, "task")):
         task = os.path.join(d, "task", tid)
         try:
@@ -1292,7 +1305,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             # process not read whole, scoped by that thread's own view (UnreadThread).
             if leaving(task):
                 continue
-            live.append(task)
+            if tid != src_tid and not shares_fs(src_tid, tid):  # its own working directory and root
+                live.append(task)
             task_add = view_of(task) if view_of else add
             for name in ("cwd", "root"):
                 link = os.path.join(task, name)
@@ -1326,13 +1340,14 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                 add(parts[5], "file", None if mapping in mapped else os.path.join(d, "map_files", map_range(parts[0])))
                 mapped.add(mapping)
     add_cmdline(scan, src, add)
-    texts = walked_args(src)
-    for thread in live:  # each argument, as each live thread's kernel resolves it
-        scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), texts, thread)
+    texts = set(walked_args(src))
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
-            for path in text_paths(word.decode(errors="replace"), env=True):
+            for path in text_paths(word.decode(errors="surrogateescape"), env=True):
                 add(path, "named")
+                texts.add(path)  # an absolute one, walked from each thread's root as an argument is
+    for thread in live:  # each argument and absolute environment path, as each live thread's kernel resolves it
+        scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), sorted(texts), thread)
 
 
 def scan_host(scan: Scan) -> None:
@@ -2336,9 +2351,10 @@ Pending = tuple[str, str, str, str, bool, Callable[[str], Keep | None] | None, C
 # A repository that cannot be told (worktree_repos): it may be any.
 UNKNOWN_REPO = (-1, -1)
 # What each directory this run staged holds, read from the staged copy right after its move, before
-# any rm (Step.take): the repositories of the linked worktrees in it (worktree_repos). A staged
-# directory not listed (an earlier run's) may hold a worktree of any repository (step_worktrees).
-STAGED_REPOS: dict[str, set[tuple[int, int]]] = {}
+# any rm (Step.take): the repositories of the linked worktrees in it, each with its directory when
+# known (worktree_repos). A staged directory not listed (an earlier run's) may hold a worktree of any
+# repository (step_worktrees).
+STAGED_REPOS: dict[str, dict[tuple[int, int], str | None]] = {}
 
 
 class Step:
@@ -2361,6 +2377,8 @@ class Step:
         # back to (its name through its filesystem's root mount, staging_dir), staging directory,
         # whether to give write access back, the step's own last check, and what to do once removed.
         self.pending: list[Pending] = []
+        # The staged names of the directories removed and not yet followed up (step_worktrees).
+        self.removed_staged: list[str] = []
         # What every read since the batch began held by inode: a later read only adds to it (a rename
         # may break the alias a process reached an object by), until the batch is decided.
         self.batch_inodes: dict[tuple[int, int], str] = {}
@@ -2531,6 +2549,7 @@ class Step:
                 self.ok = False
                 continue
             self.removed += 1
+            self.removed_staged.append(q)
             if after and after not in afters:
                 afters.append(after)
 
@@ -2727,44 +2746,49 @@ def step_worktrees(step: Step) -> None:
         return
     if not step.first_read(dry_as_user=True):
         return
-    commons = {tree: worktree_common_dir(tree) for _, tree in trees}
-    prunes: dict[str, Callable[[], None]] = {}
-
-    def pruner(common: str) -> Callable[[], None]:
-        # The repository forgets its removed worktrees, so their branches can be checked out again;
-        # until it does, each counts as checked out at its removed path. Step.flush runs it once its
-        # batch is decided, when none of the repository's trees is staged (`git worktree prune` would
-        # forget a staged one, absent from its path, and it would come back broken); while any of
-        # them is staged, whatever step or run left it there (a failed rm or move back), it does
-        # not run: by the repository's device and inode, as the worktrees in each staged copy named
-        # it right after its move (STAGED_REPOS); one that cannot be told, or a staged directory
-        # not recorded (an earlier run's), counts as this one.
-        def prune() -> None:
-            repo = repo_of(common)
-            try:
-                left = sorted(path for q, path in staged() if {repo, UNKNOWN_REPO} & STAGED_REPOS.get(q, {UNKNOWN_REPO}))
-            except OSError as e:
-                say(f"FAILED: `git worktree prune` in {common} not run: cannot list what is staged: {e}")
-                step.ok = False
-                return
+    def prune_removed() -> None:
+        # The repositories of the worktrees the batch removed forget them, so their branches can be
+        # checked out again; until each does, they count as checked out at their removed paths. The
+        # repositories are those the staged copies named right after their moves (STAGED_REPOS), not
+        # what was there before. Step.flush runs this once the batch is decided, when none of its
+        # directories is staged; a repository any of whose trees is still staged, whatever step or
+        # run left it there (a failed rm or move back), is not pruned (`git worktree prune` would
+        # forget a staged one, absent from its path, and it would come back broken): by device and
+        # inode, one that cannot be told, or a staged directory not recorded (an earlier run's),
+        # counting as any.
+        targets: dict[tuple[int, int], str | None] = {}
+        for q in step.removed_staged:
+            targets.update(STAGED_REPOS.get(q, {UNKNOWN_REPO: None}))
+        step.removed_staged.clear()
+        if UNKNOWN_REPO in targets:
+            say("FAILED: a worktree removed held a .git that cannot be read or resolved; its repository is not pruned")
+            step.ok = False
+        try:
+            now = staged()
+        except OSError as e:
+            say(f"FAILED: `git worktree prune` not run: cannot list what is staged: {e}")
+            step.ok = False
+            return
+        for repo, common in targets.items():
+            if repo == UNKNOWN_REPO or common is None:
+                continue
+            left = sorted(path for q, path in now if {repo, UNKNOWN_REPO} & set(STAGED_REPOS.get(q, {UNKNOWN_REPO: None})))
             if left:
                 say(f"FAILED: `git worktree prune` in {common} not run while {', '.join(left)} is staged")
                 step.ok = False
-                return
+                continue
             r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
             if r is None or r.returncode != 0:
                 said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run"
                 say(f"FAILED: `git worktree prune` in {common}: {said}")
                 step.ok = False
-        return prunes.setdefault(common, prune)
 
     for root, tree in trees:
         why = step.guarded(tree, step.scan)
         if why:
             step.keep(tree, why)
             continue
-        common = commons[tree]
-        _ = step.take(tree, root, after=pruner(common) if common is not None else None)
+        _ = step.take(tree, root, after=prune_removed)
     step.flush()
 
 
@@ -2777,18 +2801,19 @@ def repo_of(common: str | None) -> tuple[int, int]:
     return (st.st_dev, st.st_ino) if st is not None else UNKNOWN_REPO
 
 
-def worktree_repos(q: str, path: str) -> set[tuple[int, int]]:
+def worktree_repos(q: str, path: str) -> dict[tuple[int, int], str | None]:
     """The repositories (repo_of) of the linked worktrees in the staged directory Q, which was PATH,
+    each with its directory (worktree_common_dir), or None for UNKNOWN_REPO,
     read from the staged copy: each .git file a walk of all of Q finds (into .git directories too,
     following no symlink), its gitdir resolved, a relative one from where that worktree was under
     PATH. UNKNOWN_REPO among them for whatever it does not examine fully: a .git that is neither a
     file nor a directory (a symlink git would follow), a directory on another filesystem mounted in
     Q, or anything it cannot read or resolve."""
-    found: set[tuple[int, int]] = set()
+    found: dict[tuple[int, int], str | None] = {}
     try:
         dev = os.lstat(q).st_dev
     except OSError:
-        return {UNKNOWN_REPO}
+        return {UNKNOWN_REPO: None}
     stack = [q]
     while stack:
         d = stack.pop()
@@ -2796,22 +2821,24 @@ def worktree_repos(q: str, path: str) -> set[tuple[int, int]]:
             with os.scandir(d) as it:
                 entries = list(it)
         except OSError:
-            found.add(UNKNOWN_REPO)
+            found[UNKNOWN_REPO] = None
             continue
         for e in entries:  # by d_type: only a directory is stat'ed, for its filesystem
             try:
                 if e.name == ".git" and e.is_file(follow_symlinks=False):
                     was = os.path.normpath(os.path.join(path, os.path.relpath(d, q)))
-                    found.add(repo_of(worktree_common_dir(was, e.path)))
+                    common = worktree_common_dir(was, e.path)
+                    repo = repo_of(common)
+                    found[repo] = common if repo != UNKNOWN_REPO else None
                 elif e.is_dir(follow_symlinks=False):
                     if e.stat(follow_symlinks=False).st_dev == dev:
                         stack.append(e.path)
                     else:
-                        found.add(UNKNOWN_REPO)  # another filesystem, mounted in it: not walked
+                        found[UNKNOWN_REPO] = None  # another filesystem, mounted in it: not walked
                 elif e.name == ".git":
-                    found.add(UNKNOWN_REPO)  # a symlink, say, which git would follow
+                    found[UNKNOWN_REPO] = None  # a symlink, say, which git would follow
             except (OSError, ValueError):
-                found.add(UNKNOWN_REPO)
+                found[UNKNOWN_REPO] = None
     return found
 
 
