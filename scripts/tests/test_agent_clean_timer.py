@@ -183,6 +183,9 @@ class AgentCleanTimer(unittest.TestCase):
                          ["/usr/local/sbin/agent-clean session-tmp scratch-mktemp stale-tmp --apply"])
         self.assertIn("AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1", service)
         self.assertIn("StateDirectory=agent-clean", service)
+        # The lowest priority, and its own caches reclaimed first.
+        for line in ("Nice=19", "IOSchedulingClass=idle", "CPUSchedulingPolicy=idle", "MemoryHigh=8G"):
+            self.assertIn(f"\n{line}\n", service)
         self.assertEqual(re.findall(r"(?m)^OnCalendar=(.*)$", timer), ["00/6:00"])
         usage = subprocess.run(["python3", str(DOTFILES / "devbox" / "agent-clean"), "nosuch"], capture_output=True,
                                text=True, check=False).stderr

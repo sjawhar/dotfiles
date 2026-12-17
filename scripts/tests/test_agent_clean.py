@@ -20,8 +20,10 @@ server is a directory of a scratch /proc (AGENT_CLEAN_PROC). Envoy is a local HT
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import importlib.machinery
+import io
 import json
 import os
 import pwd
@@ -135,7 +137,10 @@ class AgentClean(unittest.TestCase):
                     "STUB_LOG": str(self.log), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
                     "AGENT_CLEAN_GO_ROOTS": "", "AGENT_CLEAN_BAZEL_ROOTS": "", "AGENT_CLEAN_BUCK_ROOTS": "",
                     "AGENT_CLEAN_WORKTREE_ROOTS": "", "AGENT_CLEAN_SESSION_ROOTS": "", "AGENT_CLEAN_SCRATCH_ROOTS": "",
-                    "AGENT_CLEAN_STALE_ROOTS": "", "AGENT_CLEAN_DISKS": ""}
+                    "AGENT_CLEAN_STALE_ROOTS": "", "AGENT_CLEAN_DISKS": "",
+                    # The run's lock in the test's tree, and no pressure file: no test waits on this box's memory.
+                    "AGENT_CLEAN_LOCK": str(self.root / "agent-clean.lock"),
+                    "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "no-pressure")}
 
     def clean(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         """The script with ARGS: as this user, or as root through `sudo -n` when it removes (--apply
@@ -579,6 +584,27 @@ class AgentClean(unittest.TestCase):
 
         self.assertTrue(holds(m.shares_files))
         self.assertFalse(holds(lambda pid, tid: True))
+
+    def test_a_second_run_walks_nothing_while_one_holds_the_lock(self) -> None:
+        # One run walks at a time: after hand-run walks of these trees drove the box to full memory
+        # pressure, a second run must not add a walk of its own.
+        out = self.buck_outs("old")["old"]
+        code = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT, 0o644); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(120)")
+        p = subprocess.Popen([sys.executable, "-c", code, self.env["AGENT_CLEAN_LOCK"]], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        self.assertEqual(p.stdout.readline().strip(), "held")
+        r = self.clean("buck2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"another agent-clean run holds {self.env['AGENT_CLEAN_LOCK']}, so this one walks nothing", r.stdout)
+        self.assertNotIn("buck2 (dry run", r.stdout)
+        p.kill()
+        _ = p.wait()
+        r = self.clean("buck2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {out}", r.stdout)
 
     def test_apply_needs_root(self) -> None:
         if IS_ROOT:
@@ -1289,7 +1315,9 @@ class InProcess(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         env = mock.patch.dict(os.environ, {"AGENT_CLEAN_USER": ME, "AGENT_CLEAN_TEMP_AGE": "0", "GIT_CONFIG_NOSYSTEM": "1",
-                                           "GIT_CONFIG_GLOBAL": "/dev/null", "AGENT_CLEAN_DISKS": ""})
+                                           "GIT_CONFIG_GLOBAL": "/dev/null", "AGENT_CLEAN_DISKS": "",
+                                           "AGENT_CLEAN_LOCK": str(self.root / "agent-clean.lock"),
+                                           "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")})
         env.start()
         self.addCleanup(env.stop)
         self.m = load_agent_clean()
@@ -1587,6 +1615,83 @@ class InProcess(unittest.TestCase):
             step = self.folders(folder)
         self.assertTrue(folder.exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def pressure(self, full: float) -> None:
+        _ = (self.root / "pressure").write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+                                                f"full avg10={full:.2f} avg60=0.00 avg300=0.00 total=0\n", encoding="utf-8")
+
+    def test_a_walk_waits_on_memory_pressure_then_goes_on(self) -> None:
+        # Hand-run walks of these trees drove the box to full memory pressure 70.7: a walk now waits
+        # while `full avg10` is over the line, and goes on once it is down.
+        folder = self.root / "folder"
+        folder.mkdir()
+        self.pressure(70.7)
+        slept: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            if seconds == self.m.PRESSURE_SLEEP:
+                self.pressure(1.0)  # the pressure falls while the walk waits
+
+        out = io.StringIO()
+        self.settle()
+        with mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m.time, "sleep", sleep), \
+                contextlib.redirect_stdout(out):
+            step = self.m.Step("session-tmp", True)
+            self.m.clean_folders(step, [str(folder)])
+        self.assertEqual(slept.count(self.m.PRESSURE_SLEEP), 1, slept)  # (other code sleeps a millisecond)
+        self.assertFalse(folder.exists(), out.getvalue())
+        self.assertEqual(step.removed, 1)
+        self.assertIn("memory pressure: full avg10 70.7 is over 10; waiting", out.getvalue())
+        self.assertIn("memory pressure is down again after 15 s; going on", out.getvalue())
+
+    def test_pressure_past_the_cap_stops_the_step_and_keeps_the_rest(self) -> None:
+        for case in ("folders", "stale-tmp"):
+            with self.subTest(case=case):
+                self.m = load_agent_clean()  # a fresh run: its pace and its waiting so far
+                live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False: self.guard)
+                live.start()
+                self.addCleanup(live.stop)
+                quiet = mock.patch.object(self.m, "disks")
+                quiet.start()
+                self.addCleanup(quiet.stop)
+                self.pressure(1.0)
+                base = self.root / case
+                first, second = base / "a", base / "b"
+                for d in (first, second):
+                    d.mkdir(parents=True)
+                    _ = (d / "f").write_text("x", encoding="utf-8")
+                real_remove, real_unlink = self.m.remove, os.unlink
+
+                def remove_then_press(*args: Any, **kwargs: Any) -> Any:
+                    done = real_remove(*args, **kwargs)
+                    self.pressure(70.7)  # the pressure rises after the first removal
+                    return done
+
+                def unlink_then_press(path: Any, *args: Any, **kwargs: Any) -> None:
+                    real_unlink(path, *args, **kwargs)
+                    self.pressure(70.7)
+
+                out = io.StringIO()
+                self.settle()
+                with mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 30), \
+                        mock.patch.object(self.m.time, "sleep", lambda seconds: None), contextlib.redirect_stdout(out):
+                    if case == "folders":
+                        with mock.patch.object(self.m, "remove", side_effect=remove_then_press):
+                            step = self.m.Step("session-tmp", True)
+                            self.m.clean_folders(step, [str(first), str(second)])
+                    else:
+                        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base)}), \
+                                mock.patch.object(self.m.os, "unlink", side_effect=unlink_then_press):
+                            step = self.m.Step("stale-tmp", True)
+                            self.m.step_stale_tmp(step)
+                said = out.getvalue()
+                self.assertEqual(step.removed, 1, said)
+                self.assertTrue(self.m.PACER.paused, said)
+                self.assertIn("paused out on memory pressure: full avg10 70.7 is over 10 after 30 s of waiting", said)
+                self.assertIn("paused out on memory pressure", said.splitlines()[-1])
+                left = [d for d in (first, second) if (d / "f").exists()]
+                self.assertEqual(len(left), 1, said)
 
     def test_the_read_after_the_rename_is_held_to_the_floors(self) -> None:
         # Sol's review of 7792a501: the read after the rename skipped the floors: one process and one

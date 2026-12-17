@@ -80,6 +80,15 @@ AGENT_CLEAN_MIN_FDS open files, 10000) or is stale (it took longer than AGENT_CL
 600). The pass is read again every AGENT_CLEAN_LIVE_EVERY folders (100), and whenever it is older
 than AGENT_CLEAN_GUARD_SECONDS. The box user is AGENT_CLEAN_USER, else SUDO_USER, else USER.
 
+One run walks at a time, and its steps run one after another: a run takes an flock on
+AGENT_CLEAN_LOCK (/run/lock/agent-clean.lock), and a second run, by hand or by the timer, says so
+and exits 0. A walk reads millions of dentries and inodes, and they stay in the slab, so every
+AGENT_CLEAN_PRESSURE_EVERY entries (500) a walk reads `full avg10` from AGENT_CLEAN_PRESSURE_FILE
+(/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), the walk sleeps
+AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
+in all for the run; past that the step stops, "paused out on memory pressure", and keeps everything
+it had not yet decided.
+
 With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes and
 keeps by reason, and the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme)
 before and after. With AGENT_CLEAN_NOTIFY=1 it tells the box-health lead over Envoy, as the
@@ -153,6 +162,17 @@ MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
 MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
 GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
 GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
+# One run walks at a time: each takes an flock on this file, and a second run exits 0.
+LOCK = os.environ.get("AGENT_CLEAN_LOCK", "/run/lock/agent-clean.lock")
+# A walk reads millions of dentries and inodes, which stay in the slab, so it waits while the box's
+# memory is under pressure: every PRESSURE_EVERY entries it reads `full avg10` from PRESSURE_FILE, and
+# while that is over PRESSURE_FULL it sleeps PRESSURE_SLEEP seconds and reads again, up to
+# PRESSURE_WAIT seconds in all for the run. Past that the step stops (Pacer).
+PRESSURE_FILE = os.environ.get("AGENT_CLEAN_PRESSURE_FILE", "/proc/pressure/memory")
+PRESSURE_FULL = setting("AGENT_CLEAN_PRESSURE_FULL", 10)
+PRESSURE_EVERY = max(1, setting("AGENT_CLEAN_PRESSURE_EVERY", 500))
+PRESSURE_SLEEP = max(1, setting("AGENT_CLEAN_PRESSURE_SLEEP", 15))
+PRESSURE_WAIT = setting("AGENT_CLEAN_PRESSURE_WAIT", 1200)
 
 # Why a path stays: (kind, reason). The kind is what the run's log counts.
 Keep = tuple[str, str]
@@ -247,6 +267,70 @@ echo AGENT-CLEAN-DONE
 
 def say(message: str) -> None:
     print(f"agent-clean: {message}", flush=True)
+
+
+def memory_pressure() -> float | None:
+    """The `full avg10` in PRESSURE_FILE, or None when it cannot be read (a kernel without PSI)."""
+    try:
+        with open(PRESSURE_FILE, encoding="ascii") as f:
+            for line in f:
+                if line.startswith("full "):
+                    for field in line.split()[1:]:
+                        name, _, value = field.partition("=")
+                        if name == "avg10":
+                            return float(value)
+    except (OSError, ValueError, KeyError):
+        return None
+    return None
+
+
+class Pacer:
+    """The run's pace: tick() once for each entry a walk reads. Every PRESSURE_EVERY ticks it reads the
+    memory pressure, and while `full avg10` is over PRESSURE_FULL it sleeps and reads again. Once the
+    run has waited PRESSURE_WAIT seconds in all, pressure over the line pauses the walk out: tick()
+    says False, and the step stops, keeping what it had not yet decided."""
+
+    def __init__(self) -> None:
+        self.ticks = 0
+        self.waited = 0
+        self.paused = False
+
+    def tick(self) -> bool:
+        if self.paused:
+            return False
+        self.ticks += 1
+        if self.ticks % PRESSURE_EVERY:
+            return True
+        began = self.waited
+        while (full := memory_pressure()) is not None and full > PRESSURE_FULL:
+            if self.waited >= PRESSURE_WAIT:
+                self.paused = True
+                say(f"paused out on memory pressure: full avg10 {full} is over {PRESSURE_FULL} after "
+                    f"{self.waited} s of waiting in this run; the step stops here")
+                return False
+            if self.waited == began:
+                say(f"memory pressure: full avg10 {full} is over {PRESSURE_FULL}; waiting")
+            time.sleep(PRESSURE_SLEEP)
+            self.waited += PRESSURE_SLEEP
+        if self.waited > began:
+            say(f"memory pressure is down again after {self.waited - began} s; going on")
+        return True
+
+
+PACER = Pacer()
+
+
+def run_lock() -> int | None:
+    """The run's flock on LOCK, held until it exits, so one run walks at a time; None, said, when
+    another run holds it. OSError when LOCK cannot be opened."""
+    fd = os.open(LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        say(f"another agent-clean run holds {LOCK}, so this one walks nothing and exits 0")
+        return None
+    return fd
 
 
 def roots(name: str, default: str) -> list[str]:
@@ -943,6 +1027,8 @@ def walk_folder(entry: str, cutoff: float | None, owners: set[int] | None, secon
         # After each call that may block: anything finished past the limit keeps the folder.
         if time.monotonic() > deadline:
             return late, repos, size
+        if not PACER.tick():
+            return ("unknown", "paused out on memory pressure"), repos, size
         if owners is not None and st.st_uid not in owners:
             return ("other-user", f"{path} is another user's (uid {st.st_uid})"), repos, size
         name = os.path.basename(path)
@@ -1086,6 +1172,7 @@ class Step:
         self.not_entered: Counter[str] = Counter()
         self.error = ""
         self.stopped = False
+        self.paused = False
 
     def keep(self, path: str, why: Keep) -> None:
         self.kept[why[0]] += 1
@@ -1339,6 +1426,9 @@ def clean_folders(step: Step, entries: list[str]) -> None:
             why = step.guarded(entry, live)
         if why:
             step.keep(entry, why)
+            if PACER.paused:
+                stopped = f"; paused out on memory pressure at entry {n + 1}"
+                break
             continue
         # The recheck after the rename keeps the same line, less a tenth of a second: the kernel stamps
         # a file from a clock up to a tick (10 ms at most) behind time.time(), so with a short age a
@@ -1347,6 +1437,9 @@ def clean_folders(step: Step, entries: list[str]) -> None:
         took = step.take(entry, size=size, recheck=recheck)
         if step.stopped:
             stopped = f"; stopped at entry {n + 1}"
+            break
+        if PACER.paused:
+            stopped = f"; paused out on memory pressure at entry {n + 1}"
             break
         if took and step.removed % 25 == 0:
             say(f"{step.name}: {step.removed} removed, {sum(step.kept.values())} kept, {n + 1} of {len(entries)} seen")
@@ -1439,6 +1532,9 @@ def step_stale_tmp(step: Step) -> None:
         # swapped for a symlink is not followed out of the root; each file is read and unlinked
         # relative to the directory it was listed in, never through a path.
         for here, dirs, files, dir_fd in os.fwalk(root, onerror=unreadable, follow_symlinks=False):
+            if not PACER.tick():
+                summary("; paused out on memory pressure")
+                return
             # A directory moved after the walk opened it (under a held working directory, say) is
             # no longer where its path says: the guard would judge the wrong place.
             if not still_at(dir_fd, here):
@@ -1478,6 +1574,9 @@ def step_stale_tmp(step: Step) -> None:
                     entered.append(name)
             dirs[:] = entered
             for name in files:
+                if not PACER.tick():
+                    summary("; paused out on memory pressure")
+                    return
                 path = os.path.join(here, name)
                 try:
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1697,7 +1796,7 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
         "apply": bool(steps and steps[0].apply),
         "ok": ok,
         "steps": [{"step": s.name, "ok": s.ok, "removed": s.removed, "bytes": s.bytes, "kept": dict(s.kept),
-                   "not_entered": dict(s.not_entered), "error": s.error or None} for s in steps],
+                   "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused} for s in steps],
         "disks": [{"mount": m, "total": total, "free_before": before.get(m, (None, None))[0], "free_after": free}
                   for m, (free, total) in after.items()],
         "told": told,
@@ -1724,19 +1823,27 @@ def main(argv: list[str]) -> int:
         # that is not dumpable, say) could hold a folder unseen.
         print("agent-clean: --apply removes, and needs every process read whole: run as root (sudo)", file=sys.stderr)
         return 2
+    try:
+        if run_lock() is None:
+            return 0
+    except OSError as e:
+        print(f"agent-clean: cannot take the run's lock {LOCK}: {e}", file=sys.stderr)
+        return 1
     started = time.time()
     before = free_space()
     steps: list[Step] = []
     signal.signal(signal.SIGTERM, terminated)
-    for name in names:
+    for name in names:  # one step at a time
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
         steps.append(step)
+        PACER.paused = False
         # A step that raises, or a SIGTERM (systemd's time limit), still gets its log line and its
         # notice, and the run exits 1, so a crash never reads as a quiet run.
         try:
             disks()
             STEPS[name](step)
+            step.paused = PACER.paused
             disks()
         except Exception as e:  # noqa: BLE001 - any error must be recorded, then the run fails
             step.ok = False

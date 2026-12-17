@@ -8,8 +8,16 @@ ConditionPathExists=/usr/local/sbin/agent-clean
 
 [Service]
 Type=oneshot
+# The lowest priority there is: every other process gets the CPU and the disk first.
 Nice=19
 IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+# The walks fill the page cache and the slab (dentries, inodes), which this unit's cgroup is charged
+# for. Above MemoryHigh the kernel reclaims this cgroup's memory first and slows its allocations,
+# so the run's own caches give way before any other process's memory. The script holds a scan of
+# every process's paths and runs git on one checkout at a time, which needs well under 8G; the
+# rest of the 8G lets a walk keep a tree's dentries while it decides on that tree.
+MemoryHigh=8G
 StateDirectory=agent-clean
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1

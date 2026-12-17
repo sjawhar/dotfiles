@@ -111,6 +111,15 @@ at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header 
 as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10 minutes, and catches
 up a run missed while the box was down. Each run may take 5 hours (`TimeoutStartSec`).
 
+**One walker at a time, and never at others' expense.** A run's steps go one after another, and a run
+takes an flock on `/run/lock/agent-clean.lock`: a second run, the timer's or one by hand, says so and
+exits 0. Every 500 entries a walk reads `full avg10` from `/proc/pressure/memory`; while it is over
+10, the walk sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
+stops, logs "paused out on memory pressure", and keeps everything it had not yet decided. The unit
+runs at `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so
+the page cache and slab its walks fill are reclaimed before any other process's memory. The lock,
+the thresholds and the cap are settings (`devbox/agent-clean`'s header).
+
 Root runs a root-owned copy: `installers/agent-clean-timer.sh` copies `devbox/agent-clean` to
 `/usr/local/sbin/agent-clean` and the units to `/etc/systemd/system`, with a drop-in naming the box
 user, through `sudo -n`, on a box with `/mnt/scratch/<user>` only. `devbox/install.sh` runs it, and
