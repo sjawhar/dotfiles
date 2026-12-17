@@ -22,14 +22,15 @@ check it ran had an answer and every removal worked, 1 otherwise, and 2 on a ste
 
 Whatever its age, it keeps:
 
-- **anything a running process holds**: a path that is, or is under, the working directory (of any
-  of its threads), executable, root, an open file (in any thread's fd table) or a mapped file of a
+- **anything a running process holds**: a path that is, or is under, the working directory or root
+  (of any of its threads), executable, an open file (in any thread's fd table) or a mapped file of a
   process, or a path in its arguments or environment (a `TMPDIR`, an `AGENT_SESSION_SCRATCH`). An
   argument or environment value is held whole, and in its pieces split at `=`, `:` and `,`, so a name
   with a space or a comma counts. A process whose main thread has exited is read through its other
-  threads;
+  threads, and a live thread that cannot be read makes the scan incomplete;
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
-  ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`;
+  ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. Each
+  network namespace's table is read through a live process in it, the next one if that one exits;
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount gives it (with the
   host's root bound at `/workspace`, the box's `/workspace/used` is the host's `/used`). A box that has a parent of the path bound (every box has all of `~/src`)

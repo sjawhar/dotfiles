@@ -71,6 +71,14 @@ def sudo_works() -> bool:
 SUDO = sudo_works()
 
 
+def load_agent_clean() -> Any:
+    """The script as a module, as this user."""
+    loader = importlib.machinery.SourceFileLoader("agent_clean", str(SCRIPT))
+    module: Any = types.ModuleType(loader.name)
+    loader.exec_module(module)
+    return module
+
+
 def userns_works() -> bool:
     """Can this user be root in a user namespace of its own (`unshare -r`)?"""
     return shutil.which("unshare") is not None and subprocess.run(
@@ -517,29 +525,50 @@ class AgentClean(unittest.TestCase):
         self.assertEqual(self.calls().count("ps -q --no-trunc"), 2, self.calls())
 
     def test_a_thread_with_an_fd_table_of_its_own_keeps_what_it_has_open(self) -> None:
-        # Sol's review of 2461c423: a worker thread that unshared its fd table held a file unseen.
+        # Sol's review of 2461c423: a worker thread that unshared its fd table held a file unseen. Sol's
+        # re-review of 4b7b3815: the path was in the process's arguments, which held it alone, so the
+        # test did not need the worker's fds. It now comes on stdin.
         tmp = self.temp_root()
         d = tmp / "held-by-a-thread"
         d.mkdir()
         _ = (d / "f").write_text("x", encoding="utf-8")
         age = self.aged()
         code = ("import ctypes, sys, threading, time\n"
+                "path = sys.stdin.readline().strip()\n"
                 "def work():\n"
                 "    if ctypes.CDLL(None, use_errno=True).unshare(0x400) != 0:  # CLONE_FILES\n"
                 "        print('no unshare', flush=True); return\n"
-                "    f = open(sys.argv[1]); print('ok', flush=True); time.sleep(120)\n"
+                "    f = open(path); print('ok', flush=True); time.sleep(120)\n"
                 "threading.Thread(target=work).start(); time.sleep(120)\n")
-        p = subprocess.Popen([sys.executable, "-c", code, str(d / "f")], cwd="/", stdout=subprocess.PIPE, text=True)
+        p = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
-        assert p.stdout is not None
+        assert p.stdin is not None and p.stdout is not None
+        _ = p.stdin.write(f"{d / 'f'}\n")
+        p.stdin.flush()
         said = p.stdout.readline().strip()
         if said == "no unshare":
             self.skipTest("this machine refuses unshare(CLONE_FILES)")
         self.assertEqual(said, "ok")
+        self.assertNotIn(str(d), Path(f"/proc/{p.pid}/cmdline").read_text(encoding="utf-8", errors="replace"))
+        self.assertNotIn(str(d), Path(f"/proc/{p.pid}/environ").read_text(encoding="utf-8", errors="replace"))
         r = self.clean("temp", **age)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep {d}: a process holds {d}/f", r.stdout)
+        # The control: with each thread taken to share its process's fd table, so no worker's table is
+        # read, nothing holds the file.
+        m = load_agent_clean()
+
+        def held(shares: Any) -> bool:
+            scan = m.Scan()
+            with mock.patch.object(m, "shares_files", shares):
+                m.scan_host(scan)
+            scan.finish()
+            return scan.user_of(str(d / "f")) is not None
+
+        self.assertTrue(held(m.shares_files))
+        self.assertFalse(held(lambda pid, tid: True))
 
     def test_a_path_in_arguments_or_environment_is_held_whole(self) -> None:
         # Sol's review of 2461c423: an argument naming `with space`, and an environment value naming
@@ -576,25 +605,74 @@ class AgentClean(unittest.TestCase):
         self.assertIn(f"keep {tmp}/used: a process holds {tmp}/used", r.stdout)
         self.assertIn(f"would remove {tmp}/free", r.stdout)
 
-    def test_the_box_scan_is_incomplete_when_a_state_cannot_be_read(self) -> None:
-        # Sol's review of 2461c423: a box process whose stat could not be read was taken for gone.
+    def test_the_box_scan_is_incomplete_when_a_state_or_a_thread_cannot_be_read(self) -> None:
+        # Sol's review of 2461c423: a box process whose stat could not be read was taken for gone. Sol's
+        # re-review of 4b7b3815: a live thread whose working directory could not be read, or whose
+        # state read as unreadable, was passed over, and no thread's root was read at all.
         tmp = self.temp_root()
         (tmp / "old").mkdir()
-        tools = self.root / "box-bin"
-        tools.mkdir()
-        for tool in ("sh", "ls", "readlink", "tr"):
-            found = shutil.which(tool)
-            assert found is not None
-            (tools / tool).symlink_to(found)
-        real_cat = shutil.which("cat")
-        _ = (tools / "cat").write_text(f'#!/bin/sh\ncase "$1" in */stat) exit 1 ;; esac\nexec {real_cat} "$@"\n',
-                                       encoding="utf-8")
-        (tools / "cat").chmod(0o755)
-        # As root, so every other read of the real /proc this scan runs against works.
-        r = self.as_root("temp", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1", STUB_DOCKER_EXEC_PATH=str(tools),
-                         **self.aged())
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertRegex(r.stdout, r"the scan inside c1 is not complete: AGENT-CLEAN-ERR the state of process \d+ could not be read")
+        age = self.aged()
+        cases = (("a process's state", "cat", "*/stat", r"the state of process \d+ could not be read"),
+                 ("a thread's state", "cat", "*/task/*/stat", r"(the state of a thread of )?process \d+ could not be read"),
+                 ("a thread's working directory", "readlink", "*/task/*/cwd", r"process \d+ could not be read"),
+                 ("a thread's root", "readlink", "*/task/*/root", r"process \d+ could not be read"))
+        for case, failing, pattern, said in cases:
+            with self.subTest(case=case):
+                tools = self.root / f"box-bin-{failing}-{len(pattern)}"
+                tools.mkdir()
+                for tool in ("sh", "cat", "ls", "readlink", "tr"):
+                    found = shutil.which(tool)
+                    assert found is not None
+                    if tool != failing:
+                        (tools / tool).symlink_to(found)
+                    else:
+                        _ = (tools / tool).write_text(f'#!/bin/sh\ncase "$1" in {pattern}) exit 1 ;; esac\nexec {found} "$@"\n',
+                                                      encoding="utf-8")
+                        (tools / tool).chmod(0o755)
+                # As root, so every other read of the real /proc this scan runs against works.
+                r = self.as_root("temp", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1", STUB_DOCKER_EXEC_PATH=str(tools),
+                                 **age)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertRegex(r.stdout, f"the scan inside c1 is not complete: AGENT-CLEAN-ERR {said}")
+                self.assertTrue((tmp / "old").exists(), r.stdout)
+
+    def test_a_thread_with_a_root_of_its_own_keeps_it(self) -> None:
+        # Sol's re-review of 4b7b3815: a thread that unshared its filesystem attributes and chrooted
+        # held its root unseen, on the host and in a box.
+        tmp = self.temp_root()
+        d = tmp / "chroot-of-a-thread"
+        d.mkdir()
+        age = self.aged()
+        if not SUDO:
+            self.skipTest("needs `sudo -n`: chroot needs root")
+        # The path comes on stdin, so no argument or environment names it; the process ends when its
+        # stdin closes.
+        code = ("import ctypes, os, sys, threading\n"
+                "path = sys.stdin.readline().strip()\n"
+                "def work():\n"
+                "    if ctypes.CDLL(None, use_errno=True).unshare(0x200) != 0:  # CLONE_FS\n"
+                "        print('no unshare', flush=True); return\n"
+                "    os.chroot(path); print('ok', flush=True); threading.Event().wait()\n"
+                "threading.Thread(target=work, daemon=True).start()\n"
+                "sys.stdin.read(); os._exit(0)\n")
+        p = subprocess.Popen(["sudo", "-n", sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+        assert p.stdin is not None and p.stdout is not None
+        self.addCleanup(p.wait)
+        self.addCleanup(p.stdin.close)
+        _ = p.stdin.write(f"{d}\n")
+        p.stdin.flush()
+        said = p.stdout.readline().strip()
+        if said == "no unshare":
+            self.skipTest("this machine refuses unshare(CLONE_FS)")
+        self.assertEqual(said, "ok")
+        r = self.as_root("temp", **age)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {d}: a process holds {d}", r.stdout)
+        # The scan a box runs, run here as root against this machine's /proc, names the thread's root.
+        box = subprocess.run(["sudo", "-n", "sh", "-c", load_agent_clean().BOX_SCRIPT], capture_output=True, text=True,
+                             timeout=300, check=False)
+        self.assertIn(f"C {d}\n", box.stdout)
 
     def test_apply_needs_root(self) -> None:
         if IS_ROOT:
@@ -841,12 +919,69 @@ class AgentClean(unittest.TestCase):
 
 
 @final
+class HostScan(unittest.TestCase):
+    """The host scan's socket tables, called in this process with two `sleep`s put in a network
+    namespace of their own by a replaced net_namespace."""
+
+    def run_scan(self, add: Any) -> tuple[Any, str]:
+        m = load_agent_clean()
+        if not m.REAL_PROC:
+            self.skipTest("needs the real /proc")
+        kids = [subprocess.Popen(["sleep", "120"]) for _ in range(2)]
+        for k in kids:
+            self.addCleanup(k.wait)
+            self.addCleanup(k.kill)
+        fake = "net:[4026599999]"
+        dirs = {os.path.join(m.PROC, str(k.pid)): k for k in kids}
+        real_ns, real_add = m.net_namespace, m.add_unix_sockets
+
+        def ns(src: str) -> str:
+            return fake if src in dirs else real_ns(src)
+
+        def add_unix(scan: Any, table: str) -> None:
+            src = os.path.dirname(os.path.dirname(table))
+            if src in dirs:
+                add(scan, table, dirs[src])
+            else:
+                real_add(scan, table)
+
+        scan = m.Scan()
+        with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "add_unix_sockets", add_unix):
+            m.scan_host(scan)
+        scan.finish()
+        return scan, fake
+
+    def test_a_namespace_is_read_through_another_process_when_its_first_has_exited(self) -> None:
+        # Sol's re-review of 4b7b3815: a namespace was dropped when the process chosen to read it exited,
+        # though another live process was in it.
+        read: list[str] = []
+
+        def add(scan: Any, table: str, kid: subprocess.Popen[bytes]) -> None:
+            read.append(table)
+            if len(read) == 1:  # the first process read in the namespace exits as its table is read
+                kid.kill()
+                _ = kid.wait()
+                raise FileNotFoundError(2, "No such file or directory", table)
+            scan.add("/run/elsewhere/agent.1")
+
+        scan, fake = self.run_scan(add)
+        self.assertEqual(len(read), 2, read)
+        self.assertIsNotNone(scan.user_of("/run/elsewhere/agent.1"), scan.problems)
+        self.assertEqual([p for p in scan.problems if fake in p], [])
+
+    def test_a_namespace_table_a_live_process_cannot_give_fails_the_scan(self) -> None:
+        def add(scan: Any, table: str, kid: subprocess.Popen[bytes]) -> None:
+            raise PermissionError(13, "Permission denied", table)
+
+        scan, fake = self.run_scan(add)
+        self.assertEqual(len([p for p in scan.problems if fake in p]), 1, scan.problems)
+
+
+@final
 class WalkDeadline(unittest.TestCase):
     def test_a_walk_that_ends_past_its_limit_keeps_the_entry(self) -> None:
         # Sol's review of 2461c423: a last lstat that ended at 121 s gave no reason to keep the entry.
-        loader = importlib.machinery.SourceFileLoader("agent_clean", str(SCRIPT))
-        m: Any = types.ModuleType(loader.name)
-        loader.exec_module(m)
+        m = load_agent_clean()
         with tempfile.TemporaryDirectory() as tmp:
             entry = Path(tmp) / "entry"
             entry.mkdir()
