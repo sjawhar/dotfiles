@@ -1065,6 +1065,15 @@ class AgentClean(unittest.TestCase):
                 self.assertIn("docker: remove no image", r.stdout)
                 self.assertEqual([c for c in self.calls() if c.startswith("image rm")], [])
 
+    def test_a_relative_root_is_refused(self) -> None:
+        # Sol's review of f3b13f75: a relative root reached rm as given, against the working directory.
+        _ = self.buck_outs("old")
+        r = subprocess.run([sys.executable, str(SCRIPT), "buck2"], env={**self.env, "AGENT_CLEAN_BUCK_ROOTS": "src"},
+                           cwd=self.root, capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("AGENT_CLEAN_BUCK_ROOTS: src is not an absolute path", r.stdout + r.stderr)
+        self.assertNotIn("would remove", r.stdout)
+
     def test_an_unknown_step_is_refused(self) -> None:
         r = self.clean("--apply", "everything")
         self.assertEqual(r.returncode, 2)
@@ -1294,7 +1303,7 @@ class InProcess(unittest.TestCase):
 
     def folders(self, *entries: Path) -> Any:
         step = self.m.Step("session-tmp", True)
-        self.m.clean_folders(step, [str(e) for e in entries])
+        self.m.clean_folders(step, [(str(e.parent), str(e)) for e in entries])
         return step
 
     def test_stale_tmp_never_follows_a_directory_swapped_for_a_symlink(self) -> None:
@@ -1361,6 +1370,127 @@ class InProcess(unittest.TestCase):
         self.assertFalse(dead.exists())
         self.assertEqual(step.removed, 1)
         self.assertIn(f"removed {dead}\n", out.getvalue())
+
+    def test_a_pause_past_the_recheck_limit_reads_again_before_the_rm(self) -> None:
+        # Sol's review of f3b13f75: the processes were read before the wait on memory pressure, so a
+        # pause longer than the limit ended in an rm against an old read, and a working directory
+        # taken up during the pause was lost.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        self.pressure(70.7)
+        real_sleep = time.sleep
+        started: list[subprocess.Popen[bytes]] = []
+
+        def pause(seconds: float) -> None:
+            if seconds != self.m.PRESSURE_SLEEP or started:
+                return
+            real_sleep(1.2)  # the pause outlasts the limit of 1 s
+            started.append(subprocess.Popen(["sleep", "60"], cwd=candidate / "sub"))
+            for _ in range(100):
+                if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate / "sub"):
+                    break
+                real_sleep(0.05)
+            self.pressure(1.0)
+
+        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 1), mock.patch.object(self.m.time, "sleep", pause):
+            step = self.folders(candidate)
+        for p in started:
+            p.kill()
+            _ = p.wait()
+        self.assertTrue(started)
+        self.assertTrue(candidate.exists())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def worktrees(self, *names: str) -> tuple[Path, Path]:
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees = main / ".worktrees"
+        for name in names:
+            _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
+        return main, trees
+
+    def host_scan(self) -> Any:
+        fresh = self.m.Scan()
+        self.m.scan_host(fresh)
+        fresh.finish()
+        return fresh
+
+    def test_a_worktree_that_goes_live_during_a_slow_removal_is_kept(self) -> None:
+        # Sol's review of f3b13f75: the worktree step never read the processes again, so a worktree
+        # that became active while the first one was being removed was removed too.
+        _, trees = self.worktrees("a", "b")
+        scans = [self.guard]
+        real_remove = self.m.remove
+        started: list[subprocess.Popen[bytes]] = []
+
+        def remove_and_start(path: str, *args: Any, **kwargs: Any) -> Any:
+            done = real_remove(path, *args, **kwargs)
+            if not started:  # while a was being removed, someone started work in b
+                started.append(subprocess.Popen(["sleep", "60"], cwd=trees / "b"))
+                for _ in range(100):
+                    if os.readlink(f"/proc/{started[0].pid}/cwd") == str(trees / "b"):
+                        break
+                    time.sleep(0.05)
+            return done
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "scan_processes", side_effect=lambda: scans.pop() if scans else self.host_scan()), \
+                mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        for p in started:
+            p.kill()
+            _ = p.wait()
+        self.assertFalse((trees / "a").exists())
+        self.assertTrue((trees / "b").exists())
+        self.assertEqual((step.removed, step.kept["held"]), (1, 1))
+
+    def test_a_failed_prune_fails_the_worktree_step(self) -> None:
+        # Sol's review of f3b13f75: a failed `git worktree prune` left the worktree registered at its
+        # removed path, and the step still read as fine.
+        _, trees = self.worktrees("a")
+        real_as_owner = self.m.as_owner
+
+        def failing_prune(repo: str, args: list[str], timeout: int = 300) -> Any:
+            if "prune" in args:
+                return subprocess.CompletedProcess(args, 1, "", "fatal: cannot prune\n")
+            return real_as_owner(repo, args, timeout)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "scan_processes", return_value=self.guard), \
+                mock.patch.object(self.m, "as_owner", side_effect=failing_prune), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn("FAILED: `git worktree prune`", out.getvalue())
+        self.assertIn("fatal: cannot prune", out.getvalue())
+
+    def test_a_root_swapped_for_a_symlink_is_refused(self) -> None:
+        # Sol's review of f3b13f75: a root swapped for a symlink after it was read led rm out of it.
+        root, elsewhere = self.root / "session", self.root / "elsewhere"
+        (root / "x").mkdir(parents=True)
+        (elsewhere / "x").mkdir(parents=True)
+        precious = elsewhere / "x" / "precious"
+        _ = precious.write_text("work outside the roots", encoding="utf-8")
+        real_age = self.m.dir_age
+
+        def swap_then_age(path: str, cutoff: float) -> Any:
+            if not root.is_symlink():
+                root.rename(self.root / "session.real")
+                root.symlink_to(elsewhere, target_is_directory=True)
+            return real_age(path, cutoff)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), \
+                mock.patch.object(self.m, "dir_age", side_effect=swap_then_age), contextlib.redirect_stdout(out):
+            step = self.m.Step("session-tmp", True)
+            self.m.step_session_tmp(step)
+        self.assertTrue(precious.exists(), out.getvalue())
+        self.assertFalse(step.ok)
+        self.assertEqual(step.removed, 0)
+        self.assertIn(f"refused: {root} is a symlink now", out.getvalue())
 
     def test_session_tmp_takes_only_directories(self) -> None:
         session = self.root / "session-tmp"
@@ -1467,7 +1597,7 @@ class InProcess(unittest.TestCase):
         with mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m.time, "sleep", sleep), \
                 contextlib.redirect_stdout(out):
             step = self.m.Step("session-tmp", True)
-            self.m.clean_folders(step, [str(folder)])
+            self.m.clean_folders(step, [(str(folder.parent), str(folder))])
         self.assertEqual(slept.count(self.m.PRESSURE_SLEEP), 1, slept)  # (other code sleeps a millisecond)
         self.assertFalse(folder.exists(), out.getvalue())
         self.assertEqual(step.removed, 1)
@@ -1507,7 +1637,7 @@ class InProcess(unittest.TestCase):
                     if case == "folders":
                         with mock.patch.object(self.m, "remove", side_effect=remove_then_press):
                             step = self.m.Step("session-tmp", True)
-                            self.m.clean_folders(step, [str(first), str(second)])
+                            self.m.clean_folders(step, [(str(base), str(first)), (str(base), str(second))])
                     else:
                         with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base)}), \
                                 mock.patch.object(self.m.os, "unlink", side_effect=unlink_then_press):
@@ -1570,7 +1700,7 @@ class InProcess(unittest.TestCase):
                         mock.patch.object(self.m.time, "sleep", slept.append), mock.patch.object(self.m, "disks"), \
                         contextlib.redirect_stdout(out):
                     step = self.m.Step("session-tmp", True)
-                    self.m.clean_folders(step, [str(folder)])
+                    self.m.clean_folders(step, [(str(folder.parent), str(folder))])
                 said = out.getvalue()
                 self.assertTrue(folder.exists(), said)
                 self.assertEqual(step.removed, 0, said)

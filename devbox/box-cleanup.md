@@ -73,9 +73,15 @@ root, open or mapped file, or path named in arguments or environment at or under
 in a box), no filesystem is mounted in it, and the directory itself has not changed for 2 days (its
 own mtime and ctime: an entry made, renamed or removed directly in it changes them; the disk is
 mounted `noatime`). What it holds does not count. A dead directory goes whole, root's and other
-users' files included, with `rm -rf --one-file-system`, one directory at a time. Right before each
-`rm` it is checked again, against a read of `/proc`, the boxes' too, at most 60 s old; a read that
-fails its floors or freshness stops the step. `--one-file-system` stops `rm` at another filesystem;
+users' files included, with `rm -rf --one-file-system`, one directory at a time.
+
+Every step removes a directory the same way, in this order with nothing slow between: it waits out
+memory pressure; it checks again that nothing holds the directory and nothing is mounted in it,
+against a read of `/proc`, the boxes' too, at most 60 s old (read again when older), and its own
+last check (no Go build, no Bazel server); it checks that the directory is still under its root,
+with no symlink at the root or between, and resolves under the root; then it runs `rm`. A read that
+fails its floors or freshness stops the step; a root setting that is not an absolute path, or a
+directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
 a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
@@ -115,8 +121,8 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). The folder steps read again right before an `rm` whenever their read
-is over 60 s old. The floors and the limits are settings (`devbox/agent-clean`'s header).
+longer than 10 minutes (stale). Every step reads again right before an `rm`, after any wait on
+memory pressure, whenever its read is over 60 s old. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
