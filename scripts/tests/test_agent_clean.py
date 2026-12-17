@@ -3032,6 +3032,43 @@ class InProcess(unittest.TestCase):
         self.assertTrue(all((a / "work").is_dir() for a in actives))
         self.assertEqual((step.removed, step.kept["held"]), (0, 2))
 
+    def test_no_walk_stands_for_another_processs(self) -> None:
+        # Sol's check of 1f9fd878: two live processes with the same working directory name reference;
+        # the first walked reference -> a/active, the link was retargeted to b/active before the
+        # second was read, and the shared walk stood for the second's: b/active went while both
+        # holders lived. No walk is shared now.
+        here = self.root / "here"
+        here.mkdir()
+        actives = [self.root / "a" / "active", self.root / "b" / "active"]
+        for active in actives:
+            (active / "work").mkdir(parents=True)
+        reference = here / "reference"
+        reference.symlink_to(actives[0])
+        for _ in range(2):
+            self.live_process(["import time; print('in', flush=True); time.sleep(60)", "reference"], here)
+        retargeted: list[bool] = []
+        real_walk = self.m.walk_from
+
+        def walk(*args: Any, **kwargs: Any) -> Any:
+            done = real_walk(*args, **kwargs)
+            if args[2] == "reference" and not retargeted:  # after the first walk of it, before the second
+                reference.unlink()
+                reference.symlink_to(actives[1])
+                retargeted.append(True)
+            return done
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            reference.unlink()
+            reference.symlink_to(actives[0])
+            retargeted.clear()
+            return self.host_scan()
+
+        with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(*actives)
+        self.assertTrue(all((a / "work").is_dir() for a in actives))
+        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+
     def test_procfs_self_is_placed_by_its_nspid_as_well_as_its_start_time(self) -> None:
         # Sol's check of ecb87a5d: the target is NSpid 1001 42; an inner procfs shows it as 42, and an
         # unrelated 1001 with the same start time; the start time alone picked 1001. The candidate's

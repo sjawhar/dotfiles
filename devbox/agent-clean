@@ -137,13 +137,13 @@ once (realpath, checked), or by its inode when that resolution fails or the path
 the host names another object; one it cannot read for any reason but naming nothing makes the read
 of /proc incomplete. Every path in a process's arguments (every piece, relative or absolute, one
 that looks like a flag too) is also walked as each of its live threads' kernel walks it: on that
-thread's working directory and root handles, opened once and shared by what they are, from the
-working directory (a deleted one too, whose `..` still leads to its parent) or the root, never above
+thread's working directory and root handles, opened once, from the working directory (a deleted one
+too, whose `..` still leads to its parent) or the root, never above
 the root (a chrooted process of this namespace too), symlinks followed, an absolute one from that
 root. On a procfs, `self` and `thread-self` are that process's and thread's numbers there (by their
 NSpid and start time), and a process's own links (cwd, root, exe, fd/N, so /dev/fd/63 too) are
-followed as the kernel follows them; such a walk is that thread's own and never shared, and a procfs
-`self` whose process cannot be placed there makes the read incomplete. What a walk
+followed as the kernel follows them; a procfs `self` whose process cannot be placed there makes the
+read incomplete. No walk is shared between threads: each walks every path it names. What a walk
 reaches is held by the name the kernel gives it, or by its inode. A chrooted process
 of this namespace is read as a view of its own, like a container's.
 
@@ -655,7 +655,6 @@ class Scan:
         self.fds = 0
         self.taken = time.monotonic()
         self.seen: set[tuple[str, str]] = set()
-        self.seen_relative: set[tuple[int, int, int, int, str]] = set()
 
     def add(self, path: str, kind: str = "named") -> None:
         """PATH, as a process holds it: KIND "tree" (its working directory or root), "exe", "file"
@@ -672,11 +671,12 @@ class Scan:
         a relative one from the directory its working directory link CWD_LINK leads to, an absolute
         one from its root, never above the root ROOT_LINK leads to (walk_from), whatever mount
         namespace or root it has, and whether that directory is deleted or not. Both are opened once,
-        first, and the walks share by what those handles are, so a thread that moves meanwhile walks
-        from where its handle is. What each reaches is held by the name the kernel gives its handle (a
-        path not there yet, by the part that is and the rest as named), or, with no name for it (a
-        deleted one), by its inode. A thread that is gone holds nothing; any other error makes the
-        scan incomplete (without root, one it may not see is skipped)."""
+        first, so a thread that moves meanwhile walks from where its handle is. No walk stands for
+        another thread's: equal handles do not freeze the symlinks below them. What each reaches is
+        held by the name the kernel gives its handle (a path not there yet, by the part that is and
+        the rest as named), or, with no name for it (a deleted one), by its inode. A thread that is
+        gone holds nothing; any other error makes the scan incomplete (without root, one it may not
+        see is skipped)."""
         handles: list[int] = []
         try:
             for link in (cwd_link, root_link):
@@ -689,42 +689,32 @@ class Scan:
             return
         cwd, root = handles
         try:
-            st_c, st_r = os.fstat(cwd), os.fstat(root)
             for text in texts:
-                dev, ino = (0, 0) if text.startswith("/") else (st_c.st_dev, st_c.st_ino)  # an absolute one is the root's
-                key = (dev, ino, st_r.st_dev, st_r.st_ino, text)
-                if key in self.seen_relative:
-                    continue
-                if self.hold_walked(cwd, root, text, thread):
-                    self.seen_relative.add(key)  # shared only when it depends on nothing but these handles
+                self.hold_walked(cwd, root, text, thread)
         finally:
             os.close(cwd)
             os.close(root)
 
-    def hold_walked(self, cwd: int, root: int, text: str, thread: str) -> bool:
-        """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held. True when the
-        walk may be shared: it went through no procfs `self`, `thread-self` or process link, whose
-        meaning is THREAD's own."""
-        own: list[bool] = []
+    def hold_walked(self, cwd: int, root: int, text: str, thread: str) -> None:
+        """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held."""
         try:
-            fd, rest = walk_from(cwd, root, text, thread, own)
+            fd, rest = walk_from(cwd, root, text, thread)
         except OSError as e:  # a gone thread, too many links: nothing; anything else is not known
             if not (names_nothing(e, text) or (not ROOT and isinstance(e, PermissionError))):
                 self.problems.append(f"{text}, which {thread} names, cannot be resolved as it would: {e}")
-            return not own
+            return
         try:
             st = os.fstat(fd)
             where = os.readlink(f"/proc/self/fd/{fd}")
         except OSError as e:
             self.problems.append(f"{text}, which {thread} names, cannot be placed: {e}")
-            return False
+            return
         finally:
             os.close(fd)
         if not where.startswith("/") or where.endswith(" (deleted)"):
             self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names")
         else:
             self.hold(os.path.normpath(os.path.join(where, *rest)) if rest else where, "named")
-        return not own
 
     def hold(self, p: str, kind: str) -> None:
         """P, one name of a path a process holds, as KIND (add)."""
@@ -878,7 +868,7 @@ def proc_numbers(proc: int, thread: str) -> tuple[str, str] | None:
     return None
 
 
-def walk_from(cwd: int, root: int, text: str, thread: str, own: list[bool] | None = None) -> tuple[int, list[str]]:
+def walk_from(cwd: int, root: int, text: str, thread: str) -> tuple[int, list[str]]:
     """What TEXT reaches, walked as the kernel of THREAD walks it, part by part on handles: a relative
     TEXT from the working directory handle CWD, an absolute one from the root handle ROOT; `..` from a
     handle (so a deleted directory still has its parent), never above ROOT; a symlink followed, an
@@ -887,9 +877,7 @@ def walk_from(cwd: int, root: int, text: str, thread: str, own: list[bool] | Non
     kernel follows it, to what that process has. An O_PATH fd on the deepest object it reaches, and
     the parts of TEXT left when one is missing or not a directory (it names nothing there now: it can
     appear only under that object). OSError otherwise (ELOOP past 40 links; EXDEV for a procfs `self`
-    whose process cannot be placed there, which only the reader could answer). OWN, when given, gets
-    True when the walk took a procfs `self`, `thread-self` or process link: what it reached is THREAD's
-    own, and no other thread's walk of the same text from the same handles may stand for it."""
+    whose process cannot be placed there, which only the reader could answer)."""
     flags = os.O_PATH | os.O_CLOEXEC
     fd = os.dup(root if text.startswith("/") else cwd)
     try:
@@ -909,8 +897,6 @@ def walk_from(cwd: int, root: int, text: str, thread: str, own: list[bool] | Non
                     fd = up
                 continue
             if part in ("self", "thread-self") and os.fstat(fd).st_ino == PROC_ROOT_INO and on_procfs(fd):
-                if own is not None:
-                    own.append(True)
                 numbers = proc_numbers(fd, thread)
                 if numbers is None:
                     raise OSError(errno.EXDEV, f"cannot place {thread} in the procfs its /proc/{part} is on", text)
@@ -931,8 +917,6 @@ def walk_from(cwd: int, root: int, text: str, thread: str, own: list[bool] | Non
                 target = os.readlink(part, dir_fd=fd)
                 if target.startswith("/") and on_procfs(fd):
                     # A process's own link (cwd, root, exe, fd/N): followed as the kernel follows it.
-                    if own is not None:
-                        own.append(True)
                     try:
                         nxt = os.open(part, flags, dir_fd=fd)
                     except OSError as e:
