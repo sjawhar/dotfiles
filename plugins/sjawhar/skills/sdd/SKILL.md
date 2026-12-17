@@ -52,7 +52,7 @@ Once a slice's tasks are merged into its branch, dispatch `deep` acceptance for 
 
 ## 7. Review, then merge
 
-Run each on the branch tip the one before it left: the final `reviewer`; `ce-simplify-code` once for a runtime change, scoped to the PR's diff (a change it applies is the new head for CI, review and proof); then `thermonuclear-deep-review` and `thermonuclear-code-quality` once at that commit, which you dispatch, and whose findings the final reviewer weighs. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
+Run `ce-simplify-code` once for a runtime change, scoped to the PR's diff, before the reviews (a change it applies is the new head for CI, review and proof); then run the final `reviewer`, `thermonuclear-deep-review` and `thermonuclear-code-quality` at that one head, in parallel, and send the final reviewer the other two's findings to weigh before it posts its verdict or approves. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
 
 Judge the result against the issue's goal and every requirement, not only the plan's scenarios, and say so in each review brief. What passes, and what the `reviewer`'s verdict must hold: `references/review-and-merge.md`, "Judging the result".
 
