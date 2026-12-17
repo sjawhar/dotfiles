@@ -52,7 +52,9 @@ Once a slice's tasks are merged into its branch, dispatch `deep` acceptance for 
 
 ## 7. Review, then merge
 
-Run `ce-simplify-code` once for a runtime change, scoped to the PR's diff, before the reviews (a change it applies is the new head for CI, review and proof); then run the final `reviewer`, `thermonuclear-deep-review` and `thermonuclear-code-quality` at that one head, in parallel, and send the final reviewer the other two's findings to weigh before it posts its verdict or approves. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
+Run `ce-simplify-code` once for a runtime change, scoped to the PR's diff, before the reviews (a change it applies is the new head for CI, review and proof); then run the final `reviewer`, `thermonuclear-deep-review` and `thermonuclear-code-quality` at that one head, in parallel. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
+
+The reviewers and the implementer talk to each other; you relay nothing between them. Each review brief names the implementer's agent and the other two reviewers' agents (`write agent://<name>`), and the implementer's brief names the reviewers. The other two send their findings to the final reviewer, which weighs them before it posts its verdict or approves. Each reviewer sends what must change straight to the implementer, as an exact change where it can. The implementer sends each new head straight to the reviewers whose findings it answers, and they judge it themselves. Only the final verdict at the final head, and the gate ledger, come back to you.
 
 Judge the result against the issue's goal and every requirement, not only the plan's scenarios, and say so in each review brief. What passes, and what the `reviewer`'s verdict must hold: `references/review-and-merge.md`, "Judging the result".
 
