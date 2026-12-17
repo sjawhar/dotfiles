@@ -52,11 +52,6 @@ fail() { [[ " ${STUB_DOCKER_FAIL:-} " == *" $1 "* ]] && { echo "stub docker: $1 
 case "$1 $2" in
     "ps -q") fail ps; printf '%s\n' ${STUB_DOCKER_PS:-} ;;
     "ps -aq") fail ps-a; printf '%s\n' ${STUB_DOCKER_PSA:-} ;;
-    "inspect --format") fail mounts; echo "${STUB_DOCKER_MOUNTS:-[]}" ;;
-    "exec -u")
-        fail exec
-        if [[ -n "${STUB_DOCKER_EXEC_REAL:-}" ]]; then exec env PATH="$STUB_DOCKER_EXEC_PATH" sh -c "$7" "${@:8}"; fi
-        printf '%b' "${STUB_DOCKER_EXEC_OUT:-AGENT-CLEAN-DONE\n}" ;;
     "image ls") fail image-ls; printf '%s\n' ${STUB_DOCKER_IMAGES:-} ;;
     "image inspect") fail image-inspect; echo "${STUB_DOCKER_IMAGES_JSON:-[]}" ;;
     "image rm") fail image-rm ;;
@@ -85,16 +80,33 @@ NEEDS_SUDO = "needs `sudo -n` to run as root"
 class Envoy:
     """A listener that records each POST and answers it with CODES[path], 200 by default."""
 
-    def __init__(self, codes: dict[str, int] | None = None) -> None:
+    def __init__(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False) -> None:
         self.codes: dict[str, int] = codes or {}
+        self.stall = stall
+        self.reflect = reflect
         self.posts: list[tuple[str, dict[str, str]]] = []
+        self.auth: list[str] = []
         envoy = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 body: dict[str, str] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 envoy.posts.append((self.path, body))
+                envoy.auth.append(self.headers.get("Authorization", ""))
+                if self.path in envoy.stall:  # an error whose body never comes
+                    self.send_response(500)
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.flush()
+                    time.sleep(12)  # past the old fixed 10 s timeout, and the test's 1 s
+                    return
                 self.send_response(envoy.codes.get(self.path, 200))
+                if envoy.reflect:  # a reply that echoes the request's header back
+                    echoed = self.headers.get("Authorization", "").encode()
+                    self.send_header("Content-Length", str(len(echoed)))
+                    self.end_headers()
+                    self.wfile.write(echoed)
+                    return
                 self.end_headers()
 
             @override
@@ -297,7 +309,7 @@ class AgentClean(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertTrue(out.exists(), r.stdout)
         self.assertIn("process 4242, this user's, could not be read whole", r.stdout)
-        self.assertIn("the scan of what processes hold is not complete", r.stdout)
+        self.assertIn("buck2: the read of /proc is not complete", r.stdout)
 
     @unittest.skipIf(IS_ROOT, "root reads every directory")
     def test_a_dry_run_names_a_process_the_kernel_keeps_from_this_user(self) -> None:
@@ -322,13 +334,16 @@ class AgentClean(unittest.TestCase):
 
     def test_a_kernel_thread_has_no_executable_and_that_is_no_failure(self) -> None:
         # Root sees kernel threads, whose exe link is absent (ENOENT) and whose environment cannot be
-        # read (ESRCH, the runner's 118 of them at c12d1e81): one is skipped; another process's is a failure.
+        # read (ESRCH, the runner's 118 of them at c12d1e81): one is skipped, and so is a process that
+        # is exiting (PF_EXITING; /proc/341045/exe ENOENT on #502's first run); another's is a failure.
         _ = self.buck_outs("old")
-        for flags, code in ((0x00200040, 0), (0x00000040, 1)):
+        for flags, code in ((0x00200040, 0), (0x00000044, 0), (0x00000040, 1)):
             with self.subTest(flags=hex(flags)):
                 proc = self.fake_proc(4242)
+                self.addCleanup(shutil.rmtree, proc, ignore_errors=True)
                 (proc / "4242" / "exe").unlink()
-                _ = (proc / "4242" / "stat").write_text(f"4242 (kworker/0:1) S 2 0 0 0 -1 {flags} 0 0\n", encoding="utf-8")
+                for where in (proc / "4242", proc / "4242" / "task" / "4242"):  # the main thread's own stat too
+                    _ = (where / "stat").write_text(f"4242 (kworker/0:1) S 2 0 0 0 -1 {flags} 0 0\n", encoding="utf-8")
                 r = self.clean("buck2", AGENT_CLEAN_PROC=str(proc))
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 shutil.rmtree(proc)
@@ -346,7 +361,7 @@ class AgentClean(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertTrue(out.exists(), r.stdout)
         self.assertRegex(r.stdout, r"process \d+ could not be read whole: \[Errno 13\]")
-        self.assertIn("the scan of what processes hold is not complete", r.stdout)
+        self.assertIn("buck2: the read of /proc is not complete", r.stdout)  # live_read stops the step
 
     @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_as_root_every_process_is_read_and_a_kernel_thread_is_no_failure(self) -> None:
@@ -358,66 +373,73 @@ class AgentClean(unittest.TestCase):
         self.assertFalse(outs["free"].exists(), r.stdout)
         self.assertIn(f"keep {outs['held']}: a process holds {outs['held']}/v2/db", r.stdout)
 
-    def test_a_container_scan_that_fails_or_does_not_finish_keeps_everything(self) -> None:
-        out = self.buck_outs("old")["old"]
-        for case, extra, said in (
-                ("docker ps fails", {"STUB_DOCKER_FAIL": "ps"}, "docker ps failed"),
-                ("docker inspect fails", {"STUB_DOCKER_PS": "c1", "STUB_DOCKER_FAIL": "mounts"}, "docker inspect c1 failed"),
-                ("docker exec fails", {"STUB_DOCKER_PS": "c1", "STUB_DOCKER_FAIL": "exec"}, "the scan inside c1 failed"),
-                ("the scan does not finish", {"STUB_DOCKER_PS": "c1", "STUB_DOCKER_EXEC_OUT": "/x\\n"},
-                 "the scan inside c1 is not complete: it did not finish"),
-                ("a process there is unreadable", {"STUB_DOCKER_PS": "c1",
-                                                   "STUB_DOCKER_EXEC_OUT": "AGENT-CLEAN-ERR process 7 could not be read\\nAGENT-CLEAN-DONE\\n"},
-                 "process 7 could not be read")):
-            with self.subTest(case=case):
-                r = self.clean("buck2", **extra)
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertTrue(out.exists(), r.stdout)
-                self.assertIn(said, r.stdout)
+    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+    def test_a_process_in_another_mount_namespace_holds_the_host_path_of_its_mount(self) -> None:
+        # The docker exec scan is gone: as root the host reads every process, a box's too, and names its
+        # paths as the host sees them. Here a process in a mount namespace of its own sits in `inside`,
+        # where that namespace binds boxed's buck-out: boxed is kept, as the box's view alone would not.
+        outs = self.buck_outs("boxed", "free")
+        inside = self.root / "inside"
+        inside.mkdir()
+        p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
+                              f"mount --bind '{outs['boxed']}' '{inside}' && cd '{inside}' && echo in && exec sleep 120"],
+                             stdout=subprocess.PIPE, text=True)
+        assert p.stdout is not None
+        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", f"cd '{inside}'"], check=False)
+        self.addCleanup(p.wait)
+        if p.stdout.readline().strip() != "in":
+            self.skipTest("cannot make a mount namespace here")
+        r = self.as_root("buck2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {outs['boxed']}: a process holds {outs['boxed']}", r.stdout)
+        self.assertIn(f"would remove {outs['free']}", r.stdout)
 
-    def test_the_container_scan_fails_on_a_missing_tool_and_on_a_process_it_cannot_read(self) -> None:
-        # The real in-container scan, run here over a scratch /proc: without readlink it says so, and a
-        # live process whose fds it may not list, as another user's, is one it cannot read.
-        out = self.buck_outs("old")["old"]
-        bare = self.root / "bare-bin"
-        bare.mkdir()
-        for tool in ("sh", "cat", "ls", "tr"):
-            found = shutil.which(tool)
-            assert found is not None
-            (bare / tool).symlink_to(found)
-        host = self.fake_proc(4242, name="host-proc")
-        box = self.fake_proc(4343, name="box-proc", fd="protected")
-        cases = [("no readlink", str(bare), "the container has no readlink")]
-        if not IS_ROOT:
-            cases.append(("a process it cannot read", os.environ["PATH"], "process 4343 could not be read"))
-        for case, path, said in cases:
+    @unittest.skipIf(IS_ROOT, "this run is root")
+    def test_without_root_a_running_container_stops_the_dry_run(self) -> None:
+        # Review of 0adabee5: without root, a box's processes (Sysbox runs them as other uids) were read
+        # for their arguments only, and what a box binds at the host's own path was not seen, yet the
+        # read counted as complete: a dry run said "would remove" for a worktree a box process sat in.
+        # Without root a running container, or a docker ps that fails, now stops the read.
+        out = self.buck_outs("boxed")["boxed"]
+        proc = str(self.fake_proc(4242))  # a scratch /proc: what else runs on the machine plays no part
+        for case, extra, said in (("a container runs", {"STUB_DOCKER_PS": "c1"}, "a container runs (c1), and only root reads"),
+                                  ("docker ps fails", {"STUB_DOCKER_FAIL": "ps"}, "cannot tell whether a container runs: docker ps failed")):
             with self.subTest(case=case):
-                r = self.clean("buck2", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1", STUB_DOCKER_EXEC_PATH=path,
-                               AGENT_CLEAN_PROC=str(host), AGENT_CLEAN_BOX_PROC=str(box))
+                r = self.clean("buck2", AGENT_CLEAN_PROC=proc, **extra)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertTrue(out.exists(), r.stdout)
                 self.assertIn(said, r.stdout)
+                self.assertIn("buck2: the read of /proc is not complete", r.stdout)
+                self.assertNotIn("would remove", r.stdout)
+        r = self.clean("buck2", AGENT_CLEAN_PROC=proc)  # no container runs
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {out}", r.stdout)
 
     def test_what_a_box_uses_or_has_bound_in_is_kept(self) -> None:
-        names = ("used", "bound", "parent-bound", "run,1", "with space", "run-2026-12-16T10:00:00Z", "ssh-AbCdEf")
+        # Main's test of the docker exec scan, for the host's read, on a scratch /proc. A process of a
+        # box (another mount namespace, its root on a tmpfs) sits in `used`, bound in at /box/used; it
+        # has a file open in `with space`, bound in at /box/spaced; `bound` is bound in with nobody in
+        # it; and the whole of src is bound too. Those three are kept; parent-bound goes, since a box
+        # that has the whole root bound uses no entry of it by that alone.
+        names = ("used", "bound", "parent-bound", "with space")
         outs = self.buck_outs(*names)
         src = outs["used"].parent.parent
-        # A box process's working directory, open file and bound socket are whole paths: a comma, a
-        # space or a colon in a name does not cut them.
-        out = (f"C {outs['run,1']}\\nF {outs['with space']}/v2/db\\nC {outs['run-2026-12-16T10:00:00Z']}\\n"
-               f"F {outs['used']}/v2/db\\nU {outs['ssh-AbCdEf']}/agent.1\\nT TMPDIR=/elsewhere\\nAGENT-CLEAN-DONE\\n")
-        r = self.clean("--apply", "buck2", STUB_DOCKER_PS="c1",
-                       STUB_DOCKER_MOUNTS=json.dumps([{"Source": str(outs["bound"])}, {"Source": str(src)}]),
-                       STUB_DOCKER_EXEC_OUT=out)
+        proc = self.fake_proc(4242, cwd=Path("/box/used"), files=(Path("/box/spaced/v2/db"),))
+        (proc / "self").mkdir()
+        _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+        binds = (("used", "/box/used"), ("with space", "/box/spaced"), ("bound", "/box/bound"))
+        lines = ["10 9 0:99 / / rw - tmpfs tmpfs rw"]
+        lines += [f"{11 + n} 10 8:1 {str(outs[name]).replace(' ', chr(92) + '040')} {point} rw - ext4 /dev/sda1 rw"
+                  for n, (name, point) in enumerate(binds)]
+        lines.append(f"20 10 8:1 {src} /box/src rw - ext4 /dev/sda1 rw")
+        d = proc / "4242"
+        (d / "ns").mkdir()
+        (d / "ns" / "mnt").symlink_to("mnt:[9]")
+        _ = (d / "mountinfo").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        r = self.clean("buck2", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for name in names:
-            if name != "parent-bound":
-                self.assertTrue(outs[name].exists(), (name, r.stdout))
-        # A box that has the whole root bound uses no entry of it by that alone.
-        self.assertFalse(outs["parent-bound"].exists(), r.stdout)
-        r = self.clean("--apply", "buck2", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_OUT=f"{outs['used']}\\nAGENT-CLEAN-DONE\\n")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("the scan inside c1 is not complete: a line it cannot read", r.stdout)
+        for name in ("used", "bound", "with space"):
+            self.assertIn(f"keep {outs[name]}: a process holds {outs[name]}", r.stdout)
+        self.assertIn(f"would remove {outs['parent-bound']}", r.stdout)
 
     def test_a_live_unix_socket_keeps_its_directory(self) -> None:
         # A socket shows in a process's fds only as socket:[inode]; ssh-agent's ssh-XXXX/agent.N was removed.
@@ -488,62 +510,16 @@ class AgentClean(unittest.TestCase):
             self.assertIn(f"keep {outs[name]}: a process holds {outs[name]}", r.stdout)
         self.assertIn(f"would remove {outs['free']}", r.stdout)
 
-    def test_a_box_path_counts_through_its_mount(self) -> None:
-        # Sol's review of 2461c423: with the host's folder bound at /workspace, a box process in
-        # /workspace/... did not keep the host's path.
-        outs = self.buck_outs("used", "free")
-        src = outs["used"].parent.parent
-        r = self.clean("buck2", STUB_DOCKER_PS="c1",
-                       STUB_DOCKER_MOUNTS=json.dumps([{"Source": str(src), "Destination": "/workspace"}]),
-                       STUB_DOCKER_EXEC_OUT="C /workspace/used/buck-out\\nAGENT-CLEAN-DONE\\n")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"keep {outs['used']}: a process holds {outs['used']}", r.stdout)
-        self.assertIn(f"would remove {outs['free']}", r.stdout)
-
-    def test_the_box_scan_is_incomplete_when_a_state_or_a_thread_cannot_be_read(self) -> None:
-        # Sol's review of 2461c423: a box process whose stat could not be read was taken for gone. Sol's
-        # re-review of 4b7b3815: a live thread whose working directory could not be read, or whose
-        # state read as unreadable, was passed over, and no thread's root was read at all. The box's
-        # /proc is a scratch one holding a process with a second, live thread.
-        out = self.buck_outs("old")["old"]
-        host = self.fake_proc(4242, name="host-proc")
-        box = self.fake_proc(4343, name="box-proc", thread_root=Path("/"))
-        cases = (("a process's state", "cat", "*/4343/stat", r"the state of process 4343 could not be read"),
-                 ("a thread's state", "cat", "*/task/*/stat", r"(the state of a thread of )?process 4343 could not be read"),
-                 ("a thread's working directory", "readlink", "*/task/*/cwd", r"process 4343 could not be read"),
-                 ("a thread's root", "readlink", "*/task/*/root", r"process 4343 could not be read"))
-        for case, failing, pattern, said in cases:
-            with self.subTest(case=case):
-                tools = self.root / f"box-bin-{failing}-{len(pattern)}"
-                tools.mkdir()
-                for tool in ("sh", "cat", "ls", "readlink", "tr"):
-                    found = shutil.which(tool)
-                    assert found is not None
-                    if tool != failing:
-                        (tools / tool).symlink_to(found)
-                    else:
-                        _ = (tools / tool).write_text(f'#!/bin/sh\ncase "$1" in {pattern}) exit 1 ;; esac\nexec {found} "$@"\n',
-                                                      encoding="utf-8")
-                        (tools / tool).chmod(0o755)
-                r = self.clean("buck2", STUB_DOCKER_PS="c1", STUB_DOCKER_EXEC_REAL="1", STUB_DOCKER_EXEC_PATH=str(tools),
-                               AGENT_CLEAN_PROC=str(host), AGENT_CLEAN_BOX_PROC=str(box))
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertRegex(r.stdout, f"the scan inside c1 is not complete: AGENT-CLEAN-ERR {said}")
-                self.assertTrue(out.exists(), r.stdout)
-
     def test_a_thread_with_a_root_of_its_own_keeps_it(self) -> None:
         # Sol's re-review of 4b7b3815: a thread that unshared its filesystem attributes and chrooted
-        # held its root unseen, on the host and in a box. The process is one of a scratch /proc whose
-        # second thread's root is the path; nothing else names it.
+        # held its root unseen, on the host and in a box; a box's processes are now read by the host.
+        # The process is one of a scratch /proc whose second thread's root is the path; nothing else
+        # names it.
         out = self.buck_outs("chroot-of-a-thread")["chroot-of-a-thread"]
         proc = self.fake_proc(4242, thread_root=out)
         r = self.clean("buck2", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep {out}: a process holds {out}", r.stdout)
-        # The scan a box runs, over the same /proc, names the thread's root.
-        box = subprocess.run(["sh", "-c", load_agent_clean().BOX_SCRIPT, "sh", str(proc)], capture_output=True,
-                             text=True, timeout=60, check=False)
-        self.assertIn(f"C {out}\n", box.stdout)
 
     def test_a_thread_with_an_fd_table_of_its_own_keeps_what_it_has_open(self) -> None:
         # Sol's review of 2461c423: a worker thread that unshared its fd table held a file unseen. Sol's
@@ -747,17 +723,6 @@ class AgentClean(unittest.TestCase):
         self.assertTrue((source / "keep-me").exists(), r.stdout)
 
     @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_session_tmp_reads_the_processes_again_before_an_rm_when_its_read_is_old(self) -> None:
-        s = self.session_root()
-        for name in "abc":
-            (s / name).mkdir()
-        r = self.as_root("--apply", "session-tmp", AGENT_CLEAN_RECHECK_SECONDS="0", **self.aged())
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("session-tmp: read "), 1, r.stdout)  # the first read is said; the rest are quiet
-        self.assertEqual(self.calls().count("ps -q --no-trunc"), 4, self.calls())  # the first, then one before each rm
-        self.assertEqual(list(s.iterdir()), [])
-
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_scratch_mktemp_takes_only_old_mktemp_folders(self) -> None:
         scratch = self.root / "scratch"
         scratch.mkdir()
@@ -849,8 +814,8 @@ class AgentClean(unittest.TestCase):
 
     # --- the run's record and its notice ------------------------------------------------------
 
-    def envoy(self, codes: dict[str, int] | None = None) -> Envoy:
-        envoy = Envoy(codes)
+    def envoy(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False) -> Envoy:
+        envoy = Envoy(codes, stall, reflect)
         self.addCleanup(envoy.close)
         return envoy
 
@@ -902,8 +867,56 @@ class AgentClean(unittest.TestCase):
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_LOG=str(log),
                        AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"COULD NOT SEND over Envoy at {envoy.url}", r.stderr)
+        # What each call answered is said (Sol's ask after #502's first run, whose report could not be sent).
+        self.assertIn(f"COULD NOT SEND over Envoy (without a token): publish: {envoy.url}/v1/messages/publish answered 500; "
+                      f"send: {envoy.url}/v1/messages/send answered 404", r.stderr)
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
+
+    def test_a_notice_carries_the_envoy_token_when_one_is_named(self) -> None:
+        # #502's first run could not send its notice from the root service, which has no session and
+        # so no broker token; a token named for it now goes as a bearer.
+        envoy = self.envoy()
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_TOKEN="t0k",
+                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(envoy.auth[:1], ["Bearer t0k"])
+
+    def test_a_bad_token_is_never_said(self) -> None:
+        # Sol's review of 9822a89c: a token that is not a valid header value put the token, in the
+        # header, into the logged error.
+        envoy = self.envoy()
+        log = self.root / "log.jsonl"
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_TOKEN="s3cr3t\nbad",
+                       AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("s3cr3t", r.stdout + r.stderr + log.read_text(encoding="utf-8"))
+        self.assertIn("the Envoy token is not a valid header value, so it was not sent", r.stderr)
+        self.assertEqual(envoy.posts, [])
+
+    def test_a_reply_that_echoes_the_token_is_never_logged(self) -> None:
+        # Sol's review of 4dac9226: a reply body that echoed a 621-character bearer leaked its first
+        # 100-odd characters past the redaction, since the body was cut at 300.
+        token = "t0ken" + "x" * 616
+        envoy = self.envoy({"/v1/messages/publish": 401, "/v1/messages/send": 401}, reflect=True)
+        log = self.root / "log.jsonl"
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_TOKEN=token,
+                       AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        said = r.stdout + r.stderr + log.read_text(encoding="utf-8")
+        self.assertNotIn(token[:8], said)
+        self.assertIn(f"publish: {envoy.url}/v1/messages/publish answered 401", r.stderr)
+
+    def test_an_error_body_that_never_comes_still_logs_the_run(self) -> None:
+        # Sol's review of 9822a89c: a timeout reading an HTTP error's body escaped main, and the run
+        # wrote no log line.
+        envoy = self.envoy(stall=("/v1/messages/publish", "/v1/messages/send"))
+        log = self.root / "log.jsonl"
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_SECONDS="1",
+                       AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
+        self.assertIn("answered 500", r.stderr)
 
     def test_a_run_by_hand_tells_nobody_and_logs_nothing(self) -> None:
         envoy = self.envoy()
@@ -940,7 +953,8 @@ class AgentClean(unittest.TestCase):
 
     def test_go_caches_stay_while_a_go_build_runs_or_cannot_be_ruled_out(self) -> None:
         cache = self.go_cache("a/gocache")
-        proc = self.fake_proc(4242, comm="go1.27.3")
+        # One open file, so a root read of this scratch /proc passes the floors of 1 that as_root sets.
+        proc = self.fake_proc(4242, comm="go1.27.3", files=(Path("/dev/null"),))
         r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(cache.exists(), r.stdout)
@@ -956,7 +970,9 @@ class AgentClean(unittest.TestCase):
         # <scratch>/gocache is the GOCACHE .bashrc, scripts/agent-session and installers/go-env.sh give
         # every session. A cache of the same name deeper down, a worktree's own, is not it, and goes.
         shared, other = self.go_cache("gocache"), self.go_cache("wt/gocache")
-        proc = self.fake_proc(4242, comm="sleep")  # no Go build runs, and nothing holds either cache
+        # No Go build runs, and nothing holds either cache; one open file, so a root read of this
+        # scratch /proc passes the floors of 1 that as_root sets.
+        proc = self.fake_proc(4242, comm="sleep", files=(Path("/dev/null"),))
         r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((shared / "ab" / "entry-d").exists(), r.stdout)
@@ -1004,7 +1020,8 @@ class AgentClean(unittest.TestCase):
         self.bazel_base("ended", "4194303999")
         shared = self.root / "bazel" / "cache"
         (shared / "repos").mkdir(parents=True)
-        proc = self.fake_proc(4242, cmdline=b"bazel(x)\0-jar\0/install/A-server.jar\0")
+        # One open file, so a root read of this scratch /proc passes the floors of 1 that as_root sets.
+        proc = self.fake_proc(4242, cmdline=b"bazel(x)\0-jar\0/install/A-server.jar\0", files=(Path("/dev/null"),))
         r = self.clean("--apply", "bazel", AGENT_CLEAN_PROC=str(proc))
         self.assertTrue(shared.exists(), r.stdout)
         self.assertIn(f"keep {shared}: a Bazel server runs (4242 x)", r.stdout)
@@ -1228,6 +1245,978 @@ class HostScan(unittest.TestCase):
         self.assertTrue(read[0].endswith(f"/task/{worker}/net/unix"), read)
         self.assertIsNotNone(scan.user_of("/run/thread-namespace/agent.1"), scan.problems)
 
+    def test_a_container_path_is_translated_through_its_mount_namespace(self) -> None:
+        # The host reads a container's processes itself: a path such a process names, as its mount
+        # namespace sees it, is at the host path its mount's device and directory give.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "self").mkdir()
+            (proc / "4242").mkdir()
+            (proc / "4242" / "root").symlink_to("/")
+            _ = (proc / "self" / "mountinfo").write_text(
+                "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            _ = (proc / "4242" / "mountinfo").write_text(
+                "10 9 0:77 / / rw - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/A:/var/lib/docker/overlay2/l/B,"
+                "upperdir=/var/lib/docker/overlay2/x/diff,workdir=/var/lib/docker/overlay2/x/work\n"
+                "11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n"
+                "12 10 8:1 /home/sami/src /home/sami/src rw - ext4 /dev/sda1 rw\n"
+                "13 10 0:88 / /tmp rw - tmpfs tmpfs rw\n"
+                "14 11 259:3 /sami/with\\040space /workspace/spaced rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            spaces = m.MountSpaces()
+            key = ("mnt:[1]", 0, 0)
+            _ = spaces.table(key, str(proc / "4242"))
+            for seen, hosts in (("/workspace/session-tmp/x", ["/mnt/scratch/sami/session-tmp/x"]), ("/workspace", ["/mnt/scratch/sami"]),
+                                ("/home/sami/src/repo", ["/home/sami/src/repo"]), ("/workspace/spaced/f", ["/mnt/scratch/sami/with space/f"]),
+                                ("/tmp/x", []), ("/usr/bin/sh", [])):
+                with self.subTest(seen=seen):
+                    self.assertEqual(spaces.to_host(key, seen), hosts)
+            # The overlay at its root, which no host mount shows, reaches the directories it is made of.
+            self.assertEqual(spaces.reach(key), ["/home/sami/src", "/mnt/scratch/sami", "/mnt/scratch/sami/with space",
+                                                 "/var/lib/docker/overlay2/l/A", "/var/lib/docker/overlay2/l/B",
+                                                 "/var/lib/docker/overlay2/x/diff", "/var/lib/docker/overlay2/x/work"])
+
+    def test_a_namespace_with_no_mount_data_blocks_everything(self) -> None:
+        # Sol's review of 9822a89c: a namespace whose mount data was empty gave an empty reach, which
+        # blocked nothing though a live process in it could not be read.
+        m = load_agent_clean()
+        if not m.REAL_PROC:
+            self.skipTest("needs the real /proc")
+        kid = subprocess.Popen(["sleep", "120"])
+        self.addCleanup(kid.wait)
+        self.addCleanup(kid.kill)
+        real_readlink, real_mountinfo = os.readlink, m.mountinfo
+
+        def readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+            if str(path) == f"/proc/{kid.pid}/ns/mnt":
+                return "mnt:[4026599998]"
+            if str(path) == f"/proc/{kid.pid}/cwd":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_readlink(path, *args, **kwargs)
+
+        scan = m.Scan()
+        with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "ROOT", True), \
+                mock.patch.object(m, "mountinfo", side_effect=lambda path: [] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)):
+            m.scan_host(scan)
+        self.assertEqual([p for p, _ in scan.scoped if str(kid.pid) in p], [])
+        self.assertEqual(len([p for p in scan.problems if f"process {kid.pid} " in p]), 1, scan.problems)
+
+    def test_a_leader_that_exits_while_it_is_read_is_read_again_through_its_threads(self) -> None:
+        # Sol's review of 9822a89c: when a leader exited while its process was read, the process was
+        # taken for gone though a worker thread still ran and had a file open.
+        with tempfile.TemporaryDirectory() as tmp:
+            held = Path(tmp) / "held"
+            held.mkdir()
+            _ = (held / "f").write_text("x", encoding="utf-8")
+            m = load_agent_clean()
+            if not m.REAL_PROC:
+                self.skipTest("needs the real /proc")
+            code = ("import ctypes, sys, threading, time\n"
+                    "path = sys.stdin.readline().strip()\n"
+                    "def work():\n    f = open(path); time.sleep(120)\n"
+                    "threading.Thread(target=work).start(); time.sleep(0.5)\n"
+                    "ctypes.CDLL(None).pthread_exit(None)\n")
+            kid = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, text=True)
+            self.addCleanup(kid.wait)
+            self.addCleanup(kid.kill)
+            assert kid.stdin is not None
+            _ = kid.stdin.write(f"{held / 'f'}\n")
+            kid.stdin.flush()
+            for _ in range(100):
+                if Path(f"/proc/{kid.pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+                time.sleep(0.05)
+            d = f"/proc/{kid.pid}"
+            real_live_dir = m.live_dir
+            calls: list[str] = []
+
+            def stale_then_real(pid_dir: str) -> Any:
+                if pid_dir == d and not calls:
+                    calls.append(pid_dir)
+                    return d  # the leader was alive when its state was read
+                return real_live_dir(pid_dir)
+
+            scan = m.Scan()
+            with mock.patch.object(m, "live_dir", side_effect=stale_then_real):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(calls)
+            self.assertIsNotNone(scan.user_of(str(held)), scan.problems)
+
+    def test_an_overlay_whose_directories_are_not_named_has_an_unknown_reach(self) -> None:
+        # Sol's review of 9822a89c: an overlay no host mount shows gave an empty reach. Its lowerdir,
+        # upperdir and workdir are its reach; with none named, the reach is unknown.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "self").mkdir()
+            _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            for case, options, reach in (
+                    ("named", "rw,lowerdir=/d/l1:/d/l2,upperdir=/d/u,workdir=/d/w", ["/d/l1", "/d/l2", "/d/u", "/d/w"]),
+                    # Review of 0adabee5: the new mount API's keys name one layer each, and were dropped.
+                    ("named one by one", "rw,lowerdir+=/d/l1,lowerdir+=/d/l:2,datadir+=/d/data,upperdir=/d/u,workdir=/d/w",
+                     ["/d/data", "/d/l1", "/d/l:2", "/d/u", "/d/w"]),
+                    ("not named", "rw", None)):
+                with self.subTest(case=case):
+                    (proc / case).mkdir()
+                    (proc / case / "root").symlink_to("/")
+                    _ = (proc / case / "mountinfo").write_text(f"10 9 0:77 / / rw - overlay overlay {options}\n", encoding="utf-8")
+                    spaces = m.MountSpaces()
+                    key = ("mnt:[1]", 0, 0)
+                    _ = spaces.table(key, str(proc / case))
+                    self.assertEqual(spaces.reach(key), reach)
+
+    def test_a_worker_in_a_mount_namespace_of_its_own_is_translated_through_it(self) -> None:
+        # Sol's review of 9822a89c: a worker thread's mount namespace was never read, so its working
+        # directory in a private bind of /workspace had no host path.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "self").mkdir()
+            _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                         "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            (proc / "net").mkdir()
+            _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+            d = proc / "4242"
+            for task, ns, mounts, cwd in (("4242", "mnt:[1]", "10 9 8:1 / / rw - ext4 /dev/sda1 rw\n", "/"),
+                                          ("4243", "mnt:[2]", "10 9 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                              "11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n", "/workspace/held")):
+                t = d / "task" / task
+                (t / "ns").mkdir(parents=True)
+                (t / "fd").mkdir()
+                (t / "ns" / "mnt").symlink_to(ns)
+                (t / "root").symlink_to("/")
+                (t / "cwd").symlink_to(cwd)
+                _ = (t / "stat").write_text(f"{task} (x) S 1 1 1\n", encoding="utf-8")
+                _ = (t / "mountinfo").write_text(mounts, encoding="utf-8")
+            (d / "ns").mkdir()
+            (d / "ns" / "mnt").symlink_to("mnt:[1]")
+            (d / "fd").mkdir()
+            for name, target in (("cwd", "/"), ("exe", "/usr/bin/python3"), ("root", "/")):
+                (d / name).symlink_to(target)
+            _ = (d / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+            _ = (d / "mountinfo").write_text("10 9 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+            for name in ("cmdline", "environ", "maps"):
+                _ = (d / name).write_text("", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertIn("/mnt/scratch/sami/held", scan.held)
+
+    def fake_view_process(self, proc: Path, leader_mounts: str, worker_mounts: str, worker_cwd: str) -> None:
+        """Process 4242 in a scratch /proc, its leader in view mnt:[1] and its worker 4243 in mnt:[2]."""
+        (proc / "self").mkdir(exist_ok=True)
+        _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                     "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n"
+                                                     "3 1 8:9 / /srv rw - ext4 /dev/sdb1 rw\n", encoding="utf-8")
+        (proc / "net").mkdir(exist_ok=True)
+        _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+        d = proc / "4242"
+        for task, ns, mounts, cwd in (("4242", "mnt:[1]", leader_mounts, "/"), ("4243", "mnt:[2]", worker_mounts, worker_cwd)):
+            t = d / "task" / task
+            (t / "ns").mkdir(parents=True)
+            (t / "fd").mkdir()
+            (t / "ns" / "mnt").symlink_to(ns)
+            (t / "root").symlink_to("/")
+            (t / "cwd").symlink_to(cwd)
+            _ = (t / "stat").write_text(f"{task} (x) S 1 1 1\n", encoding="utf-8")
+            _ = (t / "mountinfo").write_text(mounts, encoding="utf-8")
+        (d / "ns").mkdir()
+        (d / "ns" / "mnt").symlink_to("mnt:[1]")
+        (d / "fd").mkdir()
+        for name, target in (("cwd", "/"), ("exe", "/usr/bin/python3"), ("root", "/")):
+            (d / name).symlink_to(target)
+        _ = (d / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+        _ = (d / "mountinfo").write_text(leader_mounts, encoding="utf-8")
+        for name in ("cmdline", "environ", "maps"):
+            _ = (d / name).write_text("", encoding="utf-8")
+
+    def test_an_unreadable_worker_blocks_what_its_own_view_reaches(self) -> None:
+        # Sol's review of 4dac9226: a worker whose working directory gave EACCES was scoped by its
+        # leader's view, so a directory only the worker's own namespace reaches was removed.
+        overlay = "10 9 0:77 / / rw - overlay overlay rw,lowerdir=/d/l,upperdir=/d/u,workdir=/d/w\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            self.fake_view_process(proc, overlay, overlay + "11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n",
+                                   "/workspace/x")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            real_readlink = os.readlink
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+                if str(path) == str(proc / "4242" / "task" / "4243" / "cwd"):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_readlink(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.blocker("/mnt/scratch/sami/x"), scan.scoped)
+
+    @unittest.skipIf(IS_ROOT, "root reads every file")
+    def test_a_worker_whose_state_cannot_be_read_blocks_what_its_own_view_reaches(self) -> None:
+        # Sol's check of dcbce2de: a worker's state was read outside the thread's wrapper, so its EACCES
+        # was scoped by the leader's view, and a directory only the worker's namespace reaches was removed.
+        overlay = "10 9 0:77 / / rw - overlay overlay rw,lowerdir=/d/l,upperdir=/d/u,workdir=/d/w\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            self.fake_view_process(proc, overlay, overlay + "11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n",
+                                   "/workspace/x")
+            stat = proc / "4242" / "task" / "4243" / "stat"
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            stat.chmod(0)
+            try:
+                with mock.patch.object(m, "ROOT", True):
+                    m.scan_host(scan)
+            finally:
+                stat.chmod(0o644)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.blocker("/mnt/scratch/sami/x"), scan.scoped)
+
+    def test_a_mount_another_namespace_also_shows_is_kept_as_a_mount(self) -> None:
+        # CI at 9822a89c: a bind mount made in the test's own namespace reached other mount namespaces
+        # (services receive the host's mounts), the host read held it as one of their mounts, and the
+        # folder was kept as "a process holds .../dead/mnt", not as the mount it is. /proc is a mount
+        # point in every namespace this runs in.
+        m = load_agent_clean()
+        scan = m.Scan()
+        scan.add("/proc")
+        scan.finish()
+        step = m.Step("session-tmp", True)
+        self.assertEqual(step.guarded("/proc", scan), ("mount", "a filesystem is mounted at /proc"))
+
+    def test_a_directory_inside_an_overlay_directory_is_held(self) -> None:
+        # Sol's check of dcbce2de: the backing directories were held as trees, but a directory inside
+        # one (a lower directory at /candidate, the candidate /candidate/live) was not held. Only an
+        # overlay's directories hold what is inside them; an ordinary working directory above does not.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            lower, upper, work, other = (Path(tmp) / name for name in ("candidate", "upper", "work", "other"))
+            for d in (lower / "live", upper, work, other / "live"):
+                d.mkdir(parents=True)
+            overlay = f"10 9 0:77 / / rw - overlay overlay rw,lowerdir={lower},upperdir={upper},workdir={work}\n"
+            self.fake_view_process(proc, overlay, overlay, "/")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.add(str(other), "tree")  # an ordinary working directory above other/live
+            scan.finish()
+            step = m.Step("session-tmp", True)
+            self.assertEqual(step.guarded(str(lower / "live"), scan), ("held", f"a process holds {lower}"))
+            self.assertIsNone(step.guarded(str(other / "live"), scan))
+
+    def test_a_process_on_an_overlay_holds_its_backing_directories(self) -> None:
+        # Sol's review of 4dac9226: a readable process whose root is an overlay did not hold the
+        # overlay's lower, upper and work directories, so they could be removed.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            backing = [Path(tmp) / name for name in ("lower", "upper", "work")]
+            for d in backing:
+                d.mkdir()
+            overlay = (f"10 9 0:77 / / rw - overlay overlay rw,lowerdir={backing[0]},upperdir={backing[1]},"
+                       f"workdir={backing[2]}\n")
+            proc.mkdir()
+            self.fake_view_process(proc, overlay, overlay, "/")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            for d in backing:
+                self.assertIsNotNone(scan.user_of(str(d)), d)
+
+    def test_an_overlay_directory_is_held_at_its_host_path_too(self) -> None:
+        # Review of 0adabee5: an overlay's directories were held only as its options name them, in the
+        # view of whoever mounted it, never at the host path the view's mounts give them.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            mounts = ("10 9 0:77 / / rw - overlay overlay rw,lowerdir=/workspace/ovl/lower,upperdir=/workspace/ovl/upper,"
+                      "workdir=/workspace/ovl/work\n11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n")
+            self.fake_view_process(proc, mounts, mounts, "/")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            for name in ("lower", "upper", "work"):
+                self.assertIsNotNone(scan.user_of(f"/mnt/scratch/sami/ovl/{name}"), name)
+                self.assertIsNotNone(scan.backing_over(f"/mnt/scratch/sami/ovl/{name}/x"), name)
+
+    def test_a_box_mount_holds_the_directory_it_is_mounted_on(self) -> None:
+        # Sol's check of 481a642b: a mount point was translated through the filesystem mounted on it, so
+        # with a tmpfs at /workspace/dead/mnt the host's .../dead, which it covers, was not held.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            mounts = ("10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n"
+                      "12 11 0:88 / /workspace/dead/mnt rw - tmpfs tmpfs rw\n")
+            self.fake_view_process(proc, mounts, mounts, "/")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            step = m.Step("session-tmp", True)
+            self.assertEqual(step.guarded("/mnt/scratch/sami/dead", scan),
+                             ("held", "a process holds /mnt/scratch/sami/dead/mnt"))
+            self.assertIsNone(step.guarded("/mnt/scratch/sami/other", scan))
+
+    # Mount stacks Sol built, each as a box's mountinfo after its two root rows; the worker's working
+    # directory; and the host path that must be held. They are on /srv's filesystem (8:9), which no
+    # step cleans, so the walk's answer is used as it is.
+    STACKS = {
+        # ab0fe8b4: a tmpfs stacked on a bind at the same point hid the bind, which went unheld.
+        "a bind under a tmpfs stacked on its point": (
+            "12 11 8:9 /sami/dead /workspace/stack\n13 12 0:88 / /workspace/stack tmpfs\n", "/workspace/stack/f", "/srv/sami/dead"),
+        # 23a3dd62: a child on the top bind (new) made the bind under it (old) the top.
+        "a child on the top mount": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "14 13 0:88 / /workspace/stack/extra tmpfs\n", "/workspace/stack/live", "/srv/sami/new/live"),
+        # 23a3dd62: a child of the covered bind, hidden with it, stayed in the lookup.
+        "a child hidden under the covered mount": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "14 12 0:88 / /workspace/stack/extra tmpfs\n", "/workspace/stack/extra/live", "/srv/sami/new/extra/live"),
+        # fb2ad0b2: the lookup stopped at the hidden child's point instead of the visible top below it.
+        "a mount on the top under a hidden child's point": (
+            "12 11 8:9 /sami/old /workspace/stack\n14 12 0:88 / /workspace/stack/extra tmpfs\n"
+            "13 12 8:9 /sami/new /workspace/stack\n15 13 8:9 /sami/other /workspace/stack/extra/newmount\n",
+            "/workspace/stack/extra/newmount/live", "/srv/sami/other/live"),
+        # fb2ad0b2: two stacks at one point, one on the covered bind and one on the top, in each order.
+        "two stacks at one point, the visible one first": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "15 13 8:9 /sami/other /workspace/stack/extra\n14 12 0:88 / /workspace/stack/extra tmpfs\n",
+            "/workspace/stack/extra/live", "/srv/sami/other/live"),
+        "two stacks at one point, the hidden one first": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "14 12 0:88 / /workspace/stack/extra tmpfs\n15 13 8:9 /sami/other /workspace/stack/extra\n",
+            "/workspace/stack/extra/live", "/srv/sami/other/live"),
+        "no child": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n",
+            "/workspace/stack/live", "/srv/sami/new/live"),
+    }
+
+    @staticmethod
+    def stack_mounts(rows: str, dev: str = "8:9") -> str:
+        """ROWS ("ID PARENT DEV ROOT POINT [tmpfs]") as mountinfo lines after a box's root and its
+        /workspace bind, the bind and every row's 8:9 on DEV."""
+        lines = ["10 9 0:99 / / rw - tmpfs tmpfs rw", f"11 10 {dev} /sami /workspace rw - ext4 /dev/x rw"]
+        for row in rows.splitlines():
+            mount, parent, device, root, point, *tmpfs = row.split()
+            lines.append(f"{mount} {parent} {dev if device == '8:9' else device} {root} {point} rw - "
+                         + ("tmpfs tmpfs rw" if tmpfs else "ext4 /dev/x rw"))
+        return "\n".join(lines) + "\n"
+
+    def test_a_path_is_on_the_mount_the_kernel_walk_reaches(self) -> None:
+        # Sol's checks of ab0fe8b4, 23a3dd62 and fb2ad0b2: each round of a resolver that grouped mounts
+        # by their point found another stack it got wrong. The walk now follows the mount tree by mount
+        # ID, as the kernel does (proc_pid_mountinfo(5), field (2)).
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, (rows, cwd, held) in self.STACKS.items():
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    proc.mkdir()
+                    mounts = self.stack_mounts(rows)
+                    self.fake_view_process(proc, mounts, mounts, cwd)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    self.assertEqual((scan.problems, scan.scoped), ([], []))
+                    step = m.Step("session-tmp", True)
+                    self.assertEqual(step.guarded(held, scan), ("held", f"a process holds {held}"))
+                    self.assertIsNone(step.guarded("/srv/sami/unrelated", scan))
+
+    def test_a_hidden_mount_on_a_cleaned_filesystem_keeps_everything(self) -> None:
+        # Option (b) of Sol's check of fb2ad0b2: the resolver stays, but where a box hides a mount of a
+        # filesystem a step cleans (here /mnt/scratch's, 259:3), a path a process holds there may be on
+        # the hidden mount: the read is not complete, and the steps remove nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, (rows, cwd, _) in self.STACKS.items():
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    proc.mkdir()
+                    mounts = self.stack_mounts(rows, dev="259:3")
+                    self.fake_view_process(proc, mounts, mounts, cwd)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    self.assertTrue(scan.problems)
+                    self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
+
+    def test_a_service_with_a_private_tmp_doubts_only_what_it_holds_under_a_hidden_mount(self) -> None:
+        # CI at dcbda4b3: a root run's own bind mount under /tmp propagated into services whose /tmp is
+        # a private bind mounted over it, so in their views the bind was hidden, and every run there
+        # stopped. Such a view doubts only a path its process holds under the hidden mount's point.
+        # A namespace made before the bind with private propagation lacks it, and doubts nothing.
+        bind = "/tmp/x/session-tmp/dead/mnt"
+        private_tmp = ("20 19 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                       "21 20 8:1 /tmp/systemd-private-abc/tmp /tmp rw - ext4 /dev/sda1 rw\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, mounts, cwd, doubted in (
+                    ("a private tmp over the bind, holding a private file", private_tmp + f"22 20 8:1 /src {bind} rw - ext4 /dev/sda1 rw\n",
+                     "/tmp/own-file", False),
+                    ("a private tmp over the bind, holding a path under it", private_tmp + f"22 20 8:1 /src {bind} rw - ext4 /dev/sda1 rw\n",
+                     f"{bind}/f", True),
+                    ("a namespace that lacks the bind", private_tmp, "/tmp/own-file", False)):
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    proc.mkdir()
+                    self.fake_view_process(proc, mounts, mounts, cwd)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    if doubted:
+                        self.assertTrue(scan.problems)
+                        self.assertIn(f"holds {bind}/f, where its mounts hide a mount on a filesystem this cleans, at {bind}",
+                                      scan.problems[0])
+                    else:
+                        self.assertEqual((scan.problems, scan.scoped), ([], []))
+
+    def test_a_root_a_glob_finds_on_another_filesystem_counts_as_cleaned(self) -> None:
+        # Sol's check of f36c6d97: the cleaned filesystems came from each root glob cut at its first
+        # wildcard, so with AGENT_CLEAN_WORKTREE_ROOTS=<tmp>/projects/*/.worktrees and projects/app a
+        # mount of 8:9, the root's filesystem was not counted, and a box hiding a mount of it raised no
+        # doubt. Now the roots are expanded and resolved as roots() does, and every host mount below a
+        # glob's fixed part counts too: a root may appear there between the read and the rm.
+        # Sol's check of 79c25414: with app*/.later, the fixed part was cut inside a component
+        # (projects/app), so a mount at projects/apple was not below it.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "projects" / "app"
+            (app / ".worktrees").mkdir(parents=True)
+            for case, root, mounted in (("the root exists", f"{tmp}/projects/*/.worktrees", app),
+                                        ("it does not exist yet", f"{tmp}/projects/*/.later", app),
+                                        ("a wildcard inside a part", f"{tmp}/projects/app*/.later", app.parent / "apple")):
+                with self.subTest(case=case):
+                    proc = Path(tmp) / f"proc-{case}"
+                    proc.mkdir()
+                    mounts = self.stack_mounts(self.STACKS["no child"][0])
+                    self.fake_view_process(proc, mounts, mounts, "/workspace/stack/live")
+                    with (proc / "self" / "mountinfo").open("a", encoding="utf-8") as f:
+                        _ = f.write(f"4 1 8:9 /app {mounted} rw - ext4 /dev/sdb1 rw\n")
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_WORKTREE_ROOTS": root}):
+                        m = load_agent_clean()
+                        self.assertIn("8:9", m.MountSpaces().cleaned)
+                        scan = m.Scan()
+                        m.scan_host(scan)
+                    scan.finish()
+                    self.assertTrue(scan.problems)
+                    self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
+
+    def test_a_root_under_a_host_mount_stack_counts_every_mount_of_it(self) -> None:
+        # Sol's check of 79c25414: with the host's own stack at <tmp>/projects/app (8:1, then 8:9 on
+        # top) and the static root <tmp>/projects/app/.worktrees, the longest mount point at or above
+        # the root was a tie, and the first, the buried 8:1, was taken: 8:9, the one seen there, was
+        # not counted. The host's mounts are now walked as a view's are, and every tied mount counts.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "projects" / "app"
+            (app / ".worktrees").mkdir(parents=True)
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            mounts = self.stack_mounts(self.STACKS["no child"][0])
+            self.fake_view_process(proc, mounts, mounts, "/workspace/stack/live")
+            with (proc / "self" / "mountinfo").open("a", encoding="utf-8") as f:
+                _ = f.write(f"4 1 8:1 /projects/app {app} rw - ext4 /dev/sda1 rw\n5 4 8:9 /app {app} rw - ext4 /dev/sdb1 rw\n")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_WORKTREE_ROOTS": f"{app}/.worktrees"}):
+                m = load_agent_clean()
+                self.assertLessEqual({"8:1", "8:9"}, m.MountSpaces().cleaned)
+                scan = m.Scan()
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(scan.problems)
+            self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
+
+    @staticmethod
+    def real_mount_proc(where: Path, cwd: Path, fd: Path, mnt_id: str) -> Path:
+        """A scratch /proc at WHERE whose own mountinfo is this machine's (so the steps' roots and their
+        filesystems are the real ones), holding process 4242 of this mount namespace: its working
+        directory CWD and its fd 3, open on FD, whose fdinfo names MNT_ID."""
+        (where / "self").mkdir(parents=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", where / "self" / "mountinfo")
+        (where / "net").mkdir()
+        _ = (where / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+        d = where / "4242"
+        for at in (d, d / "task" / "4242"):
+            (at / "fd").mkdir(parents=True)
+            (at / "fdinfo").mkdir()
+            (at / "fd" / "3").symlink_to(fd)
+            _ = (at / "fdinfo" / "3").write_text(f"pos:\t0\nflags:\t02\nmnt_id:\t{mnt_id}\n", encoding="utf-8")
+            _ = (at / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+            (at / "cwd").symlink_to(cwd)
+            (at / "root").symlink_to("/")
+        (d / "exe").symlink_to(sys.executable)
+        for name in ("cmdline", "environ", "maps"):
+            _ = (d / name).write_text("", encoding="utf-8")
+        return where
+
+    @staticmethod
+    def real_mount_id(path: Path) -> str:
+        fd = os.open(path, os.O_PATH)
+        try:
+            return next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                        if line.startswith("mnt_id:"))
+        finally:
+            os.close(fd)
+
+    def test_what_a_process_holds_is_checked_by_its_device_and_inode(self) -> None:
+        # Sol's check of f28b218a: a lazily detached mount names its files from its own root, so an fd
+        # on it read '/open' and a working directory '/sub' while the files were host/dead/open and
+        # host/dead/sub; nothing held them, and dead went. Each kernel path is now checked: on a mount
+        # the process's mountinfo shows (fdinfo's mnt_id, proc_pid_fdinfo(5)), and, through its magic
+        # link, the very inode at the host path it was taken to.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            other = Path(tmp) / "other"
+            _ = other.write_text("y", encoding="utf-8")
+            ok = self.real_mount_id(dead)
+            for case, fd_mnt, names, problem, blocked in (
+                    ("the names are the files", ok, {}, None, False),
+                    ("a detached fd", "999", {"fd/3": "/open"}, "is on mount 999", False),
+                    ("a detached working directory", ok, {"cwd": "/sub"}, None, True),
+                    ("a name of another file", ok, {"fd/3": str(other)}, None, True)):
+                with self.subTest(case=case):
+                    proc = self.real_mount_proc(Path(tmp) / f"proc-{len(names)}-{fd_mnt}-{case[:6]}", dead / "sub",
+                                                dead / "open", fd_mnt)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
+                        m = load_agent_clean()
+                    real_readlink = os.readlink
+
+                    def readlink(path: Any, *args: Any, names: dict[str, str] = names, proc: Path = proc, **kwargs: Any) -> str:
+                        for tail, name in names.items():
+                            if str(path) in (str(proc / "4242" / tail), str(proc / "4242" / "task" / "4242" / tail)):
+                                return name
+                        return real_readlink(path, *args, **kwargs)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "readlink", side_effect=readlink):
+                        m.scan_host(scan)
+                    scan.finish()
+                    if problem:
+                        self.assertTrue(any(problem in p for p in scan.problems), scan.problems)
+                    else:
+                        self.assertEqual(scan.problems, [])
+                    if blocked:
+                        self.assertTrue(scan.scoped, "no identity mismatch was found")
+                        self.assertIsNotNone(scan.blocker(str(dead)))
+                    elif not problem:
+                        self.assertEqual(scan.scoped, [])
+                        self.assertIsNotNone(scan.user_of(str(dead)))
+
+    def test_a_working_directory_on_a_mount_its_view_does_not_show_stops_the_read(self) -> None:
+        # Sol's check of f28b218a: a working directory or root on a mount absent from the thread's
+        # mountinfo (a lazily detached one) stops the read, as an fd there does.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            proc = self.real_mount_proc(Path(tmp) / "proc", dead / "sub", dead / "open", self.real_mount_id(dead))
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            real_mount_id = m.mount_id
+            scan = m.Scan()
+            with mock.patch.object(m, "mount_id", side_effect=lambda link, info=None: "999" if link.endswith("/cwd") else real_mount_id(link, info)):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(any("/cwd (" in p and "is on mount 999" in p for p in scan.problems), scan.problems)
+
+    def test_a_path_that_vanishes_while_it_is_checked_is_skipped_only_when_that_is_confirmed(self) -> None:
+        # Sol's check of 5d349a7b: a stat, or an O_PATH open, of a live thread's working directory that
+        # gave ENOENT was skipped as gone, so the directory was lost. It is skipped only when its
+        # thread is leaving, or, for an fd, when the fd table no longer lists it.
+        exiting = "4242 (x) R 1 1 1 0 -1 4\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            mnt = self.real_mount_id(dead)
+            for n, (case, failing, link, then, stops) in enumerate((
+                    ("a live thread's working directory: stat", "stat", "task/4242/cwd", None, True),
+                    ("a live thread's working directory: O_PATH", "mount_id", "task/4242/cwd", None, True),
+                    ("a leaving thread's working directory: stat", "stat", "task/4242/cwd", "leave", False),
+                    ("a leaving thread's working directory: O_PATH", "mount_id", "task/4242/cwd", "leave", False),
+                    ("an fd closed after the table was listed", "stat", "fd/3", "close", False),
+                    ("an fd still listed", "stat", "fd/3", None, True))):
+                with self.subTest(case=case):
+                    proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
+                        m = load_agent_clean()
+                    target = str(proc / "4242" / link)
+                    real_stat, real_mount_id = os.stat, m.mount_id
+
+                    def vanish(path: str, then: str | None = then, proc: Path = proc) -> None:
+                        if then == "leave":
+                            _ = (proc / "4242" / "task" / "4242" / "stat").write_text(exiting, encoding="utf-8")
+                        elif then == "close":
+                            (proc / "4242" / "fd" / "3").unlink()
+                        raise FileNotFoundError(2, "No such file or directory", path)
+
+                    def stat(path: Any, *args: Any, target: str = target, failing: str = failing, **kwargs: Any) -> Any:
+                        if failing == "stat" and str(path) == target:
+                            vanish(str(path))
+                        return real_stat(path, *args, **kwargs)
+
+                    def mount_id(link: str, info: str | None = None, target: str = target, failing: str = failing) -> Any:
+                        if failing == "mount_id" and link == target:
+                            vanish(link)
+                        return real_mount_id(link, info)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m, "mount_id", side_effect=mount_id):
+                        m.scan_host(scan)
+                    scan.finish()
+                    if stops:
+                        self.assertTrue(any(f"{target} (" in p and "vanished while its thread lives" in p for p in scan.problems),
+                                        scan.problems)
+                    else:
+                        self.assertEqual(scan.problems, [])
+
+    def test_a_map_that_vanishes_counts_while_any_thread_of_the_process_lives(self) -> None:
+        # Sol's check of 5ca1a66a: a map's link is the process's (map_files), so its vanishing was
+        # skipped when the leader was leaving, though a worker that still runs maps the file. A map is
+        # gone only when the whole process is, or when its maps, read again, no longer list it.
+        for unmapped in (False, True):
+            with self.subTest(unmapped=unmapped):
+                self.vanishing_map(unmapped)
+
+    def vanishing_map(self, unmapped: bool) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            dead.mkdir()
+            live = dead / "live"
+            _ = live.write_text("x", encoding="utf-8")
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), live, self.real_mount_id(dead))
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):  # the leader is a zombie
+                _ = (at / "stat").write_text("4242 (x) Z 1 1 1 0 -1 0\n", encoding="utf-8")
+            worker = d / "task" / "4243"
+            (worker / "fd").mkdir(parents=True)
+            (worker / "fdinfo").mkdir()
+            _ = (worker / "stat").write_text("4243 (x) S 1 1 1 0 -1 0\n", encoding="utf-8")
+            for name, target in (("cwd", Path(tmp)), ("root", Path("/")), ("exe", Path(sys.executable))):
+                (worker / name).symlink_to(target)
+            _ = (worker / "maps").write_text(f"00001000-00002000 r--p 00000000 00:00 0 {live}\n", encoding="utf-8")
+            for name in ("cmdline", "environ"):
+                _ = (worker / name).write_text("", encoding="utf-8")
+            (d / "map_files").mkdir()
+            (d / "map_files" / "1000-2000").symlink_to(live)
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            target, real_stat = str(d / "map_files" / "1000-2000"), os.stat
+
+            def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == target:
+                    if unmapped:  # the worker unmapped it (or exec'd) after its maps were read
+                        _ = (worker / "maps").write_text("", encoding="utf-8")
+                    raise FileNotFoundError(2, "No such file or directory", target)
+                return real_stat(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "stat", side_effect=stat):
+                m.scan_host(scan)
+            scan.finish()
+            if unmapped:
+                self.assertEqual(scan.problems, [])
+            else:
+                self.assertTrue(any(f"{target} ({live})" in p and "vanished while its thread lives" in p for p in scan.problems),
+                                scan.problems)
+
+    def test_a_process_that_changes_while_it_is_read_is_read_again_whole(self) -> None:
+        # Sol's check of ca9067a1: when a map's range was gone on its check, the read only asked whether
+        # it was unmapped, and never read what replaced it: the same file mapped again at another
+        # range under a name that is not its own, or a new image after an exec. Now such a process is
+        # read again whole (executable, every thread's working directory and root, fds, maps, each
+        # checked afresh), and one that keeps changing past the third read stops the read.
+        for case in ("remapped", "exec", "keeps changing"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                dead = Path(tmp) / "dead"
+                dead.mkdir()
+                live, new_image, old_image = dead / "live", dead / "new-image", Path(tmp) / "old-image"
+                for f in (live, new_image, old_image):
+                    _ = f.write_text("x", encoding="utf-8")
+                proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path(tmp) / "old-image", self.real_mount_id(dead))
+                d = proc / "4242"
+                for at in (d, d / "task" / "4242"):  # the leader is a zombie: the worker is read
+                    _ = (at / "stat").write_text("4242 (x) Z 1 1 1 0 -1 0\n", encoding="utf-8")
+                worker = d / "task" / "4243"
+                (worker / "fd").mkdir(parents=True)
+                (worker / "fdinfo").mkdir()
+                _ = (worker / "stat").write_text("4243 (x) S 1 1 1 0 -1 0\n", encoding="utf-8")
+                for name, target in (("cwd", Path(tmp)), ("root", Path("/")), ("exe", old_image)):
+                    (worker / name).symlink_to(target)
+                for name in ("cmdline", "environ"):
+                    _ = (worker / name).write_text("", encoding="utf-8")
+                (d / "map_files").mkdir()
+                named = "/open" if case == "remapped" else str(old_image)
+                _ = (worker / "maps").write_text(f"00001000-00002000 r--p 00000000 00:00 0 {named}\n", encoding="utf-8")
+                (d / "map_files" / "1000-2000").symlink_to(live if case == "remapped" else old_image)
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                                  "AGENT_CLEAN_PROC_LINKS": "1"}):
+                    m = load_agent_clean()
+                real_stat, moves = os.stat, [0]
+
+                def stat(path: Any, *args: Any, case: str = case, worker: Path = worker, d: Path = d, live: Path = live,
+                         new_image: Path = new_image, moves: list[int] = moves, **kwargs: Any) -> Any:
+                    p = Path(str(path))
+                    if p.parent == d / "map_files" and (case == "keeps changing" or moves[0] == 0):
+                        moves[0] += 1  # the range goes; what replaces it is mapped elsewhere
+                        start = 0x1000 * (2 * moves[0] + 1)
+                        ranged = f"{start:x}-{start + 0x1000:x}"
+                        if case == "exec":
+                            (worker / "exe").unlink()
+                            (worker / "exe").symlink_to(new_image)
+                        target, named = (live, "/open") if case != "exec" else (new_image, str(new_image))
+                        _ = (worker / "maps").write_text(f"{start:08x}-{start + 0x1000:08x} r--p 0 00:00 0 {named}\n",
+                                                         encoding="utf-8")
+                        (d / "map_files" / ranged).symlink_to(target)
+                        raise FileNotFoundError(2, "No such file or directory", str(path))
+                    return real_stat(path, *args, **kwargs)
+
+                scan = m.Scan()
+                with mock.patch.object(m.os, "stat", side_effect=stat):
+                    m.scan_host(scan)
+                scan.finish()
+                if case == "remapped":  # read again: the new range's name is not its file
+                    self.assertEqual(moves[0], 1)
+                    self.assertIsNotNone(scan.blocker(str(dead)), (scan.problems, scan.scoped))
+                elif case == "exec":  # read again: the new image is held
+                    self.assertEqual(scan.problems, [])
+                    self.assertIsNotNone(scan.user_of(str(new_image)))
+                else:
+                    self.assertTrue(any("process 4242 kept changing while it was read (3 times" in p for p in scan.problems),
+                                    scan.problems)
+
+    def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
+        # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
+        # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and
+        # a directory outside the reach went. Its reach is not known: it blocks everything.
+        with tempfile.TemporaryDirectory() as tmp:
+            jail = Path(tmp) / "jail"
+            jail.mkdir()
+            proc = Path(tmp) / "proc"
+            (proc / "self").mkdir(parents=True)
+            _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                         "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            (proc / "net").mkdir()
+            _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+            d = proc / "4242"
+            for where in (d, d / "task" / "4242"):
+                (where / "ns").mkdir(parents=True)
+                (where / "ns" / "mnt").symlink_to("mnt:[1]")
+                (where / "fd").mkdir()
+                (where / "root").symlink_to(jail)
+                (where / "cwd").symlink_to(f"{jail}/safe")
+                _ = (where / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+                _ = (where / "mountinfo").write_text("11 10 259:3 /sami/safe /safe rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            (d / "exe").symlink_to(f"{jail}/bin/sh")
+            for name in ("cmdline", "environ", "maps"):
+                _ = (d / name).write_text("", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            real_listdir = os.listdir
+
+            def refused(path: Any = ".") -> Any:
+                if str(path) == str(d / "fd"):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_listdir(path)
+
+            scan = m.Scan()
+            with mock.patch.object(m, "ROOT", True), mock.patch.object(m.os, "listdir", side_effect=refused):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.scoped, [])
+            self.assertEqual(len(scan.problems), 1, scan.problems)
+            self.assertIn("process 4242", scan.problems[0])
+
+    def test_a_chrooted_process_is_translated_from_under_its_root(self) -> None:
+        # Review of 0adabee5: the host reads a chrooted process's working directory from its
+        # namespace's root (<jail>/scratch/...), while its mountinfo is from the chroot (/scratch) and
+        # leaves out the mounts outside it: the path had no host path, and its directory was removed.
+        # A path outside the root has no known host path: the read is not complete.
+        with tempfile.TemporaryDirectory() as tmp:
+            jail = Path(tmp) / "jail"
+            jail.mkdir()
+            for case, cwd in (("inside", f"{jail}/scratch/session-tmp/abc"), ("outside", "/elsewhere/x")):
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    (proc / "self").mkdir(parents=True)
+                    _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                                 "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+                    (proc / "net").mkdir()
+                    _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+                    d = proc / "4242"
+                    for where in (d, d / "task" / "4242"):
+                        (where / "ns").mkdir(parents=True)
+                        (where / "ns" / "mnt").symlink_to("mnt:[1]")
+                        (where / "fd").mkdir()
+                        (where / "root").symlink_to(jail)
+                        (where / "cwd").symlink_to(cwd)
+                        _ = (where / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+                        _ = (where / "mountinfo").write_text("11 10 259:3 /sami /scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+                    (d / "exe").symlink_to(f"{jail}/usr/bin/sh")
+                    for name in ("cmdline", "environ", "maps"):
+                        _ = (d / name).write_text("", encoding="utf-8")
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    if case == "inside":
+                        self.assertEqual(scan.problems, [])
+                        self.assertIsNotNone(scan.user_of("/mnt/scratch/sami/session-tmp/abc"))
+                    else:
+                        self.assertTrue(scan.problems)  # read through the process, and through its thread
+                        for problem in scan.problems:
+                            self.assertIn(f"holds /elsewhere/x, outside its root {jail}", problem)
+
+    def test_a_namespace_reaches_a_host_mount_of_part_of_its_bind(self) -> None:
+        # Sol's review of 9822a89c: a host path that shows only part of a namespace's bind was left out
+        # of its reach.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            for d in ("self", "4242/ns"):
+                (proc / d).mkdir(parents=True)
+            (proc / "4242" / "ns" / "mnt").symlink_to("mnt:[1]")
+            (proc / "4242" / "root").symlink_to("/")
+            _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                         "2 1 259:3 /sami/session-tmp /mnt/st rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            _ = (proc / "4242" / "mountinfo").write_text("11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            spaces = m.MountSpaces()
+            key = spaces.key(str(proc / "4242"))
+            _ = spaces.table(key, str(proc / "4242"))
+            self.assertEqual(spaces.reach(key), ["/mnt/st"])
+            self.assertEqual(spaces.to_host(key, "/workspace/session-tmp/x"), ["/mnt/st/x"])
+
+    def test_two_roots_in_one_namespace_are_two_views(self) -> None:
+        # Sol's review of 9822a89c: the table was kept by mount namespace alone, so a chrooted process
+        # in the same namespace had its paths translated by the other process's view.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "self").mkdir()
+            _ = (proc / "self" / "mountinfo").write_text("2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+            for pid, root, line in (("100", "/", "11 10 259:3 /sami /workspace rw - ext4 x rw\n"),
+                                    ("200", str(proc / "self"), "12 10 259:3 /sami/jail / rw - ext4 x rw\n")):
+                (proc / pid / "ns").mkdir(parents=True)
+                (proc / pid / "ns" / "mnt").symlink_to("mnt:[7]")
+                (proc / pid / "root").symlink_to(root)
+                _ = (proc / pid / "mountinfo").write_text(line, encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            spaces = m.MountSpaces()
+            views = []
+            for pid in ("100", "200"):
+                key = spaces.key(str(proc / pid))
+                _ = spaces.table(key, str(proc / pid))
+                views.append(key)
+            self.assertNotEqual(views[0], views[1])
+            # The kernel names a path of each from its namespace's root; to_host takes it as the view's
+            # own mountinfo does, from under the view's root (review of 0adabee5).
+            self.assertEqual(spaces.in_root(views[0], "/workspace/x"), "/workspace/x")
+            self.assertEqual(spaces.in_root(views[1], f"{proc / 'self'}/x"), "/x")
+            self.assertIsNone(spaces.in_root(views[1], "/x"))
+            self.assertEqual(spaces.to_host(views[0], "/workspace/x"), ["/mnt/scratch/sami/x"])
+            self.assertEqual(spaces.to_host(views[1], "/x"), ["/mnt/scratch/sami/jail/x"])
+
+    def test_a_container_process_that_cannot_be_read_blocks_only_what_its_mounts_reach(self) -> None:
+        # #502's first run: 1,293 unreadable PID 1s inside containers stopped every pass. Read from the
+        # host, a process in another mount namespace that still cannot be read blocks only what that
+        # namespace's mounts reach; a directory outside it goes on.
+        with tempfile.TemporaryDirectory() as tmp:
+            boxed, free = Path(tmp) / "boxed", Path(tmp) / "free"
+            for d in (boxed, free):
+                (d / "x").mkdir(parents=True)
+            m = load_agent_clean()
+            if not m.REAL_PROC:
+                self.skipTest("needs the real /proc")
+            # The host mount that holds the tree, and boxed as that device's directory: the box's bind of it.
+            host = {mount.point: mount for mount in m.mountinfo("/proc/self/mountinfo")}
+            point = max((pt for pt in host if str(boxed) == pt or str(boxed).startswith(pt.rstrip("/") + "/")), key=len)
+            dev, root = host[point].dev, host[point].root
+            within = root.rstrip("/") + str(boxed)[len(point.rstrip("/")):]
+            kid = subprocess.Popen(["sleep", "120"])
+            self.addCleanup(kid.wait)
+            self.addCleanup(kid.kill)
+            real_readlink, real_mountinfo = os.readlink, m.mountinfo
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+                if str(path) == f"/proc/{kid.pid}/ns/mnt":
+                    return "mnt:[4026599999]"
+                if str(path) == f"/proc/{kid.pid}/cwd":
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_readlink(path, *args, **kwargs)
+
+            def mounts(path: str) -> Any:
+                return [m.Mount("11", "10", "/workspace", dev, within, [])] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "mountinfo", side_effect=mounts), \
+                    mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            ours = [(problem, reach) for problem, reach in scan.scoped if f"process {kid.pid}" in problem]
+            self.assertEqual([problem for problem, _ in ours],
+                             [f"process {kid.pid} could not be read whole: [Errno 13] Permission denied: '/proc/{kid.pid}/cwd'"])
+            self.assertIn(os.path.realpath(boxed), [os.path.realpath(r) for r in ours[0][1]])
+            self.assertEqual([p for p in scan.problems if str(kid.pid) in p], [])
+            self.assertIsNotNone(scan.blocker(str(boxed / "x")))
+            self.assertIsNone(scan.blocker(str(free / "x")))
+
+    def test_a_process_that_exits_while_it_is_read_holds_nothing(self) -> None:
+        # #502's first run: "process 341045 could not be read whole: /proc/341045/exe ENOENT", a process
+        # that exited during the scan, stopped the pass. One that is gone by the time its error is
+        # looked at (ENOENT, ESRCH) is skipped; the same error from one still running is a failure.
+        m = load_agent_clean()
+        if not m.REAL_PROC:
+            self.skipTest("needs the real /proc")
+        for error in (FileNotFoundError(2, "No such file or directory"), ProcessLookupError(3, "No such process")):
+            for exits in (True, False):
+                with self.subTest(error=type(error).__name__, exits=exits):
+                    kid = subprocess.Popen(["sleep", "120"])
+                    self.addCleanup(kid.wait)
+                    self.addCleanup(kid.kill)
+                    real_readlink = os.readlink
+                    hit: list[str] = []
+
+                    def vanishing(path: Any, *args: Any, kid: subprocess.Popen[bytes] = kid, error: OSError = error,
+                                  exits: bool = exits, hit: list[str] = hit, **kwargs: Any) -> str:
+                        if str(path) == f"/proc/{kid.pid}/exe":
+                            hit.append(str(path))
+                            if exits:
+                                kid.kill()
+                                _ = kid.wait()
+                            raise error
+                        return real_readlink(path, *args, **kwargs)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "readlink", side_effect=vanishing):
+                        m.scan_host(scan)
+                    self.assertTrue(hit, "the process was never read, so the case shows nothing")
+                    self.assertEqual(len([p for p in scan.problems if f"process {kid.pid}," in p]), 0 if exits else 1,
+                                     scan.problems)
+
     @unittest.skipIf(IS_ROOT, "root reads every file")
     def test_as_root_a_live_thread_whose_state_cannot_be_read_fails_the_scan(self) -> None:
         # Sol's re-review of 586869e6: exited() took a thread whose state could not be read for a live
@@ -1257,7 +2246,7 @@ class HostScan(unittest.TestCase):
             with mock.patch.object(m, "ROOT", True):
                 m.scan_host(scan)
         self.assertEqual(len(scan.problems), 1, scan.problems)
-        self.assertRegex(scan.problems[0], r"process 4242 could not be read whole: \[Errno 13\].*/task/4243/stat")
+        self.assertRegex(scan.problems[0], r"process 4242 could not be read whole: (thread 4243: )?\[Errno 13\].*/task/4243/stat")
 
     def test_a_process_that_leaves_while_it_is_read(self) -> None:
         # On a busy machine a process, or the thread it is read through, often exits while it is
@@ -1373,7 +2362,7 @@ class InProcess(unittest.TestCase):
         self.assertFalse(self.m.ROOT, "these tests run as this user")
         self.guard = self.m.Scan()
         self.guard.finish()
-        live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False: self.guard)
+        live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.guard)
         live.start()
         self.addCleanup(live.stop)
         quiet = mock.patch.object(self.m, "disks")
@@ -1395,7 +2384,7 @@ class InProcess(unittest.TestCase):
         _ = self.git("push", "-q", "origin", "HEAD:main", cwd=where)
         return where
 
-    def reads_host_before_rm(self, step: Any, quiet: bool = False) -> Any:
+    def reads_host_before_rm(self, step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
         """A live read: the test's own scan, except the read right before an rm (the quiet one), which
         reads this machine's processes as this user."""
         if not quiet:
@@ -1506,6 +2495,61 @@ class InProcess(unittest.TestCase):
         self.assertTrue(candidate.exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
 
+    def test_a_wait_under_the_recheck_limit_reads_again_before_the_rm(self) -> None:
+        # Sol's check of 481a642b: a read under 60 s old was used after a wait on memory pressure, so a
+        # working directory taken up during a 1 s wait was removed under its process. Any wait now
+        # means a fresh read, whatever the read's age; in stale-tmp too, for a file opened meanwhile.
+        for case in ("folders", "stale-tmp"):
+            with self.subTest(case=case):
+                self.m = load_agent_clean()  # a fresh run: its pace and its waiting so far
+                quiet = mock.patch.object(self.m, "disks")
+                quiet.start()
+                self.addCleanup(quiet.stop)
+                base = self.root / f"wait-{case}"
+                candidate = base / "candidate"
+                (candidate / "sub").mkdir(parents=True)
+                _ = (candidate / "sub" / "f").write_text("x", encoding="utf-8")
+                self.pressure(70.7)
+                real_sleep = time.sleep
+                started: list[subprocess.Popen[bytes]] = []
+                reads: list[bool] = []
+
+                def pause(seconds: float) -> None:
+                    if seconds != self.m.PRESSURE_SLEEP or started:
+                        return
+                    real_sleep(1.0)  # well under the guard age
+                    started.append(subprocess.Popen(["sleep", "60"], cwd=candidate / "sub"))
+                    for _ in range(100):
+                        if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate / "sub"):
+                            break
+                        real_sleep(0.05)
+                    self.pressure(1.0)
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    reads.append(quiet)
+                    if not reads[:-1]:  # the step's first read: the test's own, empty
+                        return self.guard
+                    return self.host_scan()
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m.time, "sleep", pause), \
+                        mock.patch.object(self.m, "PRESSURE_EVERY", 1), \
+                        mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base),
+                                                     "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if case == "folders":
+                        step = self.m.Step("session-tmp", True)
+                        self.m.clean_folders(step, [(str(base), str(candidate))])
+                    else:
+                        step = self.m.Step("stale-tmp", True)
+                        self.m.step_stale_tmp(step)
+                for p in started:
+                    p.kill()
+                    _ = p.wait()
+                self.assertTrue(started)
+                self.assertGreater(len(reads), 1, "no read after the wait")
+                self.assertTrue((candidate / "sub" / "f").exists())
+                self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
     def worktrees(self, *names: str) -> tuple[Path, Path]:
         main = self.pushed_clone(self.root / "src" / "repo")
         trees = main / ".worktrees"
@@ -1538,8 +2582,9 @@ class InProcess(unittest.TestCase):
             return done
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
-                mock.patch.object(self.m, "scan_processes", side_effect=lambda: scans.pop() if scans else self.host_scan()), \
-                mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
+                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scans.pop() if scans else self.host_scan()), \
+                mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 0), \
+                mock.patch.object(self.m, "RECHECK_SET", True):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         for p in started:
@@ -1548,6 +2593,36 @@ class InProcess(unittest.TestCase):
         self.assertFalse((trees / "a").exists())
         self.assertTrue((trees / "b").exists())
         self.assertEqual((step.removed, step.kept["held"]), (1, 1))
+
+    def test_every_step_that_removes_reads_with_live_read(self) -> None:
+        # Review of 0adabee5: go-caches, bazel, buck2 and worktrees read /proc with neither the root
+        # check nor the floors. Each now reads with live_read; refused, it removes nothing.
+        cache = self.root / "go" / "cache"
+        cache.mkdir(parents=True)
+        _ = (cache / "trim.txt").write_text("x", encoding="utf-8")
+        _ = (cache / "README").write_text(self.m.GO_README + ".\n", encoding="utf-8")
+        base = self.root / "bazel" / "base"
+        (base / "server").mkdir(parents=True)
+        out = self.root / "buck" / "x" / "buck-out"
+        out.mkdir(parents=True)
+        _, trees = self.worktrees("a")
+        env = {"AGENT_CLEAN_GO_ROOTS": str(self.root / "go"), "AGENT_CLEAN_BAZEL_ROOTS": str(self.root / "bazel"),
+               "AGENT_CLEAN_BUCK_ROOTS": str(self.root / "buck"), "AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}
+        for name, target in (("go-caches", cache), ("bazel", base), ("buck2", out), ("worktrees", trees / "a")):
+            with self.subTest(step=name):
+                asked: list[tuple[str, bool]] = []
+
+                def refused(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    asked.append((step.name, dry_as_user))
+                    return None
+
+                with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "live_read", side_effect=refused), \
+                        mock.patch.object(self.m, "running", return_value=([], [])):
+                    step = self.m.Step(name, True)
+                    self.m.STEPS[name](step)
+                self.assertEqual(asked, [(name, True)])
+                self.assertTrue(target.exists())
+                self.assertEqual(step.removed, 0)
 
     def test_a_failed_prune_fails_the_worktree_step(self) -> None:
         # Sol's review of f3b13f75: a failed `git worktree prune` left the worktree registered at its
@@ -1562,7 +2637,6 @@ class InProcess(unittest.TestCase):
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
-                mock.patch.object(self.m, "scan_processes", return_value=self.guard), \
                 mock.patch.object(self.m, "as_owner", side_effect=failing_prune), contextlib.redirect_stdout(out):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
@@ -1656,23 +2730,22 @@ class InProcess(unittest.TestCase):
 
     def test_the_read_right_before_an_rm_scans_the_containers(self) -> None:
         # Sol's review of 1909adc8: the last read skipped the containers' scans, and with them a box
-        # process that holds the folder through its mount. The box's activity begins after the first
-        # scan, which saw nothing.
+        # process that holds the folder through its mount. The last read is the full one: here a box's
+        # process, translated to the host, begins to hold the folder after the first scan saw nothing.
         folder = self.root / "folder"
         folder.mkdir()
         loaded = load_agent_clean()
 
         def box_holds(scan: Any) -> None:
-            scan.add(str(folder), "tree")  # as a box's process in its mount of the folder gives it
+            scan.add(str(folder), "tree")  # as a box's process, its path translated to the host, gives it
 
-        def reads(step: Any, quiet: bool = False) -> Any:
+        def reads(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             if not quiet:
                 return self.guard
             # The host scan is stubbed as complete and empty: ROOT=True does not make this test root, so
             # a real one would fail on other users' processes (the CI runner's /proc/1/cwd).
             with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 0), \
-                    mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "scan_host", lambda scan: None), \
-                    mock.patch.object(loaded, "scan_boxes", box_holds):
+                    mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "scan_host", box_holds):
                 return loaded.live_read(step, quiet=True)
 
         with mock.patch.object(self.m, "live_read", side_effect=reads), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
@@ -1712,7 +2785,7 @@ class InProcess(unittest.TestCase):
         for case in ("folders", "stale-tmp"):
             with self.subTest(case=case):
                 self.m = load_agent_clean()  # a fresh run: its pace and its waiting so far
-                live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False: self.guard)
+                live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.guard)
                 live.start()
                 self.addCleanup(live.stop)
                 quiet = mock.patch.object(self.m, "disks")
@@ -1762,13 +2835,12 @@ class InProcess(unittest.TestCase):
         folder.mkdir()
         loaded = load_agent_clean()
 
-        def reads(step: Any, quiet: bool = False) -> Any:
+        def reads(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             if not quiet:
                 return self.guard
-            # A complete, empty scan (host and containers stubbed), so the floor alone stops the step.
+            # A complete, empty scan (stubbed), so the floor alone stops the step.
             with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 10**9), \
-                    mock.patch.object(loaded, "scan_host", lambda scan: None), \
-                    mock.patch.object(loaded, "scan_boxes", lambda scan: None):
+                    mock.patch.object(loaded, "scan_host", lambda scan: None):
                 return loaded.live_read(step, quiet=True)
 
         with mock.patch.object(self.m, "live_read", side_effect=reads), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
@@ -1789,7 +2861,7 @@ class InProcess(unittest.TestCase):
         for case, text in bad.items():
             with self.subTest(case=case):
                 self.m = load_agent_clean()  # a fresh run: its pace and its waiting so far
-                live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False: self.guard)
+                live = mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.guard)
                 live.start()
                 self.addCleanup(live.stop)
                 folder = self.root / f"bad-{len(text or '')}-{case.replace(' ', '-')}"

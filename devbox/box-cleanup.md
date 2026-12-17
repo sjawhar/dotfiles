@@ -8,16 +8,22 @@ of this file. Nothing else cleans the disks.
 ## How to run it
 
 ```bash
-~/.dotfiles/devbox/agent-clean all                  # what each step would remove, and why it keeps the rest
-~/.dotfiles/devbox/agent-clean --apply go-caches    # remove; one step or several, in the order given
-sudo /usr/local/sbin/agent-clean session-tmp       # the timer's steps need root; this is its root-owned copy
+sudo /usr/local/sbin/agent-clean all                # what each step would remove, and why it keeps the rest
+sudo /usr/local/sbin/agent-clean --apply go-caches  # remove; one step or several, in the order given
 ```
+
+`/usr/local/sbin/agent-clean` is the root-owned copy the timer runs.
 
 Without `--apply` it removes nothing. A run prints `df -h` of `/mnt/nvme` and `/mnt/scratch` before
 and after it, and a line `removed <path>` for each directory it removes: a `du` of these trees does
 not finish in minutes, and `df` answers at once. It exits 0 when every
 check it ran had an answer and every removal worked, 1 otherwise, and 2 on a step it does not know.
-`session-tmp`, `scratch-mktemp` and `stale-tmp` refuse to run unless the run is root, and exit 1.
+
+It needs root: `--apply` refuses to run without it, and every step that removes reads `/proc` as
+root first. Without root, `session-tmp`, `scratch-mktemp` and `stale-tmp` refuse to run, and exit 1.
+A dry run of the other steps reads only this user's processes, and stops, exiting 1, while a
+container runs or `docker ps` fails: an agent box's processes run as other users, so only root
+reads them and what is bound into the box.
 
 ## What it keeps
 
@@ -36,20 +42,32 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   table of every network namespace any thread is in is read through a live thread in it, the next
   one if that one exits or is no longer in the namespace after the read;
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
-  one in the same ways, both as the box names it and as the host path its mount gives it (with the
-  host's root bound at `/workspace`, the box's `/workspace/used` is the host's `/used`). A box that has a parent of the path bound (every box has all of `~/src`)
-  does not hold the path by that alone;
+  one in the same ways, both as the box names it and as the host path its mount namespace gives it
+  (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the
+  host's `/mnt/scratch/sami/used`). Each mount of a box is held, one another is stacked on too,
+  and so is the directory it is mounted on. A path is on the mount the kernel's own walk of the
+  box's mount tree reaches; a path a process holds where its view hides a mount of a filesystem a
+  step cleans (stacked over, or on one stacked over) makes the read incomplete. Every path the
+  kernel names for a process on such a filesystem must be on a mount its view shows, and be the very
+  file (device and inode) at the host path it was taken to; else the read stops, or that
+  filesystem's directories are kept. A chrooted process's paths are taken from under its
+  root, and one outside it makes the read incomplete. An overlay's lower, upper, work and data directories
+  are held as its options name them and at their host paths. A box that has a parent of the path
+  bound (every box has all of `~/src`) does not hold the path by that alone;
 - **anything with a filesystem mounted in it**;
 - **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
   give back.
 
 **Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
 it was about, and the run exits 1. What processes hold is read for this user's processes from
-`/proc`, and for every process in each running container from inside that container, as root there.
-A process that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it
-releases its memory, files and working directory), is skipped. A live one whose read fails, a container whose
-scan fails or does not finish, or a tool the container lacks makes the scan incomplete, and an
-incomplete scan keeps everything its step would remove.
+`/proc`; run as root, that one read covers every process in every container too. A container's
+process names its paths as its mount namespace sees them, so each is also held at the host path that
+namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A process
+that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
+memory, files and working directory), holds nothing and is skipped. A container's process that
+cannot be read blocks only the directories at, under or above the host paths its namespace's mounts
+show: each is kept, logged with what blocked it, and the rest go on. A host process that cannot be
+read, or one whose namespace's mounts cannot be read, keeps everything its step would remove.
 
 The kernel does not let this user inspect some processes: another user's outside a container, and
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
@@ -79,7 +97,8 @@ users' files included, with `rm -rf --one-file-system`, one directory at a time.
 
 Every step removes a directory the same way, in this order with nothing slow between: it waits out
 memory pressure; it checks again that nothing holds the directory and nothing is mounted in it,
-against a read of `/proc`, the boxes' too, at most 60 s old (read again when older), and its own
+against a read of `/proc` at most 60 s old, or the step's first read's time and half again plus
+10 s when that is longer (read again when older; the step says the age it uses), and its own
 last check (no Go build, no Bazel server); it checks that the directory is still under its root,
 with no symlink at the root or between, and resolves under the root; then it runs `rm`. A read that
 fails its floors or freshness stops the step; a root setting that is not an absolute path, or a
@@ -123,8 +142,9 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). Every step reads again right before an `rm`, after any wait on
-memory pressure, whenever its read is over 60 s old. The floors and the limits are settings (`devbox/agent-clean`'s header).
+longer than 10 minutes (stale). Every step reads again right before an `rm` whenever it waited on
+memory pressure since its last read, however briefly, or that read is older than its guard age: 60 s, or the first read's time and
+half again plus 10 s when that is longer; the step says the age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
@@ -136,7 +156,10 @@ A step that raises, or a run systemd stops at its time limit, still writes its l
 It speaks only when the run fails or either disk has under 300 GiB free after it, over Envoy, as the
 removed 15-minute pass did for a disk under its floor: to `notifications.role.lead-box-health`,
 falling back to the SRE's session when nobody holds the role. It sends nothing to the box's
-sessions.
+sessions. The hub URL and a bearer token come from the box user's `~/.config/legion/envoy.json`
+(`envoy.url`, `envoy.token`), or `AGENT_CLEAN_ENVOY_URL` and `AGENT_CLEAN_ENVOY_TOKEN` in the unit's
+drop-in: a root service has no session to trade for a token. A notice that cannot be sent is logged
+with what each call answered, and never fails the run.
 
 ## The daily sweeps (`box-cleanup.timer`)
 
