@@ -44,7 +44,9 @@ device and inode a stat of its /proc link gives (a text path, stat'ed through th
 that is not there yet holds its nearest ancestor that is), as is everything a process that kept changing
 while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
 walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
-inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. An overlay's lower, upper, work and data directories are held as trees in use,
+inode cannot be known (a link of a live thread that vanished) makes the scan incomplete; an fd that
+vanished but is listed again (closed, and its number taken by another open, as a database does all
+the time) is read again as what it is now, up to READS times. An overlay's lower, upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
@@ -956,6 +958,27 @@ class Changed(Exception):
 READS = 3
 
 
+class Reopened(Exception):
+    """An fd that vanished while it was checked is listed again: it was closed and its number taken
+    by another open (a database opens and closes files all the time). MESSAGE says what vanished."""
+
+
+def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str) -> None:
+    """Give ADD the file open at the fd LINK, with its fdinfo INFO. When the fd vanished while it was
+    checked and its number is listed again (Reopened), the file open there now is read and checked
+    in its place, up to READS times: an open since can reach a staged directory only through a handle
+    a read sees. Past that, the read is incomplete for it."""
+    for attempt in range(READS):
+        try:
+            add(os.readlink(link), "file", link, info)
+            return
+        except FileNotFoundError:
+            return  # closed while the directory was read
+        except Reopened as e:
+            if attempt + 1 == READS:
+                scan.problems.append(f"{e} (its number was listed again each of the {READS} times it was read)")
+
+
 class UnreadThread(Exception):
     """A live thread of a process that could not be read: TASK, its directory, and ERROR, why."""
 
@@ -1000,11 +1023,7 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             fds = os.listdir(os.path.join(task, "fd"))
             scan.fds += len(fds)
             for fd in fds:
-                link = os.path.join(task, "fd", fd)
-                try:
-                    task_add(os.readlink(link), "file", link, os.path.join(task, "fdinfo", fd))
-                except FileNotFoundError:
-                    continue
+                read_fd(scan, task_add, os.path.join(task, "fd", fd), os.path.join(task, "fdinfo", fd))
         except OSError as e:
             if isinstance(e, (FileNotFoundError, ProcessLookupError)) and exited(task):
                 continue  # the thread exited, or began to, while it was read: it holds nothing
@@ -1013,11 +1032,7 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     fds = os.listdir(fd_dir)
     scan.fds += len(fds)
     for fd in fds:
-        link = os.path.join(fd_dir, fd)
-        try:
-            add(os.readlink(link), "file", link, os.path.join(src, "fdinfo", fd))
-        except FileNotFoundError:
-            continue  # closed while the directory was read
+        read_fd(scan, add, os.path.join(fd_dir, fd), os.path.join(src, "fdinfo", fd))
     mapped: set[str] = set()
     with open(os.path.join(src, "maps"), "rb") as f:
         for line in f.read().decode(errors="replace").splitlines():
@@ -1087,8 +1102,9 @@ def scan_host(scan: Scan) -> None:
         its name cannot be trusted at all (UNCLEAR, why), the object itself is held by the device and
         inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. LINK vanishing
         (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its thread's fd table no longer
-        lists, or a thread that is leaving; anything else of a live thread that vanishes, whose inode
-        cannot be known, makes the read incomplete."""
+        lists, or a thread that is leaving; an fd the table lists again is read again as what it is
+        now (Reopened, read_fd); anything else of a live thread that vanishes, whose inode cannot be
+        known, makes the read incomplete."""
 
         def vanished(e: OSError) -> None:
             owner, name = os.path.split(link)
@@ -1120,6 +1136,8 @@ def scan_host(scan: Scan) -> None:
                     try:
                         if name not in os.listdir(owner):
                             return  # the fd was closed after its table was listed
+                        # Listed again: closed, and the number taken by another open (read_fd).
+                        raise Reopened(f"{link} ({path}) vanished while its thread lives: {e}")
                     except (FileNotFoundError, ProcessLookupError):
                         pass  # the thread is gone or going: asked below
                     except OSError as err:

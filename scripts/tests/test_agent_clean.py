@@ -1899,6 +1899,47 @@ class HostScan(unittest.TestCase):
                     else:
                         self.assertEqual(scan.problems, [])
 
+    def test_an_fd_whose_number_another_open_took_is_read_as_what_it_is_now(self) -> None:
+        # sami-devbox at 18:07Z on #504: a Postgres in Docker closed fd 8 while the read checked it,
+        # and opened another file at fd 8 before the table was listed again; the fd, still listed,
+        # stopped stale-tmp as a live thread's vanished file. Now the fd is read again as what it is
+        # now, up to READS times; only an fd that vanishes every time stops the read.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            _ = (dead / "reopened").write_text("y", encoding="utf-8")
+            mnt = self.real_mount_id(dead)
+            for n, (case, vanishes, stops) in enumerate((("closed, and the number taken by a new open", 1, False),
+                                                         ("vanishing every time it is read", 99, True))):
+                with self.subTest(case=case):
+                    proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                                      "AGENT_CLEAN_PROC_LINKS": "1"}):
+                        m = load_agent_clean()
+                    fd = proc / "4242" / "fd" / "3"
+                    real_stat = os.stat
+                    failed: list[str] = []
+
+                    def stat(path: Any, *args: Any, fd: Path = fd, vanishes: int = vanishes, **kwargs: Any) -> Any:
+                        if str(path) == str(fd) and len(failed) < vanishes:
+                            failed.append(str(path))
+                            fd.unlink()  # closed, and the number taken by another file
+                            fd.symlink_to(dead / "reopened" if vanishes == 1 else dead / "open")
+                            raise FileNotFoundError(2, "No such file or directory", str(path))
+                        return real_stat(path, *args, **kwargs)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "stat", side_effect=stat):
+                        m.scan_host(scan)
+                    scan.finish()
+                    if stops:
+                        self.assertEqual(len(failed), m.READS)
+                        self.assertTrue(any(f"{fd} (" in p and "listed again each of the" in p for p in scan.problems), scan.problems)
+                    else:
+                        self.assertEqual(scan.problems, [])
+                        self.assertIsNotNone(scan.user_of(str(dead / "reopened")))
+
     def test_a_map_that_vanishes_counts_while_any_thread_of_the_process_lives(self) -> None:
         # Sol's check of 5ca1a66a: a map's link is the process's (map_files), so its vanishing was
         # skipped when the leader was leaving, though a worker that still runs maps the file. A map is
