@@ -6,7 +6,7 @@ Read before you brief `ce-babysit-pr`, start a watcher, diagnose a silent one, o
 
 Give `ce-babysit-pr` these instructions before its first tick:
 
-1. No automatic base update. `mergeStateStatus: BEHIND` alone is no reason: no `update-branch`, no base merge nobody asked for. For a real conflict, or a base change the PR needs to build or pass, message the person who owns the work and integrate only when they decide to.
+1. No automatic base update: no `update-branch` and no base merge of your own. Where "When to integrate the base" in `landing-a-pr`'s `references/history-and-pushes.md` gives a reason, message the person who owns the work and integrate only when they decide to.
 2. Wake on the PR's Envoy topic (`skill://envoy`, "Wait for CI or a merge") and run `pr-snapshot watch` in the background. Do not block on `gh pr checks --watch`, `gh run watch` or a sleep loop: the turn misses review events. On a repo our GitHub App is not installed on (every upstream project) the subscription is accepted but never fires (`skill://envoy`, "Subscribe to a topic"). There, `pr-snapshot watch` or another timed re-check is the only wake.
 3. When one check completes, wait without a full tick until every expected check is present and done: each check the branch rules require (`gh pr checks <N> -R <owner>/<repo> --required`) and each check the previous head ran. Tick then, on a review event, or on a push. Zero checks is not "all passed".
 4. Skip your checkout step; edit the PR title, body and `## Verification` directly. Your sub-skills do not approve gated runs or merge.

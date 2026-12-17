@@ -54,5 +54,5 @@ Their own required checks and reviews.
 Merge a PR that adds or changes a database migration by hand (`gh pr merge <N> --squash --match-head-commit <sha>`), not with auto-merge, until the repo has a merge-time migration check: two auto-merged migration PRs can leave main with two migration heads.
 
 1. Check that main has one migration head and the PR builds on it, then merge at once.
-2. If main's head moved, merge main into the branch, run `alembic merge heads`, push, and merge by hand when green.
+2. If main's migration head moved, merge main into the branch, run `alembic merge heads`, push, and merge by hand when green.
 3. Do not re-parent or renumber an existing migration.

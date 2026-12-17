@@ -5,7 +5,7 @@
 - Look for this session's PR first: `git branch -vv`, `gh pr view`, `gh pr list --author @me`. Fold same-line work in with a push, then `gh pr edit`. No sibling one-off PRs.
 - Use `gh-stack` only for dependent work that lands as one reviewed unit. Keep an unmerged base to what the PRs above it need, hand it to `landing-a-pr` as soon as its own proof and review pass, without waiting for the PRs above it, and split off what does not need it.
 - Size the PR before review: split where each piece can be verified alone. Ship the pieces in dependency order and rebase the rest onto each merged one. A slice no caller reaches yet may merge alone, if you ran the production path and it still behaves as before.
-- Fix correctness findings before merge. Push once per review round.
+- Fix correctness findings before merge.
 - With no PR yet:
 
   ```bash
@@ -14,14 +14,15 @@
   gh pr list --head <name>     # read the URL here, not from the create output
   ```
 
-- Where the repository's CI skips a draft and you will still push before the PR is ready, add `--draft` and check each push with the build tool's test of the targets it reaches. Run `gh pr ready <N>` once, when step 4's proof and the review pass: each push to a ready PR starts its CI again.
+- Where the repository's CI skips a draft and you will still push before the PR is ready, add `--draft`. Run `gh pr ready <N>` once, when step 4's proof and the review pass.
 - From a jj workspace git's HEAD is detached, so `gh pr create` needs `--head <bookmark>`.
 - In a box or worktree that is not your shell's own, use `gh -R <owner>/<repo>`. Never export `GIT_DIR` or `GIT_WORK_TREE`.
 
 ## Which checks
 
-- Run the fast steps of the CI workflow that gates the changed paths: lint, type, package-local unit lanes. Add browser or e2e suites for a frontend. Skip the full matrix, deploys and image builds.
-- Scope: the changed packages and every test file that imports a changed module:
+Run the CI workflow's own commands for what the change reaches, outside the agent shell (below), within your machine's limits. Skip the full matrix, deploys and image builds. Name in `## Verification` each reached test this machine cannot run; the PR's CI run at the head is its result.
+
+- **The tests the change reaches:** the lint, format and typecheck commands the workflow runs on the changed paths, the tests of each changed file, its callers' tests, and tests that list or count members (registries, inventories) that an addition, deletion, move or shared-factory argument touches. Search for a sibling entry and the old module name to find them. Where the build tool selects tests (Bazel), run its test of the targets the change reaches. When every render or import reads the changed config or helper, run the whole package once. Add browser or e2e suites for a frontend.
 
   ```bash
   grep -rl '<module names>' tests | xargs pytest -q

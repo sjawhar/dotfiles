@@ -4,7 +4,7 @@ Read before you resolve a conflict, integrate a base, change a stack, or push af
 
 ## When to integrate the base
 
-- Integrate for a real conflict, a required dependency, or a decision by the person who owns the work (or the stack's owner); not only to be up to date.
+- Integrate the base only for a real conflict (`git merge-tree --write-tree` of the head onto the base's tip shows it), a check that needs the base's newer code and cannot pass on an unpushed merge tree, a base rule that requires an up-to-date branch once nothing else blocks the merge (GitHub then reports `mergeStateStatus: BEHIND`), a merge queue that requires it, or a decision by the person who owns the work (or the stack's owner). The branch's age or a time window alone is no reason.
 - Never rewrite another session's stack.
 - When another session rewrites the parent PR, ask it for one parent sha it will not change before your next push, and build only on that sha.
 - After a parent squash-merges, its old commits are not ancestors of the squash commit, though their content is there. Diagnose duplicate content before you pick a fix; do not replay or discard another session's commits on an ancestry guess.
