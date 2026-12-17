@@ -1891,6 +1891,57 @@ class HostScan(unittest.TestCase):
                     else:
                         self.assertEqual(scan.problems, [])
 
+    def test_a_map_that_vanishes_counts_while_any_thread_of_the_process_lives(self) -> None:
+        # Sol's check of 5ca1a66a: a map's link is the process's (map_files), so its vanishing was
+        # skipped when the leader was leaving, though a worker that still runs maps the file. A map is
+        # gone only when the whole process is, or when its maps, read again, no longer list it.
+        for unmapped in (False, True):
+            with self.subTest(unmapped=unmapped):
+                self.vanishing_map(unmapped)
+
+    def vanishing_map(self, unmapped: bool) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            dead.mkdir()
+            live = dead / "live"
+            _ = live.write_text("x", encoding="utf-8")
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), live, self.real_mount_id(dead))
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):  # the leader is a zombie
+                _ = (at / "stat").write_text("4242 (x) Z 1 1 1 0 -1 0\n", encoding="utf-8")
+            worker = d / "task" / "4243"
+            (worker / "fd").mkdir(parents=True)
+            (worker / "fdinfo").mkdir()
+            _ = (worker / "stat").write_text("4243 (x) S 1 1 1 0 -1 0\n", encoding="utf-8")
+            for name, target in (("cwd", Path(tmp)), ("root", Path("/")), ("exe", Path(sys.executable))):
+                (worker / name).symlink_to(target)
+            _ = (worker / "maps").write_text(f"00001000-00002000 r--p 00000000 00:00 0 {live}\n", encoding="utf-8")
+            for name in ("cmdline", "environ"):
+                _ = (worker / name).write_text("", encoding="utf-8")
+            (d / "map_files").mkdir()
+            (d / "map_files" / "1000-2000").symlink_to(live)
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            target, real_stat = str(d / "map_files" / "1000-2000"), os.stat
+
+            def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == target:
+                    if unmapped:  # the worker unmapped it (or exec'd) after its maps were read
+                        _ = (worker / "maps").write_text("", encoding="utf-8")
+                    raise FileNotFoundError(2, "No such file or directory", target)
+                return real_stat(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "stat", side_effect=stat):
+                m.scan_host(scan)
+            scan.finish()
+            if unmapped:
+                self.assertEqual(scan.problems, [])
+            else:
+                self.assertTrue(any(f"{target} ({live})" in p and "vanished while its thread lives" in p for p in scan.problems),
+                                scan.problems)
+
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
         # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and

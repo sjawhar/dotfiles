@@ -491,6 +491,23 @@ def live_dir(pid_dir: str) -> str | None:
     return None
 
 
+def map_range(field: str) -> str:
+    """A maps line's address range as map_files names it: without the leading zeros maps prints."""
+    start, _, end = field.partition("-")
+    try:
+        return f"{int(start, 16):x}-{int(end, 16):x}"
+    except ValueError:
+        return field
+
+
+def leaving_or_unread(task_dir: str) -> bool:
+    """leaving(TASK_DIR), and False when its state cannot be read: such a task counts as live."""
+    try:
+        return leaving(task_dir)
+    except OSError:
+        return False
+
+
 def exited(pid_dir: str) -> bool:
     """True when the process is gone or every thread of it is exiting (`live_dir`). One whose
     state cannot be read counts as alive."""
@@ -949,11 +966,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         for line in f.read().decode(errors="replace").splitlines():
             parts = line.split(None, 5)
             if len(parts) == 6:  # each mapped file is checked once, through its first range
-                # map_files is the process's (a thread has none), and names a range without the
-                # leading zeros maps prints.
-                start, _, end = parts[0].partition("-")
-                ranged = f"{int(start, 16):x}-{int(end, 16):x}" if start and end else parts[0]
-                add(parts[5], "file", None if parts[5] in mapped else os.path.join(d, "map_files", ranged))
+                # map_files is the process's (a thread has none).
+                add(parts[5], "file", None if parts[5] in mapped else os.path.join(d, "map_files", map_range(parts[0])))
                 mapped.add(parts[5])
     add_cmdline(scan, src, add)
     with open(os.path.join(src, "environ"), "rb") as f:
@@ -1024,11 +1038,25 @@ def scan_host(scan: Scan) -> None:
                         scan.problems.append(f"cannot list {owner} again after {link} vanished: {err}")
                         return
                 owner = os.path.dirname(owner)
-            try:
-                if leaving(owner):
-                    return  # the thread exits, or begins to: it holds nothing it will use
-            except OSError:
-                pass
+            if table == "map_files":
+                # A map is the process's, read through a live thread of it (a zombie leader maps
+                # nothing): one its maps no longer list was unmapped since (munmap, exec).
+                try:
+                    reader = live_dir(owner)
+                    if reader is None:
+                        return  # every thread of it is leaving
+                    with open(os.path.join(reader, "maps"), "rb") as f:
+                        if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
+                            return
+                except (FileNotFoundError, ProcessLookupError):
+                    pass  # gone or going: asked below
+                except OSError as err:
+                    scan.problems.append(f"cannot read the maps of {owner} again after {link} vanished: {err}")
+                    return
+            # A map is gone only with the process's last thread, though its leader is a zombie;
+            # anything else is its thread's.
+            if exited(owner) if table == "map_files" else leaving_or_unread(owner):
+                return  # it exits, or begins to: it holds nothing it will use
             scan.problems.append(f"{link} ({path}) vanished while its thread lives: {e}")
 
         if not CHECK_LINKS:
