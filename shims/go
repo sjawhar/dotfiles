@@ -247,13 +247,19 @@ remove_private_dirs() {
 trap remove_private_dirs EXIT
 
 # Each flag that clears a cache names it: -cache, -fuzzcache and -testcache act on GOCACHE,
-# -modcache on GOMODCACHE. The shim does not read flags as go does (a flag's value can be "-cache",
-# and GOFLAGS has quoting and newlines). It looks for the words instead: when the arguments after
-# `clean`, GOFLAGS or a GOFLAGS line of Go's env file hold "cache" anywhere, GOCACHE gets a new
-# empty directory, and when they hold "modcache", GOMODCACHE does too. go matches a flag's name
-# only as written, so a clean whose words hold neither clears no cache, and it keeps the caches it
-# has: an empty module cache would make go fetch every module a package clean loads.
+# -modcache on GOMODCACHE. The shim does not read flags as go does: a flag's value can be "-cache",
+# and GOFLAGS has quoting and newlines, and an earlier version that read them was got past each way.
+# It looks for the words instead, in any letter case: when the arguments after `clean`, GOFLAGS or
+# a GOFLAGS line of Go's env file hold "cache" anywhere, GOCACHE gets a new empty directory, and
+# when they hold "modcache", GOMODCACHE does too.
+# Do not make this a flag parser. The check is sound as it stands: go takes a flag's name only as
+# written, with no abbreviation and no response file, and those three places are the only ones a
+# flag of go clean comes from, so every flag that clears a cache holds "cache" in one of them. A
+# word that only contains it (a package path) costs one empty directory. A clean whose words hold
+# neither clears no cache, and it keeps the caches it has: an empty module cache would make go
+# fetch every module a package clean loads.
 words="${*:sub+1} ${GOFLAGS:-} $file_goflags"
+words="${words,,}"
 if [[ "$words" == *cache* ]]; then
     go_env GOCACHE
     if [[ -z "$REPLY" ]]; then

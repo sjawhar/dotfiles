@@ -134,6 +134,7 @@ class GoShim(BoundedTestCase):
         cases: tuple[tuple[str, list[str], dict[str, str]], ...] = (
             ("-cache", ["clean", "-cache"], {}),
             ("--cache", ["clean", "--cache"], {}),
+            ("any letter case", ["clean", "-CACHE"], {"GOFLAGS": "-x"}),
             ("-fuzzcache", ["clean", "-fuzzcache"], {}),
             ("-testcache", ["clean", "-testcache"], {}),
             ("a later -cache=false is the value of -tags", ["clean", "-cache", "-tags", "-cache=false"], {}),
