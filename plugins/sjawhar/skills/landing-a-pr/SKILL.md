@@ -22,7 +22,6 @@ You make the PR ready; auto-merge (`gh pr merge --auto`) merges it. `ce-babysit-
 - After the required checks and review pass, merge instead of pushing more: each push restarts every check. Push first only a fix for a defect that would do harm once merged (wrong behavior, a security hole, bad data), with the other fixes folded in; with no such fix, they go in one follow-up PR.
 
 Read `references/repo-merge-rules.md` before you change an enabled auto-merge, merge in a repo another person maintains, when GitHub refuses an admin action or an approval, and for a PR that adds or changes a database migration.
-Each repo's own required checks and reviews decide.
 
 ## 1. Before the watch starts
 
