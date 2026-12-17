@@ -15,6 +15,6 @@ Before an ask, read who it will actually reach:
 dispatch read --issue <KEY> | grep -E '^(Assignee|Claimed)'
 ```
 
-- **Meant for an agent?** Do not use an ask (`skill://dispatch`, "Asks and ask blocks").
+- **Meant for an agent?** Do not use an ask (`skill://using-dispatch`, "Keep waits visible").
 - **Meant for a person who is not the assignee?** The ask will not reach them. Say the name in a comment on the issue instead, or open the ask on an issue that person is assigned.
 - **Meant for the assignee?** Go ahead.
