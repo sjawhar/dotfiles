@@ -2982,9 +2982,11 @@ class InProcess(unittest.TestCase):
         self.assertTrue((sibling / "work").is_dir())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
 
-    def live_process(self, args: list[str], cwd: Path) -> None:
-        """A live Python process running ARGS (its code first) in CWD, once it says it is ready."""
-        p = subprocess.Popen([sys.executable, "-c", *args], cwd=cwd, stdout=subprocess.PIPE, text=True)
+    def live_process(self, args: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
+        """A live Python process running ARGS (its code first) in CWD, with ENV added to its
+        environment, once it says it is ready."""
+        p = subprocess.Popen([sys.executable, "-c", *args], cwd=cwd, stdout=subprocess.PIPE, text=True,
+                             env={**os.environ, **(env or {})})
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         assert p.stdout is not None
@@ -3064,6 +3066,44 @@ class InProcess(unittest.TestCase):
             return self.host_scan()
 
         with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(*actives)
+        self.assertTrue(all((a / "work").is_dir() for a in actives))
+        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+
+    def test_no_resolution_stands_for_another_processs(self) -> None:
+        # Sol's check of 6475b51a: two live processes with the same LOOKUP=<tmp>/here/reference in
+        # their environment; resolved to a/active for the first, the link was retargeted to b/active
+        # before the second, and the scan skipped the second resolution of the same spelling. Every
+        # occurrence is resolved now.
+        here = self.root / "here"
+        here.mkdir()
+        actives = [self.root / "a" / "active", self.root / "b" / "active"]
+        for active in actives:
+            (active / "work").mkdir(parents=True)
+        reference = here / "reference"
+        reference.symlink_to(actives[0])
+        for _ in range(2):
+            self.live_process(["import time; print('in', flush=True); time.sleep(60)"], self.root,
+                              {"LOOKUP": str(reference)})
+        retargeted: list[bool] = []
+        real_names_of = self.m.Scan.names_of
+
+        def names_of(scan: Any, path: str) -> Any:
+            names = real_names_of(scan, path)
+            if path == str(reference) and not retargeted:  # after the first resolution, before the second
+                reference.unlink()
+                reference.symlink_to(actives[1])
+                retargeted.append(True)
+            return names
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            reference.unlink()
+            reference.symlink_to(actives[0])
+            retargeted.clear()
+            return self.host_scan()
+
+        with mock.patch.object(self.m.Scan, "names_of", names_of), mock.patch.object(self.m, "live_read", side_effect=read), \
                 contextlib.redirect_stdout(io.StringIO()):
             step = self.folders(*actives)
         self.assertTrue(all((a / "work").is_dir() for a in actives))

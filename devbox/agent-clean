@@ -143,7 +143,8 @@ the root (a chrooted process of this namespace too), symlinks followed, an absol
 root. On a procfs, `self` and `thread-self` are that process's and thread's numbers there (by their
 NSpid and start time), and a process's own links (cwd, root, exe, fd/N, so /dev/fd/63 too) are
 followed as the kernel follows them; a procfs `self` whose process cannot be placed there makes the
-read incomplete. No walk is shared between threads: each walks every path it names. What a walk
+read incomplete. No walk or resolution stands for another's: every occurrence of a path, in every
+thread and process, is resolved again, and only what it resolves to is shared. What a walk
 reaches is held by the name the kernel gives it, or by its inode. A chrooted process
 of this namespace is read as a view of its own, like a container's.
 
@@ -654,14 +655,14 @@ class Scan:
         self.processes = 0
         self.fds = 0
         self.taken = time.monotonic()
-        self.seen: set[tuple[str, str]] = set()
 
     def add(self, path: str, kind: str = "named") -> None:
         """PATH, as a process holds it: KIND "tree" (its working directory or root), "exe", "file"
         (open or mapped), or "named" (in its arguments or environment, or a container's mount)."""
-        if not path.startswith("/") or (path, kind) in self.seen:
+        if not path.startswith("/"):
             return
-        self.seen.add((path, kind))
+        # Resolved at every occurrence: the same spelling may name another object for the next
+        # process (a symlink retargeted between them); only what it resolves to is shared.
         path = path.removesuffix(" (deleted)")
         for p in self.names_of(path):
             self.hold(p, kind)
@@ -1314,14 +1315,16 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     scan.fds += len(fds)
     for fd in fds:
         read_fd(scan, add, os.path.join(fd_dir, fd), os.path.join(src, "fdinfo", fd))
-    mapped: set[str] = set()
+    mapped: set[tuple[str, str, str]] = set()
     with open(os.path.join(src, "maps"), "rb") as f:
         for line in f.read().decode(errors="replace").splitlines():
             parts = line.split(None, 5)
             if len(parts) == 6:  # each mapped file is checked once, through its first range
-                # map_files is the process's (a thread has none).
-                add(parts[5], "file", None if parts[5] in mapped else os.path.join(d, "map_files", map_range(parts[0])))
-                mapped.add(parts[5])
+                # By the device and inode maps gives it, not its name alone: a file replaced at the
+                # same name and mapped again is another file. map_files is the process's (a thread has none).
+                mapping = (parts[3], parts[4], parts[5])
+                add(parts[5], "file", None if mapping in mapped else os.path.join(d, "map_files", map_range(parts[0])))
+                mapped.add(mapping)
     add_cmdline(scan, src, add)
     texts = walked_args(src)
     for thread in live:  # each argument, as each live thread's kernel resolves it
