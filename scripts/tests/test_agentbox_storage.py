@@ -66,6 +66,16 @@ class BoxStorage(unittest.TestCase):
         # A bare name: docker removes the image's OMP_PROFILE (legion) when it has none of its own.
         self.assertEqual(args[args.index("OMP_PROFILE") - 1], "-e")
 
+    def test_environment_names_the_boxs_own_directory_for_mise_to_trust(self):
+        """The entrypoint adds AGENTBOX_WORKSPACE to mise's trusted paths: the box's own directory,
+        which holds its clones, and not a directory above it."""
+        result = self.run_shell('NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; session_env agentbox-trusttest')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = result.stdout.splitlines()
+        workspace = [x for x in args if x.startswith("AGENTBOX_WORKSPACE=")]
+        self.assertEqual(workspace, [f"AGENTBOX_WORKSPACE={self.root / 'boxes/agentbox-trusttest'}"])
+        self.assertEqual(args[args.index(workspace[0]) - 1], "-e")
+
     def test_the_checkout_defaults_to_the_one_this_script_is_in(self):
         """The pod image runs the launcher through /opt/sami/bin/agentbox, a link into its checkout,
         with no DOTFILES_DIR and no ~/.dotfiles: $HOME/.dotfiles as the default made it die sourcing

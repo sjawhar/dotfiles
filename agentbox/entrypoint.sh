@@ -205,6 +205,22 @@ mountpoint -q "$HOME/.ssh" && ssh_shared=1
 AGENTBOX_SSH_SHARED="$ssh_shared" /usr/local/bin/box-ssh-config "$HOME" "$AGENTBOX_USER" || \
     echo "agentbox: no ssh config written; \`ssh sami-rocqperf\` from this box may be refused" >&2
 
+# mise trusts this box's own directory (AGENTBOX_WORKSPACE), which holds the clones `agentbox new
+# <repo>` makes, as the host's mise trusts ~/src. The image's global config
+# (MISE_GLOBAL_CONFIG_FILE) is paranoid and trusts only its own roots, so a clone's mise.toml read
+# "Config files in ... are not trusted", and shims/omp, which runs `mise env` in the clone, ended
+# the session at once (2026-12-17). MISE_TRUSTED_CONFIG_PATHS cannot carry the path: it replaces
+# the config's list instead of adding to it, and shims/omp unsets it. `mise settings add` appends
+# to this container's copy of the global config, which no other box reads; it runs as the session
+# user, who owns that file, from /, so it reads no workspace config. A failure is said, not fatal.
+if [[ -z "${AGENTBOX_WORKSPACE:-}" ]]; then
+    echo "agentbox: AGENTBOX_WORKSPACE is not set, so mise trusts no clone in this box" >&2
+elif ! mise_trust="$(setpriv --reuid="$AGENTBOX_USER" --regid="$AGENTBOX_USER" --init-groups --reset-env \
+        env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" MISE_GLOBAL_CONFIG_FILE="${MISE_GLOBAL_CONFIG_FILE:-}" \
+        mise settings add trusted_config_paths "$AGENTBOX_WORKSPACE" 2>&1)"; then
+    echo "agentbox: mise does not trust $AGENTBOX_WORKSPACE, so a mise config in this box's clones reads 'not trusted' and an omp started there exits: $mise_trust" >&2
+fi
+
 # The session's HOME starts empty, and omp's bash tool reads its functions from ~/.bashrc alone:
 # the image user's .bashrc (agentbox/Dockerfile) gives a non-interactive shell mise's not-found
 # handler, which installs a pin the image leaves out at its first call.

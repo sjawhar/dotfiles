@@ -12,6 +12,9 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   out installs in the box at its first call and is lost with the box. The host's mise store (`~/.mise`,
   `~/.cache/mise`, `~/.config/mise`) and mise's rust homes (`~/.cargo`, `~/.rustup`) are not mounted, so a
   write there stays in the box. The host's own tools in `~/.local/bin` come last on the box's `PATH`.
+  mise trusts the box's own directory, which holds its clones, beside the roots the image's global config
+  trusts, as the host's mise trusts `~/src` (`agentbox/entrypoint.sh`); a mise config anywhere else in the box
+  stays untrusted.
 - Host services come in through relays: the session bus (so the GNOME keyring, and every tool that keeps its
   login there, work unchanged), the cloud metadata service, the Envoy API, the host's tmux server, and the
   [forward](../forward/) channels, which carry the laptop's YubiKey (PC/SC) and browser. The secretsd socket is

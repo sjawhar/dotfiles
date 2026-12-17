@@ -2814,6 +2814,10 @@ session_env() {
     e+=(-e "AGENTBOX_FORWARD_CHANNELS=$(IFS=,; echo "${relays[*]}")")
     e+=(-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=include.path -e "GIT_CONFIG_VALUE_0=$DOTFILES_DIR/gh-app-routes.gitconfig")
     e+=(-e "AGENTBOX_BOX=$box" -e AGENTBOX_USER=ubuntu)
+    # The box's own directory, which holds the clones cmd_new makes ($BOXES/<box>/<repo>) at the
+    # same path in the box: the entrypoint adds it to mise's trusted paths, as the host's mise
+    # trusts ~/src (agentbox/entrypoint.sh).
+    e+=(-e "AGENTBOX_WORKSPACE=$BOXES/$box")
     # The machine the box runs on, since the box's own hostname is its name: what a marker of
     # `move --to` names as `from=`, which agentbox-run.ts and agent-session compare with it.
     e+=(-e "AGENTBOX_HOST=${AGENTBOX_HOST:-$(hostname -s)}")
