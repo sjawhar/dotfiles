@@ -35,7 +35,9 @@ The steps, biggest first:
   worktrees  each linked git worktree with no uncommitted change, no untracked file, no commit on
              HEAD that is on neither a remote branch nor a local one, no commit its HEAD reflog names
              that no branch, tag or remote branch has, no repository with work anywhere in it (ignored folders
-             too), and, in a jj workspace, no unpushed change, through `git worktree remove`; one
+             too), no ignored file outside the build outputs REGENERABLE names (node_modules,
+             target, .venv, dist, build, bazel-*, ...), and, in a jj workspace, no unpushed change,
+             through `git worktree remove`; one
              git refuses to remove (locked, changed since, holding a submodule) is kept
   temp       each top-level entry of the temporary and session roots in which nothing changed for
              AGENT_CLEAN_TEMP_AGE seconds (2 days), with no OWNER file (one keeps the entry: a lane
@@ -947,6 +949,26 @@ def step_buck2(step: Step) -> None:
         step.ok = remove(out, step.apply) and step.ok
 
 
+# What an ignored entry of a worktree may be and still go with it: outputs a build or tool makes
+# again. Any other ignored entry (an .env, data, notes under an ignored folder) keeps the worktree.
+REGENERABLE = {"node_modules", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "dist",
+               "build", "buck-out", ".gradle", ".next", ".turbo", ".cache"}
+
+
+def ignored_keep(tree: str) -> str | None:
+    """Why the worktree at TREE stays for its ignored files, which `git status` does not show and
+    `git worktree remove` deletes: one that lies in none of the REGENERABLE outputs (nor a bazel-*)."""
+    args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]
+    r = as_owner(tree, ["git", "--no-optional-locks", "-C", tree, *args], timeout=GIT_SECONDS)
+    if r is None or r.returncode != 0:
+        return f"`git {' '.join(args)}` failed in {tree}"
+    others = [e.rstrip("/") for e in r.stdout.splitlines()
+              if e and not any(part in REGENERABLE or part.startswith("bazel-") for part in e.rstrip("/").split("/"))]
+    if others:
+        return f"ignored files that are not build outputs: {', '.join(others[:5])}{' ...' if len(others) > 5 else ''}"
+    return None
+
+
 def step_worktrees(step: Step) -> None:
     trees: list[str] = []
     for root in roots("AGENT_CLEAN_WORKTREE_ROOTS", f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt"):
@@ -969,13 +991,12 @@ def step_worktrees(step: Step) -> None:
             # `git worktree remove` takes ignored files too, and a repository may sit in one.
             found, nested, _ = walk_folder(tree, None, None, walk_seconds)
             why = found or repos_work(tree, [(kind, repo) for kind, repo in nested if repo != tree])
+        why = why or ignored_keep(tree)
         if why:
             step.keep(tree, why)
             continue
-        ignored = as_owner(tree, ["git", "--no-optional-locks", "-C", tree, "status", "--porcelain=v1", "--ignored=matching"])
-        count = sum(line.startswith("!!") for line in ignored.stdout.splitlines()) if ignored and ignored.returncode == 0 else "?"
         if not step.apply:
-            say(f"would remove {tree} (ignored entries in it: {count})")
+            say(f"would remove {tree}")
             continue
         common = as_owner(tree, ["git", "-C", tree, "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=60)
         r = as_owner(tree, ["git", "-C", tree, "worktree", "remove", tree], timeout=36000)
@@ -988,7 +1009,7 @@ def step_worktrees(step: Step) -> None:
             say(f"FAILED to remove {tree}: {said}")
             step.ok = False
             continue
-        say(f"removed {tree} (ignored entries in it: {count})")
+        say(f"removed {tree}")
         if common is not None and common.returncode == 0:
             _ = as_owner(common.stdout.strip(), ["git", "--git-dir", common.stdout.strip(), "worktree", "prune"], timeout=600)
 

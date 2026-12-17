@@ -879,6 +879,34 @@ class AgentClean(unittest.TestCase):
         self.assertRegex(r.stdout, f"keep {trees}/reset: .*its HEAD reflog names a commit that no branch, tag or remote branch has")
         self.assertRegex(r.stdout, f"keep {trees}/locked: git worktree remove refused it: .*locked")
 
+    def test_worktrees_keep_ignored_files_that_are_not_build_outputs(self) -> None:
+        # Sol's re-check of e463e780: a clean, pushed worktree with `private/` ignored lost an unpushed
+        # `private/draft.md`, since `git status` shows no ignored file. A worktree whose only ignored
+        # entries are build outputs still goes.
+        main = self.pushed_clone(self.root / "src" / "repo")
+        _ = (main / ".gitignore").write_text("private/\nnode_modules/\n.env\n", encoding="utf-8")
+        _ = self.git("add", ".gitignore", cwd=main)
+        _ = self.git("commit", "-qm", "ignore", cwd=main)
+        _ = self.git("push", "-q", "origin", "HEAD:main", cwd=main)
+        trees = main / ".worktrees"
+        for name in ("notes", "env", "outputs"):
+            _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
+        (trees / "notes" / "private").mkdir()
+        _ = (trees / "notes" / "private" / "draft.md").write_text("notes\n", encoding="utf-8")
+        _ = (trees / "env" / ".env").write_text("TOKEN=x\n", encoding="utf-8")
+        (trees / "outputs" / "node_modules" / "left-pad").mkdir(parents=True)
+        _ = (trees / "outputs" / "node_modules" / "left-pad" / "index.js").write_text("x\n", encoding="utf-8")
+        r = self.clean("worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {trees}/notes: ignored files that are not build outputs: private", r.stdout)
+        self.assertIn(f"keep {trees}/env: ignored files that are not build outputs: .env", r.stdout)
+        self.assertIn(f"would remove {trees}/outputs", r.stdout)
+        r = self.clean("--apply", "worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((trees / "notes" / "private" / "draft.md").exists(), r.stdout)
+        self.assertTrue((trees / "env" / ".env").exists(), r.stdout)
+        self.assertFalse((trees / "outputs").exists(), r.stdout)
+
     # --- docker --------------------------------------------------------------------------------
 
     def images(self) -> dict[str, str]:
