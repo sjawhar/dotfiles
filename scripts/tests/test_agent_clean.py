@@ -3205,6 +3205,40 @@ class InProcess(unittest.TestCase):
         self.assertEqual(list(opened.iterdir()), [])
         self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False))
 
+    def test_a_leftover_recorded_through_its_filesystems_root_goes_back(self) -> None:
+        # Review of 6c57232c: a staged name records the path through its filesystem's root mount
+        # (/mnt/nvme/home/u/... where /home is a bind of /mnt/nvme/home), which never matched a ~
+        # setting as text, and the inode check needed the parent, gone with .worktrees: the leftover
+        # stayed staged and every run failed. Now the settings are matched against the path as each
+        # bind shows it too, and the inode check runs from the nearest ancestor that exists.
+        nvme, home = self.root / "nvme", self.root / "home"  # home: a bind of nvme's /home, not on disk here
+        (nvme / "home" / "u" / "src" / "repo").mkdir(parents=True)
+        bind_case = nvme / "home" / "u" / "src" / "repo" / ".worktrees" / "a"
+        q_bind = self.quarantined(bind_case)
+        q_bind.mkdir()
+        mounts = [self.m.Mount("1", "0", "/", "0:1", "/", None), self.m.Mount("10", "1", str(nvme), "9:9", "/", None),
+                  self.m.Mount("11", "1", str(home), "9:9", "/home", None)]
+        roots = {"AGENT_CLEAN_BUCK_ROOTS": str(home / "u" / "src"),
+                 "AGENT_CLEAN_WORKTREE_ROOTS": f"{home / 'u' / 'src' / '*' / '.worktrees'} {home / 'u' / '.worktrees'}"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, roots), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
+                contextlib.redirect_stdout(out):
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue(bind_case.is_dir())
+        self.assertFalse(q_bind.exists())
+        # The same through an existing root's directory on the way: a setting that names the root
+        # through a symlink, so not as text, and the leftover's parent gone.
+        real = self.root / "real"
+        (real / "src" / "repo").mkdir(parents=True)
+        (self.root / "link").symlink_to(real)
+        inode_case = real / "src" / "repo" / ".worktrees" / "b"
+        q_inode = self.quarantined(inode_case, "def")
+        q_inode.mkdir()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BUCK_ROOTS": str(self.root / "link" / "src")}), \
+                contextlib.redirect_stdout(out):
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue(inode_case.is_dir())
+
     def test_a_leftover_for_a_path_under_no_root_is_left(self) -> None:
         # Review of 76c5d6b5: recovery moved back whatever path a staged name decoded to. Only a path
         # under a root of a step that stages directories goes back; any other is left, and said.

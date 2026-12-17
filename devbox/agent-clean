@@ -121,9 +121,10 @@ reads held; then rm, or it is moved back. A directory goes only after a read beg
 and still within the guard age when its rm starts (read again, up to READS times, else kept), with
 the memory pressure waited out first. The next removing run moves back what a run left staged, found
 in .agent-clean-staging at every filesystem's root mount whatever the roots are now, never over
-anything, and only to a path under a root of a step that stages directories (any other it leaves,
-and reports). A move back opens the old path's parent part by part from / without following a symlink,
-making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
+anything, and only to a path under a root of a step that stages directories: by its setting's text,
+for the path or the path as a bind of its filesystem shows it, or by an existing root on the way to
+the path's nearest existing ancestor (any other it leaves, and reports). A move back opens the old
+path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
 its worktrees is staged (by the repository's device and inode, recorded when each was staged; a
 staged directory of a repository not known, an earlier run's say, counts as one of them). stale-tmp unlinks single files
@@ -1831,19 +1832,44 @@ def staged() -> list[tuple[str, str]]:
     return found
 
 
+def seen_at(path: str) -> list[str]:
+    """PATH, and the same directory as each bind of part of its filesystem shows it (the reverse of
+    staging_dir's mapping: a staged name records a path through its filesystem's root mount, as
+    /mnt/nvme/home/... where /home is a bind of /mnt/nvme/home), from this process's mount table;
+    PATH alone when that cannot be read. The table is read as text: PATH need not exist."""
+    try:
+        host = mountinfo("/proc/self/mountinfo")
+    except OSError:
+        return [path]
+    mount = walk(mount_tree(host), path)
+    if mount is None:
+        return [path]
+    inside = os.path.normpath(os.path.join(mount.root, os.path.relpath(path, mount.point)))
+    found = [path]
+    for m in host:
+        rel = os.path.relpath(inside, m.root)
+        if m.dev != mount.dev or rel == ".." or rel.startswith("../"):
+            continue
+        alias = os.path.normpath(os.path.join(m.point, rel))
+        if alias not in found:
+            found.append(alias)
+    return found
+
+
 def under_a_root(path: str) -> bool:
-    """True when PATH is under a root of a step that stages directories: under a word of its setting
-    (root_words; a glob matched part by part), so a root gone since still counts, or with one of its
-    roots there now (roots) on the way to PATH's parent from / (open_dir), so a path through a
-    filesystem's root mount (staging_dir) counts too."""
-    parts = [p for p in path.split("/") if p]
+    """True when PATH is under a root of a step that stages directories: PATH, or PATH as a bind
+    shows it (seen_at), under a word of its setting (root_words; a glob matched part by part), so a
+    root gone since still counts; or one of its roots there now (roots) on the way from / to PATH's
+    nearest ancestor that exists (open_dir), so a path through a filesystem's root mount counts too."""
     ids: set[tuple[int, int]] = set()
+    seen = [[p for p in alias.split("/") if p] for alias in seen_at(path)]
     for name in ROOT_SETTINGS:
         if name == "AGENT_CLEAN_STALE_ROOTS":
             continue  # stale-tmp removes files, never stages a directory
         for word in root_words(name):
             want = [w for w in word.split("/") if w]
-            if os.path.isabs(word) and len(parts) > len(want) and all(fnmatch.fnmatchcase(p, w) for p, w in zip(parts, want)):
+            if os.path.isabs(word) and any(len(parts) > len(want) and all(fnmatch.fnmatchcase(p, w) for p, w in zip(parts, want))
+                                           for parts in seen):
                 return True
         try:
             for root in roots(name):
@@ -1852,10 +1878,17 @@ def under_a_root(path: str) -> bool:
                 ids.add(chain[-1])
         except (ValueError, OSError):
             continue
-    try:
-        fd, chain = open_dir(os.path.dirname(path))
-    except OSError:
-        return False
+    ancestor = os.path.dirname(path)
+    while True:
+        try:
+            fd, chain = open_dir(ancestor)
+            break
+        except FileNotFoundError:
+            if ancestor == "/":
+                return False
+            ancestor = os.path.dirname(ancestor)  # gone since: an ancestor under a root holds it too
+        except OSError:
+            return False  # a symlink on the way, say
     os.close(fd)
     return bool(ids & set(chain))
 
