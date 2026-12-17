@@ -677,6 +677,34 @@ def mountinfo(path: str) -> list[Mount]:
     return found
 
 
+def mount_tree(mounts: list[Mount]) -> dict[tuple[str, str], list[Mount]]:
+    """MOUNTS by the mount they are mounted on ("" for one whose parent the table does not show: the
+    root, or what a chroot shows) and their mount point, for walk()."""
+    ids = {m.id for m in mounts}
+    kids: dict[tuple[str, str], list[Mount]] = {}
+    for m in mounts:
+        kids.setdefault((m.parent if m.parent in ids and m.parent != m.id else "", m.point), []).append(m)
+    return kids
+
+
+def walk(kids: dict[tuple[str, str], list[Mount]], path: str) -> Mount | None:
+    """The mount PATH is on, found as the kernel walks a path: from the root, at each prefix of PATH,
+    into the mount mounted there on the mount reached so far, then onto each mount stacked on that
+    one at the same point. proc_pid_mountinfo(5), field (2): a mount stacked at a point has the mount
+    it hides there as its parent, so the top-most is the one that is not the parent of another mount
+    at that point; a mount on a mount another one hides is not reached. KIDS is mount_tree()'s. None
+    when no mount the table shows holds PATH (a chroot's own directory)."""
+    parts = [part for part in os.path.normpath(path).split("/") if part]
+    at, found = "", None
+    for prefix in ["/"] + ["/" + "/".join(parts[:n]) for n in range(1, len(parts) + 1)]:
+        walked: set[str] = set()
+        while (on := kids.get((at, prefix))) and on[-1].id not in walked:
+            found = on[-1]
+            at = found.id
+            walked.add(at)
+    return found
+
+
 class MountSpaces:
     """Where a path a process in another mount namespace (a container's) names is on the host: through
     the mount at or above it in that namespace's mountinfo, to the same device's directory wherever
@@ -696,17 +724,25 @@ class MountSpaces:
             self.host.setdefault(mount.dev, []).append((mount.root, mount.point))
         # The devices of the filesystems the steps clean: for each root setting, its roots as roots()
         # expands and resolves them, and the fixed part of a glob before them, each with the host
-        # mount at or above it and every host mount below it (a root may appear there later).
+        # mount the walk reaches there, every mount at the longest point at or above it (a stack
+        # there, hidden ones too), and every host mount below it (a root may appear there later).
+        host_tree = mount_tree(host)
         self.cleaned: set[str] = set()
         for name in ROOT_SETTINGS:
             for word in root_words(name):
                 if not os.path.isabs(word):
                     continue  # its step refuses it
-                fixed = os.path.normpath(re.split(r"[*?\[]", word, maxsplit=1)[0] or "/")
+                # The directory before the first part with a wildcard: app*/ may match apple/.
+                parts = word.split("/")
+                wild = next((n for n, part in enumerate(parts) if re.search(r"[*?\[]", part)), len(parts))
+                fixed = os.path.normpath("/".join(parts[:wild]) or "/")
                 for path in {fixed, *(os.path.realpath(found) for found in glob.glob(word))}:
                     holding = [m for m in host if path == m.point or path.startswith(m.point.rstrip("/") + "/")]
-                    if holding:
-                        self.cleaned.add(max(holding, key=lambda m: len(m.point)).dev)
+                    longest = max((len(m.point) for m in holding), default=-1)
+                    self.cleaned.update(m.dev for m in holding if len(m.point) == longest)
+                    seen = walk(host_tree, path)
+                    if seen is not None:
+                        self.cleaned.add(seen.dev)
                     self.cleaned.update(m.dev for m in host if m.point.startswith(path.rstrip("/") + "/"))
         self.tables: dict[tuple[str, int, int], list[Mount]] = {}
         self.ids: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mounts by mount ID
@@ -735,32 +771,15 @@ class MountSpaces:
             mounts = mountinfo(os.path.join(pid_dir, "mountinfo"))
             self.tables[key] = mounts
             ids = self.ids[key] = {m.id: m for m in mounts}
-            kids: dict[tuple[str, str], list[Mount]] = {}
-            for m in mounts:
-                kids.setdefault((m.parent if m.parent in ids and m.parent != m.id else "", m.point), []).append(m)
-            self.kids[key] = kids
+            self.kids[key] = mount_tree(mounts)
             hidden = next((m for m in mounts if m.dev in self.cleaned and self.seen(key, m.point) is not m), None)
             if hidden is not None:
                 self.doubts[key] = hidden.point
         return self.tables[key]
 
     def seen(self, key: tuple[str, int, int], path: str) -> Mount | None:
-        """The mount PATH is on in KEY, found as the kernel walks a path: from the root, at each
-        prefix of PATH, into the mount mounted there on the mount reached so far, then onto each mount
-        stacked on that one at the same point. proc_pid_mountinfo(5), field (2): a mount stacked at a
-        point has the mount it hides there as its parent, so the top-most is the one that is not the
-        parent of another mount at that point; a mount on a mount another one hides is not reached.
-        None when no mount the view shows holds PATH (a chroot's own directory)."""
-        kids = self.kids[key]
-        parts = [part for part in os.path.normpath(path).split("/") if part]
-        at, found = "", None
-        for prefix in ["/"] + ["/" + "/".join(parts[:n]) for n in range(1, len(parts) + 1)]:
-            walked: set[str] = set()
-            while (on := kids.get((at, prefix))) and on[-1].id not in walked:
-                found = on[-1]
-                at = found.id
-                walked.add(at)
-        return found
+        """The mount PATH is on in KEY (walk)."""
+        return walk(self.kids[key], path)
 
     def chrooted(self, key: tuple[str, int, int]) -> bool:
         """True when KEY's root is not its namespace's: its mountinfo leaves out what is outside it."""

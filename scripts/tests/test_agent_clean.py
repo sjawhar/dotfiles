@@ -1667,18 +1667,21 @@ class HostScan(unittest.TestCase):
         # mount of 8:9, the root's filesystem was not counted, and a box hiding a mount of it raised no
         # doubt. Now the roots are expanded and resolved as roots() does, and every host mount below a
         # glob's fixed part counts too: a root may appear there between the read and the rm.
+        # Sol's check of 79c25414: with app*/.later, the fixed part was cut inside a component
+        # (projects/app), so a mount at projects/apple was not below it.
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / "projects" / "app"
             (app / ".worktrees").mkdir(parents=True)
-            for case, root in (("the root exists", f"{tmp}/projects/*/.worktrees"),
-                               ("it does not exist yet", f"{tmp}/projects/*/.later")):
+            for case, root, mounted in (("the root exists", f"{tmp}/projects/*/.worktrees", app),
+                                        ("it does not exist yet", f"{tmp}/projects/*/.later", app),
+                                        ("a wildcard inside a part", f"{tmp}/projects/app*/.later", app.parent / "apple")):
                 with self.subTest(case=case):
                     proc = Path(tmp) / f"proc-{case}"
                     proc.mkdir()
                     mounts = self.stack_mounts(self.STACKS["no child"][0])
                     self.fake_view_process(proc, mounts, mounts, "/workspace/stack/live")
                     with (proc / "self" / "mountinfo").open("a", encoding="utf-8") as f:
-                        _ = f.write(f"4 1 8:9 /app {app} rw - ext4 /dev/sdb1 rw\n")
+                        _ = f.write(f"4 1 8:9 /app {mounted} rw - ext4 /dev/sdb1 rw\n")
                     with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_WORKTREE_ROOTS": root}):
                         m = load_agent_clean()
                         self.assertIn("8:9", m.MountSpaces().cleaned)
@@ -1687,6 +1690,29 @@ class HostScan(unittest.TestCase):
                     scan.finish()
                     self.assertTrue(scan.problems)
                     self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
+
+    def test_a_root_under_a_host_mount_stack_counts_every_mount_of_it(self) -> None:
+        # Sol's check of 79c25414: with the host's own stack at <tmp>/projects/app (8:1, then 8:9 on
+        # top) and the static root <tmp>/projects/app/.worktrees, the longest mount point at or above
+        # the root was a tie, and the first, the buried 8:1, was taken: 8:9, the one seen there, was
+        # not counted. The host's mounts are now walked as a view's are, and every tied mount counts.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "projects" / "app"
+            (app / ".worktrees").mkdir(parents=True)
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            mounts = self.stack_mounts(self.STACKS["no child"][0])
+            self.fake_view_process(proc, mounts, mounts, "/workspace/stack/live")
+            with (proc / "self" / "mountinfo").open("a", encoding="utf-8") as f:
+                _ = f.write(f"4 1 8:1 /projects/app {app} rw - ext4 /dev/sda1 rw\n5 4 8:9 /app {app} rw - ext4 /dev/sdb1 rw\n")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_WORKTREE_ROOTS": f"{app}/.worktrees"}):
+                m = load_agent_clean()
+                self.assertLessEqual({"8:1", "8:9"}, m.MountSpaces().cleaned)
+                scan = m.Scan()
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(scan.problems)
+            self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
 
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
