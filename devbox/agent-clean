@@ -6,7 +6,8 @@ agent-clean.timer runs its session-tmp, scratch-mktemp and stale-tmp steps as ro
                                       scratch-mktemp stale-tmp docker, or all
 
 Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
-the rest. Each step prints the disks' free space before and after it.
+the rest. A run prints `df -h` of /mnt/nvme and /mnt/scratch before and after it, and one line,
+"removed <path>", for each directory it removes.
 
 Every check fails closed. A check that fails, or an answer that cannot be read whole, keeps the
 thing it was about; a scan of the processes that is not complete keeps everything its step would
@@ -29,24 +30,18 @@ use when a held path is that path or under it.
 
 The steps, biggest first:
   go-caches       each Go build cache (a directory holding trim.txt and Go's README) goes whole,
-                  renamed away first, but only while no go, compile or link process runs on the box
-                  for any user
+                  but only while no go, compile or link process runs on the box for any user
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   buck2           each buck-out directory
-  worktrees       each linked git worktree with no uncommitted change, no untracked file, no commit
-                  on HEAD that is on neither a remote branch nor a local one, no commit a detached
-                  HEAD left that only its reflog holds, no repository with work anywhere in it
-                  (ignored folders too), no ignored file outside the build outputs REGENERABLE names
-                  (node_modules, target, .venv, dist, build, bazel-*, ...), and, in a jj workspace,
-                  no unpushed change, through `git worktree remove`; one git refuses to remove is kept
-  session-tmp     as root: each top-level directory of the session roots that passes the folder rule;
-                  anything else there is not this step's
+  worktrees       each linked git worktree nothing holds, whole, whatever it holds; then its
+                  repository forgets it (`git worktree prune`)
+  session-tmp     as root: each dead top-level directory of the session roots; anything else there
+                  is not this step's
   scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
                   names one (a name, a dot, then 6 to 10 letters and digits with a lowercase letter,
-                  a capital and a digit among them: ci5r15.azZ292) that passes the folder rule;
-                  never gocache, a named folder (project.backup, project.Backup) or anything not a
-                  directory
+                  a capital and a digit among them: ci5r15.azZ292) that is dead; never gocache, a
+                  named folder (project.backup, project.Backup) or anything not a directory
   stale-tmp       as root: each regular file of the box user's under /tmp and the box user's tmp
                   roots unchanged for 2 days (mtime and ctime), except one a process holds, one
                   beside a file a process has open or mapped, one below a process's working
@@ -57,35 +52,25 @@ The steps, biggest first:
                   images no container uses that are over 7 days old, tagged neither :pin nor :keep,
                   and that a registry can give back; a local build's tags stay
 
-The folder rule: no process holds the folder; it has no OWNER file; nothing in it changed (mtime or
-ctime) for AGENT_CLEAN_TEMP_AGE seconds (2 days); every file in it is the box user's or root's; no
-filesystem is mounted in it and no bare repository is in it; and every git repository or jj
-workspace in it holds no work: no uncommitted change or untracked file, no commit on HEAD or a local
-branch that no remote branch has once every remote has been fetched, no commit any of its reflogs
-names that no remote branch has, no stash, and no jj change no remote bookmark has or file jj has
-not recorded. A submodule's repository under .git/modules goes
-with the folder and is checked whole. Git and jj run as the repository's owner (runuser), never as
-root. A walk that does not finish in AGENT_CLEAN_WALK_SECONDS (120), or a git, jj or fetch call that
-fails or runs past AGENT_CLEAN_GIT_SECONDS (60), keeps the folder as UNKNOWN; it does not fail the
-run. Liveness is read again just before each removal, from a read at most AGENT_CLEAN_GUARD_SECONDS
-old, and once more, for that folder alone, after it is renamed away: its age and repositories are
-checked again, and then, last before rm, every process is read again, the containers' too, held to
-the same floors and freshness (a read that fails stops the step). A process that took it up since, or a change or work new
-since the first checks, gets it renamed back and kept. A folder that passes goes whole, root's
-files in it too.
+A dead directory (session-tmp, scratch-mktemp): no process holds it (no working directory, root,
+open file, mapped file or path named in arguments or environment at or under it, in any process on
+the host or in a box), no filesystem is mounted in it, and it has not itself changed (its own mtime
+and ctime) for AGENT_CLEAN_TEMP_AGE seconds (2 days). What it holds does not count: a dead directory
+goes whole, with `rm -rf --one-file-system`, one at a time. Right before each rm it is checked again
+against a read of /proc at most AGENT_CLEAN_RECHECK_SECONDS (60) old.
 
 The steps that run as root refuse to run otherwise, and stop when their pass over /proc did not
 finish, is blind (it read fewer than AGENT_CLEAN_MIN_PROCESSES processes, 1000, or
 AGENT_CLEAN_MIN_FDS open files, 10000) or is stale (it took longer than AGENT_CLEAN_GUARD_SECONDS,
-600). The pass is read again every AGENT_CLEAN_LIVE_EVERY folders (100), and whenever it is older
-than AGENT_CLEAN_GUARD_SECONDS. The box user is AGENT_CLEAN_USER, else SUDO_USER, else USER.
+600). The box user is AGENT_CLEAN_USER, else SUDO_USER, else USER.
 
 One removing run walks at a time, and its steps run one after another: an --apply run takes an
 flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes and only root may
-write), and a second one, by hand or by the timer, says so and exits 0. A dry run takes no lock. A walk reads millions of dentries and inodes, and they stay in the slab, so every
-AGENT_CLEAN_PRESSURE_EVERY entries (500) a walk reads `full avg10` from AGENT_CLEAN_PRESSURE_FILE
-(/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
-unreadable, malformed, or not a finite share from 0 to 100, which counts as over), the walk sleeps
+write), and a second one, by hand or by the timer, says so and exits 0. A dry run takes no lock.
+Walking and removing trees fills the slab with dentries and inodes, so before each directory it
+removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
+avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
+unreadable, malformed, or not a finite share from 0 to 100, which counts as over), the run sleeps
 AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
 in all for the run; past that the step stops, "paused out on memory pressure", keeps everything it
 had not yet decided, and the run ends there: no later step runs, and the run fails.
@@ -163,6 +148,8 @@ MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
 MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
 GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
 GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
+# How old the read of /proc may be when a directory is checked for the last time, right before its rm.
+RECHECK_SECONDS = setting("AGENT_CLEAN_RECHECK_SECONDS", 60)
 # One removing run at a time: each --apply run takes an flock on this file, in a directory only root
 # writes, and a second one exits 0.
 LOCK = os.environ.get("AGENT_CLEAN_LOCK", "/run/agent-clean/run.lock")
@@ -306,11 +293,16 @@ class Pacer:
         self.unread = ""
 
     def tick(self) -> bool:
+        """One entry walked: the pressure is read every PRESSURE_EVERY of them."""
         if self.paused:
             return False
         self.ticks += 1
-        if self.ticks % PRESSURE_EVERY:
-            return True
+        return bool(self.ticks % PRESSURE_EVERY) or self.check()
+
+    def check(self) -> bool:
+        """Wait while the memory pressure is over the line; False once the run has paused out."""
+        if self.paused:
+            return False
         began = self.waited
         while True:
             full, why = memory_pressure()
@@ -381,10 +373,14 @@ def run(args: list[str], cwd: str | None = None, timeout: int = 600,
         return None
 
 
-def disks() -> None:
-    paths = [p for p in ("/", "/mnt/scratch", "/mnt/nvme") if os.path.isdir(p)]
-    r = run(["df", "-h", "--output=target,avail,pcent", *paths], timeout=60)
-    print(r.stdout.rstrip() if r is not None and r.returncode == 0 else "agent-clean: df failed", flush=True)
+def disks(when: str) -> None:
+    """`df -h` of /mnt/nvme and /mnt/scratch, said with WHEN (before or after the run)."""
+    paths = [p for p in ("/mnt/nvme", "/mnt/scratch") if os.path.isdir(p)]
+    if not paths:
+        return
+    r = run(["df", "-h", *paths], timeout=60)
+    out = r.stdout.rstrip() if r is not None and r.returncode == 0 else "df failed"
+    say(f"df -h {when} the run:\n{out}")
 
 
 def gb(size: int) -> str:
@@ -885,13 +881,13 @@ def mounts_inside(path: str) -> Keep | None:
     return None
 
 
-# --- repositories ------------------------------------------------------------------------------
+# --- running git as a repository's owner (the worktree step's prune) -----------------------------
 
 
 def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
-    """How to run a git or jj command on REPO. As root: as the user who owns REPO, through runuser,
-    under `timeout`, never as root, since git refuses another user's repository as root and a root
-    fetch leaves root-owned objects in it; a string says why it cannot run. Otherwise as this user."""
+    """How to run a git command on REPO. As root: as the user who owns REPO, through runuser, under
+    `timeout`, never as root, since git refuses another user's repository as root and would leave
+    root-owned files in it; a string says why it cannot run. Otherwise as this user."""
     if not ROOT:
         return []
     try:
@@ -916,275 +912,37 @@ def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.Compl
     return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout)
 
 
-def git_work(repo: str, whole: bool, fetch: bool = False, gitdir: bool = False) -> Keep | None:
-    """Why the git repository or worktree at REPO holds work, or None when it holds none: a change or
-    an untracked file, or a HEAD commit no remote branch has. WHOLE, for a repository whose own .git
-    directory goes with it, also counts its other local branches, its stashes, and every commit any of
-    its reflogs names (HEAD's too) that no remote branch has: a commit made and then reset away is
-    reachable from its reflogs alone, and they go with the repository. A linked worktree's
-    removal leaves those in the repository it belongs to, so there only a HEAD commit on no local
-    branch either counts, and every commit this worktree's HEAD reflog names that no branch, tag or
-    remote branch has: removal deletes that reflog, its only reference. FETCH: before a commit counts as unpushed,
-    every remote is fetched, since a remote-tracking branch may be behind what was pushed; a fetch
-    that fails keeps the repository. GITDIR: REPO is a repository directory with no worktree (a
-    submodule's, under .git/modules), so there is no status to read."""
-    prefix = owner_prefix(repo)
-    if isinstance(prefix, str):
-        return ("unknown", prefix)
-    limit = GIT_SECONDS + 30 if ROOT else 300
-    base = ["git", "--no-optional-locks", f"--git-dir={repo}" if gitdir else "-C", *([] if gitdir else [repo])]
-
-    def git(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
-        return run([*prefix, *base, *args], timeout=limit, stdin=stdin)
-
-    def failed(args: list[str]) -> Keep:
-        return ("unknown", f"`git {' '.join(args)}` failed in {repo}")
-
-    if not gitdir:
-        status = ["status", "--porcelain=v1", "--untracked-files=all"]
-        r = git(status)
-        if r is None or r.returncode != 0:
-            return failed(status)
-        if r.stdout.strip():
-            return ("work", f"{repo}: it has uncommitted changes or untracked files")
-    if whole:  # before the reflogs, which name a stash's commits too, so the specific reason is said
-        stash = ["stash", "list"]
-        r = git(stash)
-        if r is None or r.returncode != 0:
-            return failed(stash)
-        if r.stdout.strip():
-            return ("work", f"{repo}: it has a stash")
-    head = ["log", "--oneline", "-1", "HEAD", "--not", "--remotes"]
-    unpushed: list[tuple[list[str], str, str | None]]
-    if whole:
-        logs = ["reflog", "show", "--all", "--format=%H"]
-        r = git(logs)
-        if r is None or r.returncode != 0:
-            return failed(logs)
-        named = sorted(set(r.stdout.split()))
-        unpushed = [(head, "HEAD has commits no remote branch has", None),
-                    (["log", "--oneline", "-1", "--branches", "--not", "--remotes"], "a local branch has commits no remote branch has", None)]
-        if named:
-            unpushed.append((["rev-list", "-1", "--stdin", "--not", "--remotes"],
-                             "a reflog names a commit no remote branch has", "\n".join(named) + "\n"))
-    else:
-        unpushed = [([*head, "--branches"], "HEAD has commits on no branch and no remote branch", None)]
-    fetched = False
-    for args, reason, stdin in unpushed:
-        r = git(args, stdin)
-        if r is None or r.returncode != 0:
-            return failed(args)
-        if r.stdout.strip() and fetch and not fetched:
-            f = git(["-c", "fetch.prune=false", "-c", "fetch.pruneTags=false", "fetch", "--all", "--quiet",
-                     "--no-recurse-submodules"])
-            if f is None or f.returncode != 0:
-                said = f.stderr.strip().splitlines()[-1] if f is not None and f.stderr.strip() else "it did not finish"
-                return ("unknown", f"`git fetch --all` failed in {repo}: {said}")
-            fetched = True
-            say(f"fetched every remote of {repo}")
-            r = git(args, stdin)
-            if r is None or r.returncode != 0:
-                return failed(args)
-        if r.stdout.strip():
-            return ("work", f"{repo}: {reason}{' after a fetch' if fetched else ''}")
-    if not whole:
-        r = git(["reflog", "show", "--format=%H", "HEAD"])
-        if r is None or r.returncode != 0:
-            return ("unknown", f"`git reflog show HEAD` failed in {repo}")
-        named = sorted(set(r.stdout.split()))
-        if named:
-            r = git(["rev-list", "-1", "--stdin", "--not", "--branches", "--remotes", "--tags"], stdin="\n".join(named) + "\n")
-            if r is None or r.returncode != 0:
-                return ("unknown", f"`git rev-list` of the commits its HEAD reflog names failed in {repo}")
-            if r.stdout.strip():
-                return ("work", f"{repo}: its HEAD reflog names a commit that no branch, tag or remote branch has")
-    return None
-
-
-def jj_work(repo: str) -> Keep | None:
-    """Why the jj workspace at REPO holds work: a non-empty change no remote bookmark has, or a file jj
-    did not record: one it refused to snapshot (a new file over its size limit) or lists as untracked."""
-    prefix = owner_prefix(repo)
-    if isinstance(prefix, str):
-        return ("unknown", prefix)
-    limit = GIT_SECONDS + 30 if ROOT else 300
-    jj = [*prefix, "jj", "-R", repo, "--color=never"]
-    r = run([*jj, "log", "--no-graph", "-r", "(::visible_heads() ~ ::remote_bookmarks()) ~ empty()",
-             "-T", 'commit_id ++ "\\n"'], timeout=limit)
-    if r is None or r.returncode != 0:
-        return ("unknown", f"`jj log` failed in {repo}")
-    if r.stdout.strip():
-        return ("work", f"{repo}: a jj change no remote bookmark has")
-    s = run([*jj, "status"], timeout=limit)
-    if s is None or s.returncode != 0:
-        return ("unknown", f"`jj status` failed in {repo}")
-    if "Refused to snapshot" in r.stderr + s.stderr or "Untracked paths" in s.stdout:
-        return ("work", f"{repo}: jj has not recorded a file in it (too large to snapshot, or untracked)")
-    return None
-
-
-def walk_folder(entry: str, cutoff: float | None, owners: set[int] | None, seconds: int,
-                again: bool = False) -> tuple[Keep | None, list[tuple[str, str]], int]:
-    """What a walk of ENTRY finds: why it stays (a change after CUTOFF, a file of a user not in
-    OWNERS, a mount, a bare repository, a path it cannot read, or a walk past SECONDS), the
-    repositories in it, and the bytes it holds. Each repository is ("git", a directory whose .git
-    directory goes with it), ("worktree", a directory with a .git file), ("jj", a directory with a
-    .jj) or ("gitdir", a repository directory inside a .git: a submodule's, even one deinitialized).
-    AGAIN, for the walk of a folder just renamed for its removal: its own ctime does not count (the
-    rename set it), nor do the files inside a .git or .jj (this run's fetch and jj's snapshot wrote
-    them; the repository checks that follow read what they hold)."""
-    deadline = time.monotonic() + seconds
-    repos: list[tuple[str, str]] = []
-    size = 0
-    try:
-        top = os.lstat(entry)
-    except OSError as e:
-        return ("unknown", f"cannot read it: {e}"), repos, size
-    # Each path, and the .git or .jj directory it is inside, if any: their own files are not read as
-    # repositories of their own, except a repository directory inside a .git.
-    stack = [(entry, "")]
-    late: Keep = ("unknown", f"the walk of it did not finish in {seconds} s")
-    while stack:
-        path, inside = stack.pop()
-        try:
-            st = os.lstat(path)
-        except OSError as e:
-            return ("unknown", f"cannot read {path}: {e}"), repos, size
-        # After each call that may block: anything finished past the limit keeps the folder.
-        if time.monotonic() > deadline:
-            return late, repos, size
-        if not PACER.tick():
-            return ("unknown", "paused out on memory pressure"), repos, size
-        if owners is not None and st.st_uid not in owners:
-            return ("other-user", f"{path} is another user's (uid {st.st_uid})"), repos, size
-        name = os.path.basename(path)
-        ctime = 0 if again and path == entry else st.st_ctime
-        ours = again and (inside or (name in (".git", ".jj") and stat.S_ISDIR(st.st_mode)))
-        if cutoff is not None and not ours and (st.st_mtime > cutoff or ctime > cutoff):
-            return ("recent", f"{path} changed in the last {int((time.time() - cutoff) // 3600)} h"), repos, size
-        size += st.st_blocks * 512
-        if not stat.S_ISDIR(st.st_mode):
-            if name == ".git" and not inside:
-                repos.append(("worktree", os.path.dirname(path)))  # a linked worktree's or a submodule's .git file
-            continue
-        if st.st_dev != top.st_dev:
-            return ("mount", f"a filesystem is mounted at {path}"), repos, size
-        is_repo = all(os.path.exists(os.path.join(path, x)) for x in ("HEAD", "objects", "refs"))
-        if not inside:
-            if name == ".git":
-                repos.append(("git", os.path.dirname(path)))
-            elif name == ".jj":
-                repos.append(("jj", os.path.dirname(path)))
-            elif is_repo:
-                return ("work", f"{path} is a bare git repository"), repos, size
-        elif inside == ".git" and is_repo:
-            repos.append(("gitdir", path))
-        try:
-            stack.extend((e.path, inside or (name if name in (".git", ".jj") else "")) for e in os.scandir(path))
-        except OSError as e:
-            return ("unknown", f"cannot read {path}: {e}"), repos, size
-        if time.monotonic() > deadline:
-            return late, repos, size
-    return None, repos, size
-
-
-def repos_work(entry: str, repos: list[tuple[str, str]], fetch: bool) -> Keep | None:
-    """Why one of REPOS, which walk_folder found in ENTRY, holds work. A .git file's repository whose
-    common directory is inside ENTRY (a submodule's, under .git/modules) goes with ENTRY and is checked
-    whole; one whose common directory is outside (a linked worktree's) is checked as a worktree."""
-    inside = os.path.realpath(entry)
-    checked: set[str] = set()
-    for kind, repo in sorted(repos, key=lambda r: r[0] == "gitdir"):
-        if kind == "jj":
-            why = jj_work(repo)
-        elif kind == "gitdir":
-            if os.path.realpath(repo) in checked:
-                continue
-            why = git_work(repo, whole=True, fetch=fetch, gitdir=True)
-        elif kind == "worktree":
-            prefix = owner_prefix(repo)
-            if isinstance(prefix, str):
-                return ("unknown", prefix)
-            r = run([*prefix, "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    timeout=GIT_SECONDS + 30 if ROOT else 300)
-            if r is None or r.returncode != 0:
-                return ("unknown", f"`git rev-parse --git-common-dir` failed in {repo}")
-            common = os.path.realpath(r.stdout.strip())
-            checked.add(common)
-            why = git_work(repo, whole=common == inside or common.startswith(inside + "/"), fetch=fetch)
-        else:
-            why = git_work(repo, whole=True, fetch=fetch)
-        if why:
-            return why
-    return None
-
-
 # --- removal -----------------------------------------------------------------------------------
 
 
-def remove(path: str, apply: bool, writable: bool = False,
-           recheck: Callable[[str], Keep | None] | None = None) -> bool | Keep:
-    """Remove PATH: renamed to a sibling first, so a reader sees all of it or none, then rm -rf on
-    its own filesystem only. WRITABLE gives write access back first (Bazel makes parts read-only).
-    RECHECK, given the sibling, says why PATH must stay after all: it is then renamed back, and that
-    reason is the answer."""
+def remove(path: str, apply: bool, writable: bool = False) -> bool:
+    """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
+    filesystem mounted inside it. WRITABLE gives write access back first (Bazel makes parts
+    read-only)."""
     if not apply:
         say(f"would remove {path}")
         return True
-    sibling = f"{path}.agent-clean-removing.{os.getpid()}"
-    try:
-        os.rename(path, sibling)
-    except OSError as e:
-        say(f"FAILED to remove {path}: {e}")
-        return False
-    why = recheck(sibling) if recheck else None
-    if why:
-        try:
-            os.rename(sibling, path)
-        except OSError as e:
-            say(f"FAILED to put back {path}, which {why[1]}: it is at {sibling}: {e}")
-            return False
-        return why
     if writable:
-        _ = run(["chmod", "-R", "u+w", "--", sibling], timeout=3600)
-    _ = run(["rm", "-rf", "--one-file-system", "--", sibling], timeout=36000)
-    if os.path.lexists(sibling):
-        say(f"FAILED to remove all of {path}; what is left is {sibling}")
+        _ = run(["chmod", "-R", "u+w", "--", path], timeout=3600)
+    r = run(["rm", "-rf", "--one-file-system", "--", path], timeout=36000)
+    if os.path.lexists(path):
+        said = r.stderr.strip().splitlines()[-1] if r is not None and r.stderr.strip() else "rm did not finish"
+        say(f"FAILED to remove all of {path}: {said}")
         return False
     say(f"removed {path}")
     return True
 
 
-def folder_reason(path: str, cutoff: float, owners: set[int], seconds: int, fetch: bool,
-                  again: bool = False) -> tuple[Keep | None, int]:
-    """Why the folder at PATH stays, from what is in it, and the bytes it holds: an OWNER file, a
-    change after CUTOFF, a file of a user not in OWNERS, a mount, a bare repository, a walk past
-    SECONDS, or a repository with work in it (FETCH: its remotes fetched first). The folder rule runs
-    it before a removal and, on the renamed folder, AGAIN just before rm (walk_folder says what that
-    leaves out)."""
-    if os.path.lexists(os.path.join(path, "OWNER")):
-        return ("owner-file", "it has an OWNER file"), 0
-    why, repos, size = walk_folder(path, cutoff, owners, seconds, again)
-    return why or repos_work(path, repos, fetch=fetch), size
-
-
-def recheck_after_rename(step: Step, path: str, cutoff: float, owners: set[int],
-                         seconds: int) -> Callable[[str], Keep | None]:
-    """A recheck for remove(): on the folder renamed to SIBLING, the folder's age and repositories
-    again (new work written since the first checks keeps it), then, last before rm, a fresh read of
-    every process, the containers' too (its floors and freshness checked; one that fails stops the
-    step), for one that holds PATH or SIBLING (a working directory or an open file there follows the
-    rename). The read comes last, so a process that started during the slower checks is seen."""
-    def check(sibling: str) -> Keep | None:
-        why, _ = folder_reason(sibling, cutoff, owners, seconds, fetch=False, again=True)
-        if why:
-            return (why[0], f"since the first checks: {why[1]}")
-        fresh = live_read(step, quiet=True)
-        if fresh is None:
-            return ("unknown", "the read of /proc after its rename failed its checks")
-        user = fresh.user_of(sibling) or fresh.user_of(path)
-        return ("held", f"a process took it up since the live read ({user})") if user else None
-    return check
+def dir_age(path: str, cutoff: float) -> Keep | None:
+    """Why the directory at PATH stays for its own age: its own mtime or ctime is after CUTOFF (an
+    entry was made, renamed or removed directly in it since, or it was itself changed)."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return ("unknown", f"cannot read it: {e}")
+    if st.st_mtime > cutoff or st.st_ctime > cutoff:
+        return ("recent", f"it changed in the last {int((time.time() - cutoff) // 3600)} h")
+    return None
 
 
 class Step:
@@ -1204,16 +962,14 @@ class Step:
         self.kept[why[0]] += 1
         say(f"keep {path}: {why[1]}")
 
-    def take(self, path: str, writable: bool = False, size: int = 0,
-             recheck: Callable[[str], Keep | None] | None = None) -> bool:
-        """Remove PATH, counted; a failure fails the step, and a recheck's reason keeps PATH."""
-        done = remove(path, self.apply, writable, recheck)
-        if isinstance(done, tuple):
-            self.keep(path, done)
+    def take(self, path: str, writable: bool = False) -> bool:
+        """Remove PATH, counted, once the memory pressure allows (Pacer.check: a run paused out on
+        it removes nothing more); a failure fails the step."""
+        if not PACER.check():
+            self.keep(path, ("unknown", "paused out on memory pressure"))
             return False
-        if done:
+        if remove(path, self.apply, writable):
             self.removed += 1
-            self.bytes += size
             return True
         self.ok = False
         return False
@@ -1350,26 +1106,6 @@ def step_buck2(step: Step) -> None:
         _ = step.take(out)
 
 
-# What an ignored entry of a worktree may be and still go with it: outputs a build or tool makes
-# again. Any other ignored entry (an .env, data, notes under an ignored folder) keeps the worktree.
-REGENERABLE = {"node_modules", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "dist",
-               "build", "buck-out", ".gradle", ".next", ".turbo", ".cache"}
-
-
-def ignored_keep(tree: str) -> Keep | None:
-    """Why the worktree at TREE stays for its ignored files, which `git status` does not show and
-    `git worktree remove` deletes: one that lies in none of the REGENERABLE outputs (nor a bazel-*)."""
-    args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]
-    r = as_owner(tree, ["git", "--no-optional-locks", "-C", tree, *args], timeout=GIT_SECONDS)
-    if r is None or r.returncode != 0:
-        return ("unknown", f"`git {' '.join(args)}` failed in {tree}")
-    others = [e.rstrip("/") for e in r.stdout.splitlines()
-              if e and not any(part in REGENERABLE or part.startswith("bazel-") for part in e.rstrip("/").split("/"))]
-    if others:
-        return ("work", f"ignored files that are not build outputs: {', '.join(others[:5])}{' ...' if len(others) > 5 else ''}")
-    return None
-
-
 def step_worktrees(step: Step) -> None:
     trees: list[str] = []
     for root in roots("AGENT_CLEAN_WORKTREE_ROOTS", f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt"):
@@ -1383,68 +1119,46 @@ def step_worktrees(step: Step) -> None:
         say("worktrees: no linked worktree found")
         return
     scan = scan_processes()
-    walk_seconds = setting("AGENT_CLEAN_WALK_SECONDS", 120)
     for tree in trees:
-        why = step.guarded(tree, scan) or git_work(tree, whole=False)
-        if not why and os.path.isdir(os.path.join(tree, ".jj")):
-            why = jj_work(tree)
-        if not why:
-            # `git worktree remove` takes ignored files too, and a repository may sit in one.
-            found, nested, _ = walk_folder(tree, None, None, walk_seconds)
-            why = found or repos_work(tree, [(kind, repo) for kind, repo in nested if repo != tree], fetch=False)
-        why = why or ignored_keep(tree)
+        why = step.guarded(tree, scan)
         if why:
             step.keep(tree, why)
             continue
-        if not step.apply:
-            say(f"would remove {tree}")
-            continue
-        common = as_owner(tree, ["git", "-C", tree, "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=60)
-        r = as_owner(tree, ["git", "-C", tree, "worktree", "remove", tree], timeout=36000)
-        if r is None or r.returncode != 0:
-            said = r.stderr.strip() if r else "git did not run"
-            # Without --force git refuses a worktree that changed since the checks, or holds a submodule.
-            if r is not None and any(s in said for s in ("contains modified or untracked files", "locked working tree", "submodules")):
-                step.keep(tree, ("work", f"git worktree remove refused it: {said}"))
-                continue
-            say(f"FAILED to remove {tree}: {said}")
-            step.ok = False
-            continue
-        step.removed += 1
-        say(f"removed {tree}")
-        if common is not None and common.returncode == 0:
-            _ = as_owner(common.stdout.strip(), ["git", "--git-dir", common.stdout.strip(), "worktree", "prune"], timeout=600)
+        common = worktree_common_dir(tree)
+        if step.take(tree) and step.apply and common:
+            # The repository forgets the worktree, so its branch can be checked out again.
+            _ = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
 
 
-# --- the folder rule (session-tmp, scratch-mktemp) ----------------------------------------------
+def worktree_common_dir(tree: str) -> str | None:
+    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`)."""
+    try:
+        with open(os.path.join(tree, ".git"), encoding="utf-8") as f:
+            line = f.readline().strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir: "):
+        return None
+    gitdir = os.path.join(tree, line[len("gitdir: "):])
+    return os.path.dirname(os.path.dirname(os.path.normpath(gitdir)))
+
+
+# --- dead directories (session-tmp, scratch-mktemp) ---------------------------------------------
 
 
 def clean_folders(step: Step, entries: list[str]) -> None:
-    """Remove each of ENTRIES that passes the folder rule (header), as root."""
+    """Remove each of ENTRIES that is dead (header), whole, as root."""
     live = live_read(step)
     if live is None:
         return
-    age = setting("AGENT_CLEAN_TEMP_AGE", 172800)
-    every = setting("AGENT_CLEAN_LIVE_EVERY", 100)
-    walk_seconds = setting("AGENT_CLEAN_WALK_SECONDS", 120)
-    owners = {box_uid() or 0, 0}
+    cutoff = time.time() - setting("AGENT_CLEAN_TEMP_AGE", 172800)
     stopped = ""
     for n, entry in enumerate(entries):
-        if n and n % every == 0:
-            fresh = live_read(step)
-            if fresh is None:
-                stopped = f"; stopped before entry {n + 1}"
-                break
-            live = fresh
-        why = step.guarded(entry, live)
-        size = 0
-        cutoff = time.time() - age
+        why = step.guarded(entry, live) or dir_age(entry, cutoff)
         if not why:
-            why, size = folder_reason(entry, cutoff, owners, walk_seconds, fetch=True)
-        if not why:
-            # Liveness once more just before the removal, from a read at most GUARD_SECONDS old.
-            if time.monotonic() - live.taken > GUARD_SECONDS:
-                fresh = live_read(step)
+            # Liveness again right before the rm, from a read at most RECHECK_SECONDS old.
+            if time.monotonic() - live.taken > RECHECK_SECONDS:
+                fresh = live_read(step, quiet=True)
                 if fresh is None:
                     stopped = f"; stopped at entry {n + 1}"
                     break
@@ -1452,27 +1166,13 @@ def clean_folders(step: Step, entries: list[str]) -> None:
             why = step.guarded(entry, live)
         if why:
             step.keep(entry, why)
-            if PACER.paused:
-                stopped = f"; paused out on memory pressure at entry {n + 1}"
-                break
             continue
-        # The recheck after the rename keeps the same line, less a tenth of a second: the kernel stamps
-        # a file from a clock up to a tick (10 ms at most) behind time.time(), so with a short age a
-        # file written just after the first checks could still read as older than the line.
-        recheck = recheck_after_rename(step, entry, cutoff - 0.1, owners, walk_seconds)
-        took = step.take(entry, size=size, recheck=recheck)
-        if step.stopped:
-            stopped = f"; stopped at entry {n + 1}"
-            break
+        _ = step.take(entry)
         if PACER.paused:
             stopped = f"; paused out on memory pressure at entry {n + 1}"
             break
-        if took and step.removed % 25 == 0:
-            say(f"{step.name}: {step.removed} removed, {sum(step.kept.values())} kept, {n + 1} of {len(entries)} seen")
-            if step.apply:
-                disks()
-    say(f"{step.name}: {'removed' if step.apply else 'would remove'} {step.removed} of {len(entries)}, "
-        f"{gb(step.bytes)} GB; kept {dict(sorted(step.kept.items()))}{stopped}")
+    say(f"{step.name}: {'removed' if step.apply else 'would remove'} {step.removed} of {len(entries)}; "
+        f"kept {dict(sorted(step.kept.items()))}{stopped}")
 
 
 def step_session_tmp(step: Step) -> None:
@@ -1648,8 +1348,6 @@ def step_stale_tmp(step: Step) -> None:
                     say(f"stale-tmp: batch {batches}: {verb} {batch} files, {gb(batch_bytes)} GB; "
                         f"{step.removed} files, {gb(step.bytes)} GB in all; {scanned} files looked at")
                     batch_bytes = 0
-                    if step.apply:
-                        disks()
     summary()
 
 
@@ -1810,8 +1508,9 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
             kept.update(s.kept)
         facts = ([f"{', '.join(failed)} failed"] if failed else []) + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
         head = "AGENT-CLEAN FAILED" if failed else f"DISK UNDER {floor} GiB FREE AFTER AGENT-CLEAN"
+        files = sum(s.bytes for s in steps)  # stale-tmp counts its files' bytes; a directory goes uncounted
         message = (f"{head} on {socket.gethostname().split('.')[0]}: {'; '.join(facts)}. It removed "
-                   f"{sum(s.removed for s in steps)} ({gb(sum(s.bytes for s in steps))} GB) and kept "
+                   f"{sum(s.removed for s in steps)}{f' ({gb(files)} GB of files)' if files else ''} and kept "
                    f"{dict(kept.most_common(4))}. Read {log or 'its output'} and `journalctl -u agent-clean`.")
         told = message if tell(message) else f"COULD NOT SEND: {message}"
     if not log:
@@ -1857,6 +1556,7 @@ def main(argv: list[str]) -> int:
         return 1
     started = time.time()
     before = free_space()
+    disks("before")
     steps: list[Step] = []
     signal.signal(signal.SIGTERM, terminated)
     for name in names:  # one step at a time
@@ -1866,9 +1566,7 @@ def main(argv: list[str]) -> int:
         # A step that raises, or a SIGTERM (systemd's time limit), still gets its log line and its
         # notice, and the run exits 1, so a crash never reads as a quiet run.
         try:
-            disks()
             STEPS[name](step)
-            disks()
         except Exception as e:  # noqa: BLE001 - any error must be recorded, then the run fails
             step.ok = False
             step.error = f"{type(e).__name__}: {e}"
@@ -1885,6 +1583,7 @@ def main(argv: list[str]) -> int:
             if later:
                 say(f"paused out on memory pressure: {', '.join(later)} not run")
             break
+    disks("after")
     ok = all(s.ok for s in steps)
     record(steps, ok, started, before)
     return 0 if ok else 1

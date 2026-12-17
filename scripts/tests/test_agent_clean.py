@@ -678,130 +678,81 @@ class AgentClean(unittest.TestCase):
         return s
 
     @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_session_tmp_keeps_work_and_removes_a_clean_pushed_checkout_unless_it_is_recent(self) -> None:
-        # The owner proxy's controls of 2026-12-16.
+    def test_session_tmp_removes_a_dead_folder_whole_whatever_it_holds(self) -> None:
+        # Sami, 2026-12-17: no folder is kept for what it holds. A dead folder goes whole: unpushed
+        # commits, uncommitted changes, an OWNER file, another user's and root's files included.
         s = self.session_root()
         unpushed = self.unpushed(s / "unpushed" / "u")
         dirty = self.pushed_clone(s / "dirty" / "d")
         _ = (dirty / "a.txt").write_text("changed\n", encoding="utf-8")
-        clean = self.pushed_clone(s / "clean" / "c")
-        r = self.as_root("--apply", "session-tmp", **self.aged())
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertRegex(r.stdout, f"keep {s}/unpushed: {unpushed}: HEAD has commits no remote branch has after a fetch")
-        self.assertRegex(r.stdout, f"keep {s}/dirty: {dirty}: it has uncommitted changes or untracked files")
-        self.assertFalse(clean.parent.exists(), r.stdout)
-        self.assertIn(f"removed {s}/clean", r.stdout)
-        # Git ran as this user, the fetch too: nothing in a checkout's .git is root's.
-        for repo in (unpushed, dirty):
-            owners = {p.lstat().st_uid for p in (repo / ".git").rglob("*")}
-            self.assertEqual(owners, {os.getuid()}, repo)
-        # The same checkout, made again (its remote fresh too), is kept while the age check holds it.
-        clean = self.pushed_clone(s / "clean" / "c2")
-        r = self.as_root("--apply", "session-tmp")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(clean.exists(), r.stdout)
-        self.assertIn(f"keep {s}/clean: {s}/clean changed in the last 48 h", r.stdout)
-
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_session_tmp_fetches_before_it_calls_a_checkout_unpushed(self) -> None:
-        # Most of the 89 checkouts the owner proxy kept had remote-tracking branches behind the remote.
-        s = self.session_root()
-        work = self.unpushed(s / "stale" / "w")
-        _ = self.git("push", "-q", "origin", "HEAD:main", cwd=work)
-        _ = self.git("update-ref", "refs/remotes/origin/main", "HEAD~1", cwd=work)
-        self.assertNotEqual(self.git("log", "--oneline", "--branches", "--not", "--remotes", cwd=work), "")
-        r = self.as_root("--apply", "session-tmp", **self.aged())
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"fetched every remote of {work}", r.stdout)
-        self.assertFalse(work.parent.exists(), r.stdout)
-
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_session_tmp_keeps_a_checkout_whose_fetch_fails(self) -> None:
-        s = self.session_root()
-        work = self.unpushed(s / "lost" / "w")
-        _ = self.git("remote", "set-url", "origin", str(self.root / "gone.git"), cwd=work)
-        r = self.as_root("--apply", "session-tmp", **self.aged())
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(work.exists(), r.stdout)
-        self.assertIn(f"keep {s}/lost: `git fetch --all` failed in {work}", r.stdout)
-        self.assertEqual({p.lstat().st_uid for p in (work / ".git").rglob("*")}, {os.getuid()})
-
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_session_tmp_removes_roots_leftovers_only_with_a_folder_that_passes_every_check(self) -> None:
-        s = self.session_root()
-        passing = s / "passing"
-        passing.mkdir()
-        _ = (passing / "f").write_text("x", encoding="utf-8")
-        failing = self.unpushed(s / "failing" / "f")
-        for folder in (passing, failing.parent):
-            self.root_file(folder / "root-file")
-        r = self.as_root("--apply", "session-tmp", **self.aged())
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse(passing.exists(), r.stdout)
-        self.assertTrue((failing.parent / "root-file").exists(), r.stdout)
-        self.assertTrue(failing.exists(), r.stdout)
-
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_session_tmp_keeps_a_live_folder_and_what_holds_work(self) -> None:
-        s = self.session_root()
-        held, named, owned = s / "held", s / "named", s / "owned"
-        for folder in (held, named, owned):
-            folder.mkdir()
+        owned = s / "owned"
+        owned.mkdir()
         _ = (owned / "OWNER").write_text("01a00000-0000-0000-0000-000000000000\n", encoding="utf-8")
-        untracked = self.pushed_clone(s / "untracked")
-        _ = (untracked / "new.txt").write_text("new\n", encoding="utf-8")
-        stashed = self.pushed_clone(s / "stashed")
-        _ = (stashed / "a.txt").write_text("changed\n", encoding="utf-8")
-        _ = self.git("stash", "-q", cwd=stashed)
-        branch = self.pushed_clone(s / "branch")
-        _ = self.git("checkout", "-qb", "side", cwd=branch)
-        _ = self.git("commit", "-q", "--allow-empty", "-m", "side", cwd=branch)
-        _ = self.git("checkout", "-q", "main", cwd=branch)
-        unborn = s / "unborn"
-        unborn.mkdir()
-        _ = self.git("init", "-q", cwd=unborn)
-        bare = s / "bare"
-        _ = self.git("init", "-q", "--bare", str(bare / "r.git"), cwd=self.root)
         foreign = s / "foreign"
         foreign.mkdir()
         _ = subprocess.run(["sudo", "-n", "install", "-m", "644", "-o", "nobody", "/dev/null", str(foreign / "f")], check=True)
+        self.root_file(owned / "root-file")
+        r = self.as_root("--apply", "session-tmp", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for folder in (unpushed.parent, dirty.parent, owned, foreign):
+            self.assertFalse(folder.exists(), r.stdout)
+            self.assertIn(f"removed {folder}\n", r.stdout)
+        self.assertEqual(list(s.iterdir()), [])
+
+    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+    def test_session_tmp_keeps_a_live_or_recent_folder(self) -> None:
+        # Only liveness and the folder's own age keep it: a working directory or a path named in an
+        # environment inside it, a mount in it, or a change to the folder itself in the age.
+        s = self.session_root()
+        held, named, dead = s / "held", s / "named", s / "dead"
+        for folder in (held, named, dead):
+            (folder / "sub").mkdir(parents=True)
         age = self.aged()
-        self.hold(held, "cwd")
+        self.hold(held / "sub", "cwd")
         self.started(["sleep", "120"], f"{named}/x", env={**os.environ, "SOME_DIR": f"{named}/x"})
         r = self.as_root("--apply", "session-tmp", **age)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for kept, why in ((held, f"a process holds {held}"),
-                          (named, f"a process holds {named}/x"),
-                          (owned, "it has an OWNER file"),
-                          (untracked, "it has uncommitted changes or untracked files"),
-                          (stashed, "it has a stash"),
-                          (branch, "a local branch has commits no remote branch has"),
-                          (unborn, "failed in"),
-                          (bare, "is a bare git repository"),
-                          (foreign, "is another user's")):
-            self.assertTrue(kept.exists(), r.stdout)
-            self.assertRegex(r.stdout, f"keep {kept}: .*{why}")
-
-    @unittest.skipUnless(SUDO and shutil.which("jj") is not None, "needs `sudo -n` and jj")
-    def test_session_tmp_keeps_a_jj_workspace_with_a_change_no_remote_has(self) -> None:
-        s = self.session_root()
-        work = s / "jj"
-        work.mkdir()
-        _ = subprocess.run(["jj", "git", "init", str(work)], env={**self.env, "JJ_USER": "t", "JJ_EMAIL": "t@example.com"},
-                           capture_output=True, check=True)
-        _ = (work / "a.txt").write_text("a\n", encoding="utf-8")
-        r = self.as_root("--apply", "session-tmp", **self.aged())
-        self.assertTrue(work.exists(), r.stdout)
-        self.assertRegex(r.stdout, f"keep {work}: .*jj")
+        self.assertRegex(r.stdout, f"keep {held}: a process holds {held}/sub")
+        self.assertRegex(r.stdout, f"keep {named}: a process holds {named}/x")
+        self.assertTrue(held.exists() and named.exists(), r.stdout)
+        self.assertFalse(dead.exists(), r.stdout)
+        # A folder made again is kept while its own age holds it.
+        fresh = s / "fresh"
+        fresh.mkdir()
+        r = self.as_root("--apply", "session-tmp")
+        self.assertTrue(fresh.exists(), r.stdout)
+        self.assertIn(f"keep {fresh}: it changed in the last 48 h", r.stdout)
 
     @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_session_tmp_reads_the_live_set_again_every_n_folders(self) -> None:
+    def test_a_bind_mount_inside_keeps_the_folder_and_its_source(self) -> None:
+        # rm runs with --one-file-system, which skips another filesystem; a bind mount of the same
+        # filesystem is caught first, by the mount table: a folder with anything mounted in it is kept.
         s = self.session_root()
-        for name in "abcde":
-            (s / name).mkdir()
-        r = self.as_root("--apply", "session-tmp", AGENT_CLEAN_LIVE_EVERY="2", **self.aged())
+        dead = s / "dead"
+        (dead / "mnt").mkdir(parents=True)
+        source = self.root / "source"
+        source.mkdir()
+        _ = (source / "keep-me").write_text("x", encoding="utf-8")
+        age = self.aged()
+        mounted = subprocess.run(["sudo", "-n", "mount", "--bind", str(source), str(dead / "mnt")], capture_output=True,
+                                 text=True, check=False)
+        if mounted.returncode != 0:
+            self.skipTest(f"cannot bind-mount here: {mounted.stderr.strip()}")
+        self.addCleanup(subprocess.run, ["sudo", "-n", "umount", str(dead / "mnt")], check=False)
+        r = self.as_root("--apply", "session-tmp", **age)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("session-tmp: read "), 3, r.stdout)
+        self.assertIn(f"keep {dead}: a filesystem is mounted", r.stdout)
+        self.assertTrue((source / "keep-me").exists(), r.stdout)
+
+    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+    def test_session_tmp_reads_the_processes_again_before_an_rm_when_its_read_is_old(self) -> None:
+        s = self.session_root()
+        for name in "abc":
+            (s / name).mkdir()
+        r = self.as_root("--apply", "session-tmp", AGENT_CLEAN_RECHECK_SECONDS="0", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("session-tmp: read "), 1, r.stdout)  # the first read is said; the rest are quiet
+        self.assertEqual(self.calls().count("ps -q --no-trunc"), 4, self.calls())  # the first, then one before each rm
         self.assertEqual(list(s.iterdir()), [])
 
     @unittest.skipUnless(SUDO, NEEDS_SUDO)
@@ -821,11 +772,10 @@ class AgentClean(unittest.TestCase):
         r = self.as_root("--apply", "scratch-mktemp", **self.aged())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(made.exists(), r.stdout)
+        self.assertFalse(unpushed.exists(), r.stdout)  # what it holds does not keep it
         self.assertTrue(named.exists(), r.stdout)
         self.assertTrue(gocache.exists(), r.stdout)
         self.assertIn(f"keep {gocache}: never touched (the shared GOCACHE)", r.stdout)
-        self.assertTrue(unpushed.exists(), r.stdout)
-        self.assertRegex(r.stdout, f"keep {unpushed}: .*HEAD has commits no remote branch has after a fetch")
         self.assertTrue(swap.exists(), r.stdout)
         self.assertIn("2 directories named as mktemp names them; 1 named folders left alone", r.stdout)
 
@@ -937,7 +887,7 @@ class AgentClean(unittest.TestCase):
         message = envoy.posts[1][1]["message"]
         self.assertEqual(envoy.posts[1][1]["target_session"], "01a18385-f8c8-74a9-b6ff-694fb5fe87a7")
         self.assertRegex(message, rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
-        self.assertIn("It removed 1 (0.0 GB)", message)
+        self.assertIn("It removed 1 and kept", message)
         envoy.posts.clear()
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB="0", **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -980,7 +930,7 @@ class AgentClean(unittest.TestCase):
         r = self.clean("--apply", "go-caches")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(free.exists(), r.stdout)
-        self.assertEqual(list(free.parent.iterdir()), [], "the renamed copy is gone too")
+        self.assertEqual(list(free.parent.iterdir()), [], "it went whole, in place")
         self.assertTrue(held.exists(), r.stdout)
         self.assertIn(f"keep {held}: a process holds {held}/ab/entry-d", r.stdout)
 
@@ -1056,87 +1006,31 @@ class AgentClean(unittest.TestCase):
 
     # --- worktrees -----------------------------------------------------------------------------
 
-    def test_worktrees_go_only_when_clean_and_pushed(self) -> None:
+    def test_worktrees_go_whole_unless_held_and_git_forgets_them(self) -> None:
+        # A worktree goes whole, whatever it holds: a change, an untracked or ignored file, a commit on
+        # no branch. One a process works in stays. The repository forgets the ones that went.
         main = self.pushed_clone(self.root / "src" / "repo")
         trees = main / ".worktrees"
-        for name in ("clean", "dirty", "detached"):
+        for name in ("clean", "dirty", "detached", "held"):
             _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
         _ = self.git("worktree", "add", "-q", "-b", "feature", str(trees / "branch"), cwd=main)
         _ = (trees / "dirty" / "new.txt").write_text("new\n", encoding="utf-8")
-        # A detached HEAD's commit is on no branch, so `git worktree remove` would lose it.
         _ = self.git("commit", "-q", "--allow-empty", "-m", "detached", cwd=trees / "detached")
-        # A branch's commit stays in the repository when its worktree goes, so it keeps none.
-        _ = self.git("commit", "-q", "--allow-empty", "-m", "on feature", cwd=trees / "branch")
-        feature = self.git("rev-parse", "feature", cwd=main).strip()
-        # Another branch's local commit stays in the repository when a worktree goes, so it keeps none.
-        _ = self.git("branch", "side", cwd=main)
-        _ = self.git("commit", "-q", "--allow-empty", "-m", "main's own", cwd=main)
-        r = self.clean("--apply", "worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for gone in ("clean", "branch"):
-            self.assertFalse((trees / gone).exists(), r.stdout)
-            self.assertNotIn(str(trees / gone), self.git("worktree", "list", cwd=main))
-        self.assertEqual(self.git("rev-parse", "feature", cwd=main).strip(), feature)
-        self.assertRegex(r.stdout, f"keep {trees}/dirty: .*untracked files")
-        self.assertTrue((trees / "detached").exists(), r.stdout)
-        self.assertRegex(r.stdout, f"keep {trees}/detached: .*HEAD has commits on no branch and no remote branch")
-
-    def test_worktrees_keep_what_removal_would_lose_and_what_git_refuses(self) -> None:
-        main = self.pushed_clone(self.root / "src" / "repo")
-        _ = (main / ".gitignore").write_text("scratch/\n", encoding="utf-8")
-        _ = self.git("add", ".gitignore", cwd=main)
-        _ = self.git("commit", "-qm", "ignore", cwd=main)
-        _ = self.git("push", "-q", "origin", "HEAD:main", cwd=main)
-        trees = main / ".worktrees"
-        for name in ("nested", "moved", "reset", "locked"):
-            _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
-        # `git worktree remove` takes ignored files, and a clone with an unpushed commit sits in one.
-        nested = self.pushed_clone(trees / "nested" / "scratch" / "other")
-        _ = self.git("commit", "-q", "--allow-empty", "-m", "unpushed", cwd=nested)
-        # A detached HEAD that moved on left a commit only its HEAD reflog holds.
-        _ = self.git("commit", "-q", "--allow-empty", "-m", "left behind", cwd=trees / "moved")
-        _ = self.git("checkout", "-q", "--detach", "origin/main", cwd=trees / "moved")
-        # Sol's review of 2461c423: a `reset --hard` moves HEAD with no "checkout: moving from" entry.
-        _ = self.git("commit", "-q", "--allow-empty", "-m", "reset away", cwd=trees / "reset")
-        _ = self.git("reset", "-q", "--hard", "origin/main", cwd=trees / "reset")
-        # Git refuses a locked worktree without --force: kept, not a failure.
-        _ = self.git("worktree", "lock", str(trees / "locked"), cwd=main)
-        r = self.clean("--apply", "worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for name in ("nested", "moved", "reset", "locked"):
-            self.assertTrue((trees / name).exists(), (name, r.stdout))
-        self.assertRegex(r.stdout, f"keep {trees}/nested: {nested}: HEAD has commits no remote branch has")
-        self.assertRegex(r.stdout, f"keep {trees}/moved: .*its HEAD reflog names a commit that no branch, tag or remote branch has")
-        self.assertRegex(r.stdout, f"keep {trees}/reset: .*its HEAD reflog names a commit that no branch, tag or remote branch has")
-        self.assertRegex(r.stdout, f"keep {trees}/locked: git worktree remove refused it: .*locked")
-
-    def test_worktrees_keep_ignored_files_that_are_not_build_outputs(self) -> None:
-        # Sol's re-check of e463e780: a clean, pushed worktree with `private/` ignored lost an unpushed
-        # `private/draft.md`, since `git status` shows no ignored file. A worktree whose only ignored
-        # entries are build outputs still goes.
-        main = self.pushed_clone(self.root / "src" / "repo")
-        _ = (main / ".gitignore").write_text("private/\nnode_modules/\n.env\n", encoding="utf-8")
-        _ = self.git("add", ".gitignore", cwd=main)
-        _ = self.git("commit", "-qm", "ignore", cwd=main)
-        _ = self.git("push", "-q", "origin", "HEAD:main", cwd=main)
-        trees = main / ".worktrees"
-        for name in ("notes", "env", "outputs"):
-            _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
-        (trees / "notes" / "private").mkdir()
-        _ = (trees / "notes" / "private" / "draft.md").write_text("notes\n", encoding="utf-8")
-        _ = (trees / "env" / ".env").write_text("TOKEN=x\n", encoding="utf-8")
-        (trees / "outputs" / "node_modules" / "left-pad").mkdir(parents=True)
-        _ = (trees / "outputs" / "node_modules" / "left-pad" / "index.js").write_text("x\n", encoding="utf-8")
+        self.hold(trees / "held", "cwd")
         r = self.clean("worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"keep {trees}/notes: ignored files that are not build outputs: private", r.stdout)
-        self.assertIn(f"keep {trees}/env: ignored files that are not build outputs: .env", r.stdout)
-        self.assertIn(f"would remove {trees}/outputs", r.stdout)
+        for name in ("branch", "clean", "detached", "dirty"):
+            self.assertIn(f"would remove {trees}/{name}", r.stdout)
+        self.assertIn(f"keep {trees}/held: a process holds {trees}/held", r.stdout)
         r = self.clean("--apply", "worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue((trees / "notes" / "private" / "draft.md").exists(), r.stdout)
-        self.assertTrue((trees / "env" / ".env").exists(), r.stdout)
-        self.assertFalse((trees / "outputs").exists(), r.stdout)
+        listed = self.git("worktree", "list", cwd=main)
+        for name in ("branch", "clean", "detached", "dirty"):
+            self.assertFalse((trees / name).exists(), r.stdout)
+            self.assertNotIn(str(trees / name), listed)
+        self.assertTrue((trees / "held").exists(), r.stdout)
+        # The branch its worktree had can be checked out again.
+        _ = self.git("worktree", "add", "-q", str(self.root / "again"), "feature", cwd=main)
 
     # --- docker --------------------------------------------------------------------------------
 
@@ -1343,7 +1237,7 @@ FAKE_NS = "net:[4026599999]"
 
 @final
 class InProcess(unittest.TestCase):
-    """The folder rule, stale-tmp and the run's record, called in this process with the live read
+    """The dead-directory steps, stale-tmp and the run's record, called in this process with the live read
     replaced by a scan of the test's own making, so they run without root. Git runs as this user."""
 
     root: Path = Path()
@@ -1388,14 +1282,9 @@ class InProcess(unittest.TestCase):
         _ = self.git("push", "-q", "origin", "HEAD:main", cwd=where)
         return where
 
-    def settle(self) -> None:
-        """Wait until what the test made is older than the line of the check after the rename, a tenth
-        of a second before the age line (the age is 0 here)."""
-        time.sleep(0.2)
-
-    def reads_host_after_rename(self, step: Any, quiet: bool = False) -> Any:
-        """A live read: the test's own scan, except the read after a rename (the quiet one), which reads
-        this machine's processes as this user."""
+    def reads_host_before_rm(self, step: Any, quiet: bool = False) -> Any:
+        """A live read: the test's own scan, except the read right before an rm (the quiet one), which
+        reads this machine's processes as this user."""
         if not quiet:
             return self.guard
         fresh = self.m.Scan()
@@ -1404,7 +1293,6 @@ class InProcess(unittest.TestCase):
         return fresh
 
     def folders(self, *entries: Path) -> Any:
-        self.settle()
         step = self.m.Step("session-tmp", True)
         self.m.clean_folders(step, [str(e) for e in entries])
         return step
@@ -1435,66 +1323,44 @@ class InProcess(unittest.TestCase):
         self.assertTrue(swapped, "the walk never opened the queued directory")
         self.assertTrue(target.exists())
 
-    def test_a_submodule_with_work_keeps_its_folder(self) -> None:
-        # Sol's review of 2b28d28f: a submodule's .git file was checked as a linked worktree.
-        child = self.pushed_clone(self.root / "child")
-        kept = []
-        for case in ("checked-out", "deinitialized"):
-            parent = self.pushed_clone(self.root / case / f"parent-{case}")
-            _ = self.git("submodule", "add", "-q", str(child), "sub", cwd=parent)
-            _ = self.git("commit", "-q", "--allow-empty", "-m", "unpushed submodule commit", cwd=parent / "sub")
-            _ = self.git("add", ".", cwd=parent)
-            _ = self.git("commit", "-qm", "the submodule's commit", cwd=parent)
-            _ = self.git("push", "-q", "origin", "HEAD:main", cwd=parent)
-            kept.append(parent.parent)
-        _ = self.git("submodule", "--quiet", "deinit", "-f", "sub", cwd=kept[1] / "parent-deinitialized")
-        step = self.folders(*kept)
-        self.assertEqual(step.removed, 0)
-        for folder in kept:
-            self.assertTrue(folder.exists(), folder)
-        self.assertEqual(step.kept["work"], 2)
-
-    @unittest.skipUnless(shutil.which("jj"), "needs jj")
-    def test_a_jj_file_too_large_to_snapshot_keeps_its_folder(self) -> None:
-        work = self.root / "jj"
-        work.mkdir()
-        _ = (self.root / "jj.toml").write_text("", encoding="utf-8")
-        jj_env = {**os.environ, "JJ_USER": "t", "JJ_EMAIL": "t@example.com", "JJ_CONFIG": str(self.root / "jj.toml")}
-        _ = subprocess.run(["jj", "git", "init", "--no-colocate", str(work)], env=jj_env, capture_output=True, check=True)
-        _ = (work / "big.bin").write_bytes(os.urandom(2 * 1024 * 1024))
-        with mock.patch.dict(os.environ, {"JJ_CONFIG": jj_env["JJ_CONFIG"]}):
-            step = self.folders(work)
-        self.assertTrue(work.exists())
-        self.assertEqual(step.kept["work"], 1)
-
-    def test_a_folder_taken_up_after_the_live_read_is_put_back(self) -> None:
-        # Sol's review of 2b28d28f: a process that started in a folder after the live read lost it.
+    def test_a_folder_taken_up_after_the_first_read_is_kept(self) -> None:
+        # A live directory (a working directory inside it) is kept: the processes are read again right
+        # before each rm, so one that started after the first read is seen.
         candidate = self.root / "candidate"
-        candidate.mkdir()
-        walk = self.m.walk_folder
-        started: list[subprocess.Popen[bytes]] = []
-
-        def walk_then_start(*args: Any) -> Any:
-            found = walk(*args)
-            if started:
-                return found  # the walk of the renamed folder, before its rm
-            started.append(subprocess.Popen(["sleep", "60"], cwd=candidate))
-            for _ in range(100):
-                if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate):
-                    break
-                time.sleep(0.05)
-            return found
-
-        with mock.patch.object(self.m, "walk_folder", side_effect=walk_then_start), \
-                mock.patch.object(self.m, "live_read", side_effect=self.reads_host_after_rename):
+        (candidate / "sub").mkdir(parents=True)
+        p = subprocess.Popen(["sleep", "60"], cwd=candidate / "sub")
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(100):
+            if os.readlink(f"/proc/{p.pid}/cwd") == str(candidate / "sub"):
+                break
+            time.sleep(0.05)
+        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 0):
             step = self.folders(candidate)
-        cwd = os.readlink(f"/proc/{started[0].pid}/cwd")
-        for p in started:
-            p.kill()
-            _ = p.wait()
         self.assertTrue(candidate.exists())
-        self.assertEqual(cwd, str(candidate))
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def test_an_rm_runs_with_one_file_system(self) -> None:
+        # A dead directory goes whole, in place, with `rm -rf --one-file-system`, which never descends
+        # into another filesystem mounted inside it.
+        dead = self.root / "dead"
+        (dead / "deep" / "er").mkdir(parents=True)
+        _ = (dead / "deep" / "er" / "f").write_text("x", encoding="utf-8")
+        real_run = self.m.run
+        ran: list[list[str]] = []
+
+        def recording_run(args: list[str], *rest: Any, **kwargs: Any) -> Any:
+            ran.append(args)
+            return real_run(args, *rest, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.object(self.m, "run", side_effect=recording_run), contextlib.redirect_stdout(out):
+            step = self.folders(dead)
+        self.assertEqual(ran, [["rm", "-rf", "--one-file-system", "--", str(dead)]])
+        self.assertFalse(dead.exists())
+        self.assertEqual(step.removed, 1)
+        self.assertIn(f"removed {dead}\n", out.getvalue())
 
     def test_session_tmp_takes_only_directories(self) -> None:
         session = self.root / "session-tmp"
@@ -1502,7 +1368,6 @@ class InProcess(unittest.TestCase):
         swap = session / "important.swap"
         _ = swap.write_bytes(b"not a directory")
         (session / "old").mkdir()
-        self.settle()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(session)}):
             step = self.m.Step("session-tmp", True)
             self.m.step_session_tmp(step)
@@ -1519,7 +1384,6 @@ class InProcess(unittest.TestCase):
         made = ("review18r3.wL54sS", "bet83-pass.zH9wJI", "ci5r15.azZ292")
         for name in (*named, *made):
             (scratch / name).mkdir(parents=True)
-        self.settle()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}):
             step = self.m.Step("scratch-mktemp", True)
             self.m.step_scratch_mktemp(step)
@@ -1556,86 +1420,10 @@ class InProcess(unittest.TestCase):
         self.assertTrue((stale / "held" / "work" / "old.txt").exists())
         self.assertEqual(step.not_entered["moved"], 1)
 
-    def test_new_work_written_before_the_rm_keeps_the_folder(self) -> None:
-        # Sol's review of 7792a501: a file written after the checks was deleted, since the check after
-        # the rename read the processes only. Each file is written the moment the first checks end, as
-        # Sol's probe did: in a clone the repository check after the rename finds it untracked; in a
-        # plain folder only the age check can, and with an age of 0 a line drawn after that moment, or
-        # one the kernel's file clock lags, let it through (Sol's probe of the fix's first version).
-        real = self.m.repos_work
-        for case in ("clone", "plain"):
-            with self.subTest(case=case):
-                folder = self.root / case
-                inner = self.pushed_clone(folder / "clone") if case == "clone" else folder
-                inner.mkdir(parents=True, exist_ok=True)
-                new = inner / "new.txt"
-
-                def check_then_write(entry: str, repos: Any, fetch: bool, new: Path = new) -> Any:
-                    why = real(entry, repos, fetch)
-                    if fetch:  # the first checks, not the one after the rename
-                        _ = new.write_text("new\n", encoding="utf-8")
-                    return why
-
-                with mock.patch.object(self.m, "repos_work", side_effect=check_then_write):
-                    step = self.folders(folder)
-                self.assertTrue(new.exists())
-                self.assertEqual((step.removed, sum(step.kept.values())), (0, 1))
-
-    def test_a_commit_made_and_reset_after_the_checks_keeps_the_folder(self) -> None:
-        # Sol's review of 1909adc8: the age check after the rename leaves out what is inside .git, so a
-        # commit made and reset away after the first checks, which changes nothing outside .git, was
-        # deleted: only HEAD's reflog held it, and the whole-repository check read no reflog. This is
-        # the case only the repository check after the rename can catch.
-        clone = self.pushed_clone(self.root / "meta" / "clone")
-        folder = clone.parent
-        real = self.m.repos_work
-        made: list[str] = []
-
-        def check_then_commit(entry: str, repos: Any, fetch: bool) -> Any:
-            why = real(entry, repos, fetch)
-            if fetch:  # the first checks, not the one after the rename
-                _ = self.git("commit", "-q", "--allow-empty", "-m", "made after the checks", cwd=clone)
-                made.append(self.git("rev-parse", "HEAD", cwd=clone).strip())
-                _ = self.git("reset", "-q", "--hard", "origin/main", cwd=clone)
-            return why
-
-        with mock.patch.object(self.m, "repos_work", side_effect=check_then_commit):
-            step = self.folders(folder)
-        self.assertTrue(folder.exists())
-        self.assertEqual((step.removed, step.kept["work"]), (0, 1))
-        self.assertIn(made[0], self.git("reflog", "show", "--format=%H", "HEAD", cwd=clone))
-
-    def test_a_process_that_starts_during_the_recheck_is_seen(self) -> None:
-        # Sol's review of 1909adc8: the processes were read before the slower age and repository
-        # recheck, so a process that started during it lost its working directory.
-        candidate = self.root / "candidate"
-        candidate.mkdir()
-        walk = self.m.walk_folder
-        started: list[subprocess.Popen[bytes]] = []
-
-        def walk_and_start_in_the_second(path: str, *args: Any, **kwargs: Any) -> Any:
-            found = walk(path, *args, **kwargs)
-            if path != str(candidate) and not started:  # the walk of the renamed folder
-                started.append(subprocess.Popen(["sleep", "60"], cwd=path))
-                for _ in range(100):
-                    if os.readlink(f"/proc/{started[0].pid}/cwd") == path:
-                        break
-                    time.sleep(0.05)
-            return found
-
-        with mock.patch.object(self.m, "walk_folder", side_effect=walk_and_start_in_the_second), \
-                mock.patch.object(self.m, "live_read", side_effect=self.reads_host_after_rename):
-            step = self.folders(candidate)
-        for p in started:
-            p.kill()
-            _ = p.wait()
-        self.assertTrue(candidate.exists())
-        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
-
-    def test_the_read_after_the_rename_scans_the_containers(self) -> None:
-        # Sol's review of 1909adc8: the read after the rename skipped the containers' scans, and with
-        # them a box process that holds the folder through its mount. The box's activity begins after
-        # the first scan, which saw nothing.
+    def test_the_read_right_before_an_rm_scans_the_containers(self) -> None:
+        # Sol's review of 1909adc8: the last read skipped the containers' scans, and with them a box
+        # process that holds the folder through its mount. The box's activity begins after the first
+        # scan, which saw nothing.
         folder = self.root / "folder"
         folder.mkdir()
         loaded = load_agent_clean()
@@ -1653,7 +1441,7 @@ class InProcess(unittest.TestCase):
                     mock.patch.object(loaded, "scan_boxes", box_holds):
                 return loaded.live_read(step, quiet=True)
 
-        with mock.patch.object(self.m, "live_read", side_effect=reads):
+        with mock.patch.object(self.m, "live_read", side_effect=reads), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
             step = self.folders(folder)
         self.assertTrue(folder.exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
@@ -1676,7 +1464,6 @@ class InProcess(unittest.TestCase):
                 self.pressure(1.0)  # the pressure falls while the walk waits
 
         out = io.StringIO()
-        self.settle()
         with mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m.time, "sleep", sleep), \
                 contextlib.redirect_stdout(out):
             step = self.m.Step("session-tmp", True)
@@ -1715,7 +1502,6 @@ class InProcess(unittest.TestCase):
                     self.pressure(70.7)
 
                 out = io.StringIO()
-                self.settle()
                 with mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 30), \
                         mock.patch.object(self.m.time, "sleep", lambda seconds: None), contextlib.redirect_stdout(out):
                     if case == "folders":
@@ -1735,9 +1521,9 @@ class InProcess(unittest.TestCase):
                 left = [d for d in (first, second) if (d / "f").exists()]
                 self.assertEqual(len(left), 1, said)
 
-    def test_the_read_after_the_rename_is_held_to_the_floors(self) -> None:
-        # Sol's review of 7792a501: the read after the rename skipped the floors: one process and one
-        # open file passed floors of 1,000 and 10,000.
+    def test_the_read_right_before_an_rm_is_held_to_the_floors(self) -> None:
+        # Sol's review of 7792a501: the last read skipped the floors: one process and one open file
+        # passed floors of 1,000 and 10,000.
         folder = self.root / "folder"
         folder.mkdir()
         loaded = load_agent_clean()
@@ -1751,29 +1537,12 @@ class InProcess(unittest.TestCase):
                     mock.patch.object(loaded, "scan_boxes", lambda scan: None):
                 return loaded.live_read(step, quiet=True)
 
-        with mock.patch.object(self.m, "live_read", side_effect=reads):
+        with mock.patch.object(self.m, "live_read", side_effect=reads), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
             step = self.folders(folder)
         self.assertTrue(folder.exists())
         self.assertTrue(step.stopped)
         self.assertFalse(step.ok)
         self.assertEqual(step.removed, 0)
-
-    def test_a_walk_that_ends_past_its_limit_keeps_the_folder(self) -> None:
-        # Sol's review of 2461c423: a last lstat that ended at 121 s gave no reason to keep the entry.
-        entry = self.root / "entry"
-        entry.mkdir()
-        _ = (entry / "last").write_text("x", encoding="utf-8")
-        real_lstat = os.lstat
-
-        def slow_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-            found = real_lstat(path, *args, **kwargs)
-            if str(path).endswith("last"):
-                time.sleep(1.2)
-            return found
-
-        with mock.patch.object(self.m.os, "lstat", slow_lstat):
-            why, _, _ = self.m.walk_folder(str(entry), None, None, 1)
-        self.assertEqual(why, ("unknown", "the walk of it did not finish in 1 s"))
 
     def test_a_pressure_it_cannot_read_counts_as_over_the_line(self) -> None:
         # Sol's check of 8d297b71: a missing, unreadable, malformed or NaN pressure file read as clear.
@@ -1797,7 +1566,6 @@ class InProcess(unittest.TestCase):
                     _ = pressure.write_text(text, encoding="utf-8")
                 slept: list[float] = []
                 out = io.StringIO()
-                self.settle()
                 with mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 30), \
                         mock.patch.object(self.m.time, "sleep", slept.append), mock.patch.object(self.m, "disks"), \
                         contextlib.redirect_stdout(out):
