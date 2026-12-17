@@ -135,7 +135,9 @@ is first stat'ed by the kernel, as spelled (`..` after a symlink means what the 
 mean; in another mount namespace, through the process's root): one it reaches is held as resolved
 once (realpath, checked), or by its inode when that resolution fails or the path's spelling taken to
 the host names another object; one it cannot read for any reason but naming nothing makes the read
-of /proc incomplete. A move back opens the old
+of /proc incomplete. A relative path in a process's arguments is held the same way, from its working
+directory as its kernel resolves it: through the magic link /proc/<pid>/cwd, or, in another mount
+namespace, spelled from its root and looked up there. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
 its worktrees is staged, by any step or run (by the repository's device and inode, as the .git files
@@ -600,7 +602,7 @@ def names_nothing(e: OSError, path: str) -> bool:
     """Whether the kernel's error E for a stat of PATH says PATH names nothing there now: a part
     missing or not a directory, a symlink loop, or a part longer than any name can be (NAME_MAX). A
     path too long as a whole may still name an object, reached part by part: not this."""
-    if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+    if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ESRCH):  # ESRCH: a magic link's process is gone
         return True
     return e.errno == errno.ENAMETOOLONG and any(len(os.fsencode(part)) > 255 for part in path.split("/"))
 
@@ -638,6 +640,7 @@ class Scan:
         self.fds = 0
         self.taken = time.monotonic()
         self.seen: set[tuple[str, str]] = set()
+        self.seen_relative: set[tuple[str, str]] = set()
 
     def add(self, path: str, kind: str = "named") -> None:
         """PATH, as a process holds it: KIND "tree" (its working directory or root), "exe", "file"
@@ -647,24 +650,39 @@ class Scan:
         self.seen.add((path, kind))
         path = path.removesuffix(" (deleted)")
         for p in self.names_of(path):
-            self.held.add(p)
-            if kind == "tree":
-                self.trees.add(p)
-            elif kind == "exe":
-                d = os.path.dirname(p)
-                self.trees.add(os.path.dirname(d) if os.path.basename(d) == "bin" else d)
-            elif kind == "file":
-                self.files.add(os.path.dirname(p))
-            else:
-                try:
-                    if stat.S_ISDIR(os.stat(p).st_mode):
-                        self.named.add(p)
-                except (FileNotFoundError, NotADirectoryError):
-                    pass  # not there: a name it holds, no directory
-                except OSError:
-                    self.named.add(p)  # cannot be told: held as a directory too
+            self.hold(p, kind)
 
-    def names_of(self, path: str) -> set[str]:
+    def add_relative(self, cwd_link: str, text: str) -> None:
+        """TEXT, a relative path in the arguments of a process of this mount namespace, as its kernel
+        resolves it from its working directory: through the magic link CWD_LINK, as spelled, so a
+        `../sibling` that leaves the working directory is held like an absolute path (names_of),
+        under the names it resolves to."""
+        if (cwd_link, text) in self.seen_relative:
+            return
+        self.seen_relative.add((cwd_link, text))
+        for p in self.names_of(os.path.join(cwd_link, text), spelled=False):
+            self.hold(p, "named")
+
+    def hold(self, p: str, kind: str) -> None:
+        """P, one name of a path a process holds, as KIND (add)."""
+        self.held.add(p)
+        if kind == "tree":
+            self.trees.add(p)
+        elif kind == "exe":
+            d = os.path.dirname(p)
+            self.trees.add(os.path.dirname(d) if os.path.basename(d) == "bin" else d)
+        elif kind == "file":
+            self.files.add(os.path.dirname(p))
+        else:
+            try:
+                if stat.S_ISDIR(os.stat(p).st_mode):
+                    self.named.add(p)
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # not there: a name it holds, no directory
+            except OSError:
+                self.named.add(p)  # cannot be told: held as a directory too
+
+    def names_of(self, path: str, spelled: bool = True) -> set[str]:
         """PATH as named, and resolved once (realpath, strict). The kernel decides first: a stat of
         PATH (following the link). When it reaches an object, PATH is held as resolved; if that one
         checked resolution fails all the same (an error, a name longer than Python resolves), the
@@ -672,9 +690,10 @@ class Scan:
         it can appear only under its nearest part that is there, which is held the same way, with
         the rest as named. Any other stat error makes the scan incomplete; without root, a path this
         user may not see is held as named only. Every lookup takes PATH as spelled, never normalized:
-        `..` after a symlink means what the kernel makes it mean (normpath is an extra name only)."""
+        `..` after a symlink means what the kernel makes it mean (normpath is an extra name only, and
+        not one at all without SPELLED: a lookup through a magic link, add_relative)."""
         named = os.path.normpath(path)
-        names = {named}
+        names = {named} if spelled else set()
         reached = path
         while True:
             try:
@@ -749,6 +768,17 @@ class Scan:
         its working directory or root is ROOT itself, which keeps the root's own files only, so one
         process sitting in /tmp does not keep all of /tmp."""
         return directory in self.files or (directory == root and root in self.trees)
+
+
+def relative_args(pid_dir: str) -> list[str]:
+    """The relative paths a process's arguments may name: each argument, and each piece of it split
+    at `=`, at `:` and at `,`, that is not absolute and not a flag. OSError when they cannot be read."""
+    with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
+        words = [w.decode(errors="surrogateescape") for w in f.read().split(b"\0")]
+    found: set[str] = set()
+    for word in words:
+        found.update({word, *word.split("="), *word.split(":"), *word.split(",")})
+    return sorted(p for p in found if p and not p.startswith(("/", "-")) and len(os.fsencode(p)) < 4096)
 
 
 def add_cmdline(scan: Scan, pid_dir: str, add: Callable[[str, str], None] | None = None) -> None:
@@ -1116,6 +1146,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                 add(parts[5], "file", None if parts[5] in mapped else os.path.join(d, "map_files", map_range(parts[0])))
                 mapped.add(parts[5])
     add_cmdline(scan, src, add)
+    for text in relative_args(src):  # resolved from its working directory, as its kernel would
+        add(text, "relative", os.path.join(src, "cwd"))
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="replace"), env=True):
@@ -1299,6 +1331,9 @@ def scan_host(scan: Scan) -> None:
         A path given with its magic link is checked (check)."""
         if view is None or view[0] == spaces.own:
             def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
+                if kind == "relative" and link is not None:
+                    scan.add_relative(link, path)
+                    return
                 scan.add(path, kind)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
                     check(path, [path], link, info, spaces.host_ids, through, kind)
@@ -1321,6 +1356,33 @@ def scan_host(scan: Scan) -> None:
                         scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
 
         def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
+            if kind == "relative" and link is not None:
+                # From its working directory, which the kernel names from its namespace's root: as a
+                # path it names, spelled from its own root, looked up there (looked_up).
+                try:
+                    cwd = os.readlink(link)
+                except OSError as e:
+                    if not leaving_or_unread(through):
+                        scan.problems.append(f"cannot read {link} to place {path}, which the process names: {e}")
+                    return
+                if cwd.endswith(" (deleted)"):
+                    return  # gone: nothing relative to it can be opened again
+                at = spaces.in_root(view, cwd)
+                if at is not None:
+                    translated(os.path.join(at, path), "named")
+                    return
+                # Its working directory is outside its root (opened before a chroot): what the kernel
+                # reaches through the magic link is held by its inode.
+                try:
+                    st = os.stat(os.path.join(link, path))
+                except OSError as e:
+                    if not names_nothing(e, path) and not leaving_or_unread(through):
+                        scan.problems.append(f"the process at {through} names {path} from {cwd}, outside its root, "
+                                             f"which cannot be read: {e}")
+                    return
+                scan.inodes.setdefault((st.st_dev, st.st_ino), f"{path}, as the process at {through} names it "
+                                       f"from {cwd}, outside its root")
+                return
             scan.add(path, kind)
             if not path.startswith("/"):
                 return

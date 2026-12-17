@@ -2185,6 +2185,40 @@ class HostScan(unittest.TestCase):
             self.assertIn((held.st_dev, held.st_ino), scan.inodes)
             self.assertEqual(m.inode_held(str(active), scan)[0], "held")
 
+    def test_a_relative_argument_in_another_namespace_is_looked_up_from_its_working_directory(self) -> None:
+        # A process in another mount namespace (its root the scratch viewroot), its working directory
+        # /workspace/deep in its view, names ../sessions/active: that is spelled from its root as
+        # /workspace/deep/../sessions/active and looked up there, so what it reaches is held by its
+        # inode. (The /sessions/active inside the argument names nothing in the view.)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "workspace" / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace" / "deep").mkdir()
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+                (at / "cwd").unlink()
+                (at / "cwd").symlink_to(view / "workspace" / "deep")  # named from the namespace's root, its own root under it
+            _ = (d / "cmdline").write_bytes(b"tool\0../sessions/active\0")
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+
     def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
         # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
         # ENOENT through a live thread's root (/proc/<tid>/root/...) names a path not there yet, a
@@ -2875,6 +2909,25 @@ class InProcess(unittest.TestCase):
         self.assertEqual(os.stat(named).st_ino, os.stat(active).st_ino)
         self.assertFalse((self.root / "active").exists())
         self.keeps_what_a_named_path_reaches(named, active)
+
+    def test_a_relative_argument_that_leaves_the_working_directory_holds_what_it_names(self) -> None:
+        # A live process whose working directory is a sibling of the candidate names ../sibling in its
+        # arguments: a relative path was not held, and only its working directory was. It is
+        # resolved from its working directory now, through the magic link, as its kernel would.
+        here, sibling = self.root / "here", self.root / "sibling"
+        here.mkdir()
+        (sibling / "work").mkdir(parents=True)
+        p = subprocess.Popen([sys.executable, "-c", "import sys, time; print('in', flush=True); time.sleep(60)", "../sibling"],
+                             cwd=here, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        self.assertEqual(p.stdout.readline().strip(), "in")
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(sibling)
+        self.assertTrue((sibling / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
 
     def held_open(self, path: Path) -> subprocess.Popen[str]:
         """A process that holds PATH open, whatever it is renamed to."""
