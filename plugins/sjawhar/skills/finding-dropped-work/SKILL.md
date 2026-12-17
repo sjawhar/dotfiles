@@ -46,6 +46,7 @@ Within one hour of receiving the report, each row its closing list names leaves 
 | An eval's result exists and does not answer the question it was asked | Count it open. Say in one line what the result does answer and what is missing, then either run the missing arm or cells now, or open an ask with both. A figure delivered with no answer is not done. |
 | An idle span (the report's list E) | Close the item it left open with that item's own action above. |
 | A long project run without its workflow skill (list F) | Run the rest of the project under that skill. |
+| An earlier statement to the user was wrong (a count, a scope, a cause, a time), and the work meets what they asked | Post nothing unless they would decide or act wrongly on the old words now. Fix your old comment with `dispatch edit-comment`, or leave it. |
 | Dropped on purpose | Say so to the requester, with the reason, on the issue. |
 
 Then report done, with the audit's counts: rows found, rows closed by each action.
