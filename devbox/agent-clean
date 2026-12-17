@@ -96,16 +96,20 @@ it, against a read of /proc at most a step's guard age old (read again when olde
 wait on memory pressure, however short), the step's own last check (no Go build, no Bazel server),
 and the walk for objects held by their inode; the directory must be under its root, with neither
 the root nor any directory between them a symlink, and resolve strictly under the root's realpath.
-Then, removing, it is quarantined: renamed to a hidden name in its own parent
-(.agent-clean-quarantine.<pid>.<name>), so a move into it by its old path fails and only a handle a
-process already holds reaches inside. A step quarantines its candidates in batches of up to
-AGENT_CLEAN_QUARANTINE_BATCH (20), and one read of /proc begun after a batch's last rename judges
-each of them: the guard by its old name and by its quarantine name, the step's last check, the walk
-for objects held by their inode, and still under its root; then rm, or it is renamed back. Before
-each rm the memory pressure is waited out, and /proc read again when that read is older than the
-guard age (after a wait, a slow walk or a slow rm), the walk then done again only for objects the
-last walk did not look for. The quarantined names are noted beside the
-run's lock, and the next removing run renames back any a run left. stale-tmp unlinks single files
+Then, removing, it is staged: moved, never over anything (renameat2 RENAME_NOREPLACE), into
+<mount point>/.agent-clean-staging on its own mount, a directory of the run's user (root) with mode
+0700 (made when missing; one of another owner or mode is not used), under a name that carries its
+whole old path (<pid>.<random>.<its path in URL-safe base64>). After the move nobody can enter it by
+any path; only a handle a process already held reaches inside. Where it cannot be staged (another
+mount, no renameat2, an untrusted staging directory, a path too long to carry), it is kept. A step
+stages its candidates in batches of up to AGENT_CLEAN_QUARANTINE_BATCH (20), and one read of /proc
+begun after a batch's last move judges each of them: the guard by its old path and by its staged
+one (the kernel names a working directory, root, fd or map by where it is now), the step's last
+check, and the walk for objects held by their inode, which only add to what the batch's earlier
+reads held; then rm, or it is moved back. A directory goes only after a read begun after its move
+and still within the guard age when its rm starts (read again, up to READS times, else kept), with
+the memory pressure waited out first. The next removing run moves back what a run left staged, never
+over anything; one it cannot (its old name taken) it reports, and it stays for the next. stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -154,6 +158,7 @@ cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_FI
 
 from __future__ import annotations
 
+import base64
 import bisect
 import ctypes
 import datetime
@@ -163,6 +168,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -1080,7 +1086,7 @@ def scan_host(scan: Scan) -> None:
                 while ancestor != "/":
                     ancestor = os.path.dirname(ancestor)
                     try:
-                        st_a = os.stat(root_link + ancestor) if ancestor != "/" else os.stat(root_link)
+                        st_a = stat_in_root(root_link, ancestor)
                     except (FileNotFoundError, NotADirectoryError):
                         continue
                     except OSError:
@@ -1130,12 +1136,17 @@ def scan_host(scan: Scan) -> None:
             if unclear:
                 scan.problems.append(unclear)
             return
+        root_link = os.path.join(through, "root")
+        text = link[len(root_link):] if link.startswith(root_link + "/") else None
         try:
-            st = os.stat(link)
-        except (FileNotFoundError, ProcessLookupError) as e:
+            st = stat_in_root(root_link, text) if text is not None else os.stat(link)
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError) as e:
             vanished(e)
             return
         except OSError as e:
+            if text is not None and e.errno == 38:  # ENOSYS: no way to resolve it in its own root
+                scan.problems.append(f"cannot resolve {text} in the root of {through} (no openat2): {path}")
+                return
             if ROOT or unclear:
                 scan.problems.append(f"cannot tell what {link} is: {e}" + (f" ({unclear})" if unclear else ""))
             return
@@ -1559,63 +1570,173 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> bo
     return True
 
 
-# A directory being removed is first renamed to this hidden name in its own parent (Step.take), so
-# a move into it by its old path fails, and only a handle a process already holds reaches inside;
-# the names quarantined are kept, for a run that ends before it restores them, in QUARANTINE_FILE.
-QUARANTINE = ".agent-clean-quarantine"
-QUARANTINE_FILE = os.path.join(os.path.dirname(LOCK), "quarantine")
-QUARANTINED: dict[str, str] = {}  # quarantine name: the name it had
+# A directory being removed is first moved, never over anything (rename_noreplace), into a staging
+# directory on its own mount that only the run's user (root) may enter (staging_for), under a name
+# that carries its whole old path (quarantine_name): after the move nobody can enter it by any path,
+# only through a handle a process already held, which the read that judges it sees; and a run that
+# ends before deciding it leaves a name the next one restores from (restore_leftovers).
+STAGING = ".agent-clean-staging"
 # Directories quarantined at most before the one read of /proc that judges them (Step.flush), so
-# none sits under its hidden name for long while the others are walked and removed.
+# none sits staged for long while the others are walked and removed.
 QUARANTINE_BATCH = max(1, setting("AGENT_CLEAN_QUARANTINE_BATCH", 20))
+LIBC = ctypes.CDLL(None, use_errno=True)
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
 
 
-def note_quarantined() -> None:
-    """Write QUARANTINED to QUARANTINE_FILE, so the next removing run restores what this one leaves."""
+OPENAT2 = 437  # the syscall's number on x86_64 and aarch64 alike (asm-generic)
+RESOLVE_IN_ROOT = 0x10
+
+
+class OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+
+def stat_in_root(root_link: str, path: str) -> os.stat_result:
+    """PATH as the process whose root ROOT_LINK (/proc/<tid>/root) leads to sees it: openat2(2)
+    with RESOLVE_IN_ROOT from that root, so an absolute symlink on the way resolves against its root,
+    not this process's (as a plain /proc/<tid>/root/PATH would). OSError; ENOSYS when the kernel has
+    no openat2 (Linux before 5.6)."""
+    rootfd = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        with open(QUARANTINE_FILE + ".new", "w", encoding="utf-8") as f:
-            f.writelines(f"{q}\t{name}\n" for q, name in QUARANTINED.items())
-        os.replace(QUARANTINE_FILE + ".new", QUARANTINE_FILE)
+        how = OpenHow(os.O_PATH | os.O_CLOEXEC, 0, RESOLVE_IN_ROOT)
+        LIBC.syscall.restype = ctypes.c_long
+        fd = LIBC.syscall(ctypes.c_long(OPENAT2), ctypes.c_int(rootfd), ctypes.c_char_p(os.fsencode(path.lstrip("/") or ".")),
+                          ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(rootfd)
+
+
+def rename_noreplace(src: str, dst: str) -> None:
+    """Rename SRC to DST, never replacing DST: renameat2(2) with RENAME_NOREPLACE. FileExistsError
+    when DST is there; OSError (ENOSYS, EINVAL) when the C library, kernel or filesystem cannot."""
+    renameat2 = getattr(LIBC, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(38, "renameat2 is not in this C library", dst)
+    if renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), dst)
+
+
+def staging_trusted(staging: str) -> str | None:
+    """Why STAGING cannot be trusted, or None: it must be a directory, not a symlink, of the user
+    running this (root), with permissions 0700, so nobody else may enter it (a setgid bit it took
+    from its parent changes nothing)."""
+    try:
+        st = os.lstat(staging)
     except OSError as e:
-        say(f"cannot write {QUARANTINE_FILE}: {e}")
+        return f"cannot read {staging}: {e}"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o777 != 0o700:
+        return f"{staging} is not a directory of uid {os.geteuid()} with mode 0700"
+    return None
+
+
+def staging_dir(path: str) -> str:
+    """Where a directory at PATH is staged: the mount PATH is on, at its mount point (a rename does not
+    cross a mount), as .agent-clean-staging; AGENT_CLEAN_STAGING, when set, for a test."""
+    override = os.environ.get("AGENT_CLEAN_STAGING")
+    if override:
+        return override
+    host = mountinfo("/proc/self/mountinfo")
+    mount = walk(mount_tree(host), os.path.realpath(path))
+    return os.path.join(mount.point if mount else "/", STAGING)
+
+
+def staging_for(path: str) -> tuple[str, str | None]:
+    """The staging directory for PATH, made (mode 0700) when missing, and why it cannot be used, or
+    None: it is not trusted (staging_trusted), or not on PATH's filesystem."""
+    try:
+        staging = staging_dir(path)
+        try:
+            os.mkdir(staging, 0o700)
+        except FileExistsError:
+            pass
+    except OSError as e:
+        return "", f"cannot make its staging directory: {e}"
+    why = staging_trusted(staging)
+    if why:
+        return staging, why
+    try:
+        if os.lstat(staging).st_dev != os.lstat(path).st_dev:
+            return staging, f"{staging} is not on its filesystem"
+    except OSError as e:
+        return staging, f"cannot read it: {e}"
+    return staging, None
+
+
+def quarantine_name(path: str, staging: str) -> str | None:
+    """A fresh name in STAGING for PATH, which carries PATH whole; None when PATH is too long."""
+    encoded = base64.urlsafe_b64encode(os.fsencode(os.path.abspath(path))).decode().rstrip("=")
+    name = f"{os.getpid()}.{secrets.token_hex(6)}.{encoded}"
+    return os.path.join(staging, name) if len(os.fsencode(name)) <= 255 else None
+
+
+def quarantined_from(q: str) -> str | None:
+    """The path the staged directory Q had, from its name alone; None when Q is not one."""
+    parts = os.path.basename(q).split(".", 2)  # pid, suffix, path
+    if len(parts) != 3:
+        return None
+    try:
+        path = os.fsdecode(base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4)))
+    except ValueError:
+        return None
+    return path if os.path.isabs(path) and os.path.normpath(path) == path and path != "/" else None
 
 
 def restore(q: str, name: str) -> bool:
-    """Rename the quarantined directory Q back to NAME; False, said, when it cannot be."""
+    """Move the staged directory Q back to NAME, never over anything; False, said, when it cannot
+    be: Q then stays staged, under its name, which the next removing run finds again."""
     try:
-        if os.path.lexists(name):
-            raise FileExistsError(17, "something else is there now", name)
-        os.rename(q, name)
+        rename_noreplace(q, name)
         return True
     except OSError as e:
-        say(f"FAILED to rename {q} back to {name}: {e}")
+        say(f"FAILED to rename {q} back to {name}: {e}; it stays quarantined, and the next run tries again")
         return False
-    finally:
-        QUARANTINED.pop(q, None)
-        note_quarantined()
 
 
 def restore_leftovers() -> bool:
-    """Rename back what an earlier removing run left quarantined (QUARANTINE_FILE); False when one
-    cannot be."""
-    try:
-        with open(QUARANTINE_FILE, encoding="utf-8") as f:
-            left = [line.rstrip("\n").split("\t", 1) for line in f if "\t" in line]
-    except FileNotFoundError:
-        return True
-    except OSError as e:
-        say(f"cannot read {QUARANTINE_FILE}: {e}")
-        return False
+    """Move back every directory an earlier removing run left staged, found in the staging directory
+    of each step's roots; False, said, when one cannot be (its old name taken, say), which stays
+    staged, under its name, for the next run."""
     ok = True
-    for q, name in left:
-        if os.path.lexists(q):
-            QUARANTINED[q] = name
-            if restore(q, name):
-                say(f"restored {name}, left quarantined by an earlier run")
+    stagings: set[str] = set()
+    for name in ROOT_SETTINGS:
+        if name == "AGENT_CLEAN_STALE_ROOTS":
+            continue  # stale-tmp removes files, never a directory
+        try:
+            stagings.update(staging_dir(root) for root in roots(name))
+        except (ValueError, OSError):
+            continue  # a root that is not an absolute path: its step says so, and fails
+    for staging in sorted(stagings):
+        if not os.path.lexists(staging):
+            continue
+        why = staging_trusted(staging)
+        if why:
+            say(f"FAILED: {why}; what is staged there is not restored")
+            ok = False
+            continue
+        try:
+            found = [os.path.join(staging, e) for e in sorted(os.listdir(staging))]
+        except OSError as e:
+            say(f"FAILED: cannot list {staging}: {e}")
+            ok = False
+            continue
+        for q in found:
+            path = quarantined_from(q)
+            if path is None:
+                say(f"FAILED: {q} is staged but does not say its path; left as it is")
+                ok = False
+            elif restore(q, path):
+                say(f"restored {path}, left quarantined by an earlier run")
             else:
                 ok = False
-    QUARANTINED.clear()
-    note_quarantined()
     return ok
 
 
@@ -1650,6 +1771,9 @@ class Step:
         # Directories quarantined and not yet decided (take, flush): quarantine name, name, root,
         # whether to give write access back, the step's own last check, and what to do once removed.
         self.pending: list[tuple[str, str, str, bool, Callable[[], Keep | None] | None, Callable[[], None] | None]] = []
+        # What every read since the batch began held by inode: a later read only adds to it (a rename
+        # may break the alias a process reached an object by), until the batch is decided.
+        self.batch_inodes: dict[tuple[int, int], str] = {}
         self.recheck: float = RECHECK_SECONDS
 
     def timed(self, took: float) -> None:
@@ -1680,11 +1804,12 @@ class Step:
         most RECHECK_SECONDS old (read again when older, and after any wait on the pressure, however
         short: a process may have taken PATH up meanwhile), ALSO, a step's own last check, and the
         walk for objects held by their inode; PATH still under ROOT with no symlink between. Then,
-        removing, PATH is quarantined: renamed to a hidden name in its parent, so a move into it by
-        its old path fails and only a handle a process already holds reaches inside, and left for
-        flush() to judge with the rest of its batch (up to QUARANTINE_BATCH; each step flushes at its
-        end). AFTER runs once it is removed. True when it is quarantined (or would be removed, in a
-        dry run). A failure, or a path outside its root, fails the step."""
+        removing, PATH is staged: moved into the staging directory of its mount (staging_for), which
+        only the run's user may enter, so nobody can enter it by any path and only a handle a process
+        already holds reaches inside, and left for flush() to judge with the rest of its batch (up to
+        QUARANTINE_BATCH; each step flushes at its end). AFTER runs once it is removed. True when it
+        is staged (or would be removed, in a dry run). A failure, or a path outside its root, fails
+        the step."""
         waited = PACER.waited
         if not PACER.check():
             self.keep(path, ("unknown", "paused out on memory pressure"))
@@ -1695,10 +1820,13 @@ class Step:
                 self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
                 return False
             self.scan = fresh
-        why = self.guarded(path, self.scan) or (also() if also else None)
-        if why:
+        why = self.guarded(path, self.scan) or (also() if also else None) or inode_held(path, self.scan)
+        if why:  # held already: not quarantined at all
             self.keep(path, why)
             return False
+        if self.scan is not None:
+            for key, held in self.scan.inodes.items():
+                self.batch_inodes.setdefault(key, held)
         wrong = outside(path, root)
         if wrong:
             self.ok = False
@@ -1708,18 +1836,31 @@ class Step:
             if remove(path, False):
                 self.removed += 1
             return True
-        q = os.path.join(os.path.dirname(path), f"{QUARANTINE}.{os.getpid()}.{os.path.basename(path)}")
-        QUARANTINED[q] = path
-        note_quarantined()
-        try:
-            os.rename(path, q)
-        except OSError as e:
-            QUARANTINED.pop(q, None)
-            note_quarantined()
+        staging, untrusted = staging_for(path)
+        if untrusted:
             self.ok = False
-            self.keep(path, ("unknown", f"cannot quarantine it: {e}"))
+            self.keep(path, ("unknown", f"cannot be staged: {untrusted}"))
             return False
-        self.pending.append((q, path, root, writable, also, after))
+        q, why = "", ("unknown", "no free name in its staging directory")
+        for _ in range(5):
+            name = quarantine_name(path, staging)
+            if name is None:
+                why = ("unknown", "its path is too long to carry in a staged name")
+                break
+            try:
+                rename_noreplace(path, name)
+                q = name
+                break
+            except FileExistsError:
+                continue  # that name is taken: never rename over it, take another
+            except OSError as e:  # EXDEV (another mount), ENOSYS, EINVAL: kept
+                self.ok = False
+                why = ("unknown", f"cannot stage it without replacing what may be there: {e}")
+                break
+        if not q:
+            self.keep(path, why)
+            return False
+        self.pending.append((q, path, staging, writable, also, after))
         if len(self.pending) >= QUARANTINE_BATCH:
             self.flush()
         return True
@@ -1733,16 +1874,20 @@ class Step:
         is older than the guard age (after a wait, or a slow walk or rm): the walk is then done again
         only for objects the last walk did not look for. A run paused out renames the rest back."""
         if not self.pending:
+            self.batch_inodes = {}
             return
         pending, self.pending = self.pending, []
         fresh = self.read()
-        for n, (q, path, root, writable, also, after) in enumerate(pending):
+        for n, (q, path, staging, writable, also, after) in enumerate(pending):
             why: Keep | None = None
             walked: set[tuple[int, int]] = set()  # what this candidate's last walk looked for
             for attempt in range(READS):
                 if fresh is None:
                     why = ("unknown", "the read of /proc after its quarantine failed its checks")
                     break
+                for key, held in self.batch_inodes.items():  # this read only adds to what is held
+                    fresh.inodes.setdefault(key, held)
+                self.batch_inodes.update(fresh.inodes)
                 self.scan = fresh
                 why = self.guarded(path, fresh) or self.guarded(q, fresh) or (also() if also else None)
                 walks = not why and bool(set(fresh.inodes) - walked)
@@ -1752,15 +1897,16 @@ class Step:
                 waited = PACER.waited
                 if not why and not PACER.check():
                     why = ("unknown", "paused out on memory pressure")
-                fresh_enough = PACER.waited == waited and time.monotonic() - fresh.taken <= self.recheck
-                # Judged just now against a fresh read, with no walk and no wait since: the rm follows.
-                if why or fresh_enough or (attempt > 0 and not walks and PACER.waited == waited):
+                # Removed only after a read begun after its rename and still within the guard age as
+                # its rm starts; else read again and judge again, and past READS reads, keep it.
+                if why or (PACER.waited == waited and time.monotonic() - fresh.taken <= self.recheck):
                     break
-                fresh = self.read()  # the read is older than the guard age now: read again, and judge again
-            else:
-                why = ("unknown", "its read kept growing older than the guard age before its rm")
+                if attempt + 1 == READS:
+                    why = ("unknown", f"no read of /proc stayed within the guard age ({self.recheck:g} s) until its rm")
+                    break
+                fresh = self.read()
             if not why:
-                wrong = outside(q, root)
+                wrong = outside(q, staging)
                 if wrong:
                     self.ok = False
                     why = ("unknown", f"refused: {wrong}")
@@ -1776,14 +1922,13 @@ class Step:
                     return
                 continue
             removed = remove(q, True, writable, name=path)
-            QUARANTINED.pop(q, None)
-            note_quarantined()
             if not removed:
                 self.ok = False
                 continue
             self.removed += 1
             if after:
                 after()
+        self.batch_inodes = {}
 
     def guarded(self, path: str, scan: Scan | None) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not

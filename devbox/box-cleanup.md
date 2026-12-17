@@ -145,14 +145,15 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). Before its `rm`, a directory is quarantined: renamed to a hidden
-name in its own parent, so nothing can move into it by its old path. A step quarantines its
-candidates in batches of up to 20, and one read of `/proc` begun after the batch's last rename
-decides each, removed or renamed back, with a fresh read before an `rm` whenever that read has grown
-older than the guard age; a run that ends in between leaves the
-hidden name, which the next removing run renames back. Every step reads again right before an `rm` whenever it waited on
-memory pressure since its last read, however briefly, or that read is older than its guard age: 60 s, or the first read's time and
-half again plus 10 s when that is longer; the step says the age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
+longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
+into `<mount point>/.agent-clean-staging` on its own mount, root's and mode 0700, so nobody can enter
+it by any path after the move, only through a handle a process already held. A step stages its
+candidates in batches of up to 20, under names that carry their whole old paths, and one read of
+`/proc` begun after the batch's last move decides each: removed, or moved back. A directory goes only
+after a read begun after its move and still within the guard age when its `rm` starts: 60 s, or the
+first read's time and half again plus 10 s when that is longer. A run that ends in between leaves it
+staged, and the next removing run moves it back; the step says the age it uses. The floors and the
+limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
