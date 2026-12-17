@@ -1412,7 +1412,8 @@ class HostScan(unittest.TestCase):
         """Process 4242 in a scratch /proc, its leader in view mnt:[1] and its worker 4243 in mnt:[2]."""
         (proc / "self").mkdir(exist_ok=True)
         _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
-                                                     "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+                                                     "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n"
+                                                     "3 1 8:9 / /srv rw - ext4 /dev/sdb1 rw\n", encoding="utf-8")
         (proc / "net").mkdir(exist_ok=True)
         _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
         d = proc / "4242"
@@ -1575,47 +1576,61 @@ class HostScan(unittest.TestCase):
                              ("held", "a process holds /mnt/scratch/sami/dead/mnt"))
             self.assertIsNone(step.guarded("/mnt/scratch/sami/other", scan))
 
-    def test_a_bind_under_a_mount_stacked_on_its_point_is_still_held(self) -> None:
-        # Sol's check of ab0fe8b4: with the host's .../dead bound at /workspace/stack and a tmpfs stacked
-        # on the same point, the mounts kept by point lost the bind, and the tmpfs's parent was looked
-        # for by dirname (/workspace) instead of by its parent's mount ID: .../dead went unheld.
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = Path(tmp) / "proc"
-            proc.mkdir()
-            mounts = ("10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n"
-                      "12 11 259:3 /sami/dead /workspace/stack rw - ext4 /dev/nvme0n3 rw\n"
-                      "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n")
-            self.fake_view_process(proc, mounts, mounts, "/")
-            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
-                m = load_agent_clean()
-            scan = m.Scan()
-            m.scan_host(scan)
-            scan.finish()
-            self.assertEqual((scan.problems, scan.scoped), ([], []))
-            step = m.Step("session-tmp", True)
-            self.assertEqual(step.guarded("/mnt/scratch/sami/dead", scan), ("held", "a process holds /mnt/scratch/sami/dead"))
-            self.assertIsNone(step.guarded("/mnt/scratch/sami/other", scan))
+    # Mount stacks Sol built, each as a box's mountinfo after its two root rows; the worker's working
+    # directory; and the host path that must be held. They are on /srv's filesystem (8:9), which no
+    # step cleans, so the walk's answer is used as it is.
+    STACKS = {
+        # ab0fe8b4: a tmpfs stacked on a bind at the same point hid the bind, which went unheld.
+        "a bind under a tmpfs stacked on its point": (
+            "12 11 8:9 /sami/dead /workspace/stack\n13 12 0:88 / /workspace/stack tmpfs\n", "/", "/srv/sami/dead"),
+        # 23a3dd62: a child on the top bind (new) made the bind under it (old) the top.
+        "a child on the top mount": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "14 13 0:88 / /workspace/stack/extra tmpfs\n", "/workspace/stack/live", "/srv/sami/new/live"),
+        # 23a3dd62: a child of the covered bind, hidden with it, stayed in the lookup.
+        "a child hidden under the covered mount": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "14 12 0:88 / /workspace/stack/extra tmpfs\n", "/workspace/stack/extra/live", "/srv/sami/new/extra/live"),
+        # fb2ad0b2: the lookup stopped at the hidden child's point instead of the visible top below it.
+        "a mount on the top under a hidden child's point": (
+            "12 11 8:9 /sami/old /workspace/stack\n14 12 0:88 / /workspace/stack/extra tmpfs\n"
+            "13 12 8:9 /sami/new /workspace/stack\n15 13 8:9 /sami/other /workspace/stack/extra/newmount\n",
+            "/workspace/stack/extra/newmount/live", "/srv/sami/other/live"),
+        # fb2ad0b2: two stacks at one point, one on the covered bind and one on the top, in each order.
+        "two stacks at one point, the visible one first": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "15 13 8:9 /sami/other /workspace/stack/extra\n14 12 0:88 / /workspace/stack/extra tmpfs\n",
+            "/workspace/stack/extra/live", "/srv/sami/other/live"),
+        "two stacks at one point, the hidden one first": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n"
+            "14 12 0:88 / /workspace/stack/extra tmpfs\n15 13 8:9 /sami/other /workspace/stack/extra\n",
+            "/workspace/stack/extra/live", "/srv/sami/other/live"),
+        "no child": (
+            "12 11 8:9 /sami/old /workspace/stack\n13 12 8:9 /sami/new /workspace/stack\n",
+            "/workspace/stack/live", "/srv/sami/new/live"),
+    }
 
-    def test_a_path_goes_through_the_top_mount_of_its_point_whatever_is_mounted_below_it(self) -> None:
-        # Sol's check of 23a3dd62: the top of a stack was the mount no other mount sat on, anywhere, so a
-        # tmpfs mounted at /workspace/stack/extra on the top bind (new) made the bind under it (old) the
-        # top, and a worker's working directory /workspace/stack/live was held as old/live: new/live,
-        # the real one, went. And a tmpfs mounted there on old before new covered it, hidden with old,
-        # was still used for a path under /workspace/stack/extra, which then had no host path. The top
-        # is chosen among the mounts at the same point only, and a mount under a covered one is hidden.
+    @staticmethod
+    def stack_mounts(rows: str, dev: str = "8:9") -> str:
+        """ROWS ("ID PARENT DEV ROOT POINT [tmpfs]") as mountinfo lines after a box's root and its
+        /workspace bind, the bind and every row's 8:9 on DEV."""
+        lines = ["10 9 0:99 / / rw - tmpfs tmpfs rw", f"11 10 {dev} /sami /workspace rw - ext4 /dev/x rw"]
+        for row in rows.splitlines():
+            mount, parent, device, root, point, *tmpfs = row.split()
+            lines.append(f"{mount} {parent} {dev if device == '8:9' else device} {root} {point} rw - "
+                         + ("tmpfs tmpfs rw" if tmpfs else "ext4 /dev/x rw"))
+        return "\n".join(lines) + "\n"
+
+    def test_a_path_is_on_the_mount_the_kernel_walk_reaches(self) -> None:
+        # Sol's checks of ab0fe8b4, 23a3dd62 and fb2ad0b2: each round of a resolver that grouped mounts
+        # by their point found another stack it got wrong. The walk now follows the mount tree by mount
+        # ID, as the kernel does (proc_pid_mountinfo(5), field (2)).
         with tempfile.TemporaryDirectory() as tmp:
-            for case, child, cwd, held in (
-                    ("a child on the top mount", "14 13 0:88 / /workspace/stack/extra rw - tmpfs tmpfs rw\n",
-                     "/workspace/stack/live", "/mnt/scratch/sami/new/live"),
-                    ("a child hidden under the covered mount", "14 12 0:88 / /workspace/stack/extra rw - tmpfs tmpfs rw\n",
-                     "/workspace/stack/extra/live", "/mnt/scratch/sami/new/extra/live"),
-                    ("no child", "", "/workspace/stack/live", "/mnt/scratch/sami/new/live")):
+            for case, (rows, cwd, held) in self.STACKS.items():
                 with self.subTest(case=case):
                     proc = Path(tmp) / case
                     proc.mkdir()
-                    mounts = ("10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 259:3 /sami /workspace rw - ext4 /dev/nvme0n3 rw\n"
-                              "12 11 259:3 /sami/old /workspace/stack rw - ext4 /dev/nvme0n3 rw\n"
-                              "13 12 259:3 /sami/new /workspace/stack rw - ext4 /dev/nvme0n3 rw\n" + child)
+                    mounts = self.stack_mounts(rows)
                     self.fake_view_process(proc, mounts, mounts, cwd)
                     with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
                         m = load_agent_clean()
@@ -1625,6 +1640,26 @@ class HostScan(unittest.TestCase):
                     self.assertEqual((scan.problems, scan.scoped), ([], []))
                     step = m.Step("session-tmp", True)
                     self.assertEqual(step.guarded(held, scan), ("held", f"a process holds {held}"))
+                    self.assertIsNone(step.guarded("/srv/sami/unrelated", scan))
+
+    def test_a_hidden_mount_on_a_cleaned_filesystem_keeps_everything(self) -> None:
+        # Option (b) of Sol's check of fb2ad0b2: the resolver stays, but where a box hides a mount of a
+        # filesystem a step cleans (here /mnt/scratch's, 259:3), its paths' host places are not taken
+        # on trust: the read is not complete, and the steps remove nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, (rows, cwd, _) in self.STACKS.items():
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    proc.mkdir()
+                    mounts = self.stack_mounts(rows, dev="259:3")
+                    self.fake_view_process(proc, mounts, mounts, cwd)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    self.assertTrue(scan.problems)
+                    self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
 
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,

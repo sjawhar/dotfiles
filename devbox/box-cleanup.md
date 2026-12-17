@@ -45,7 +45,9 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   one in the same ways, both as the box names it and as the host path its mount namespace gives it
   (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the
   host's `/mnt/scratch/sami/used`). Each mount of a box is held, one another is stacked on too,
-  and so is the directory it is mounted on. A chrooted process's paths are taken from under its
+  and so is the directory it is mounted on. A path is on the mount the kernel's own walk of the
+  box's mount tree reaches; a box that hides a mount of a filesystem a step cleans (stacked over, or
+  on one stacked over) makes the read incomplete. A chrooted process's paths are taken from under its
   root, and one outside it makes the read incomplete. An overlay's lower, upper, work and data directories
   are held as its options name them and at their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;

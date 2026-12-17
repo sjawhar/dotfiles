@@ -29,10 +29,12 @@ kernel names a working directory, root, fd or map from the namespace's root, and
 mountinfo is from under its root, so such a path is first taken from under the view's root; one
 outside it has no known host path and makes the scan incomplete. Each mount of such a view is held
 as in use, one another is stacked on too, and so is the directory it is mounted on (through its
-parent mount, by mount ID); a path goes through the mount seen at or above it, the top-most of its
-stack on a mount that is itself seen (proc_pid_mountinfo(5), field 2); an overlay's lower, upper,
-work and data directories are held as trees in use, as its options name them and at their host
-paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
+parent mount, by mount ID); a path is on the mount the kernel's walk reaches: from the root, into
+the mount mounted at each prefix on the mount reached so far, and onto each mount stacked there
+(proc_pid_mountinfo(5), field 2). A view that hides a mount of a filesystem a step cleans (one
+stacked over, or on one stacked over) makes the scan incomplete: where its paths are on the host is
+not taken on trust. An overlay's lower, upper, work and data directories are held as trees in use,
+as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
 paths in its arguments are read, and the run names this user's such processes.
@@ -323,14 +325,30 @@ def run_lock() -> int | None:
     return fd
 
 
-def roots(name: str, default: str) -> list[str]:
+# Each step's roots: its setting and what it names when unset.
+ROOT_SETTINGS = {
+    "AGENT_CLEAN_GO_ROOTS": f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/.cache",
+    "AGENT_CLEAN_BAZEL_ROOTS": f"~/.cache/bazel/_bazel_{USER}",
+    "AGENT_CLEAN_BUCK_ROOTS": f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
+    "AGENT_CLEAN_WORKTREE_ROOTS": f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
+    "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp",
+    "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER}",
+    "AGENT_CLEAN_STALE_ROOTS": f"/tmp /mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp",
+}
+
+
+def root_words(name: str) -> list[str]:
+    """The words setting NAME (ROOT_SETTINGS) names, `~` as the box user's home."""
+    return [box_home() + word[1:] if word == "~" or word.startswith("~/") else word
+            for word in os.environ.get(name, ROOT_SETTINGS[name]).split()]
+
+
+def roots(name: str) -> list[str]:
     """The directories setting NAME names, globs expanded, that exist, each resolved (realpath).
     ValueError, which fails the step, for one that is not an absolute path: a relative root would
     reach rm as given, against whatever the working directory is."""
     found: list[str] = []
-    for word in os.environ.get(name, default).split():
-        if word == "~" or word.startswith("~/"):
-            word = box_home() + word[1:]
+    for word in root_words(name):
         if not os.path.isabs(word):
             raise ValueError(f"{name}: {word} is not an absolute path, so no root of it is used")
         for path in sorted(glob.glob(word)):
@@ -673,12 +691,23 @@ class MountSpaces:
         self.own = os.readlink(os.path.join(PROC, "self", "ns", "mnt")) if REAL_PROC else ""
         self.host: dict[str, list[tuple[str, str]]] = {}  # device: (directory of its filesystem, host mount point)
         own = os.path.join(PROC, "self", "mountinfo")
-        if REAL_PROC or os.path.exists(own):  # a test's scratch /proc may have none
-            for mount in mountinfo(own):
-                self.host.setdefault(mount.dev, []).append((mount.root, mount.point))
+        host = mountinfo(own) if REAL_PROC or os.path.exists(own) else []  # a test's scratch /proc may have none
+        for mount in host:
+            self.host.setdefault(mount.dev, []).append((mount.root, mount.point))
+        # The devices of the filesystems the steps clean: the host mount at or above each root.
+        self.cleaned: set[str] = set()
+        for name in ROOT_SETTINGS:
+            for word in root_words(name):
+                prefix = os.path.normpath(re.split(r"[*?\[]", word, maxsplit=1)[0] or "/")
+                holding = [m for m in host if prefix == m.point or prefix.startswith(m.point.rstrip("/") + "/")]
+                if holding:
+                    self.cleaned.add(max(holding, key=lambda m: len(m.point)).dev)
         self.tables: dict[tuple[str, int, int], list[Mount]] = {}
-        self.tops: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mount seen at each point
         self.ids: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mounts by mount ID
+        # A view's mounts by the mount they are mounted on ("" for one whose parent the view does not
+        # show: its root, or what a chroot shows) and their mount point.
+        self.kids: dict[tuple[str, int, int], dict[tuple[str, str], list[Mount]]] = {}
+        self.doubts: dict[tuple[str, int, int], str] = {}  # a view's hidden mount on a cleaned filesystem
         self.roots: dict[tuple[str, int, int], str] = {}  # a view's root, from its namespace's root
         self.cache: dict[tuple[tuple[str, int, int], str], list[str]] = {}
 
@@ -692,48 +721,40 @@ class MountSpaces:
 
     def table(self, key: tuple[str, int, int], pid_dir: str) -> list[Mount]:
         """KEY's mounts, read through the process at PID_DIR the first time, with KEY's root. OSError
-        when they cannot be."""
+        when they cannot be. A mount on a filesystem the steps clean that the walk from the root does
+        not reach at its own point (stacked over, or on a mount stacked over) is a doubt: where the
+        view's paths are on the host is then not certain, and the caller keeps everything."""
         if key not in self.tables:
             self.roots[key] = os.readlink(os.path.join(pid_dir, "root"))
             mounts = mountinfo(os.path.join(pid_dir, "mountinfo"))
             self.tables[key] = mounts
-            self.ids[key] = {m.id: m for m in mounts}
-            # man 5 proc_pid_mountinfo, field (2): of the mounts stacked at a point, the top-most is
-            # the one that is not the parent of any other mount at the same point; and it is
-            # accessible only if the longest prefix of its point that is a mount point is not itself
-            # hidden by a stacked mount. So a mount is seen when it is on top at its point and its
-            # stack sits on the mount seen at that prefix (a child of a mount another one covers is
-            # hidden with it; it still holds files, for holding and reach).
-            at: dict[str, list[Mount]] = {}
+            ids = self.ids[key] = {m.id: m for m in mounts}
+            kids: dict[tuple[str, str], list[Mount]] = {}
             for m in mounts:
-                at.setdefault(m.point, []).append(m)
-            top = {point: ([m for m in same if m.id not in {s.parent for s in same}] or same)[-1]
-                   for point, same in at.items()}
-            ids = self.ids[key]
-            shown: dict[str, bool] = {}
-
-            def visible(m: Mount) -> bool:
-                if m.id not in shown:
-                    shown[m.id] = False  # a loop in the mount tree shows nothing
-                    bottom, walked = m, {m.id}  # the mount the stack at m's point starts with
-                    while (below := ids.get(bottom.parent)) is not None and below.point == m.point and below.id not in walked:
-                        bottom = below
-                        walked.add(below.id)
-                    prefix = m.point
-                    on: Mount | None = None  # the mount at the longest prefix that is a mount point
-                    while on is None and prefix != "/":
-                        prefix = os.path.dirname(prefix)
-                        on = top.get(prefix)
-                    if top[m.point] is not m:
-                        shown[m.id] = False
-                    elif on is None:  # the root, or what a chroot's mountinfo shows of its parents
-                        shown[m.id] = bottom.parent not in ids or bottom.parent == bottom.id
-                    else:
-                        shown[m.id] = bottom.parent == on.id and visible(on)
-                return shown[m.id]
-
-            self.tops[key] = {point: m for point, m in top.items() if visible(m)}
+                kids.setdefault((m.parent if m.parent in ids and m.parent != m.id else "", m.point), []).append(m)
+            self.kids[key] = kids
+            hidden = next((m for m in mounts if m.dev in self.cleaned and self.seen(key, m.point) is not m), None)
+            if hidden is not None:
+                self.doubts[key] = hidden.point
         return self.tables[key]
+
+    def seen(self, key: tuple[str, int, int], path: str) -> Mount | None:
+        """The mount PATH is on in KEY, found as the kernel walks a path: from the root, at each
+        prefix of PATH, into the mount mounted there on the mount reached so far, then onto each mount
+        stacked on that one at the same point. proc_pid_mountinfo(5), field (2): a mount stacked at a
+        point has the mount it hides there as its parent, so the top-most is the one that is not the
+        parent of another mount at that point; a mount on a mount another one hides is not reached.
+        None when no mount the view shows holds PATH (a chroot's own directory)."""
+        kids = self.kids[key]
+        parts = [part for part in os.path.normpath(path).split("/") if part]
+        at, found = "", None
+        for prefix in ["/"] + ["/" + "/".join(parts[:n]) for n in range(1, len(parts) + 1)]:
+            walked: set[str] = set()
+            while (on := kids.get((at, prefix))) and on[-1].id not in walked:
+                found = on[-1]
+                at = found.id
+                walked.add(at)
+        return found
 
     def chrooted(self, key: tuple[str, int, int]) -> bool:
         """True when KEY's root is not its namespace's: its mountinfo leaves out what is outside it."""
@@ -762,15 +783,11 @@ class MountSpaces:
         return found
 
     def to_host(self, key: tuple[str, int, int], path: str) -> list[str]:
-        """The host paths of PATH, as KEY's mountinfo names it: through the mount seen at or above it
-        (on top at its point, and not under a mount another one covers)."""
+        """The host paths of PATH, as KEY's mountinfo names it: through the mount it is on (seen)."""
         cached = (key, path)
         if cached not in self.cache:
-            tops = self.tops[key]
-            point = os.path.normpath(path)
-            while point not in tops and point != "/":
-                point = os.path.dirname(point)
-            self.cache[cached] = self.through(tops[point], path) if point in tops else []
+            mount = self.seen(key, path)
+            self.cache[cached] = self.through(mount, path) if mount is not None else []
         return self.cache[cached]
 
     def covered(self, key: tuple[str, int, int], mount: Mount) -> list[str]:
@@ -916,6 +933,9 @@ def scan_host(scan: Scan) -> None:
             return scan.add
         fresh = view not in spaces.tables
         table = spaces.table(view, through)
+        if fresh and view in spaces.doubts:
+            scan.problems.append(f"the mounts of {through} hide a mount on a filesystem this cleans, at "
+                                 f"{spaces.doubts[view]}: where its paths are on the host is not certain")
         if fresh:  # a bind mount into a container is in use while the container runs
             for mount in table:
                 # Every mount, one another hides too: its own directory, and the one it is mounted
@@ -990,7 +1010,7 @@ def scan_host(scan: Scan) -> None:
                 except OSError:
                     seen = None
             reach = (spaces.reach(seen) if seen is not None and seen[0] != spaces.own and seen in spaces.tables
-                     and not spaces.chrooted(seen) else None)
+                     and not spaces.chrooted(seen) and seen not in spaces.doubts else None)
             if reach:
                 scan.scoped.append((problem, reach))
             else:
@@ -1393,7 +1413,7 @@ def is_go_cache(path: str) -> bool:
 
 def step_go_caches(step: Step) -> None:
     caches: list[tuple[str, str]] = []
-    for root in roots("AGENT_CLEAN_GO_ROOTS", f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/.cache"):
+    for root in roots("AGENT_CLEAN_GO_ROOTS"):
         for c in find_dirs(root, 4, is_go_cache, (".git", "node_modules")):
             if c == os.path.join(root, SHARED_GOCACHE):
                 step.keep(c, SHARED_GOCACHE_KEEP)
@@ -1445,7 +1465,7 @@ def bazel_running(base: str) -> Keep | None:
 def step_bazel(step: Step) -> None:
     if not step.first_read(dry_as_user=True):
         return
-    for root in roots("AGENT_CLEAN_BAZEL_ROOTS", f"~/.cache/bazel/_bazel_{USER}"):
+    for root in roots("AGENT_CLEAN_BAZEL_ROOTS"):
         try:
             entries = sorted(e.path for e in os.scandir(root) if e.is_dir(follow_symlinks=False))
         except OSError as e:
@@ -1466,7 +1486,7 @@ def step_bazel(step: Step) -> None:
 
 
 def step_buck2(step: Step) -> None:
-    outs = [(root, b) for root in roots("AGENT_CLEAN_BUCK_ROOTS", f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt")
+    outs = [(root, b) for root in roots("AGENT_CLEAN_BUCK_ROOTS")
             for b in find_dirs(root, 4, lambda p: os.path.basename(p) == "buck-out", (".git", ".jj", "node_modules"))]
     if not outs:
         say("buck2: no buck-out found")
@@ -1483,7 +1503,7 @@ def step_buck2(step: Step) -> None:
 
 def step_worktrees(step: Step) -> None:
     trees: list[tuple[str, str]] = []
-    for root in roots("AGENT_CLEAN_WORKTREE_ROOTS", f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt"):
+    for root in roots("AGENT_CLEAN_WORKTREE_ROOTS"):
         try:
             trees += sorted((root, e.path) for e in os.scandir(root)
                             if e.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(e.path, ".git")))
@@ -1551,7 +1571,7 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
 
 def step_session_tmp(step: Step) -> None:
     entries: list[tuple[str, str]] = []
-    for root in roots("AGENT_CLEAN_SESSION_ROOTS", f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp"):
+    for root in roots("AGENT_CLEAN_SESSION_ROOTS"):
         try:
             found = sorted(os.scandir(root), key=lambda e: e.name)
         except OSError as e:
@@ -1568,7 +1588,7 @@ def step_session_tmp(step: Step) -> None:
 
 def step_scratch_mktemp(step: Step) -> None:
     entries: list[tuple[str, str]] = []
-    for root in roots("AGENT_CLEAN_SCRATCH_ROOTS", f"/mnt/scratch/{USER}"):
+    for root in roots("AGENT_CLEAN_SCRATCH_ROOTS"):
         try:
             found = sorted(os.scandir(root), key=lambda e: e.name)
         except OSError as e:
@@ -1615,7 +1635,7 @@ def step_stale_tmp(step: Step) -> None:
             f"{step.removed - batches * batch} more{stopped}; {scanned} files looked at; files kept "
             f"{dict(sorted(step.kept.items()))}; directories not entered {dict(sorted(step.not_entered.items()))}")
 
-    for root in roots("AGENT_CLEAN_STALE_ROOTS", f"/tmp /mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp"):
+    for root in roots("AGENT_CLEAN_STALE_ROOTS"):
         try:
             dev = os.lstat(root).st_dev
         except OSError as e:
