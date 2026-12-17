@@ -5,7 +5,9 @@ On a host with the agent-secrets helper's unit installed, the session execs the 
 `agent-secrets register --exec --`, keeping the pid, and adds `--wait 10` only while `agent-secrets
 machine login-status` prints `issued`. It registers nothing when `login-status` prints no state
 (the helper does not answer, or the client cannot run), when agent-secrets is missing, in a box
-(AGENT_SECRETS_KEY_DIR) or on a machine without the helper; the agent starts either way.
+(AGENT_SECRETS_KEY_DIR) or on a machine without the helper; the agent starts either way. In a pod of
+Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR) it starts the pod's own helper and a machine login
+first, and registers with the pod's key dir unset.
 
 scripts/agent-secrets-login names the operator by the email they sign in to Dispatch with: a GitHub
 login is refused (exit 2) before the operator file is written.
@@ -359,6 +361,211 @@ class AgentSecretsSession(unittest.TestCase):
                     f"REGISTER --wait 10 --exec SOCK={self.sock} URL={BROKER_URL} MARK={BROKER_URL}",
                 )
                 self.assertTrue(lines[1].startswith(agent_line), result.stdout)
+
+
+# The pod's agent-secrets: login-status answers once the stub helper has started (helper-up), with
+# the state in `state`; a login records its environment, prints a code and leaves the login
+# pending; register prints its flags and the environment the agent's client reads.
+POD_AGENT_SECRETS_STUB = r"""
+case "$1 ${2:-}" in
+    "machine login-status")
+        echo login-status >>"$STUB_ROOT/calls"
+        [[ -e "$STUB_ROOT/helper-up" ]] || { echo "agent-secrets machine login-status: dial unix $AGENT_SECRETS_HELPER_SOCK: connect: no such file or directory" >&2; exit 1; }
+        cat "$STUB_ROOT/state" 2>/dev/null || echo none
+        exit 0
+        ;;
+    "machine login")
+        echo "LOGIN APPROVE=${AGENT_SECRETS_APPROVE_URL:-unset} KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset}" >>"$STUB_ROOT/logins"
+        sleep "${STUB_LOGIN_DELAY:-0}"
+        date +%s%N >"$STUB_ROOT/code-at"
+        echo "machine login code: TEST-CODE"
+        echo "enter it at $AGENT_SECRETS_APPROVE_URL/credentials/machine"
+        echo pending >"$STUB_ROOT/state"
+        exit 0
+        ;;
+    register\ *)
+        shift
+        flags=()
+        while [[ "$1" != -- ]]; do flags+=("$1"); shift; done
+        shift
+        echo "REGISTER ${flags[*]} KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset} SOCK=${AGENT_SECRETS_HELPER_SOCK:-unset}"
+        exec "$@"
+        ;;
+esac
+echo "unexpected agent-secrets $*" >&2
+exit 99
+"""
+
+# The pod's agent-secrets-helper: `serve` records its environment and, unless STUB_HELPER_DEAD is
+# set, answers from then on.
+POD_HELPER_STUB = r"""
+[[ "$1" == serve ]] || exit 99
+echo "SERVE MACHINE_FILE=${AGENT_SECRETS_MACHINE_FILE:-unset} IDENTITY=${AGENT_SECRETS_MACHINE_IDENTITY:-unset} TOKEN_FILE=${AGENT_SECRETS_MACHINE_TOKEN_FILE:-unset} KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset} XDG=${XDG_RUNTIME_DIR:-unset}" >>"$STUB_ROOT/serves"
+[[ -n "${STUB_HELPER_DEAD:-}" ]] || touch "$STUB_ROOT/helper-up"
+"""
+
+
+class PodHelper(unittest.TestCase):
+    """A pod of Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR, with a broker in AGENT_SECRETS_URL):
+    the session starts the pod's own helper unless it answers, starts a machine login unless one is
+    issued or pending, and registers with the pod's key dir unset. A helper that never answers
+    leaves the agent the pod's identity."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        stub_dir = self.root / "bin"
+        stub_dir.mkdir()
+        write_stub(stub_dir, "agent-secrets", POD_AGENT_SECRETS_STUB)
+        write_stub(stub_dir, "agent-secrets-helper", POD_HELPER_STUB)
+        write_stub(
+            stub_dir,
+            "agent",
+            'date +%s%N >"$STUB_ROOT/agent-at"; echo "AGENT pid=$$ KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset}"',
+        )
+        self.pod_dir = self.root / "work" / ".agent-secrets"
+        self.run_dir = self.root / "run"
+        self.sock = self.run_dir / "agent-secrets" / "helper.sock"
+        self.key_dir = self.root / "pod-keys"
+        self.env = {
+            "DOTFILES_DIR": str(DOTFILES),
+            "HOME": str(self.home),
+            "PATH": f"{stub_dir}:/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": str(self.run_dir),
+            "STUB_ROOT": str(self.root),
+            "DOTFILES_AGENT_SECRETS_POD_DIR": str(self.pod_dir),
+            "AGENT_SECRETS_URL": "https://broker.example",
+            "AGENT_SECRETS_KEY_DIR": str(self.key_dir),
+            "AGENT_SECRETS_MACHINE_IDENTITY": "kubernetes",
+            "AGENT_SECRETS_MACHINE_TOKEN_FILE": str(self.root / "token"),
+            "DISPATCH_PUBLIC_URL": "https://dispatch.example",
+        }
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def session(self, **extra: str) -> tuple[subprocess.CompletedProcess[str], int]:
+        proc = subprocess.Popen(
+            [str(SESSION), "agent"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**self.env, **extra},
+        )
+        out, err = proc.communicate(timeout=60)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), proc.pid
+
+    def lines(self, name: str) -> list[str]:
+        path = self.root / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def helper_answers(self, state: str) -> None:
+        (self.root / "helper-up").touch()
+        (self.root / "state").write_text(f"{state}\n")
+
+    def test_starts_the_helper_and_a_login_and_registers_as_the_helper(self) -> None:
+        result, pid = self.session()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.lines("serves"),
+            [f"SERVE MACHINE_FILE={self.pod_dir}/machine.json IDENTITY=unset TOKEN_FILE=unset KEYDIR=unset XDG={self.run_dir}"],
+        )
+        self.assertEqual(self.lines("logins"), ["LOGIN APPROVE=https://dispatch.example KEYDIR=unset"])
+        self.assertIn("machine login code: TEST-CODE", result.stderr)
+        self.assertIn("machine login code: TEST-CODE", (self.pod_dir / "machine-login.txt").read_text())
+        # The login is pending by then, so the agent registers without waiting.
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [f"REGISTER --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
+        )
+
+    def test_an_issued_login_starts_nothing_and_registers_waiting(self) -> None:
+        self.helper_answers("issued")
+        result, pid = self.session()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines("serves"), [])
+        self.assertEqual(self.lines("logins"), [])
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [f"REGISTER --wait 10 --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
+        )
+
+    def test_a_pending_login_starts_no_second_one(self) -> None:
+        self.helper_answers("pending")
+        result, _ = self.session()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines("serves"), [])
+        self.assertEqual(self.lines("logins"), [])
+        self.assertEqual(result.stdout.splitlines()[0], f"REGISTER --exec KEYDIR=unset SOCK={self.sock}")
+
+    def test_a_lapsed_login_starts_a_new_one_and_prints_its_code(self) -> None:
+        """The last login's file is still there; the code printed is the new login's, which comes
+        after a delay."""
+        self.pod_dir.mkdir(parents=True)
+        for state in ("none", "denied", "expired"):
+            with self.subTest(state=state):
+                (self.root / "logins").unlink(missing_ok=True)
+                (self.pod_dir / "machine-login.txt").write_text(
+                    "machine login code: OLD-CODE\nenter it at https://dispatch.example/credentials/machine\n"
+                )
+                self.helper_answers(state)
+                result, _ = self.session(STUB_LOGIN_DELAY="0.5")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.lines("serves"), [])
+                self.assertEqual(len(self.lines("logins")), 1)
+                self.assertIn("machine login code: TEST-CODE", result.stderr)
+                self.assertNotIn("OLD-CODE", result.stderr)
+
+    def test_a_helper_that_never_answers_leaves_the_pod_identity(self) -> None:
+        result, pid = self.session(STUB_HELPER_DEAD="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.lines("serves")), 1)
+        self.assertEqual(self.lines("logins"), [])
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={self.key_dir}"])
+        self.assertEqual(
+            result.stderr.splitlines(),
+            [f"agent-secrets-session: this pod's agent-secrets helper is not running: it did not answer ({self.pod_dir}/helper.log); this session acts as the pod"],
+        )
+
+    def test_a_login_code_that_comes_after_the_launch_still_reaches_stderr(self) -> None:
+        """The broker answers 11 s after the agent started, later than the 10 s an earlier version
+        waited for the code before it printed what had come: the code reaches stderr (the pod's
+        log) and the file all the same, and the agent did not wait for it."""
+        self.helper_answers("none")
+        result, pid = self.session(STUB_LOGIN_DELAY="11")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
+        self.assertIn("machine login code: TEST-CODE", result.stderr)
+        self.assertIn("machine login code: TEST-CODE", (self.pod_dir / "machine-login.txt").read_text())
+        agent_at = int((self.root / "agent-at").read_text())
+        code_at = int((self.root / "code-at").read_text())
+        self.assertLess(agent_at, code_at)
+
+    def test_storage_that_cannot_be_made_says_so_once_and_leaves_the_pod_identity(self) -> None:
+        blocker = self.root / "work"
+        blocker.write_text("a file where the pod's directory goes\n")
+        result, pid = self.session()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines("serves"), [])
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={self.key_dir}"])
+        self.assertEqual(
+            result.stderr.splitlines(),
+            [f"agent-secrets-session: this pod's agent-secrets helper is not running: {self.pod_dir} or {self.run_dir} cannot be made; this session acts as the pod"],
+        )
+
+    def test_no_broker_is_no_pod(self) -> None:
+        env = dict(self.env)
+        del env["AGENT_SECRETS_URL"]
+        proc = subprocess.run(
+            [str(SESSION), "agent"], capture_output=True, text=True, env=env, check=False, timeout=60
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines()[-1].split(" KEYDIR=")[1], str(self.key_dir))
+        self.assertEqual(self.lines("calls"), [])
+        self.assertEqual(self.lines("serves"), [])
 
 
 class SourcedBrokerUrl(unittest.TestCase):
