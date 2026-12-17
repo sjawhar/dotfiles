@@ -98,10 +98,12 @@ wait on memory pressure, however short), the step's own last check (no Go build,
 and the walk for objects held by their inode; the directory must be under its root, with neither
 the root nor any directory between them a symlink, and resolve strictly under the root's realpath.
 Then, removing, it is staged: moved, never over anything (renameat2 RENAME_NOREPLACE), into
-<mount point>/.agent-clean-staging on its own mount, a directory of the run's user (root) with mode
-0700 (made when missing; one of another owner or mode is not used), under a name that carries its
-whole old path (<pid>.<random>.<its path in URL-safe base64>). After the move no process but root
-can enter it by any path; only a handle a process already held reaches inside. The one exception,
+.agent-clean-staging at the mount of its filesystem's own root (mountinfo's root field "/"; for a
+directory under a bind of part of a filesystem, through that filesystem's root mount, and kept when
+that is not mounted), a directory of the run's user (root) with mode 0700 (made when missing; one
+of another owner or mode is not used), under a name that carries its whole old path
+(<pid>.<random>.<its path in URL-safe base64>). After the move no process but root can enter it by
+any path; only a handle a process already held reaches inside. The one exception,
 accepted by the owner: a real host root process (uid 0: systemd services, dockerd, a command run
 with sudo) can still enter the staging directory in the seconds between the judging read and the
 rm, and would lose its working directory, because the kernel lets root past directory permissions.
@@ -116,9 +118,11 @@ check, and the walk for objects held by their inode, which only add to what the 
 reads held; then rm, or it is moved back. A directory goes only after a read begun after its move
 and still within the guard age when its rm starts (read again, up to READS times, else kept), with
 the memory pressure waited out first. The next removing run moves back what a run left staged, found
-in .agent-clean-staging at every mount point whatever the roots are now, never over anything, making
-its parent again when that has gone (never through a symlink); one it cannot (its old name taken) it
-reports, and it stays for the next. stale-tmp unlinks single files
+in .agent-clean-staging at every filesystem's root mount whatever the roots are now, never over
+anything. A move back opens the old path's parent part by part from / without following a symlink,
+making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
+(its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
+its worktrees is staged. stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -1623,13 +1627,14 @@ def stat_in_root(root_link: str, path: str) -> os.stat_result:
         os.close(rootfd)
 
 
-def rename_noreplace(src: str, dst: str) -> None:
-    """Rename SRC to DST, never replacing DST: renameat2(2) with RENAME_NOREPLACE. FileExistsError
-    when DST is there; OSError (ENOSYS, EINVAL) when the C library, kernel or filesystem cannot."""
+def rename_noreplace(src: str, dst: str, dst_dir: int = AT_FDCWD) -> None:
+    """Rename SRC to DST (relative to the directory DST_DIR when given), never replacing DST:
+    renameat2(2) with RENAME_NOREPLACE. FileExistsError when DST is there; OSError (ENOSYS, EINVAL)
+    when the C library, kernel or filesystem cannot."""
     renameat2 = getattr(LIBC, "renameat2", None)
     if renameat2 is None:
         raise OSError(38, "renameat2 is not in this C library", dst)
-    if renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE) != 0:
+    if renameat2(AT_FDCWD, os.fsencode(src), dst_dir, os.fsencode(dst), RENAME_NOREPLACE) != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), dst)
 
@@ -1647,37 +1652,56 @@ def staging_trusted(staging: str) -> str | None:
     return None
 
 
-def staging_dir(path: str) -> str:
-    """Where a directory at PATH is staged: the mount PATH is on, at its mount point (a rename does not
-    cross a mount), as .agent-clean-staging; AGENT_CLEAN_STAGING, when set, for a test."""
+def staging_dir(path: str) -> tuple[str, str]:
+    """Where a directory at PATH is staged, and PATH as reached through that mount: .agent-clean-staging
+    at the point of the mount of PATH's filesystem whose root is the filesystem's own (mountinfo's
+    root field "/"), the mount PATH is on or, for a bind of part of it, the filesystem's root mount
+    where that is mounted and reached (a rename does not cross a mount, so PATH is moved through it).
+    So every staging directory is at a filesystem's root, where stagings() finds it while that
+    filesystem is mounted. AGENT_CLEAN_STAGING, when set, for a test. ValueError when the root of
+    PATH's filesystem is not mounted; OSError when the mount table cannot be read."""
     override = os.environ.get("AGENT_CLEAN_STAGING")
     if override:
-        return override
+        return override, os.path.abspath(path)
     host = mountinfo("/proc/self/mountinfo")
-    mount = walk(mount_tree(host), os.path.realpath(path))
-    return os.path.join(mount.point if mount else "/", STAGING)
+    kids = mount_tree(host)
+    real = os.path.realpath(path)
+    mount = walk(kids, real)
+    if mount is None:
+        raise ValueError("no mount the table shows holds it")
+    if mount.root == "/":
+        return os.path.join(mount.point, STAGING), real
+    tops = [m for m in host if m.dev == mount.dev and m.root == "/" and walk(kids, m.point) == m]
+    if not tops:
+        raise ValueError(f"it is on a bind of {mount.root} of its filesystem, whose root is not mounted")
+    inside = os.path.relpath(real, mount.point)
+    return os.path.join(tops[0].point, STAGING), os.path.normpath(os.path.join(tops[0].point, mount.root.lstrip("/"), inside))
 
 
-def staging_for(path: str) -> tuple[str, str | None]:
-    """The staging directory for PATH, made (mode 0700) when missing, and why it cannot be used, or
-    None: it is not trusted (staging_trusted), or not on PATH's filesystem."""
+def staging_for(path: str) -> tuple[str, str, str | None]:
+    """The staging directory for PATH, made (mode 0700) when missing, PATH as reached through its mount
+    (staging_dir), and why it cannot be used, or None: it is not trusted (staging_trusted), or
+    not on PATH's filesystem, or PATH reached through it is not PATH."""
     try:
-        staging = staging_dir(path)
+        staging, source = staging_dir(path)
         try:
             os.mkdir(staging, 0o700)
         except FileExistsError:
             pass
-    except OSError as e:
-        return "", f"cannot make its staging directory: {e}"
+    except (OSError, ValueError) as e:
+        return "", "", f"cannot make its staging directory: {e}"
     why = staging_trusted(staging)
     if why:
-        return staging, why
+        return staging, source, why
     try:
-        if os.lstat(staging).st_dev != os.lstat(path).st_dev:
-            return staging, f"{staging} is not on its filesystem"
+        st, st_source = os.lstat(path), os.lstat(source)
+        if os.lstat(staging).st_dev != st.st_dev:
+            return staging, source, f"{staging} is not on its filesystem"
+        if (st_source.st_dev, st_source.st_ino) != (st.st_dev, st.st_ino):
+            return staging, source, f"{source}, where it is reached through its filesystem's root, is another directory"
     except OSError as e:
-        return staging, f"cannot read it: {e}"
-    return staging, None
+        return staging, source, f"cannot read it: {e}"
+    return staging, source, None
 
 
 def quarantine_name(path: str, staging: str) -> str | None:
@@ -1700,57 +1724,65 @@ def quarantined_from(q: str) -> str | None:
 
 
 def restore(q: str, name: str) -> bool:
-    """Move the staged directory Q back to NAME, never over anything; False, said, when it cannot
-    be: Q then stays staged, under its name, which the next removing run finds again."""
+    """Move the staged directory Q back to NAME, never over anything, into NAME's parent as opened
+    part by part from / without following a symlink, each missing part made again (mode 0700, the
+    owner and group of Q; said, so a person can widen it): a part swapped for a symlink meanwhile
+    leads nowhere. False, said, when it cannot be: Q then stays staged, under its name, which the
+    next removing run finds again."""
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        rename_noreplace(q, name)
+        st_q = os.lstat(q)
+        here = "/"
+        for part in os.path.dirname(name).strip("/").split("/"):
+            if not part:
+                continue
+            here = os.path.join(here, part)
+            flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            try:
+                down = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                os.chown(part, st_q.st_uid, st_q.st_gid, dir_fd=fd, follow_symlinks=False)
+                say(f"made {here} again, with mode 0700, to move {name} back; widen it if it was wider")
+                down = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = down
+        rename_noreplace(q, os.path.basename(name), dst_dir=fd)
         return True
     except OSError as e:
         say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
         return False
+    finally:
+        os.close(fd)
 
 
 def stagings() -> list[str]:
-    """Every staging directory there is: .agent-clean-staging at the point of each mount this process's
-    mount table shows, whatever the steps' roots are now (one may have gone since a run staged under
-    it); AGENT_CLEAN_STAGING alone, when set, for a test."""
+    """Every staging directory there is: .agent-clean-staging at the point of each mount of a
+    filesystem's root (staging_dir stages nowhere else) this process's mount table shows, whatever the
+    steps' roots are now (one may have gone since a run staged under it); AGENT_CLEAN_STAGING alone,
+    when set, for a test."""
     override = os.environ.get("AGENT_CLEAN_STAGING")
     if override:
         return [override]
-    points = {m.point for m in mountinfo("/proc/self/mountinfo")}
+    points = {m.point for m in mountinfo("/proc/self/mountinfo") if m.root == "/"}
     return sorted(s for s in {os.path.join(point, STAGING) for point in points} if os.path.lexists(s))
 
 
-def parent_back(path: str, like: str) -> str | None:
-    """Make PATH's parent directory again, each missing part with mode 0755 and the owner and group of
-    the staged directory LIKE, for a move back; None when it is there, or why not: a part of it is a
-    symlink or not a directory (a move through it could land anywhere), or cannot be made."""
-    st_like = os.lstat(like)
-    here = "/"
-    for part in os.path.dirname(path).strip("/").split("/"):
-        if not part:
-            continue
-        here = os.path.join(here, part)
-        try:
-            st = os.lstat(here)
-        except FileNotFoundError:
-            try:
-                os.mkdir(here, 0o755)
-                os.lchown(here, st_like.st_uid, st_like.st_gid)
-            except OSError as e:
-                return f"cannot make {here} again: {e}"
-            say(f"made {here} again, to move {path} back")
-            continue
-        except OSError as e:
-            return f"cannot read {here}: {e}"
-        if not stat.S_ISDIR(st.st_mode):
-            return f"{here} is not a directory (a symlink, say)"
-    return None
+def staged() -> list[tuple[str, str]]:
+    """Every directory staged now, in every staging directory (stagings), with the path it had; one
+    whose name does not say its path is left out. OSError when a staging directory cannot be read."""
+    found: list[tuple[str, str]] = []
+    for staging in stagings():
+        for e in sorted(os.listdir(staging)):
+            path = quarantined_from(os.path.join(staging, e))
+            if path is not None:
+                found.append((os.path.join(staging, e), path))
+    return found
 
 
 def restore_leftovers() -> bool:
     """Move back every directory an earlier removing run left staged, found in every staging directory
-    (stagings), its parent made again when it has gone (parent_back); False, said, when one cannot be
+    (stagings), its parent made again when it has gone (restore); False, said, when one cannot be
     (its old name taken, say), which stays staged, under its name, for the next run."""
     ok = True
     try:
@@ -1778,14 +1810,7 @@ def restore_leftovers() -> bool:
                 say(f"FAILED: {q} is staged but does not say its path; left as it is")
                 ok = False
                 continue
-            try:
-                why = parent_back(path, q)
-            except OSError as e:
-                why = f"cannot read {q}: {e}"
-            if why:
-                say(f"FAILED to move {q} back to {path}: {why}; it stays staged, and the next run tries again")
-                ok = False
-            elif restore(q, path):
+            if restore(q, path):
                 say(f"restored {path}, left staged by an earlier run")
             else:
                 ok = False
@@ -1804,6 +1829,9 @@ def dir_age(path: str, cutoff: float) -> Keep | None:
     return None
 
 
+Pending = tuple[str, str, str, str, bool, Callable[[], Keep | None] | None, Callable[[], None] | None]
+
+
 class Step:
     def __init__(self, name: str, apply: bool) -> None:
         self.name = name
@@ -1820,12 +1848,10 @@ class Step:
         # and how old it may be (first_read).
         self.scan: Scan | None = None
         self.read: Callable[[], Scan | None] = lambda: live_read(self, quiet=True)
-        # Directories quarantined and not yet decided (take, flush): quarantine name, name, root,
+        # Directories staged and not yet decided (take, flush): staged name, name, where it is moved
+        # back to (its name through its filesystem's root mount, staging_dir), staging directory,
         # whether to give write access back, the step's own last check, and what to do once removed.
-        self.pending: list[tuple[str, str, str, bool, Callable[[], Keep | None] | None, Callable[[], None] | None]] = []
-        # The old paths of directories this run staged and could not move back: they stay staged for
-        # the next removing run, and what they belong to is not touched meanwhile (step_worktrees).
-        self.left_staged: set[str] = set()
+        self.pending: list[Pending] = []
         # What every read since the batch began held by inode: a later read only adds to it (a rename
         # may break the alias a process reached an object by), until the batch is decided.
         self.batch_inodes: dict[tuple[int, int], str] = {}
@@ -1891,20 +1917,20 @@ class Step:
             if remove(path, False):
                 self.removed += 1
             return True
-        staging, untrusted = staging_for(path)
+        staging, source, untrusted = staging_for(path)
         if untrusted:
             self.ok = False
             self.keep(path, ("unknown", f"cannot be staged: {untrusted}"))
             return False
         q, why = "", ("unknown", "no free name in its staging directory")
         for _ in range(5):
-            name = quarantine_name(path, staging)
+            name = quarantine_name(source, staging)
             if name is None:
                 self.ok = False
                 why = ("unknown", "its path is too long to carry in a staged name")
                 break
             try:
-                rename_noreplace(path, name)
+                rename_noreplace(source, name)
                 q = name
                 break
             except FileExistsError:
@@ -1917,7 +1943,7 @@ class Step:
             self.ok = False  # no free name after 5 tries, or one of the reasons above
             self.keep(path, why)
             return False
-        self.pending.append((q, path, staging, writable, also, after))
+        self.pending.append((q, path, source, staging, writable, also, after))
         if len(self.pending) >= QUARANTINE_BATCH:
             self.flush()
         return True
@@ -1944,11 +1970,10 @@ class Step:
         for after in afters:
             after()
 
-    def decide(self, pending: list[tuple[str, str, str, bool, Callable[[], Keep | None] | None, Callable[[], None] | None]],
-               afters: list[Callable[[], None]]) -> None:
+    def decide(self, pending: list[Pending], afters: list[Callable[[], None]]) -> None:
         """flush()'s decisions on PENDING; the AFTER of each directory removed is added to AFTERS."""
         fresh = self.read()
-        for n, (q, path, staging, writable, also, after) in enumerate(pending):
+        for n, (q, path, source, staging, writable, also, after) in enumerate(pending):
             why: Keep | None = None
             walked: set[tuple[int, int]] = set()  # what this candidate's last walk looked for
             for attempt in range(READS):
@@ -1982,15 +2007,13 @@ class Step:
                     why = ("unknown", f"refused: {wrong}")
             if why:
                 self.keep(path, why)
-                if not restore(q, path):
+                if not restore(q, source):
                     self.ok = False
-                    self.left_staged.add(path)
                 if PACER.paused:  # nothing more is removed: the rest go back too
-                    for q2, path2, *_ in pending[n + 1:]:
+                    for q2, path2, source2, *_ in pending[n + 1:]:
                         self.keep(path2, ("unknown", "paused out on memory pressure"))
-                        if not restore(q2, path2):
+                        if not restore(q2, source2):
                             self.ok = False
-                            self.left_staged.add(path2)
                     return
                 continue
             removed = remove(q, True, writable, name=path)
@@ -2197,12 +2220,18 @@ def step_worktrees(step: Step) -> None:
         # The repository forgets its removed worktrees, so their branches can be checked out again;
         # until it does, each counts as checked out at its removed path. Step.flush runs it once its
         # batch is decided, when none of the repository's trees is staged (`git worktree prune` would
-        # forget a staged one, absent from its path, and it would come back broken); while one of
-        # them stays staged, it does not run.
+        # forget a staged one, absent from its path, and it would come back broken); while any of
+        # them is staged, whatever left it there (a failed rm or move back, an earlier run), it
+        # does not run.
         def prune() -> None:
-            left = sorted(t for t in step.left_staged if commons.get(t) == common)
+            try:
+                left = sorted(path for q, path in staged() if worktree_common_dir(path, q) == common)
+            except OSError as e:
+                say(f"FAILED: `git worktree prune` in {common} not run: cannot list what is staged: {e}")
+                step.ok = False
+                return
             if left:
-                say(f"FAILED: `git worktree prune` in {common} not run: {', '.join(left)} could not be moved back")
+                say(f"FAILED: `git worktree prune` in {common} not run while {', '.join(left)} is staged")
                 step.ok = False
                 return
             r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
@@ -2222,10 +2251,11 @@ def step_worktrees(step: Step) -> None:
     step.flush()
 
 
-def worktree_common_dir(tree: str) -> str | None:
-    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`)."""
+def worktree_common_dir(tree: str, at: str | None = None) -> str | None:
+    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`),
+    read at AT (where it is staged) when given, a relative gitdir taken from TREE."""
     try:
-        with open(os.path.join(tree, ".git"), encoding="utf-8") as f:
+        with open(os.path.join(at or tree, ".git"), encoding="utf-8") as f:
             line = f.readline().strip()
     except OSError:
         return None

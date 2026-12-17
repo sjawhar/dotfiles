@@ -2783,10 +2783,12 @@ class InProcess(unittest.TestCase):
         findmnt = shutil.which("findmnt")
         if findmnt is None:
             self.skipTest("no findmnt")
-        point = subprocess.run([findmnt, "-n", "-o", "TARGET", "--target", str(self.root)], capture_output=True, text=True,
-                               check=True).stdout.strip()
+        point, fsroot = subprocess.run([findmnt, "-n", "-o", "TARGET,FSROOT", "--target", str(self.root)], capture_output=True,
+                                       text=True, check=True).stdout.split()
+        if fsroot != "/":
+            self.skipTest(f"the test's directory is on a bind of {fsroot} of its filesystem")
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}):
-            self.assertEqual(self.m.staging_dir(str(self.root)), os.path.join(point, ".agent-clean-staging"))
+            self.assertEqual(self.m.staging_dir(str(self.root)), (os.path.join(point, ".agent-clean-staging"), str(self.root)))
 
     def test_a_restore_never_renames_over_what_is_there(self) -> None:
         # Sol's check of 8de8a5f4: a live empty directory made at the old name between the check and
@@ -3004,7 +3006,7 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"made {root} again", out.getvalue())
         self.assertTrue(through_link.exists())
         self.assertFalse((self.root / "elsewhere" / "c").exists())
-        self.assertIn(f"{self.root / 'link'} is not a directory", out.getvalue())
+        self.assertIn(f"FAILED to rename {through_link} back to {self.root / 'link' / 'c'}", out.getvalue())
 
     def test_leftovers_are_found_at_every_mount_point(self) -> None:
         # Without AGENT_CLEAN_STAGING, the staging directories are those at the points of the mount
@@ -3014,8 +3016,108 @@ class InProcess(unittest.TestCase):
         other = self.root / "other-mnt"
         other.mkdir()
         mounts = [self.m.Mount("1", "0", str(point), "0:1", "/", None), self.m.Mount("2", "0", str(other), "0:2", "/", None)]
+        bind = self.root / "bind"  # a bind of part of a filesystem: never a staging place
+        (bind / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
+        mounts.append(self.m.Mount("3", "1", str(bind), "0:1", "/sub", None))
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts):
             self.assertEqual(self.m.stagings(), [str(point / ".agent-clean-staging")])
+
+    def test_a_parent_made_again_is_private(self) -> None:
+        # Sol's check of 146e2c43: a parent made again for a move back was 0755, whatever it had been,
+        # exposing what came back. It is 0700 now, and said, so a person can widen it.
+        candidate = self.root / "private" / "candidate"
+        q = self.quarantined(candidate)
+        q.mkdir()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.m.restore_leftovers())
+        self.assertTrue(candidate.is_dir())
+        self.assertEqual(os.stat(self.root / "private").st_mode & 0o777, 0o700)
+        self.assertIn(f"made {self.root / 'private'} again, with mode 0700", out.getvalue())
+
+    def test_a_move_back_never_follows_a_parent_swapped_for_a_symlink(self) -> None:
+        # Sol's check of 146e2c43: the parents were checked by lstat, then used by path, so a parent
+        # swapped for a symlink after its check led the move back into another directory. Now each
+        # part is opened without following a symlink and the move is made relative to the last.
+        candidate = self.root / "p1" / "p2" / "candidate"
+        (self.root / "p1").mkdir()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        q = self.quarantined(candidate)
+        (q / "payload").mkdir(parents=True)
+        real_mkdir = os.mkdir
+        swapped: list[bool] = []
+
+        def mkdir(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.path.basename(str(path)) == "p2" and not swapped:  # p1 checked: now swap it
+                os.rename(self.root / "p1", self.root / "p1-real")
+                (self.root / "p1").symlink_to(elsewhere)
+                swapped.append(True)
+            return real_mkdir(path, *args, **kwargs)
+
+        with mock.patch("os.mkdir", side_effect=mkdir), contextlib.redirect_stdout(io.StringIO()):
+            _ = self.m.restore_leftovers()
+        self.assertTrue(swapped)
+        self.assertEqual(list(elsewhere.iterdir()), [], "the move back followed the symlink")
+        self.assertTrue((self.root / "p1-real" / "p2" / "candidate" / "payload").is_dir())
+
+    def test_a_worktree_whose_rm_failed_keeps_its_repository_unpruned(self) -> None:
+        # Sol's check of 146e2c43: a worktree whose rm failed stayed staged, but only one that could
+        # not be moved back stopped the prune; removing a sibling pruned the repository, which forgot
+        # it, and the next run moved back a broken tree. Now nothing of a repository may be staged.
+        main, trees = self.worktrees("a", "b")
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(trees / "b") else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+            self.assertTrue(self.m.restore_leftovers())
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
+        r = subprocess.run(["git", "-C", str(trees / "b"), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_directory_on_a_bind_is_staged_at_its_filesystems_root(self) -> None:
+        # Sol's check of 146e2c43: staged under a bind of part of a filesystem, a directory was left
+        # where nothing finds it once that bind goes. It is staged at the filesystem's root mount,
+        # through it, and kept when that is not mounted.
+        disk = self.root / "disk"
+        candidate = disk / "sub" / "candidate"
+        top = self.m.Mount("1", "0", "/", "0:1", "/", None)
+        whole = self.m.Mount("10", "1", str(disk), "9:9", "/", None)
+        part = self.m.Mount("11", "10", str(disk / "sub"), "9:9", "/sub", None)
+        for case, mounts in (("the root mounted", [top, whole, part]), ("the root not mounted", [top, part._replace(parent="1")])):
+            with self.subTest(case=case):
+                (candidate / "x").mkdir(parents=True)
+                seen: list[list[str]] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    if quiet:
+                        at_root = disk / ".agent-clean-staging"
+                        seen.append(sorted(os.listdir(at_root)) if at_root.exists() else [])
+                    return self.guard
+
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), \
+                        mock.patch.object(self.m, "mountinfo", return_value=mounts), \
+                        mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(out):
+                    step = self.folders(candidate)
+                self.assertFalse((disk / "sub" / ".agent-clean-staging").exists())
+                if case == "the root mounted":
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual(len(seen[0]), 1)
+                    self.assertFalse(candidate.exists())
+                    self.assertEqual(step.removed, 1)
+                else:
+                    self.assertTrue((candidate / "x").exists())
+                    self.assertEqual((step.removed, step.ok), (0, False))
+                    self.assertIn("whose root is not mounted", out.getvalue())
 
     def test_a_path_too_long_to_stage_is_kept_and_fails_the_step(self) -> None:
         # Sol's check of 18f2df39: a candidate whose path is too long to carry in a staged name was
@@ -3314,7 +3416,7 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run: {trees / 'b'} could not be moved back", out.getvalue())
+        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
         self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
 
     def test_every_step_that_removes_reads_with_live_read(self) -> None:
