@@ -3001,6 +3001,64 @@ class InProcess(unittest.TestCase):
         self.assertTrue((target / "work").is_dir())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
 
+    def test_procfs_self_in_an_argument_is_the_naming_process(self) -> None:
+        # Sol's check of 2b91fbc8: a live process in <tmp>/here names
+        # ../../../../proc/self/cwd/../active, which its kernel resolves to <tmp>/active; the walk read
+        # proc/self as the cleaner and missed it. procfs's self is the named process's now, and its
+        # cwd link is followed as the kernel follows it.
+        here, active = self.root / "here", self.root / "active"
+        here.mkdir()
+        (active / "work").mkdir(parents=True)
+        up = "/".join([".."] * len(here.parts[1:]))
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)", f"{up}/proc/self/cwd/../active"], here)
+        self.scanned_keeps(active)
+
+    def test_a_thread_that_moves_while_it_is_read_never_stands_for_another(self) -> None:
+        # Sol's check of 2b91fbc8: two processes name ../active from a/here; one moves to b/here between
+        # the stat that keyed the shared walk and the walk itself, so what it reached from b/here was
+        # shared under a/here, and the other's walk was skipped. The handles are opened first now, the
+        # key is theirs, and the walk is from them.
+        a, b = self.root / "a", self.root / "b"
+        (a / "here").mkdir(parents=True)
+        (b / "here").mkdir(parents=True)
+        active = a / "active"
+        (active / "work").mkdir(parents=True)
+        code = ("import os, sys\nprint('in', flush=True)\n"
+                "for line in sys.stdin:\n    os.chdir(line.strip())\n    print('moved', flush=True)\n")
+        mover = subprocess.Popen([sys.executable, "-c", code, "../active"], cwd=a / "here", stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(mover.wait)
+        self.addCleanup(mover.kill)
+        assert mover.stdin is not None and mover.stdout is not None
+        self.assertEqual(mover.stdout.readline().strip(), "in")
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)", "../active"], a / "here")
+
+        def move(to: Path) -> None:
+            assert mover.stdin is not None and mover.stdout is not None
+            _ = mover.stdin.write(f"{to}\n")
+            mover.stdin.flush()
+            self.assertEqual(mover.stdout.readline().strip(), "moved")
+
+        moved: list[bool] = []
+        real_walk = self.m.walk_from
+
+        def walk(*args: Any) -> Any:
+            if not moved and any(f"/{mover.pid}" in str(x) for x in args):  # between its key and its walk
+                move(b / "here")
+                moved.append(True)
+            return real_walk(*args)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            move(a / "here")
+            moved.clear()
+            return self.host_scan()
+
+        with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(active)
+        self.assertTrue((active / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
     def test_a_relative_operand_that_looks_like_a_flag_is_held(self) -> None:
         # Sol's check of 0a9754f8: -ref/../active after `--` was passed over as a flag. Every piece
         # is resolved now.
