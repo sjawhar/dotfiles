@@ -2216,8 +2216,61 @@ class HostScan(unittest.TestCase):
             m.scan_host(scan)
             scan.finish()
             self.assertEqual(scan.problems, [])
-            held = os.stat(active)
-            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+            self.assertIsNotNone(scan.user_of(str(active)))
+
+    def scratch_view_process(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False) -> Any:
+        """A scan of a scratch /proc holding process 4242, its root the scratch viewroot under TMP, its
+        working directory CWD, its arguments ARGS; in another mount namespace, or with SAME_NAMESPACE
+        this one, chrooted."""
+        view = Path(tmp) / "viewroot"
+        st = os.stat(tmp)
+        dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+        proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+        d = proc / "4242"
+        for at in (d, d / "task" / "4242"):
+            if not same_namespace:
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+            (at / "root").unlink()
+            (at / "root").symlink_to(view)
+            (at / "cwd").unlink()
+            (at / "cwd").symlink_to(cwd)
+        _ = (d / "cmdline").write_bytes(args)
+        _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                         encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
+            m = load_agent_clean()
+        scan = m.Scan()
+        m.scan_host(scan)
+        scan.finish()
+        return scan
+
+    def test_a_working_directory_read_as_deleted_still_resolves_its_arguments(self) -> None:
+        # Sol's check of 0a9754f8: a relative argument was skipped when the working directory read
+        # "(deleted)", though its handle still reaches its parent through `..`. It is resolved through
+        # the handle now. (Stood in for: a directory whose name ends " (deleted)".)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "workspace" / "sessions" / "active"
+            active.mkdir(parents=True)
+            gone = view / "workspace" / "gone (deleted)"
+            gone.mkdir()
+            scan = self.scratch_view_process(tmp, gone, b"tool\0../sessions/active\0")
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.user_of(str(active)))
+
+    def test_a_chrooted_process_of_this_namespace_resolves_its_arguments_in_its_root(self) -> None:
+        # Sol's check of 0a9754f8: a process in this mount namespace with a root of its own was
+        # resolved against the cleaner's root. Its link to /sessions/active, right only inside its
+        # root, reaches the active it holds now.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace").mkdir()
+            (view / "workspace" / "link").symlink_to("/sessions/active")  # absolute: right only inside its root
+            scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0link\0", same_namespace=True)
+            self.assertIsNotNone(scan.user_of(str(active)), scan.problems)
 
     def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
         # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
@@ -2928,6 +2981,58 @@ class InProcess(unittest.TestCase):
             step = self.folders(sibling)
         self.assertTrue((sibling / "work").is_dir())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def live_process(self, args: list[str], cwd: Path) -> None:
+        """A live Python process running ARGS (its code first) in CWD, once it says it is ready."""
+        p = subprocess.Popen([sys.executable, "-c", *args], cwd=cwd, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        said = p.stdout.readline().strip()
+        if said == "no unshare":
+            self.skipTest("this machine refuses unshare(CLONE_FS)")
+        self.assertEqual(said, "in")
+
+    def scanned_keeps(self, target: Path) -> None:
+        """session-tmp, against reads of this machine's processes, keeps TARGET, held."""
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(target)
+        self.assertTrue((target / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def test_a_relative_operand_that_looks_like_a_flag_is_held(self) -> None:
+        # Sol's check of 0a9754f8: -ref/../active after `--` was passed over as a flag. Every piece
+        # is resolved now.
+        here, inner, active = self.root / "here", self.root / "inner", self.root / "active"
+        here.mkdir()
+        inner.mkdir()
+        (active / "work").mkdir(parents=True)
+        (here / "-ref").symlink_to(inner)
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)", "--", "-ref/../active"], here)
+        self.scanned_keeps(active)
+
+    def test_a_relative_argument_is_resolved_from_every_live_threads_working_directory(self) -> None:
+        # Sol's check of 0a9754f8: only one thread's working directory was used, and a worker that
+        # unshared its fs (CLONE_FS) and moved names ../active from there. Each live thread's is now.
+        elsewhere, sessions = self.root / "elsewhere" / "x", self.root / "sessions"
+        elsewhere.mkdir(parents=True)
+        (sessions / "w").mkdir(parents=True)
+        active = sessions / "active"
+        (active / "work").mkdir(parents=True)
+        code = ("import ctypes, os, sys, threading, time\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "def work():\n"
+                "    if libc.unshare(0x200) != 0:\n"  # CLONE_FS
+                "        print('no unshare', flush=True)\n"
+                "        return\n"
+                "    os.chdir(sys.argv[2])\n"
+                "    print('in', flush=True)\n"
+                "    time.sleep(60)\n"
+                "threading.Thread(target=work, daemon=True).start()\n"
+                "time.sleep(60)\n")
+        self.live_process([code, "../active", str(sessions / "w")], elsewhere)
+        self.scanned_keeps(active)
 
     def held_open(self, path: Path) -> subprocess.Popen[str]:
         """A process that holds PATH open, whatever it is renamed to."""
