@@ -20,21 +20,6 @@
         "@apify/actors-mcp-server"
       ]
     },
-    "deel": {
-      "lazy": true,
-      "command": "secrets",
-      "args": [
-        "DEEL_API_KEY",
-        "--",
-        "npx",
-        "-y",
-        "mcp-remote@0.14.3",
-        "https://api.letsdeel.com/mcp",
-        "--header",
-        "Authorization: Bearer ${DEEL_API_KEY}"
-      ],
-      "enabled": true
-    },
     "retell": {
       "lazy": true,
       "timeout": 300000,
