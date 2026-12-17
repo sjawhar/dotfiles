@@ -5,8 +5,8 @@ agentbox gives every box `~/src` together with the targets of the symlinks insid
 one symlink to ~/src silently mounts its target into every agent box on the machine — on
 sami-devbox, 82 of them — and nothing says so.
 
-Found on 2026-11-07 (dispatch://INFRA-675) while answering Sami's rule that a box should hold
-what the agent owns and nothing else: five links in ~/src were pulling five lanes' private trees
+Found on 2026-11-07 (dispatch://INFRA-675) while checking that a box holds only
+what the agent owns: five links in ~/src were pulling five lanes' private trees
 into all 82 boxes. Each was one lane's worktree or clone. None was shared infrastructure, and
 none of them was held open by any box at the moment they were measured. They had been there for
 up to twelve days.

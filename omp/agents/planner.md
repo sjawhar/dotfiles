@@ -35,7 +35,7 @@ Every plan gets one explicit pass over its own deliverables, deliverable by deli
    path so the implementer finds it. Check; do not assume a gap and do not assume coverage.
 3. **If nothing drives it, the tooling is a task in this plan.** Not a follow-up, not a
    footnote, not a one-off script scoped to this diff — a general, reusable fixture or command
-   with its own verification step. Sami's standing rule: *"Building the necessary tooling to
+   with its own verification step. In Sami's words: *"Building the necessary tooling to
    actually test the feature going forward is PART OF IMPLEMENTING THE FEATURE."* A plan that
    ships a feature and leaves "how anyone would know it works" unowned has planned half of it.
 4. **Where the surface genuinely lives behind a shared or expensive resource**, say so and name
