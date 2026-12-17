@@ -145,7 +145,10 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). Every step reads again right before an `rm` whenever it waited on
+longer than 10 minutes (stale). Before its `rm`, a directory is quarantined: renamed to a hidden
+name in its own parent, so nothing can move into it by its old path, then decided by a read of
+`/proc` begun after the rename, and removed or renamed back; a run that ends in between leaves the
+hidden name, which the next removing run renames back. Every step reads again right before an `rm` whenever it waited on
 memory pressure since its last read, however briefly, or that read is older than its guard age: 60 s, or the first read's time and
 half again plus 10 s when that is longer; the step says the age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 

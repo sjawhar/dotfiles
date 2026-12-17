@@ -89,13 +89,21 @@ the host or in a box), no filesystem is mounted in it, and it has not itself cha
 and ctime) for AGENT_CLEAN_TEMP_AGE seconds (2 days). What it holds does not count: a dead directory
 goes whole, with `rm -rf --one-file-system`, one at a time.
 
-Every directory any step removes goes through the same last steps, in this order and with nothing
-slow between: the run waits out memory pressure (below); then the final guard checks that nothing
-holds the directory and nothing is mounted in it, against a read of /proc at most a step's guard
-age old (read again when older, and after any wait on memory pressure, however short), and the
-step's own last check (no Go
-build, no Bazel server); then the directory must still be under its root, with neither the root nor
-any directory between them a symlink, and must resolve strictly under the root's realpath; then rm.
+Every directory any step removes goes through the same last steps, in this order: the run waits out
+memory pressure (below); the guard checks that nothing holds the directory and nothing is mounted in
+it, against a read of /proc at most a step's guard age old (read again when older, and after any
+wait on memory pressure, however short), the step's own last check (no Go build, no Bazel server),
+and the walk for objects held by their inode; the directory must be under its root, with neither
+the root nor any directory between them a symlink, and resolve strictly under the root's realpath.
+Then, removing, it is quarantined: renamed to a hidden name in its own parent
+(.agent-clean-quarantine.<pid>.<name>), so a move into it by its old path fails and only a handle a
+process already holds reaches inside. A read of /proc begun after the rename decides it: the guard
+by its old name and by its quarantine name, the step's last check, the walk again (read again when
+the walk outlasts the guard age, and walked again only for objects the walk did not look for), and
+still under its root; then rm, or it is renamed back. The quarantined names are noted beside the
+run's lock, and the next removing run renames back any a run left. stale-tmp unlinks single files
+by name, relative to their directory, after checking each file's own inode: an unlink of a file a
+process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
 (realpath) when read. The guard age is AGENT_CLEAN_RECHECK_SECONDS (60), or more when the step's
 first read took longer: that read's time and half again, plus 10 s, so a fresh read is never too
@@ -1037,6 +1045,9 @@ def scan_host(scan: Scan) -> None:
     # What the process being read has been seen to hold on a cleaned filesystem, by (device, inode),
     # across all its reads: what a process that kept changing holds (scan_host).
     seen: dict[tuple[int, int], str] = {}
+    # The last read of a process that kept changing (READS): what changed is held by its inode, and
+    # nothing starts the read over again.
+    settling: list[bool] = [False]
 
     def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str,
               kind: str = "file", unclear: str | None = None) -> None:
@@ -1053,6 +1064,8 @@ def scan_host(scan: Scan) -> None:
         def vanished(e: OSError) -> None:
             owner, name = os.path.split(link)
             table = os.path.basename(owner)
+            if link.startswith(os.path.join(through, "root") + "/"):
+                owner, table = through, ""  # a text path through the thread's root: the thread decides
             if table in ("fd", "map_files"):
                 if table == "fd":
                     try:
@@ -1073,6 +1086,9 @@ def scan_host(scan: Scan) -> None:
                         return  # every thread of it is leaving
                     with open(os.path.join(reader, "maps"), "rb") as f:
                         if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
+                            if settling[0]:  # its inode cannot be known any more: its process's stop
+                                scan.problems.append(f"{link} ({path}) was unmapped while process {owner} kept changing")
+                                return
                             # What replaced it (a remap, an exec) was never read: read it all again.
                             raise Changed(f"{link} ({path}) is no longer mapped")
                 except (FileNotFoundError, ProcessLookupError):
@@ -1126,7 +1142,7 @@ def scan_host(scan: Scan) -> None:
                 continue
             if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
                 return
-        if kind == "exe" and os.path.basename(link) == "exe":
+        if kind == "exe" and os.path.basename(link) == "exe" and not settling[0]:
             raise Changed(f"{link} ({path}) is another file now")  # an exec since its name was read
         scan.inodes.setdefault((st.st_dev, st.st_ino), f"the process at {through} holds {path}, which on the host "
                                f"is not {', '.join(hosts) or 'at any path this can name'} (another file, or none)")
@@ -1248,6 +1264,7 @@ def scan_host(scan: Scan) -> None:
             # held.
             reads = 0
             seen.clear()
+            settling[0] = False
             while True:
                 try:
                     if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
@@ -1262,13 +1279,18 @@ def scan_host(scan: Scan) -> None:
                         return add if own_view == view else adder(own_view, task)
                     reads += 1
                     read_whole(scan, d, src, pid, add, thread_namespace, view_of)
-                    break
-                except Changed as e:
-                    if reads >= READS:  # what it was seen to hold, in every read, is held by inode
+                    if settling[0]:  # what it was seen to hold, in every read, is held by inode
                         for key, why in seen.items():
                             scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
-                        scan.changing.append(f"{pid} ({e})")
+                    break
+                except Changed as e:
+                    if settling[0] or reads >= READS:
+                        if not settling[0]:  # read it once more, holding what changed by its inode
+                            settling[0] = True
+                            scan.changing.append(f"{pid} ({e})")
+                            continue
                         break
+                    continue
                 except OSError:
                     if not leaving(src):
                         raise  # a live process or thread that cannot be read: not read whole
@@ -1495,12 +1517,12 @@ def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.Compl
 # --- removal -----------------------------------------------------------------------------------
 
 
-def remove(path: str, apply: bool, writable: bool = False) -> bool:
+def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> bool:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
-    filesystem mounted inside it. WRITABLE gives write access back first (Bazel makes parts
-    read-only)."""
+    filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
+    write access back first (Bazel makes parts read-only)."""
     if not apply:
-        say(f"would remove {path}")
+        say(f"would remove {name or path}")
         return True
     if writable:
         _ = run(["chmod", "-R", "u+w", "--", path], timeout=3600)
@@ -1509,8 +1531,65 @@ def remove(path: str, apply: bool, writable: bool = False) -> bool:
         said = r.stderr.strip().splitlines()[-1] if r is not None and r.stderr.strip() else "rm did not finish"
         say(f"FAILED to remove all of {path}: {said}")
         return False
-    say(f"removed {path}")
+    say(f"removed {name or path}")
     return True
+
+
+# A directory being removed is first renamed to this hidden name in its own parent (Step.take), so
+# a move into it by its old path fails, and only a handle a process already holds reaches inside;
+# the names quarantined are kept, for a run that ends before it restores them, in QUARANTINE_FILE.
+QUARANTINE = ".agent-clean-quarantine"
+QUARANTINE_FILE = os.path.join(os.path.dirname(LOCK), "quarantine")
+QUARANTINED: dict[str, str] = {}  # quarantine name: the name it had
+
+
+def note_quarantined() -> None:
+    """Write QUARANTINED to QUARANTINE_FILE, so the next removing run restores what this one leaves."""
+    try:
+        with open(QUARANTINE_FILE + ".new", "w", encoding="utf-8") as f:
+            f.writelines(f"{q}\t{name}\n" for q, name in QUARANTINED.items())
+        os.replace(QUARANTINE_FILE + ".new", QUARANTINE_FILE)
+    except OSError as e:
+        say(f"cannot write {QUARANTINE_FILE}: {e}")
+
+
+def restore(q: str, name: str) -> bool:
+    """Rename the quarantined directory Q back to NAME; False, said, when it cannot be."""
+    try:
+        if os.path.lexists(name):
+            raise FileExistsError(17, "something else is there now", name)
+        os.rename(q, name)
+        return True
+    except OSError as e:
+        say(f"FAILED to rename {q} back to {name}: {e}")
+        return False
+    finally:
+        QUARANTINED.pop(q, None)
+        note_quarantined()
+
+
+def restore_leftovers() -> bool:
+    """Rename back what an earlier removing run left quarantined (QUARANTINE_FILE); False when one
+    cannot be."""
+    try:
+        with open(QUARANTINE_FILE, encoding="utf-8") as f:
+            left = [line.rstrip("\n").split("\t", 1) for line in f if "\t" in line]
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        say(f"cannot read {QUARANTINE_FILE}: {e}")
+        return False
+    ok = True
+    for q, name in left:
+        if os.path.lexists(q):
+            QUARANTINED[q] = name
+            if restore(q, name):
+                say(f"restored {name}, left quarantined by an earlier run")
+            else:
+                ok = False
+    QUARANTINED.clear()
+    note_quarantined()
+    return ok
 
 
 def dir_age(path: str, cutoff: float) -> Keep | None:
@@ -1565,13 +1644,19 @@ class Step:
         say(f"keep {path}: {why[1]}")
 
     def take(self, path: str, root: str, writable: bool = False,
-             also: Callable[[], Keep | None] | None = None) -> bool:
-        """Remove PATH, an entry of ROOT, counted, in this order with nothing slow between: wait out
-        the memory pressure (a run paused out on it removes nothing more); the final guard, against a
-        read of what processes hold at most RECHECK_SECONDS old (read again when older, and after any
-        wait on the pressure, however short: a process may have taken PATH up meanwhile), and ALSO, a
-        step's own last check; PATH still under ROOT with no symlink between; then rm. A failure, or
-        a path outside its root, fails the step."""
+             also: Callable[[], Keep | None] | None = None, after: Callable[[], None] | None = None) -> bool:
+        """Remove PATH, an entry of ROOT, counted, in this order: wait out the memory pressure (a run
+        paused out on it removes nothing more); the guard, against a read of what processes hold at
+        most RECHECK_SECONDS old (read again when older, and after any wait on the pressure, however
+        short: a process may have taken PATH up meanwhile), ALSO, a step's own last check, and the
+        walk for objects held by their inode; PATH still under ROOT with no symlink between. Then,
+        removing, PATH is quarantined: renamed to a hidden name in its parent, so a move into it by
+        its old path fails and only a handle a process already holds reaches inside. Then a read of
+        /proc begun after the rename decides it: the guard by its old name (a path in arguments or
+        environment) and by its quarantine name (a working directory, root, fd or map, which the
+        kernel names by where it is now), ALSO, the inode walk, and still under its root; then rm,
+        or it is renamed back. AFTER runs once it is removed. True when it is removed (or would be,
+        in a dry run). A failure, or a path outside its root, fails the step."""
         waited = PACER.waited
         if not PACER.check():
             self.keep(path, ("unknown", "paused out on memory pressure"))
@@ -1591,11 +1676,60 @@ class Step:
             self.ok = False
             self.keep(path, ("unknown", f"refused: {wrong}"))
             return False
-        if remove(path, self.apply, writable):
-            self.removed += 1
+        if not self.apply:
+            if remove(path, False):
+                self.removed += 1
             return True
-        self.ok = False
-        return False
+        q = os.path.join(os.path.dirname(path), f"{QUARANTINE}.{os.getpid()}.{os.path.basename(path)}")
+        QUARANTINED[q] = path
+        note_quarantined()
+        try:
+            os.rename(path, q)
+        except OSError as e:
+            QUARANTINED.pop(q, None)
+            note_quarantined()
+            self.ok = False
+            self.keep(path, ("unknown", f"cannot quarantine it: {e}"))
+            return False
+        # The walk for objects held by their inode may outlast the guard age: then /proc is read
+        # again, and the walk done again only when that read holds objects the last walk did not
+        # look for.
+        why: Keep | None = ("unknown", "its walk for the inodes processes hold kept outlasting the guard age")
+        walked: set[tuple[int, int]] = set()
+        for _ in range(READS):
+            fresh = self.read()
+            if fresh is None:
+                why = ("unknown", "the read of /proc after its quarantine failed its checks")
+                break
+            self.scan = fresh
+            why = self.guarded(path, fresh) or self.guarded(q, fresh) or (also() if also else None)
+            walks = not why and bool(set(fresh.inodes) - walked)
+            if walks:
+                why = inode_held(q, fresh)
+                walked = set(fresh.inodes)
+            if why or not walks or time.monotonic() - fresh.taken <= self.recheck:
+                break
+            why = ("unknown", "its walk for the inodes processes hold kept outlasting the guard age")
+        if not why:
+            wrong = outside(q, root)
+            if wrong:
+                self.ok = False
+                why = ("unknown", f"refused: {wrong}")
+        if why:
+            self.keep(path, why)
+            if not restore(q, path):
+                self.ok = False
+            return False
+        removed = remove(q, True, writable, name=path)
+        QUARANTINED.pop(q, None)
+        note_quarantined()
+        if not removed:
+            self.ok = False
+            return False
+        self.removed += 1
+        if after:
+            after()
+        return True
 
     def guarded(self, path: str, scan: Scan | None) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
@@ -1789,14 +1923,19 @@ def step_worktrees(step: Step) -> None:
             step.keep(tree, why)
             continue
         common = worktree_common_dir(tree)
-        if step.take(tree, root) and step.apply and common:
+
+        def prune(common: str | None = common, tree: str = tree) -> None:
             # The repository forgets the worktree, so its branch can be checked out again; until it
             # does, the branch counts as checked out at the removed path.
+            if common is None:
+                return
             r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
             if r is None or r.returncode != 0:
                 said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run"
                 say(f"FAILED: `git worktree prune` in {common} after removing {tree}: {said}")
                 step.ok = False
+
+        _ = step.take(tree, root, after=prune)
 
 
 def worktree_common_dir(tree: str) -> str | None:
@@ -1915,6 +2054,25 @@ def step_stale_tmp(step: Step) -> None:
             step.not_entered["unreadable"] += 1
 
         inode_trees: list[str] = []  # directories walked that a process holds by their inode
+
+        def held_dirs(here: str, root: str = root) -> list[str]:
+            """The directories from ROOT down to HERE that a process holds by inode, in the latest
+            read: after each fresh read, before any unlink, so a directory taken up meanwhile keeps
+            what is under it."""
+            rel = os.path.relpath(here, root)
+            chain = [root] + ([os.path.join(root, *rel.split(os.sep)[:n + 1]) for n in range(len(rel.split(os.sep)))]
+                              if rel != "." else [])
+            found: list[str] = []
+            held = guard.inodes if guard is not None else {}
+            for c in chain:
+                try:
+                    st_c = os.lstat(c)
+                except OSError:
+                    continue
+                if (st_c.st_dev, st_c.st_ino) in held:
+                    found.append(c)
+            return found
+
         # os.fwalk opens each directory it enters and checks it is the one it listed, so a directory
         # swapped for a symlink is not followed out of the root; each file is read and unlinked
         # relative to the directory it was listed in, never through a path.
@@ -1992,6 +2150,7 @@ def step_stale_tmp(step: Step) -> None:
                         summary("; stopped")
                         return
                     guard, read_after = fresh, PACER.waited
+                    inode_trees = held_dirs(here)
                 if (path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root)
                         or (st.st_dev, st.st_ino) in guard.inodes
                         or any(here == t or here.startswith(t.rstrip("/") + "/") for t in inode_trees)):
@@ -2262,6 +2421,7 @@ def main(argv: list[str]) -> int:
     except OSError as e:
         print(f"agent-clean: cannot take the run's lock {LOCK}: {e}", file=sys.stderr)
         return 1
+    leftovers_ok = restore_leftovers() if apply else True
     started = time.time()
     before = free_space()
     disks("before")
@@ -2292,7 +2452,7 @@ def main(argv: list[str]) -> int:
                 say(f"paused out on memory pressure: {', '.join(later)} not run")
             break
     disks("after")
-    ok = all(s.ok for s in steps)
+    ok = leftovers_ok and all(s.ok for s in steps)
     record(steps, ok, started, before)
     return 0 if ok else 1
 
