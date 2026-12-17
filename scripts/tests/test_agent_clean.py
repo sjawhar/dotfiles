@@ -914,9 +914,10 @@ class AgentClean(unittest.TestCase):
 
     # --- go-caches -----------------------------------------------------------------------------
 
-    def go_cache(self, name: str) -> Path:
+    def go_cache(self, path: str) -> Path:
+        """A Go build cache at PATH under the scratch root, which is the go-caches step's root."""
         scratch = self.root / "scratch"
-        cache = scratch / name / "gocache"
+        cache = scratch / path
         cache.mkdir(parents=True)
         _ = (cache / "trim.txt").write_text("1\n", encoding="utf-8")
         _ = (cache / "README").write_text("This directory holds cached build artifacts from the Go build system.\n",
@@ -927,7 +928,7 @@ class AgentClean(unittest.TestCase):
         return cache
 
     def test_go_caches_go_whole_unless_a_go_build_runs_or_a_file_is_open(self) -> None:
-        free, held = self.go_cache("a"), self.go_cache("b")
+        free, held = self.go_cache("a/gocache"), self.go_cache("b/gocache")
         # A scratch /proc with one process, no Go build, which has a file of HELD open.
         proc = self.fake_proc(4242, comm="sleep", files=(held / "ab" / "entry-d",))
         r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
@@ -938,7 +939,7 @@ class AgentClean(unittest.TestCase):
         self.assertIn(f"keep {held}: a process holds {held}/ab/entry-d", r.stdout)
 
     def test_go_caches_stay_while_a_go_build_runs_or_cannot_be_ruled_out(self) -> None:
-        cache = self.go_cache("a")
+        cache = self.go_cache("a/gocache")
         proc = self.fake_proc(4242, comm="go1.27.3")
         r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -950,6 +951,19 @@ class AgentClean(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertTrue(cache.exists(), r.stdout)
             self.assertIn("cannot tell whether a Go build runs", r.stdout)
+
+    def test_go_caches_never_remove_the_shared_gocache(self) -> None:
+        # <scratch>/gocache is the GOCACHE .bashrc, scripts/agent-session and installers/go-env.sh give
+        # every session. A cache of the same name deeper down, a worktree's own, is not it, and goes.
+        shared, other = self.go_cache("gocache"), self.go_cache("wt/gocache")
+        proc = self.fake_proc(4242, comm="sleep")  # no Go build runs, and nothing holds either cache
+        r = self.clean("--apply", "go-caches", AGENT_CLEAN_PROC=str(proc))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((shared / "ab" / "entry-d").exists(), r.stdout)
+        self.assertIn(f"keep {shared}: never touched (the shared GOCACHE): every session builds in it, and removing "
+                      + "it takes minutes and fails every build that starts meanwhile", r.stdout)
+        self.assertFalse(other.exists(), r.stdout)
+        self.assertIn(f"removed {other}", r.stdout)
 
     # --- bazel ---------------------------------------------------------------------------------
 

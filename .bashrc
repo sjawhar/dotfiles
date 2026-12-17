@@ -120,8 +120,8 @@ export PLAYWRIGHT_SKIP_BROWSER_GC=1
 
 # Language caches on the big disk, where a machine has one (/mnt/nvme/$USER, as on the devboxes):
 # uv's cache (20 GB) and Go's module cache (9 GB) otherwise grow on a root disk shared with every
-# session (dispatch://INFRA-6). Go's build cache is one directory for every session and lane; an
-# agent removes the build caches by hand (devbox/agent-clean go-caches). A venv on the root disk
+# session (dispatch://INFRA-6). Go's build cache is one directory for every session and lane, and
+# devbox/agent-clean's go-caches step never removes it (devbox/box-cleanup.md). A venv on the root disk
 # can no longer hardlink from uv's cache, so uv falls back to copying.
 # Guarded on the directory, so an agent box, which does not mount it, keeps the home defaults;
 # a value the caller already has wins.

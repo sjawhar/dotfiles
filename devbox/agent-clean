@@ -31,7 +31,8 @@ use when a held path is that path or under it.
 
 The steps, biggest first:
   go-caches       each Go build cache (a directory holding trim.txt and Go's README) goes whole,
-                  but only while no go, compile or link process runs on the box for any user
+                  but only while no go, compile or link process runs on the box for any user;
+                  never the shared GOCACHE, gocache at the top of a root (SHARED_GOCACHE)
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   buck2           each buck-out directory
@@ -143,9 +144,13 @@ MARK = "AGENT-CLEAN"
 # project.backup2026 and project.Backup are not ones. A random suffix that lacks one of the three
 # (fork-peer.qybgNC) is kept too, which is the safe side: about 4 in 10 mktemp names.
 MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{6,10}")
-# Never touched by scratch-mktemp whatever its name: the shared GOCACHE scripts/agent-session
-# exports for every session, always in use.
-SCRATCH_NEVER = ("gocache",)
+# The shared Go build cache, <scratch>/gocache: the GOCACHE .bashrc, scripts/agent-session and
+# installers/go-env.sh give every session, where <scratch> is /mnt/scratch/<user> when
+# devbox/gce-disks made it and /mnt/nvme/<user> otherwise. No step removes it: scratch-mktemp keeps
+# it whatever its name, and go-caches keeps the one at the top of a root even while no Go build runs.
+# On 2026-12-17 a delete of its 1.5 TB (a `go clean -cache`) ran 33 minutes, and 268 builds failed
+# on missing cache entries meanwhile (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1).
+SHARED_GOCACHE = "gocache"
 
 # Envoy, as devbox/box-cleanup's tell() reaches it: the box-health lead's role topic, and the SRE's
 # session when nothing holds the role.
@@ -189,6 +194,9 @@ PRESSURE_WAIT = setting("AGENT_CLEAN_PRESSURE_WAIT", 1200)
 
 # Why a path stays: (kind, reason). The kind is what the run's log counts.
 Keep = tuple[str, str]
+# Why the shared GOCACHE stays, in every step.
+SHARED_GOCACHE_KEEP: Keep = ("never", "never touched (the shared GOCACHE): every session builds in it, and removing it "
+                             + "takes minutes and fails every build that starts meanwhile")
 
 # Run as root inside a container: what every process there holds, one tagged line each, then
 # MARK-DONE. C is a working directory or root, X an executable, F an open or mapped file (every
@@ -1126,10 +1134,15 @@ def is_go_cache(path: str) -> bool:
 
 
 def step_go_caches(step: Step) -> None:
-    caches = [(root, c) for root in roots("AGENT_CLEAN_GO_ROOTS", f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/.cache")
-              for c in find_dirs(root, 4, is_go_cache, (".git", "node_modules"))]
+    caches: list[tuple[str, str]] = []
+    for root in roots("AGENT_CLEAN_GO_ROOTS", f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/.cache"):
+        for c in find_dirs(root, 4, is_go_cache, (".git", "node_modules")):
+            if c == os.path.join(root, SHARED_GOCACHE):
+                step.keep(c, SHARED_GOCACHE_KEEP)
+            else:
+                caches.append((root, c))
     if not caches:
-        say("go-caches: no Go build cache found")
+        say(f"go-caches: no {'other ' if step.kept else ''}Go build cache found")
         return
     step.scan = scan_processes()
 
@@ -1304,8 +1317,8 @@ def step_scratch_mktemp(step: Step) -> None:
             step.ok = False
             continue
         for e in found:
-            if e.name in SCRATCH_NEVER:
-                step.keep(e.path, ("never", "never touched (the shared GOCACHE)"))
+            if e.name == SHARED_GOCACHE:
+                step.keep(e.path, SHARED_GOCACHE_KEEP)
             elif not e.is_dir(follow_symlinks=False):
                 continue  # a swapfile or anything else not a directory is not this step's
             elif MKTEMP_NAME.fullmatch(e.name):
