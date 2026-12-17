@@ -3639,19 +3639,34 @@ class InProcess(unittest.TestCase):
         self.assertFalse((self.root / "elsewhere" / "c").exists())
         self.assertIn(f"{through_link} is staged for {self.root / 'link' / 'c'}, which is under no root", out.getvalue())
 
-    def test_leftovers_are_found_at_every_mount_point(self) -> None:
-        # Without AGENT_CLEAN_STAGING, the staging directories are those at the points of the mount
-        # table's mounts, whatever the steps' roots are.
-        point = self.root / "mnt"
+    def test_leftovers_are_found_where_the_cleaner_could_have_staged(self) -> None:
+        # Without AGENT_CLEAN_STAGING, the staging directories are those of the filesystems holding a
+        # root of a step that stages directories, at their root mounts, gone roots too; nothing else is
+        # asked. CI at d592659c: every mount was, and /sys/fs/bpf's lstat (EPERM) stopped every run.
+        top = self.m.Mount("1", "0", "/", "0:9", "/", None)
+        point = self.root / "mnt"  # holds a root, which is gone
         (point / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
-        other = self.root / "other-mnt"
-        other.mkdir()
-        mounts = [self.m.Mount("1", "0", str(point), "0:1", "/", None), self.m.Mount("2", "0", str(other), "0:2", "/", None)]
+        below = self.root / "roots" / "deep"  # a filesystem mounted below an existing root
+        (below / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
+        other = self.root / "other-mnt"  # holds no root
+        (other / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
         bind = self.root / "bind"  # a bind of part of a filesystem: never a staging place
         (bind / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
-        mounts.append(self.m.Mount("3", "1", str(bind), "0:1", "/sub", None))
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts):
-            self.assertEqual(self.m.stagings(), [str(point / ".agent-clean-staging")])
+        mounts = [top, self.m.Mount("2", "1", "/sys/fs/bpf", "0:30", "/", None),
+                  self.m.Mount("3", "1", str(point), "0:1", "/", None), self.m.Mount("4", "1", str(other), "0:2", "/", None),
+                  self.m.Mount("5", "1", str(below), "0:3", "/", None), self.m.Mount("6", "3", str(bind), "0:1", "/sub", None)]
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).startswith("/sys/fs/bpf"):
+                raise PermissionError(errno.EPERM, "Operation not permitted", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        roots = {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_SESSION_ROOTS": f"{point / 'gone' / 'session'} {self.root / 'roots'}",
+                 "AGENT_CLEAN_SCRATCH_ROOTS": str(bind / "scratch")}
+        with mock.patch.dict(os.environ, roots), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
+                mock.patch("os.lstat", side_effect=lstat):
+            self.assertEqual(self.m.stagings(), sorted([str(point / ".agent-clean-staging"), str(below / ".agent-clean-staging")]))
 
     def test_a_root_swapped_for_a_symlink_before_the_move_leads_nowhere(self) -> None:
         # The staging move used the candidate's path: a box user who swapped the root for a symlink

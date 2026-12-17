@@ -2161,15 +2161,42 @@ def stage(source: str, root: str, staging: str, name: str) -> None:
 
 
 def stagings() -> list[str]:
-    """Every staging directory there is: .agent-clean-staging at the point of each mount of a
-    filesystem's root (staging_dir stages nowhere else) this process's mount table shows, whatever the
-    steps' roots are now (one may have gone since a run staged under it); AGENT_CLEAN_STAGING alone,
-    when set, for a test."""
+    """Every staging directory there is, where the cleaner could have made one: the staging directory
+    staging_dir chooses for each filesystem holding a root of a step that stages directories, at that
+    filesystem's root mount, whatever those roots are now. That is, for each word of such a setting
+    (root_words): every directory its glob reaches now and every filesystem mounted below one (a
+    candidate may be on it), and, for one gone since a run staged under it, its nearest part that is
+    there. A pseudo filesystem (bpf, sysfs, proc, cgroup) holds no root, so it is never asked.
+    AGENT_CLEAN_STAGING alone, when set, for a test. OSError when one of those cannot be read."""
     override = os.environ.get("AGENT_CLEAN_STAGING")
     if override:
         return [override]
-    points = {m.point for m in mountinfo("/proc/self/mountinfo") if m.root == "/"}
-    return sorted(s for s in {os.path.join(point, STAGING) for point in points} if there(s))
+    points = [m.point for m in mountinfo("/proc/self/mountinfo")]
+    places: set[str] = set()
+    for name in ROOT_SETTINGS:
+        if name == "AGENT_CLEAN_STALE_ROOTS":
+            continue  # stale-tmp removes files, never stages a directory
+        for word in root_words(name):
+            if not os.path.isabs(word):
+                continue  # refused by its step (roots)
+            for top in sorted(glob.glob(word)):
+                real = os.path.realpath(top, strict=True)
+                places.add(real)
+                places.update(p for p in points if p.startswith(real.rstrip("/") + "/"))
+            parts = word.split("/")
+            here = "/".join(parts[:next((n for n, part in enumerate(parts) if glob.has_magic(part)), len(parts))]) or "/"
+            while not there(here):  # gone since: what is left of it
+                here = os.path.dirname(here)
+            places.add(os.path.realpath(here, strict=True))
+    found: set[str] = set()
+    for place in places:
+        try:
+            staging, _ = staging_dir(place)
+        except ValueError:
+            continue  # the root of its filesystem is not mounted: nothing could be staged there
+        if there(staging):
+            found.add(staging)
+    return sorted(found)
 
 
 def there(path: str) -> bool:
@@ -2290,7 +2317,7 @@ def restore_leftovers() -> bool:
     try:
         found_stagings = stagings()
     except OSError as e:
-        say(f"FAILED: cannot read the mount table to find what earlier runs left staged: {e}")
+        say(f"FAILED: cannot find what earlier runs left staged: {e}")
         return False
     for staging in found_stagings:
         try:
