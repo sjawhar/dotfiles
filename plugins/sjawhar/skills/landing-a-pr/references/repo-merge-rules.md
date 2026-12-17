@@ -1,6 +1,6 @@
 # Repository merge rules
 
-Read before you change an enabled auto-merge, merge in a repository named below, or merge a PR that adds or changes a database migration.
+Read before you change an enabled auto-merge, merge in a repository another person maintains, or merge a PR that adds or changes a database migration.
 
 ## Changing an enabled auto-merge
 
@@ -22,32 +22,9 @@ A required check that measures a budget several PRs share (a word or line count,
 
 A guard that reads a diff cannot see the state: a repository can be clean on every commit and dirty in total. Where the total matters, scan the tree on a schedule as well as the diff on a push.
 
-## trajectory-labs-pbc/agent-c
-
-- Its own `AGENTS.md` ("Development Workflow") and `.github/AGENTS.md` ("Every PR gate routes through the aggregator", "Merge-queue (`merge_group`) routing", "Merging") hold its required checks, its review and its merge path.
-- Rerun a failed required run with `gh api -X POST repos/<owner>/<repo>/actions/runs/<id>/rerun-failed-jobs` instead of pushing; `gh run rerun` returns 404 on these. It reviews the same head and leaves PR Checks alone.
-- Other PR events (`gh stack link` too) start a `follow` run that copies the newest review result. After a review rerun, rerun a newer `follow` run too (`rerun-failed-jobs`, or `.../runs/<id>/rerun` if it passed), or its stale result decides.
-- The session or person that owns the PR merges it; no one else does.
-
-## cybermonklabs/legion
-
-- Legion merges the work it produces.
-- GitHub's rules for its main branch (`gh api repos/cybermonklabs/legion/rules/branches/main`) set the approvals a merge needs.
-- A PR a dev-box session has open gets a full review at its head from a subagent its author dispatches. The approval comes from Legion's own reviewer: ask the PR's issue's Legion reviewer or a running Legion reviewer on cybermonklabs/legion, and send that reviewer the PR and its head. Ask for no review issue, and send each new head you push.
-- Nothing on a dev box posts as the Legion review App.
-
-## theorem-labs/*
-
-- Their own required checks and reviews; approvals as in "Approvals".
-- On `theorem-labs/agent-infra` the CI reviewer App is suspended and its workflows are deleted (the repository's `CONTRIBUTING.md`). The approval comes from a Legion reviewer: ask the INFRA Legion controller (the Envoy role `legion-infra-controller`) to route one, and send it each new head. A path `.github/CODEOWNERS` assigns also needs a code owner's review, which main's ruleset requires.
-
 ## A repository another person maintains
 
 The maintainer is not our quality gate. Send a PR only after our review passes at its head and its benefit is measured on their setup. Merge only a change that helps them, after one short note to them; close the rest. Do not hand it to them to judge.
-
-## Other repositories
-
-Their own required checks and reviews.
 
 ## Database migrations
 
