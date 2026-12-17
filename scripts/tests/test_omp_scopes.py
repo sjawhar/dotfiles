@@ -235,7 +235,8 @@ class OmpScopes(unittest.TestCase):
         self.assertEqual(overlay.read_bytes(), before)
 
     def box_session_env(self) -> dict[str, str]:
-        """The variables session_env in scripts/agentbox gives a box, from its `-e NAME=VALUE` lines."""
+        """The variables session_env in scripts/agentbox gives a box, from its `-e NAME=VALUE` lines. A
+        bare `-e NAME` (`-e OMP_PROFILE`) passes the launcher's own value, or none, so it is left out."""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -249,7 +250,8 @@ class OmpScopes(unittest.TestCase):
                                 capture_output=True, timeout=60, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
-        return dict(lines[i + 1].split("=", 1) for i, line in enumerate(lines[:-1]) if line == "-e")
+        values = [lines[i + 1] for i, line in enumerate(lines[:-1]) if line == "-e"]
+        return dict(value.split("=", 1) for value in values if "=" in value)
 
     def test_a_box_session_is_theorem(self) -> None:
         """session_env in scripts/agentbox gives a box OMP_CONTEXT=theorem. A box mounts its machine's
