@@ -56,20 +56,15 @@ bash "${DOTFILES_DIR}/installers/gh-app-host.sh"
 # installers/omp-box-memory-guard.sh).
 bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
 
-# The box's seven disk cleaners run in two passes of devbox/box-cleanup, one unit and timer each,
-# with one log (devbox/box-cleanup.md says what each step does): box-cleanup-caps.timer every 15
-# minutes (gocache-cap, nvme-cache-cap, docker-cap hourly, session-scratch-reap) and
-# box-cleanup.timer daily (tmp-empty-prune, tmp-stale-reap, session-tmp-reap), so no daily sweep
-# holds the caps back. This installer used to arm each cleaner's own timer and never
-# box-cleanup.timer, which sami-devbox had linked by hand on 2026-11-04, so a re-run would have run
-# every cleaner twice. A box that still has one of those timers loses it here. scripts/dotfiles-sync
-# arms both again after every update (installers/expected-timers.sh), so a change to them takes
-# effect without this installer.
+# The box's daily temporary-file sweeps run from one timer, box-cleanup.timer (tmp-empty-prune,
+# tmp-stale-reap, session-tmp-reap; devbox/box-cleanup.md). Every other cleaning is an agent's, by
+# hand, as devbox/box-cleanup.md says. A box that still has a cleaner's own timer, or the timer of
+# the removed 15-minute pass, loses it here; scripts/dotfiles-sync does the same after every update
+# (installers/expected-timers.sh), for any timer whose unit file this repository removed.
 arm_user_timer devbox box-cleanup
-arm_user_timer devbox box-cleanup-caps
-for cleaner in tmp-empty-prune tmp-stale-reap session-scratch-reap session-tmp-reap gocache-cap \
-    nvme-cache-cap docker-cap; do
-    disarm_user_timer devbox "$cleaner"
+for retired in tmp-empty-prune tmp-stale-reap session-tmp-reap session-scratch-reap gocache-cap \
+    nvme-cache-cap docker-cap box-cleanup-caps; do
+    disarm_user_timer devbox "$retired"
 done
 
 # Every 5 min, tell the box-health owner over Envoy when a timer-driven user unit stops completing

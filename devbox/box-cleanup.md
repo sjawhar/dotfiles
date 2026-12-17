@@ -1,208 +1,151 @@
-# box-cleanup: seven cleaners, two passes, one timer each, one log
+# Cleaning the dev box's disks
 
-The seven disk cleaners run in two passes of one script, `devbox/box-cleanup`. Each pass has its
-own systemd user unit and timer, so neither holds the other back:
+An agent cleans this box by hand, with `devbox/agent-clean`. This file says what it removes, what it
+keeps, and how to run it, biggest first. One timer still runs on its own: the daily temporary-file
+sweeps at the end of this file. Nothing else cleans the disks.
 
-| pass | unit and timer | when | steps |
-| --- | --- | --- | --- |
-| `caps` | `box-cleanup-caps` | every 15 minutes, up to a minute of random delay | `gocache-cap`, `nvme-cache-cap`, `docker-cap` (in the first pass of each UTC hour), `session-scratch-reap`, all at once |
-| `daily` | `box-cleanup` | daily, at midnight in the box's time zone plus up to 10 minutes | `tmp-empty-prune`, `tmp-stale-reap`, `session-tmp-reap`, in this order |
-
-Both timers catch up a run missed while the box was down. Both passes write the journal as
-`box-cleanup` and append to one log.
-
-**The caps pass keeps to its 15 minutes.** Its steps start together, each in a session of its own,
-and each is killed, with whatever it left running, at the end of the pass's 14 minutes
-(`PASS_SECONDS`): TERM, then KILL 10 s later. So the pass lasts as long as its longest step and no
-step waits for another. `docker-cap` and the reaper also get 30 s less as their own budget
-(`DOCKER_CAP_BUDGET_SECONDS`, `SESSION_SCRATCH_RUN_SECONDS`), at which each stops by itself and
-keeps what it freed. `docker-cap` splits its budget among its four phases, in the order of the
-bytes each is expected to free per second (registry images, untagged images, volumes, build cache),
-and runs each `docker` call under what is left of its phase's share, so a slow phase is stopped at
-its share and the next phase still starts. It logs each phase's seconds beside its bytes, and each
-`docker` call's seconds. The reaper resumes where it stopped. `docker-cap` runs once per UTC hour:
-in the first caps pass of the hour that reaches it, and again in each later pass of that hour until
-a run of it works.
-
-The steps delete in different places, so they can run at once: no two caps share a cache, the
-reaper removes only dead sessions' directories, and `gocache-cap` and `nvme-cache-cap` take an
-entry gone under them as gone. Each step's output goes to files of its own, and the script reads
-those files and writes the journal, the state and the log only after every step has ended.
-`docker-cap`'s prunes run in the Docker daemon, which takes neither the unit's `Nice=19` nor its
-idle I/O class.
-
-INFRA-993 folded the box's timers into about four
-(dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b). These two timers, with
-`unit-health-watch` and the distribution's `launchpadlib-cache-clean`, make four; the caps have a
-timer of their own (see "Why two timers" below).
-
-**This is a schedule and a log, not a new deletion policy.** Each cleaner runs as it stands,
-with its own caps, ages, refusals and environment. What is new: when they run, that the run is
-recorded, and that something speaks when the cleaning stops working.
-
-## What each step does
-
-| step | pass | reason and kept rules |
-| --- | --- | --- |
-| `tmp-empty-prune` | daily | walks temporary entries; empty `tmp*` entries older than two days in the big disk's TMPDIR |
-| `tmp-stale-reap` | daily | walks the root-resident `/tmp`, with its own `TMP_REAP_RUN_SECONDS=1680` budget; never an entry a process holds (open file, cwd, exe, root, mapped file, command-line argument, `TMPDIR`), read by `devbox/proc-holds.sh` |
-| `session-tmp-reap` | daily | costly TMPDIR census (409-828 s measured); still report only |
-| `gocache-cap` | caps | every Go build cache at most three directories below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache` (Go's default included), and any other a running `go` command names in its `GOCACHE`, capped as one: entries unused for 3 h deleted past 25 GB in all, unused for 2 h past 50 GB, and, past 50 GB in a cache on a filesystem more than 90% used, unused for as little as 70 min (see "`gocache-cap` on a nearly full disk" below); never one the oldest running `go` command of any user may hold |
-| `nvme-cache-cap` | caps | cheap usage checks; uv, cargo, Go module, Hugging Face, Playwright, mise, Puppeteer, pip and bun caches under their own caps; over a cap, a cache goes by a rename to a sibling, and only when no process holds it (`devbox/proc-holds.sh`) and none of its tool's reading commands runs |
-| `docker-cap` | caps, once per UTC hour until a run works, with what is left of the pass as its budget | cheap filesystem check; acts only above `DOCKER_CAP_HIGH_PCT` (default 80%), keeping its own caps, ages and pull-in-flight refusal; removes a tag only when its repository names a registry host, its image holds a digest from that repository (pulled from or pushed to it), no container uses the image and it is over 7 days old, never a local build. The one risk left: a registry may have deleted a pulled image since, and then it cannot be pulled again |
-| `session-scratch-reap` | caps, with what is left of the pass as its deadline | only scratch directories whose session is gone; never one a process of this user holds, nor one holding another user's entry. Every 15 minutes because daily it met a whole day of dead sessions at once and ran into the 30-minute limit (2026-11-18 to 11-20), where a run with little to remove takes 3-15 s |
-
-The commands and environments are unchanged. A pass runs its steps every time its timer fires,
-except that `docker-cap` runs only until a run of it works in that UTC hour and a budgeted step
-with under 2 minutes left waits for the next pass. Each step keeps the `ConditionPath*` its own
-unit had: a step whose target is not on this machine is recorded as `skipped`, with a reason and a
-null exit, and keeps its failure streak and last exit. A failure is counted and the rest run: a
-daily step killed at its 30 minutes, or a caps step killed at the end of the pass, counts as one.
-When a caps step fails, the others still run to their end, and the pass then exits non-zero.
-
-Each pass keeps its own state, so passes running at once never write over each other's:
-`~/.local/state/box-cleanup/state.json` for the daily pass and `caps-state.json` beside it for the
-caps pass. The state holds each step's failure streak, last exit and alert, the daily pass's
-freed-nothing count, and when a run of `docker-cap` last worked. The state of a step the pass no
-longer has is dropped at its next run, so its old failure streak holds back no alert.
-
-## What one run records
-
-A line per step and a summary line in the journal (`journalctl --user -t box-cleanup` for every
-pass, or `-u` with one pass's unit), and one JSON object per run, naming its `pass`, appended to
-`~/.local/state/box-cleanup/log.jsonl` with each step's `reclaimed` and `moved` bytes, seconds,
-exit and `phases` (where the cleaner reports them), or its skip reason, and every watched
-filesystem's free, total and floor. The caps pass's steps run at once, so what the filesystems did
-can only be said for the whole pass: there a step's `moved` and `gained` are null, and the run's
-`gained` is the pass's. Passes can end at once, so each appends its line under a lock on the log.
-
-**`reclaimed` is what the cleaner itself says it removed**, read from a `reclaimed-bytes: N`
-line in its own output. A cleaner that prints no such line is reported as not having said, and
-its step contributes nothing to the run's total: the total names the steps that did not report
-rather than filling them in.
-
-**`moved` is what that filesystem did while the step ran**, which is a different thing and is
-labelled as one. Eighty sessions write to these disks throughout, so it can read negative, and
-the log prints it as it is. **It is never attributed to the step.** On 2026-11-06 it was: the
-run credited `session-tmp-reap`, which is report-only and deletes nothing, with freeing 192.9
-GB, and charged `docker-cap`, which had just removed 28 images, with −40.5 GB. A df delta on a
-shared mount bills every lane's writes to whoever reads the clock twice.
-
-A cleaner that reports must report **zero when it did not delete**. In report-only mode its
-candidate total is what *would* go, and a caller counting that publishes a deletion that never
-happened.
-
-The filesystems are found from the cleaners' own paths and keyed by device — on sami-devbox
-`/home`, `/mnt/nvme` and `/var/lib/docker` are one disk, and 216 agentbox loop mounts are not
-the cleaners' business.
-
-## When it speaks, and when it does not
-
-Over Envoy, to `notifications.role.lead-box-health`, falling back to the SRE's session when
-nobody holds the role — the route `unit-health-watch`, `load-swap-watch` and `disk-fill-watch`
-use. Never to a person's email, never to Slack. Each rule is judged by one pass:
-
-1. **A filesystem is under its floor after the run**: the caps pass, which runs every 15 minutes,
-   once its steps have ended. The floors are `disk-fill-watch`'s own (`scripts/disk-fill-watch`,
-   `FLOORS`): 18 GiB on `/`, 84 GB on `/mnt/nvme`, 20 GiB elsewhere, each held to a tenth of its
-   own filesystem so a small partition is not floored at a size it never has. This check still
-   runs when the caps are skipped.
-2. **A cleaner has stopped working**: every pass, for its own steps. Per-step failure streaks
-   count attempted runs only, clear on success, and speak at three failures.
-3. **The cleaning freed nothing for three days**: the daily pass. It speaks at three eligible
-   daily observations with no positive per-step space gains. Only attempted work contributes: a
-   run with every selected step skipped does not increment the count or send that notice.
-   Observations count once per UTC calendar day (`zero_checked_at` in state), not 86400 s apart,
-   so the timer's up to ten minutes of jitter skips no day and a second run by hand the same day
-   does not count again. A positive gain clears the streak. The caps pass frees nothing for days
-   when that is right: caches under their caps, Docker under its mark, no session gone.
-
-Both streak notices repeat only when their count doubles. `unit-health-watch` still reports
-a unit whose runs fail or never end, using each timer's `max_run` in
-`devbox/expected-timers.txt`, which is its unit's `TimeoutStartSec`.
-
-## Running it by hand
+## How to run it
 
 ```bash
-box-cleanup --dry-run                         # the daily pass's steps, filesystems and floors; runs nothing
-box-cleanup                                   # the daily pass now
-box-cleanup --pass caps                       # the caps pass now
-box-cleanup --pass caps --only gocache-cap    # one cleaner of the pass, repeatable, still logged
-box-cleanup --no-alert                        # run and log, send nothing
-box-cleanup --report                          # the pass's state and the last five runs of any pass
+~/.dotfiles/devbox/agent-clean all                       # what each step would remove, and why it keeps the rest
+sudo ~/.dotfiles/devbox/agent-clean --apply go-caches    # remove, as root; one step or several, in the order given
 ```
 
-The seven scripts are untouched and still runnable on their own
-(`devbox/docker-cap`, `devbox/gocache-cap`, …), which is what to reach for when a disk needs
-clearing now rather than waiting for its next run.
+Without `--apply` it removes nothing, and anyone may run it. `--apply` needs root: only root reads
+every process whole, so as any other user it removes nothing and exits 2 with "run as root (sudo)".
+Run as root, it works on the folders of the user sudo ran it for (or `AGENT_CLEAN_USER`), and runs
+git and jj as each repository's owner, never as root. Each step prints the disks' free space (`df`) before and after
+it: a `du` of these trees does not finish in minutes, and `df` answers at once. It exits 0 when every
+check it ran had an answer and every removal worked, 1 otherwise, and 2 on a step it does not know.
 
-## Overrides, for a test against a scratch tree
+## What it keeps
 
-`BOX_CLEANUP_STATE` (the state file of the pass that runs), `BOX_CLEANUP_LOG`,
+Whatever its age, it keeps:
+
+- **anything a running process holds**: a path that is, or is under, the working directory or root
+  (of any of its threads), executable, an open file (in any thread's fd table) or a mapped file of a
+  process, or a path in its arguments or environment (a `TMPDIR`, an `AGENT_SESSION_SCRATCH`). An
+  argument or environment value is held whole, and in its pieces split at `=`, `:` and `,`, so a name
+  with a space or a comma counts. A process whose main thread has exited is read through its other
+  threads, and a live thread that cannot be read makes the scan incomplete;
+- **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
+  ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. The
+  table of every network namespace any thread is in is read through a live thread in it, the next
+  one if that one exits or is no longer in the namespace after the read;
+- **anything an agent box uses**: a path bound into a running container, or held by a process inside
+  one in the same ways, both as the box names it and as the host path its mount gives it (with the
+  host's root bound at `/workspace`, the box's `/workspace/used` is the host's `/used`). A box that has a parent of the path bound (every box has all of `~/src`)
+  does not hold the path by that alone;
+- **uncommitted or unpushed work**: a change or an untracked file `git status` shows, a commit on no
+  remote branch (on `HEAD` or on any local branch), a stash, and in a jj workspace a change no remote
+  bookmark has or a file jj has not recorded (one too large to snapshot, or untracked). A
+  submodule's repository, under the parent's `.git/modules` (even after `git submodule deinit`),
+  goes with the parent and is checked as a whole repository;
+- **anything with a filesystem mounted in it**;
+- **an entry of the tmp roots with an `OWNER` file**: `scripts/work-dir` writes one for a lane that
+  wants its directory kept, and nothing here removes it. An entry with no `OWNER` goes once the
+  rules below allow it;
+- **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
+  give back.
+
+**Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
+it was about, and the run exits 1. What processes hold is read for this user's processes from
+`/proc`, and for every process in each running container from inside that container, as root there.
+A process that exits while it is read is skipped. A live one whose read fails, a container whose
+scan fails or does not finish, or a tool the container lacks makes the scan incomplete, and an
+incomplete scan keeps everything its step would remove.
+
+Run as root, `agent-clean` reads every process whole, and any error on a live one, a permission error
+too, makes the scan incomplete. A dry run as another user cannot: the kernel shows it only the
+arguments of another user's process, or of one of its own that is not dumpable, and the dry run
+names those of its own. That is why `--apply` needs root.
+
+## What it removes, biggest first
+
+| step | what goes | and only when |
+| --- | --- | --- |
+| `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers the shared `GOCACHE`, Go's default `~/.cache/go-build`, each worktree's own and each agent box's | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache. It is renamed away first, so a build that starts meanwhile makes a new one |
+| `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
+| `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
+| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, through `git worktree remove`, then `git worktree prune` | nothing holds it and it holds no work: no uncommitted change or untracked file, no commit on HEAD that is on neither a remote branch nor a local one (a detached HEAD's own commits), no commit its HEAD reflog names that no branch, tag or remote branch has (removal deletes that reflog), no repository with work anywhere in it, ignored folders too, since `git worktree remove` takes those, and no ignored file outside the build outputs a tool makes again (`node_modules`, `target`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `dist`, `build`, `bazel-*`, `buck-out`, `.gradle`, `.next`, `.turbo`, `.cache`): an ignored `.env`, data file or note keeps it. A branch's commits stay in the repository when its worktree goes. A worktree git refuses to remove without `--force` (locked, changed since the checks, or holding a submodule) is kept, not a failure. The dry run counts the ignored entries in each, which go with it |
+| `temp` | each top-level entry of `/mnt/{scratch,nvme}/<user>/tmp` and `/mnt/{scratch,nvme}/<user>/session-tmp`, in batches of 200, with the processes read again before each batch, every check of an entry run just before its removal, and `df` after each batch | nothing in it changed (mtime or ctime) for 2 days, it has no `OWNER` file, every file in it is this user's, nothing holds it, and every git repository or jj workspace inside it holds no work. A bare git repository inside it keeps it, and so does a walk of it that does not finish in 120 s |
+| `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and the tags of each image no container uses that is over 7 days old and that a registry can give back: the tag's repository names a registry host (`gcr.io/...`, `localhost:5000/...`) and the image holds a digest from that repository | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A local build's tags stay. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
+
+Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
+`RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
+`docker builder prune` walks every build record and takes tens of seconds even when it frees nothing.
+
+For `session-tmp`, `devbox/session-scratch-reap` removes a session's directory sooner: by whether
+the session is still alive, not by age. Run it with `--dry-run` first.
+
+A `--disk_cache` directory a repository's `.bazelrc` names, or an output base it moves with
+`--output_user_root` or `--output_base`, is outside the roots above: point `AGENT_CLEAN_BAZEL_ROOTS`
+at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header names the settings).
+
+## The daily sweeps (`box-cleanup.timer`)
+
+`devbox/box-cleanup` runs three cleaners once a day, at midnight in the box's time zone plus up
+to 10 minutes, one after another. The timer catches up a run missed while the box was down.
+
+| step | what it removes |
+| --- | --- |
+| `tmp-empty-prune` | empty `tmp*` entries at the top of the big disk's `TMPDIR`, unchanged for two days |
+| `tmp-stale-reap` | stale top-level entries of the root-resident `/tmp`, within its own `TMP_REAP_RUN_SECONDS=1680` budget; never an entry a process holds (open file, cwd, exe, root, mapped file, command-line argument, `TMPDIR`), read by `devbox/proc-holds.sh` (`devbox/tmp-stale-reap.md`) |
+| `session-tmp-reap` | nothing: `devbox/session-scratch-reap --tmp` reports what it would remove from the hand-made working directories (`devbox/session-scratch-reap.md`) |
+
+Each step is killed at 30 minutes. A step whose paths are not on this machine is recorded as
+`skipped`. A step that fails is counted and the rest run; the run then exits non-zero.
+
+### What one run records
+
+A line per step and a summary line in the journal (`journalctl --user -t box-cleanup`), and one
+JSON object per run appended to `~/.local/state/box-cleanup/log.jsonl`, with each step's
+`reclaimed` and `moved` bytes, seconds and exit, or its skip reason, and each watched
+filesystem's free and total bytes.
+
+**`reclaimed` is what the cleaner itself says it removed**, read from a `reclaimed-bytes: N` line
+in its output. A cleaner that prints no such line is reported as not having said, and its step adds
+nothing to the run's total. **`moved` is what that filesystem did while the step ran**: every
+session writes to these disks, so it can read negative, and it is never attributed to the step.
+
+The state, `~/.local/state/box-cleanup/state.json`, holds each step's failure streak, last exit and
+alert, and the freed-nothing count. The state of a step the script no longer has is dropped at the
+next run.
+
+### When it speaks
+
+Over Envoy, to `notifications.role.lead-box-health`, falling back to the SRE's session when nobody
+holds the role:
+
+1. **A cleaner has stopped working**: a step has failed three attempted runs in a row.
+2. **The cleaning freed nothing for three days**: three daily observations in a row in which the
+   cleaners reported removing nothing. A run whose steps were all skipped, or none of which
+   reported, does not count. Observations count once per UTC day, so the timer's jitter skips no
+   day and a second run by hand the same day does not count again.
+
+Both notices repeat only when their count doubles. `unit-health-watch` reports a run that fails or
+never ends, using the timer's `max_run` in `devbox/expected-timers.txt`, which is the unit's
+`TimeoutStartSec` (2 h).
+
+### Running it by hand
+
+```bash
+box-cleanup --dry-run                      # the steps and the filesystems; runs nothing
+box-cleanup                                # the sweeps now
+box-cleanup --only tmp-stale-reap          # one cleaner, repeatable, still logged
+box-cleanup --no-alert                     # run and log, send nothing
+box-cleanup --report                       # the state and the last five runs
+```
+
+For a test against a scratch tree: `BOX_CLEANUP_STATE` (the state file), `BOX_CLEANUP_LOG`,
 `BOX_CLEANUP_ENVOY_URL`, `BOX_CLEANUP_STEP_TIMEOUT`, `BOX_CLEANUP_STEPS` (stand-in step lines,
-`<name>|<pass>|<paths>|<command>`), `BOX_CLEANUP_NOW` (the run's clock, in epoch seconds),
-`BOX_CLEANUP_PASS_SECONDS` (`PASS_SECONDS`), and `BOX_CLEANUP_DF`, a command printing
-`<mount> <avail> <total>` lines, so a test can hand it filesystems that are not this machine's.
+`<name>|<paths>|<command>`), `BOX_CLEANUP_NOW` (the run's clock, in epoch seconds) and
+`BOX_CLEANUP_DF`, a command printing `<mount> <avail> <total>` lines.
 
-## Why two timers
-
-A disk that fills by hundreds of GB per hour cannot wait for midnight: the observed image growth
-left only 1 h 37 min before its floor. Fifteen-minute cap checks fit several runs inside that
-window. They do not override a cleaner's decision to do nothing. The temporary-file walks still run
-once a day; in particular, the 409-828-second TMPDIR census is not repeated every quarter hour.
-
-systemd starts no run of a unit while one is active, so with every cleaner in one unit a long one
-holds back the rest. The daily walks take up to 28 minutes each, so they have a unit of their own,
-and the caps pass kills each of its steps at the end of its own 14 minutes. Its timer, not a
-minimum interval checked against each step's last success, says when a step runs; the one gate
-left is `docker-cap`'s calendar hour. That makes two timers for the cleaners where INFRA-993 had
-one, and four on the box, within the "about 4" Sami chose.
-
-Each unit's `TimeoutStartSec` is the bound if every step ran to its own kill: 2 hours for the daily
-pass (three steps, one after another, each killed at 30 minutes), and 20 minutes for the caps pass
-(its steps at once, each killed at the end of its 14 minutes, KILL 10 s later, and what it left
-running 10 s after that).
-
-A cap running beside another step or the daily pass is safe. Each cap deletes only inside its own
-caches, behind its own guards: no Go build cache entry a running `go` command may hold, and no
-cache a process holds or one of its readers uses. Builds write those caches and lanes remove them
-all the time, and `gocache-cap` and `nvme-cache-cap` take an entry gone under them as gone, not as
-an error. The reaper removes a dead session's whole directory, a Go build cache inside it
-included, while `gocache-cap` may be walking it; `gocache-cap` takes that cache as gone.
-
-## Updating a dev box
+### Updating a dev box
 
 `scripts/dotfiles-sync`, which moves a dev box's `~/.dotfiles` onto main, and
-`scripts/dotfiles-publish`, which runs its tools step, run `installers/expected-timers.sh` on a dev
-box after every update: it reloads the user manager and arms every timer
-`devbox/expected-timers.txt` names. An update that adds a pass or changes a timer therefore takes
-effect without running `devbox/install.sh` again.
-
-## `gocache-cap` on a nearly full disk
-
-Past its 50 GB cap, `gocache-cap` deletes entries unused for 2 h. If the caches are still over
-the cap after that, it asks `df` how full each cache's filesystem is. In each cache on a
-filesystem more than 90% used (`GOCACHE_LOW_USED_PCT`; Datadog's disk alert fires at 90% used),
-it then deletes every entry that no running `go` command may hold, whatever its age. With no
-`go` command running, that is every entry unused for 70 minutes. A running `go` command moves
-that line back by as long as it has run. The line is never closer than 70 minutes: Go refreshes
-an entry's mtime only when it is over an hour old, so a build can be using an entry whose mtime
-is up to an hour old. The run logs each filesystem's use and which floor applied: 2 h, or the
-line in minutes. A cache whose filesystem `df` does not report keeps the 2 h floor. When the
-caches stay over the cap and the oldest running `go` command's line kept entries the floors would
-otherwise have deleted, the run names that command (pid, user, start time, working directory) and
-the bytes it holds. Stopping that workload frees them; `gocache-cap` never deletes what a running
-build may still open. On 2026-12-16 at 05:28Z, with `/mnt/scratch` 99% used, one
-`go test -timeout 0` started at 02:42Z held every trim back, and the log gave only its pid and age.
-
-Why: on 2026-12-16, `/mnt/scratch` on sami-devbox, a disk of about 20 TB, fell from 990 to
-416 GiB free overnight, about 98% used. The shared Go build cache `/mnt/scratch/sami/gocache`
-held 392 GiB at 04:14Z, and every entry in it had been used within 6 hours: 180 GiB 1-6 h
-earlier and 149 GiB within the hour. `gocache-cap` deleted 25.5 GB at 03:23Z and 17.7 GB at
-03:37Z and still could not reach its cap, because that night's builds kept about 330 GiB used
-within 2 hours. At 03:18:54Z that day Sami wrote in #fleet-alerts: "Can we please stop deferring
-cleanup on the devbox? It’s kind of a joke. We are obviously not actively using all of that disk
-space, but nobody is willing to cleanup files that nobody else is claiming". Go rebuilds any
-entry it cannot find in its cache, so a deleted entry costs only the time to rebuild it. The
-line the running builds draw still keeps a build from losing an entry it has already looked up,
-which is how `go clean -cache` broke builds on 2026-11-15 and 11-16 (dispatch://INFRA-3905).
+`scripts/dotfiles-publish`, which runs its tools step, run `installers/expected-timers.sh` after
+every update. It arms every timer `devbox/expected-timers.txt` names, and disarms every timer still
+linked, however the link is written, to a unit file the repository no longer has, so an update that
+adds or deletes a timer takes effect without running `devbox/install.sh` again.

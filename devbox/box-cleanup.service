@@ -1,22 +1,20 @@
 [Unit]
-Description=box-cleanup's daily pass: the temporary-file sweeps, with one log and its alerts
+Description=box-cleanup's daily temporary-file sweeps, with one log and its alerts
 Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
-# tmp-empty-prune, tmp-stale-reap and session-tmp-reap, once a day (box-cleanup.timer). The caps
-# pass has a unit and timer of its own, box-cleanup-caps, so neither pass holds the other back. No
-# ConditionPath* here: each cleaner carries its own, which devbox/box-cleanup checks per step and
-# records as "skipped".
+# tmp-empty-prune, tmp-stale-reap and session-tmp-reap, once a day (box-cleanup.timer). No
+# ConditionPath* here: each cleaner carries its own paths, which devbox/box-cleanup checks per step
+# and records as "skipped".
 
 [Service]
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-# The PATH both passes' units give their cleaners; nvme-cache-cap needs mise's shims for `uv`.
 Environment=PATH=%h/.dotfiles/shims:%h/.dotfiles/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
 Environment=MISE_DATA_DIR=%h/.mise
-# Both passes write the journal as box-cleanup, so `journalctl --user -t box-cleanup` shows them
-# both; they also share one log, ~/.local/state/box-cleanup/log.jsonl.
+# The journal names every line box-cleanup, so `journalctl --user -t box-cleanup` shows the runs; the
+# log is ~/.local/state/box-cleanup/log.jsonl.
 SyslogIdentifier=box-cleanup
 # Three steps, each killed at 30 minutes by the script (BOX_CLEANUP_STEP_TIMEOUT); 2 hours leaves it
 # room to write its log and alert after the last one.
 TimeoutStartSec=2h
-ExecStart=%h/.dotfiles/devbox/box-cleanup --pass daily
+ExecStart=%h/.dotfiles/devbox/box-cleanup

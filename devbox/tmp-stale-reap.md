@@ -89,12 +89,12 @@ when **all** of these hold, and survives whenever any one of them is merely unsu
 4. **No process holds it** — not as `cwd`, `exe` or `root`, not an open fd, not a mapped file,
    not a command-line argument, and not named in `TMPDIR` or `AGENT_SESSION_SCRATCH`. One pass over
    `/proc` answers this for every candidate at once; never an `lsof` per candidate, which walks the
-   whole tree. The pass is `devbox/proc-holds.sh`, which `devbox/nvme-cache-cap` uses too. It gives
-   find and grep the `/proc` entries on stdin: until 2026-11-16 they went on one command line, and at
-   22,765 processes on sami-devbox that command line was over the 2 MB limit, so the fd, cwd, exe and
-   root read failed with "Argument list too long" (exit 126), which this script took as a finished
-   scan that found no holder. A scan that does not list this script's own process now counts as
-   unfinished, and the pass removes nothing.
+   whole tree. The pass is `devbox/proc-holds.sh`. It gives find and grep the `/proc` entries on
+   stdin: until 2026-11-16 they went on one command line, and at 22,765 processes on sami-devbox
+   that command line was over the 2 MB limit, so the fd, cwd, exe and root read failed with
+   "Argument list too long" (exit 126), which this script took as a finished scan that found no
+   holder. A scan that does not list this script's own process now counts as unfinished, and the
+   pass removes nothing.
 5. **Nothing in it, at any depth, is a unix socket.** A daemon may still be serving it.
 6. **Nothing in it, at any depth, belongs to another user.** A container that runs as root
    writes root-owned files into a directory this user made: `/tmp/r22651/.coq-native` on

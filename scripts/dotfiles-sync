@@ -18,13 +18,13 @@
 # script skips it. The render too runs only for ~/.dotfiles, since the copy is what every knives
 # on the machine reads: for another checkout the step says it wrote no copy, and goes
 # on. Then, on a dev box (one where a systemd user unit links into ~/.dotfiles/devbox, as
-# devbox/install.sh links them), `installers/expected-timers.sh`, which reloads the user manager
-# and arms every timer devbox/expected-timers.txt names, so an update that adds or changes a timer
-# takes effect without devbox/install.sh: the devbox runs no dotfiles-follow, and dropping a
-# cleaner from a pass while its new timer was never armed would stop it outright (2026-12-16, the
-# cache caps). Only for ~/.dotfiles, whose list it reads; elsewhere the step says it armed
-# nothing, and a failure stops nothing below. Then `mise install` in the checkout, then
-# `bun install --frozen-lockfile` in omp/plugins when its package.json is there, with the mise
+# devbox/install.sh links them), `installers/expected-timers.sh`, which reloads the user manager,
+# arms every timer devbox/expected-timers.txt names and disarms every timer whose unit file this
+# repository removed, so an update that adds, changes or deletes a timer takes effect without
+# devbox/install.sh: the devbox runs no dotfiles-follow. Only for ~/.dotfiles, whose list it
+# reads; elsewhere the step says it armed nothing, and a failure stops nothing below. Then
+# `mise install` in the checkout, then `bun install --frozen-lockfile` in omp/plugins when its
+# package.json is there, with the mise
 # binary and MISE_DATA_DIR (and MISE_CACHE_DIR where it sets one) that the checkout's .bashrc gives
 # a shell. Last, the team catalog step, `scripts/dotfiles-follow --team-catalog --repo <checkout>`,
 # only for ~/.dotfiles (for another checkout the step says it fetched nothing, and goes on); a

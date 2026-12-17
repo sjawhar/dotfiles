@@ -1,0 +1,1169 @@
+#!/usr/bin/env python3
+"""agent-clean: the disk cleanup an agent runs by hand on a dev box (devbox/box-cleanup.md).
+
+    agent-clean [--apply] STEP...     STEP: go-caches bazel buck2 worktrees temp docker, or all
+
+Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
+the rest. Each step prints the disks' free space before and after it. --apply needs root (sudo):
+only root reads every process whole, so as any other user it exits 2; a dry run works as anyone.
+
+Every check fails closed. A check that fails, or an answer that cannot be read whole, keeps the
+thing it was about; a scan of the processes that is not complete keeps everything its step would
+remove. What a process holds is read from /proc for this user's processes (working directory,
+executable, root, open files, mapped files, paths in its arguments and environment, every live
+thread's working directory and root and every fd table a thread has of its own, a live thread that
+cannot be read making the scan incomplete; a process whose main thread has exited is read through a
+live thread; an argument or environment value is held whole, and in its
+pieces split at `=`, `:` and `,`),
+the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
+table of every network namespace any thread is in is read through a live thread in it, one that is
+still in it after the read) and,
+inside each running container (every agent box is one), the same for every process there, as root
+in that container, each path held both as the container names it and as the host path the mount
+with the longest destination above it gives. Of a process the kernel does not let this user inspect (another user's outside a
+container, or one of this user's that holds capabilities or is not dumpable) only the paths in its
+arguments are read, and the run names this user's such processes. Run as root, it reads every
+process whole, and any error on a live one makes the scan incomplete. A path is in use when a held
+path is that path or under it.
+
+The steps, biggest first:
+  go-caches  each Go build cache (a directory holding trim.txt and Go's README) goes whole, renamed
+             away first, but only while no go, compile or link process runs on the box for any user
+  bazel      each Bazel output base whose server is not running; the repository cache and the
+             unpacked releases only while no Bazel server runs at all
+  buck2      each buck-out directory
+  worktrees  each linked git worktree with no uncommitted change, no untracked file, no commit on
+             HEAD that is on neither a remote branch nor a local one, no commit its HEAD reflog names
+             that no branch, tag or remote branch has, no repository with work anywhere in it (ignored folders
+             too), no ignored file outside the build outputs REGENERABLE names (node_modules,
+             target, .venv, dist, build, bazel-*, ...), and, in a jj workspace, no unpushed change,
+             through `git worktree remove`; one
+             git refuses to remove (locked, changed since, holding a submodule) is kept
+  temp       each top-level entry of the temporary and session roots in which nothing changed for
+             AGENT_CLEAN_TEMP_AGE seconds (2 days), with no OWNER file (one keeps the entry: a lane
+             asked to keep it), owned by this user throughout, and holding no git or jj repository
+             with work in it (a submodule's repository under .git/modules is checked whole); the
+             processes are read again before each batch, and every check of an entry runs just
+             before its removal
+  docker     build records unused for 7 days, untagged images over 7 days old, and the tags of images
+             no container uses that are over 7 days old, tagged neither :pin nor :keep, and that a
+             registry can give back (the repository names a registry host and the image holds a
+             digest from it); a local build's tags stay
+
+Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
+whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
+AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_TEMP_ROOTS; AGENT_CLEAN_TEMP_AGE
+(seconds), AGENT_CLEAN_WALK_SECONDS (how long the walk of one entry or worktree may take, 120; one
+that does not finish keeps it), AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_BATCH (entries per temp batch).
+"""
+
+from __future__ import annotations
+
+import bisect
+import datetime
+import glob
+import ctypes
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+
+ROOT = os.geteuid() == 0
+# The box user, whose folders these are: AGENT_CLEAN_USER, else the user sudo ran this for, else USER.
+USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
+        or pwd.getpwuid(os.getuid()).pw_name)
+PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
+REAL_PROC = os.path.realpath(PROC) == "/proc"
+GIT_SECONDS = int(os.environ.get("AGENT_CLEAN_GIT_SECONDS", "60"))
+# kcmp(2), to tell whether a thread shares its process's fd table, by machine.
+KCMP = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
+KCMP_FILES = 2
+PF_KTHREAD = 0x00200000
+GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
+BAZEL_SERVER = b"A-server.jar"
+GO_README = "This directory holds cached build artifacts from the Go build system"
+MARK = "AGENT-CLEAN"
+
+# Run as root inside a container: what every process there holds, one tagged line each, then
+# MARK-DONE. C is a working directory or root, X an executable, F an open or mapped file (every
+# live thread's working directory, root and fd table are read), U the path a live unix socket is
+# bound to; each is a whole path, as the container sees it. T is one argument and E one environment
+# entry. A process whose main thread has exited is read through one of its live threads. A process
+# whose state cannot be read, one it cannot read whole while it is still alive (a live thread of it
+# too), or a tool it lacks, gives a MARK-ERR line; a process or thread that exits while it is read is
+# skipped.
+BOX_SCRIPT = r"""
+for t in cat ls readlink tr; do
+    command -v "$t" >/dev/null 2>&1 || { echo "AGENT-CLEAN-ERR the container has no $t"; exit 0; }
+done
+state() {
+    if stat=$(cat "$1/stat" 2>/dev/null); then
+        s=${stat##*) }
+        printf '%s' "${s%% *}"
+    elif [ -e "$1/stat" ]; then
+        printf '?'
+    fi
+}
+gone() { case $(state "$1") in "" | Z | X) return 0 ;; esac; return 1; }
+live() {
+    case $2 in
+        "" | X) return 1 ;;
+        Z) for t in "$1"/task/*; do
+               case $(state "$t") in "" | Z | X) ;; "?") return 2 ;; *) printf '%s' "$t"; return 0 ;; esac
+           done
+           return 1 ;;
+    esac
+    printf '%s' "$1"
+}
+tag() { while IFS= read -r line; do printf '%s %s\n' "$1" "$line"; done; }
+links() {
+    out=$(ls -l "$1/fd" 2>/dev/null) || { [ -d "$1" ] && return 1; return 0; }
+    printf '%s\n' "$out" | while IFS= read -r line; do
+        case $line in *" -> "*) printf 'F %s\n' "${line#* -> }";; esac
+    done
+}
+dump() {
+    t=$(readlink "$2/cwd") || return 1; printf 'C %s\n' "$t"
+    t=$(readlink "$2/root") || return 1; printf 'C %s\n' "$t"
+    t=$(readlink "$2/exe") || return 1; printf 'X %s\n' "$t"
+    for task in "$1"/task/*; do
+        [ -d "$task" ] || continue
+        case $(state "$task") in "" | Z | X) continue ;; "?") return 1 ;; esac
+        for n in cwd root; do
+            t=$(readlink "$task/$n") || { gone "$task" && continue 2; return 1; }
+            printf 'C %s\n' "$t"
+        done
+        links "$task" || { gone "$task" && continue; return 1; }
+    done
+    while read -r _a _b _c _d _e path; do
+        case $path in /*) printf 'F %s\n' "$path";; esac
+    done <"$2/maps" || return 1
+    c=$(tr '\0' '\n' <"$2/cmdline") || return 1
+    printf '%s\n' "$c" | tag T
+    e=$(tr '\0' '\n' <"$2/environ") || return 1
+    printf '%s\n' "$e" | tag E
+}
+for d in /proc/[0-9]*; do
+    st=$(state "$d")
+    case $st in
+        "" | X) continue ;;
+        "?") echo "AGENT-CLEAN-ERR the state of process ${d#/proc/} could not be read"; continue ;;
+    esac
+    src=$(live "$d" "$st"); rc=$?
+    [ "$rc" = 1 ] && continue
+    if [ "$rc" = 2 ]; then
+        echo "AGENT-CLEAN-ERR the state of a thread of process ${d#/proc/} could not be read"
+        continue
+    fi
+    if out=$(dump "$d" "$src" 2>/dev/null); then
+        printf '%s\n' "$out"
+    else
+        live "$d" "$(state "$d")" >/dev/null
+        [ $? = 1 ] || echo "AGENT-CLEAN-ERR process ${d#/proc/} could not be read"
+    fi
+done
+if sockets=$(cat /proc/net/unix); then
+    printf '%s\n' "$sockets" | while read -r _1 _2 _3 _4 _5 _6 _7 path; do
+        case $path in /*) printf 'U %s\n' "$path";; esac
+    done
+else
+    echo "AGENT-CLEAN-ERR /proc/net/unix could not be read"
+fi
+echo AGENT-CLEAN-DONE
+"""
+
+def say(message: str) -> None:
+    print(f"agent-clean: {message}", flush=True)
+
+
+def roots(name: str, default: str) -> list[str]:
+    """The directories setting NAME names, globs expanded, that exist."""
+    found: list[str] = []
+    for word in os.environ.get(name, default).split():
+        if word == "~" or word.startswith("~/"):
+            word = box_home() + word[1:]
+        for path in sorted(glob.glob(word)):
+            if os.path.isdir(path) and not os.path.islink(path):
+                found.append(path)
+    return found
+
+
+def box_home() -> str:
+    """The box user's home: where a root run finds the user's caches and checkouts."""
+    try:
+        return pwd.getpwnam(USER).pw_dir
+    except KeyError:
+        return os.path.expanduser("~")
+
+
+def box_uid() -> int | None:
+    try:
+        return pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        return None
+
+
+def run(args: list[str], cwd: str | None = None, timeout: int = 600,
+        stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
+    """ARGS' result, with STDIN as its input, or None when it could not be run or ran past TIMEOUT."""
+    try:
+        return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
+                              check=False, stdin=None if stdin is not None else subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def disks() -> None:
+    paths = [p for p in ("/", "/mnt/scratch", "/mnt/nvme") if os.path.isdir(p)]
+    r = run(["df", "-h", "--output=target,avail,pcent", *paths], timeout=60)
+    print(r.stdout.rstrip() if r is not None and r.returncode == 0 else "agent-clean: df failed", flush=True)
+
+
+# --- what the processes hold --------------------------------------------------------------------
+
+PATH_IN_TEXT = re.compile(r"/[^\s:;'\"=,|&<>()]+")
+
+
+def paths_in(text: str) -> list[str]:
+    """Every absolute path TEXT holds, cut at spaces and punctuation."""
+    return PATH_IN_TEXT.findall(text)
+
+
+def text_paths(text: str, env: bool = False) -> list[str]:
+    """The paths one argument, or (ENV) one environment entry's value, may name: the value whole, each
+    piece of it split at `=`, at `:` and at `,` (each on its own, so `/a:/b,c` gives `/b,c`), and each
+    path inside it. A name may hold a space or a comma,
+    so the whole value and its pieces are held as they are."""
+    value = text.split("=", 1)[1] if env and "=" in text else text
+    found = {value, *value.split("="), *value.split(":"), *value.split(","), *paths_in(value)}
+    return [p for p in found if p.startswith("/")]
+
+
+def stat_fields(pid_dir: str) -> list[str] | None:
+    """The fields of the process's stat after its name, state first, or None when it is gone
+    (ENOENT, or ESRCH while it is reaped). OSError when it is there and cannot be read."""
+    try:
+        with open(os.path.join(pid_dir, "stat"), "rb") as f:
+            raw = f.read().decode(errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return raw.rsplit(")", 1)[-1].split()
+
+
+def state_of(pid_dir: str) -> str | None:
+    """The process's one-letter state, or None when it is gone. OSError when it cannot be read."""
+    fields = stat_fields(pid_dir)
+    return fields[0] if fields else None
+
+
+def live_dir(pid_dir: str) -> str | None:
+    """Where to read a live process: PID_DIR itself; when only its main thread has exited (a zombie
+    leader whose other threads still run, and hold their working directory and files), the
+    directory of one of those threads; None when it is gone. OSError when its state cannot be read."""
+    state = state_of(pid_dir)
+    if state in (None, "X"):
+        return None
+    if state != "Z":
+        return pid_dir
+    try:
+        tasks = os.listdir(os.path.join(pid_dir, "task"))
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    for tid in tasks:
+        task = os.path.join(pid_dir, "task", tid)
+        if state_of(task) not in (None, "Z", "X"):
+            return task
+    return None
+
+
+def exited(pid_dir: str) -> bool:
+    """True when the process is gone. One whose state cannot be read counts as alive."""
+    try:
+        return live_dir(pid_dir) is None
+    except OSError:
+        return False
+
+
+def kernel_thread(pid_dir: str) -> bool:
+    """True for a kernel thread (PF_KTHREAD in its stat flags). It holds no path: it has no
+    executable (readlink gives ENOENT), and no memory, so its environment cannot be read (ESRCH)."""
+    try:
+        fields = stat_fields(pid_dir)
+        return fields is not None and int(fields[6]) & PF_KTHREAD != 0
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+class Scan:
+    """What every process this script can read holds, and why the scan is not complete, if it is not."""
+
+    def __init__(self) -> None:
+        self.held: set[str] = set()
+        self.problems: list[str] = []
+        self.unread: list[str] = []
+        self.ordered: list[str] = []
+
+    def add(self, path: str) -> None:
+        if path.startswith("/"):
+            self.held.add(os.path.normpath(path))
+            self.held.add(os.path.realpath(path))
+
+    def finish(self) -> None:
+        self.ordered = sorted(self.held)
+
+    def user_of(self, path: str) -> str | None:
+        """A held path at or under PATH, or None."""
+        p = os.path.realpath(path)
+        for q in (p, os.path.normpath(path)):
+            if q in self.held:
+                return q
+            i = bisect.bisect_left(self.ordered, q + "/")
+            if i < len(self.ordered) and self.ordered[i].startswith(q + "/"):
+                return self.ordered[i]
+        return None
+
+
+def add_cmdline(scan: Scan, pid_dir: str) -> None:
+    """The paths in a process's arguments, which every user may read. OSError when they cannot be."""
+    with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
+        for word in f.read().split(b"\0"):
+            for path in text_paths(word.decode(errors="replace")):
+                scan.add(path)
+
+
+def shares_files(pid: str, tid: str) -> bool:
+    """True when thread TID uses the same fd table as thread PID (kcmp KCMP_FILES); False when it has
+    its own (a thread that unshared CLONE_FILES), or when that cannot be told."""
+    if KCMP is None or not REAL_PROC:
+        return False
+    return int(ctypes.CDLL(None, use_errno=True).syscall(KCMP, int(pid), int(tid), KCMP_FILES, 0, 0)) == 0
+
+
+def add_unix_sockets(scan: Scan, table: str) -> None:
+    """The path each live unix socket in TABLE (a /proc/<pid>/net/unix) is bound to. A socket shows in
+    a process's fds only as socket:[inode], so this is what keeps a listener's directory (an
+    ssh-agent's ssh-XXXX/agent.N). OSError when TABLE cannot be read."""
+    with open(table, "rb") as f:
+        for line in f.read().decode(errors="replace").splitlines()[1:]:
+            parts = line.split(None, 7)
+            if len(parts) == 8:
+                scan.add(parts[7])
+
+
+def net_namespace(src: str) -> str:
+    """The network namespace the process or thread at SRC is in."""
+    return os.readlink(os.path.join(src, "ns", "net"))
+
+
+def scan_host(scan: Scan) -> None:
+    """This user's processes, read whole; of the rest, only their arguments; and every bound unix
+    socket of the network namespaces its threads are in: each namespace's table is read through one
+    of the threads read in it, the next one when that one has exited or left the namespace, and a
+    table that cannot be read while its thread lives makes the scan incomplete.
+
+    The kernel shows this user nothing else of a process it may not inspect: another user's, or one
+    of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
+    its /proc entries). Such a process is named, and the paths in its arguments are held; any other
+    error on a live process makes the scan incomplete. As root, every process is read whole, and any
+    error on a live one, a permission error too, makes the scan incomplete. A process that exits
+    while it is read is skipped, and so is a kernel thread, which holds no path. A process whose main
+    thread has exited is read through a live thread, and every live thread's working directory and
+    root are read (a thread may have unshared them), and its fd table when it has one of its own."""
+    me = os.getuid()
+    whose = "" if ROOT else ", this user's"
+    seen_self = False
+    # Each network namespace other than this process's, and the processes read in it, in order.
+    namespaces: dict[str, list[str]] = {}
+    own = ""
+    if REAL_PROC:
+        try:
+            own = net_namespace(os.path.join(PROC, "self"))
+        except OSError as e:
+            scan.problems.append(f"cannot read this process's network namespace: {e}")
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError as e:
+        scan.problems.append(f"cannot list {PROC}: {e}")
+        return
+    for pid in pids:
+        d = os.path.join(PROC, pid)
+        try:
+            mine = ROOT or os.stat(d).st_uid == me
+            src = live_dir(d)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            scan.problems.append(f"cannot read the state of process {pid}: {e}")
+            continue
+        if src is None or kernel_thread(d):
+            continue
+        if not mine:
+            try:
+                add_cmdline(scan, src)
+            except OSError:
+                pass  # under hidepid another user's arguments are hidden too
+            continue
+        try:
+            for name in ("cwd", "exe", "root"):
+                scan.add(os.readlink(os.path.join(src, name)))
+            src_tid = os.path.basename(src) if src != d else pid
+            for tid in os.listdir(os.path.join(d, "task")):
+                task = os.path.join(d, "task", tid)
+                # The state is read keeping its error: a live thread whose state cannot be read is a
+                # process not read whole.
+                if state_of(task) in (None, "Z", "X"):
+                    continue
+                try:
+                    for name in ("cwd", "root"):
+                        scan.add(os.readlink(os.path.join(task, name)))
+                    if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
+                        namespace = net_namespace(task)
+                        if namespace != own:
+                            namespaces.setdefault(namespace, []).append(task)
+                    # A thread with an fd table of its own holds files its process's table does not show.
+                    if tid == src_tid or shares_files(src_tid, tid):
+                        continue
+                    for fd in os.listdir(os.path.join(task, "fd")):
+                        try:
+                            scan.add(os.readlink(os.path.join(task, "fd", fd)))
+                        except FileNotFoundError:
+                            continue
+                except FileNotFoundError:
+                    if not exited(task):
+                        raise  # a live thread that cannot be read: the process is not read whole
+            fd_dir = os.path.join(src, "fd")
+            for fd in os.listdir(fd_dir):
+                try:
+                    scan.add(os.readlink(os.path.join(fd_dir, fd)))
+                except FileNotFoundError:
+                    continue  # closed while the directory was read
+            with open(os.path.join(src, "maps"), "rb") as f:
+                for line in f.read().decode(errors="replace").splitlines():
+                    parts = line.split(None, 5)
+                    if len(parts) == 6:
+                        scan.add(parts[5])
+            add_cmdline(scan, src)
+            with open(os.path.join(src, "environ"), "rb") as f:
+                for word in f.read().split(b"\0"):
+                    for path in text_paths(word.decode(errors="replace"), env=True):
+                        scan.add(path)
+        except PermissionError as e:
+            if exited(d):
+                continue
+            if ROOT:
+                scan.problems.append(f"process {pid} could not be read whole: {e}")
+                continue
+            try:
+                add_cmdline(scan, src)
+                with open(os.path.join(d, "comm"), "rb") as f:
+                    comm = f.read().decode(errors="replace").strip()
+            except OSError as e:
+                if not exited(d):
+                    scan.problems.append(f"process {pid}, this user's, could not be read: {e}")
+                continue
+            scan.unread.append(f"{pid} ({comm})")
+            continue
+        except OSError as e:
+            if not exited(d):
+                scan.problems.append(f"process {pid}{whose}, could not be read whole: {e}")
+            continue
+        if int(pid) == os.getpid():
+            seen_self = True
+    try:
+        add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
+    except OSError as e:
+        scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
+    for namespace, members in namespaces.items():
+        # A thread's table is its namespace's only while it stays in it, so its namespace is read
+        # before and after; one that left gives way to the next thread. When every thread read in it
+        # has exited, nobody is left to hold a socket there.
+        done, why = False, ""
+        for src in members:
+            table = os.path.join(src, "net", "unix")
+            try:
+                if net_namespace(src) == namespace:
+                    add_unix_sockets(scan, table)
+                    if net_namespace(src) == namespace:
+                        done = True
+                        break
+                why = f"{src} left it"
+            except OSError as e:
+                if not exited(src):
+                    why = f"{table}: {e}"
+                    break
+        if not done and why:
+            scan.problems.append(f"cannot read the unix sockets of {namespace}: {why}")
+    if REAL_PROC and not seen_self:
+        scan.problems.append("the scan of /proc did not list this process")
+
+
+def host_paths(path: str, mounts: list[tuple[str, str]]) -> list[str]:
+    """PATH as a container sees it, and the host path the mount with the longest destination at or
+    above it (MOUNTS: destination, source) gives it: with the host's root bound at /workspace, the
+    box's /workspace/used is the host's /used."""
+    for dest, source in mounts:
+        if dest == "/" or path == dest or path.startswith(dest + "/"):
+            return [path, source.rstrip("/") + path[len(dest.rstrip("/")):] or "/"]
+    return [path]
+
+
+def scan_boxes(scan: Scan) -> None:
+    """Every process inside each running container, and the paths bound into it. A path a process
+    there holds is held both as the container names it and as the host path its mount gives it."""
+    r = run(["docker", "ps", "-q", "--no-trunc"], timeout=120)
+    if r is None or r.returncode != 0:
+        scan.problems.append(f"docker ps failed: {r.stderr.strip() if r else 'could not run it'}")
+        return
+    for cid in r.stdout.split():
+        m = run(["docker", "inspect", "--format", "{{json .Mounts}}", cid], timeout=120)
+        mounts: list[tuple[str, str]] = []
+        try:
+            if m is None or m.returncode != 0:
+                raise ValueError(m.stderr.strip() if m else "could not run it")
+            for mount in json.loads(m.stdout) or []:
+                source = str(mount.get("Source", ""))
+                scan.add(source)
+                if source.startswith("/") and str(mount.get("Destination", "")).startswith("/"):
+                    mounts.append((str(mount["Destination"]), source))
+        except (ValueError, AttributeError, TypeError) as e:
+            scan.problems.append(f"docker inspect {cid[:12]} failed: {e}")
+            continue
+        mounts.sort(key=lambda mount: len(mount[0]), reverse=True)
+        x = run(["docker", "exec", "-u", "0", cid, "sh", "-c", BOX_SCRIPT], timeout=300)
+        if x is None or x.returncode != 0:
+            scan.problems.append(f"the scan inside {cid[:12]} failed: {x.stderr.strip() if x else 'could not run it'}")
+            continue
+        lines = x.stdout.splitlines()
+        errors = [line for line in lines if line.startswith(f"{MARK}-ERR")]
+        unknown = [line for line in lines[:-1] if line[:2] not in ("C ", "X ", "F ", "U ", "T ", "E ")]
+        if errors or unknown or not lines or lines[-1] != f"{MARK}-DONE":
+            why = errors[0] if errors else f"a line it cannot read: {unknown[0]!r}" if unknown else "it did not finish"
+            scan.problems.append(f"the scan inside {cid[:12]} is not complete: {why}")
+            continue
+        for line in lines[:-1]:
+            # A path line is held whole: a name may hold a space, a comma, a colon or `=`.
+            found = text_paths(line[2:], env=line[0] == "E") if line[0] in "TE" else [line[2:]]
+            for path in found:
+                for held in host_paths(path, mounts):
+                    scan.add(held)
+
+
+def scan_processes() -> Scan:
+    scan = Scan()
+    scan_host(scan)
+    scan_boxes(scan)
+    scan.finish()
+    if scan.unread:
+        say(f"the kernel does not let this user read what these processes of its own hold, beyond their arguments: {', '.join(scan.unread)}")
+    for problem in scan.problems:
+        say(f"cannot tell what holds what: {problem}")
+    return scan
+
+
+def running(predicate: str) -> tuple[list[str], list[str]]:
+    """The processes of any user that PREDICATE ("go" or "bazel") matches, as "pid name", and why the
+    answer is not complete."""
+    found: list[str] = []
+    problems: list[str] = []
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError as e:
+        return found, [f"cannot list {PROC}: {e}"]
+    for pid in pids:
+        d = os.path.join(PROC, pid)
+        try:
+            with open(os.path.join(d, "comm"), "rb") as f:
+                comm = f.read().decode(errors="replace").strip()
+            if predicate == "go":
+                hit = GO_PROCESS.fullmatch(comm) is not None
+            else:
+                with open(os.path.join(d, "cmdline"), "rb") as f:
+                    hit = BAZEL_SERVER in f.read()
+        except OSError as e:
+            if not exited(d):
+                problems.append(f"process {pid} could not be read: {e}")
+            continue
+        if hit and not exited(d):
+            found.append(f"{pid} {comm}")
+    return found, problems
+
+
+def mounts_inside(path: str) -> str | None:
+    """A mount point at or under PATH, from this process's mount table, or None (or the reason the
+    table cannot be read, which keeps PATH too)."""
+    p = os.path.realpath(path)
+    try:
+        with open("/proc/self/mountinfo", "rb") as f:
+            table = f.read().decode(errors="replace")
+    except OSError as e:
+        return f"the mount table cannot be read: {e}"
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+        if point == p or point.startswith(p + "/"):
+            return f"a filesystem is mounted at {point}"
+    return None
+
+
+# --- repositories ------------------------------------------------------------------------------
+
+
+def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
+    """How to run a git or jj command on REPO. As root: as the user who owns REPO, through runuser,
+    under `timeout`, never as root, since git refuses another user's repository as root and would leave
+    root-owned files in it; a string says why it cannot run. Otherwise as this user."""
+    if not ROOT:
+        return []
+    try:
+        uid = os.lstat(repo).st_uid
+        owner = pwd.getpwuid(uid)
+    except (OSError, KeyError) as e:
+        return f"cannot tell who owns {repo}: {e}"
+    if uid == 0:
+        return f"root owns {repo}, and git and jj never run as root"
+    home = owner.pw_dir
+    return ["runuser", "-u", owner.pw_name, "--", "timeout", str(seconds), "env",
+            f"PATH={home}/.dotfiles/bin:{home}/.local/bin:{home}/.mise/shims:/usr/local/bin:/usr/bin:/bin",
+            "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
+
+
+def as_owner(repo: str, args: list[str], timeout: int = 300, stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
+    """ARGS run on REPO's behalf (owner_prefix), or None when it could not run."""
+    prefix = owner_prefix(repo, timeout)
+    if isinstance(prefix, str):
+        say(f"cannot run `{args[0]}` in {repo}: {prefix}")
+        return None
+    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout, stdin=stdin)
+
+
+def git_work(repo: str, whole: bool, gitdir: bool = False) -> str | None:
+    """Why the git repository or worktree at REPO holds work, or None when it holds none: a change or
+    an untracked file, or a HEAD commit no remote branch has. WHOLE, for a repository whose own .git
+    directory goes with it, also counts its other local branches and its stashes. A linked worktree's
+    removal leaves those in the repository it belongs to, so there only a HEAD commit on no local
+    branch either counts, and every commit this worktree's HEAD reflog names that no branch, tag or
+    remote branch has: removal deletes that reflog, its only reference. GITDIR: REPO is a repository
+    directory with no worktree (a submodule's, under .git/modules), so there is no status to read."""
+    git = ["git", "--no-optional-locks", f"--git-dir={repo}"] if gitdir else ["git", "--no-optional-locks", "-C", repo]
+    head = ["log", "--oneline", "-1", "HEAD", "--not", "--remotes"]
+    checks = [] if gitdir else [(["status", "--porcelain=v1", "--untracked-files=all"], "it has uncommitted changes or untracked files")]
+    if whole:
+        checks += [(head, "HEAD has commits no remote branch has"),
+                   (["log", "--oneline", "-1", "--branches", "--not", "--remotes"], "a local branch has commits no remote branch has"),
+                   (["stash", "list"], "it has a stash")]
+    else:
+        checks += [([*head, "--branches"], "HEAD has commits on no branch and no remote branch")]
+    for args, reason in checks:
+        r = as_owner(repo, git + args, timeout=GIT_SECONDS)
+        if r is None or r.returncode != 0:
+            return f"`git {' '.join(args)}` failed in {repo}"
+        if r.stdout.strip():
+            return f"{repo}: {reason}"
+    if not whole:
+        r = as_owner(repo, git + ["reflog", "show", "--format=%H", "HEAD"], timeout=GIT_SECONDS)
+        if r is None or r.returncode != 0:
+            return f"`git reflog show HEAD` failed in {repo}"
+        named = sorted(set(r.stdout.split()))
+        if named:
+            r = as_owner(repo, git + ["rev-list", "-1", "--stdin", "--not", "--branches", "--remotes", "--tags"],
+                         timeout=GIT_SECONDS, stdin="\n".join(named) + "\n")
+            if r is None or r.returncode != 0:
+                return f"`git rev-list` of the commits its HEAD reflog names failed in {repo}"
+            if r.stdout.strip():
+                return f"{repo}: its HEAD reflog names a commit that no branch, tag or remote branch has"
+    return None
+
+
+def jj_work(repo: str) -> str | None:
+    """Why the jj workspace at REPO holds work: a non-empty change no remote bookmark has, or a file jj
+    did not record: one it refused to snapshot (a new file over its size limit) or lists as untracked."""
+    jj = ["jj", "-R", repo, "--color=never"]
+    r = as_owner(repo, [*jj, "log", "--no-graph", "-r", "(::visible_heads() ~ ::remote_bookmarks()) ~ empty()",
+                        "-T", 'commit_id ++ "\\n"'], timeout=GIT_SECONDS)
+    if r is None or r.returncode != 0:
+        return f"`jj log` failed in {repo}"
+    if r.stdout.strip():
+        return f"{repo}: a jj change no remote bookmark has"
+    s = as_owner(repo, [*jj, "status"], timeout=GIT_SECONDS)
+    if s is None or s.returncode != 0:
+        return f"`jj status` failed in {repo}"
+    if "Refused to snapshot" in r.stderr + s.stderr or "Untracked paths" in s.stdout:
+        return f"{repo}: jj has not recorded a file in it (too large to snapshot, or untracked)"
+    return None
+
+
+def walk_folder(entry: str, cutoff: float | None, owners: set[int] | None,
+                seconds: int) -> tuple[str | None, list[tuple[str, str]], int]:
+    """What a walk of ENTRY finds: why it stays (a change after CUTOFF, a file of a user not in
+    OWNERS, a mount, a bare repository, a path it cannot read, or a walk past SECONDS), the
+    repositories in it, and the bytes it holds. Each repository is ("git", a directory whose .git
+    directory goes with it), ("worktree", a directory with a .git file), ("jj", a directory with a
+    .jj) or ("gitdir", a repository directory inside a .git: a submodule's, even one deinitialized)."""
+    deadline = time.monotonic() + seconds
+    repos: list[tuple[str, str]] = []
+    size = 0
+    try:
+        top = os.lstat(entry)
+    except OSError as e:
+        return f"cannot read it: {e}", repos, size
+    # Each path, and the .git or .jj directory it is inside, if any: their own files are not read as
+    # repositories of their own, except a repository directory inside a .git.
+    stack = [(entry, "")]
+    late = f"the walk of it did not finish in {seconds} s"
+    while stack:
+        path, inside = stack.pop()
+        try:
+            st = os.lstat(path)
+        except OSError as e:
+            return f"cannot read {path}: {e}", repos, size
+        # After each call that may block: anything finished past the limit keeps the entry.
+        if time.monotonic() > deadline:
+            return late, repos, size
+        if owners is not None and st.st_uid not in owners:
+            return f"{path} is another user's (uid {st.st_uid})", repos, size
+        if cutoff is not None and (st.st_mtime > cutoff or st.st_ctime > cutoff):
+            return f"{path} changed in the last {int((time.time() - cutoff) // 3600)} h", repos, size
+        size += st.st_blocks * 512
+        name = os.path.basename(path)
+        if not stat.S_ISDIR(st.st_mode):
+            if name == ".git" and not inside:
+                repos.append(("worktree", os.path.dirname(path)))  # a linked worktree's or a submodule's .git file
+            continue
+        if st.st_dev != top.st_dev:
+            return f"a filesystem is mounted at {path}", repos, size
+        is_repo = all(os.path.exists(os.path.join(path, x)) for x in ("HEAD", "objects", "refs"))
+        if not inside:
+            if name == ".git":
+                repos.append(("git", os.path.dirname(path)))
+            elif name == ".jj":
+                repos.append(("jj", os.path.dirname(path)))
+            elif is_repo:
+                return f"{path} is a bare git repository", repos, size
+        elif inside == ".git" and is_repo:
+            repos.append(("gitdir", path))
+        try:
+            stack.extend((e.path, inside or (name if name in (".git", ".jj") else "")) for e in os.scandir(path))
+        except OSError as e:
+            return f"cannot read {path}: {e}", repos, size
+        if time.monotonic() > deadline:
+            return late, repos, size
+    return None, repos, size
+
+
+def repos_work(entry: str, repos: list[tuple[str, str]]) -> str | None:
+    """Why one of REPOS, which walk_folder found in ENTRY, holds work. A .git file's repository whose
+    common directory is inside ENTRY (a submodule's, under .git/modules) goes with ENTRY and is checked
+    whole; one whose common directory is outside (a linked worktree's) is checked as a worktree."""
+    inside = os.path.realpath(entry)
+    checked: set[str] = set()
+    for kind, repo in sorted(repos, key=lambda r: r[0] == "gitdir"):
+        if kind == "jj":
+            why = jj_work(repo)
+        elif kind == "gitdir":
+            if os.path.realpath(repo) in checked:
+                continue
+            why = git_work(repo, whole=True, gitdir=True)
+        elif kind == "worktree":
+            r = as_owner(repo, ["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=GIT_SECONDS)
+            if r is None or r.returncode != 0:
+                return f"`git rev-parse --git-common-dir` failed in {repo}"
+            common = os.path.realpath(r.stdout.strip())
+            checked.add(common)
+            why = git_work(repo, whole=common == inside or common.startswith(inside + "/"))
+        else:
+            why = git_work(repo, whole=True)
+        if why:
+            return why
+    return None
+
+
+# --- removal -----------------------------------------------------------------------------------
+
+
+def remove(path: str, apply: bool, writable: bool = False) -> bool:
+    """Remove PATH: renamed to a sibling first, so a reader sees all of it or none, then rm -rf on
+    its own filesystem only. WRITABLE gives write access back first (Bazel makes parts read-only)."""
+    if not apply:
+        say(f"would remove {path}")
+        return True
+    sibling = f"{path}.agent-clean-removing.{os.getpid()}"
+    try:
+        os.rename(path, sibling)
+    except OSError as e:
+        say(f"FAILED to remove {path}: {e}")
+        return False
+    if writable:
+        _ = run(["chmod", "-R", "u+w", "--", sibling], timeout=3600)
+    _ = run(["rm", "-rf", "--one-file-system", "--", sibling], timeout=36000)
+    if os.path.lexists(sibling):
+        say(f"FAILED to remove all of {path}; what is left is {sibling}")
+        return False
+    say(f"removed {path}")
+    return True
+
+
+class Step:
+    def __init__(self, apply: bool) -> None:
+        self.apply = apply
+        self.ok = True
+
+    def keep(self, path: str, why: str) -> None:
+        say(f"keep {path}: {why}")
+
+    def guarded(self, path: str, scan: Scan) -> str | None:
+        """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
+        complete keeps PATH and fails the step."""
+        if scan.problems:
+            self.ok = False
+            return "the scan of what processes hold is not complete"
+        user = scan.user_of(path)
+        if user is not None:
+            return f"a process holds {user}"
+        return mounts_inside(path)
+
+
+def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = ()) -> list[str]:
+    """The directories under TOP, at most DEPTH below it, that MATCH, not descending into a match or
+    into a name in PRUNE; symlinks are not followed."""
+    found: list[str] = []
+    stack = [(top, 0)]
+    while stack:
+        here, level = stack.pop()
+        try:
+            entries = list(os.scandir(here))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if match(e.path):
+                found.append(e.path)
+            elif level + 1 < depth and e.name not in prune:
+                stack.append((e.path, level + 1))
+    return sorted(found)
+
+
+def is_go_cache(path: str) -> bool:
+    try:
+        with open(os.path.join(path, "README"), encoding="utf-8", errors="replace") as f:
+            first = f.readline()
+    except OSError:
+        return False
+    return os.path.isfile(os.path.join(path, "trim.txt")) and first.startswith(GO_README)
+
+
+def step_go_caches(step: Step) -> None:
+    caches = [c for root in roots("AGENT_CLEAN_GO_ROOTS", f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/.cache")
+              for c in find_dirs(root, 4, is_go_cache, (".git", "node_modules"))]
+    if not caches:
+        say("go-caches: no Go build cache found")
+        return
+    scan = scan_processes()
+    checked = 0.0
+    builds: list[str] = []
+    problems: list[str] = []
+    for cache in caches:
+        # Read again before each cache, at most every 5 s: a walk of /proc is not free.
+        if time.monotonic() - checked > 5:
+            builds, problems = running("go")
+            checked = time.monotonic()
+        if problems:
+            step.keep(cache, f"cannot tell whether a Go build runs ({problems[0]})")
+            step.ok = False
+            continue
+        if builds:
+            step.keep(cache, f"a Go build runs ({', '.join(builds)})")
+            continue
+        why = step.guarded(cache, scan)
+        if why:
+            step.keep(cache, why)
+            continue
+        step.ok = remove(cache, step.apply) and step.ok
+        checked = 0.0
+
+
+def step_bazel(step: Step) -> None:
+    scan = scan_processes()
+    for root in roots("AGENT_CLEAN_BAZEL_ROOTS", f"~/.cache/bazel/_bazel_{USER}"):
+        try:
+            entries = sorted(e.path for e in os.scandir(root) if e.is_dir(follow_symlinks=False))
+        except OSError as e:
+            say(f"bazel: cannot read {root}: {e}")
+            step.ok = False
+            continue
+        for base in entries:
+            name = os.path.basename(base)
+            if name in ("cache", "install"):
+                servers, problems = running("bazel")
+                if problems or servers:
+                    step.keep(base, f"a Bazel server runs ({', '.join(servers)})" if servers
+                              else f"cannot tell whether a Bazel server runs ({problems[0]})")
+                    step.ok = step.ok and not problems
+                    continue
+            elif not (os.path.isdir(os.path.join(base, "server")) or os.path.isdir(os.path.join(base, "execroot"))):
+                continue
+            else:
+                pid_file = os.path.join(base, "server", "server.pid.txt")
+                if os.path.lexists(pid_file):
+                    try:
+                        with open(pid_file, encoding="utf-8") as f:
+                            pid = f.read().strip()
+                    except OSError as e:
+                        step.keep(base, f"its server's pid cannot be read: {e}")
+                        continue
+                    if not pid.isdigit():
+                        step.keep(base, f"its server.pid.txt holds no pid ({pid!r})")
+                        continue
+                    if not exited(os.path.join(PROC, pid)):
+                        step.keep(base, f"its server, pid {pid}, runs")
+                        continue
+            why = step.guarded(base, scan)
+            if why:
+                step.keep(base, why)
+                continue
+            step.ok = remove(base, step.apply, writable=True) and step.ok
+
+
+def step_buck2(step: Step) -> None:
+    outs = [b for root in roots("AGENT_CLEAN_BUCK_ROOTS", f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt")
+            for b in find_dirs(root, 4, lambda p: os.path.basename(p) == "buck-out", (".git", ".jj", "node_modules"))]
+    if not outs:
+        say("buck2: no buck-out found")
+        return
+    scan = scan_processes()
+    for out in outs:
+        why = step.guarded(out, scan)
+        if why:
+            step.keep(out, why)
+            continue
+        step.ok = remove(out, step.apply) and step.ok
+
+
+# What an ignored entry of a worktree may be and still go with it: outputs a build or tool makes
+# again. Any other ignored entry (an .env, data, notes under an ignored folder) keeps the worktree.
+REGENERABLE = {"node_modules", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "dist",
+               "build", "buck-out", ".gradle", ".next", ".turbo", ".cache"}
+
+
+def ignored_keep(tree: str) -> str | None:
+    """Why the worktree at TREE stays for its ignored files, which `git status` does not show and
+    `git worktree remove` deletes: one that lies in none of the REGENERABLE outputs (nor a bazel-*)."""
+    args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]
+    r = as_owner(tree, ["git", "--no-optional-locks", "-C", tree, *args], timeout=GIT_SECONDS)
+    if r is None or r.returncode != 0:
+        return f"`git {' '.join(args)}` failed in {tree}"
+    others = [e.rstrip("/") for e in r.stdout.splitlines()
+              if e and not any(part in REGENERABLE or part.startswith("bazel-") for part in e.rstrip("/").split("/"))]
+    if others:
+        return f"ignored files that are not build outputs: {', '.join(others[:5])}{' ...' if len(others) > 5 else ''}"
+    return None
+
+
+def step_worktrees(step: Step) -> None:
+    trees: list[str] = []
+    for root in roots("AGENT_CLEAN_WORKTREE_ROOTS", f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt"):
+        try:
+            trees += sorted(e.path for e in os.scandir(root)
+                            if e.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(e.path, ".git")))
+        except OSError as e:
+            say(f"worktrees: cannot read {root}: {e}")
+            step.ok = False
+    if not trees:
+        say("worktrees: no linked worktree found")
+        return
+    scan = scan_processes()
+    walk_seconds = int(os.environ.get("AGENT_CLEAN_WALK_SECONDS", "120"))
+    for tree in trees:
+        why = step.guarded(tree, scan) or git_work(tree, whole=False)
+        if not why and os.path.isdir(os.path.join(tree, ".jj")):
+            why = jj_work(tree)
+        if not why:
+            # `git worktree remove` takes ignored files too, and a repository may sit in one.
+            found, nested, _ = walk_folder(tree, None, None, walk_seconds)
+            why = found or repos_work(tree, [(kind, repo) for kind, repo in nested if repo != tree])
+        why = why or ignored_keep(tree)
+        if why:
+            step.keep(tree, why)
+            continue
+        if not step.apply:
+            say(f"would remove {tree}")
+            continue
+        common = as_owner(tree, ["git", "-C", tree, "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=60)
+        r = as_owner(tree, ["git", "-C", tree, "worktree", "remove", tree], timeout=36000)
+        if r is None or r.returncode != 0:
+            said = r.stderr.strip() if r else "git did not run"
+            # Without --force git refuses a worktree that changed since the checks, or holds a submodule.
+            if r is not None and any(s in said for s in ("contains modified or untracked files", "locked working tree", "submodules")):
+                step.keep(tree, f"git worktree remove refused it: {said}")
+                continue
+            say(f"FAILED to remove {tree}: {said}")
+            step.ok = False
+            continue
+        say(f"removed {tree}")
+        if common is not None and common.returncode == 0:
+            _ = as_owner(common.stdout.strip(), ["git", "--git-dir", common.stdout.strip(), "worktree", "prune"], timeout=600)
+
+
+def temp_reason(entry: str, cutoff: float) -> str | None:
+    """Why ENTRY stays, from what is in it: an OWNER file (owned entries are
+    devbox/session-scratch-reap's), a change after CUTOFF, a file of a user other than the box user
+    and root, a mount, a file that cannot be read, a walk that does not finish in
+    AGENT_CLEAN_WALK_SECONDS, or a repository with work in it."""
+    if os.path.lexists(os.path.join(entry, "OWNER")):
+        return "it has an OWNER file"
+    uid = box_uid()
+    if uid is None:
+        return f"the box user {USER} has no account"
+    why, repos, _ = walk_folder(entry, cutoff, {uid, 0}, int(os.environ.get("AGENT_CLEAN_WALK_SECONDS", "120")))
+    return why or repos_work(entry, repos)
+
+
+def step_temp(step: Step) -> None:
+    age = int(os.environ.get("AGENT_CLEAN_TEMP_AGE", "172800"))
+    batch = int(os.environ.get("AGENT_CLEAN_BATCH", "200"))
+    for root in roots("AGENT_CLEAN_TEMP_ROOTS", f"/mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp "
+                                                f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp"):
+        root = os.path.realpath(root)
+        try:
+            entries = sorted(e.path for e in os.scandir(root))
+        except OSError as e:
+            say(f"temp: cannot read {root}: {e}")
+            step.ok = False
+            continue
+        say(f"temp: {len(entries)} entries in {root}")
+        going = 0
+        for i in range(0, len(entries), batch):
+            # The processes again before each batch, and every check of an entry just before its
+            # removal: something may have taken it up, or written work into it, since.
+            scan = scan_processes()
+            for entry in entries[i:i + batch]:
+                why = step.guarded(entry, scan) or temp_reason(entry, datetime.datetime.now().timestamp() - age)
+                if why:
+                    step.keep(entry, why)
+                    continue
+                going += 1
+                step.ok = remove(entry, step.apply) and step.ok
+            if step.apply:
+                say(f"temp: {min(i + batch, len(entries))} of {len(entries)} looked at, {going} removed")
+                disks()
+        say(f"temp: {going} of {len(entries)} entries of {root} {'removed' if step.apply else 'to remove'}")
+
+
+def docker_json(args: list[str]) -> list[dict[str, object]]:
+    r = run(["docker", *args], timeout=600)
+    if r is None or r.returncode != 0:
+        raise RuntimeError(f"docker {' '.join(args[:2])} failed: {r.stderr.strip() if r else 'could not run it'}")
+    data = json.loads(r.stdout)
+    if not isinstance(data, list):
+        raise RuntimeError(f"docker {' '.join(args[:2])} did not answer a list")
+    return data
+
+
+def registry_tag(tag: str, digests: list[str]) -> bool:
+    """True when TAG's repository names a registry host (its first path part holds a `.` or a `:`, as
+    Docker reads a reference: gcr.io/..., localhost:5000/...) and the image holds a digest from that
+    repository, so it came from there and can be pulled again. A local build has neither."""
+    repo = tag.rsplit(":", 1)[0]
+    first = repo.split("/", 1)[0]
+    return "/" in repo and ("." in first or ":" in first) and any(d.startswith(repo + "@") for d in digests)
+
+
+def old_images(days: int) -> list[str]:
+    """The references to remove: of each image no container, running or stopped, uses, built over
+    DAYS days ago, with no :pin or :keep tag, its tags that a registry can give back (registry_tag),
+    or its id when it has no tag. RuntimeError when a Docker query fails."""
+    r = run(["docker", "ps", "-aq", "--no-trunc"], timeout=600)
+    if r is None or r.returncode != 0:
+        raise RuntimeError(f"docker ps -a failed: {r.stderr.strip() if r else 'could not run it'}")
+    containers = r.stdout.split()
+    used = {str(c.get("Image")) for c in docker_json(["inspect", *containers])} if containers else set()
+    r = run(["docker", "image", "ls", "-q", "--no-trunc"], timeout=600)
+    if r is None or r.returncode != 0:
+        raise RuntimeError(f"docker image ls failed: {r.stderr.strip() if r else 'could not run it'}")
+    ids = sorted(set(r.stdout.split()))
+    if not ids:
+        return []
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    refs: list[str] = []
+    for image in docker_json(["image", "inspect", *ids]):
+        image_id = str(image.get("Id"))
+        raw_tags, raw_digests = image.get("RepoTags"), image.get("RepoDigests")
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        digests = [str(d) for d in raw_digests] if isinstance(raw_digests, list) else []
+        created = str(image.get("Created", ""))
+        match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)", created)
+        if image_id in used or not match or any(t.endswith((":pin", ":keep")) for t in tags):
+            continue
+        when = datetime.datetime.fromisoformat(match.group(1) + (match.group(3).replace("Z", "+00:00")))
+        if when < cutoff:
+            refs += [t for t in tags if registry_tag(t, digests)] if tags else [image_id]
+    return refs
+
+
+def step_docker(step: Step) -> None:
+    days = int(os.environ.get("AGENT_CLEAN_IMAGE_DAYS", "7"))
+    for args in (["builder", "prune", "--force", "--filter", f"until={days * 24}h"],
+                 ["image", "prune", "--force", "--filter", f"until={days * 24}h"]):
+        if not step.apply:
+            say(f"would run docker {' '.join(args)}")
+            continue
+        r = run(["docker", *args], timeout=7200)
+        say(f"docker {' '.join(args)}: {r.stdout.strip().splitlines()[-1] if r and r.stdout.strip() else ''}")
+        step.ok = step.ok and r is not None and r.returncode == 0
+    try:
+        refs = old_images(days)
+    except (RuntimeError, ValueError) as e:
+        say(f"docker: remove no image: {e}")
+        step.ok = False
+        return
+    for i in range(0, len(refs), 20):
+        group = refs[i:i + 20]
+        if not step.apply:
+            say(f"would remove image {' '.join(group)}")
+            continue
+        # Without --force Docker refuses an image a container started since the list was made uses.
+        r = run(["docker", "image", "rm", *group], timeout=3600)
+        say(f"docker image rm {' '.join(group)}: {'done' if r and r.returncode == 0 else 'FAILED'}")
+        step.ok = step.ok and r is not None and r.returncode == 0
+
+
+STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2,
+         "worktrees": step_worktrees, "temp": step_temp, "docker": step_docker}
+
+
+def main(argv: list[str]) -> int:
+    apply = "--apply" in argv
+    names = [a for a in argv if a != "--apply"]
+    if names == ["all"]:
+        names = list(STEPS)
+    if not names or any(n not in STEPS for n in names):
+        print(f"usage: agent-clean [--apply] STEP...   (STEP: {' '.join(STEPS)}, or all)", file=sys.stderr)
+        return 2
+    if apply and not ROOT:
+        # Only root reads every process whole: as this user a process the kernel keeps from it (one
+        # that is not dumpable, say) could hold a folder unseen.
+        print("agent-clean: --apply removes, and needs every process read whole: run as root (sudo)", file=sys.stderr)
+        return 2
+    ok = True
+    for name in names:
+        say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
+        disks()
+        step = Step(apply)
+        STEPS[name](step)
+        disks()
+        ok = ok and step.ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

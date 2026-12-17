@@ -3,7 +3,7 @@
 #
 # Two roots, two rules, one script:
 #
-#   session-tmp/   the default run, every 15 minutes, in devbox/box-cleanup's caps pass. A
+#   session-tmp/   the default run, by hand: devbox/box-cleanup.md's cleanup playbook runs it. A
 #                  directory there is one agent session's TMPDIR, made and named by
 #                  scripts/agent-session.
 #   tmp/           --tmp, daily (box-cleanup's session-tmp-reap step). The working directories
@@ -19,7 +19,7 @@
 # scope, which is what shims/omp starts a capped session in, cannot carry an ExecStopPost
 # ("Unknown assignment: ExecStopPost="), and the agentbox exit path removes only a box's own
 # directory, inside a box that mounts no /mnt/nvme at all. So this reaper is the second half of
-# that lifecycle, and devbox/session-scratch-reap.md says how to turn it off.
+# that lifecycle; devbox/session-scratch-reap.md says how it decides.
 #
 # Liveness, never age (skill://disk-hygiene). A directory is live while:
 #   - the process it is named for still names it in AGENT_SESSION_SCRATCH or TMPDIR (the cheap
@@ -35,24 +35,22 @@
 #
 # Another user's entry anywhere in a directory keeps the whole directory, and the run names it. A
 # container that ran as root writes root-owned files into the TMPDIR it was given: this user can
-# neither read that user's /proc, to see whether it still uses them, nor unlink them, and rm -rf
-# took the user's own files and then failed on root's, on every box-cleanup pass from
-# 2026-11-21T02:00Z (943835-wuvEGAU1/tmp.X7DxElRLHB on sami-devbox). One walk of each directory
-# about to go answers that, before anything in it is removed, and gives the bytes its removal
-# reclaims. Kept is not failed; the summary counts it.
+# neither read that user's /proc, to see whether it still uses them, nor unlink them, so rm -rf
+# would take the user's own files and then fail on root's. One walk of each directory about to go
+# answers that, before anything in it is removed, and gives the bytes its removal reclaims. Kept
+# is not failed; the summary counts it.
 #
 # A filesystem mounted at or below a directory keeps it too, in both roots: rm -rf would delete
 # that filesystem's files, or through a bind mount another directory's (devbox/mounts-below.sh).
 # The removal itself is rm -rf --one-file-system, so even a mount the check misses is skipped,
 # and that removal fails and is said.
 #
-# SESSION_SCRATCH_RUN_SECONDS gives a run a deadline, counted from its start, which box-cleanup
-# sets inside its 30-minute step limit. At the deadline the run stops before the next directory,
-# or ends the walk or the rm -rf in progress, says where, and exits 0 unless a removal failed: the
-# next run judges a half-removed directory again and carries on. A walk the deadline ends before
-# this run removed anything is a failure, since the next run would get no further. A hand run
-# has no deadline. Each run ends with `reclaimed-bytes: N`, the bytes of the directories it
-# removed, which box-cleanup reads; --dry-run removes nothing and says 0.
+# SESSION_SCRATCH_RUN_SECONDS gives a run a deadline, counted from its start. At the deadline the
+# run stops before the next directory, or ends the walk or the rm -rf in progress, says where, and
+# exits 0 unless a removal failed: the next run judges a half-removed directory again and carries
+# on. A walk the deadline ends before this run removed anything is a failure, since the next run
+# would get no further. Without it a run has no deadline. Each run ends with `reclaimed-bytes: N`,
+# the bytes of the directories it removed; --dry-run removes nothing and says 0.
 #
 # SESSION_SCRATCH_ROOT (default /mnt/nvme/<user>/session-tmp, or /mnt/scratch/<user>/session-tmp
 # where that exists), SESSION_SCRATCH_GRACE_SECONDS (default 600) and
@@ -64,8 +62,13 @@
 #
 # /mnt/nvme/<user>/tmp held 1,095 GB in 13,657 entries on 2026-10-31 and nothing reaped it. Its
 # entries are working directories agents make by hand, so nothing allocates them and there is no
-# pid in the name to read. The rule the SRE decided (dispatch://INFRA-675, "Decision,
-# 2026-10-31"):
+# pid in the name to read.
+#
+# Removal from this root is devbox/agent-clean's now, by another rule (devbox/box-cleanup.md): it
+# never removes an entry with an OWNER file, and removes one without once nothing in it changed for
+# 2 days, nothing holds it and no repository in it holds work. "UNOWNED: never removed" below is no
+# longer true of the box. What follows is the rule this report decides by, report-only, as the SRE
+# decided it (dispatch://INFRA-675, "Decision, 2026-10-31"):
 #
 #   - An entry may hold a file OWNER at its top with ONE full 36-character session id. Nothing
 #     requires it; a lane that wants its data kept writes it.
