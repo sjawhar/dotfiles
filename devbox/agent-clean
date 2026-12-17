@@ -899,6 +899,16 @@ def mount_id(link: str, info: str | None = None) -> str | None:
             os.close(fd)
 
 
+class Changed(Exception):
+    """A process changed while it was read (a map it had is no longer mapped, its executable is
+    another file): its read is to be done again, whole."""
+
+
+# How many times a process that keeps changing while it is read is read before the read is
+# incomplete.
+READS = 3
+
+
 class UnreadThread(Exception):
     """A live thread of a process that could not be read: TASK, its directory, and ERROR, why."""
 
@@ -1014,7 +1024,8 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append(f"cannot read this process's mounts: {e}")
         return
 
-    def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str) -> None:
+    def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str,
+              kind: str = "file") -> None:
         """What the process at THROUGH holds at LINK (named PATH), when it is on a filesystem a step
         cleans: on a mount its view's mountinfo shows (IDS), and the very file or directory (device and
         inode) at one of HOSTS, the host paths PATH was taken to. A mount the view does not show (a
@@ -1047,7 +1058,8 @@ def scan_host(scan: Scan) -> None:
                         return  # every thread of it is leaving
                     with open(os.path.join(reader, "maps"), "rb") as f:
                         if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
-                            return
+                            # What replaced it (a remap, an exec) was never read: read it all again.
+                            raise Changed(f"{link} ({path}) is no longer mapped")
                 except (FileNotFoundError, ProcessLookupError):
                     pass  # gone or going: asked below
                 except OSError as err:
@@ -1093,6 +1105,8 @@ def scan_host(scan: Scan) -> None:
                 continue
             if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
                 return
+        if kind == "exe" and os.path.basename(link) == "exe":
+            raise Changed(f"{link} ({path}) is another file now")  # an exec since its name was read
         problem = (f"the process at {through} holds {path}, which on the host is not "
                    f"{', '.join(hosts) or 'at any path this can name'} (another file, or none)")
         reach = sorted({point for _, point in spaces.host.get(dev, [])})
@@ -1109,7 +1123,7 @@ def scan_host(scan: Scan) -> None:
             def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
                 scan.add(path, kind)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
-                    check(path, [path], link, info, spaces.host_ids, through)
+                    check(path, [path], link, info, spaces.host_ids, through, kind)
             return held
         fresh = view not in spaces.tables
         table = spaces.table(view, through)
@@ -1148,7 +1162,7 @@ def scan_host(scan: Scan) -> None:
             for host in hosts:
                 scan.add(host, kind)
             if link is not None and not path.endswith(" (deleted)"):
-                check(path, hosts, link, info, ids, through)
+                check(path, hosts, link, info, ids, through, kind)
         return translated
 
     def thread_namespace(task: str) -> None:
@@ -1205,7 +1219,10 @@ def scan_host(scan: Scan) -> None:
         try:
             # The thread read through may exit, or begin to (`leaving`), while it is read: the
             # process lives on in its other threads, so it is read again through the next live one,
-            # and only when every thread is leaving is it gone.
+            # and only when every thread is leaving is it gone. A process that changes while it is
+            # read (Changed) is read again whole, up to READS times; what an earlier read held stays
+            # held.
+            reads = 0
             while True:
                 try:
                     if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
@@ -1218,8 +1235,13 @@ def scan_host(scan: Scan) -> None:
                             return add
                         own_view = spaces.key(task)
                         return add if own_view == view else adder(own_view, task)
+                    reads += 1
                     read_whole(scan, d, src, pid, add, thread_namespace, view_of)
                     break
+                except Changed as e:
+                    if reads >= READS:
+                        scan.problems.append(f"process {pid} kept changing while it was read ({reads} times; {e})")
+                        break
                 except OSError:
                     if not leaving(src):
                         raise  # a live process or thread that cannot be read: not read whole

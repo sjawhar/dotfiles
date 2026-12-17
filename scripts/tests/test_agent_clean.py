@@ -1942,6 +1942,71 @@ class HostScan(unittest.TestCase):
                 self.assertTrue(any(f"{target} ({live})" in p and "vanished while its thread lives" in p for p in scan.problems),
                                 scan.problems)
 
+    def test_a_process_that_changes_while_it_is_read_is_read_again_whole(self) -> None:
+        # Sol's check of ca9067a1: when a map's range was gone on its check, the read only asked whether
+        # it was unmapped, and never read what replaced it: the same file mapped again at another
+        # range under a name that is not its own, or a new image after an exec. Now such a process is
+        # read again whole (executable, every thread's working directory and root, fds, maps, each
+        # checked afresh), and one that keeps changing past the third read stops the read.
+        for case in ("remapped", "exec", "keeps changing"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                dead = Path(tmp) / "dead"
+                dead.mkdir()
+                live, new_image, old_image = dead / "live", dead / "new-image", Path(tmp) / "old-image"
+                for f in (live, new_image, old_image):
+                    _ = f.write_text("x", encoding="utf-8")
+                proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path(tmp) / "old-image", self.real_mount_id(dead))
+                d = proc / "4242"
+                for at in (d, d / "task" / "4242"):  # the leader is a zombie: the worker is read
+                    _ = (at / "stat").write_text("4242 (x) Z 1 1 1 0 -1 0\n", encoding="utf-8")
+                worker = d / "task" / "4243"
+                (worker / "fd").mkdir(parents=True)
+                (worker / "fdinfo").mkdir()
+                _ = (worker / "stat").write_text("4243 (x) S 1 1 1 0 -1 0\n", encoding="utf-8")
+                for name, target in (("cwd", Path(tmp)), ("root", Path("/")), ("exe", old_image)):
+                    (worker / name).symlink_to(target)
+                for name in ("cmdline", "environ"):
+                    _ = (worker / name).write_text("", encoding="utf-8")
+                (d / "map_files").mkdir()
+                named = "/open" if case == "remapped" else str(old_image)
+                _ = (worker / "maps").write_text(f"00001000-00002000 r--p 00000000 00:00 0 {named}\n", encoding="utf-8")
+                (d / "map_files" / "1000-2000").symlink_to(live if case == "remapped" else old_image)
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                                  "AGENT_CLEAN_PROC_LINKS": "1"}):
+                    m = load_agent_clean()
+                real_stat, moves = os.stat, [0]
+
+                def stat(path: Any, *args: Any, case: str = case, worker: Path = worker, d: Path = d, live: Path = live,
+                         new_image: Path = new_image, moves: list[int] = moves, **kwargs: Any) -> Any:
+                    p = Path(str(path))
+                    if p.parent == d / "map_files" and (case == "keeps changing" or moves[0] == 0):
+                        moves[0] += 1  # the range goes; what replaces it is mapped elsewhere
+                        start = 0x1000 * (2 * moves[0] + 1)
+                        ranged = f"{start:x}-{start + 0x1000:x}"
+                        if case == "exec":
+                            (worker / "exe").unlink()
+                            (worker / "exe").symlink_to(new_image)
+                        target, named = (live, "/open") if case != "exec" else (new_image, str(new_image))
+                        _ = (worker / "maps").write_text(f"{start:08x}-{start + 0x1000:08x} r--p 0 00:00 0 {named}\n",
+                                                         encoding="utf-8")
+                        (d / "map_files" / ranged).symlink_to(target)
+                        raise FileNotFoundError(2, "No such file or directory", str(path))
+                    return real_stat(path, *args, **kwargs)
+
+                scan = m.Scan()
+                with mock.patch.object(m.os, "stat", side_effect=stat):
+                    m.scan_host(scan)
+                scan.finish()
+                if case == "remapped":  # read again: the new range's name is not its file
+                    self.assertEqual(moves[0], 1)
+                    self.assertIsNotNone(scan.blocker(str(dead)), (scan.problems, scan.scoped))
+                elif case == "exec":  # read again: the new image is held
+                    self.assertEqual(scan.problems, [])
+                    self.assertIsNotNone(scan.user_of(str(new_image)))
+                else:
+                    self.assertTrue(any("process 4242 kept changing while it was read (3 times" in p for p in scan.problems),
+                                    scan.problems)
+
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
         # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and
