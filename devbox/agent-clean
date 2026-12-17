@@ -694,14 +694,20 @@ class MountSpaces:
         host = mountinfo(own) if REAL_PROC or os.path.exists(own) else []  # a test's scratch /proc may have none
         for mount in host:
             self.host.setdefault(mount.dev, []).append((mount.root, mount.point))
-        # The devices of the filesystems the steps clean: the host mount at or above each root.
+        # The devices of the filesystems the steps clean: for each root setting, its roots as roots()
+        # expands and resolves them, and the fixed part of a glob before them, each with the host
+        # mount at or above it and every host mount below it (a root may appear there later).
         self.cleaned: set[str] = set()
         for name in ROOT_SETTINGS:
             for word in root_words(name):
-                prefix = os.path.normpath(re.split(r"[*?\[]", word, maxsplit=1)[0] or "/")
-                holding = [m for m in host if prefix == m.point or prefix.startswith(m.point.rstrip("/") + "/")]
-                if holding:
-                    self.cleaned.add(max(holding, key=lambda m: len(m.point)).dev)
+                if not os.path.isabs(word):
+                    continue  # its step refuses it
+                fixed = os.path.normpath(re.split(r"[*?\[]", word, maxsplit=1)[0] or "/")
+                for path in {fixed, *(os.path.realpath(found) for found in glob.glob(word))}:
+                    holding = [m for m in host if path == m.point or path.startswith(m.point.rstrip("/") + "/")]
+                    if holding:
+                        self.cleaned.add(max(holding, key=lambda m: len(m.point)).dev)
+                    self.cleaned.update(m.dev for m in host if m.point.startswith(path.rstrip("/") + "/"))
         self.tables: dict[tuple[str, int, int], list[Mount]] = {}
         self.ids: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mounts by mount ID
         # A view's mounts by the mount they are mounted on ("" for one whose parent the view does not

@@ -1661,6 +1661,33 @@ class HostScan(unittest.TestCase):
                     self.assertTrue(scan.problems)
                     self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
 
+    def test_a_root_a_glob_finds_on_another_filesystem_counts_as_cleaned(self) -> None:
+        # Sol's check of f36c6d97: the cleaned filesystems came from each root glob cut at its first
+        # wildcard, so with AGENT_CLEAN_WORKTREE_ROOTS=<tmp>/projects/*/.worktrees and projects/app a
+        # mount of 8:9, the root's filesystem was not counted, and a box hiding a mount of it raised no
+        # doubt. Now the roots are expanded and resolved as roots() does, and every host mount below a
+        # glob's fixed part counts too: a root may appear there between the read and the rm.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "projects" / "app"
+            (app / ".worktrees").mkdir(parents=True)
+            for case, root in (("the root exists", f"{tmp}/projects/*/.worktrees"),
+                               ("it does not exist yet", f"{tmp}/projects/*/.later")):
+                with self.subTest(case=case):
+                    proc = Path(tmp) / f"proc-{case}"
+                    proc.mkdir()
+                    mounts = self.stack_mounts(self.STACKS["no child"][0])
+                    self.fake_view_process(proc, mounts, mounts, "/workspace/stack/live")
+                    with (proc / "self" / "mountinfo").open("a", encoding="utf-8") as f:
+                        _ = f.write(f"4 1 8:9 /app {app} rw - ext4 /dev/sdb1 rw\n")
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_WORKTREE_ROOTS": root}):
+                        m = load_agent_clean()
+                        self.assertIn("8:9", m.MountSpaces().cleaned)
+                        scan = m.Scan()
+                        m.scan_host(scan)
+                    scan.finish()
+                    self.assertTrue(scan.problems)
+                    self.assertIn("hide a mount on a filesystem this cleans, at /workspace/stack", scan.problems[0])
+
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
         # which leaves out what is outside the jail, so an fd it opened before the chroot was missed and
