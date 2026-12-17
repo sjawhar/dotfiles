@@ -47,12 +47,15 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   host's `/mnt/scratch/sami/used`). Each mount of a box is held, one another is stacked on too,
   and so is the directory it is mounted on. A path is on the mount the kernel's own walk of the
   box's mount tree reaches; a path a process holds where its view hides a mount of a filesystem a
-  step cleans (stacked over, or on one stacked over) makes the read incomplete. Every path the
-  kernel names for a process on such a filesystem must be on a mount its view shows, and be the very
-  file (device and inode) at the host path it was taken to; else the read stops, or that
-  filesystem's directories are kept. A chrooted process's paths are taken from under its
-  root, and one outside it makes the read incomplete. An overlay's lower, upper, work and data directories
-  are held as its options name them and at their host paths. A box that has a parent of the path
+  step cleans (stacked over, or on one stacked over) is held by its inode. Every path the kernel
+  names for a process on such a filesystem must be on a mount its view shows, and be the very file
+  (device and inode) at the host path it was taken to; one that is not, like everything a process
+  that kept changing while it was read (git) was seen to hold, is held by the device and inode its
+  `/proc` link gives. Before its `rm` a candidate is walked on its own filesystem and kept when it
+  is, or holds, such an object; only an object whose inode cannot be known stops the read. A
+  chrooted process's paths are taken from under its root, and one outside it is held by its inode.
+  An overlay's lower, upper, work and data directories are held as its options name them and at
+  their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;
 - **anything with a filesystem mounted in it**;
 - **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
@@ -157,8 +160,12 @@ It speaks only when the run fails or either disk has under 300 GiB free after it
 removed 15-minute pass did for a disk under its floor: to `notifications.role.lead-box-health`,
 falling back to the SRE's session when nobody holds the role. It sends nothing to the box's
 sessions. The hub URL and a bearer token come from the box user's `~/.config/legion/envoy.json`
-(`envoy.url`, `envoy.token`), or `AGENT_CLEAN_ENVOY_URL` and `AGENT_CLEAN_ENVOY_TOKEN` in the unit's
-drop-in: a root service has no session to trade for a token. A notice that cannot be sent is logged
+(`envoy.url`, `envoy.token`), or `AGENT_CLEAN_ENVOY_URL` and `AGENT_CLEAN_ENVOY_TOKEN`: a root service
+has no session to trade for a token, and on sami-devbox the box user's `envoy.json` holds none (the
+`envoy` CLI uses its session's credential), so the first run's notice went with no token: the role
+publish was answered 202 (nobody held the role) and the send to the SRE was refused. The unit reads
+`/etc/agent-clean/envoy.env` if it exists (`AGENT_CLEAN_ENVOY_TOKEN=...`, root's, mode 0600), which
+no installer writes, so a token put there survives updates. A notice that cannot be sent is logged
 with what each call answered, and never fails the run.
 
 ## The daily sweeps (`box-cleanup.timer`)

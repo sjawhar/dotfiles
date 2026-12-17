@@ -37,9 +37,13 @@ be on the hidden mount or on what covers it. A view that only lacks a host mount
 where its processes hold nothing, doubts nothing. Each path the kernel names for a process (every
 thread's working directory and root, its executable, open files and maps) that is on a filesystem a
 step cleans is checked through its /proc link: on a mount the process's mountinfo shows (fdinfo's
-mnt_id, proc_pid_fdinfo(5); a lazily detached mount names its files from its own root), else the
-scan is incomplete; and the very file at the host path it was taken to (device and inode), else
-what that filesystem holds is blocked. An overlay's lower, upper, work and data directories are held as trees in use,
+mnt_id, proc_pid_fdinfo(5); a lazily detached mount names its files from its own root), and the very
+file at the host path it was taken to (device and inode). An object that fails either, or whose
+name cannot be trusted at all (under a mount its view hides, outside its root), is held by the
+device and inode a stat of its /proc link gives, as is everything a process that kept changing
+while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
+walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
+inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. An overlay's lower, upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
@@ -544,6 +548,12 @@ class Scan:
         # An overlay's lower, upper and work directories, which hold everything inside them.
         self.backing: set[str] = set()
         self.problems: list[str] = []
+        # Objects a process holds whose names cannot be trusted (a wrong translation, a mount its
+        # view does not show, a path under a mount it hides or outside its root, or a process that kept
+        # changing while it was read), by (device, inode), with why: a directory that holds one of
+        # them, or is one, stays (inode_held).
+        self.inodes: dict[tuple[int, int], str] = {}
+        self.changing: list[str] = []
         # A process that cannot be read whose reach is known (a container's): the problem, and the
         # host paths its processes can reach (the container's mount sources). It blocks only the
         # directories at, under or above one of them.
@@ -1024,16 +1034,21 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append(f"cannot read this process's mounts: {e}")
         return
 
+    # What the process being read has been seen to hold on a cleaned filesystem, by (device, inode),
+    # across all its reads: what a process that kept changing holds (scan_host).
+    seen: dict[tuple[int, int], str] = {}
+
     def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str,
-              kind: str = "file") -> None:
+              kind: str = "file", unclear: str | None = None) -> None:
         """What the process at THROUGH holds at LINK (named PATH), when it is on a filesystem a step
         cleans: on a mount its view's mountinfo shows (IDS), and the very file or directory (device and
-        inode) at one of HOSTS, the host paths PATH was taken to. A mount the view does not show (a
-        lazily detached one names its files from its own root, fs/d_path.c) makes the read incomplete
-        for every such filesystem; another file at HOSTS, or none, for that file's filesystem. So a
-        wrong translation of any kind keeps what it might be. LINK vanishing (ENOENT, ESRCH) is
-        skipped only when that is confirmed: an fd its thread's fd table no longer lists, or a thread
-        that is leaving; anything else of a live thread that vanishes makes the read incomplete."""
+        inode) at one of HOSTS, the host paths PATH was taken to. When it is not (a lazily detached
+        mount names its files from its own root, fs/d_path.c; a wrong translation of any kind), or
+        its name cannot be trusted at all (UNCLEAR, why), the object itself is held by the device and
+        inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. LINK vanishing
+        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its thread's fd table no longer
+        lists, or a thread that is leaving; anything else of a live thread that vanishes, whose inode
+        cannot be known, makes the read incomplete."""
 
         def vanished(e: OSError) -> None:
             owner, name = os.path.split(link)
@@ -1071,7 +1086,9 @@ def scan_host(scan: Scan) -> None:
                 return  # it exits, or begins to: it holds nothing it will use
             scan.problems.append(f"{link} ({path}) vanished while its thread lives: {e}")
 
-        if not CHECK_LINKS:
+        if not CHECK_LINKS:  # a scratch /proc whose links say nothing: an unclear name is all there is
+            if unclear:
+                scan.problems.append(unclear)
             return
         try:
             st = os.stat(link)
@@ -1079,11 +1096,15 @@ def scan_host(scan: Scan) -> None:
             vanished(e)
             return
         except OSError as e:
-            if ROOT:
-                scan.problems.append(f"cannot tell what {link} is: {e}")
+            if ROOT or unclear:
+                scan.problems.append(f"cannot tell what {link} is: {e}" + (f" ({unclear})" if unclear else ""))
             return
         dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
         if dev not in spaces.cleaned:
+            return
+        seen.setdefault((st.st_dev, st.st_ino), f"{link} ({path})")
+        if unclear:
+            scan.inodes.setdefault((st.st_dev, st.st_ino), unclear)
             return
         try:
             mnt = mount_id(link, info)
@@ -1095,8 +1116,8 @@ def scan_host(scan: Scan) -> None:
                 scan.problems.append(f"cannot tell which mount {link} is on: {e}")
             return
         if mnt is not None and mnt not in ids:
-            scan.problems.append(f"{link} ({path}) is on mount {mnt}, which the mountinfo of {through} does not show: "
-                                 "it may be on any filesystem this cleans")
+            scan.inodes.setdefault((st.st_dev, st.st_ino), f"{link} ({path}) is on mount {mnt}, which the "
+                                   f"mountinfo of {through} does not show")
             return
         for host in hosts:
             try:
@@ -1107,13 +1128,8 @@ def scan_host(scan: Scan) -> None:
                 return
         if kind == "exe" and os.path.basename(link) == "exe":
             raise Changed(f"{link} ({path}) is another file now")  # an exec since its name was read
-        problem = (f"the process at {through} holds {path}, which on the host is not "
-                   f"{', '.join(hosts) or 'at any path this can name'} (another file, or none)")
-        reach = sorted({point for _, point in spaces.host.get(dev, [])})
-        if reach:
-            scan.scoped.append((problem, reach))
-        else:
-            scan.problems.append(problem)
+        scan.inodes.setdefault((st.st_dev, st.st_ino), f"the process at {through} holds {path}, which on the host "
+                               f"is not {', '.join(hosts) or 'at any path this can name'} (another file, or none)")
 
     def adder(view: tuple[str, int, int] | None, through: str) -> Callable[..., None]:
         """How to hold a path seen in VIEW (read through the thread at THROUGH): as it is, in this mount
@@ -1150,13 +1166,21 @@ def scan_host(scan: Scan) -> None:
             if kind != "named":  # the kernel's name, from the namespace's root; text is the process's own
                 where = spaces.in_root(view, where)
                 if where is None:
-                    scan.problems.append(f"the process at {through} holds {path}, outside its root "
-                                         f"{spaces.roots[view]}: where that is on the host is not known")
+                    unclear = (f"the process at {through} holds {path}, outside its root {spaces.roots[view]}: "
+                               "where that is on the host is not known")
+                    if link is not None:
+                        check(path, [], link, info, ids, through, kind, unclear)
+                    else:
+                        scan.problems.append(unclear)
                     return
             hidden = spaces.doubt(view, where)
             if hidden is not None:
-                scan.problems.append(f"the process at {through} holds {path}, where its mounts hide a mount on a "
-                                     f"filesystem this cleans, at {hidden}: where it is on the host is not certain")
+                unclear = (f"the process at {through} holds {path}, where its mounts hide a mount on a filesystem "
+                           f"this cleans, at {hidden}: where it is on the host is not certain")
+                if link is not None:
+                    check(path, [], link, info, ids, through, kind, unclear)
+                else:  # text: the name as the process would reach it, through its own root
+                    check(path, [], os.path.join(through, "root") + where, None, ids, through, kind, unclear)
                 return
             hosts = spaces.to_host(view, where)
             for host in hosts:
@@ -1223,6 +1247,7 @@ def scan_host(scan: Scan) -> None:
             # read (Changed) is read again whole, up to READS times; what an earlier read held stays
             # held.
             reads = 0
+            seen.clear()
             while True:
                 try:
                     if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
@@ -1239,8 +1264,10 @@ def scan_host(scan: Scan) -> None:
                     read_whole(scan, d, src, pid, add, thread_namespace, view_of)
                     break
                 except Changed as e:
-                    if reads >= READS:
-                        scan.problems.append(f"process {pid} kept changing while it was read ({reads} times; {e})")
+                    if reads >= READS:  # what it was seen to hold, in every read, is held by inode
+                        for key, why in seen.items():
+                            scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
+                        scan.changing.append(f"{pid} ({e})")
                         break
                 except OSError:
                     if not leaving(src):
@@ -1312,6 +1339,10 @@ def scan_processes() -> Scan:
     scan = Scan()
     scan_host(scan)
     scan.finish()
+    if scan.changing:
+        say(f"these processes kept changing while they were read, and what they held is kept by its inode: {', '.join(scan.changing)}")
+    if scan.inodes:
+        say(f"{len(scan.inodes)} objects processes hold are kept by their inode, their names not trusted; e.g. {next(iter(scan.inodes.values()))}")
     if scan.unread:
         say(f"the kernel does not let this user read what these processes of its own hold, beyond their arguments: {', '.join(scan.unread)}")
     for problem in scan.problems:
@@ -1551,7 +1582,7 @@ class Step:
                 self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
                 return False
             self.scan = fresh
-        why = self.guarded(path, self.scan) or (also() if also else None)
+        why = self.guarded(path, self.scan) or (also() if also else None) or inode_held(path, self.scan)
         if why:
             self.keep(path, why)
             return False
@@ -1584,6 +1615,35 @@ class Step:
         if user is not None:
             return ("held", f"a process holds {user}")
         return None
+
+
+def inode_held(path: str, scan: Scan | None) -> Keep | None:
+    """Why the directory PATH stays for an object held by its device and inode (Scan.inodes): it is
+    one, or one is under it on its own filesystem (the walk does not cross a mount, as rm
+    --one-file-system does not). A walk that cannot read a directory keeps PATH."""
+    if scan is None:
+        return None
+    try:
+        top = os.lstat(path)
+    except OSError as e:
+        return ("unknown", f"cannot read it: {e}")
+    dev = top.st_dev
+    if not any(d == dev for d, _ in scan.inodes):
+        return None
+    if (dev, top.st_ino) in scan.inodes:
+        return ("held", f"a process holds it by its inode: {scan.inodes[(dev, top.st_ino)]}")
+    stack = [path]
+    try:
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for e in entries:
+                    if (dev, e.inode()) in scan.inodes:
+                        return ("held", f"a process holds {e.path} by its inode: {scan.inodes[(dev, e.inode())]}")
+                    if e.is_dir(follow_symlinks=False) and e.stat(follow_symlinks=False).st_dev == dev:
+                        stack.append(e.path)
+    except OSError as e:
+        return ("unknown", f"cannot walk it for the inodes processes hold: {e}")
+    return None
 
 
 def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = ()) -> list[str]:
@@ -1854,6 +1914,7 @@ def step_stale_tmp(step: Step) -> None:
         def unreadable(_: OSError) -> None:
             step.not_entered["unreadable"] += 1
 
+        inode_trees: list[str] = []  # directories walked that a process holds by their inode
         # os.fwalk opens each directory it enters and checks it is the one it listed, so a directory
         # swapped for a symlink is not followed out of the root; each file is read and unlinked
         # relative to the directory it was listed in, never through a path.
@@ -1861,6 +1922,12 @@ def step_stale_tmp(step: Step) -> None:
             if not PACER.tick():
                 summary("; paused out on memory pressure")
                 return
+            try:  # a directory a process holds by its inode keeps what is under it
+                at = os.fstat(dir_fd)
+                if (at.st_dev, at.st_ino) in guard.inodes:
+                    inode_trees.append(here)
+            except OSError:
+                pass
             # A directory moved after the walk opened it (under a held working directory, say) is
             # no longer where its path says: the guard would judge the wrong place.
             if not still_at(dir_fd, here):
@@ -1925,7 +1992,9 @@ def step_stale_tmp(step: Step) -> None:
                         summary("; stopped")
                         return
                     guard, read_after = fresh, PACER.waited
-                if path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root):
+                if (path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root)
+                        or (st.st_dev, st.st_ino) in guard.inodes
+                        or any(here == t or here.startswith(t.rstrip("/") + "/") for t in inode_trees)):
                     step.kept["held"] += 1
                     continue
                 if guard.blocker(path):

@@ -1790,9 +1790,11 @@ class HostScan(unittest.TestCase):
             other = Path(tmp) / "other"
             _ = other.write_text("y", encoding="utf-8")
             ok = self.real_mount_id(dead)
+            spare = Path(tmp) / "spare"  # another candidate on the same filesystem, which nothing holds
+            (spare / "x").mkdir(parents=True)
             for case, fd_mnt, names, problem, blocked in (
                     ("the names are the files", ok, {}, None, False),
-                    ("a detached fd", "999", {"fd/3": "/open"}, "is on mount 999", False),
+                    ("a detached fd", "999", {"fd/3": "/open"}, None, True),
                     ("a detached working directory", ok, {"cwd": "/sub"}, None, True),
                     ("a name of another file", ok, {"fd/3": str(other)}, None, True)):
                 with self.subTest(case=case):
@@ -1816,16 +1818,19 @@ class HostScan(unittest.TestCase):
                         self.assertTrue(any(problem in p for p in scan.problems), scan.problems)
                     else:
                         self.assertEqual(scan.problems, [])
-                    if blocked:
-                        self.assertTrue(scan.scoped, "no identity mismatch was found")
-                        self.assertIsNotNone(scan.blocker(str(dead)))
+                    self.assertEqual(scan.scoped, [])
+                    if blocked:  # the object is held by its inode: dead stays, spare on the same filesystem goes
+                        self.assertTrue(scan.inodes, "nothing was held by its inode")
+                        self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
+                        self.assertIsNone(m.inode_held(str(spare), scan))
                     elif not problem:
-                        self.assertEqual(scan.scoped, [])
+                        self.assertEqual(scan.inodes, {})
                         self.assertIsNotNone(scan.user_of(str(dead)))
 
-    def test_a_working_directory_on_a_mount_its_view_does_not_show_stops_the_read(self) -> None:
+    def test_a_working_directory_on_a_mount_its_view_does_not_show_is_held_by_its_inode(self) -> None:
         # Sol's check of f28b218a: a working directory or root on a mount absent from the thread's
-        # mountinfo (a lazily detached one) stops the read, as an fd there does.
+        # mountinfo (a lazily detached one) is not where its name says. It is held by its inode, as
+        # an fd there is: the directory that holds it stays, and the read goes on.
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
             (dead / "sub").mkdir(parents=True)
@@ -1838,7 +1843,9 @@ class HostScan(unittest.TestCase):
             with mock.patch.object(m, "mount_id", side_effect=lambda link, info=None: "999" if link.endswith("/cwd") else real_mount_id(link, info)):
                 m.scan_host(scan)
             scan.finish()
-            self.assertTrue(any("/cwd (" in p and "is on mount 999" in p for p in scan.problems), scan.problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("/cwd (" in why and "is on mount 999" in why for why in scan.inodes.values()), scan.inodes)
+            self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
 
     def test_a_path_that_vanishes_while_it_is_checked_is_skipped_only_when_that_is_confirmed(self) -> None:
         # Sol's check of 5d349a7b: a stat, or an O_PATH open, of a live thread's working directory that
@@ -1947,7 +1954,8 @@ class HostScan(unittest.TestCase):
         # it was unmapped, and never read what replaced it: the same file mapped again at another
         # range under a name that is not its own, or a new image after an exec. Now such a process is
         # read again whole (executable, every thread's working directory and root, fds, maps, each
-        # checked afresh), and one that keeps changing past the third read stops the read.
+        # checked afresh). One that keeps changing past the third read (git remapping its pack windows)
+        # does not stop the read: what it was seen to hold, in every read, is held by its inode.
         for case in ("remapped", "exec", "keeps changing"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 dead = Path(tmp) / "dead"
@@ -1969,8 +1977,11 @@ class HostScan(unittest.TestCase):
                     _ = (worker / name).write_text("", encoding="utf-8")
                 (d / "map_files").mkdir()
                 named = "/open" if case == "remapped" else str(old_image)
-                _ = (worker / "maps").write_text(f"00001000-00002000 r--p 00000000 00:00 0 {named}\n", encoding="utf-8")
+                # A process that keeps changing (git) also maps a pack that stays put, read in every read.
+                stable = f"00009000-0000a000 r--p 00000000 00:00 0 {live}\n" if case == "keeps changing" else ""
+                _ = (worker / "maps").write_text(stable + f"00001000-00002000 r--p 00000000 00:00 0 {named}\n", encoding="utf-8")
                 (d / "map_files" / "1000-2000").symlink_to(live if case == "remapped" else old_image)
+                (d / "map_files" / "9000-a000").symlink_to(live)
                 with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
                                                   "AGENT_CLEAN_PROC_LINKS": "1"}):
                     m = load_agent_clean()
@@ -1979,7 +1990,7 @@ class HostScan(unittest.TestCase):
                 def stat(path: Any, *args: Any, case: str = case, worker: Path = worker, d: Path = d, live: Path = live,
                          new_image: Path = new_image, moves: list[int] = moves, **kwargs: Any) -> Any:
                     p = Path(str(path))
-                    if p.parent == d / "map_files" and (case == "keeps changing" or moves[0] == 0):
+                    if p.parent == d / "map_files" and p.name != "9000-a000" and (case == "keeps changing" or moves[0] == 0):
                         moves[0] += 1  # the range goes; what replaces it is mapped elsewhere
                         start = 0x1000 * (2 * moves[0] + 1)
                         ranged = f"{start:x}-{start + 0x1000:x}"
@@ -1987,7 +1998,8 @@ class HostScan(unittest.TestCase):
                             (worker / "exe").unlink()
                             (worker / "exe").symlink_to(new_image)
                         target, named = (live, "/open") if case != "exec" else (new_image, str(new_image))
-                        _ = (worker / "maps").write_text(f"{start:08x}-{start + 0x1000:08x} r--p 0 00:00 0 {named}\n",
+                        stable = f"00009000-0000a000 r--p 0 00:00 0 {live}\n" if case == "keeps changing" else ""
+                        _ = (worker / "maps").write_text(stable + f"{start:08x}-{start + 0x1000:08x} r--p 0 00:00 0 {named}\n",
                                                          encoding="utf-8")
                         (d / "map_files" / ranged).symlink_to(target)
                         raise FileNotFoundError(2, "No such file or directory", str(path))
@@ -1997,15 +2009,57 @@ class HostScan(unittest.TestCase):
                 with mock.patch.object(m.os, "stat", side_effect=stat):
                     m.scan_host(scan)
                 scan.finish()
-                if case == "remapped":  # read again: the new range's name is not its file
+                if case == "remapped":  # read again: the new range's name is not its file, held by its inode
                     self.assertEqual(moves[0], 1)
-                    self.assertIsNotNone(scan.blocker(str(dead)), (scan.problems, scan.scoped))
+                    self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
                 elif case == "exec":  # read again: the new image is held
                     self.assertEqual(scan.problems, [])
                     self.assertIsNotNone(scan.user_of(str(new_image)))
-                else:
-                    self.assertTrue(any("process 4242 kept changing while it was read (3 times" in p for p in scan.problems),
-                                    scan.problems)
+                else:  # git remapping its pack windows: no stop; what it mapped in every read is held by inode
+                    self.assertEqual(scan.problems, [])
+                    self.assertTrue(any(c.startswith("4242 (") for c in scan.changing), scan.changing)
+                    self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
+
+    def test_a_sandbox_view_holds_by_inode_only_the_candidate_it_is_in(self) -> None:
+        # The first run of #504 on sami-devbox: Bazel's linux-sandbox processes, each in a mount
+        # namespace of its own that hides a bind of the filesystem a step cleans, stopped every step on
+        # that filesystem. A path such a process holds under the hidden mount is held by its inode now:
+        # only the candidate holding it stays.
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            for d in (a / "sub", b / "x"):
+                d.mkdir(parents=True)
+            _ = (a / "sub" / "f").write_text("x", encoding="utf-8")
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", a / "sub", a / "sub" / "f", "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+            _ = (d / "mountinfo").write_text(
+                "10 9 0:99 / / rw - tmpfs tmpfs rw\n"
+                f"11 10 {dev} / /workspace rw - ext4 /dev/x rw\n12 11 {dev} /a /workspace/stack rw - ext4 /dev/x rw\n"
+                "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            real_readlink = os.readlink
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+                if str(path).endswith("/cwd") and str(proc) in str(path):
+                    return "/workspace/stack/sub"  # under the mount its view hides
+                if str(path).endswith("/fd/3") and str(proc) in str(path):
+                    return "/workspace/stack/sub/f"
+                return real_readlink(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertEqual(m.inode_held(str(a), scan)[0], "held")
+            self.assertIsNone(m.inode_held(str(b), scan))
 
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
@@ -2398,6 +2452,21 @@ class InProcess(unittest.TestCase):
         step = self.m.Step("session-tmp", True)
         self.m.clean_folders(step, [(str(e.parent), str(e)) for e in entries])
         return step
+
+    def test_an_object_held_by_its_inode_keeps_the_candidate_it_is_in(self) -> None:
+        # The final guard walks each candidate on its own filesystem before its rm: one holding an
+        # object a process holds by its inode stays, and the others go.
+        held, free = self.root / "held", self.root / "free"
+        for d in (held / "deep", free / "deep"):
+            d.mkdir(parents=True)
+        f = held / "deep" / "pack"
+        _ = f.write_text("x", encoding="utf-8")
+        st = os.stat(f)
+        self.guard.inodes[(st.st_dev, st.st_ino)] = "a test's object"
+        step = self.folders(held, free)
+        self.assertTrue(held.exists())
+        self.assertFalse(free.exists())
+        self.assertEqual((step.removed, step.kept["held"]), (1, 1))
 
     def test_stale_tmp_never_follows_a_directory_swapped_for_a_symlink(self) -> None:
         # Sol's review of 2b28d28f: a queued directory replaced by a symlink led outside the root.
