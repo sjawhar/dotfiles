@@ -2638,6 +2638,97 @@ class InProcess(unittest.TestCase):
         self.assertTrue(f.exists())
         self.assertEqual(step.removed, 0)
 
+    # Sol's check of 34d5b189: two more checks took an error for "not so".
+
+    def test_a_root_that_cannot_be_read_is_no_root(self) -> None:
+        # roots/* holds a symlink to an outside directory: an EIO on the symlink's lstat made
+        # os.path.islink() say False, and the outside directory became a root whose entries went.
+        # An error reading a root now fails the step.
+        (self.root / "roots").mkdir()
+        outside = self.root / "outside"
+        (outside / "victim").mkdir(parents=True)
+        link = self.root / "roots" / "link"
+        link.symlink_to(outside)
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(link):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "roots" / "*")}), \
+                mock.patch("os.lstat", side_effect=lstat), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("session-tmp", True)
+            with self.assertRaises(OSError):
+                self.m.step_session_tmp(step)
+        self.assertTrue((outside / "victim").is_dir())
+
+    def test_stale_tmp_keeps_a_directory_whose_inode_cannot_be_read(self) -> None:
+        # The scan holds the directory by its inode, and an EIO on the walk's fstat of it was passed
+        # over, so its file went. It keeps its files and what is under it now.
+        base = self.root / "stale"
+        held = base / "held"
+        held.mkdir(parents=True)
+        f = held / "f"
+        _ = f.write_text("x", encoding="utf-8")
+        st = os.stat(held)
+        guard = self.m.Scan()
+        guard.inodes[(st.st_dev, st.st_ino)] = "a directory a process holds"
+        guard.finish()
+        real_fstat = os.fstat
+
+        def fstat(fd: int, *args: Any, **kwargs: Any) -> Any:
+            try:
+                where = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                where = ""
+            if where == str(held):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_fstat(fd, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base), "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: guard), \
+                mock.patch("os.fstat", side_effect=fstat), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("stale-tmp", True)
+            self.m.step_stale_tmp(step)
+        self.assertTrue(f.exists())
+        self.assertEqual(step.removed, 0)
+
+    def test_stale_tmp_keeps_what_is_under_a_directory_whose_inode_cannot_be_read_again(self) -> None:
+        # After a fresh read, held_dirs() passed over an ancestor whose lstat failed, so a file
+        # under a directory the fresh read held by its inode went.
+        base = self.root / "stale"
+        active = base / "active"
+        active.mkdir(parents=True)
+        f = active / "f"
+        _ = f.write_text("x", encoding="utf-8")
+        st = os.stat(active)
+        later = self.m.Scan()
+        later.inodes[(st.st_dev, st.st_ino)] = "a directory a process took up during the wait"
+        later.finish()
+        reads: list[Any] = [self.guard, later]
+        self.pressure(70.7)
+        real_lstat = os.lstat
+
+        def sleep(seconds: float) -> None:
+            if seconds == self.m.PRESSURE_SLEEP:
+                self.pressure(1.0)
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(active):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base), "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: reads.pop(0) if reads else later), \
+                mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m.time, "sleep", sleep), \
+                mock.patch("os.lstat", side_effect=lstat), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("stale-tmp", True)
+            self.m.step_stale_tmp(step)
+        self.assertEqual(reads, [], "the read was not refreshed after the wait")
+        self.assertTrue(f.exists())
+        self.assertEqual(step.removed, 0)
+
     def held_open(self, path: Path) -> subprocess.Popen[str]:
         """A process that holds PATH open, whatever it is renamed to."""
         p = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); print('in', flush=True); time.sleep(60)",

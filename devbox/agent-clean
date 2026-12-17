@@ -129,7 +129,8 @@ nearest existing ancestor by device and inode, each part below it the expansion 
 same directory on that way, and only below the first part the expansion lacks is the rest matched
 as text, as glob matches it (any other it leaves, and reports). Wherever a test of a path decides a
 move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error reading it (EIO,
-say) keeps what it decides, and says so. A move back opens the old
+say) keeps what it decides, and says so; a root that cannot be read fails its step, and a directory
+stale-tmp cannot read the inode of keeps its files and what is under it. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
 its worktrees is staged, by any step or run (by the repository's device and inode, as the .git files
@@ -405,16 +406,24 @@ def root_words(name: str) -> list[str]:
 
 
 def roots(name: str) -> list[str]:
-    """The directories setting NAME names, globs expanded, that exist, each resolved (realpath).
-    ValueError, which fails the step, for one that is not an absolute path: a relative root would
-    reach rm as given, against whatever the working directory is."""
+    """The directories setting NAME names, globs expanded, that exist, each resolved (realpath), and
+    none a symlink. ValueError, which fails the step, for one that is not an absolute path: a
+    relative root would reach rm as given, against whatever the working directory is. OSError,
+    which fails it too, for one that cannot be read or resolved (only a gone one is passed over): an
+    error is never taken for "not a symlink"."""
     found: list[str] = []
     for word in root_words(name):
         if not os.path.isabs(word):
             raise ValueError(f"{name}: {word} is not an absolute path, so no root of it is used")
         for path in sorted(glob.glob(word)):
-            if os.path.isdir(path) and not os.path.islink(path):
-                found.append(os.path.realpath(path))
+            try:
+                st = os.lstat(path)
+                if stat.S_ISDIR(st.st_mode):
+                    found.append(os.path.realpath(path, strict=True))
+            except FileNotFoundError:
+                continue  # gone since the glob listed it
+            except OSError as e:
+                raise OSError(e.errno, f"{name}: cannot read {path}, so it is no root: {e.strerror}", path) from e
     return found
 
 
@@ -433,9 +442,10 @@ def outside(path: str, root: str) -> str | None:
             here = os.path.join(here, part)
             if stat.S_ISLNK(os.lstat(here).st_mode):
                 return f"{here}, between {root} and it, is a symlink"
+        here = path
+        real_root, real = os.path.realpath(root, strict=True), os.path.realpath(path, strict=True)
     except OSError as e:
         return f"cannot read {here}: {e}"
-    real_root, real = os.path.realpath(root), os.path.realpath(path)
     if not real.startswith(real_root + os.sep):
         return f"it resolves to {real}, outside {real_root}"
     return None
@@ -2653,6 +2663,7 @@ def step_stale_tmp(step: Step) -> None:
                 try:
                     st_c = os.lstat(c)
                 except OSError:
+                    found.append(c)  # cannot be told: it keeps what is under it as a held one would
                     continue
                 if (st_c.st_dev, st_c.st_ino) in held:
                     found.append(c)
@@ -2667,10 +2678,12 @@ def step_stale_tmp(step: Step) -> None:
                 return
             try:  # a directory a process holds by its inode keeps what is under it
                 at = os.fstat(dir_fd)
-                if (at.st_dev, at.st_ino) in guard.inodes:
-                    inode_trees.append(here)
-            except OSError:
-                pass
+            except OSError:  # cannot be told: it keeps its files and what is under it
+                step.not_entered["unreadable"] += 1
+                dirs[:] = []
+                continue
+            if (at.st_dev, at.st_ino) in guard.inodes:
+                inode_trees.append(here)
             # A directory moved after the walk opened it (under a held working directory, say) is
             # no longer where its path says: the guard would judge the wrong place.
             if not still_at(dir_fd, here):
