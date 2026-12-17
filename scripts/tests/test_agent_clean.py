@@ -2070,22 +2070,29 @@ class HostScan(unittest.TestCase):
             self.assertEqual(m.inode_held(str(a), scan)[0], "held")
             self.assertIsNone(m.inode_held(str(b), scan))
 
-    def test_a_text_path_that_vanishes_through_a_live_threads_root_stops_the_read(self) -> None:
-        # Sol's check of 89025bc8: a text path under a hidden mount is stat'ed through the thread's root
-        # (/proc/<tid>/root/...); its ENOENT asked whether its own parent directory was leaving, which
-        # a missing parent always is, though the thread runs. The thread decides.
+    def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
+        # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
+        # ENOENT through a live thread's root (/proc/<tid>/root/...) names a path not there yet, a
+        # Bazel output not written yet, which can appear only under its nearest ancestor that is. That
+        # directory is held by its inode: the candidate holding it stays, another goes. (Before, the
+        # ENOENT asked whether the path's own parent was leaving, which a missing one always is.)
         with tempfile.TemporaryDirectory() as tmp:
-            a = Path(tmp) / "a"
-            (a / "sub").mkdir(parents=True)
-            _ = (a / "sub" / "f").write_text("x", encoding="utf-8")
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            for d in (a / "sub", b / "x"):
+                d.mkdir(parents=True)
             st = os.stat(tmp)
             dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            view = Path(tmp) / "viewroot"  # the thread's root: its /workspace/stack is a
+            (view / "workspace").mkdir(parents=True)
+            (view / "workspace" / "stack").symlink_to(a)
             proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
             d = proc / "4242"
             for at in (d, d / "task" / "4242"):
                 (at / "ns").mkdir()
                 (at / "ns" / "mnt").symlink_to("mnt:[7]")
-            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/stack/sub/f\0")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/stack/sub/not-written-yet/out.o\0")
             _ = (d / "mountinfo").write_text(
                 "10 9 0:99 / / rw - tmpfs tmpfs rw\n"
                 f"11 10 {dev} / /workspace rw - ext4 /dev/x rw\n12 11 {dev} /a /workspace/stack rw - ext4 /dev/x rw\n"
@@ -2093,18 +2100,13 @@ class HostScan(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
                                               "AGENT_CLEAN_PROC_LINKS": "1"}):
                 m = load_agent_clean()
-            text, real_stat = str(d / "root") + "/workspace/stack/sub/f", os.stat
-
-            def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
-                if str(path) == text:
-                    raise FileNotFoundError(2, "No such file or directory", text)
-                return real_stat(path, *args, **kwargs)
-
             scan = m.Scan()
-            with mock.patch.object(m.os, "stat", side_effect=stat):
-                m.scan_host(scan)
+            m.scan_host(scan)
             scan.finish()
-            self.assertTrue(any(text in p and "vanished while its thread lives" in p for p in scan.problems), scan.problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("not there yet" in why for why in scan.inodes.values()), scan.inodes)
+            self.assertEqual(m.inode_held(str(a), scan)[0], "held")
+            self.assertIsNone(m.inode_held(str(b), scan))
 
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
@@ -2553,6 +2555,26 @@ class InProcess(unittest.TestCase):
         self.assertEqual(p.stdout.readline().strip(), "in")
         return p
 
+    def test_a_batch_of_candidates_is_judged_by_one_read(self) -> None:
+        # Main's batching: all of a step's candidates are quarantined first (renames are cheap), then
+        # one read of /proc, begun after the last rename, judges them all.
+        candidates = [self.root / f"c{n}" for n in range(5)]
+        for c in candidates:
+            (c / "x").mkdir(parents=True)
+        quiet: list[list[str]] = []
+
+        def read(step: Any, quiet_read: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet_read:  # every candidate is under its hidden name when the read begins
+                quiet.append(sorted(e.name for e in self.root.iterdir() if e.name.startswith(".agent-clean-quarantine")))
+            return self.guard
+
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: read(step, quiet)):
+            step = self.folders(*candidates)
+        self.assertEqual(len(quiet), 1, quiet)
+        self.assertEqual(len(quiet[0]), 5, quiet)
+        self.assertEqual(step.removed, 5)
+        self.assertFalse(any(c.exists() for c in candidates))
+
     def test_a_held_file_moved_in_after_the_walk_keeps_the_candidate(self) -> None:
         # Sol's check of 89025bc8: a file a process held was moved into the candidate after the walk,
         # and the candidate went. Now it is quarantined (renamed in its parent) and decided by a read
@@ -2563,17 +2585,34 @@ class InProcess(unittest.TestCase):
         _ = self.held_open(outside)
         real_inode_held = self.m.inode_held
 
+        failed: list[BaseException] = []
+
         def move_after_walk(path: str, scan: Any) -> Any:
             why = real_inode_held(path, scan)
             if outside.exists():
-                os.rename(outside, candidate / "arrived")  # by its absolute path, after the walk said nothing
+                try:
+                    os.rename(outside, candidate / "arrived")  # by its absolute path, after the walk said nothing
+                except OSError as e:
+                    failed.append(e)
             return why
 
-        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+        other = self.root / "other"  # a second candidate, so a walk runs while the first sits quarantined
+        other.mkdir()
+        st = os.stat(outside)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.reads_host_before_rm(step, quiet)
+            scan.inodes[(st.st_dev, st.st_ino)] = "the held file, so the walk runs"
+            return scan
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), \
                 mock.patch.object(self.m, "inode_held", side_effect=move_after_walk):
-            step = self.folders(candidate)
-        self.assertTrue((candidate / "arrived").exists())
-        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+            step = self.folders(candidate, other)
+        if failed:  # the move by the old path failed: the file is still where it was, held
+            self.assertIsInstance(failed[0], FileNotFoundError)
+            self.assertTrue(outside.exists())
+        else:  # it arrived: the candidate is kept, the file in it
+            self.assertTrue((candidate / "arrived").exists())
         self.assertEqual([e for e in self.root.iterdir() if e.name.startswith(".agent-clean-quarantine")], [])
 
     def test_a_move_into_a_quarantined_candidate_by_its_old_path_fails(self) -> None:
@@ -2854,10 +2893,11 @@ class InProcess(unittest.TestCase):
 
         def remove_and_start(path: str, *args: Any, **kwargs: Any) -> Any:
             done = real_remove(path, *args, **kwargs)
-            if not started:  # while a was being removed, someone started work in b
-                started.append(subprocess.Popen(["sleep", "60"], cwd=trees / "b"))
+            if not started:  # while a was being removed, work started in b, quarantined with it
+                b = next(e for e in trees.iterdir() if e.name.startswith(".agent-clean-quarantine") and e.name.endswith(".b"))
+                started.append(subprocess.Popen(["sleep", "60"], cwd=b))
                 for _ in range(100):
-                    if os.readlink(f"/proc/{started[0].pid}/cwd") == str(trees / "b"):
+                    if os.readlink(f"/proc/{started[0].pid}/cwd") == str(b):
                         break
                     time.sleep(0.05)
             return done
