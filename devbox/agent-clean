@@ -85,7 +85,7 @@ flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes an
 write), and a second one, by hand or by the timer, says so and exits 0. A dry run takes no lock. A walk reads millions of dentries and inodes, and they stay in the slab, so every
 AGENT_CLEAN_PRESSURE_EVERY entries (500) a walk reads `full avg10` from AGENT_CLEAN_PRESSURE_FILE
 (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
-unreadable, malformed or not a number, which counts as over), the walk sleeps
+unreadable, malformed, or not a finite share from 0 to 100, which counts as over), the walk sleeps
 AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
 in all for the run; past that the step stops, "paused out on memory pressure", keeps everything it
 had not yet decided, and the run ends there: no later step runs, and the run fails.
@@ -273,7 +273,7 @@ def say(message: str) -> None:
 
 def memory_pressure() -> tuple[float | None, str]:
     """The `full avg10` in PRESSURE_FILE, or None and why it cannot be read (missing, unreadable,
-    malformed or not a number)."""
+    malformed, or not a finite share from 0 to 100)."""
     try:
         with open(PRESSURE_FILE, encoding="ascii") as f:
             for line in f:
@@ -282,7 +282,11 @@ def memory_pressure() -> tuple[float | None, str]:
                         name, _, value = field.partition("=")
                         if name == "avg10":
                             full = float(value)
-                            return (full, "") if full == full else (None, f"{PRESSURE_FILE} says avg10={value}")
+                            # A share of time: finite, from 0 to 100. Anything else (NaN, -1, -inf, 101)
+                            # is a reading that cannot be trusted, so it counts as unreadable.
+                            if 0.0 <= full <= 100.0:
+                                return full, ""
+                            return None, f"{PRESSURE_FILE} says avg10={value}, not a share from 0 to 100"
     except (OSError, ValueError, UnicodeDecodeError) as e:
         return None, f"cannot read {PRESSURE_FILE}: {e}"
     return None, f"{PRESSURE_FILE} has no `full avg10`"
