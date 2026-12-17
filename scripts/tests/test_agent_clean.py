@@ -37,6 +37,7 @@ import threading
 import time
 import types
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
@@ -3202,6 +3203,96 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"not run while {b} is staged", out.getvalue())
         self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
 
+    # Sol's check of 4b49f624: whatever the walk of a staged copy does not examine fully counts as a
+    # worktree of any repository, never as "no worktree".
+
+    def session_worktree_left_staged(self, make: Callable[[Path, Path], Path], *patches: Any) -> tuple[Path, Path, str]:
+        """A repository with worktree a in its worktree root, and a session-tmp candidate MAKE(session,
+        main) holding another of its worktrees, whose rm fails: session-tmp, then the worktrees step,
+        under PATCHES. The repository, the candidate, and what they said."""
+        main, trees = self.worktrees("a")
+        session = self.root / "session"
+        session.mkdir()
+        candidate = make(session, main)
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(candidate) else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}),
+                          mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out), *patches):
+                _ = stack.enter_context(patch)
+            _ = self.folders(candidate)
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        return main, candidate, out.getvalue()
+
+    def test_a_symlinked_git_file_counts_as_any_repository(self) -> None:
+        # b's .git a symlink to its gitfile, which git follows: the walk recorded nothing.
+        def make(session: Path, main: Path) -> Path:
+            b = session / "b"
+            _ = self.git("worktree", "add", "-q", "--detach", str(b), cwd=main)
+            os.rename(b / ".git", b / "gitfile")
+            (b / ".git").symlink_to("gitfile")
+            return b
+
+        main, b, said = self.session_worktree_left_staged(make)
+        self.assertIn(f"not run while {b} is staged", said)
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    def test_a_worktree_inside_a_git_directory_is_found(self) -> None:
+        # A linked worktree inside a .git directory of the candidate: the walk skipped .git directories.
+        def make(session: Path, main: Path) -> Path:
+            x = session / "x"
+            (x / ".git").mkdir(parents=True)
+            _ = self.git("worktree", "add", "-q", "--detach", str(x / ".git" / "inner"), cwd=main)
+            return x
+
+        main, x, said = self.session_worktree_left_staged(make)
+        self.assertIn(f"not run while {x} is staged", said)
+        self.assertIn("inner", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+
+    def test_a_subtree_on_another_filesystem_counts_as_any_repository(self) -> None:
+        # A filesystem mounted in the candidate (stood in for: the staged copy's own device reads
+        # differently from its children's) is not walked: it may hold any worktree.
+        def make(session: Path, main: Path) -> Path:
+            x = session / "x"
+            x.mkdir()
+            _ = self.git("worktree", "add", "-q", "--detach", str(x / "w"), cwd=main)
+            return x
+
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            st = real_lstat(path, *args, **kwargs)
+            if Path(os.fsdecode(path)).parent == self.staging:  # the staged copy: another device than its children
+                fields = list(st)
+                fields[2] = st.st_dev + 1
+                return os.stat_result(fields)
+            return st
+
+        main, x, said = self.session_worktree_left_staged(make, mock.patch("os.lstat", side_effect=lstat))
+        self.assertIn(f"not run while {x} is staged", said)
+        self.assertIn("w", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+
+    def test_a_repository_path_that_is_not_utf8_never_strands_a_candidate(self) -> None:
+        # A repository at a path with byte 0xff, its worktree under session-tmp: reading the gitfile
+        # raised before the candidate was registered, so it stayed staged with nothing to decide it.
+        main = self.pushed_clone(self.root / os.fsdecode(b"repo\xff"))
+        session = self.root / "session"
+        session.mkdir()
+        b = session / "b"
+        _ = self.git("worktree", "add", "-q", "--detach", str(b), cwd=main)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            step = self.folders(b)
+        self.assertEqual(self.staged(), [], out.getvalue())
+        self.assertFalse(b.exists())
+        self.assertEqual(step.removed, 1)
+
     def test_a_worktree_swapped_in_before_its_move_is_judged_by_its_staged_copy(self) -> None:
         # Sol's check of 2c11219f: the repository was recorded from the candidate before its move.
         # a-swap, a worktree of A, was replaced by a worktree of B before the move; its rm failed,
@@ -3367,6 +3458,32 @@ class InProcess(unittest.TestCase):
         self.assertTrue(q.exists(), said)
         self.assertFalse(hidden.exists())
         self.assertIn(f"{q} is staged for {hidden}, which is under no root", said)
+
+    def test_recovery_checks_every_part_the_expansion_has_by_identity(self) -> None:
+        # Sol's check of 4b49f624: allowed is a bind of disk/outside, another mount covers
+        # allowed/branch, and the setting is allowed/*/.worktrees: allowed's identity placed
+        # disk/outside/branch/.worktrees/victim, though the expansion's allowed/branch is another
+        # directory. Stood in for: allowed a symlink to disk/outside, and allowed/branch's stat that
+        # of the covering mount's root.
+        T = self.root
+        (T / "disk" / "outside" / "branch").mkdir(parents=True)
+        (T / "cover").mkdir()
+        (T / "allowed").symlink_to(T / "disk" / "outside")
+        victim = T / "disk" / "outside" / "branch" / ".worktrees" / "victim"
+        q = self.quarantined(victim)
+        q.mkdir()
+        real_stat = os.stat
+
+        def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(T / "allowed" / "branch"):
+                return real_stat(T / "cover", *args, **kwargs)
+            return real_stat(path, *args, **kwargs)
+
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(T / "allowed" / "*" / ".worktrees")},
+                            mock.patch("os.stat", side_effect=stat))
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(victim.exists())
+        self.assertIn(f"{q} is staged for {victim}, which is under no root", said)
 
     def test_recovery_wildcards_take_no_leading_dot(self) -> None:
         # Only projects/*/.worktrees: glob's * takes no leading dot, so projects/.private is no root.
