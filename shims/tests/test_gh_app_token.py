@@ -294,6 +294,21 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), "https://broker.example.test")
 
+    def test_the_client_gets_broker_env_s_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self):
+        # A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, and omp's eval
+        # kernel drops DOTFILES_DIR and every AGENT_SECRETS_ variable: broker-url.sh then read
+        # $HOME/.dotfiles/agent-secrets/broker.env, failed, and the client never ran. The broker.env beside this
+        # checkout's broker-url.sh is the one read.
+        committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
+        without = {name: value for name, value in os.environ.items()
+                   if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS")) and name != "DOTFILES_DIR"}
+        without["HOME"] = self.temp_dir.name
+        self.assertFalse((Path(self.temp_dir.name) / ".dotfiles").exists())
+        with patch.dict(os.environ, without, clear=True):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), committed)
+
     def test_owner_precedence_uses_flag_then_env_then_path(self):
         request = {"path": "path-owner/repo.git"}
         with patch.dict(os.environ, {"GH_APP_OWNER": "environment-owner"}):
