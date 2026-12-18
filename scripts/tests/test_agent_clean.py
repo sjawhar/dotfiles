@@ -1231,6 +1231,10 @@ def load_agent_clean() -> Any:
     return module
 
 
+# The cases of test_a_process_that_changes_while_it_is_read_is_read_again_whole that remap like git.
+GIT = ("keeps changing", "moves in its last read", "never settles")
+
+
 @final
 class HostScan(unittest.TestCase):
     """The host scan, called in this process: its socket tables, with `sleep`s or a thread put in a
@@ -2136,6 +2140,55 @@ class HostScan(unittest.TestCase):
             self.assertEqual(scan.problems, [])
             self.assertIsNotNone(scan.user_of(str(dead / "inside")))
 
+    def test_a_handle_moved_to_a_new_fd_in_the_settling_read_is_held(self) -> None:
+        # Sol's check of 514da67a: three reads stop at an unrelated fd 3, gone at its look, before fd 50
+        # is reached; in the read that settles the process, it moves fd 50, which holds a file in the
+        # candidate, to fd 60, which the listing did not have, and closes 50. 50's absence was taken as
+        # safe and 60 never read. The table is listed again now, and each number new to it read.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "inside").write_text("x", encoding="utf-8")
+            other = Path(tmp) / "unrelated"
+            _ = other.write_text("y", encoding="utf-8")
+            mnt = self.real_mount_id(dead)
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), other, mnt)
+            fds, infos = proc / "4242" / "fd", proc / "4242" / "fdinfo"
+            (fds / "50").symlink_to(dead / "inside")
+            _ = shutil.copyfile(infos / "3", infos / "50")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            real_readlink, real_listdir = os.readlink, os.listdir
+            looks: dict[str, int] = {"3": 0, "50": 0}
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+                name = os.path.basename(str(path))
+                if os.path.dirname(str(path)) == str(fds) and name in looks:
+                    looks[name] += 1
+                    if name == "3" and looks["3"] <= m.READS:
+                        raise FileNotFoundError(2, "No such file or directory", str(path))  # each earlier read stops here
+                    if name == "50" and looks["50"] == 1:  # the read that settles it: dup2(50, 60), close(50)
+                        (fds / "60").symlink_to(dead / "inside")
+                        _ = shutil.copyfile(infos / "50", infos / "60")
+                        (fds / "50").unlink()
+                        (infos / "50").unlink()
+                        raise FileNotFoundError(2, "No such file or directory", str(path))
+                return real_readlink(path, *args, **kwargs)
+
+            def listdir(path: Any = ".") -> Any:  # the table in number order: 3 comes before 50
+                found = real_listdir(path)
+                return sorted(found, key=int) if str(path) == str(fds) else found
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                    mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(looks, {"3": m.READS + 1, "50": 1})
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.user_of(str(dead / "inside")))
+
     def test_a_link_whose_name_is_longer_than_the_kernel_gives_is_held_by_its_inode(self) -> None:
         # sami-devbox, the dry run of 55585ab7: scratch-mktemp stopped at entry 46 of 8,538 on "could
         # not be read whole: [Errno 36] File name too long: /proc/2363504/fd/1999", an fd open on a
@@ -2232,8 +2285,9 @@ class HostScan(unittest.TestCase):
         # read again whole (executable, every thread's working directory and root, fds, maps, each
         # checked afresh). One that keeps changing past the third read (git remapping its pack windows)
         # does not stop the read: what it was seen to hold, in every read, is held by its inode, and in
-        # the read that settles it a map gone at its look and no longer listed holds nothing.
-        for case in ("remapped", "exec", "keeps changing", "never settles"):
+        # the read that settles it a map gone at its look and no longer listed has the ranges new to
+        # the maps read in its place.
+        for case in ("remapped", "exec", "keeps changing", "moves in its last read", "never settles"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 dead = Path(tmp) / "dead"
                 dead.mkdir()
@@ -2256,7 +2310,7 @@ class HostScan(unittest.TestCase):
                 (d / "map_files").mkdir()
                 named = "/open" if case == "remapped" else str(old_image)
                 # A process that keeps changing (git) also maps a pack that stays put, read in every read.
-                stable = f"000f0000-000f1000 r--p 00000000 00:00 0 {pack}\n" if case in ("keeps changing", "never settles") else ""
+                stable = f"000f0000-000f1000 r--p 00000000 00:00 0 {pack}\n" if case in GIT else ""
                 _ = (worker / "maps").write_text(stable + f"00001000-00002000 r--p 00000000 00:00 0 {named}\n", encoding="utf-8")
                 (d / "map_files" / "1000-2000").symlink_to(live if case == "remapped" else old_image)
                 (d / "map_files" / "f0000-f1000").symlink_to(pack)
@@ -2269,7 +2323,8 @@ class HostScan(unittest.TestCase):
                          new_image: Path = new_image, moves: list[int] = moves, pack: Path = pack, **kwargs: Any) -> Any:
                     p = Path(str(path))
                     if p.parent == d / "map_files" and p.name != "f0000-f1000" and (
-                            moves[0] == 0 or (case == "keeps changing" and moves[0] < 3) or case == "never settles"):
+                            moves[0] == 0 or (case == "keeps changing" and moves[0] < 3) or case == "never settles"
+                            or (case == "moves in its last read" and moves[0] < 4)):
                         moves[0] += 1  # the range goes; what replaces it is mapped elsewhere
                         start = 0x1000 * (2 * moves[0] + 1)
                         ranged = f"{start:x}-{start + 0x1000:x}"
@@ -2277,11 +2332,11 @@ class HostScan(unittest.TestCase):
                             (worker / "exe").unlink()
                             (worker / "exe").symlink_to(new_image)
                         target, named = (live, "/open") if case != "exec" else (new_image, str(new_image))
-                        if case in ("keeps changing", "never settles"):  # git: its last window is the new image
+                        if case in GIT:  # git: its third window is the new image
                             window = pack.with_name(f"window-{moves[0]}")  # another window of it, outside dead
                             _ = window.write_text("x", encoding="utf-8")
                             target, named = (new_image, str(new_image)) if moves[0] == 3 else (window, str(window))
-                        stable = f"000f0000-000f1000 r--p 0 00:00 0 {pack}\n" if case in ("keeps changing", "never settles") else ""
+                        stable = f"000f0000-000f1000 r--p 0 00:00 0 {pack}\n" if case in GIT else ""
                         _ = (worker / "maps").write_text(stable + f"{start:08x}-{start + 0x1000:08x} r--p 0 00:00 0 {named}\n",
                                                          encoding="utf-8")
                         (d / "map_files" / ranged).symlink_to(target)
@@ -2303,10 +2358,14 @@ class HostScan(unittest.TestCase):
                     self.assertEqual(scan.problems, [])
                     self.assertTrue(any(c.startswith("4242 (") for c in scan.changing), scan.changing)
                     self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
-                else:  # the box dry run of a05083af: git's .git object, unmapped at every look, stopped stale-tmp.
-                    # The read that settles it skips a map its maps no longer list: unmapped, it holds nothing.
+                elif case == "moves in its last read":  # the box dry run of a05083af: git's .git object, unmapped
+                    # at its look in the read that settles it, stopped stale-tmp; and Sol's check of 514da67a:
+                    # its absence alone says nothing. The maps are read again, and the range new to them read.
                     self.assertEqual(scan.problems, [])
-                    self.assertTrue(any(c.startswith("4242 (") for c in scan.changing), scan.changing)
+                    window = os.stat(Path(tmp) / "window-4")
+                    self.assertIn((window.st_dev, window.st_ino), scan.inodes)
+                else:  # moved at every look, a new range each time: past FD_LOOKS readings, the read stops
+                    self.assertTrue(any(f"listed new ranges each of {m.FD_LOOKS} times" in p for p in scan.problems), scan.problems)
 
     def test_a_sandbox_view_holds_by_inode_only_the_candidate_it_is_in(self) -> None:
         # The first run of #504 on sami-devbox: Bazel's linux-sandbox processes, each in a mount
@@ -5377,6 +5436,32 @@ class InProcess(unittest.TestCase):
                          [("session-tmp", True, "paused out on memory pressure")])
         tell.assert_called_once()
         self.assertIn("session-tmp (paused out on memory pressure) failed", tell.call_args.args[0])
+
+    def test_taking_sigterm_leaves_nothing_changed_when_it_fails_or_is_interrupted(self) -> None:
+        # Sol's check of 514da67a: a helper thread that failed to start left SIGTERM blocked and
+        # SIGUSR1's handler changed; and a SIGTERM while the helper stopped (Terminated, raised in
+        # thread.join) left both changed too. A setup that fails part way is undone now, and the end
+        # puts both back whatever happens.
+        before_handler = signal.getsignal(signal.SIGUSR1)
+        before_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+        def as_before() -> None:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, before_mask)
+            signal.signal(signal.SIGUSR1, before_handler)
+
+        self.addCleanup(as_before)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(RuntimeError):
+                _ = self.m.take_sigterm()
+        self.assertEqual((signal.pthread_sigmask(signal.SIG_BLOCK, []), signal.getsignal(signal.SIGUSR1)),
+                         (before_mask, before_handler))
+        put_back = self.m.take_sigterm()
+        self.assertIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        with mock.patch.object(threading.Thread, "join", side_effect=self.m.Terminated("SIGTERM from a test")):
+            with self.assertRaises(self.m.Terminated):
+                put_back()
+        self.assertEqual((signal.pthread_sigmask(signal.SIG_BLOCK, []), signal.getsignal(signal.SIGUSR1)),
+                         (before_mask, before_handler))
 
     def test_a_step_that_raises_still_logs_and_tells(self) -> None:
         # Sol's review of 2b28d28f: a run that raised wrote no log line and sent no notice.

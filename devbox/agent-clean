@@ -53,11 +53,12 @@ walked on its own filesystem, and kept when it is such an object or holds one. O
 inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. An fd or
 map gone when it is looked at (ENOENT) may have been moved to a number or range the read has not
 listed (dup2, then close; a remap): the whole process is read again, as one that changed while it
-was read. On the read that settles it, an fd or map gone at its look is skipped only when its
-table, or its process's maps, listed again, no longer have it (closed, unmapped: it holds nothing at
-that look); while it is listed again (closed and taken by another open, as a database does all the
-time, or a handle moved onto it) it is looked at again as what it is now, up to FD_LOOKS (10)
-times. A link whose name is longer than the kernel gives (over PATH_MAX) is held by the device and
+was read. On the read that settles it, an fd or map gone at its look whose table, or whose
+process's maps, listed again, no longer have it is not by that alone held by nothing: it may have
+moved, so each number or range they list now that they did not is read too, up to FD_LOOKS (10)
+such listings, past which the read is incomplete; while it is listed again (closed and taken by
+another open, as a database does all the time, or a handle moved onto it) it is looked at again as
+what it is now, up to FD_LOOKS times. A link whose name is longer than the kernel gives (over PATH_MAX) is held by the device and
 inode a stat through it reaches. An overlay's lower,
 upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
@@ -1449,16 +1450,21 @@ def own_fd(link: str) -> bool:
     return REAL_PROC and os.path.relpath(link, PROC).split(os.sep)[0] == str(os.getpid())
 
 
+class Gone(Exception):
+    """On the read that settles a process, an fd or map gone at its look that its table, or its
+    process's maps, no longer list: it may have been moved to a number or range they did not list
+    before (dup2 then close, a remap), so what they list now that they did not is read too (read_fds,
+    read_maps). MESSAGE says what vanished."""
+
+
 def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
     """After the fd LINK gave ENOENT (E) at a look, its table is listed again: True when the number is
-    no longer there (closed since: it holds nothing at that look), or its thread is gone or leaving;
-    False when the number is listed again, as when the fd was closed and its number taken by another
-    open, or a handle moved onto it (dup2) from a number this read may already have passed: it is to
-    be looked at again. A table that cannot be listed again makes the read incomplete (True, said).
-    An fd of this process is gone for good (own_fd)."""
+    no longer there, or its thread is gone or leaving; False when the number is listed again, as when
+    the fd was closed and its number taken by another open, or a handle moved onto it (dup2) from a
+    number this read may already have passed: it is to be looked at again. A table that cannot be
+    listed again makes the read incomplete (True, said). The number's absence alone says nothing is
+    held: the caller reads what the table lists now that it did not (read_fds)."""
     owner, number = os.path.split(link)
-    if own_fd(link):
-        return True
     try:
         return number not in os.listdir(owner)
     except (FileNotFoundError, ProcessLookupError):
@@ -1470,46 +1476,126 @@ def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
     return True
 
 
-def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling: bool) -> None:
+def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling: bool) -> bool:
     """Give ADD the file open at the fd LINK, with its fdinfo INFO (link_name). An fd gone when it is
     looked at (ENOENT) may have been moved to another number (dup2, then close), one this read's
     listing has not got: the whole process is read again (Changed), up to READS times. On the read
-    that settles it (SETTLING), what every read saw is held by its inode, and such an fd is skipped
-    only when its table, listed again, no longer has its number (fd_gone); while the number is listed
-    again it is looked at again, as what it is now, up to FD_LOOKS times, and past that the read is
-    incomplete for it. This process's own fds are never read again for that (own_fd)."""
+    that settles it (SETTLING), what every read saw is held by its inode; while its table, listed
+    again, still has its number, it is looked at again, as what it is now, up to FD_LOOKS times, and
+    past that the read is incomplete for it. True when the table no longer has it (fd_gone, Gone):
+    the caller then reads the numbers new to the table (read_fds). This process's own fds are never
+    read again for that (own_fd)."""
     last = f"{link} vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
             name = link_name(scan, link)
         except FileNotFoundError as e:
-            if not settling and not own_fd(link):
+            if own_fd(link):
+                return False
+            if not settling:
                 raise Changed(f"{link} was gone at its look") from e
             if fd_gone(scan, link, link, e):
-                return
+                return True
             continue
         if name is None:
-            return
+            return False
         try:
             add(name, "file", link, info)
-            return
+            return False
         except Reopened as e:
             last = str(e)
+        except Gone:
+            return True
     scan.problems.append(f"{last} (gone at each of {FD_LOOKS} looks, its number listed again each time)")
+    return False
 
 
-def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> None:
+def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, settling: bool) -> None:
+    """Every fd in the table FD_DIR, with its fdinfo in INFO_DIR (read_fd). When one gone at its look
+    is no longer listed, it may have been moved to a number the table did not list before: the table
+    is listed again and each number new to it read too, up to FD_LOOKS such listings that bring new
+    numbers; past that the read is incomplete."""
+    order = os.listdir(fd_dir)
+    known = set(order)
+    scan.fds += len(order)
+    listings = i = 0
+    while i < len(order):
+        fd = order[i]
+        i += 1
+        if not read_fd(scan, add, os.path.join(fd_dir, fd), os.path.join(info_dir, fd), settling):
+            continue
+        try:
+            new = [n for n in os.listdir(fd_dir) if n not in known]
+        except OSError as e:
+            if not (isinstance(e, (FileNotFoundError, ProcessLookupError)) and leaving_or_unread(os.path.dirname(fd_dir))):
+                scan.problems.append(f"cannot list {fd_dir} again after an fd of it vanished: {e}")
+            return
+        if not new:
+            continue
+        listings += 1
+        if listings > FD_LOOKS:
+            scan.problems.append(f"{fd_dir} listed new fds each of {FD_LOOKS} times one of it vanished")
+            return
+        known.update(new)
+        order.extend(new)
+        scan.fds += len(new)
+
+
+def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> bool:
     """Give ADD the mapped file PATH, through its map_files LINK. A map gone at its look whose range
     the process's maps list again is looked at again (Reopened), up to FD_LOOKS times, as read_fd
-    looks at an fd; one they no longer list was unmapped, and holds nothing at that look."""
+    looks at an fd. True when they no longer list it (Gone): the caller then reads the mappings new
+    to them (read_maps)."""
     last = f"{link} ({path}) vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
             add(path, "file", link)
-            return
+            return False
         except Reopened as e:
             last = str(e)
+        except Gone:
+            return True
     scan.problems.append(f"{last} (gone at each of {FD_LOOKS} looks, its range listed again each time)")
+    return False
+
+
+def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str) -> None:
+    """The files the process at D maps, from its maps read through SRC: each mapped file through its
+    first range's map_files link (read_map), by the device and inode maps gives it, not its name
+    alone (a file replaced at the same name and mapped again is another file); a later range of it by
+    its name. map_files is the process's (a thread has none). When a map gone at its look is no longer
+    listed, it may have moved (a remap): the maps are read again and each range new to them read too,
+    a mapping whose look failed through its new range's link, up to FD_LOOKS such readings that bring
+    new ranges; past that the read is incomplete. OSError when the maps cannot be read."""
+    def listing() -> list[list[str]]:
+        with open(os.path.join(src, "maps"), "rb") as f:
+            lines = f.read().decode(errors="replace").splitlines()
+        return [parts for parts in (line.split(None, 5) for line in lines) if len(parts) == 6]
+
+    order = listing()
+    ranges = {parts[0] for parts in order}
+    mapped: set[tuple[str, str, str]] = set()
+    readings = i = 0
+    while i < len(order):
+        parts = order[i]
+        i += 1
+        mapping = (parts[3], parts[4], parts[5])
+        if mapping in mapped:
+            add(parts[5], "file")
+            continue
+        mapped.add(mapping)
+        if not read_map(scan, add, parts[5], os.path.join(d, "map_files", map_range(parts[0]))):
+            continue
+        mapped.discard(mapping)  # never looked at: its new range, if it has one, is read through its link
+        new = [p for p in listing() if p[0] not in ranges]
+        if not new:
+            continue
+        readings += 1
+        if readings > FD_LOOKS:
+            scan.problems.append(f"the maps of {d} listed new ranges each of {FD_LOOKS} times one of them vanished")
+            return
+        ranges.update(p[0] for p in new)
+        order.extend(new)
 
 
 class UnreadThread(Exception):
@@ -1568,32 +1654,13 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             # A thread with an fd table of its own holds files its process's table does not show.
             if tid == src_tid or shares_files(src_tid, tid):
                 continue
-            fds = os.listdir(os.path.join(task, "fd"))
-            scan.fds += len(fds)
-            for fd in fds:
-                read_fd(scan, task_add, os.path.join(task, "fd", fd), os.path.join(task, "fdinfo", fd), settling)
+            read_fds(scan, task_add, os.path.join(task, "fd"), os.path.join(task, "fdinfo"), settling)
         except OSError as e:
             if isinstance(e, (FileNotFoundError, ProcessLookupError)) and exited(task):
                 continue  # the thread exited, or began to, while it was read: it holds nothing
             raise UnreadThread(task, e) from e
-    fd_dir = os.path.join(src, "fd")
-    fds = os.listdir(fd_dir)
-    scan.fds += len(fds)
-    for fd in fds:
-        read_fd(scan, add, os.path.join(fd_dir, fd), os.path.join(src, "fdinfo", fd), settling)
-    mapped: set[tuple[str, str, str]] = set()
-    with open(os.path.join(src, "maps"), "rb") as f:
-        for line in f.read().decode(errors="replace").splitlines():
-            parts = line.split(None, 5)
-            if len(parts) == 6:  # each mapped file is checked once, through its first range
-                # By the device and inode maps gives it, not its name alone: a file replaced at the
-                # same name and mapped again is another file. map_files is the process's (a thread has none).
-                mapping = (parts[3], parts[4], parts[5])
-                if mapping in mapped:
-                    add(parts[5], "file")
-                else:
-                    read_map(scan, add, parts[5], os.path.join(d, "map_files", map_range(parts[0])))
-                mapped.add(mapping)
+    read_fds(scan, add, os.path.join(src, "fd"), os.path.join(src, "fdinfo"), settling)
+    read_maps(scan, add, d, src)
     if not texts:  # a process in another root or pid namespace: its names are not resolved here
         return
     add_cmdline(scan, src, add)
@@ -1699,10 +1766,12 @@ def scan_host(scan: Scan) -> None:
                 return
             if table in ("fd", "map_files"):
                 if table == "fd" and isinstance(e, FileNotFoundError):
-                    if not settling[0] and not own_fd(link):  # moved to a number not listed yet, maybe: read it all again
+                    if own_fd(link):
+                        return  # one of this process's own passing handles
+                    if not settling[0]:  # moved to a number not listed yet, maybe: read it all again
                         raise Changed(f"{link} ({path}) was gone at its look")
                     if fd_gone(scan, link, f"{link} ({path})", e):
-                        return  # closed since its table was listed: it holds nothing at this look
+                        raise Gone(f"{link} ({path}) is no longer listed")  # the numbers new to its table are read (read_fds)
                     raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again (read_fd)
                 owner = os.path.dirname(owner)
             if table == "map_files":
@@ -1712,12 +1781,14 @@ def scan_host(scan: Scan) -> None:
                     reader = live_dir(owner)
                     if reader is None:
                         return  # every thread of it is leaving
-                    if not settling[0] and not own_fd(link):
+                    if own_fd(link):
+                        return  # this process's own map
+                    if not settling[0]:
                         # What replaced it (a remap, an exec) was never read: read it all again.
                         raise Changed(f"{link} ({path}) was gone at its look")
                     with open(os.path.join(reader, "maps"), "rb") as f:
                         if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
-                            return  # unmapped since: it holds nothing at this look
+                            raise Gone(f"{link} ({path}) is no longer mapped")  # the ranges new to its maps are read (read_maps)
                     raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again
                 except (FileNotFoundError, ProcessLookupError):
                     pass  # gone or going: asked below
@@ -3796,8 +3867,6 @@ def take_sigterm() -> Callable[[], None]:
     would pass to every process the caller starts after (a test calling main, say)."""
     main_thread = threading.main_thread().ident
     assert main_thread is not None
-    previous = signal.signal(signal.SIGUSR1, terminated)
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     done = threading.Event()
 
     def wait() -> None:
@@ -3809,13 +3878,27 @@ def take_sigterm() -> Callable[[], None]:
                 return
 
     thread = threading.Thread(target=wait, name="sigterm", daemon=True)
-    thread.start()
+    previous = signal.signal(signal.SIGUSR1, terminated)
+    mask: set[int | signal.Signals] | None = None
+
+    def restore() -> None:
+        if mask is not None:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        signal.signal(signal.SIGUSR1, previous if previous is not None else signal.SIG_DFL)
+
+    try:  # a setup that fails part way is undone
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        thread.start()
+    except BaseException:
+        restore()
+        raise
 
     def put_back() -> None:
-        done.set()
-        thread.join()
-        _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        signal.signal(signal.SIGUSR1, previous if previous is not None else signal.SIG_DFL)
+        try:  # a SIGTERM while the thread stops (Terminated, raised here) still leaves all as it was
+            done.set()
+            thread.join()
+        finally:
+            restore()
 
     return put_back
 
