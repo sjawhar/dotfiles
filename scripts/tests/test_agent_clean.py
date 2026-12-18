@@ -2252,6 +2252,14 @@ class HostScan(unittest.TestCase):
         """A scan of a scratch /proc holding process 4242, its root the scratch viewroot under TMP, its
         working directory CWD, its arguments ARGS and environment ENVIRON; in another mount namespace,
         or with SAME_NAMESPACE this one, chrooted."""
+        m = self.scratch_view_module(tmp, cwd, args, same_namespace, environ)
+        scan = m.Scan()
+        m.scan_host(scan)
+        scan.finish()
+        return scan
+
+    def scratch_view_module(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"") -> Any:
+        """agent-clean, reading the scratch /proc scratch_view_process describes, staging under TMP."""
         view = Path(tmp) / "viewroot"
         st = os.stat(tmp)
         dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
@@ -2270,11 +2278,49 @@ class HostScan(unittest.TestCase):
         _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
                                          encoding="utf-8")
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
-            m = load_agent_clean()
-        scan = m.Scan()
-        m.scan_host(scan)
-        scan.finish()
-        return scan
+            return load_agent_clean()
+
+    def test_a_folder_a_view_starts_naming_after_the_first_read_is_kept_when_staged(self) -> None:
+        # The reader of eaefca75 (fx4): the read that decides a staged folder walks after the move, so
+        # the walk stops at the parent with the folder's name left over; held by the parent's inode,
+        # nothing kept the folder, and it went. A process of another mount namespace that starts
+        # naming it after take()'s read now keeps it by the parent and the name; one of this
+        # namespace, chrooted, by the name, as before.
+        cases = {
+            "another namespace, a relative argument": (False, b"tool\0../sessions/active\0", b"", "workspace/sessions"),
+            "this namespace, chrooted, a relative argument": (True, b"tool\0../sessions/active\0", b"", "workspace/sessions"),
+            "another namespace, LOOKUP= with a tail not there yet": (
+                False, b"tool\0", b"LOOKUP=/workspace/reference/../active/not-created\0", "sessions"),
+        }
+        for case, (same, args, environ, parent) in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                view = Path(tmp) / "viewroot"
+                sessions = view / parent
+                active = sessions / "active"
+                (active / "work").mkdir(parents=True)
+                (view / "workspace" / "deep").mkdir(parents=True)
+                (view / "sessions" / "x").mkdir(parents=True)
+                (view / "workspace" / "reference").symlink_to("/sessions/x")  # absolute: right only inside the view
+                m = self.scratch_view_module(tmp, view / "workspace" / "deep", args, same, environ)
+                empty = m.Scan()
+                empty.finish()
+                reads = [empty]
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False, m: Any = m, reads: list[Any] = reads) -> Any:
+                    if reads:
+                        return reads.pop()  # the first read: before the process names the folder
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    return scan
+
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(Path(tmp) / ".staging")}), \
+                        mock.patch.object(m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = m.Step("session-tmp", True)
+                    _ = step.take(str(active), str(sessions))
+                    step.flush()
+                self.assertTrue((active / "work").is_dir(), out.getvalue())
+                self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
 
     def test_a_working_directory_read_as_deleted_still_resolves_its_arguments(self) -> None:
         # Sol's check of 0a9754f8: a relative argument was skipped when the working directory read
@@ -2320,8 +2366,7 @@ class HostScan(unittest.TestCase):
             (view / "workspace").mkdir()
             (view / "workspace" / "link").symlink_to("/sessions/active")  # absolute: right only inside its root
             scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0link\0", same_namespace=True)
-            held = os.stat(active)
-            self.assertIn((held.st_dev, held.st_ino), scan.inodes, scan.problems)
+            self.assertIsNotNone(scan.user_of(str(active)), scan.problems)  # by name: its handles are named from this namespace's root
 
     def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
         # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
@@ -3747,6 +3792,43 @@ class InProcess(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_SESSION_ROOTS": str(point / "session")}), \
                 mock.patch.object(self.m, "mountinfo", return_value=mounts), mock.patch("os.lstat", side_effect=lstat):
             self.assertEqual(self.m.stagings(), sorted([str(point / ".agent-clean-staging"), str(earlier / ".agent-clean-staging")]))
+
+    def test_no_user_can_make_the_staging_search_fail(self) -> None:
+        # The reader of eaefca75 (fx5): a box user's own .agent-clean-staging on a tmpfs failed every
+        # recovery, and a FUSE mount refusing root (EACCES), or a dead one (ENOTCONN), made the search
+        # raise, stopping every prune. A staging directory not the run's user's with mode 0700, which
+        # no run staged into, and a FUSE or network mount whose root cannot be read are passed over,
+        # and said.
+        shm, fuse, dead = self.root / "shm", self.root / "fuse", self.root / "dead"
+        (shm / ".agent-clean-staging" / "1.abc.L2V0Yy9wYXNzd2Q").mkdir(parents=True)
+        os.chmod(shm / ".agent-clean-staging", 0o755)  # anyone's, not a staging directory of the run's user
+        for d in (fuse, dead):
+            d.mkdir()
+        table = self.root / "mountinfo"
+        _ = table.write_text(f"3 1 0:40 / {shm} rw - tmpfs tmpfs rw\n4 1 0:41 / {fuse} rw - fuse.sshfs host: rw\n"
+                             f"5 1 0:42 / {dead} rw - fuse fuse rw\n", encoding="utf-8")
+        mounts = self.m.mountinfo(str(table))
+        real_stat, real_lstat = os.stat, os.lstat
+
+        def refused(real: Any, path: Any, *args: Any, **kwargs: Any) -> Any:
+            p = os.fsdecode(path)
+            if p == str(fuse) or p.startswith(str(fuse) + "/"):
+                raise PermissionError(errno.EACCES, "Permission denied", p)
+            if p == str(dead) or p.startswith(str(dead) + "/"):
+                raise OSError(errno.ENOTCONN, "Transport endpoint is not connected", p)
+            return real(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
+                mock.patch("os.stat", side_effect=lambda p, *a, **k: refused(real_stat, p, *a, **k)), \
+                mock.patch("os.lstat", side_effect=lambda p, *a, **k: refused(real_lstat, p, *a, **k)), contextlib.redirect_stdout(out):
+            self.assertEqual(self.m.staged(), [])
+            self.assertTrue(self.m.restore_leftovers())
+        said = out.getvalue()
+        self.assertIn(f"not looking in {shm / '.agent-clean-staging'}", said)
+        self.assertIn(f"on {fuse} (fuse.sshfs), which cannot be read", said)
+        self.assertIn(f"on {dead} (fuse), which cannot be read", said)
+        self.assertTrue((shm / ".agent-clean-staging" / "1.abc.L2V0Yy9wYXNzd2Q").is_dir())
 
     def test_a_root_glob_that_matches_a_dangling_symlink_never_stops_recovery(self) -> None:
         # The reader of 684737ad: a glob of a root setting matching a dangling symlink made the search
