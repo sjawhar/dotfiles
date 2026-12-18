@@ -54,15 +54,19 @@ inode cannot be known (a link of a live thread that vanished) makes the scan inc
 process's fd tables and maps are read a number or range at a time, so a handle can move while they
 are read (dup2 then close, a remap) onto a number or range already read, or to one not listed yet.
 So after a table is read it is checked again: each number's object, by the device and inode a stat
-through its link gives, against the stat taken before its name was read, and the numbers listed;
+through its link gives, against the stat taken before its name was read (the name is judged against
+that very object, so a handle swapped out and back around the name is held by its inode), and the
+numbers listed (one read as nothing, closed at its look, is read again when listed);
 and the maps are read again and compared range by range (the device, inode and path the kernel
 gives each range). An fd or map gone at its look, or a table or maps that are not the same when
 checked again (a number or range new, gone, or on another object), reads the whole process again,
 as one that changed while it was read. On the read that settles it, what every read saw is held by
 its inode; an fd or map gone at its look that is listed again (closed and taken by another open, as
 a database does all the time, or a handle moved onto it) is looked at again as what it is now, up
-to FD_LOOKS (10) times; what differs at the check is read, and the table or maps checked again, up
-to FD_LOOKS times. A process that has not settled then (one opening thousands of files a second, a
+to FD_LOOKS (10) times; what differs at the check is read, and the table or maps checked again,
+until the process has been found changed at CHECKS (3) checks in all its reads, or a table has
+listed more distinct numbers than twice its first listing and 1024 (its new numbers read first). A
+process that has not settled then (one opening thousands of files a second, a
 busy build or database) fails closed for itself only: everything any read of it showed (each fd,
 map, working directory, root and executable, in any read or check) is held by its device and inode,
 with what its arguments and environment reach, and the scan goes on; the run names it on an
@@ -737,7 +741,11 @@ class Scan:
         # Why the process being read did not settle on the read that settles it (its fd tables or maps
         # still changing at every check: read_fds, read_maps), and each such process, for the run's line.
         self.restless: list[str] = []
+        self.mismatches = 0
         self.unsettled: list[str] = []
+        # What a stat of a link of the process being read reached, outside check() (read_fd, fds_changed),
+        # for what every read of it showed (scan_host sets it per process).
+        self.saw: Callable[[os.stat_result, str], None] = lambda st, link: None
         self.ordered: list[str] = []
         self.processes = 0
         self.fds = 0
@@ -1443,6 +1451,10 @@ class Changed(Exception):
 # How many times a process that keeps changing while it is read is read before the read is
 # incomplete.
 READS = 3
+# How many checks of a process's fd tables and maps after its reads may find them changed, in all its
+# reads, before the read that settles it stops checking and takes it as unsettled (read_fds, read_maps):
+# each check stats every fd, and what any read showed is held either way.
+CHECKS = 3
 
 
 def link_name(scan: Scan, link: str) -> str | None:
@@ -1518,6 +1530,8 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
     for _ in range(FD_LOOKS):
         try:
             st = os.stat(link) if CHECK_LINKS else None  # follows the fd whatever the length of its name
+            if st is not None:
+                scan.saw(st, link)
             name = link_name(scan, link)
         except FileNotFoundError as e:
             if own_fd(link):
@@ -1531,7 +1545,7 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
         if name is None:
             return ident
         try:
-            add(name, "file", link, info)
+            add(name, "file", link, info, st)  # judged against the object this stat reached (check)
             return ident
         except Reopened as e:
             last = str(e)
@@ -1541,12 +1555,14 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
     return None
 
 
-def fds_changed(fd_dir: str, read: dict[str, tuple[int, int] | None]) -> tuple[list[str], str]:
+def fds_changed(scan: Scan, fd_dir: str, read: dict[str, tuple[int, int] | None]) -> tuple[list[str], str]:
     """The fd table FD_DIR checked against READ, what read_fd gave for each number it read: the
-    numbers to read (new to the table, or open on another object now, by device and inode), and why
-    the table is not the same, or "" when it is. A number READ has that is gone now is a difference
-    too: its handle may have been moved onto a number already checked. OSError when the table, or an
-    fd of it, cannot be read for any reason but an fd's absence."""
+    numbers to read (new to the table, open on another object now, by device and inode, or open now
+    where nothing was read: one closed at its look, a handle maybe moved onto it since), and why the
+    table is not the same, or "" when it is. A number READ has that is gone now is a difference too:
+    its handle may have been moved onto a number already checked. What each stat reaches is given to
+    Scan.saw. OSError when the table, or an fd of it, cannot be read for any reason but an fd's
+    absence."""
     to_read: list[str] = []
     why = ""
     now = os.listdir(fd_dir)
@@ -1560,7 +1576,8 @@ def fds_changed(fd_dir: str, read: dict[str, tuple[int, int] | None]) -> tuple[l
         except FileNotFoundError:
             why = why or f"fd {n} was closed"
             continue
-        if read[n] is not None and (st.st_dev, st.st_ino) != read[n]:
+        scan.saw(st, os.path.join(fd_dir, n))
+        if read[n] is None or (st.st_dev, st.st_ino) != read[n]:
             to_read.append(n)
             why = why or f"fd {n} is open on another object"
     gone = set(read) - set(now)
@@ -1576,12 +1593,12 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
     again, each number's object by device and inode against what was read (fds_changed): a handle
     moved onto a number already read (dup2) changes it, and one moved to a number not read yet is new
     to it. Any difference reads the whole process again (Changed), up to READS times; on the read that
-    settles it (SETTLING) what differs is read and the table checked again, up to FD_LOOKS times, or
-    until it has listed more distinct numbers than twice its first listing and 1024 (a churning table
-    reuses the lowest free numbers, a growing one does not); a table still not the same then is one
-    that did not settle (Scan.restless): what every read of the process showed is held by its inode
-    (scan_host). This process's own table, which its own listing changes, and a scratch /proc whose
-    links say nothing, are not checked again."""
+    settles it (SETTLING) what differs is read and the table checked again, until the process has been
+    found changed at CHECKS checks in all its reads, or the table has listed more distinct numbers than
+    twice its first listing and 1024 (a churning table reuses the lowest free numbers, a growing one
+    does not); a table still not the same then is one that did not settle (Scan.restless): what every
+    read of the process showed is held by its inode (scan_host). This process's own table, which its
+    own listing changes, and a scratch /proc whose links say nothing, are not checked again."""
     numbers = os.listdir(fd_dir)
     scan.fds += len(numbers)
     read: dict[str, tuple[int, int] | None] = {}
@@ -1590,21 +1607,23 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
     if not CHECK_LINKS or own_fd(os.path.join(fd_dir, "0")):
         return
     distinct, most = set(numbers), 2 * len(numbers) + 1024
-    why = ""
-    for _ in range(FD_LOOKS):
-        to_read, why = fds_changed(fd_dir, read)
+    while True:
+        if settling and scan.mismatches >= CHECKS:
+            scan.restless.append(f"its fd tables or maps were found changed at {scan.mismatches} checks after its reads")
+            return
+        to_read, why = fds_changed(scan, fd_dir, read)
         if not why:
             return
+        scan.mismatches += 1
         if not settling:
             raise Changed(f"{fd_dir} changed while it was read: {why}")
+        scan.fds += len(to_read)
+        for n in to_read:  # read before the bound below: a handle may have moved to any of them
+            read[n] = read_fd(scan, add, os.path.join(fd_dir, n), os.path.join(info_dir, n), settling)
         distinct.update(to_read)
         if len(distinct) > most:
             scan.restless.append(f"{fd_dir} listed {len(distinct)} distinct fds while it was checked again ({why})")
             return
-        scan.fds += len(to_read)
-        for n in to_read:
-            read[n] = read_fd(scan, add, os.path.join(fd_dir, n), os.path.join(info_dir, n), settling)
-    scan.restless.append(f"{fd_dir} was not the same at any of {FD_LOOKS} checks after the read ({why})")
 
 
 def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> None:
@@ -1632,9 +1651,10 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
     compared, range by range, with what was read (the device, inode and path the kernel gives each
     range): a mapping moved onto a range already read changes it, one moved elsewhere is new. Any
     difference reads the whole process again (Changed), up to READS times; on the read that settles it
-    (SETTLING) what differs is read and the maps compared again, up to FD_LOOKS times, and maps still
-    not the same then did not settle (Scan.restless): what every read of the process showed is held by
-    its inode (scan_host). OSError when the maps cannot be read."""
+    (SETTLING) what differs is read and the maps compared again, until the process has been found
+    changed at CHECKS checks in all its reads; maps still not the same then did not settle
+    (Scan.restless): what every read of the process showed is held by its inode (scan_host). OSError
+    when the maps cannot be read."""
     def listing() -> dict[str, tuple[str, str, str]]:
         """The file-backed ranges ([heap], [stack], [vvar], [vdso] have no file and no map_files entry)."""
         with open(os.path.join(src, "maps"), "rb") as f:
@@ -1656,15 +1676,18 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
     read(seen)
     if not CHECK_LINKS or own_fd(os.path.join(d, "map_files")):
         return
-    for _ in range(FD_LOOKS):
+    while True:
+        if settling and scan.mismatches >= CHECKS:
+            scan.restless.append(f"its fd tables or maps were found changed at {scan.mismatches} checks after its reads")
+            return
         now = listing()
         if now == seen:
             return
+        scan.mismatches += 1
         if not settling:
             raise Changed(f"the maps of {d} changed while they were read")
         read({r: m for r, m in now.items() if seen.get(r) != m})
         seen = now
-    scan.restless.append(f"the maps of {d} were not the same at any of {FD_LOOKS} readings after the read")
 
 
 class UnreadThread(Exception):
@@ -1789,12 +1812,17 @@ def scan_host(scan: Scan) -> None:
     # What the process being read has been seen to hold on a cleaned filesystem, by (device, inode),
     # across all its reads: what a process that kept changing holds (scan_host).
     seen: dict[tuple[int, int], str] = {}
+
+    def saw(st: os.stat_result, link: str) -> None:
+        """What a stat of LINK reached outside check(), as seen, on a filesystem a step cleans."""
+        if f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}" in spaces.cleaned:
+            seen.setdefault((st.st_dev, st.st_ino), link)
     # The last read of a process that kept changing (READS): what changed is held by its inode, and
     # nothing starts the read over again.
     settling: list[bool] = [False]
 
     def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str,
-              kind: str = "file", unclear: str | None = None) -> None:
+              kind: str = "file", unclear: str | None = None, given: os.stat_result | None = None) -> None:
         """What the process at THROUGH holds at LINK (named PATH), when it is on a filesystem a step
         cleans: on a mount its view's mountinfo shows (IDS), and the very file or directory (device and
         inode) at one of HOSTS, the host paths PATH was taken to. When it is not (a lazily detached
@@ -1875,7 +1903,9 @@ def scan_host(scan: Scan) -> None:
         root_link = os.path.join(through, "root")
         text = link[len(root_link):] if link.startswith(root_link + "/") else None
         try:
-            st = stat_in_root(root_link, text) if text is not None else os.stat(link)
+            # GIVEN: the stat read_fd took through LINK before its name was read, the object the check of
+            # the table after the read compares: the name is judged against that very object.
+            st = stat_in_root(root_link, text) if text is not None else given if given is not None else os.stat(link)
         except (FileNotFoundError, ProcessLookupError, NotADirectoryError) as e:
             vanished(e)
             return
@@ -1948,10 +1978,11 @@ def scan_host(scan: Scan) -> None:
         of its own (a later range of a mapped file, whose first range's link holds the file) adds
         nothing: neither is a reason the read is incomplete."""
         if view is None or (view[0] == spaces.own and view[1:] == spaces.own_root):
-            def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
+            def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
+                     given: os.stat_result | None = None) -> None:
                 scan.add(path, kind)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
-                    check(path, [path], link, info, spaces.host_ids, through, kind)
+                    check(path, [path], link, info, spaces.host_ids, through, kind, given=given)
             return held
         fresh = view not in spaces.tables
         table = spaces.table(view, through)
@@ -1970,7 +2001,8 @@ def scan_host(scan: Scan) -> None:
                         scan.add(under, "tree")
                         scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
 
-        def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
+        def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
+                       given: os.stat_result | None = None) -> None:
             scan.add(path, kind)
             if not path.startswith("/"):
                 return
@@ -1981,14 +2013,14 @@ def scan_host(scan: Scan) -> None:
                     unclear = (f"the process at {through} holds {path}, outside its root {spaces.roots[view]}: "
                                "where that is on the host is not known")
                     if link is not None:  # a name without a link is a later range of a file a link holds
-                        check(path, [], link, info, ids, through, kind, unclear)
+                        check(path, [], link, info, ids, through, kind, unclear, given)
                     return
             hidden = spaces.doubt(view, where)
             if hidden is not None:
                 unclear = (f"the process at {through} holds {path}, where its mounts hide a mount on a filesystem "
                            f"this cleans, at {hidden}: where it is on the host is not certain")
                 if link is not None:
-                    check(path, [], link, info, ids, through, kind, unclear)
+                    check(path, [], link, info, ids, through, kind, unclear, given)
                 else:  # text: the name as the process would reach it, through its own root
                     check(path, [], os.path.join(through, "root") + where, None, ids, through, kind, unclear)
                 return
@@ -1996,7 +2028,7 @@ def scan_host(scan: Scan) -> None:
             for host in hosts:
                 scan.add(host, kind)
             if link is not None and not path.endswith(" (deleted)"):
-                check(path, hosts, link, info, ids, through, kind)
+                check(path, hosts, link, info, ids, through, kind, given=given)
             elif link is None and kind == "named":
                 looked_up(where, hosts, through)
         return translated
@@ -2088,6 +2120,8 @@ def scan_host(scan: Scan) -> None:
             reads = 0
             seen.clear()
             settling[0] = False
+            scan.saw = saw
+            scan.mismatches = 0
             while True:
                 try:
                     if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
@@ -2108,8 +2142,8 @@ def scan_host(scan: Scan) -> None:
                         for key, why in seen.items():
                             scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
                     if scan.restless:  # a process that never settled fails closed for itself only
-                        scan.unsettled.append(f"{pid} ({process_name(d)}): {reads} reads, the last with up to {FD_LOOKS} "
-                                              f"checks; {len(seen)} objects it showed are held by their inode "
+                        scan.unsettled.append(f"{pid} ({process_name(d)}): {reads} reads, {scan.mismatches} checks found "
+                                              f"them changed; {len(seen)} objects it showed are held by their inode "
                                               f"({scan.restless[0]})")
                     break
                 except Changed as e:

@@ -77,7 +77,8 @@ memory, files and working directory), holds nothing and is skipped. A process's 
 are read one at a time, so a handle can move while they are read: after its fd tables and maps are
 read they are checked again (each fd's file by device and inode, each mapped range by the file the
 kernel gives it), and an open file or map gone at its look, or a table or maps that changed, reads
-the process again whole. On its last read what differs is read and checked again, up to 10 times. A
+the process again whole. On its last read what differs is read and checked again, until 3 checks in
+all its reads have found it changed. A
 process that has not settled then (a busy build or database, opening thousands of files a second)
 fails closed for itself only: everything any read of it showed is held by its inode, with what its
 arguments and environment reach, the run names it on an `unsettled` line, and the scan goes on.

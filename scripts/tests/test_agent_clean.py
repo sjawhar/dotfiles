@@ -2073,8 +2073,8 @@ class HostScan(unittest.TestCase):
                         m.scan_host(scan)
                     scan.finish()
                     # Gone at every look: READS reads of the whole process, then FD_LOOKS looks in the read that settles
-                    # it, then FD_LOOKS checks of the table after that read.
-                    self.assertEqual(len(failed), 1 if gone_looks == 1 else m.READS + 2 * m.FD_LOOKS)
+                    # it, then CHECKS checks of the table after that read.
+                    self.assertEqual(len(failed), 1 if gone_looks == 1 else m.READS + m.FD_LOOKS + m.CHECKS)
                     if stops == "unsettled":  # its number churns: the process fails closed for itself only
                         self.assertEqual(scan.problems, [])
                         self.assertTrue(any(u.startswith("4242 (") and f"each of {m.FD_LOOKS} looks" in u for u in scan.unsettled),
@@ -2316,25 +2316,112 @@ class HostScan(unittest.TestCase):
             self.assertEqual(scan.problems, [])
             self.assertIsNotNone(scan.user_of(str(dead / "inside")))
 
+    def test_a_handle_moved_onto_an_fd_closed_at_its_look_is_held(self) -> None:
+        # The reviewer of 5014367d: three reads stop at fd 3; in the read that settles the process fd 3
+        # is closed at its look (its number no longer listed), then fd 50, the only handle on a file in
+        # the candidate, is moved onto the free number 3 (dup2, or a dup taking the lowest free number)
+        # and closed. A number read as nothing was never compared at the check, and the candidate went.
+        # Such a number is read again now whenever the table lists it.
+        with tempfile.TemporaryDirectory() as tmp:
+            m, fds, _, dead = self.settling_fd_proc(tmp)
+            real_readlink, real_listdir = os.readlink, os.listdir
+            looks: dict[str, int] = {}
+            done: list[str] = []
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+                p = Path(str(path))
+                if p.parent == fds:
+                    looks[p.name] = looks.get(p.name, 0) + 1
+                    if p.name == "3" and looks["3"] <= m.READS:
+                        raise FileNotFoundError(2, "No such file or directory", str(path))  # each earlier read stops here
+                    if p.name == "3" and "3" not in done:  # the read that settles it: fd 3 closed at its look
+                        (fds / "3").unlink()
+                        done.append("3")
+                        raise FileNotFoundError(2, "No such file or directory", str(path))
+                    if p.name == "50" and "50" not in done:
+                        (fds / "3").symlink_to(dead / "inside")  # dup2(50, 3)
+                        (fds / "50").unlink()  # close(50)
+                        done.append("50")
+                        raise FileNotFoundError(2, "No such file or directory", str(path))
+                return real_readlink(path, *args, **kwargs)
+
+            def listdir(path: Any = ".") -> Any:  # the table in number order: 3 comes before 50
+                found = real_listdir(path)
+                return sorted(found, key=int) if str(path) == str(fds) else found
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                    mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(done, ["3", "50"])
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.user_of(str(dead / "inside")))
+
+    def test_a_handle_swapped_out_and_back_around_its_look_is_held(self) -> None:
+        # The reviewer of 5014367d: fd 50, the only handle on a file in the candidate, is swapped to
+        # another file and back (save = dup(50); dup2(other, 50); ...; dup2(save, 50)), as a shell does
+        # around a builtin's redirection: the swap between read_fd's stat of fd 50 and its name, the swap
+        # back before the table is checked again. The name held the other file, and the check saw the
+        # candidate's file at both stats. The name is judged against the object of read_fd's stat now:
+        # it names another file, so that object is held by its inode.
+        with tempfile.TemporaryDirectory() as tmp:
+            m, fds, _, dead = self.settling_fd_proc(tmp)
+            other = Path(tmp) / "unrelated"
+            (fds / "3").unlink()  # fd 50 alone
+            real_stat, real_listdir = os.stat, os.listdir
+            state = {"stats": 0, "swapped": 0}
+
+            def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                found = real_stat(path, *args, **kwargs)
+                if str(path) == str(fds / "50"):
+                    state["stats"] += 1
+                    if state["stats"] == 1:  # read_fd's stat, before the name: then the swap
+                        (fds / "50").unlink()
+                        (fds / "50").symlink_to(other)
+                        state["swapped"] = 1
+                return found
+
+            def listdir(path: Any = ".") -> Any:
+                if str(path) == str(fds) and state["swapped"] == 1:  # the check after the read: swapped back by then
+                    (fds / "50").unlink()
+                    (fds / "50").symlink_to(dead / "inside")
+                    state["swapped"] = 2
+                return real_listdir(path)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                    mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(state["swapped"], 2)
+            self.assertEqual(scan.problems, [])
+            inside = real_stat(dead / "inside")
+            self.assertIn((inside.st_dev, inside.st_ino), scan.inodes)
+
     def test_a_table_that_never_settles_holds_what_any_read_of_it_showed(self) -> None:
-        # A process whose fd table is not the same at any check after the read (a new fd at each, or
-        # many new ones: a table that grows rather than churns) is read again whole READS times, and in
-        # the read that settles it the table is checked up to FD_LOOKS times, or until it has listed
-        # more distinct numbers than twice its first listing and 1024. Then it fails closed for itself
-        # only (the owner's decision at 27ad3192): what any read of it showed is held by its inode, it
-        # is named as unsettled, and the read is complete.
+        # A process whose fd table is not the same at any check after the read (a new fd at each) is read
+        # again whole READS times; once CHECKS checks in all its reads have found it changed, the read
+        # that settles it checks no more (the owner's decision at 5014367d: each check stats every fd).
+        # It fails closed for itself only (the owner's decision at 27ad3192): what any read of it showed
+        # is held by its inode, it is named as unsettled, and the read is complete.
         for case, per_look in (("a new fd at each look", 1), ("400 new fds at each look", 400)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 m, fds, infos, dead = self.settling_fd_proc(tmp)
                 real_listdir = os.listdir
                 opened = [100]
 
-                def listdir(path: Any = ".", fds: Path = fds, infos: Path = infos, tmp: str = tmp, per_look: int = per_look,
-                            opened: list[int] = opened) -> Any:
-                    if str(path) == str(fds):  # new fds since the last look, each time
+                lates: list[Path] = []
+
+                def listdir(path: Any = ".", fds: Path = fds, infos: Path = infos, dead: Path = dead, per_look: int = per_look,
+                            opened: list[int] = opened, lates: list[Path] = lates) -> Any:
+                    if str(path) == str(fds):  # new fds since the last look, each time, on a file new each time
+                        late = dead / f"late-{len(lates)}"
+                        _ = late.write_text("x", encoding="utf-8")
+                        lates.append(late)
                         for _ in range(per_look):
                             opened[0] += 1
-                            (fds / str(opened[0])).symlink_to(Path(tmp) / "unrelated")
+                            (fds / str(opened[0])).symlink_to(late)
                             _ = shutil.copyfile(infos / "3", infos / str(opened[0]))
                     return real_listdir(path)
 
@@ -2343,10 +2430,56 @@ class HostScan(unittest.TestCase):
                     m.scan_host(scan)
                 scan.finish()
                 self.assertEqual(scan.problems, [])
-                why = "distinct fds" if per_look > 1 else f"any of {m.FD_LOOKS} checks"
-                self.assertTrue(any(u.startswith("4242 (") and why in u for u in scan.unsettled), scan.unsettled)
-                inside = os.stat(dead / "inside")
-                self.assertIn((inside.st_dev, inside.st_ino), scan.inodes)  # fd 50, seen in a read
+                self.assertTrue(any(u.startswith("4242 (") and f"found changed at {m.CHECKS} checks" in u for u in scan.unsettled),
+                                scan.unsettled)
+                # fd 50, seen in a read; and the files only the last check saw (the reviewer of 5014367d:
+                # what the table's checks stat'ed was not held, nor the numbers left when the bound was hit)
+                for held in (dead / "inside", lates[-1]):
+                    st = os.stat(held)
+                    self.assertIn((st.st_dev, st.st_ino), scan.inodes, held)
+
+    def test_a_handle_moved_past_the_distinct_number_bound_is_held(self) -> None:
+        # The second reviewer of 5014367d: three reads stop at fd 3; in the read that settles the
+        # process, at fd 50's look it opens 1,100 files and moves fd 50, the only handle on a file in
+        # the candidate, to fd 2000 (dup2(50, 2000), close(50)). The check passed the bound on distinct
+        # numbers and returned before reading the new ones: unsettled, the file not held. The new
+        # numbers are read before the bound is applied now.
+        with tempfile.TemporaryDirectory() as tmp:
+            m, fds, infos, dead = self.settling_fd_proc(tmp)
+            real_readlink, real_listdir = os.readlink, os.listdir
+            looks: dict[str, int] = {}
+            moved: list[bool] = []
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+                p = Path(str(path))
+                if p.parent == fds:
+                    looks[p.name] = looks.get(p.name, 0) + 1
+                    if p.name == "3" and looks["3"] <= m.READS:
+                        raise FileNotFoundError(2, "No such file or directory", str(path))  # each earlier read stops here
+                    if p.name == "50" and not moved:
+                        for n in range(51, 1151):  # 1,100 files opened
+                            (fds / str(n)).symlink_to(Path(tmp) / "unrelated")
+                            _ = shutil.copyfile(infos / "3", infos / str(n))
+                        (fds / "2000").symlink_to(dead / "inside")  # dup2(50, 2000)
+                        _ = shutil.copyfile(infos / "3", infos / "2000")
+                        (fds / "50").unlink()  # close(50)
+                        moved.append(True)
+                        raise FileNotFoundError(2, "No such file or directory", str(path))
+                return real_readlink(path, *args, **kwargs)
+
+            def listdir(path: Any = ".") -> Any:  # the table in number order: 3 comes before 50
+                found = real_listdir(path)
+                return sorted(found, key=int) if str(path) == str(fds) else found
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                    mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(moved)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any(u.startswith("4242 (") and "distinct fds" in u for u in scan.unsettled), scan.unsettled)
+            self.assertIsNotNone(scan.user_of(str(dead / "inside")))
 
     def test_a_link_whose_name_is_longer_than_the_kernel_gives_is_held_by_its_inode(self) -> None:
         # sami-devbox, the dry run of 55585ab7: scratch-mktemp stopped at entry 46 of 8,538 on "could
@@ -2524,10 +2657,10 @@ class HostScan(unittest.TestCase):
                     self.assertEqual(scan.problems, [])
                     window = os.stat(Path(tmp) / "window-4")
                     self.assertIn((window.st_dev, window.st_ino), scan.inodes)
-                else:  # moved at every look, a new range each time: the maps are not the same at any of the
-                    # FD_LOOKS readings after the read that settles it; what any read showed is held by its inode
+                else:  # moved at every look, a new range each time: the maps are found changed at CHECKS checks,
+                    # and the process is unsettled; what any read showed is held by its inode
                     self.assertEqual(scan.problems, [])
-                    self.assertTrue(any(u.startswith("4242 (") and f"any of {m.FD_LOOKS} readings" in u for u in scan.unsettled),
+                    self.assertTrue(any(u.startswith("4242 (") and f"found changed at {m.CHECKS} checks" in u for u in scan.unsettled),
                                     scan.unsettled)
                     self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
 
@@ -4080,38 +4213,42 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.staged(), [])
 
     def test_a_candidate_no_read_stays_in_time_for_fails_the_step(self) -> None:
-        # Each read is in time when it is handed over (0.9 s old against a guard age of 1 s), and the
-        # walk for objects held by their inode takes 0.2 s more, so no read is within the guard age
+        # Each read is in time when it is handed over (1.5 s old against a guard age of 3 s), and the
+        # walk for objects held by their inode takes 1.8 s more, so no read is within the guard age
         # when the rm would start. Past READS reads the candidate is kept and renamed back, as before,
-        # and now the step fails, said.
+        # and now the step fails, said. The reviewer of 5014367d saw this test make 4 reads on a loaded
+        # machine: the first read was a real scan of this machine, and take() found it already too old.
+        # The reads are empty scans now, and the margins seconds wide, so load does not change the count.
         candidate = self.root / "candidate"
         (candidate / "sub").mkdir(parents=True)
-        reads: list[bool] = []
+        reads: list[Any] = []
         real_inode_held = self.m.inode_held
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            scan = self.host_scan()
-            other = self.root / f"elsewhere-{len(reads)}"  # a new object each read, so each read walks
+            scan = self.m.Scan()
+            other = self.root / f"elsewhere-{len(reads)}-{quiet}"  # a new object each read, so each read walks
             _ = other.write_text("x", encoding="utf-8")
             st = os.stat(other)
             scan.inodes[(st.st_dev, st.st_ino)] = "an object elsewhere on the filesystem"
+            scan.finish()
             if quiet:
-                reads.append(quiet)
-                scan.taken = time.monotonic() - 0.9
+                reads.append(scan)
+                scan.taken = time.monotonic() - 1.5
             return scan
 
         def slow_walk(path: str, scan: Any) -> Any:
-            time.sleep(0.2)
+            if any(scan is r for r in reads):  # the walks after the quarantine, against its reads
+                time.sleep(1.8)
             return real_inode_held(path, scan)
 
         with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "inode_held", side_effect=slow_walk), \
-                mock.patch.object(self.m, "RECHECK_SECONDS", 1), mock.patch.object(self.m, "RECHECK_SET", True), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 3), mock.patch.object(self.m, "RECHECK_SET", True), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(candidate)
         self.assertEqual(len(reads), self.m.READS, out.getvalue())
         self.assertTrue((candidate / "sub").exists())
         self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), out.getvalue())
-        self.assertIn(f"no read of /proc stayed within the guard age (1 s) until its rm, in {self.m.READS} reads", out.getvalue())
+        self.assertIn(f"no read of /proc stayed within the guard age (3 s) until its rm, in {self.m.READS} reads", out.getvalue())
         self.assertEqual(self.staged(), [])
 
     def test_what_a_named_path_reaches_is_held_by_its_inode_whatever_the_kernel_names_it(self) -> None:
