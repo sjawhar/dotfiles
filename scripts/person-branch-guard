@@ -11,7 +11,9 @@
 # `git config user.name`, each of three characters or more; and each name in shims/person-names, one
 # per line (blank lines and lines starting with `#` skipped), at any length. All are lowercased. A name
 # carries a token when its lowercased form starts with the token and then `/`, `-` or `_`; a name that
-# is a token and nothing more carries none.
+# is a token and nothing more carries none, and neither does a name that starts with an issue key: a
+# capital, capitals or digits, `-` and digits (`SAMI-12`, `INFRA-9191`), case kept, then the name's
+# end, `/`, `-` or `_`. That key names the work even where its project's key is a token.
 #
 # First, with no network, it lists every name the push could create, as a superset: each push
 # argument that is not an option (every one after `--` or `--end-of-options`, either of which ends
@@ -101,10 +103,12 @@ fi
 ((${#tokens[@]})) || exit 0
 
 # carries NAME: true when NAME starts with a token and then `/`, `-` or `_`, compared as literal
-# strings, so a token holding `[` or `*` matches only itself. Sets `hit` to that token's index.
+# strings, so a token holding `[` or `*` matches only itself, and NAME does not start with an issue
+# key. Sets `hit` to that token's index.
 hit=0
 carries() {
     local n="${1,,}" k
+    [[ ! "$1" =~ ^[[:upper:]][[:upper:][:digit:]]+-[[:digit:]]+([/_-]|$) ]] || return 1
     for k in "${!tokens[@]}"; do
         case "$n" in
             "${tokens[k]}"/* | "${tokens[k]}"-* | "${tokens[k]}"_*)
