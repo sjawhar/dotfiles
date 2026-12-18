@@ -49,6 +49,15 @@ for a in "$@"; do
 done
 """
 
+# With no bearer the script asks the Dispatch CLI for the request's credential. This fixture is a
+# machine that holds none — no bearer and no broker route — so the stub answers as that machine's
+# CLI does (exit 3) and the script sends the request as it always did. Without the stub the
+# script would ask the real shims/dispatch, whose CLI a checkout does not install.
+CREDENTIAL_STUB = r"""
+echo "this machine holds no Envoy credential" >&2
+exit 3
+"""
+
 
 def write_stub(directory: Path, name: str, body: str) -> None:
     path = directory / name
@@ -63,6 +72,7 @@ class EnvoyCase(unittest.TestCase):
         stub_dir = self.root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "curl", CURL_STUB)
+        write_stub(stub_dir, "credential", CREDENTIAL_STUB)
         bun = shutil.which("bun")
         assert bun is not None, "bun is required"
         (stub_dir / "bun").symlink_to(bun)
@@ -80,6 +90,7 @@ class EnvoyCase(unittest.TestCase):
             "CURL_LOG": str(self.curl_log),
             "CURL_HEADERS": str(self.headers),
             "CURL_SESSIONS": str(self.sessions),
+            "ENVOY_CREDENTIAL_COMMAND": str(stub_dir / "credential"),
         }
 
     def tearDown(self) -> None:

@@ -45,6 +45,16 @@ for arg in "$@"; do
 done
 """
 
+# With no bearer the script asks the Dispatch CLI for the request's credential. These fixtures
+# are a machine that holds none — no bearer and no broker route — so the stub answers as that
+# machine's CLI does (exit 3) and the script sends the request as it always did. Without the
+# stub the script would ask the real shims/dispatch, whose CLI a checkout does not install.
+# scripts/tests/test_envoy_broker_credential.py covers the machine that does hold one.
+CREDENTIAL_STUB = r"""
+echo "this machine holds no Envoy credential" >&2
+exit 3
+"""
+
 
 def write_stub(directory: Path, name: str, body: str) -> None:
     path = directory / name
@@ -65,6 +75,7 @@ class EnvoySend(unittest.TestCase):
         stub_dir = root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "curl", CURL_STUB)
+        write_stub(stub_dir, "credential", CREDENTIAL_STUB)
         link_bun(stub_dir)
         self.curl_log = root / "curl.argv"
         # Built from scratch, so no session marker of the session running the tests leaks in.
@@ -74,6 +85,7 @@ class EnvoySend(unittest.TestCase):
             "HOSTNAME": "example-host-test",
             "ENVOY_URL": ENVOY_URL,
             "CURL_LOG": str(self.curl_log),
+            "ENVOY_CREDENTIAL_COMMAND": str(stub_dir / "credential"),
         }
 
     def tearDown(self) -> None:
@@ -223,6 +235,7 @@ class EnvoyStall(unittest.TestCase):
         bin_dir = Path(self.temp_dir.name) / "bin"
         bin_dir.mkdir()
         link_bun(bin_dir)
+        write_stub(bin_dir, "credential", CREDENTIAL_STUB)
         # The kernel completes the handshake from the backlog; nothing ever reads or replies.
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
@@ -233,6 +246,7 @@ class EnvoyStall(unittest.TestCase):
             "HOSTNAME": "example-host-test",
             "ENVOY_URL": f"http://127.0.0.1:{self.listener.getsockname()[1]}",
             "ENVOY_MAX_TIME": "2",
+            "ENVOY_CREDENTIAL_COMMAND": str(bin_dir / "credential"),
         }
 
     def tearDown(self) -> None:

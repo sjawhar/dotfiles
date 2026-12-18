@@ -227,12 +227,25 @@ class EnvoyRoleSubcommand(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        # With no bearer the script asks the Dispatch CLI for the request's credential. This
+        # listener wants none, so the stub answers as a machine that holds none does (exit 3)
+        # and the request goes as before; without it the script would ask the real
+        # shims/dispatch, whose CLI a checkout does not install.
+        stubs = tempfile.TemporaryDirectory(prefix="envoy-role-credential-")
+        self.addCleanup(stubs.cleanup)
+        self.stubs = Path(stubs.name)
+        self.credential = self.stubs / "dispatch"
+        self.credential.write_text(
+            '#!/bin/bash\necho "this machine holds no Envoy credential" >&2\nexit 3\n', encoding="utf-8"
+        )
+        self.credential.chmod(self.credential.stat().st_mode | stat.S_IEXEC)
 
     def run_role(self, *args: str) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         env["ENVOY_URL"] = self.url
         env.pop("ENVOY_TOKEN", None)
         env.pop("ENVOY_TOKEN_FILE", None)
+        env["ENVOY_CREDENTIAL_COMMAND"] = str(self.credential)
         return subprocess.run(
             [str(ENVOY), "role", *args],
             env=env,
