@@ -163,6 +163,7 @@ esac
 #   draining  its DRAINING line, exit 1
 #   knownsecond  a warning line, then the ENROLL_FAILED line, exit 1
 #   conflict  a 409 refusal for a session's runtime id, enr-box for any other
+#   held      a 403 SESSION_HELD refusal for a call naming a session, enr-box for one naming none
 #   broker    the broker's answer (broker_enroll), as the real client prints and writes it
 # and nine words for a call whose outcome the client cannot tell, each of which makes the
 # enrollment at the broker as `broker` does: nofile (exit 0 with the id, and no enrollment file),
@@ -256,6 +257,13 @@ case "$1" in
                     session-*) echo "$ALREADY_ENROLLED" >&2; exit 1 ;;
                     *) echo enr-box >"$AGENT_SECRETS_KEY_DIR/enrollment"; echo enr-box ;;
                 esac ;;
+            held)
+                # The session's name is held for another identity (the machine's own).
+                if [[ -n "$sid" ]]; then
+                    echo "agent-secrets enroll: ENROLL_FAILED: broker 403 SESSION_HELD: another identity holds this session name: $sid. Enrol under a name of your own." >&2
+                    exit 1
+                fi
+                echo enr-box >"$AGENT_SECRETS_KEY_DIR/enrollment"; echo enr-box ;;
             broker)
                 id="$(broker_enroll "$rt" "$tp")" || { echo "$ALREADY_ENROLLED" >&2; exit 1; }
                 echo "$id" >"$AGENT_SECRETS_KEY_DIR/enrollment"; echo "$id" ;;
@@ -953,6 +961,47 @@ class SessionIdentity(EnrollFixture):
         self.assertEqual(self.calls_matching("sleep "), [])
         self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-box\n")
         self.assertFalse((self.hostdir / "enrollment-session").exists())
+
+    def test_a_session_name_another_identity_holds_falls_back_to_the_box_with_no_session_name(self) -> None:
+        """The broker holds the session's name for another identity, the machine's own where the
+        session first ran in a box enrolled under its own name, and refuses every call naming it
+        403 SESSION_HELD. The box enrolls under its own runtime id and names no session, at once,
+        and leaves no enrollment-session marker for the box's scripts/agent-session."""
+        result = self.bash("enroll_box box1 sid-1", STUB_ENROLL="held")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("for another identity; box1 enrolls under its own name, with no session name", result.stderr)
+        calls = self.calls_matching("enroll ")
+        self.assertEqual([c.split("--runtime-id ")[1].split()[0] for c in calls], ["session-sid-1", "box1"])
+        self.assertIn("--session-id sid-1", calls[0])
+        self.assertNotIn("--session-id", calls[1])
+        self.assertEqual(self.calls_matching("sleep "), [])
+        self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-box\n")
+        self.assertFalse((self.hostdir / "enrollment-session").exists())
+        self.assertFalse((self.keydir / "enrollment-session").exists())
+
+    def test_a_held_session_name_after_the_409_fallback_falls_back_once_more(self) -> None:
+        """The 409 fallback keeps the session's name, which the broker can hold for another
+        identity too: the same attempt then enrolls once more with no session name, and stops."""
+        result = self.bash("enroll_box box1 sid-1", STUB_ENROLL="conflict held")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls_matching("enroll ")
+        self.assertEqual([c.split("--runtime-id ")[1].split()[0] for c in calls], ["session-sid-1", "box1", "box1"])
+        self.assertEqual(["--session-id" in c for c in calls], [True, True, False])
+        self.assertEqual(self.calls_matching("sleep "), [])
+        self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-box\n")
+        self.assertFalse((self.keydir / "enrollment-session").exists())
+
+    def test_a_held_session_name_without_the_fallback_is_a_failed_attempt(self) -> None:
+        """reenroll_box's one attempt on a key the box holds allows no fallback: it fails with the
+        broker's line, and enrolls under no other name."""
+        self.bash("enroll_box box1 sid-1", STUB_ENROLL="broker")
+        result = self.bash('ENROLLED_SID=sid-1 ENROLLED_RUNTIME=session-sid-1 ENROLLED_TP="$STUB_THUMBPRINT" '
+                           'ENROLLED_SKD="$RUN_BASE/session-keys/sid-1"; '
+                           'if enroll_attempts box1 1; then echo rc=0; else echo "rc=$?"; echo "$ENROLL_ERROR"; fi',
+                           STUB_ENROLL="held")
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertIn("SESSION_HELD", result.stdout)
+        self.assertEqual(len(self.calls_matching("enroll ")), 2)
 
     def unenroll_calls(self, deadline: float = 20.0) -> list[str]:
         """The waiter unenroll_box leaves behind is detached; wait for it to reach one of its
