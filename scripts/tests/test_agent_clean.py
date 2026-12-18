@@ -2399,6 +2399,52 @@ class HostScan(unittest.TestCase):
             inside = real_stat(dead / "inside")
             self.assertIn((inside.st_dev, inside.st_ino), scan.inodes)
 
+    def test_a_mapping_moved_before_its_first_look_is_read_through_its_new_range(self) -> None:
+        # Sol's check of 20cd3026: three reads stop at fd 3; in the read that settles the process, a
+        # mapping it holds throughout, of a file in the candidate, moves to another range before its
+        # first look, keeping its device, inode and path, and its path names another file on the host.
+        # The mapping counted as read before its link was, so its new range was taken by name alone,
+        # and the candidate went. Only a mapping read through its link stands for its later ranges now.
+        with tempfile.TemporaryDirectory() as tmp:
+            m, fds, _, dead = self.settling_fd_proc(tmp)
+            d = Path(tmp) / "proc" / "4242"
+            (fds / "50").unlink()  # the file in dead is mapped only
+            other = Path(tmp) / "unrelated"  # the host file the mapping's path names
+            (d / "map_files").mkdir()
+            (d / "map_files" / "1000-2000").symlink_to(dead / "inside")
+            maps = d / "maps"
+            _ = maps.write_text(f"00001000-00002000 r--p 00000000 00:00 7 {other}\n", encoding="utf-8")
+            real_readlink, real_stat = os.readlink, os.stat
+            looks: dict[str, int] = {}
+            moved: list[bool] = []
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+                p = Path(str(path))
+                if p.parent == fds:
+                    looks[p.name] = looks.get(p.name, 0) + 1
+                    if p.name == "3" and looks["3"] <= m.READS:
+                        raise FileNotFoundError(2, "No such file or directory", str(path))  # each earlier read stops here
+                return real_readlink(path, *args, **kwargs)
+
+            def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == str(d / "map_files" / "1000-2000") and not moved:  # moved before its first look
+                    moved.append(True)
+                    (d / "map_files" / "1000-2000").unlink()
+                    (d / "map_files" / "5000-6000").symlink_to(dead / "inside")
+                    _ = maps.write_text(f"00005000-00006000 r--p 00000000 00:00 7 {other}\n", encoding="utf-8")
+                    raise FileNotFoundError(2, "No such file or directory", str(path))
+                return real_stat(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m.os, "stat", side_effect=stat), \
+                    mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(moved)
+            self.assertEqual(scan.problems, [])
+            inside = real_stat(dead / "inside")
+            self.assertIn((inside.st_dev, inside.st_ino), scan.inodes)
+
     def test_a_table_that_never_settles_holds_what_any_read_of_it_showed(self) -> None:
         # A process whose fd table is not the same at any check after the read (a new fd at each) is read
         # again whole READS times; once CHECKS checks in all its reads have found it changed, the read
@@ -2425,13 +2471,16 @@ class HostScan(unittest.TestCase):
                             _ = shutil.copyfile(infos / "3", infos / str(opened[0]))
                     return real_listdir(path)
 
-                scan = m.Scan()
-                with mock.patch.object(m.os, "listdir", side_effect=listdir), mock.patch.object(m, "ROOT", True):
-                    m.scan_host(scan)
-                scan.finish()
+                with mock.patch.object(m.os, "listdir", side_effect=listdir), mock.patch.object(m, "ROOT", True), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    scan = m.scan_processes()
                 self.assertEqual(scan.problems, [])
                 self.assertTrue(any(u.startswith("4242 (") and f"found changed at {m.CHECKS} checks" in u for u in scan.unsettled),
                                 scan.unsettled)
+                # Sol's check of 20cd3026: the union has bounded reads but no byte cap; each scan says its size
+                self.assertIn(f"held by their inode from what processes showed while they changed: {scan.union} objects, "
+                              "from 1 that kept changing (1 never settled)", out.getvalue())
+                self.assertGreater(scan.union, 0)
                 # fd 50, seen in a read; and the files only the last check saw (the reviewer of 5014367d:
                 # what the table's checks stat'ed was not held, nor the numbers left when the bound was hit)
                 for held in (dead / "inside", lates[-1]):

@@ -743,6 +743,9 @@ class Scan:
         self.restless: list[str] = []
         self.mismatches = 0
         self.unsettled: list[str] = []
+        # How many objects the processes that kept changing or never settled added to INODES, from what
+        # any read of them showed (scan_host): the union, which has bounded reads but no byte cap.
+        self.union = 0
         # What a stat of a link of the process being read reached, outside check() (read_fd, fds_changed),
         # for what every read of it showed (scan_host sets it per process).
         self.saw: Callable[[os.stat_result, str], None] = lambda st, link: None
@@ -1626,28 +1629,30 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
             return
 
 
-def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> None:
-    """Give ADD the mapped file PATH, through its map_files LINK. A map gone at its look whose range
-    the process's maps list again is looked at again (Reopened), up to FD_LOOKS times, as read_fd
-    looks at an fd; one they no longer list (Gone) is skipped, and the check of the maps after the
-    read (read_maps) reads whatever moved."""
+def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> bool:
+    """Give ADD the mapped file PATH, through its map_files LINK; True when the link was read. A map
+    gone at its look whose range the process's maps list again is looked at again (Reopened), up to
+    FD_LOOKS times, as read_fd looks at an fd; one they no longer list (Gone) is skipped, and the check
+    of the maps after the read (read_maps) reads whatever moved, through its new range's link."""
     last = f"{link} ({path}) vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
             add(path, "file", link)
-            return
+            return True
         except Reopened as e:
             last = str(e)
         except Gone:
-            return
+            return False
     scan.restless.append(f"{last} (gone at each of {FD_LOOKS} looks, its range listed again each time)")
+    return False
 
 
 def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: bool) -> None:
     """The files the process at D maps, from its maps read through SRC: each mapped file through its
     first range's map_files link (read_map), by the device and inode maps gives it, not its name
     alone (a file replaced at the same name and mapped again is another file); a later range of it by
-    its name. map_files is the process's (a thread has none). Then the maps are read again and
+    its name once a range of it was read through its link (one whose look failed, gone or moved, has
+    its next range read through that range's link). map_files is the process's (a thread has none). Then the maps are read again and
     compared, range by range, with what was read (the device, inode and path the kernel gives each
     range): a mapping moved onto a range already read changes it, one moved elsewhere is new. Any
     difference reads the whole process again (Changed), up to READS times; on the read that settles it
@@ -1666,11 +1671,10 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
 
     def read(ranges: dict[str, tuple[str, str, str]]) -> None:
         for r, mapping in ranges.items():
-            if mapping in mapped:
+            if mapping in mapped:  # the same file, read through a link already: by its name
                 add(mapping[2], "file")
-                continue
-            mapped.add(mapping)
-            read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)))
+            elif read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r))):
+                mapped.add(mapping)  # only a mapping read through its link stands for its later ranges
 
     seen = listing()
     read(seen)
@@ -2139,8 +2143,10 @@ def scan_host(scan: Scan) -> None:
                     read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0],
                                foreign(view, src))
                     if settling[0]:  # what it was seen to hold, in every read, is held by inode
+                        before = len(scan.inodes)
                         for key, why in seen.items():
                             scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
+                        scan.union += len(scan.inodes) - before
                     if scan.restless:  # a process that never settled fails closed for itself only
                         scan.unsettled.append(f"{pid} ({process_name(d)}): {reads} reads, {scan.mismatches} checks found "
                                               f"them changed; {len(seen)} objects it showed are held by their inode "
@@ -2228,6 +2234,8 @@ def scan_processes() -> Scan:
         say(f"these processes kept changing while they were read, and what they held is kept by its inode: {', '.join(scan.changing)}")
     for line in scan.unsettled:
         say(f"unsettled: process {line}")
+    say(f"held by their inode from what processes showed while they changed: {scan.union} objects, from "
+        f"{len(scan.changing)} that kept changing ({len(scan.unsettled)} never settled)")
     if scan.inodes:
         say(f"{len(scan.inodes)} objects processes hold are kept by their inode as well; e.g. {next(iter(scan.inodes.values()))}")
     if scan.unread:
