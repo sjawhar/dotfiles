@@ -137,10 +137,12 @@ move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error
 say) keeps what it decides, and says so; a root that cannot be read fails its step, a directory
 stale-tmp cannot read the inode of keeps its files and what is under it, and a path a process holds
 is first looked up by the kernel, as spelled (`..` after a symlink means what the kernel makes it
-mean; in another mount namespace, through the process's root): one it reaches is held as resolved
-once, by the name the kernel gives the handle its lookup opened, or by its inode when it gives no
-name to trust or the path's spelling taken to the host names another object; one it cannot read
-for any reason but naming nothing makes the read of /proc incomplete. Every path in a process's
+mean; in another mount namespace, through the process's root). In this one, what it reaches (for a
+path not there yet, the part that is) is held by its device and inode whatever name it has, since
+an absolute name alone never places it on the host, and by the name the kernel gives the handle its
+lookup opened when that is an absolute name of a live object; in another, by its inode when the
+path's spelling taken to the host names another object. One it cannot read for any reason but
+naming nothing makes the read of /proc incomplete. Every path in a process's
 arguments (every piece, relative or absolute, one that looks like a flag too), and every absolute
 path in its environment, is also walked as its kernel walks it, from each working directory and
 root its live threads have (one per fs_struct, so
@@ -670,11 +672,15 @@ class Scan:
         # An overlay's lower, upper and work directories, which hold everything inside them.
         self.backing: set[str] = set()
         self.problems: list[str] = []
-        # Objects a process holds whose names cannot be trusted (a wrong translation, a mount its
-        # view does not show, a path under a mount it hides or outside its root, or a process that kept
-        # changing while it was read), by (device, inode), with why: a directory that holds one of
+        # Objects a process holds, by (device, inode), with why: each one a path it names reaches
+        # (names_of, hold_walked), whatever name it has, and each whose name cannot be trusted (a wrong
+        # translation, a mount its view does not show, a path under a mount it hides or outside its
+        # root, or a process that kept changing while it was read). A directory that holds one of
         # them, or is one, stays (inode_held).
         self.inodes: dict[tuple[int, int], str] = {}
+        # What each path a process holds reached when names_of looked it up, by (device, inode): added
+        # to INODES when the scan is finished, under any more telling reason the scan gave the same object.
+        self.reached: dict[tuple[int, int], str] = {}
         # A name a process names in a directory, held by that directory's device and inode and the
         # name, where the directory's own name cannot be placed (hold_walked; named_entry).
         self.entries: dict[tuple[int, int, str], str] = {}
@@ -816,11 +822,12 @@ class Scan:
     def names_of(self, path: str) -> dict[str, os.stat_result | None]:
         """PATH as named, and resolved once, by the kernel, each name with what a stat of it gave when
         that is known (else None). The kernel decides: a lookup of PATH (following the link) opens a
-        handle on what it reaches, and the name the kernel gives that handle is the resolution
-        (`..` after a symlink means what the kernel makes it mean). When it gives none that can be
-        trusted (an error, a name too long for it, a deleted object), the object is held by its inode.
-        When the lookup says PATH names nothing there now (names_nothing), it can appear only under
-        its nearest part that is there, which is held the same way, with the rest as named. Any other
+        handle on what it reaches, which is held by its device and inode (Scan.reached, then inodes)
+        whatever name it has, and the name the kernel gives that handle is the resolution (`..` after a symlink means
+        what the kernel makes it mean), when it is an absolute name of a live object (not an error, a
+        name too long for it, or a deleted object's). When the lookup says PATH names nothing there now
+        (names_nothing), it can appear only under its nearest part that is there, which is held the
+        same way, with the rest as named. Any other
         lookup error makes the scan incomplete; without root, a path this user may not see is held as
         named only. Every lookup takes PATH as spelled, never normalized (normpath is an extra name
         only)."""
@@ -850,9 +857,13 @@ class Scan:
             return names
         finally:
             os.close(fd)
+        # What the lookup opened is held by its device and inode, whatever the kernel names it: a handle
+        # reached through another process's root or an fd link is named from that process's mount
+        # namespace, and an absolute name alone never places it on the host.
+        what = path if reached == path else f"{path}, which can appear only under {reached},"
+        self.reached.setdefault((st.st_dev, st.st_ino), f"{what} held by a process"
+                                + (f" and not resolved ({why})" if why is not None else ""))
         if why is not None:
-            what = path if reached == path else f"{path}, which can appear only under {reached},"
-            self.inodes.setdefault((st.st_dev, st.st_ino), f"{what} held by a process and not resolved ({why})")
             return names
         rest = path[len(reached):].lstrip("/")  # what is not there yet, as spelled
         if rest:
@@ -863,6 +874,8 @@ class Scan:
 
     def finish(self) -> None:
         self.ordered = sorted(self.held)
+        for key, why in self.reached.items():
+            self.inodes.setdefault(key, why)
 
     def user_of(self, path: str) -> str | None:
         """A held path at or under PATH, or None."""
@@ -1900,7 +1913,7 @@ def scan_processes() -> Scan:
     if scan.changing:
         say(f"these processes kept changing while they were read, and what they held is kept by its inode: {', '.join(scan.changing)}")
     if scan.inodes:
-        say(f"{len(scan.inodes)} objects processes hold are kept by their inode, their names not trusted; e.g. {next(iter(scan.inodes.values()))}")
+        say(f"{len(scan.inodes)} objects processes hold are kept by their inode as well; e.g. {next(iter(scan.inodes.values()))}")
     if scan.unread:
         say(f"the kernel does not let this user read what these processes of its own hold, beyond their arguments: {', '.join(scan.unread)}")
     for problem in scan.problems:
@@ -2689,7 +2702,15 @@ class Step:
             after()
 
     def decide(self, pending: list[Pending], afters: list[Callable[[], None]]) -> None:
-        """flush()'s decisions on PENDING; the AFTER of each directory removed is added to AFTERS."""
+        """flush()'s decisions on PENDING; the AFTER of each directory removed is added to AFTERS. A
+        step that has stopped (a read failed its checks, or was too slow for the guard) removes nothing
+        more: every pending directory is kept, and renamed back."""
+        if self.stopped:
+            for q, path, source, *_ in pending:
+                self.keep(path, ("unknown", "the step stopped on its read of /proc"))
+                if not restore(q, source):
+                    self.ok = False
+            return
         fresh = self.read()
         late = time.monotonic() - fresh.taken if fresh is not None else 0.0  # its age as it was handed over
         for n, (q, path, source, staging, writable, also, after) in enumerate(pending):

@@ -30,6 +30,7 @@ import json
 import os
 import pwd
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -1903,8 +1904,8 @@ class HostScan(unittest.TestCase):
                         self.assertTrue(scan.inodes, "nothing was held by its inode")
                         self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
                         self.assertIsNone(m.inode_held(str(spare), scan))
-                    elif not problem:
-                        self.assertEqual(scan.inodes, {})
+                    elif not problem:  # held by name, and by the inode each lookup of a name reached, only
+                        self.assertEqual([why for why in scan.inodes.values() if not why.endswith(" held by a process")], [])
                         self.assertIsNotNone(scan.user_of(str(dead)))
 
     def test_a_working_directory_on_a_mount_its_view_does_not_show_is_held_by_its_inode(self) -> None:
@@ -3586,6 +3587,72 @@ class InProcess(unittest.TestCase):
         self.assertTrue((candidate / "sub").exists())
         self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), out.getvalue())
         self.assertIn(f"no read of /proc stayed within the guard age (1 s) until its rm, in {self.m.READS} reads", out.getvalue())
+        self.assertEqual(self.staged(), [])
+
+    def test_what_a_named_path_reaches_is_held_by_its_inode_whatever_the_kernel_names_it(self) -> None:
+        # Sol's check of 55585ab7: names_of() trusted any absolute name the kernel gave the handle its
+        # lookup opened, and kept no inode. A handle reached through another process's /proc/<pid>/root,
+        # or an fd link, is named from that process's mount namespace: an absolute name that places it
+        # nowhere on the host, or on another object. Modeled: a live unix socket in sessions/active,
+        # named through reference -> sessions/active/sock, whose handle the kernel names /run/sock, as
+        # its namespace would. The candidate went. What the lookup opened is held by its device and
+        # inode now, whatever it is named.
+        active = self.root / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(active / "sock"))
+        listener.listen()
+        reference = self.root / "reference"
+        reference.symlink_to(active / "sock")
+        real_readlink = os.readlink
+
+        def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).startswith("/proc/self/fd/"):
+                return "/run/sock"  # the name in the namespace the handle was reached through
+            return real_readlink(path, *args, **kwargs)
+
+        with mock.patch("os.readlink", side_effect=readlink):
+            scan = self.m.Scan()
+            scan.add(str(reference), "named")
+            scan.finish()
+        self.assertEqual(scan.problems, [])
+        st = os.stat(active / "sock")
+        self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scan), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(active)
+        self.assertTrue((active / "work").is_dir(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
+
+    def test_a_step_stopped_in_take_removes_nothing_it_staged_before(self) -> None:
+        # Sol's check of 55585ab7: a was staged; a read too slow for the guard stopped the step at b;
+        # flush() then got a read in time and removed a. A step that has stopped removes nothing more:
+        # every staged candidate is kept, and renamed back.
+        a, b = self.root / "a", self.root / "b"
+        for d in (a, b):
+            (d / "sub").mkdir(parents=True)
+        quiet_reads: list[bool] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.host_scan()
+            if quiet:
+                quiet_reads.append(quiet)
+                if len(quiet_reads) == 1:
+                    scan.taken = time.monotonic() - 2  # b's read: 2 s old as it is handed over
+            return scan
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+                mock.patch.object(self.m, "RECHECK_SET", True), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("session-tmp", True)
+            self.assertTrue(step.first_read())
+            self.assertTrue(step.take(str(a), str(self.root)))
+            step.scan.taken = time.monotonic() - 5  # older than the guard age: b's take reads again
+            self.assertFalse(step.take(str(b), str(self.root)))
+            step.flush()
+        self.assertTrue((a / "sub").is_dir(), out.getvalue())
+        self.assertTrue((b / "sub").is_dir(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["unknown"], step.stopped, step.ok), (0, 2, True, False), out.getvalue())
         self.assertEqual(self.staged(), [])
 
     def test_a_path_value_longer_than_the_kernel_takes_still_holds_each_of_its_entries(self) -> None:
