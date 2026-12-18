@@ -361,6 +361,124 @@ class AgentWorkspaceTest(WorkspaceCase):
         code, _ = self.run_aw("rm", "proj", "alpha", "--force")
         self.assertEqual(code, 0)
 
+    # ------------------------------------------------------------------ what rm refuses
+    # Each case below fails when the check is taken out, or blinded in that case's direction.
+
+    def rm_tree(self, *argv: str) -> tuple[int, str]:
+        """Run `rm`; stderr, where a refusal goes, joins the output."""
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code, out = self.run_aw("rm", *argv)
+        return code, out + err.getvalue()
+
+    def new_tree(self, name: str) -> Path:
+        self.assertEqual(self.run_aw("new", "proj", name)[0], 0)
+        return self.wt / "proj" / name
+
+    def commit(self, tree: Path, text: str) -> str:
+        (tree / "file.txt").write_text(text)
+        git("commit", "-qam", text.strip(), cwd=tree)
+        return git("rev-parse", "HEAD", cwd=tree).stdout.strip()
+
+    def test_rm_refuses_a_tree_with_a_commit_no_remote_has(self) -> None:
+        tree = self.new_tree("alpha")
+        self.commit(tree, "unpushed\n")
+        code, out = self.rm_tree("proj", "alpha")
+        self.assertEqual(code, 1, out)
+        self.assertIn("a commit on it is on no remote", out)
+        self.assertTrue(tree.exists())
+
+    def test_rm_refuses_a_tree_with_an_edited_tracked_file(self) -> None:
+        tree = self.new_tree("alpha")
+        (tree / "file.txt").write_text("edited, not committed\n")
+        code, out = self.rm_tree("proj", "alpha")
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 uncommitted paths", out)
+        self.assertTrue(tree.exists())
+
+    def test_an_ignored_file_alone_does_not_stop_rm(self) -> None:
+        # Build output. An untracked file still stops rm: test_rm_refuses_a_tree_holding_work_no_remote_has.
+        (self.source / ".git" / "info").mkdir(exist_ok=True)
+        (self.source / ".git" / "info" / "exclude").write_text("build/\n")
+        tree = self.new_tree("alpha")
+        (tree / "build").mkdir()
+        (tree / "build" / "out.bin").write_text("generated\n")
+        code, out = self.rm_tree("proj", "alpha")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists())
+
+    def test_rm_removes_a_tree_whose_commit_only_a_branch_of_another_name_holds(self) -> None:
+        # No tracking ref of the tree's own branch, and none of a remote's HEAD, holds the commit:
+        # the walk over every remote-tracking ref finds the one that does.
+        tree = self.new_tree("alpha")
+        held = self.commit(tree, "pushed under another name\n")
+        self.commit(tree, "and one more on top\n")
+        git("push", "-q", "origin", "HEAD:refs/heads/other", cwd=tree)
+        git("switch", "-q", "--detach", held, cwd=tree)
+        code, out = self.rm_tree("proj", "alpha")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists())
+
+    def test_rm_removes_a_tree_a_remote_holds_only_under_a_ref_no_local_ref_names(self) -> None:
+        # The tracking ref of the tree's branch is stale, since the remote deleted the branch, and the
+        # remote holds the commit only under a ref this checkout never fetched, as GitHub keeps
+        # refs/pull/<n>/head after a branch goes. The remote has the commit, so rm removes the tree.
+        tree = self.new_tree("zeta")
+        held = self.commit(tree, "pushed, the branch since deleted\n")
+        git("push", "-q", "origin", "zeta", cwd=tree)
+        self.commit(tree, "on the pull request\n")
+        git("push", "-q", "origin", "HEAD:refs/pull/1/head", cwd=tree)
+        git("reset", "-q", "--hard", held, cwd=tree)
+        git("update-ref", "-d", "refs/heads/zeta", cwd=self.origin)
+        code, out = self.rm_tree("proj", "zeta")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists())
+
+    def test_rm_refuses_a_tree_whose_commit_no_remote_tracking_ref_holds(self) -> None:
+        # The other side of that rule, as rm has had it since 2026-12-07: a commit counts as on a
+        # remote only when a remote-tracking ref of this checkout holds it too. Pushed to a pull
+        # request ref alone, it is in no tracking ref, and rm refuses.
+        tree = self.new_tree("theta")
+        self.commit(tree, "on a pull request ref only\n")
+        git("push", "-q", "origin", "HEAD:refs/pull/2/head", cwd=tree)
+        code, out = self.rm_tree("proj", "theta")
+        self.assertEqual(code, 1, out)
+        self.assertIn("a commit on it is on no remote", out)
+        self.assertTrue(tree.exists())
+
+    def test_rm_proves_a_pushed_branch_without_reading_every_advertised_commit(self) -> None:
+        # On legion on 2026-12-18 origin advertised 23,241 commits, and no ref of the shared checkout
+        # named 5,993 of them. For each one the checkout lacks, git searches every pack, lists the
+        # pack directory again (15,892 packs) and searches again: 385 s for one check, and rm made
+        # the check twice. A tracking ref the remote still advertises at the same commit is proof
+        # enough, so rm needs no list of advertised commits, no walk of every tracking ref, and one
+        # reading of the remote.
+        other = self.base / "elsewhere"
+        git("clone", "-q", "--branch", "main", str(self.origin), str(other), cwd=self.base)
+        (other / "file.txt").write_text("never fetched here\n")
+        git("commit", "-qam", "a pull request this checkout never fetched", cwd=other)
+        git("push", "-q", "origin", "HEAD:refs/pull/3/head", cwd=other)
+        tree = self.new_tree("eta")
+        self.commit(tree, "pushed work\n")
+        git("push", "-q", "origin", "eta", cwd=tree)
+        calls: list[tuple[list[str], str | None]] = []
+        real_run = AW.run
+
+        def record(
+            args: list[str], cwd: Path | None = None, check: bool = True, input: str | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append((args, input))
+            return real_run(args, cwd=cwd, check=check, input=input)
+
+        with mock.patch.object(AW, "run", side_effect=record):
+            code, out = self.rm_tree("proj", "eta")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists())
+        self.assertIn("deleted branch eta", out)
+        self.assertEqual([args for args, stdin in calls if stdin is not None], [], "rm fed git advertised commits")
+        self.assertEqual([args for args, _ in calls if "--remotes" in args], [], "rm walked every tracking ref")
+        self.assertEqual(len([args for args, _ in calls if args[:2] == ["git", "ls-remote"]]), 1, out)
+
     def test_rm_deletes_the_branch_only_when_a_remote_holds_all_of_it(self) -> None:
         self.run_aw("new", "proj", "alpha")
         self.run_aw("rm", "proj", "alpha")
