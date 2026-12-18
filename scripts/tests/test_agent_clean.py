@@ -1181,6 +1181,24 @@ def bind_alias(path: Path) -> tuple[Path, str] | None:
     return None
 
 
+def alias_for(test: unittest.TestCase, path: Path) -> tuple[Path, str]:
+    """Another spelling of the directory PATH through a bind of it (bind_alias): this machine's own
+    when it mounts the filesystem twice (a pod's /work and /tmp), else one made with sudo at a sibling
+    of PATH, undone at the test's end; the test is skipped with neither."""
+    found = bind_alias(path)
+    if found is not None:
+        return found
+    if not SUDO:
+        test.skipTest("needs a second mount of the test's filesystem, or `sudo -n` to make one")
+    point = path.parent / f"{path.name}-bind"
+    point.mkdir()
+    _ = subprocess.run(["sudo", "-n", "mount", "--bind", str(path), str(point)], check=True)
+    test.addCleanup(subprocess.run, ["sudo", "-n", "umount", "-l", str(point)], check=False)
+    found = bind_alias(path)
+    assert found is not None, "the bind made is not in the mount table"
+    return found
+
+
 def load_agent_clean() -> Any:
     """The script as a module, as this user; its settings are read when it loads."""
     loader = importlib.machinery.SourceFileLoader("agent_clean", str(SCRIPT))
@@ -2358,39 +2376,48 @@ class HostScan(unittest.TestCase):
         # Sol's check of 7e1df33f, and its reader's real bind (fx4 with the view's /workspace on a
         # filesystem mounted twice): the translation held only the first alias, and the folder,
         # spelled through the second, went. Every confirmed alias is held now, and the parent and
-        # name. Run where this machine mounts the test's filesystem twice (a pod's /work and /tmp).
-        with tempfile.TemporaryDirectory() as tmp:
-            found = bind_alias(Path(tmp))
-            if found is None:
-                self.skipTest("this machine mounts the test's filesystem once")
-            alias, _ = found
-            view = Path(tmp) / "viewroot"
-            active = view / "workspace" / "sessions" / "active"
-            (active / "work").mkdir(parents=True)
-            (view / "workspace" / "deep").mkdir()
-            inside = bind_alias(view / "workspace")
-            assert inside is not None
-            m = self.scratch_view_module(tmp, view / "workspace" / "deep", b"tool\0../sessions/active\0", workspace=inside[1])
-            empty = m.Scan()
-            empty.finish()
-            reads = [empty]
+        # name. The second mount: this machine's own (a pod's /work and /tmp), or a bind made with sudo
+        # (CI), made before the scratch /proc copies this machine's mount table.
+        with tempfile.TemporaryDirectory() as top:
+            tmp = os.path.join(top, "t")
+            os.mkdir(tmp)
+            alias, _ = alias_for(self, Path(tmp))
+            try:
+                self.view_names_through(tmp, alias)
+            finally:
+                if alias == Path(f"{tmp}-bind"):  # one made here: undone before the directory goes
+                    _ = subprocess.run(["sudo", "-n", "umount", "-l", str(alias)], check=False)
 
-            def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-                if reads:
-                    return reads.pop()
-                scan = m.Scan()
-                m.scan_host(scan)
-                scan.finish()
-                return scan
+    def view_names_through(self, tmp: str, alias: Path) -> None:
+        """fx4 for test_a_folder_a_view_names_is_kept_whatever_bind_spells_it: the folder staged and
+        judged spelled through ALIAS, another mount of TMP."""
+        view = Path(tmp) / "viewroot"
+        active = view / "workspace" / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        (view / "workspace" / "deep").mkdir()
+        inside = bind_alias(view / "workspace")
+        assert inside is not None
+        m = self.scratch_view_module(tmp, view / "workspace" / "deep", b"tool\0../sessions/active\0", workspace=inside[1])
+        empty = m.Scan()
+        empty.finish()
+        reads = [empty]
 
-            spelled = alias / "viewroot" / "workspace" / "sessions"  # the folder through the other mount
-            with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(alias / ".staging")}), \
-                    mock.patch.object(m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
-                step = m.Step("session-tmp", True)
-                _ = step.take(str(spelled / "active"), str(spelled))
-                step.flush()
-            self.assertTrue((active / "work").is_dir(), out.getvalue())
-            self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if reads:
+                return reads.pop()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            return scan
+
+        spelled = alias / "viewroot" / "workspace" / "sessions"  # the folder through the other mount
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(alias / ".staging")}), \
+                mock.patch.object(m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = m.Step("session-tmp", True)
+            _ = step.take(str(spelled / "active"), str(spelled))
+            step.flush()
+        self.assertTrue((active / "work").is_dir(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
 
     def test_a_working_directory_read_as_deleted_still_resolves_its_arguments(self) -> None:
         # Sol's check of 0a9754f8: a relative argument was skipped when the working directory read
@@ -3223,12 +3250,11 @@ class InProcess(unittest.TestCase):
         # process naming the folder through another bind of the same directory (the box's /home is a
         # bind of /mnt/nvme/home) held another spelling, and the folder went, even with the process
         # there at the first read. It is held by device and inode now, and, once staged, by its
-        # parent and name. Run where this machine mounts the test's filesystem twice.
-        found = bind_alias(self.root)
-        if found is None:
-            self.skipTest("this machine mounts the test's filesystem once")
-        alias, _ = found
-        active = self.root / "sessions" / "active"
+        # parent and name. The second spelling: this machine's own bind (a pod's /work and /tmp), or
+        # one made with sudo (CI).
+        (self.root / "real").mkdir()
+        alias, _ = alias_for(self, self.root / "real")
+        active = self.root / "real" / "sessions" / "active"
         (active / "work").mkdir(parents=True)
         self.live_process(["import time; print('in', flush=True); time.sleep(60)", str(alias / "sessions" / "active")], self.root)
         self.scanned_keeps(active)
