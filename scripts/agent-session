@@ -236,7 +236,7 @@ if [[ -f "$session_env" && -O "$session_env" ]]; then
     fi
 fi
 
-# The secrets-broker route (AGENTC-393), where the shell that started this session has none.
+# The secrets-broker route (AGENTC-393), where the shell that started this session lacks it.
 # A session proves the machine's identity to the broker and trades it for the token its Envoy
 # hub and Dispatch requests carry; without AGENT_SECRETS_MACHINE_IDENTITY the client trades
 # nothing and says nothing about it (`brokerRouteConfigured`,
@@ -249,32 +249,60 @@ fi
 # (agent-secrets/machine-route.sh: the machine's env.local, else that profile file), for every
 # launcher, whatever shell is above it.
 #
-# Only when the session has no identity of its own, and never over a value it already has: a
-# session handed a route (a box, a test, a caller trading as another machine) keeps every part of
-# it. AGENT_SECRETS_URL is left out on purpose: scripts/agent-secrets-session sources
-# agent-secrets/broker-url.sh, which owns that rule and records DOTFILES_AGENT_SECRETS_URL, so a
-# changed broker.env still reaches the session. session_env in scripts/agentbox passes a box its
-# own route (box_broker_route), from the same reader.
-if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ]]; then
-    route_reader="$DOTFILES_DIR/agent-secrets/machine-route.sh"
-    if [[ ! -f "$route_reader" ]]; then
-        # A checkout always has it; a tree that does not is a fixture or a broken install, and
-        # the session starts with no broker identity, as it did before this step existed.
-        printf 'agent-session: %s is missing; this session gets no secrets-broker identity\n' "$route_reader" >&2
-    else
-        # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
-        . "$route_reader"
-        while IFS= read -r route_line; do
-            route_name="${route_line%%=*}"
-            if [[ "$route_name" != AGENT_SECRETS_URL && -z "${!route_name:-}" ]]; then
-                export "${route_name}=${route_line#*=}"
-            fi
-        done < <(machine_broker_route)
-        unset -f machine_broker_route
-        unset route_line route_name
+# Each setting is filled on its own, and never over a value the session already has: the
+# caller's, or one the machine-local env file above set. The two sign-in client settings are one
+# setting here, filled together only where both are missing: a client id with another client's
+# secret file would be refused at the issuer, where a session given one of the two is told at
+# once that it needs both. Before, this step ran only for a session with no identity, and the env
+# file sets the identity and its audience: on 2026-12-18 two sessions launched from a shell that
+# never read the profile file got no sign-in client, and a client that finds a person signed in
+# here but no sign-in client refuses the trade, so the session's Envoy connection had no token
+# and the session received nothing.
+#
+# A session that proves another identity than the file's gets nothing from it, the sign-in client
+# included: a box or a pod (AGENT_SECRETS_KEY_DIR names its own key, and the host's sign-in client
+# never goes into one, agent-secrets/AGENTS.md), a test, a caller trading as another machine, or
+# one of another identity kind. AGENT_SECRETS_URL is left out on purpose: on a machine with the
+# agent-secrets helper, scripts/agent-secrets-session sources agent-secrets/broker-url.sh, which
+# owns that rule and records DOTFILES_AGENT_SECRETS_URL, so a changed broker.env still reaches the
+# session. session_env in scripts/agentbox passes a box its own route (box_broker_route), from the
+# same reader.
+route_reader="$DOTFILES_DIR/agent-secrets/machine-route.sh"
+if [[ -n "${AGENT_SECRETS_KEY_DIR:-}" ]]; then
+    : # A box or a pod: its key directory is its identity, and it takes none of the host's route.
+elif [[ ! -r "$route_reader" ]]; then
+    # A checkout always has it; a tree that does not, or holds it unreadable, is a fixture or a
+    # broken install, and the session starts with the route it was handed, as it did before this
+    # step existed. Only a session with no identity at all is told: it has no broker identity.
+    if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ]]; then
+        printf 'agent-session: %s is missing or unreadable; this session gets no secrets-broker identity\n' "$route_reader" >&2
     fi
-    unset route_reader
+else
+    # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+    . "$route_reader"
+    declare -A route=()
+    while IFS= read -r route_line; do
+        route["${route_line%%=*}"]="${route_line#*=}"
+    done < <(machine_broker_route)
+    unset -f machine_broker_route
+    route_signin=""
+    [[ -n "${AGENT_SECRETS_SIGNIN_CLIENT_ID:-}${AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE:-}" ]] || route_signin=1
+    if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" \
+        || "$AGENT_SECRETS_MACHINE_IDENTITY" == "${route[AGENT_SECRETS_MACHINE_IDENTITY]:-}" ]]; then
+        for route_name in "${!route[@]}"; do
+            case "$route_name" in
+                AGENT_SECRETS_URL) continue ;;
+                AGENT_SECRETS_SIGNIN_CLIENT_ID | AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE)
+                    [[ -n "$route_signin" ]] || continue ;;
+            esac
+            if [[ -z "${!route_name:-}" ]]; then
+                export "${route_name}=${route[$route_name]}"
+            fi
+        done
+    fi
+    unset route route_line route_name route_signin
 fi
+unset route_reader
 
 # Scratch and language caches on the big disk, where this machine has one (dispatch://INFRA-613).
 # Root holds every session's transcript, so a root that fills wedges the whole box, and on
