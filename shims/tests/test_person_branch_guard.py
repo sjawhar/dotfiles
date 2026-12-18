@@ -541,6 +541,29 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.fixture(w, "git", "switch", "-q", "-c", "stub-born/x")
         self.assert_refused(self.git(w, "push"), "stub-born/x")
 
+    def test_a_name_that_starts_with_an_issue_key_passes(self):
+        # An issue key names the work even where its project's key is a token: `sami` is one (shims/person-names), and
+        # every key of the SAMI project starts with it. The key is a capital, capitals or digits, `-` and digits, at
+        # the start of the name and ended by the name's end, `/`, `-` or `_`.
+        w = self.git_repo()
+        for name in ("SAMI-12-codex-first", "SAMI-12", "SAMI-13/x", "STUB-7_y", "INFRA-9191-z"):
+            with self.subTest(name=name):
+                self.assert_passed(self.git(w, "push", "origin", f"HEAD:refs/heads/{name}"), name)
+        for name in ("sami/foo", "sami-12-x", "Sami-12-x", "SAMI-x", "SAMI-12x", "SAMI/12-x", "stub-7_y"):
+            with self.subTest(name=name):
+                self.assert_refused(self.git(w, "push", "origin", f"HEAD:refs/heads/{name}"), name)
+
+    def test_a_git_push_of_an_issue_key_branch_with_no_refspec_passes(self):
+        w = self.git_repo("SAMI-12-codex-first")
+        self.assert_passed(self.git(w, "push"), "SAMI-12-codex-first")
+        self.fixture(w, "git", "switch", "-q", "-c", "sami/codex-first")
+        self.assert_refused(self.git(w, "push"), "sami/codex-first")
+
+    def test_jj_push_named_with_an_issue_key_passes(self):
+        w = self.jj_repo()
+        self.assert_passed(self.jj(w, "git", "push", "--named", "SAMI-12-j=@-"), "SAMI-12-j")
+        self.assert_refused(self.jj(w, "git", "push", "--named", "sami-j=@-"), "sami-j")
+
     def test_a_git_push_in_a_persons_session_passes(self):
         w = self.git_repo("stub/slug")
         self.assert_refused(self.git(w, "push"), "stub/slug")
