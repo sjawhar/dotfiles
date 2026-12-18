@@ -1086,6 +1086,8 @@ wait_for_running() {
 ENROLLED_BOX="" ENROLLED_SID="" ENROLLED_RUNTIME="" ENROLLED_TP="" ENROLLED_SKD="" ENROLLED_ID=""
 ENROLL_ERROR=""
 ENROLL_OPEN=()
+# The session id cmd_new's `omp --resume` names, a full UUID or "" (box_run, enroll_when_up).
+BOX_RESUME_SID=""
 
 # enroll_key BOX SID: give the box the key it enrolls with, and set ENROLLED_SID,
 # ENROLLED_RUNTIME, ENROLLED_TP and ENROLLED_SKD for it. A box whose omp session id is known
@@ -1593,14 +1595,24 @@ BOX_STOP_TRAP='interrupted=1; [[ -z "${child:-}" ]] || kill -USR1 "$child" 2>/de
 # every pass of both waits, so it stays inside the client's 160 s trust window however long the
 # box takes. A box that never runs, or ends first, ends in enroll_failed too. ENROLL_SESSION_WAIT
 # is those 120 s (the spec's figure; scripts/tests/test_agentbox_enroll.py pins it).
+# RESUME, the session id an `omp --resume` names (cmd_new's resume_sid, a full UUID or nothing),
+# enrolls the box under that session as soon as it is Running, with no wait for the session file:
+# a resumed omp whose old directory is gone asks whether to re-root before it writes that file,
+# and 01a27705's box (2026-12-18) passed the 120 s at that question and enrolled under its own
+# name, so its session's Envoy trade ran under a name the broker holds for the person.
 ENROLL_SESSION_WAIT=120
 enroll_when_up() {
-    local box="$1" child="$2" cmd="$3" sid="" deadline
+    local box="$1" child="$2" cmd="$3" resume="${4:-}" sid="" deadline
+    [[ "$cmd" == omp && "$resume" =~ $BOX_SID_RE ]] || resume=""
     wait_for_running "$box" "$child" || { enroll_failed "$box" "$box never reached Running; not enrolled"; return 1; }
     deadline=$(( SECONDS + ENROLL_SESSION_WAIT ))
     while kill -0 "$child" 2>/dev/null; do
         put_keyfile "$box" enrollment.pending ""
-        [[ "$cmd" == omp ]] && sid="$(box_session_id "$box")"
+        if [[ -n "$resume" ]]; then
+            sid="$resume"
+        elif [[ "$cmd" == omp ]]; then
+            sid="$(box_session_id "$box")"
+        fi
         if [[ "$cmd" != omp || -n "$sid" ]] || (( SECONDS >= deadline )); then
             enroll_box "$box" "$sid" || return 1
             start_renew "$box" || echo "agentbox: renew start for $box failed; its enrollment lapses within 15 min" >&2
@@ -3601,7 +3613,8 @@ collect_start() {
 # Docker client to its close, in the box's pane. box_client runs CLIENT… (`docker run` for `new`,
 # `docker attach` for `adopt`) and attaches to the box again whenever its client ends while the
 # container still runs (a dockerd restart under live-restore), so the child lives as long as the
-# box does. CMD is the box's command (omp, …), for enroll_when_up; USE_BROKER 1 enrolls the box.
+# box does. CMD is the box's command (omp, …), and BOX_RESUME_SID the session an omp --resume names
+# (cmd_new), for enroll_when_up; USE_BROKER 1 enrolls the box.
 # It never returns: it closes the box and exits with its status, or leaves it as it is and exits.
 # Not exec'd: close_box must run after the container exits, whatever the exit reason. The caller
 # has set its traps (EXIT closes the box; BOX_HUP_TRAP, BOX_STOP_TRAP) and declared `interrupted`
@@ -3615,7 +3628,7 @@ box_run() {
     box_client "$box" "$@" <&"$stdin_fd" &
     child=$!
     # The broker identity first (enroll_when_up), when the host can give one.
-    if (( use_broker )); then enroll_when_up "$box" "$child" "$cmd1" || true; fi
+    if (( use_broker )); then enroll_when_up "$box" "$child" "$cmd1" "${BOX_RESUME_SID:-}" || true; fi
     # An omp inside reveals its session id once up; close releases that session's knives claims.
     # Other commands have none, so for them this poll lasts the box's whole life. Each pass also
     # enrolls the box again when its renew loop has marked its enrollment not live
@@ -4089,13 +4102,14 @@ cmd_new() {
             case "$a" in --resume=*|--session=*) resume_target="${a#*=}" ;; esac
             prev="$a"
         done
-        # The session this box resumes, for its record.
+        # The session this box resumes, for its record and for its enrollment (BOX_RESUME_SID).
         if [[ -n "$resume_target" ]]; then
             resume_sid="$(basename "$resume_target")"
             resume_sid="${resume_sid%.jsonl}"
             resume_sid="${resume_sid##*_}"
             [[ "$resume_sid" =~ $BOX_SID_RE ]] || resume_sid=""
         fi
+        BOX_RESUME_SID="$resume_sid"
         if [[ -n "$resume_target" ]] \
             && live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$resume_target")"; then
             # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
