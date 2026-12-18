@@ -3655,6 +3655,64 @@ class InProcess(unittest.TestCase):
         self.assertEqual((step.removed, step.kept["unknown"], step.stopped, step.ok), (0, 2, True, False), out.getvalue())
         self.assertEqual(self.staged(), [])
 
+    def test_a_step_stopped_by_a_read_that_fails_its_checks_removes_nothing_it_staged_before(self) -> None:
+        # The reader of 55585ab7, after Sol's check: a stop of the other kind, a read before b's rm that
+        # fails its checks (a process not read whole), with a was staged before; flush() then got a
+        # complete read and removed a. Any stop stops the step: every staged candidate goes back.
+        a, b = self.root / "a", self.root / "b"
+        for d in (a, b):
+            (d / "sub").mkdir(parents=True)
+        loaded = load_agent_clean()
+        quiet_reads: list[bool] = []
+
+        def processes() -> Any:
+            scan = loaded.Scan()
+            if len(quiet_reads) == 1:  # b's read
+                scan.problems.append("process 4242 could not be read whole")
+            scan.finish()
+            return scan
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:
+                quiet_reads.append(quiet)
+            with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "box_uid", return_value=os.getuid() or 1000), \
+                    mock.patch.object(loaded, "MIN_PROCESSES", 0), mock.patch.object(loaded, "MIN_FDS", 0), \
+                    mock.patch.object(loaded, "scan_processes", side_effect=processes):
+                return loaded.live_read(step, quiet=quiet)
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("session-tmp", True)
+            self.assertTrue(step.first_read())
+            self.assertTrue(step.take(str(a), str(self.root)))
+            step.scan.taken = time.monotonic() - 3600  # older than the guard age: b's take reads again
+            self.assertFalse(step.take(str(b), str(self.root)))
+            step.flush()
+        self.assertIn("the read of /proc is not complete (process 4242 could not be read whole)", out.getvalue())
+        self.assertTrue((a / "sub").is_dir(), out.getvalue())
+        self.assertTrue((b / "sub").is_dir(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["unknown"], step.stopped, step.ok), (0, 2, True, False), out.getvalue())
+        self.assertEqual(self.staged(), [])
+
+    def test_an_environment_path_longer_than_the_kernel_takes_whole_is_still_walked(self) -> None:
+        # The reader of 55585ab7: a piece of PATH_MAX bytes or more was left out entirely, so a live
+        # process with OUT=<a 4,279-byte path under the candidate>, and nothing else naming it, did not
+        # keep it. The kernel refuses such a text in one call, but a tool that walks a path a directory
+        # at a time (mkdir -p, rm -r, find) still uses it: it is walked part by part now, and left out
+        # only of a lookup of it whole.
+        active, free = self.root / "sessions" / "active", self.root / "sessions" / "free"
+        for d in (active, free):
+            (d / "work").mkdir(parents=True)
+        out_path = str(active / "work") + "".join(f"/{'p' * 200}" for _ in range(21))
+        self.assertGreater(len(out_path.encode()), 4096)  # PATH_MAX
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)"], self.root, {"OUT": out_path})
+        self.assertEqual(self.host_scan().problems, [])
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(active, free)
+        self.assertTrue((active / "work").is_dir(), out.getvalue())
+        self.assertFalse(free.exists(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"], step.ok), (1, 1, True), out.getvalue())
+
     def test_a_path_value_longer_than_the_kernel_takes_still_holds_each_of_its_entries(self) -> None:
         # The first dry run on sami-devbox (e9cfa31b): a PATH whose first entry is a deep scratch
         # directory, many times over, is longer than PATH_MAX as a whole. The whole value, a piece of

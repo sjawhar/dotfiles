@@ -17,8 +17,9 @@ thread's working directory and root and every fd table a thread has of its own, 
 cannot be read making the scan incomplete; a process whose main thread has exited, or is exiting,
 is read through a live thread, the next one when that one starts exiting during the read, and a
 process every thread of which is exiting is skipped; an argument or environment value is held
-whole, and in its pieces split at `=`, `:` and `,`, a piece of PATH_MAX bytes or more left out, as
-the kernel refuses it by its length alone),
+whole, and in its pieces split at `=`, `:` and `,`; a piece of PATH_MAX bytes or more, which the
+kernel refuses whole by its length alone, is only walked part by part, as `mkdir -p` or `rm -r`
+follows it),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a live thread in it, one that is
 still in it after the read). Run as root, that one read of the host's /proc covers every
@@ -540,7 +541,7 @@ def box_uid() -> int | None:
 
 PATH_IN_TEXT = re.compile(r"/[^\s:;'\"=,|&<>()]+")
 # The kernel refuses a pathname of PATH_MAX bytes or more (its NUL counted) before any lookup, with
-# ENAMETOOLONG: such a text names nothing, whatever is on disk.
+# ENAMETOOLONG: such a text names nothing to a lookup of it whole, whatever is on disk (nameable).
 PATH_MAX = 4096
 
 
@@ -552,12 +553,18 @@ def paths_in(text: str) -> list[str]:
 def pieces(text: str) -> set[str]:
     """What one argument or environment value may name: the text whole, each piece of it split at `=`,
     at `:` and at `,` (each on its own, so `/a:/b,c` gives `/b,c`), and each absolute path inside it.
-    A name may hold a space, a comma or a colon, so the whole text and its pieces are kept as they are.
-    One the kernel would refuse by its length alone (PATH_MAX bytes or more) is left out, judged by the
-    string, never by an error a lookup of it gives: a PATH of many entries can be longer than that
-    whole, and each of its entries is a piece of its own."""
+    A name may hold a space, a comma or a colon, so the whole text and its pieces are kept as they are."""
     found = {text, *text.split("="), *text.split(":"), *text.split(","), *paths_in(text)}
-    return {p for p in found if p and len(os.fsencode(p)) < PATH_MAX}
+    return {p for p in found if p}
+
+
+def nameable(text: str) -> bool:
+    """Whether the kernel takes TEXT as a pathname in one call: under PATH_MAX bytes, judged by the
+    string, never by an error a lookup of it gives. One it refuses by its length alone names nothing to
+    a lookup of it whole (names_of, the one-call walk); a PATH of many entries can be that long, and
+    each entry is a piece of its own. A walk a part at a time has no such limit, and tools walk a path
+    that way (`mkdir -p`, `rm -r`, find), so such a piece is still walked (walk_from)."""
+    return len(os.fsencode(text)) < PATH_MAX
 
 
 def text_paths(text: str, env: bool = False) -> list[str]:
@@ -991,12 +998,13 @@ def walk_from(cwd: int, root: int, text: str, thread: str) -> tuple[int, list[st
     # no procfs `self` and no process link either), an absolute TEXT from the root never above it
     # (RESOLVE_IN_ROOT), a relative one from the working directory never above that (RESOLVE_BENEATH,
     # stricter than the root's bound). Anything else, an error too, is walked part by part, below.
-    try:
-        if text.startswith("/"):
-            return openat2(root, text, RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS), []
-        return openat2(cwd, text, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS), []
-    except OSError:
-        pass
+    if nameable(text):  # a longer TEXT the kernel refuses whole: walked part by part only
+        try:
+            if text.startswith("/"):
+                return openat2(root, text, RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS), []
+            return openat2(cwd, text, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS), []
+        except OSError:
+            pass
     fd = os.dup(root if text.startswith("/") else cwd)
     try:
         st = os.fstat(root)
@@ -1078,7 +1086,8 @@ def add_cmdline(scan: Scan, pid_dir: str, add: Callable[[str, str], None] | None
     with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="replace")):
-                (add or scan.add)(path, "named")
+                if nameable(path):  # a longer one is only walked (read_whole)
+                    (add or scan.add)(path, "named")
 
 
 def shares_fs(pid: str, tid: str) -> bool:
@@ -1473,7 +1482,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="surrogateescape"), env=True):
-                add(path, "named")
+                if nameable(path):  # a longer one is only walked
+                    add(path, "named")
                 texts.add(path)  # an absolute one, walked from each thread's root as an argument is
     walked: list[str] = []
     while live:  # each argument and absolute environment path, as each live thread's kernel resolves it
@@ -2623,7 +2633,8 @@ class Step:
         late = 0.0
         if PACER.waited > waited or self.scan is None or time.monotonic() - self.scan.taken > self.recheck:
             fresh = self.read()
-            if fresh is None:  # a read that fails its floors or freshness stops the step (live_read)
+            if fresh is None:  # a read that is refused or fails its checks stops the step (live_read)
+                self.stopped = True
                 self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
                 return False
             late = time.monotonic() - fresh.taken  # its age as it is handed over
@@ -2717,7 +2728,8 @@ class Step:
             why: Keep | None = None
             walked: set[tuple[int, int]] = set()  # what this candidate's last walk looked for
             for attempt in range(READS):
-                if fresh is None:
+                if fresh is None:  # refused, or failed its checks: the step stops (live_read)
+                    self.stopped = True
                     why = ("unknown", "the read of /proc after its quarantine failed its checks")
                     break
                 for key, held in self.batch_inodes.items():  # this read only adds to what is held
