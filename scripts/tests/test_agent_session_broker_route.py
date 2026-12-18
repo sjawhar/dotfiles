@@ -41,7 +41,16 @@ NAMES = (
     "AGENT_SECRETS_SIGNIN_CLIENT_ID",
     "AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
     "AGENT_SECRETS_URL",
+    "NATS_AUTH",
 )
+# The machine's own agent-session/env on sami-devbox since 2026-12-17: every session, a box's
+# included, trades the VM's identity and presents the token to the Envoy hub.
+SESSION_ENV = (
+    'export AGENT_SECRETS_MACHINE_IDENTITY="${AGENT_SECRETS_MACHINE_IDENTITY:-metadata}"\n'
+    'export AGENT_SECRETS_MACHINE_AUDIENCE="${AGENT_SECRETS_MACHINE_AUDIENCE:-agent-secrets-vm}"\n'
+    'export NATS_AUTH="${NATS_AUTH:-broker}"\n'
+)
+SID = "01a24c64-e9f0-71b9-b32b-2e35d1f2a493"
 
 
 def executable(path: Path, body: str) -> None:
@@ -49,7 +58,7 @@ def executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-class AgentSessionBrokerRoute(unittest.TestCase):
+class RouteFixture(unittest.TestCase):
     root: Path
     profile: Path
     env_local: Path
@@ -96,6 +105,10 @@ class AgentSessionBrokerRoute(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+class AgentSessionBrokerRoute(RouteFixture):
+    """A host session gets the machine's route from its file."""
 
     def test_a_session_whose_shell_never_read_the_route_file_still_gets_the_route(self) -> None:
         _ = self.profile.write_text(ROUTE, encoding="utf-8")
@@ -212,6 +225,76 @@ class AgentSessionBrokerRoute(unittest.TestCase):
         given = self.launch()
         self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "<unset>")
         self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "<unset>")
+
+
+class BoxEnrolledAsItsSession(RouteFixture):
+    """A box enrolled under its omp session's id presents no broker credential.
+
+    The broker holds the session's name for the person whose machine login enrolled the box, and
+    refuses the machine identity's trade under it ("The session name '<id>' belongs to another
+    identity"), so NATS_AUTH=broker left the session out of Envoy: 01a24c64 and 01a27705 on
+    2026-12-18, after their boxes restarted in place. agentbox writes the session's id to the key
+    dir's enrollment-session when it enrolls the box under that id.
+    """
+
+    keydir: Path
+
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        session_env = self.root / "config" / "agent-session" / "env"
+        session_env.parent.mkdir(parents=True)
+        _ = session_env.write_text(SESSION_ENV, encoding="utf-8")
+        session_env.chmod(0o600)
+        self.keydir = self.root / "agent-secrets"
+        self.keydir.mkdir()
+
+    def box(self, marker: str | None, **env: str) -> dict[str, str]:
+        if marker is not None:
+            _ = (self.keydir / "enrollment-session").write_text(marker, encoding="utf-8")
+        return self.launch(
+            AGENTBOX_BOX="agentbox-test",
+            AGENT_SECRETS_KEY_DIR=str(self.keydir),
+            DISPATCH_SESSION_ID=SID,
+            **env,
+        )
+
+    def test_a_box_enrolled_as_its_session_trades_nothing_and_presents_no_token(self) -> None:
+        given = self.box(f"{SID}\n")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "<unset>")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "<unset>")
+        self.assertEqual(given["NATS_AUTH"], "none")
+
+    def test_a_route_the_box_was_started_with_is_dropped_too(self) -> None:
+        """A box started after its launcher passed the route (session_env, box_broker_route)."""
+        given = self.box(SID, AGENT_SECRETS_MACHINE_IDENTITY="metadata", NATS_AUTH="broker")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "<unset>")
+        self.assertEqual(given["NATS_AUTH"], "none")
+
+    def test_a_box_enrolled_under_its_own_name_keeps_the_route(self) -> None:
+        """The control: a box whose session was not known when it enrolled (a fresh `-- omp`
+        box, as 01a28232's) holds no name for the person, and its trade is accepted."""
+        given = self.box(None)
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
+        self.assertEqual(given["NATS_AUTH"], "broker")
+
+    def test_a_box_enrolled_as_another_session_keeps_the_route(self) -> None:
+        given = self.box("01a27705-325e-7510-9ec9-632176d63b37\n")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["NATS_AUTH"], "broker")
+
+    def test_a_link_at_the_marker_is_not_followed(self) -> None:
+        target = self.root / "elsewhere"
+        _ = target.write_text(f"{SID}\n", encoding="utf-8")
+        (self.keydir / "enrollment-session").symlink_to(target)
+        self.assertEqual(self.box(None)["NATS_AUTH"], "broker")
+
+    def test_a_host_session_keeps_the_route_whatever_its_key_dir_holds(self) -> None:
+        _ = (self.keydir / "enrollment-session").write_text(f"{SID}\n", encoding="utf-8")
+        given = self.launch(AGENT_SECRETS_KEY_DIR=str(self.keydir), DISPATCH_SESSION_ID=SID)
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["NATS_AUTH"], "broker")
 
 
 if __name__ == "__main__":
