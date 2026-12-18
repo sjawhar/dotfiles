@@ -4339,26 +4339,30 @@ class InProcess(unittest.TestCase):
     def test_a_step_stopped_in_take_removes_nothing_it_staged_before(self) -> None:
         # Sol's check of 55585ab7: a was staged; a read too slow for the guard stopped the step at b;
         # flush() then got a read in time and removed a. A step that has stopped removes nothing more:
-        # every staged candidate is kept, and renamed back.
+        # every staged candidate is kept, and renamed back. The reads are empty scans, so a loaded
+        # machine's slow scan of its processes (1.6-2.0 s on a loaded runner, against a guard age of
+        # 1 s) cannot make a's own read too old already (the reviewer of 5c2f8774); the ages are seconds
+        # apart from the 3 s guard age.
         a, b = self.root / "a", self.root / "b"
         for d in (a, b):
             (d / "sub").mkdir(parents=True)
         quiet_reads: list[bool] = []
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            scan = self.host_scan()
+            scan = self.m.Scan()
+            scan.finish()
             if quiet:
                 quiet_reads.append(quiet)
                 if len(quiet_reads) == 1:
-                    scan.taken = time.monotonic() - 2  # b's read: 2 s old as it is handed over
+                    scan.taken = time.monotonic() - 6  # b's read: 6 s old as it is handed over
             return scan
 
-        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 3), \
                 mock.patch.object(self.m, "RECHECK_SET", True), contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.m.Step("session-tmp", True)
             self.assertTrue(step.first_read())
             self.assertTrue(step.take(str(a), str(self.root)))
-            step.scan.taken = time.monotonic() - 5  # older than the guard age: b's take reads again
+            step.scan.taken = time.monotonic() - 10  # older than the guard age: b's take reads again
             self.assertFalse(step.take(str(b), str(self.root)))
             step.flush()
         self.assertTrue((a / "sub").is_dir(), out.getvalue())
@@ -5783,9 +5787,18 @@ class InProcess(unittest.TestCase):
         fresh.finish()
         return fresh
 
+    def host_scan_now(self) -> Any:
+        """host_scan, taken as begun when it is handed over: on a loaded machine a scan of this
+        machine's processes takes seconds, longer than the guard ages these tests use, and would stop
+        the step as too slow for the guard."""
+        fresh = self.host_scan()
+        fresh.taken = time.monotonic()
+        return fresh
+
     def test_a_worktree_that_goes_live_during_a_slow_removal_is_kept(self) -> None:
         # Sol's review of f3b13f75: the worktree step never read the processes again, so a worktree
-        # that became active while the first one was being removed was removed too.
+        # that became active while the first one was being removed was removed too. The reads are taken
+        # as begun when handed over (host_scan_now): under load a scan here took over the 2 s guard age.
         _, trees = self.worktrees("a", "b")
         scans = [self.guard]
         real_remove = self.m.remove
@@ -5804,7 +5817,8 @@ class InProcess(unittest.TestCase):
             return done
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
-                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scans.pop() if scans else self.host_scan()), \
+                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False:
+                                  scans.pop() if scans else self.host_scan_now()), \
                 mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 2), \
                 mock.patch.object(self.m, "RECHECK_SET", True):
             step = self.m.Step("worktrees", True)
