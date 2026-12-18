@@ -1,10 +1,17 @@
 # Repository merge rules
 
-Read before you change an enabled auto-merge, merge in a repository another person maintains, or merge a PR that adds or changes a database migration.
+Read before you change an enabled auto-merge, jump or remove a queued PR, merge in a repository another person maintains, or merge a PR that adds or changes a database migration.
 
 ## Changing an enabled auto-merge
 
 To change the sha or message auto-merge uses, disable it (`gh pr merge <N> --disable-auto`), enable it again, and check that `enabledAt` (`gh pr view <N> --json autoMergeRequest`) changed: a second `--auto` exits 0 and changes nothing. A refused `--match-head-commit` means someone else pushed; settle who owns the branch before you retry.
+
+## Jumping or removing a queued PR
+
+A jump to the front of a merge queue, or the removal of a queued PR, makes GitHub rebuild every merge group behind it. A rebuilt PR waited a median 104 minutes against 34 for one that was not, and jumps and removals caused about 40% of one repository's rebuild wait.
+
+- **Jump only a fix that makes everything behind it faster:** a fix for a production outage, or a CI fix for a large bottleneck you measured. Other urgent work waits its turn, about one merge group.
+- **Remove a queued PR only when it must not merge at all.** Disabling its auto-merge or a push to its branch removes it too. Leave a PR whose group is going to fail in the queue: the queue removes it when the group fails, and you push the fix after that.
 
 ## Whether your token can merge here
 
