@@ -37,9 +37,16 @@ be on the hidden mount or on what covers it. A view that only lacks a host mount
 where its processes hold nothing, doubts nothing. Each path the kernel names for a process (every
 thread's working directory and root, its executable, open files and maps) that is on a filesystem a
 step cleans is checked through its /proc link: on a mount the process's mountinfo shows (fdinfo's
-mnt_id, proc_pid_fdinfo(5); a lazily detached mount names its files from its own root), else the
-scan is incomplete; and the very file at the host path it was taken to (device and inode), else
-what that filesystem holds is blocked. An overlay's lower, upper, work and data directories are held as trees in use,
+mnt_id, proc_pid_fdinfo(5); a lazily detached mount names its files from its own root), and the very
+file at the host path it was taken to (device and inode). An object that fails either, or whose
+name cannot be trusted at all (under a mount its view hides, outside its root), is held by the
+device and inode a stat of its /proc link gives (a text path, stat'ed through the thread's root,
+that is not there yet holds its nearest ancestor that is), as is everything a process that kept changing
+while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
+walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
+inode cannot be known (a link of a live thread that vanished) makes the scan incomplete; an fd that
+vanished but is listed again (closed, and its number taken by another open, as a database does all
+the time) is read again as what it is now, up to READS times. An overlay's lower, upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
@@ -61,8 +68,9 @@ The steps, biggest first:
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   buck2           each buck-out directory
-  worktrees       each linked git worktree nothing holds, whole, whatever it holds; then its
-                  repository forgets it (`git worktree prune`)
+  worktrees       each linked git worktree nothing holds, whole, whatever it holds; then the
+                  repositories its staged copy names forget it (`git worktree prune`), once the
+                  batch it was removed in is decided and none of their worktrees is staged
   session-tmp     as root: each dead top-level directory of the session roots; anything else there
                   is not this step's
   scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
@@ -85,13 +93,88 @@ the host or in a box), no filesystem is mounted in it, and it has not itself cha
 and ctime) for AGENT_CLEAN_TEMP_AGE seconds (2 days). What it holds does not count: a dead directory
 goes whole, with `rm -rf --one-file-system`, one at a time.
 
-Every directory any step removes goes through the same last steps, in this order and with nothing
-slow between: the run waits out memory pressure (below); then the final guard checks that nothing
-holds the directory and nothing is mounted in it, against a read of /proc at most a step's guard
-age old (read again when older, and after any wait on memory pressure, however short), and the
-step's own last check (no Go
-build, no Bazel server); then the directory must still be under its root, with neither the root nor
-any directory between them a symlink, and must resolve strictly under the root's realpath; then rm.
+Every directory any step removes goes through the same last steps, in this order: the run waits out
+memory pressure (below); the guard checks that nothing holds the directory and nothing is mounted in
+it, against a read of /proc at most a step's guard age old (read again when older, and after any
+wait on memory pressure, however short), the step's own last check (no Go build, no Bazel server),
+and the walk for objects held by their inode; the directory must be under its root, with neither
+the root nor any directory between them a symlink, and resolve strictly under the root's realpath.
+Then, removing, it is staged: moved, never over anything (renameat2 RENAME_NOREPLACE), relative to
+its parent as opened from / one part at a time without following a symlink, and only while that
+parent is still under its root (the root's device and inode on the parent's way), into
+.agent-clean-staging at the mount of its filesystem's own root (mountinfo's root field "/"; for a
+directory under a bind of part of a filesystem, through that filesystem's root mount, and kept when
+that is not mounted), a directory of the run's user (root) with mode 0700 (made when missing; one
+of another owner or mode is not used), under a name that carries its whole old path
+(<pid>.<random>.<its path in URL-safe base64>). After the move no process but root can enter it by
+any path; only a handle a process already held reaches inside. The one exception,
+accepted by the owner: a real host root process (uid 0: systemd services, dockerd, a command run
+with sudo) can still enter the staging directory in the seconds between the judging read and the
+rm, and would lose its working directory, because the kernel lets root past directory permissions.
+Agents run as the box user, a Sysbox box's root maps to a non-root host uid, and no root service has
+a reason to enter a hidden staging directory. Where a directory cannot be staged (another mount, no
+renameat2, an untrusted staging directory, a path too long to carry), it is kept and the step
+fails. A step
+stages its candidates in batches of up to AGENT_CLEAN_QUARANTINE_BATCH (20), and one read of /proc
+begun after a batch's last move judges each of them: the guard by its old path and by its staged
+one (the kernel names a working directory, root, fd or map by where it is now), the step's last
+check, and the walk for objects held by their inode, which only add to what the batch's earlier
+reads held; then rm, or it is moved back. A directory goes only after a read begun after its move
+and still within the guard age when its rm starts (read again, up to READS times, else kept), with
+the memory pressure waited out first. The next removing run moves back what a run left staged, found
+in .agent-clean-staging at every filesystem's root mount but a pseudo filesystem's (proc, sysfs,
+bpf, cgroup and the like), whatever the roots are now (one not of the run's user with mode 0700,
+which no run staged into, is passed over, and said; a FUSE or network mount whose root it cannot
+read is passed over too, and said, and stops every prune, since what is staged there is not known),
+never over
+anything, and only to a path a step that stages directories could have chosen, judged as its roots
+are expanded: a directory the expansion of its setting reaches now is on the way to the path's
+nearest existing ancestor by device and inode, each part below it the expansion also has is the
+same directory on that way, and only below the first part the expansion lacks is the rest matched
+as text, as glob matches it (any other it leaves, and reports). Wherever a test of a path decides a
+move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error reading it (EIO,
+say) keeps what it decides, and says so; a root that cannot be read fails its step, a directory
+stale-tmp cannot read the inode of keeps its files and what is under it, and a path a process holds
+is first stat'ed by the kernel, as spelled (`..` after a symlink means what the kernel makes it
+mean; in another mount namespace, through the process's root): one it reaches is held as resolved
+once (realpath, checked), or by its inode when that resolution fails or the path's spelling taken to
+the host names another object; one it cannot read for any reason but naming nothing makes the read
+of /proc incomplete. Every path in a process's arguments (every piece, relative or absolute, one
+that looks like a flag too), and every absolute path in its environment, is also walked as its
+kernel walks it, from each working directory and root its live threads have (one per fs_struct, so
+a thread that unshared CLONE_FS too, before or while it is read: a thread that shared is asked
+again after the walks): on that thread's working directory and root handles, opened once, from the
+working directory (a deleted one too, whose `..` still leads to its parent) or the root, never
+above the root (a chrooted process of this namespace too), symlinks followed, an absolute one from
+that root. On a procfs, `self` and `thread-self` are that process's and thread's numbers there (by
+their NSpid and start time), and a process's own links (cwd, root, exe, fd/N, so /dev/fd/63 too)
+are followed as the kernel follows them; a procfs `self` whose process cannot be placed there makes
+the read incomplete. No walk or resolution stands for another's: every occurrence of a path, in
+every thread and process, is resolved again, and only what it resolves to is shared. What a walk
+reaches is held by what it is, in every view: its device and inode, and for a path not there yet the
+part that is with the next name, which keeps a directory of that name in it by any spelling (a bind:
+/home of /mnt/nvme/home), staged or not (a parent that cannot be read keeps it, and fails the step).
+It is held by name too: the name the kernel gives it, for a thread of this mount namespace (a
+chrooted one too: its handles are named from this namespace's root); for a thread of another, whose
+names the kernel builds from that namespace's root, every alias that view's mounts give it, confirmed
+by device and inode. stale-tmp's root held by its inode keeps none of its entries by that alone, as
+a name of it does not. A chrooted process of this namespace is read as a view of its own, like a
+container's.
+
+The limit of reading arguments: what is covered are the paths a process names in its arguments,
+absolute or relative, resolved as its threads' kernel would, and the absolute paths in its
+environment. What no reading of arguments can cover are the paths a process takes from files, from
+stdin, from relative names in its environment, or from the network, until it opens them: only the
+kernel's record of what it holds (working directories, roots, open files, maps), read above, holds
+those, and the age rules (a candidate unchanged for days) protect what it has not opened yet. A move back opens the old
+path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
+(its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
+its worktrees is staged, by any step or run (by the repository's device and inode, as the .git files
+in each staged copy named it right after its move, a walk of all of the copy; whatever that walk
+does not examine fully, a symlinked .git, a filesystem mounted in the copy, anything it cannot read
+or resolve, and an earlier run's staged directory count as one of them). stale-tmp unlinks single files
+by name, relative to their directory, after checking each file's own inode: an unlink of a file a
+process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
 (realpath) when read. The guard age is AGENT_CLEAN_RECHECK_SECONDS (60), or more when the step's
 first read took longer: that read's time and half again, plus 10 s, so a fresh read is never too
@@ -138,15 +221,19 @@ cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_FI
 
 from __future__ import annotations
 
+import base64
 import bisect
 import ctypes
 import datetime
+import errno
 import fcntl
+import fnmatch
 import glob
 import json
 import os
 import pwd
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -173,6 +260,7 @@ PF_EXITING = 0x00000004
 # kcmp(2), to tell whether a thread shares its process's fd table, by machine.
 KCMP = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
 KCMP_FILES = 2
+KCMP_FS = 3
 GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
 BAZEL_SERVER = b"A-server.jar"
 GO_README = "This directory holds cached build artifacts from the Go build system"
@@ -239,7 +327,8 @@ SHARED_GOCACHE_KEEP: Keep = ("never", "never touched (the shared GOCACHE): every
 
 
 def say(message: str) -> None:
-    print(f"agent-clean: {message}", flush=True)
+    # A path that is not UTF-8 (surrogateescape) is printed escaped, never raising.
+    print(f"agent-clean: {message}".encode("utf-8", "backslashreplace").decode("utf-8"), flush=True)
 
 
 def memory_pressure() -> tuple[float | None, str]:
@@ -354,16 +443,24 @@ def root_words(name: str) -> list[str]:
 
 
 def roots(name: str) -> list[str]:
-    """The directories setting NAME names, globs expanded, that exist, each resolved (realpath).
-    ValueError, which fails the step, for one that is not an absolute path: a relative root would
-    reach rm as given, against whatever the working directory is."""
+    """The directories setting NAME names, globs expanded, that exist, each resolved (realpath), and
+    none a symlink. ValueError, which fails the step, for one that is not an absolute path: a
+    relative root would reach rm as given, against whatever the working directory is. OSError,
+    which fails it too, for one that cannot be read or resolved (only a gone one is passed over): an
+    error is never taken for "not a symlink"."""
     found: list[str] = []
     for word in root_words(name):
         if not os.path.isabs(word):
             raise ValueError(f"{name}: {word} is not an absolute path, so no root of it is used")
         for path in sorted(glob.glob(word)):
-            if os.path.isdir(path) and not os.path.islink(path):
-                found.append(os.path.realpath(path))
+            try:
+                st = os.lstat(path)
+                if stat.S_ISDIR(st.st_mode):
+                    found.append(os.path.realpath(path, strict=True))
+            except FileNotFoundError:
+                continue  # gone since the glob listed it
+            except OSError as e:
+                raise OSError(e.errno, f"{name}: cannot read {path}, so it is no root: {e.strerror}", path) from e
     return found
 
 
@@ -371,17 +468,21 @@ def outside(path: str, root: str) -> str | None:
     """Why PATH must not be removed as an entry of ROOT, checked right before its rm: ROOT is a
     symlink now, a directory between ROOT and PATH is one, or PATH does not resolve strictly under
     ROOT's realpath (a root or a parent swapped for a symlink would lead rm out of it)."""
-    if os.path.islink(root):
-        return f"{root} is a symlink now"
     rel = os.path.relpath(path, root)
     if rel == "." or rel.startswith(".." + os.sep) or rel == "..":
         return f"{path} is not under {root}"
     here = root
-    for part in rel.split(os.sep)[:-1]:
-        here = os.path.join(here, part)
-        if os.path.islink(here):
-            return f"{here}, between {root} and it, is a symlink"
-    real_root, real = os.path.realpath(root), os.path.realpath(path)
+    try:  # an error reading one is a reason too, never "not a symlink"
+        if stat.S_ISLNK(os.lstat(root).st_mode):
+            return f"{root} is a symlink now"
+        for part in rel.split(os.sep)[:-1]:
+            here = os.path.join(here, part)
+            if stat.S_ISLNK(os.lstat(here).st_mode):
+                return f"{here}, between {root} and it, is a symlink"
+        here = path
+        real_root, real = os.path.realpath(root, strict=True), os.path.realpath(path, strict=True)
+    except OSError as e:
+        return f"cannot read {here}: {e}"
     if not real.startswith(real_root + os.sep):
         return f"it resolves to {real}, outside {real_root}"
     return None
@@ -527,6 +628,15 @@ def kernel_thread(pid_dir: str) -> bool:
         return False
 
 
+def names_nothing(e: OSError, path: str) -> bool:
+    """Whether the kernel's error E for a stat of PATH says PATH names nothing there now: a part
+    missing or not a directory, a symlink loop, or a part longer than any name can be (NAME_MAX). A
+    path too long as a whole may still name an object, reached part by part: not this."""
+    if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ESRCH):  # ESRCH: a magic link's process is gone
+        return True
+    return e.errno == errno.ENAMETOOLONG and any(len(os.fsencode(part)) > 255 for part in path.split("/"))
+
+
 class Scan:
     """What every process this script can read holds, and why the scan is not complete, if it is not.
 
@@ -544,6 +654,15 @@ class Scan:
         # An overlay's lower, upper and work directories, which hold everything inside them.
         self.backing: set[str] = set()
         self.problems: list[str] = []
+        # Objects a process holds whose names cannot be trusted (a wrong translation, a mount its
+        # view does not show, a path under a mount it hides or outside its root, or a process that kept
+        # changing while it was read), by (device, inode), with why: a directory that holds one of
+        # them, or is one, stays (inode_held).
+        self.inodes: dict[tuple[int, int], str] = {}
+        # A name a process names in a directory, held by that directory's device and inode and the
+        # name, where the directory's own name cannot be placed (hold_walked; named_entry).
+        self.entries: dict[tuple[int, int, str], str] = {}
+        self.changing: list[str] = []
         # A process that cannot be read whose reach is known (a container's): the problem, and the
         # host paths its processes can reach (the container's mount sources). It blocks only the
         # directories at, under or above one of them.
@@ -553,26 +672,159 @@ class Scan:
         self.processes = 0
         self.fds = 0
         self.taken = time.monotonic()
-        self.seen: set[tuple[str, str]] = set()
 
     def add(self, path: str, kind: str = "named") -> None:
         """PATH, as a process holds it: KIND "tree" (its working directory or root), "exe", "file"
         (open or mapped), or "named" (in its arguments or environment, or a container's mount)."""
-        if not path.startswith("/") or (path, kind) in self.seen:
+        if not path.startswith("/"):
             return
-        self.seen.add((path, kind))
+        # Resolved at every occurrence: the same spelling may name another object for the next
+        # process (a symlink retargeted between them); only what it resolves to is shared.
         path = path.removesuffix(" (deleted)")
-        for p in {os.path.normpath(path), os.path.realpath(path)}:
-            self.held.add(p)
-            if kind == "tree":
-                self.trees.add(p)
-            elif kind == "exe":
-                d = os.path.dirname(p)
-                self.trees.add(os.path.dirname(d) if os.path.basename(d) == "bin" else d)
-            elif kind == "file":
-                self.files.add(os.path.dirname(p))
-            elif os.path.isdir(p):
-                self.named.add(p)
+        for p in self.names_of(path):
+            self.hold(p, kind)
+
+    def add_from(self, cwd_link: str, root_link: str, texts: list[str], thread: str,
+                 hosts_of: Callable[[str, str], list[str] | None] | None = None) -> None:
+        """TEXTS, the paths in a process's arguments, as the kernel of its live THREAD resolves them:
+        a relative one from the directory its working directory link CWD_LINK leads to, an absolute
+        one from its root, never above the root ROOT_LINK leads to (walk_from), whatever mount
+        namespace or root it has, and whether that directory is deleted or not. Both are opened once,
+        first, so a thread that moves meanwhile walks from where its handle is. No walk stands for
+        another thread's: equal handles do not freeze the symlinks below them. What each reaches is
+        held by the name the kernel gives its handle (a path not there yet, by the part that is and
+        the rest as named), or, with no name for it (a deleted one), by its inode. A thread that is
+        gone holds nothing; any other error makes the scan incomplete (without root, one it may not
+        see is skipped). HOSTS_OF gives the host paths of a name the kernel gives a handle of THREAD's
+        view (another mount namespace's), for hold_walked."""
+        handles: list[int] = []
+        try:
+            for link in (cwd_link, root_link):
+                handles.append(os.open(link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC))
+        except OSError as e:
+            for h in handles:
+                os.close(h)
+            if not (names_nothing(e, cwd_link) or (not ROOT and isinstance(e, PermissionError))):
+                self.problems.append(f"cannot read where {thread} resolves its arguments from: {e}")
+            return
+        cwd, root = handles
+        try:
+            # A thread of another mount namespace: the kernel names a handle on its mounts from its
+            # namespace's root (fs/d_path.c), not this process's (a chroot in this one changes nothing
+            # there: its handles are named from this namespace's root, rightly).
+            try:
+                ns = os.readlink(os.path.join(thread, "ns", "mnt"))
+            except OSError:
+                ns = OWN_NS
+            for text in texts:
+                self.hold_walked(cwd, root, text, thread, hosts_of if ns != OWN_NS else None)
+        finally:
+            os.close(cwd)
+            os.close(root)
+
+    def hold_walked(self, cwd: int, root: int, text: str, thread: str,
+                    hosts_of: Callable[[str, str], list[str] | None] | None = None) -> None:
+        """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held by what it is, in
+        every view: the device and inode of what it reaches whole; for a path not there yet, the part
+        that is and the next name, an entry (Scan.entries) that keeps a directory of that name in it,
+        staged or not (named_entry). So a directory named through another spelling of the same
+        directory (a bind: /home of /mnt/nvme/home) is held. It is held by name too: the name the
+        kernel gives it, with the rest, for a thread of this mount namespace; for one of another
+        (HOSTS_OF given), whose names the kernel builds from that namespace's root, each alias that
+        view's mounts give it (HOSTS_OF), confirmed by device and inode."""
+        try:
+            fd, rest = walk_from(cwd, root, text, thread)
+        except OSError as e:  # a gone thread, too many links: nothing; anything else is not known
+            if not (names_nothing(e, text) or (not ROOT and isinstance(e, PermissionError))):
+                self.problems.append(f"{text}, which {thread} names, cannot be resolved as it would: {e}")
+            return
+        try:
+            st = os.fstat(fd)
+            where = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError as e:
+            self.problems.append(f"{text}, which {thread} names, cannot be placed: {e}")
+            return
+        finally:
+            os.close(fd)
+        if rest:
+            self.entries.setdefault((st.st_dev, st.st_ino, rest[0]), f"{text}, which {thread} names, names {rest[0]} "
+                                    f"in the directory it reaches, {where}")
+        else:
+            self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names")
+        if hosts_of is None:
+            if where.startswith("/") and not where.endswith(" (deleted)"):
+                self.hold(os.path.normpath(os.path.join(where, *rest)) if rest else where, "named")
+            return
+        for host in hosts_of(thread, where) or []:  # every alias the view's mounts give, confirmed
+            try:
+                here = os.stat(host)
+            except OSError:
+                continue
+            if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
+                self.hold(os.path.normpath(os.path.join(host, *rest)) if rest else host, "named")
+
+    def named_entry(self, path: str) -> str | None:
+        """Why PATH stays as an entry a process names in its parent (entries), or None. A parent that
+        is gone holds no entry; OSError when it cannot be read: whether one is held is not known."""
+        if not self.entries:
+            return None
+        try:
+            st = os.stat(os.path.dirname(path))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return self.entries.get((st.st_dev, st.st_ino, os.path.basename(path)))
+
+    def hold(self, p: str, kind: str) -> None:
+        """P, one name of a path a process holds, as KIND (add)."""
+        self.held.add(p)
+        if kind == "tree":
+            self.trees.add(p)
+        elif kind == "exe":
+            d = os.path.dirname(p)
+            self.trees.add(os.path.dirname(d) if os.path.basename(d) == "bin" else d)
+        elif kind == "file":
+            self.files.add(os.path.dirname(p))
+        else:
+            try:
+                if stat.S_ISDIR(os.stat(p).st_mode):
+                    self.named.add(p)
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # not there: a name it holds, no directory
+            except OSError:
+                self.named.add(p)  # cannot be told: held as a directory too
+
+    def names_of(self, path: str) -> set[str]:
+        """PATH as named, and resolved once (realpath, strict). The kernel decides first: a stat of
+        PATH (following the link). When it reaches an object, PATH is held as resolved; if that one
+        checked resolution fails all the same (an error, a name longer than Python resolves), the
+        object is held by its inode. When the stat says PATH names nothing there now (names_nothing),
+        it can appear only under its nearest part that is there, which is held the same way, with
+        the rest as named. Any other stat error makes the scan incomplete; without root, a path this
+        user may not see is held as named only. Every lookup takes PATH as spelled, never normalized:
+        `..` after a symlink means what the kernel makes it mean (normpath is an extra name only)."""
+        named = os.path.normpath(path)
+        names = {named}
+        reached = path
+        while True:
+            try:
+                st = os.stat(reached)
+                break
+            except OSError as e:
+                if names_nothing(e, reached) and reached != "/":
+                    reached = os.path.dirname(reached.rstrip("/")) or "/"  # as spelled: it can appear only under what is there
+                    continue
+                if not (not ROOT and isinstance(e, PermissionError)):
+                    self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
+                return names
+        try:
+            real = os.path.realpath(reached, strict=True)  # the one resolution, checked; symlinks before `..`
+        except OSError as e:
+            what = path if reached == path else f"{path}, which can appear only under {reached},"
+            self.inodes.setdefault((st.st_dev, st.st_ino), f"{what} held by a process and not resolved ({e})")
+            return names
+        rest = path[len(reached):].lstrip("/")  # what is not there yet, as spelled
+        names.add(os.path.normpath(os.path.join(real, rest)) if rest else real)
+        return names
 
     def finish(self) -> None:
         self.ordered = sorted(self.held)
@@ -628,6 +880,140 @@ class Scan:
         return directory in self.files or (directory == root and root in self.trees)
 
 
+# This process's own mount namespace, to tell a thread of another (Scan.add_from).
+OWN_NS = os.readlink(os.path.join(PROC, "self", "ns", "mnt")) if REAL_PROC else ""
+PROC_SUPER_MAGIC = 0x9FA0
+PROC_ROOT_INO = 1
+
+
+def on_procfs(fd: int) -> bool:
+    """Whether the handle FD is on a procfs (fstatfs f_type). OSError when that cannot be read."""
+    buf = ctypes.create_string_buffer(256)  # struct statfs, f_type first
+    if LIBC.fstatfs(fd, buf) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return ctypes.c_long.from_buffer(buf).value == PROC_SUPER_MAGIC
+
+
+def proc_numbers(proc: int, thread: str) -> tuple[str, str] | None:
+    """THREAD (/proc/<pid>, or /proc/<pid>/task/<tid>, as this process reads it) by its process and
+    thread numbers in the procfs at the handle PROC, which may be another pid namespace's: of its
+    NSpid numbers, the ones whose entry there is the same process: the same start time, and its own
+    NSpid there the rest of the target's from that number on (an unrelated process may have the same
+    number and start time in another namespace). None when none is."""
+    pid_dir = thread.split("/task/")[0]
+
+    def fields(path: str, dir_fd: int | None = None) -> tuple[list[str], list[str]]:
+        with open(os.path.join(path, "status"), "rb", opener=lambda p, f: os.open(p, f, dir_fd=dir_fd)) as f:
+            ns = next((line.split()[1:] for line in f.read().decode(errors="replace").splitlines()
+                       if line.startswith("NSpid:")), [])
+        with open(os.path.join(path, "stat"), "rb", opener=lambda p, f: os.open(p, f, dir_fd=dir_fd)) as f:
+            return ns, f.read().decode(errors="replace").rsplit(")", 1)[-1].split()
+
+    try:
+        pids, st = fields(pid_dir)
+        tids = fields(thread)[0] if thread != pid_dir else pids
+    except (OSError, StopIteration):
+        return None
+    for n, (pid, tid) in enumerate(zip(pids, tids)):
+        try:
+            ns, there = fields(pid, proc)
+            if there[19] != st[19] or ns != pids[n:]:  # field 22, starttime; NSpid from this namespace down
+                continue
+            if tid != pid and fields(os.path.join(pid, "task", tid), proc)[0] != tids[n:]:
+                continue
+            return pid, tid
+        except (OSError, IndexError):
+            continue
+    return None
+
+
+def walk_from(cwd: int, root: int, text: str, thread: str) -> tuple[int, list[str]]:
+    """What TEXT reaches, walked as the kernel of THREAD walks it, part by part on handles: a relative
+    TEXT from the working directory handle CWD, an absolute one from the root handle ROOT; `..` from a
+    handle (so a deleted directory still has its parent), never above ROOT; a symlink followed, an
+    absolute one from ROOT, at most 40 of them. On a procfs, `self` and `thread-self` are THREAD's
+    numbers there (proc_numbers), and a link of a process (cwd, root, exe, fd/N) is followed as the
+    kernel follows it, to what that process has. An O_PATH fd on the deepest object it reaches, and
+    the parts of TEXT left when one is missing or not a directory (it names nothing there now: it can
+    appear only under that object). OSError otherwise (ELOOP past 40 links; EXDEV for a procfs `self`
+    whose process cannot be placed there, which only the reader could answer)."""
+    flags = os.O_PATH | os.O_CLOEXEC
+    fd = os.dup(root if text.startswith("/") else cwd)
+    try:
+        st = os.fstat(root)
+        top = (st.st_dev, st.st_ino)
+        todo = list(reversed(text.split("/")))
+        links = 0
+        while todo:
+            part = todo.pop()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != top:
+                    up = os.open("..", flags | os.O_DIRECTORY, dir_fd=fd)
+                    os.close(fd)
+                    fd = up
+                continue
+            if part in ("self", "thread-self") and os.fstat(fd).st_ino == PROC_ROOT_INO and on_procfs(fd):
+                numbers = proc_numbers(fd, thread)
+                if numbers is None:
+                    raise OSError(errno.EXDEV, f"cannot place {thread} in the procfs its /proc/{part} is on", text)
+                todo.extend(reversed([numbers[0]] if part == "self" else [numbers[0], "task", numbers[1]]))
+                continue
+            try:
+                nxt = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if names_nothing(e, part):  # missing, not a directory, or longer than any name
+                    return fd, [part, *reversed(todo)]
+                raise
+            st = os.fstat(nxt)
+            if stat.S_ISLNK(st.st_mode):
+                os.close(nxt)
+                links += 1
+                if links > 40:
+                    raise OSError(errno.ELOOP, "Too many levels of symbolic links", text)
+                target = os.readlink(part, dir_fd=fd)
+                if target.startswith("/") and on_procfs(fd):
+                    # A process's own link (cwd, root, exe, fd/N): followed as the kernel follows it.
+                    try:
+                        nxt = os.open(part, flags, dir_fd=fd)
+                    except OSError as e:
+                        if names_nothing(e, part):
+                            return fd, [part, *reversed(todo)]
+                        raise
+                    st = os.fstat(nxt)
+                else:
+                    if target.startswith("/"):
+                        up = os.dup(root)
+                        os.close(fd)
+                        fd = up
+                    todo.extend(reversed(target.split("/")))
+                    continue
+            if todo and not stat.S_ISDIR(st.st_mode):
+                os.close(nxt)
+                return fd, [part, *reversed(todo)]  # a file with parts after it: they name nothing
+            os.close(fd)
+            fd = nxt
+        return fd, []
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def walked_args(pid_dir: str) -> list[str]:
+    """The paths a process's arguments may name, for walk_from: each argument, each piece of it split
+    at `=`, at `:` and at `,`, and each absolute path inside it (text_paths), relative or absolute,
+    one that looks like a flag too (after `--` it is an operand). OSError when they cannot be read."""
+    with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
+        words = [w.decode(errors="surrogateescape") for w in f.read().split(b"\0")]
+    found: set[str] = set()
+    for word in words:
+        found.update({word, *word.split("="), *word.split(":"), *word.split(","), *paths_in(word)})
+    return sorted(p for p in found if p and len(os.fsencode(p)) < 4096)
+
+
 def add_cmdline(scan: Scan, pid_dir: str, add: Callable[[str, str], None] | None = None) -> None:
     """The paths in a process's arguments, which every user may read, given to ADD (else held as
     they are). OSError when they cannot be."""
@@ -635,6 +1021,15 @@ def add_cmdline(scan: Scan, pid_dir: str, add: Callable[[str, str], None] | None
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="replace")):
                 (add or scan.add)(path, "named")
+
+
+def shares_fs(pid: str, tid: str) -> bool:
+    """True when thread TID has the same working directory and root object as thread PID (kcmp
+    KCMP_FS: one fs_struct, which the threads of a process share unless one unshared CLONE_FS); False
+    when it has its own, or when that cannot be told."""
+    if KCMP is None or not REAL_PROC:
+        return False
+    return int(ctypes.CDLL(None, use_errno=True).syscall(KCMP, int(pid), int(tid), KCMP_FS, 0, 0)) == 0
 
 
 def shares_files(pid: str, tid: str) -> bool:
@@ -669,13 +1064,24 @@ def unescape(field: str) -> str:
 class Mount(NamedTuple):
     """A line of a mountinfo file: its mount ID and its parent's, its mount point, its device, the
     directory of that device's filesystem mounted there, and, for an overlay, the directories it is
-    made of (lowerdir, upperdir, workdir, data layers; None when its options do not say)."""
+    made of (lowerdir, upperdir, workdir, data layers; None when its options do not say), and its
+    filesystem type."""
     id: str
     parent: str
     point: str
     dev: str
     root: str
     backing: list[str] | None
+    fstype: str = ""
+
+
+# Filesystems no step cleans or stages on: the kernel's own views (a staging directory is never asked
+# for there; /sys/fs/bpf refuses even a look, EPERM).
+# Filesystems whose mount may refuse root, or be dead (ENOTCONN), through no fault of a run.
+REMOTE_FILESYSTEMS = ("fuse", "nfs", "cifs", "smb")
+PSEUDO_FILESYSTEMS = frozenset({"proc", "sysfs", "bpf", "cgroup", "cgroup2", "tracefs", "debugfs", "securityfs",
+                                "devpts", "devtmpfs", "mqueue", "pstore", "configfs", "fusectl", "hugetlbfs",
+                                "binfmt_misc", "autofs", "efivarfs", "rpc_pipefs", "nsfs", "selinuxfs"})
 
 
 OVERLAY_DIRS = ("lowerdir", "lowerdir+", "datadir+", "upperdir", "workdir")
@@ -691,6 +1097,7 @@ def mountinfo(path: str) -> list[Mount]:
             if len(fields) < 5:
                 continue
             backing: list[str] | None = []
+            fstype = ""
             if " - " in line:
                 fstype, _, rest = line.split(" - ", 1)[1].partition(" ")
                 if fstype == "overlay":
@@ -700,7 +1107,7 @@ def mountinfo(path: str) -> list[Mount]:
                     dirs = [unescape(d) for option in options.split(",") for name, _, value in [option.partition("=")]
                             if name in OVERLAY_DIRS for d in (value.split(":") if name == "lowerdir" else [value]) if d]
                     backing = dirs or None
-            found.append(Mount(fields[0], fields[1], unescape(fields[4]), fields[2], unescape(fields[3]), backing))
+            found.append(Mount(fields[0], fields[1], unescape(fields[4]), fields[2], unescape(fields[3]), backing, fstype))
     return found
 
 
@@ -744,6 +1151,8 @@ class MountSpaces:
 
     def __init__(self) -> None:
         self.own = os.readlink(os.path.join(PROC, "self", "ns", "mnt")) if REAL_PROC else ""
+        st = os.stat("/")
+        self.own_root = (st.st_dev, st.st_ino)  # a process of this namespace with another root sees other paths
         self.host: dict[str, list[tuple[str, str]]] = {}  # device: (directory of its filesystem, host mount point)
         own = os.path.join(PROC, "self", "mountinfo")
         host = mountinfo(own) if REAL_PROC or os.path.exists(own) else []  # a test's scratch /proc may have none
@@ -909,6 +1318,27 @@ class Changed(Exception):
 READS = 3
 
 
+class Reopened(Exception):
+    """An fd that vanished while it was checked is listed again: it was closed and its number taken
+    by another open (a database opens and closes files all the time). MESSAGE says what vanished."""
+
+
+def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str) -> None:
+    """Give ADD the file open at the fd LINK, with its fdinfo INFO. When the fd vanished while it was
+    checked and its number is listed again (Reopened), the file open there now is read and checked
+    in its place, up to READS times: an open since can reach a staged directory only through a handle
+    a read sees. Past that, the read is incomplete for it."""
+    for attempt in range(READS):
+        try:
+            add(os.readlink(link), "file", link, info)
+            return
+        except FileNotFoundError:
+            return  # closed while the directory was read
+        except Reopened as e:
+            if attempt + 1 == READS:
+                scan.problems.append(f"{e} (its number was listed again each of the {READS} times it was read)")
+
+
 class UnreadThread(Exception):
     """A live thread of a process that could not be read: TASK, its directory, and ERROR, why."""
 
@@ -920,7 +1350,8 @@ class UnreadThread(Exception):
 
 def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                threads: Callable[[str], None] | None = None,
-               view_of: Callable[[str], Callable[..., None]] | None = None) -> None:
+               view_of: Callable[[str], Callable[..., None]] | None = None,
+               hosts_of: Callable[[str, str], list[str] | None] | None = None) -> None:
     """Every path the process at D (read through SRC, a live thread when its main thread has exited)
     holds, given to ADD with its kind: working directory, executable and root; each live thread's
     working directory and root, and its fd table when it has one of its own, given to the adder
@@ -934,6 +1365,10 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         link = os.path.join(src, name)
         add(os.readlink(link), kind, link)
     src_tid = os.path.basename(src) if src != d else pid
+    # The live threads whose working directory and root the paths it names are walked from: the one
+    # read through, and each with an fs of its own (one fs_struct is one working directory and root).
+    live = [src]
+    shared: list[str] = []  # the threads that shared src's fs when asked
     for tid in os.listdir(os.path.join(d, "task")):
         task = os.path.join(d, "task", tid)
         try:
@@ -941,6 +1376,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             # process not read whole, scoped by that thread's own view (UnreadThread).
             if leaving(task):
                 continue
+            if tid != src_tid:
+                (shared if shares_fs(src_tid, tid) else live).append(task)  # an fs of its own, or one walked with src
             task_add = view_of(task) if view_of else add
             for name in ("cwd", "root"):
                 link = os.path.join(task, name)
@@ -953,11 +1390,7 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             fds = os.listdir(os.path.join(task, "fd"))
             scan.fds += len(fds)
             for fd in fds:
-                link = os.path.join(task, "fd", fd)
-                try:
-                    task_add(os.readlink(link), "file", link, os.path.join(task, "fdinfo", fd))
-                except FileNotFoundError:
-                    continue
+                read_fd(scan, task_add, os.path.join(task, "fd", fd), os.path.join(task, "fdinfo", fd))
         except OSError as e:
             if isinstance(e, (FileNotFoundError, ProcessLookupError)) and exited(task):
                 continue  # the thread exited, or began to, while it was read: it holds nothing
@@ -966,24 +1399,32 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     fds = os.listdir(fd_dir)
     scan.fds += len(fds)
     for fd in fds:
-        link = os.path.join(fd_dir, fd)
-        try:
-            add(os.readlink(link), "file", link, os.path.join(src, "fdinfo", fd))
-        except FileNotFoundError:
-            continue  # closed while the directory was read
-    mapped: set[str] = set()
+        read_fd(scan, add, os.path.join(fd_dir, fd), os.path.join(src, "fdinfo", fd))
+    mapped: set[tuple[str, str, str]] = set()
     with open(os.path.join(src, "maps"), "rb") as f:
         for line in f.read().decode(errors="replace").splitlines():
             parts = line.split(None, 5)
             if len(parts) == 6:  # each mapped file is checked once, through its first range
-                # map_files is the process's (a thread has none).
-                add(parts[5], "file", None if parts[5] in mapped else os.path.join(d, "map_files", map_range(parts[0])))
-                mapped.add(parts[5])
+                # By the device and inode maps gives it, not its name alone: a file replaced at the
+                # same name and mapped again is another file. map_files is the process's (a thread has none).
+                mapping = (parts[3], parts[4], parts[5])
+                add(parts[5], "file", None if mapping in mapped else os.path.join(d, "map_files", map_range(parts[0])))
+                mapped.add(mapping)
     add_cmdline(scan, src, add)
+    texts = set(walked_args(src))
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
-            for path in text_paths(word.decode(errors="replace"), env=True):
+            for path in text_paths(word.decode(errors="surrogateescape"), env=True):
                 add(path, "named")
+                texts.add(path)  # an absolute one, walked from each thread's root as an argument is
+    walked: list[str] = []
+    while live:  # each argument and absolute environment path, as each live thread's kernel resolves it
+        for thread in live:
+            scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), sorted(texts), thread, hosts_of)
+        walked += live
+        # One that shared src's fs and has unshared it since (CLONE_FS; it cannot share one again)
+        # may be somewhere else now: it is walked too.
+        live = [t for t in shared if t not in walked and not shares_fs(src_tid, os.path.basename(t))]
 
 
 def scan_host(scan: Scan) -> None:
@@ -1024,25 +1465,58 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append(f"cannot read this process's mounts: {e}")
         return
 
+    # What the process being read has been seen to hold on a cleaned filesystem, by (device, inode),
+    # across all its reads: what a process that kept changing holds (scan_host).
+    seen: dict[tuple[int, int], str] = {}
+    # The last read of a process that kept changing (READS): what changed is held by its inode, and
+    # nothing starts the read over again.
+    settling: list[bool] = [False]
+
     def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str,
-              kind: str = "file") -> None:
+              kind: str = "file", unclear: str | None = None) -> None:
         """What the process at THROUGH holds at LINK (named PATH), when it is on a filesystem a step
         cleans: on a mount its view's mountinfo shows (IDS), and the very file or directory (device and
-        inode) at one of HOSTS, the host paths PATH was taken to. A mount the view does not show (a
-        lazily detached one names its files from its own root, fs/d_path.c) makes the read incomplete
-        for every such filesystem; another file at HOSTS, or none, for that file's filesystem. So a
-        wrong translation of any kind keeps what it might be. LINK vanishing (ENOENT, ESRCH) is
-        skipped only when that is confirmed: an fd its thread's fd table no longer lists, or a thread
-        that is leaving; anything else of a live thread that vanishes makes the read incomplete."""
+        inode) at one of HOSTS, the host paths PATH was taken to. When it is not (a lazily detached
+        mount names its files from its own root, fs/d_path.c; a wrong translation of any kind), or
+        its name cannot be trusted at all (UNCLEAR, why), the object itself is held by the device and
+        inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. LINK vanishing
+        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its thread's fd table no longer
+        lists, or a thread that is leaving; an fd the table lists again is read again as what it is
+        now (Reopened, read_fd); anything else of a live thread that vanishes, whose inode cannot be
+        known, makes the read incomplete."""
 
         def vanished(e: OSError) -> None:
             owner, name = os.path.split(link)
             table = os.path.basename(owner)
+            root_link = os.path.join(through, "root")
+            if link.startswith(root_link + "/"):
+                # A text path through the thread's root: the thread decides. A live one names a path
+                # not there yet (an output not written yet), which can appear only under its nearest
+                # ancestor that is: that directory is held by its inode. Only a root that cannot be
+                # resolved stops the read.
+                if leaving_or_unread(through):
+                    return
+                ancestor = link[len(root_link):]
+                while ancestor != "/":
+                    ancestor = os.path.dirname(ancestor)
+                    try:
+                        st_a = stat_in_root(root_link, ancestor)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    except OSError:
+                        break
+                    scan.inodes.setdefault((st_a.st_dev, st_a.st_ino), f"{path}, not there yet in the view of {through}, "
+                                           f"can appear only under {ancestor}")
+                    return
+                scan.problems.append(f"{link} ({path}) vanished, and the root of {through} cannot be resolved: {e}")
+                return
             if table in ("fd", "map_files"):
                 if table == "fd":
                     try:
                         if name not in os.listdir(owner):
                             return  # the fd was closed after its table was listed
+                        # Listed again: closed, and the number taken by another open (read_fd).
+                        raise Reopened(f"{link} ({path}) vanished while its thread lives: {e}")
                     except (FileNotFoundError, ProcessLookupError):
                         pass  # the thread is gone or going: asked below
                     except OSError as err:
@@ -1058,6 +1532,9 @@ def scan_host(scan: Scan) -> None:
                         return  # every thread of it is leaving
                     with open(os.path.join(reader, "maps"), "rb") as f:
                         if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
+                            if settling[0]:  # its inode cannot be known any more: its process's stop
+                                scan.problems.append(f"{link} ({path}) was unmapped while process {owner} kept changing")
+                                return
                             # What replaced it (a remap, an exec) was never read: read it all again.
                             raise Changed(f"{link} ({path}) is no longer mapped")
                 except (FileNotFoundError, ProcessLookupError):
@@ -1071,19 +1548,30 @@ def scan_host(scan: Scan) -> None:
                 return  # it exits, or begins to: it holds nothing it will use
             scan.problems.append(f"{link} ({path}) vanished while its thread lives: {e}")
 
-        if not CHECK_LINKS:
+        if not CHECK_LINKS:  # a scratch /proc whose links say nothing: an unclear name is all there is
+            if unclear:
+                scan.problems.append(unclear)
             return
+        root_link = os.path.join(through, "root")
+        text = link[len(root_link):] if link.startswith(root_link + "/") else None
         try:
-            st = os.stat(link)
-        except (FileNotFoundError, ProcessLookupError) as e:
+            st = stat_in_root(root_link, text) if text is not None else os.stat(link)
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError) as e:
             vanished(e)
             return
         except OSError as e:
-            if ROOT:
-                scan.problems.append(f"cannot tell what {link} is: {e}")
+            if text is not None and e.errno == 38:  # ENOSYS: no way to resolve it in its own root
+                scan.problems.append(f"cannot resolve {text} in the root of {through} (no openat2): {path}")
+                return
+            if ROOT or unclear:
+                scan.problems.append(f"cannot tell what {link} is: {e}" + (f" ({unclear})" if unclear else ""))
             return
         dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
         if dev not in spaces.cleaned:
+            return
+        seen.setdefault((st.st_dev, st.st_ino), f"{link} ({path})")
+        if unclear:
+            scan.inodes.setdefault((st.st_dev, st.st_ino), unclear)
             return
         try:
             mnt = mount_id(link, info)
@@ -1095,8 +1583,8 @@ def scan_host(scan: Scan) -> None:
                 scan.problems.append(f"cannot tell which mount {link} is on: {e}")
             return
         if mnt is not None and mnt not in ids:
-            scan.problems.append(f"{link} ({path}) is on mount {mnt}, which the mountinfo of {through} does not show: "
-                                 "it may be on any filesystem this cleans")
+            scan.inodes.setdefault((st.st_dev, st.st_ino), f"{link} ({path}) is on mount {mnt}, which the "
+                                   f"mountinfo of {through} does not show")
             return
         for host in hosts:
             try:
@@ -1105,21 +1593,30 @@ def scan_host(scan: Scan) -> None:
                 continue
             if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
                 return
-        if kind == "exe" and os.path.basename(link) == "exe":
+        if kind == "exe" and os.path.basename(link) == "exe" and not settling[0]:
             raise Changed(f"{link} ({path}) is another file now")  # an exec since its name was read
-        problem = (f"the process at {through} holds {path}, which on the host is not "
-                   f"{', '.join(hosts) or 'at any path this can name'} (another file, or none)")
-        reach = sorted({point for _, point in spaces.host.get(dev, [])})
-        if reach:
-            scan.scoped.append((problem, reach))
-        else:
-            scan.problems.append(problem)
+        scan.inodes.setdefault((st.st_dev, st.st_ino), f"the process at {through} holds {path}, which on the host "
+                               f"is not {', '.join(hosts) or 'at any path this can name'} (another file, or none)")
+
+    def hosts_of(thread: str, name: str) -> list[str] | None:
+        """The host paths of NAME, as the kernel names a handle of THREAD's view: from its namespace's
+        root, taken under its root (in_root) and through its mounts (to_host), as translated() takes a
+        kernel name; None when that cannot be told (outside its root, under a hidden mount)."""
+        try:
+            key = spaces.key(thread)
+            _ = spaces.table(key, thread)
+        except OSError:
+            return None
+        where = spaces.in_root(key, name)
+        if where is None or spaces.doubt(key, where) is not None:
+            return None
+        return spaces.to_host(key, where)
 
     def adder(view: tuple[str, int, int] | None, through: str) -> Callable[..., None]:
         """How to hold a path seen in VIEW (read through the thread at THROUGH): as it is, in this mount
         namespace; else also at each host path VIEW's mounts give it, VIEW's own mounts held as in use.
         A path given with its magic link is checked (check)."""
-        if view is None or view[0] == spaces.own:
+        if view is None or (view[0] == spaces.own and view[1:] == spaces.own_root):
             def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
                 scan.add(path, kind)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
@@ -1150,20 +1647,54 @@ def scan_host(scan: Scan) -> None:
             if kind != "named":  # the kernel's name, from the namespace's root; text is the process's own
                 where = spaces.in_root(view, where)
                 if where is None:
-                    scan.problems.append(f"the process at {through} holds {path}, outside its root "
-                                         f"{spaces.roots[view]}: where that is on the host is not known")
+                    unclear = (f"the process at {through} holds {path}, outside its root {spaces.roots[view]}: "
+                               "where that is on the host is not known")
+                    if link is not None:
+                        check(path, [], link, info, ids, through, kind, unclear)
+                    else:
+                        scan.problems.append(unclear)
                     return
             hidden = spaces.doubt(view, where)
             if hidden is not None:
-                scan.problems.append(f"the process at {through} holds {path}, where its mounts hide a mount on a "
-                                     f"filesystem this cleans, at {hidden}: where it is on the host is not certain")
+                unclear = (f"the process at {through} holds {path}, where its mounts hide a mount on a filesystem "
+                           f"this cleans, at {hidden}: where it is on the host is not certain")
+                if link is not None:
+                    check(path, [], link, info, ids, through, kind, unclear)
+                else:  # text: the name as the process would reach it, through its own root
+                    check(path, [], os.path.join(through, "root") + where, None, ids, through, kind, unclear)
                 return
             hosts = spaces.to_host(view, where)
             for host in hosts:
                 scan.add(host, kind)
             if link is not None and not path.endswith(" (deleted)"):
                 check(path, hosts, link, info, ids, through, kind)
+            elif link is None and kind == "named":
+                looked_up(where, hosts, through)
         return translated
+
+    def looked_up(text: str, hosts: list[str], through: str) -> None:
+        """TEXT, a path a process in another mount namespace names, as its kernel looks it up: through
+        its root (stat_in_root), `..` and symlinks as they are there, where HOSTS took its spelling to
+        the host as text. What that reaches, when it is none of HOSTS, is held by its inode. A path
+        that names nothing there now adds nothing; any other error on a live thread makes the scan
+        incomplete (without root, one it may not see, and without openat2, the text alone is held)."""
+        try:
+            st = stat_in_root(os.path.join(through, "root"), text)
+        except OSError as e:
+            if names_nothing(e, text) or e.errno == errno.ENOSYS or (not ROOT and isinstance(e, PermissionError)):
+                return
+            if not leaving_or_unread(through):
+                scan.problems.append(f"{text}, which the process at {through} names, cannot be looked up in its view: {e}")
+            return
+        for host in hosts:
+            try:
+                here = os.stat(host)
+            except OSError:
+                continue
+            if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
+                return
+        scan.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, as the process at {through} names it, is not "
+                               f"{', '.join(hosts) or 'at any host path its spelling gives'}")
 
     def thread_namespace(task: str) -> None:
         if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
@@ -1223,6 +1754,8 @@ def scan_host(scan: Scan) -> None:
             # read (Changed) is read again whole, up to READS times; what an earlier read held stays
             # held.
             reads = 0
+            seen.clear()
+            settling[0] = False
             while True:
                 try:
                     if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
@@ -1236,12 +1769,19 @@ def scan_host(scan: Scan) -> None:
                         own_view = spaces.key(task)
                         return add if own_view == view else adder(own_view, task)
                     reads += 1
-                    read_whole(scan, d, src, pid, add, thread_namespace, view_of)
+                    read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of)
+                    if settling[0]:  # what it was seen to hold, in every read, is held by inode
+                        for key, why in seen.items():
+                            scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
                     break
                 except Changed as e:
-                    if reads >= READS:
-                        scan.problems.append(f"process {pid} kept changing while it was read ({reads} times; {e})")
+                    if settling[0] or reads >= READS:
+                        if not settling[0]:  # read it once more, holding what changed by its inode
+                            settling[0] = True
+                            scan.changing.append(f"{pid} ({e})")
+                            continue
                         break
+                    continue
                 except OSError:
                     if not leaving(src):
                         raise  # a live process or thread that cannot be read: not read whole
@@ -1312,6 +1852,10 @@ def scan_processes() -> Scan:
     scan = Scan()
     scan_host(scan)
     scan.finish()
+    if scan.changing:
+        say(f"these processes kept changing while they were read, and what they held is kept by its inode: {', '.join(scan.changing)}")
+    if scan.inodes:
+        say(f"{len(scan.inodes)} objects processes hold are kept by their inode, their names not trusted; e.g. {next(iter(scan.inodes.values()))}")
     if scan.unread:
         say(f"the kernel does not let this user read what these processes of its own hold, beyond their arguments: {', '.join(scan.unread)}")
     for problem in scan.problems:
@@ -1464,22 +2008,441 @@ def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.Compl
 # --- removal -----------------------------------------------------------------------------------
 
 
-def remove(path: str, apply: bool, writable: bool = False) -> bool:
+def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> bool:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
-    filesystem mounted inside it. WRITABLE gives write access back first (Bazel makes parts
-    read-only)."""
+    filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
+    write access back first (Bazel makes parts read-only)."""
     if not apply:
-        say(f"would remove {path}")
+        say(f"would remove {name or path}")
         return True
     if writable:
         _ = run(["chmod", "-R", "u+w", "--", path], timeout=3600)
     r = run(["rm", "-rf", "--one-file-system", "--", path], timeout=36000)
-    if os.path.lexists(path):
+    try:
+        _ = os.lstat(path)
         said = r.stderr.strip().splitlines()[-1] if r is not None and r.stderr.strip() else "rm did not finish"
+    except FileNotFoundError:
+        said = ""
+    except OSError as e:
+        said = f"cannot tell whether it is gone: {e}"
+    if said:
         say(f"FAILED to remove all of {path}: {said}")
         return False
-    say(f"removed {path}")
+    say(f"removed {name or path}")
     return True
+
+
+# A directory being removed is first moved, never over anything (rename_noreplace), into a staging
+# directory on its own mount that only the run's user (root) may enter (staging_for), under a name
+# that carries its whole old path (quarantine_name): after the move nobody can enter it by any path,
+# only through a handle a process already held, which the read that judges it sees; and a run that
+# ends before deciding it leaves a name the next one restores from (restore_leftovers).
+STAGING = ".agent-clean-staging"
+# Directories quarantined at most before the one read of /proc that judges them (Step.flush), so
+# none sits staged for long while the others are walked and removed.
+QUARANTINE_BATCH = max(1, setting("AGENT_CLEAN_QUARANTINE_BATCH", 20))
+LIBC = ctypes.CDLL(None, use_errno=True)
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+
+
+OPENAT2 = 437  # the syscall's number on x86_64 and aarch64 alike (asm-generic)
+RESOLVE_IN_ROOT = 0x10
+
+
+class OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+
+def stat_in_root(root_link: str, path: str) -> os.stat_result:
+    """PATH as the process whose root ROOT_LINK (/proc/<tid>/root) leads to sees it: openat2(2)
+    with RESOLVE_IN_ROOT from that root, so an absolute symlink on the way resolves against its root,
+    not this process's (as a plain /proc/<tid>/root/PATH would). OSError; ENOSYS when the kernel has
+    no openat2 (Linux before 5.6)."""
+    rootfd = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        how = OpenHow(os.O_PATH | os.O_CLOEXEC, 0, RESOLVE_IN_ROOT)
+        LIBC.syscall.restype = ctypes.c_long
+        fd = LIBC.syscall(ctypes.c_long(OPENAT2), ctypes.c_int(rootfd), ctypes.c_char_p(os.fsencode(path.lstrip("/") or ".")),
+                          ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(rootfd)
+
+
+def rename_noreplace(src: str, dst: str, dst_dir: int = AT_FDCWD, src_dir: int = AT_FDCWD) -> None:
+    """Rename SRC to DST (each relative to the directory SRC_DIR or DST_DIR when given), never
+    replacing DST: renameat2(2) with RENAME_NOREPLACE. FileExistsError when DST is there; OSError
+    (ENOSYS, EINVAL) when the C library, kernel or filesystem cannot."""
+    renameat2 = getattr(LIBC, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(38, "renameat2 is not in this C library", dst)
+    if renameat2(src_dir, os.fsencode(src), dst_dir, os.fsencode(dst), RENAME_NOREPLACE) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), dst)
+
+
+def staging_trusted(staging: str) -> str | None:
+    """Why STAGING cannot be trusted, or None: it must be a directory, not a symlink, of the user
+    running this (root), with permissions 0700, so nobody else may enter it (a setgid bit it took
+    from its parent changes nothing)."""
+    try:
+        st = os.lstat(staging)
+    except OSError as e:
+        return f"cannot read {staging}: {e}"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o777 != 0o700:
+        return f"{staging} is not a directory of uid {os.geteuid()} with mode 0700"
+    return None
+
+
+def staging_dir(path: str) -> tuple[str, str]:
+    """Where a directory at PATH is staged, and PATH as reached through that mount: .agent-clean-staging
+    at the point of the mount of PATH's filesystem whose root is the filesystem's own (mountinfo's
+    root field "/"), the mount PATH is on or, for a bind of part of it, the filesystem's root mount
+    where that is mounted and reached (a rename does not cross a mount, so PATH is moved through it).
+    So every staging directory is at a filesystem's root, where stagings() finds it while that
+    filesystem is mounted. AGENT_CLEAN_STAGING, when set, for a test. ValueError when the root of
+    PATH's filesystem is not mounted; OSError when the mount table cannot be read."""
+    override = os.environ.get("AGENT_CLEAN_STAGING")
+    if override:
+        return override, os.path.abspath(path)
+    host = mountinfo("/proc/self/mountinfo")
+    kids = mount_tree(host)
+    real = os.path.realpath(path)
+    mount = walk(kids, real)
+    if mount is None:
+        raise ValueError("no mount the table shows holds it")
+    if mount.root == "/":
+        return os.path.join(mount.point, STAGING), real
+    tops = [m for m in host if m.dev == mount.dev and m.root == "/" and walk(kids, m.point) == m]
+    if not tops:
+        raise ValueError(f"it is on a bind of {mount.root} of its filesystem, whose root is not mounted")
+    inside = os.path.relpath(real, mount.point)
+    return os.path.join(tops[0].point, STAGING), os.path.normpath(os.path.join(tops[0].point, mount.root.lstrip("/"), inside))
+
+
+def staging_for(path: str) -> tuple[str, str, str | None]:
+    """The staging directory for PATH, made (mode 0700) when missing, PATH as reached through its mount
+    (staging_dir), and why it cannot be used, or None: it is not trusted (staging_trusted), or
+    not on PATH's filesystem, or PATH reached through it is not PATH."""
+    try:
+        staging, source = staging_dir(path)
+        try:
+            os.mkdir(staging, 0o700)
+        except FileExistsError:
+            pass
+    except (OSError, ValueError) as e:
+        return "", "", f"cannot make its staging directory: {e}"
+    why = staging_trusted(staging)
+    if why:
+        return staging, source, why
+    try:
+        st, st_source = os.lstat(path), os.lstat(source)
+        if os.lstat(staging).st_dev != st.st_dev:
+            return staging, source, f"{staging} is not on its filesystem"
+        if (st_source.st_dev, st_source.st_ino) != (st.st_dev, st.st_ino):
+            return staging, source, f"{source}, where it is reached through its filesystem's root, is another directory"
+    except OSError as e:
+        return staging, source, f"cannot read it: {e}"
+    return staging, source, None
+
+
+def quarantine_name(path: str, staging: str) -> str | None:
+    """A fresh name in STAGING for PATH, which carries PATH whole; None when PATH is too long."""
+    encoded = base64.urlsafe_b64encode(os.fsencode(os.path.abspath(path))).decode().rstrip("=")
+    name = f"{os.getpid()}.{secrets.token_hex(6)}.{encoded}"
+    return os.path.join(staging, name) if len(os.fsencode(name)) <= 255 else None
+
+
+def quarantined_from(q: str) -> str | None:
+    """The path the staged directory Q had, from its name alone; None when Q is not one."""
+    parts = os.path.basename(q).split(".", 2)  # pid, suffix, path
+    if len(parts) != 3:
+        return None
+    try:
+        path = os.fsdecode(base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4)))
+    except ValueError:
+        return None
+    return path if os.path.isabs(path) and os.path.normpath(path) == path and path != "/" else None
+
+
+def open_dir(path: str, like: os.stat_result | None = None, purpose: str = "") -> tuple[int, list[tuple[int, int]]]:
+    """An O_PATH fd on the directory PATH, opened from / one part at a time without following a
+    symlink, so a part swapped for one leads nowhere, and the device and inode of each directory on
+    the way, / first, then PATH's own last. With LIKE, a missing part is made (mode 0700, LIKE's owner
+    and group; said, with PURPOSE, so a person can widen it). OSError, with nothing left open."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        chain = [(st.st_dev, st.st_ino)]
+        here = "/"
+        for part in path.strip("/").split("/"):
+            if not part:
+                continue
+            here = os.path.join(here, part)
+            try:
+                down = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if like is None:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=fd)
+                os.chown(part, like.st_uid, like.st_gid, dir_fd=fd, follow_symlinks=False)
+                say(f"made {here} again, with mode 0700, {purpose}; widen it if it was wider")
+                down = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = down
+            st = os.fstat(fd)
+            chain.append((st.st_dev, st.st_ino))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, chain
+
+
+def restore(q: str, name: str) -> bool:
+    """Move the staged directory Q back to NAME, never over anything, into NAME's parent as opened by
+    open_dir, each missing part made again with Q's owner and group. False, said, when it cannot be:
+    Q then stays staged, under its name, which the next removing run finds again."""
+    try:
+        fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
+    except OSError as e:
+        say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
+        return False
+    try:
+        rename_noreplace(q, os.path.basename(name), dst_dir=fd)
+        return True
+    except OSError as e:
+        say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
+        return False
+    finally:
+        os.close(fd)
+
+
+def stage(source: str, root: str, staging: str, name: str) -> None:
+    """Move the directory SOURCE, an entry under ROOT, to NAME in STAGING, never over anything,
+    relative to SOURCE's parent and STAGING as opened by open_dir, and only when that parent is still
+    under ROOT (ROOT, opened the same way, is the device and inode of a directory on the parent's way
+    from /) and STAGING, as opened, is still the run's user's, mode 0700, on SOURCE's filesystem. A
+    root or a parent swapped for a symlink since the checks leads nowhere. OSError
+    (FileExistsError when NAME is taken; PermissionError when the parent is not under ROOT now)."""
+    rootfd, root_chain = open_dir(root)
+    os.close(rootfd)
+    parent, chain = open_dir(os.path.dirname(source))
+    try:
+        if root_chain[-1] not in chain:
+            raise PermissionError(1, f"{os.path.dirname(source)} is not under {root} now", source)
+        to, _ = open_dir(staging)
+        try:
+            st, st_source = os.fstat(to), os.stat(os.path.basename(source), dir_fd=parent, follow_symlinks=False)
+            if st.st_uid != os.geteuid() or st.st_mode & 0o777 != 0o700 or st.st_dev != st_source.st_dev:
+                raise PermissionError(1, f"{staging}, as opened, is not a directory of uid {os.geteuid()} with mode 0700 "
+                                         "on its filesystem", staging)
+            rename_noreplace(os.path.basename(source), os.path.basename(name), dst_dir=to, src_dir=parent)
+        finally:
+            os.close(to)
+    finally:
+        os.close(parent)
+
+
+def stagings() -> tuple[list[str], list[str]]:
+    """Every staging directory there is: .agent-clean-staging at the point of each mount of a
+    filesystem's root (staging_dir stages nowhere else) this process's mount table shows, whatever the
+    steps' roots are now (a leftover of an earlier setting too), except on a pseudo filesystem
+    (PSEUDO_FILESYSTEMS), which no step stages on. AGENT_CLEAN_STAGING alone, when set, for a test.
+    OSError when one of them cannot be read (EPERM, EACCES): only its absence counts as none. One
+    that is not a directory of the run's user, which no run staged into (stage() checks its handle
+    so), whoever made it, is passed over, and said; one of the run's user at the wrong mode is
+    returned (restore_leftovers refuses it; staged() lists what is in it). A FUSE or network mount whose own root
+    cannot be read now (refusing root, dead, ENOTCONN) may hold what was staged while it could be:
+    its contents are not known, and it is returned apart, with why: (staging directories, mounts
+    whose staging directory cannot be read)."""
+    override = os.environ.get("AGENT_CLEAN_STAGING")
+    mounts = [] if override else [m for m in mountinfo("/proc/self/mountinfo") if m.root == "/" and m.fstype not in PSEUDO_FILESYSTEMS]
+    candidates = [override] if override else []
+    unreadable: list[str] = []
+    for m in mounts:
+        if m.fstype.startswith(REMOTE_FILESYSTEMS):
+            try:
+                _ = os.stat(m.point)
+            except OSError as e:
+                unreadable.append(f"{m.point} ({m.fstype}), which cannot be read: {e}")
+                continue
+        candidates.append(os.path.join(m.point, STAGING))
+    found: list[str] = []
+    for staging in sorted(set(candidates)):
+        if not there(staging):
+            continue
+        st = os.lstat(staging)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            say(f"not looking in {staging}: not a directory of uid {os.geteuid()}, so no run staged into it")
+            continue
+        found.append(staging)  # one at the wrong mode is the run's user's still: recovery refuses it, said
+    return found, unreadable
+
+
+def there(path: str) -> bool:
+    """Whether PATH is there (its lstat); OSError for any error but its absence (ENOENT, ENOTDIR),
+    so what cannot be read is never taken for missing."""
+    try:
+        _ = os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def staged() -> tuple[list[tuple[str, str]], list[str]]:
+    """Every directory staged now, in every staging directory (stagings), with the path it had; one
+    whose name does not say its path is left out; and the mounts whose staging directory cannot be
+    read, where what is staged is not known (stagings). OSError when a staging directory cannot be
+    read."""
+    found: list[tuple[str, str]] = []
+    stagings_now, unreadable = stagings()
+    for staging in stagings_now:
+        for e in sorted(os.listdir(staging)):
+            path = quarantined_from(os.path.join(staging, e))
+            if path is not None:
+                found.append((os.path.join(staging, e), path))
+    return found, unreadable
+
+
+def root_part(name: str, pattern: str) -> bool:
+    """NAME matches the path part PATTERN as glob.glob matches it in roots(): a name with a leading
+    dot only a pattern that has one, when the pattern is a wildcard."""
+    if name.startswith(".") and not pattern.startswith(".") and glob.has_magic(pattern):
+        return False
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def under_a_root(path: str) -> bool:
+    """True when PATH is where a step that stages directories could have chosen it, judged as roots()
+    expands its setting: a directory the expansion of a word reaches now, at any depth of it (globs
+    as glob.glob matches them), is on the way from / to PATH's nearest existing ancestor by its device
+    and inode (open_dir, following no symlink); below it, each part of PATH the expansion also has is
+    the same directory on PATH's way, and only below the first part the expansion lacks is the rest
+    matched as text, part by part. So a root gone since, or reached through a symlink or a bind,
+    still counts, and a directory a mount hides, at any depth, does not. OSError when a part on the
+    way cannot be read: an error is never taken for a missing part."""
+    ancestor = os.path.dirname(path)
+    while True:
+        try:
+            fd, chain = open_dir(ancestor)
+            break
+        except FileNotFoundError:
+            if ancestor == "/":
+                return False
+            ancestor = os.path.dirname(ancestor)  # gone since: what is left of the way still places it
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                return False  # a symlink on the way
+            raise
+    os.close(fd)
+    at = {key: n for n, key in enumerate(chain)}  # chain[n] is the directory of PATH's first n parts
+    parts = [p for p in path.split("/") if p]
+
+    def descends(d: str, k: int, n: int, want: list[str]) -> bool:
+        # From D, the directory of the word's first K parts and of PATH's first N: down PATH's parts,
+        # by identity while the expansion has each one, and as text only below the first it lacks.
+        while True:
+            rest, need = parts[n:], want[k:]
+            if not need:  # roots() takes no symlink as a root
+                return bool(rest) and not stat.S_ISLNK(os.lstat(d).st_mode)
+            if not rest or not root_part(rest[0], need[0]):
+                return False
+            child = os.path.join(d, rest[0])
+            if not there(child):  # really missing, not unreadable (there raises): the rest is matched as text
+                return len(rest) > len(need) and all(root_part(r, w) for r, w in zip(rest, need))
+            try:
+                st = os.stat(child)
+            except OSError:
+                return False
+            if n + 1 >= len(chain) or (st.st_dev, st.st_ino) != chain[n + 1]:
+                return False  # there in the expansion, and not what is on PATH's way (a mount over it)
+            d, k, n = child, k + 1, n + 1
+
+    for name in ROOT_SETTINGS:
+        if name == "AGENT_CLEAN_STALE_ROOTS":
+            continue  # stale-tmp removes files, never stages a directory
+        for word in root_words(name):
+            if not os.path.isabs(word):
+                continue  # refused by its step (roots)
+            want = [w for w in word.split("/") if w]
+            level = ["/"]
+            for k in range(len(want) + 1):
+                for d in level:
+                    try:
+                        st = os.stat(d)
+                    except OSError:
+                        continue
+                    n = at.get((st.st_dev, st.st_ino))
+                    if n is not None and descends(d, k, n, want):
+                        return True
+                if k == len(want):
+                    break
+                found: list[str] = []
+                for d in level:
+                    if not glob.has_magic(want[k]):
+                        found.append(os.path.join(d, want[k]))
+                        continue
+                    try:
+                        found += [os.path.join(d, e) for e in sorted(os.listdir(d)) if root_part(e, want[k])]
+                    except OSError:
+                        continue
+                level = [d for d in found if os.path.isdir(d)]
+    return False
+
+
+def restore_leftovers() -> bool:
+    """Move back every directory an earlier removing run left staged, found in every staging directory
+    (stagings), its parent made again when it has gone (restore); False, said, when one cannot be
+    (its old name taken, say), which stays staged, under its name, for the next run."""
+    ok = True
+    try:
+        found_stagings, unreadable = stagings()
+    except OSError as e:
+        say(f"FAILED: cannot find what earlier runs left staged: {e}")
+        return False
+    for mount in unreadable:
+        say(f"not looking for what earlier runs left staged on {mount}")
+    for staging in found_stagings:  # there, and the run's user's (stagings)
+        why = staging_trusted(staging)
+        if why:  # at the wrong mode: not as a run left it
+            say(f"FAILED: {why}; what is staged there is not restored")
+            ok = False
+            continue
+        try:
+            found = [os.path.join(staging, e) for e in sorted(os.listdir(staging))]
+        except OSError as e:
+            say(f"FAILED: cannot list {staging}: {e}")
+            ok = False
+            continue
+        for q in found:
+            path = quarantined_from(q)
+            if path is None:
+                say(f"FAILED: {q} is staged but does not say its path; left as it is")
+                ok = False
+                continue
+            try:
+                placed = under_a_root(path)
+            except OSError as e:
+                say(f"FAILED: {q} is staged for {path}, whose way cannot be read ({e}); left as it is")
+                ok = False
+                continue
+            if not placed:
+                say(f"FAILED: {q} is staged for {path}, which is under no root a step stages from; left as it is")
+                ok = False
+                continue
+            if restore(q, path):
+                say(f"restored {path}, left staged by an earlier run")
+            else:
+                ok = False
+    return ok
 
 
 def dir_age(path: str, cutoff: float) -> Keep | None:
@@ -1492,6 +2455,17 @@ def dir_age(path: str, cutoff: float) -> Keep | None:
     if st.st_mtime > cutoff or st.st_ctime > cutoff:
         return ("recent", f"it changed in the last {int((time.time() - cutoff) // 3600)} h")
     return None
+
+
+Pending = tuple[str, str, str, str, bool, Callable[[str], Keep | None] | None, Callable[[], None] | None]
+
+# A repository that cannot be told (worktree_repos): it may be any.
+UNKNOWN_REPO = (-1, -1)
+# What each directory this run staged holds, read from the staged copy right after its move, before
+# any rm (Step.take): the repositories of the linked worktrees in it, each with its directory when
+# known (worktree_repos). A staged directory not listed (an earlier run's) may hold a worktree of any
+# repository (step_worktrees).
+STAGED_REPOS: dict[str, dict[tuple[int, int], str | None]] = {}
 
 
 class Step:
@@ -1510,6 +2484,15 @@ class Step:
         # and how old it may be (first_read).
         self.scan: Scan | None = None
         self.read: Callable[[], Scan | None] = lambda: live_read(self, quiet=True)
+        # Directories staged and not yet decided (take, flush): staged name, name, where it is moved
+        # back to (its name through its filesystem's root mount, staging_dir), staging directory,
+        # whether to give write access back, the step's own last check, and what to do once removed.
+        self.pending: list[Pending] = []
+        # The staged names of the directories removed and not yet followed up (step_worktrees).
+        self.removed_staged: list[str] = []
+        # What every read since the batch began held by inode: a later read only adds to it (a rename
+        # may break the alias a process reached an object by), until the batch is decided.
+        self.batch_inodes: dict[tuple[int, int], str] = {}
         self.recheck: float = RECHECK_SECONDS
 
     def timed(self, took: float) -> None:
@@ -1534,13 +2517,18 @@ class Step:
         say(f"keep {path}: {why[1]}")
 
     def take(self, path: str, root: str, writable: bool = False,
-             also: Callable[[], Keep | None] | None = None) -> bool:
-        """Remove PATH, an entry of ROOT, counted, in this order with nothing slow between: wait out
-        the memory pressure (a run paused out on it removes nothing more); the final guard, against a
-        read of what processes hold at most RECHECK_SECONDS old (read again when older, and after any
-        wait on the pressure, however short: a process may have taken PATH up meanwhile), and ALSO, a
-        step's own last check; PATH still under ROOT with no symlink between; then rm. A failure, or
-        a path outside its root, fails the step."""
+             also: Callable[[str], Keep | None] | None = None, after: Callable[[], None] | None = None) -> bool:
+        """Remove PATH, an entry of ROOT, counted, in this order: wait out the memory pressure (a run
+        paused out on it removes nothing more); the guard, against a read of what processes hold at
+        most RECHECK_SECONDS old (read again when older, and after any wait on the pressure, however
+        short: a process may have taken PATH up meanwhile), ALSO, a step's own last check, and the
+        walk for objects held by their inode; PATH still under ROOT with no symlink between. Then,
+        removing, PATH is staged: moved into the staging directory of its mount (staging_for), which
+        only the run's user may enter, so nobody can enter it by any path and only a handle a process
+        already holds reaches inside, and left for flush() to judge with the rest of its batch (up to
+        QUARANTINE_BATCH; each step flushes at its end). AFTER runs once it is removed. True when it
+        is staged (or would be removed, in a dry run). A failure, or a path outside its root, fails
+        the step."""
         waited = PACER.waited
         if not PACER.check():
             self.keep(path, ("unknown", "paused out on memory pressure"))
@@ -1551,20 +2539,130 @@ class Step:
                 self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
                 return False
             self.scan = fresh
-        why = self.guarded(path, self.scan) or (also() if also else None)
-        if why:
+        why = self.guarded(path, self.scan) or (also(path) if also else None) or inode_held(path, self.scan)
+        if why:  # held already: not quarantined at all
             self.keep(path, why)
             return False
+        if self.scan is not None:
+            for key, held in self.scan.inodes.items():
+                self.batch_inodes.setdefault(key, held)
         wrong = outside(path, root)
         if wrong:
             self.ok = False
             self.keep(path, ("unknown", f"refused: {wrong}"))
             return False
-        if remove(path, self.apply, writable):
-            self.removed += 1
+        if not self.apply:
+            if remove(path, False):
+                self.removed += 1
             return True
-        self.ok = False
-        return False
+        staging, source, untrusted = staging_for(path)
+        if untrusted:
+            self.ok = False
+            self.keep(path, ("unknown", f"cannot be staged: {untrusted}"))
+            return False
+        q, why = "", ("unknown", "no free name in its staging directory")
+        for _ in range(5):
+            name = quarantine_name(source, staging)
+            if name is None:
+                self.ok = False
+                why = ("unknown", "its path is too long to carry in a staged name")
+                break
+            try:
+                stage(source, root, staging, name)
+                q = name
+                break
+            except FileExistsError:
+                continue  # that name is taken: never rename over it, take another
+            except OSError as e:  # EXDEV (another mount), ENOSYS, EINVAL, a root or parent swapped: kept
+                self.ok = False
+                why = ("unknown", f"cannot stage it: {e}")
+                break
+        if not q:
+            self.ok = False  # no free name after 5 tries, or one of the reasons above
+            self.keep(path, why)
+            return False
+        self.pending.append((q, path, source, staging, writable, also, after))  # decided whatever follows
+        STAGED_REPOS[q] = worktree_repos(q, source)
+        if len(self.pending) >= QUARANTINE_BATCH:
+            self.flush()
+        return True
+
+    def flush(self) -> None:
+        """Decide the directories take() quarantined, against one read of /proc begun after the last
+        rename: for each, the guard by its old name (text) and by its quarantine name (the kernel
+        names a working directory, root, fd or map by where it is now), the step's last check, the
+        walk for objects held by their inode, and still under its root; then rm, or it is renamed
+        back. Before each rm, the memory pressure is waited out, and /proc read again when that read
+        is older than the guard age (after a wait, or a slow walk or rm): the walk is then done again
+        only for objects the last walk did not look for. A run paused out renames the rest back.
+        The AFTER of each directory removed runs once the whole batch is decided and moved back, so
+        none of its directories is still staged then; each distinct AFTER runs once."""
+        if not self.pending:
+            self.batch_inodes = {}
+            return
+        pending, self.pending = self.pending, []
+        afters: list[Callable[[], None]] = []
+        try:
+            self.decide(pending, afters)
+        finally:
+            self.batch_inodes = {}
+        for after in afters:
+            after()
+
+    def decide(self, pending: list[Pending], afters: list[Callable[[], None]]) -> None:
+        """flush()'s decisions on PENDING; the AFTER of each directory removed is added to AFTERS."""
+        fresh = self.read()
+        for n, (q, path, source, staging, writable, also, after) in enumerate(pending):
+            why: Keep | None = None
+            walked: set[tuple[int, int]] = set()  # what this candidate's last walk looked for
+            for attempt in range(READS):
+                if fresh is None:
+                    why = ("unknown", "the read of /proc after its quarantine failed its checks")
+                    break
+                for key, held in self.batch_inodes.items():  # this read only adds to what is held
+                    fresh.inodes.setdefault(key, held)
+                self.batch_inodes.update(fresh.inodes)
+                self.scan = fresh
+                why = self.guarded(path, fresh) or self.guarded(q, fresh) or (also(q) if also else None)
+                walks = not why and bool(set(fresh.inodes) - walked)
+                if walks:
+                    why = inode_held(q, fresh)
+                    walked = set(fresh.inodes)
+                waited = PACER.waited
+                if not why and not PACER.check():
+                    why = ("unknown", "paused out on memory pressure")
+                # Removed only after a read begun after its rename and still within the guard age as
+                # its rm starts; else read again and judge again, and past READS reads, keep it.
+                if why or (PACER.waited == waited and time.monotonic() - fresh.taken <= self.recheck):
+                    break
+                if attempt + 1 == READS:
+                    why = ("unknown", f"no read of /proc stayed within the guard age ({self.recheck:g} s) until its rm")
+                    break
+                fresh = self.read()
+            if not why:
+                wrong = outside(q, staging)
+                if wrong:
+                    self.ok = False
+                    why = ("unknown", f"refused: {wrong}")
+            if why:
+                self.keep(path, why)
+                if not restore(q, source):
+                    self.ok = False
+                if PACER.paused:  # nothing more is removed: the rest go back too
+                    for q2, path2, source2, *_ in pending[n + 1:]:
+                        self.keep(path2, ("unknown", "paused out on memory pressure"))
+                        if not restore(q2, source2):
+                            self.ok = False
+                    return
+                continue
+            removed = remove(q, True, writable, name=path)
+            if not removed:
+                self.ok = False
+                continue
+            self.removed += 1
+            self.removed_staged.append(q)
+            if after and after not in afters:
+                afters.append(after)
 
     def guarded(self, path: str, scan: Scan | None) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
@@ -1583,7 +2681,43 @@ class Step:
         user = scan.user_of(path) or scan.backing_over(path)
         if user is not None:
             return ("held", f"a process holds {user}")
+        try:
+            entry = scan.named_entry(path)
+        except OSError as e:
+            self.ok = False
+            return ("unknown", f"whether a process names it cannot be told: its parent cannot be read: {e}")
+        if entry is not None:
+            return ("held", f"a process names it: {entry}")
         return None
+
+
+def inode_held(path: str, scan: Scan | None) -> Keep | None:
+    """Why the directory PATH stays for an object held by its device and inode (Scan.inodes): it is
+    one, or one is under it on its own filesystem (the walk does not cross a mount, as rm
+    --one-file-system does not). A walk that cannot read a directory keeps PATH."""
+    if scan is None:
+        return None
+    try:
+        top = os.lstat(path)
+    except OSError as e:
+        return ("unknown", f"cannot read it: {e}")
+    dev = top.st_dev
+    if not any(d == dev for d, _ in scan.inodes):
+        return None
+    if (dev, top.st_ino) in scan.inodes:
+        return ("held", f"a process holds it by its inode: {scan.inodes[(dev, top.st_ino)]}")
+    stack = [path]
+    try:
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for e in entries:
+                    if (dev, e.inode()) in scan.inodes:
+                        return ("held", f"a process holds {e.path} by its inode: {scan.inodes[(dev, e.inode())]}")
+                    if e.is_dir(follow_symlinks=False) and e.stat(follow_symlinks=False).st_dev == dev:
+                        stack.append(e.path)
+    except OSError as e:
+        return ("unknown", f"cannot walk it for the inodes processes hold: {e}")
+    return None
 
 
 def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = ()) -> list[str]:
@@ -1645,21 +2779,26 @@ def step_go_caches(step: Step) -> None:
         if why:
             step.keep(cache, why)
             continue
-        _ = step.take(cache, root, also=no_build)  # no Go build started while it waited
+        _ = step.take(cache, root, also=lambda _: no_build())  # no Go build started while it waited
+    step.flush()
 
 
-def bazel_running(base: str) -> Keep | None:
+def bazel_running(base: str, at: str | None = None) -> Keep | None:
     """Why the Bazel directory BASE stays for a server: for the repository cache and the unpacked
     releases, any Bazel server running; for an output base, its own (a pid file it cannot read keeps
-    it)."""
+    it), read at AT, where BASE is staged, when given."""
     if os.path.basename(base) in ("cache", "install"):
         servers, problems = running("bazel")
         if problems:
             return ("unknown", f"cannot tell whether a Bazel server runs ({problems[0]})")
         return ("running", f"a Bazel server runs ({', '.join(servers)})") if servers else None
-    pid_file = os.path.join(base, "server", "server.pid.txt")
-    if not os.path.lexists(pid_file):
+    pid_file = os.path.join(at or base, "server", "server.pid.txt")
+    try:
+        _ = os.lstat(pid_file)
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as e:
+        return ("unknown", f"its server's pid file cannot be read: {e}")
     try:
         with open(pid_file, encoding="utf-8") as f:
             pid = f.read().strip()
@@ -1690,7 +2829,8 @@ def step_bazel(step: Step) -> None:
                     step.ok = False
                 step.keep(base, why)
                 continue
-            _ = step.take(base, root, writable=True, also=lambda base=base: bazel_running(base))
+            _ = step.take(base, root, writable=True, also=lambda at, base=base: bazel_running(base, at))
+    step.flush()
 
 
 def step_buck2(step: Step) -> None:
@@ -1707,6 +2847,7 @@ def step_buck2(step: Step) -> None:
             step.keep(out, why)
             continue
         _ = step.take(out, root)
+    step.flush()
 
 
 def step_worktrees(step: Step) -> None:
@@ -1723,32 +2864,117 @@ def step_worktrees(step: Step) -> None:
         return
     if not step.first_read(dry_as_user=True):
         return
+    def prune_removed() -> None:
+        # The repositories of the worktrees the batch removed forget them, so their branches can be
+        # checked out again; until each does, they count as checked out at their removed paths. The
+        # repositories are those the staged copies named right after their moves (STAGED_REPOS), not
+        # what was there before. Step.flush runs this once the batch is decided, when none of its
+        # directories is staged; a repository any of whose trees is still staged, whatever step or
+        # run left it there (a failed rm or move back), is not pruned (`git worktree prune` would
+        # forget a staged one, absent from its path, and it would come back broken): by device and
+        # inode, one that cannot be told, or a staged directory not recorded (an earlier run's),
+        # counting as any.
+        targets: dict[tuple[int, int], str | None] = {}
+        for q in step.removed_staged:
+            targets.update(STAGED_REPOS.get(q, {UNKNOWN_REPO: None}))
+        step.removed_staged.clear()
+        if UNKNOWN_REPO in targets:
+            say("FAILED: a worktree removed held a .git that cannot be read or resolved; its repository is not pruned")
+            step.ok = False
+        try:
+            now, unreadable = staged()
+        except OSError as e:
+            say(f"FAILED: `git worktree prune` not run: cannot list what is staged: {e}")
+            step.ok = False
+            return
+        if unreadable:  # what is staged there is not known: it may be one of these repositories' worktrees
+            say(f"FAILED: `git worktree prune` not run: cannot tell what is staged on {'; '.join(unreadable)}")
+            step.ok = False
+            return
+        for repo, common in targets.items():
+            if repo == UNKNOWN_REPO or common is None:
+                continue
+            left = sorted(path for q, path in now if {repo, UNKNOWN_REPO} & set(STAGED_REPOS.get(q, {UNKNOWN_REPO: None})))
+            if left:
+                say(f"FAILED: `git worktree prune` in {common} not run while {', '.join(left)} is staged")
+                step.ok = False
+                continue
+            r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
+            if r is None or r.returncode != 0:
+                said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run"
+                say(f"FAILED: `git worktree prune` in {common}: {said}")
+                step.ok = False
+
     for root, tree in trees:
         why = step.guarded(tree, step.scan)
         if why:
             step.keep(tree, why)
             continue
-        common = worktree_common_dir(tree)
-        if step.take(tree, root) and step.apply and common:
-            # The repository forgets the worktree, so its branch can be checked out again; until it
-            # does, the branch counts as checked out at the removed path.
-            r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
-            if r is None or r.returncode != 0:
-                said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run"
-                say(f"FAILED: `git worktree prune` in {common} after removing {tree}: {said}")
-                step.ok = False
+        _ = step.take(tree, root, after=prune_removed)
+    step.flush()
 
 
-def worktree_common_dir(tree: str) -> str | None:
-    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`)."""
+def repo_of(common: str | None) -> tuple[int, int]:
+    """The repository directory COMMON by its device and inode; UNKNOWN_REPO when it cannot be read."""
     try:
-        with open(os.path.join(tree, ".git"), encoding="utf-8") as f:
+        st = os.stat(common) if common is not None else None
+    except OSError:
+        st = None
+    return (st.st_dev, st.st_ino) if st is not None else UNKNOWN_REPO
+
+
+def worktree_repos(q: str, path: str) -> dict[tuple[int, int], str | None]:
+    """The repositories (repo_of) of the linked worktrees in the staged directory Q, which was PATH,
+    each with its directory (worktree_common_dir), or None for UNKNOWN_REPO,
+    read from the staged copy: each .git file a walk of all of Q finds (into .git directories too,
+    following no symlink), its gitdir resolved, a relative one from where that worktree was under
+    PATH. UNKNOWN_REPO among them for whatever it does not examine fully: a .git that is neither a
+    file nor a directory (a symlink git would follow), a directory on another filesystem mounted in
+    Q, or anything it cannot read or resolve."""
+    found: dict[tuple[int, int], str | None] = {}
+    try:
+        dev = os.lstat(q).st_dev
+    except OSError:
+        return {UNKNOWN_REPO: None}
+    stack = [q]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                entries = list(it)
+        except OSError:
+            found[UNKNOWN_REPO] = None
+            continue
+        for e in entries:  # by d_type: only a directory is stat'ed, for its filesystem
+            try:
+                if e.name == ".git" and e.is_file(follow_symlinks=False):
+                    was = os.path.normpath(os.path.join(path, os.path.relpath(d, q)))
+                    common = worktree_common_dir(was, e.path)
+                    repo = repo_of(common)
+                    found[repo] = common if repo != UNKNOWN_REPO else None
+                elif e.is_dir(follow_symlinks=False):
+                    if e.stat(follow_symlinks=False).st_dev == dev:
+                        stack.append(e.path)
+                    else:
+                        found[UNKNOWN_REPO] = None  # another filesystem, mounted in it: not walked
+                elif e.name == ".git":
+                    found[UNKNOWN_REPO] = None  # a symlink, say, which git would follow
+            except (OSError, ValueError):
+                found[UNKNOWN_REPO] = None
+    return found
+
+
+def worktree_common_dir(tree: str, git_file: str | None = None) -> str | None:
+    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`),
+    the file read at GIT_FILE when given (a staged copy's), a relative gitdir taken from TREE."""
+    try:
+        with open(git_file or os.path.join(tree, ".git"), "rb") as f:
             line = f.readline().strip()
     except OSError:
         return None
-    if not line.startswith("gitdir: "):
+    if not line.startswith(b"gitdir: "):
         return None
-    gitdir = os.path.join(tree, line[len("gitdir: "):])
+    gitdir = os.path.join(tree, os.fsdecode(line[len(b"gitdir: "):]))  # surrogateescape: any bytes
     return os.path.dirname(os.path.dirname(os.path.normpath(gitdir)))
 
 
@@ -1773,6 +2999,9 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
         if PACER.paused:
             stopped = f"; paused out on memory pressure at entry {n + 1}"
             break
+    step.flush()
+    if PACER.paused and not stopped:
+        stopped = "; paused out on memory pressure"
     say(f"{step.name}: {'removed' if step.apply else 'would remove'} {step.removed} of {len(entries)}; "
         f"kept {dict(sorted(step.kept.items()))}{stopped}")
 
@@ -1854,6 +3083,27 @@ def step_stale_tmp(step: Step) -> None:
         def unreadable(_: OSError) -> None:
             step.not_entered["unreadable"] += 1
 
+        inode_trees: list[str] = []  # directories walked that a process holds by their inode
+
+        def held_dirs(here: str, root: str = root) -> list[str]:
+            """The directories from ROOT down to HERE that a process holds by inode, in the latest
+            read: after each fresh read, before any unlink, so a directory taken up meanwhile keeps
+            what is under it."""
+            rel = os.path.relpath(here, root)
+            chain = [root] + ([os.path.join(root, *rel.split(os.sep)[:n + 1]) for n in range(len(rel.split(os.sep)))]
+                              if rel != "." else [])
+            found: list[str] = []
+            held = guard.inodes if guard is not None else {}
+            for c in chain[1:]:  # ROOT itself held reaches none of its entries by that alone (tree_over)
+                try:
+                    st_c = os.lstat(c)
+                except OSError:
+                    found.append(c)  # cannot be told: it keeps what is under it as a held one would
+                    continue
+                if (st_c.st_dev, st_c.st_ino) in held:
+                    found.append(c)
+            return found
+
         # os.fwalk opens each directory it enters and checks it is the one it listed, so a directory
         # swapped for a symlink is not followed out of the root; each file is read and unlinked
         # relative to the directory it was listed in, never through a path.
@@ -1861,6 +3111,14 @@ def step_stale_tmp(step: Step) -> None:
             if not PACER.tick():
                 summary("; paused out on memory pressure")
                 return
+            try:  # a directory a process holds by its inode keeps what is under it
+                at = os.fstat(dir_fd)
+            except OSError:  # cannot be told: it keeps its files and what is under it
+                step.not_entered["unreadable"] += 1
+                dirs[:] = []
+                continue
+            if here != root and (at.st_dev, at.st_ino) in guard.inodes:  # ROOT itself: as tree_over
+                inode_trees.append(here)
             # A directory moved after the walk opened it (under a held working directory, say) is
             # no longer where its path says: the guard would judge the wrong place.
             if not still_at(dir_fd, here):
@@ -1925,7 +3183,10 @@ def step_stale_tmp(step: Step) -> None:
                         summary("; stopped")
                         return
                     guard, read_after = fresh, PACER.waited
-                if path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root):
+                    inode_trees = held_dirs(here)
+                if (path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root)
+                        or (st.st_dev, st.st_ino) in guard.inodes
+                        or any(here == t or here.startswith(t.rstrip("/") + "/") for t in inode_trees)):
                     step.kept["held"] += 1
                     continue
                 if guard.blocker(path):
@@ -2193,6 +3454,7 @@ def main(argv: list[str]) -> int:
     except OSError as e:
         print(f"agent-clean: cannot take the run's lock {LOCK}: {e}", file=sys.stderr)
         return 1
+    leftovers_ok = restore_leftovers() if apply else True
     started = time.time()
     before = free_space()
     disks("before")
@@ -2205,7 +3467,10 @@ def main(argv: list[str]) -> int:
         # A step that raises, or a SIGTERM (systemd's time limit), still gets its log line and its
         # notice, and the run exits 1, so a crash never reads as a quiet run.
         try:
-            STEPS[name](step)
+            try:
+                STEPS[name](step)
+            finally:
+                step.flush()  # a step that raised leaves nothing quarantined for the next one
         except Exception as e:  # noqa: BLE001 - any error must be recorded, then the run fails
             step.ok = False
             step.error = f"{type(e).__name__}: {e}"
@@ -2223,7 +3488,7 @@ def main(argv: list[str]) -> int:
                 say(f"paused out on memory pressure: {', '.join(later)} not run")
             break
     disks("after")
-    ok = all(s.ok for s in steps)
+    ok = leftovers_ok and all(s.ok for s in steps)
     record(steps, ok, started, before)
     return 0 if ok else 1
 

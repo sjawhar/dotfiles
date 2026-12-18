@@ -47,12 +47,15 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   host's `/mnt/scratch/sami/used`). Each mount of a box is held, one another is stacked on too,
   and so is the directory it is mounted on. A path is on the mount the kernel's own walk of the
   box's mount tree reaches; a path a process holds where its view hides a mount of a filesystem a
-  step cleans (stacked over, or on one stacked over) makes the read incomplete. Every path the
-  kernel names for a process on such a filesystem must be on a mount its view shows, and be the very
-  file (device and inode) at the host path it was taken to; else the read stops, or that
-  filesystem's directories are kept. A chrooted process's paths are taken from under its
-  root, and one outside it makes the read incomplete. An overlay's lower, upper, work and data directories
-  are held as its options name them and at their host paths. A box that has a parent of the path
+  step cleans (stacked over, or on one stacked over) is held by its inode. Every path the kernel
+  names for a process on such a filesystem must be on a mount its view shows, and be the very file
+  (device and inode) at the host path it was taken to; one that is not, like everything a process
+  that kept changing while it was read (git) was seen to hold, is held by the device and inode its
+  `/proc` link gives. Before its `rm` a candidate is walked on its own filesystem and kept when it
+  is, or holds, such an object; only an object whose inode cannot be known stops the read. A
+  chrooted process's paths are taken from under its root, and one outside it is held by its inode.
+  An overlay's lower, upper, work and data directories are held as its options name them and at
+  their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;
 - **anything with a filesystem mounted in it**;
 - **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
@@ -142,9 +145,18 @@ agent-clean.timer`); the installer leaves a masked timer alone.
 
 Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). Every step reads again right before an `rm` whenever it waited on
-memory pressure since its last read, however briefly, or that read is older than its guard age: 60 s, or the first read's time and
-half again plus 10 s when that is longer; the step says the age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
+longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
+into `.agent-clean-staging` at its filesystem's root mount, root's and mode 0700, so no process but
+root can enter it by any path after the move, only through a handle a process already held. A real
+host root process (systemd services, dockerd, a command run with sudo) could still enter it between
+the judging read and the `rm` and lose its working directory; the owner accepts that, since agents
+run as the box user and a Sysbox box's root is not the host's. A step stages its
+candidates in batches of up to 20, under names that carry their whole old paths, and one read of
+`/proc` begun after the batch's last move decides each: removed, or moved back. A directory goes only
+after a read begun after its move and still within the guard age when its `rm` starts: 60 s, or the
+first read's time and half again plus 10 s when that is longer. A run that ends in between leaves it
+staged, and the next removing run moves it back; the step says the age it uses. The floors and the
+limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
@@ -157,8 +169,12 @@ It speaks only when the run fails or either disk has under 300 GiB free after it
 removed 15-minute pass did for a disk under its floor: to `notifications.role.lead-box-health`,
 falling back to the SRE's session when nobody holds the role. It sends nothing to the box's
 sessions. The hub URL and a bearer token come from the box user's `~/.config/legion/envoy.json`
-(`envoy.url`, `envoy.token`), or `AGENT_CLEAN_ENVOY_URL` and `AGENT_CLEAN_ENVOY_TOKEN` in the unit's
-drop-in: a root service has no session to trade for a token. A notice that cannot be sent is logged
+(`envoy.url`, `envoy.token`), or `AGENT_CLEAN_ENVOY_URL` and `AGENT_CLEAN_ENVOY_TOKEN`: a root service
+has no session to trade for a token, and on sami-devbox the box user's `envoy.json` holds none (the
+`envoy` CLI uses its session's credential), so the first run's notice went with no token: the role
+publish was answered 202 (nobody held the role) and the send to the SRE was refused. The unit reads
+`/etc/agent-clean/envoy.env` if it exists (`AGENT_CLEAN_ENVOY_TOKEN=...`, root's, mode 0600), which
+no installer writes, so a token put there survives updates. A notice that cannot be sent is logged
 with what each call answered, and never fails the run.
 
 ## The daily sweeps (`box-cleanup.timer`)

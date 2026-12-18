@@ -20,7 +20,9 @@ server is a directory of a scratch /proc (AGENT_CLEAN_PROC). Envoy is a local HT
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import errno
 import http.server
 import importlib.machinery
 import io
@@ -36,6 +38,7 @@ import threading
 import time
 import types
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
@@ -392,6 +395,35 @@ class AgentClean(unittest.TestCase):
         r = self.as_root("buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep {outs['boxed']}: a process holds {outs['boxed']}", r.stdout)
+        self.assertIn(f"would remove {outs['free']}", r.stdout)
+
+    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+    def test_what_a_process_in_another_mount_namespace_names_through_its_binds_is_held(self) -> None:
+        # The reader of 684737ad: what a walk reached was held by the name the kernel gives its handle,
+        # but for a handle on a mount of another namespace the kernel builds that name from that
+        # namespace's root (fs/d_path.c): a path through a bind only it has was held under its
+        # spelling, and the host directory was not held. A thread of another view holds what it
+        # reaches by device and inode now. Here a process in a mount namespace of its own, where
+        # inside binds SRC, names inside/named/buck-out and ln, a link to inside/linked/buck-out by its
+        # absolute path (right only in its namespace); free goes.
+        outs = self.buck_outs("named", "linked", "free")
+        inside = self.root / "inside"
+        inside.mkdir()
+        (self.root / "ln").symlink_to(f"{inside}/linked/buck-out")
+        code = "import time; print('in', flush=True); time.sleep(120)"
+        p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
+                              f"mount --bind '{self.root / 'src'}' '{inside}' && cd '{self.root}' && "
+                              f"exec '{sys.executable}' -c \"{code}\" inside/named/buck-out ln"],
+                             stdout=subprocess.PIPE, text=True)
+        assert p.stdout is not None
+        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", "inside/named/buck-out"], check=False)
+        self.addCleanup(p.wait)
+        if p.stdout.readline().strip() != "in":
+            self.skipTest("cannot make a mount namespace here")
+        r = self.as_root("buck2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {outs['named']}", r.stdout)
+        self.assertIn(f"keep {outs['linked']}", r.stdout)
         self.assertIn(f"would remove {outs['free']}", r.stdout)
 
     @unittest.skipIf(IS_ROOT, "this run is root")
@@ -1119,6 +1151,54 @@ class AgentClean(unittest.TestCase):
 CALM = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
 
 
+def bind_alias(path: Path) -> tuple[Path, str] | None:
+    """Another spelling of the directory PATH through another mount of its filesystem (a bind: on a
+    pod, /work/.tmp/X is /tmp/X), and PATH's directory in that filesystem; None when this machine
+    has none."""
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    mounts: list[tuple[str, str]] = []
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) > 4 and fields[2] == dev:
+                mounts.append((fields[4], fields[3]))  # point, root
+    holding = [(p, r) for p, r in mounts if real == p or real.startswith(p.rstrip("/") + "/")]
+    if not holding:
+        return None
+    point, root = max(holding, key=lambda m: len(m[0]))
+    inside = os.path.normpath(os.path.join(root, os.path.relpath(real, point)))
+    for p, r in mounts:
+        if (p, r) == (point, root) or not (inside == r or inside.startswith(r.rstrip("/") + "/")):
+            continue
+        alias = os.path.normpath(os.path.join(p, os.path.relpath(inside, r)))
+        try:
+            if alias != real and os.stat(alias).st_ino == st.st_ino:
+                return Path(alias), inside
+        except OSError:
+            continue
+    return None
+
+
+def alias_for(test: unittest.TestCase, path: Path) -> tuple[Path, str]:
+    """Another spelling of the directory PATH through a bind of it (bind_alias): this machine's own
+    when it mounts the filesystem twice (a pod's /work and /tmp), else one made with sudo at a sibling
+    of PATH, undone at the test's end; the test is skipped with neither."""
+    found = bind_alias(path)
+    if found is not None:
+        return found
+    if not SUDO:
+        test.skipTest("needs a second mount of the test's filesystem, or `sudo -n` to make one")
+    point = path.parent / f"{path.name}-bind"
+    point.mkdir()
+    _ = subprocess.run(["sudo", "-n", "mount", "--bind", str(path), str(point)], check=True)
+    test.addCleanup(subprocess.run, ["sudo", "-n", "umount", "-l", str(point)], check=False)
+    found = bind_alias(path)
+    assert found is not None, "the bind made is not in the mount table"
+    return found
+
+
 def load_agent_clean() -> Any:
     """The script as a module, as this user; its settings are read when it loads."""
     loader = importlib.machinery.SourceFileLoader("agent_clean", str(SCRIPT))
@@ -1790,9 +1870,11 @@ class HostScan(unittest.TestCase):
             other = Path(tmp) / "other"
             _ = other.write_text("y", encoding="utf-8")
             ok = self.real_mount_id(dead)
+            spare = Path(tmp) / "spare"  # another candidate on the same filesystem, which nothing holds
+            (spare / "x").mkdir(parents=True)
             for case, fd_mnt, names, problem, blocked in (
                     ("the names are the files", ok, {}, None, False),
-                    ("a detached fd", "999", {"fd/3": "/open"}, "is on mount 999", False),
+                    ("a detached fd", "999", {"fd/3": "/open"}, None, True),
                     ("a detached working directory", ok, {"cwd": "/sub"}, None, True),
                     ("a name of another file", ok, {"fd/3": str(other)}, None, True)):
                 with self.subTest(case=case):
@@ -1816,16 +1898,19 @@ class HostScan(unittest.TestCase):
                         self.assertTrue(any(problem in p for p in scan.problems), scan.problems)
                     else:
                         self.assertEqual(scan.problems, [])
-                    if blocked:
-                        self.assertTrue(scan.scoped, "no identity mismatch was found")
-                        self.assertIsNotNone(scan.blocker(str(dead)))
+                    self.assertEqual(scan.scoped, [])
+                    if blocked:  # the object is held by its inode: dead stays, spare on the same filesystem goes
+                        self.assertTrue(scan.inodes, "nothing was held by its inode")
+                        self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
+                        self.assertIsNone(m.inode_held(str(spare), scan))
                     elif not problem:
-                        self.assertEqual(scan.scoped, [])
+                        self.assertEqual(scan.inodes, {})
                         self.assertIsNotNone(scan.user_of(str(dead)))
 
-    def test_a_working_directory_on_a_mount_its_view_does_not_show_stops_the_read(self) -> None:
+    def test_a_working_directory_on_a_mount_its_view_does_not_show_is_held_by_its_inode(self) -> None:
         # Sol's check of f28b218a: a working directory or root on a mount absent from the thread's
-        # mountinfo (a lazily detached one) stops the read, as an fd there does.
+        # mountinfo (a lazily detached one) is not where its name says. It is held by its inode, as
+        # an fd there is: the directory that holds it stays, and the read goes on.
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
             (dead / "sub").mkdir(parents=True)
@@ -1838,7 +1923,9 @@ class HostScan(unittest.TestCase):
             with mock.patch.object(m, "mount_id", side_effect=lambda link, info=None: "999" if link.endswith("/cwd") else real_mount_id(link, info)):
                 m.scan_host(scan)
             scan.finish()
-            self.assertTrue(any("/cwd (" in p and "is on mount 999" in p for p in scan.problems), scan.problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("/cwd (" in why and "is on mount 999" in why for why in scan.inodes.values()), scan.inodes)
+            self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
 
     def test_a_path_that_vanishes_while_it_is_checked_is_skipped_only_when_that_is_confirmed(self) -> None:
         # Sol's check of 5d349a7b: a stat, or an O_PATH open, of a live thread's working directory that
@@ -1890,6 +1977,47 @@ class HostScan(unittest.TestCase):
                                         scan.problems)
                     else:
                         self.assertEqual(scan.problems, [])
+
+    def test_an_fd_whose_number_another_open_took_is_read_as_what_it_is_now(self) -> None:
+        # sami-devbox at 18:07Z on #504: a Postgres in Docker closed fd 8 while the read checked it,
+        # and opened another file at fd 8 before the table was listed again; the fd, still listed,
+        # stopped stale-tmp as a live thread's vanished file. Now the fd is read again as what it is
+        # now, up to READS times; only an fd that vanishes every time stops the read.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "open").write_text("x", encoding="utf-8")
+            _ = (dead / "reopened").write_text("y", encoding="utf-8")
+            mnt = self.real_mount_id(dead)
+            for n, (case, vanishes, stops) in enumerate((("closed, and the number taken by a new open", 1, False),
+                                                         ("vanishing every time it is read", 99, True))):
+                with self.subTest(case=case):
+                    proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                                      "AGENT_CLEAN_PROC_LINKS": "1"}):
+                        m = load_agent_clean()
+                    fd = proc / "4242" / "fd" / "3"
+                    real_stat = os.stat
+                    failed: list[str] = []
+
+                    def stat(path: Any, *args: Any, fd: Path = fd, vanishes: int = vanishes, **kwargs: Any) -> Any:
+                        if str(path) == str(fd) and len(failed) < vanishes:
+                            failed.append(str(path))
+                            fd.unlink()  # closed, and the number taken by another file
+                            fd.symlink_to(dead / "reopened" if vanishes == 1 else dead / "open")
+                            raise FileNotFoundError(2, "No such file or directory", str(path))
+                        return real_stat(path, *args, **kwargs)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "stat", side_effect=stat):
+                        m.scan_host(scan)
+                    scan.finish()
+                    if stops:
+                        self.assertEqual(len(failed), m.READS)
+                        self.assertTrue(any(f"{fd} (" in p and "listed again each of the" in p for p in scan.problems), scan.problems)
+                    else:
+                        self.assertEqual(scan.problems, [])
+                        self.assertIsNotNone(scan.user_of(str(dead / "reopened")))
 
     def test_a_map_that_vanishes_counts_while_any_thread_of_the_process_lives(self) -> None:
         # Sol's check of 5ca1a66a: a map's link is the process's (map_files), so its vanishing was
@@ -1947,13 +2075,15 @@ class HostScan(unittest.TestCase):
         # it was unmapped, and never read what replaced it: the same file mapped again at another
         # range under a name that is not its own, or a new image after an exec. Now such a process is
         # read again whole (executable, every thread's working directory and root, fds, maps, each
-        # checked afresh), and one that keeps changing past the third read stops the read.
-        for case in ("remapped", "exec", "keeps changing"):
+        # checked afresh). One that keeps changing past the third read (git remapping its pack windows)
+        # does not stop the read: what it was seen to hold, in every read, is held by its inode.
+        for case in ("remapped", "exec", "keeps changing", "never settles"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 dead = Path(tmp) / "dead"
                 dead.mkdir()
                 live, new_image, old_image = dead / "live", dead / "new-image", Path(tmp) / "old-image"
-                for f in (live, new_image, old_image):
+                pack = Path(tmp) / "pack"  # outside dead: a pack that keeps moving
+                for f in (live, new_image, old_image, pack):
                     _ = f.write_text("x", encoding="utf-8")
                 proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path(tmp) / "old-image", self.real_mount_id(dead))
                 d = proc / "4242"
@@ -1969,17 +2099,21 @@ class HostScan(unittest.TestCase):
                     _ = (worker / name).write_text("", encoding="utf-8")
                 (d / "map_files").mkdir()
                 named = "/open" if case == "remapped" else str(old_image)
-                _ = (worker / "maps").write_text(f"00001000-00002000 r--p 00000000 00:00 0 {named}\n", encoding="utf-8")
+                # A process that keeps changing (git) also maps a pack that stays put, read in every read.
+                stable = f"000f0000-000f1000 r--p 00000000 00:00 0 {pack}\n" if case in ("keeps changing", "never settles") else ""
+                _ = (worker / "maps").write_text(stable + f"00001000-00002000 r--p 00000000 00:00 0 {named}\n", encoding="utf-8")
                 (d / "map_files" / "1000-2000").symlink_to(live if case == "remapped" else old_image)
+                (d / "map_files" / "f0000-f1000").symlink_to(pack)
                 with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
                                                   "AGENT_CLEAN_PROC_LINKS": "1"}):
                     m = load_agent_clean()
                 real_stat, moves = os.stat, [0]
 
                 def stat(path: Any, *args: Any, case: str = case, worker: Path = worker, d: Path = d, live: Path = live,
-                         new_image: Path = new_image, moves: list[int] = moves, **kwargs: Any) -> Any:
+                         new_image: Path = new_image, moves: list[int] = moves, pack: Path = pack, **kwargs: Any) -> Any:
                     p = Path(str(path))
-                    if p.parent == d / "map_files" and (case == "keeps changing" or moves[0] == 0):
+                    if p.parent == d / "map_files" and p.name != "f0000-f1000" and (
+                            moves[0] == 0 or (case == "keeps changing" and moves[0] < 3) or case == "never settles"):
                         moves[0] += 1  # the range goes; what replaces it is mapped elsewhere
                         start = 0x1000 * (2 * moves[0] + 1)
                         ranged = f"{start:x}-{start + 0x1000:x}"
@@ -1987,7 +2121,12 @@ class HostScan(unittest.TestCase):
                             (worker / "exe").unlink()
                             (worker / "exe").symlink_to(new_image)
                         target, named = (live, "/open") if case != "exec" else (new_image, str(new_image))
-                        _ = (worker / "maps").write_text(f"{start:08x}-{start + 0x1000:08x} r--p 0 00:00 0 {named}\n",
+                        if case in ("keeps changing", "never settles"):  # git: its last window is the new image
+                            window = pack.with_name(f"window-{moves[0]}")  # another window of it, outside dead
+                            _ = window.write_text("x", encoding="utf-8")
+                            target, named = (new_image, str(new_image)) if moves[0] == 3 else (window, str(window))
+                        stable = f"000f0000-000f1000 r--p 0 00:00 0 {pack}\n" if case in ("keeps changing", "never settles") else ""
+                        _ = (worker / "maps").write_text(stable + f"{start:08x}-{start + 0x1000:08x} r--p 0 00:00 0 {named}\n",
                                                          encoding="utf-8")
                         (d / "map_files" / ranged).symlink_to(target)
                         raise FileNotFoundError(2, "No such file or directory", str(path))
@@ -1997,15 +2136,372 @@ class HostScan(unittest.TestCase):
                 with mock.patch.object(m.os, "stat", side_effect=stat):
                     m.scan_host(scan)
                 scan.finish()
-                if case == "remapped":  # read again: the new range's name is not its file
+                if case == "remapped":  # read again: the new range's name is not its file, held by its inode
                     self.assertEqual(moves[0], 1)
-                    self.assertIsNotNone(scan.blocker(str(dead)), (scan.problems, scan.scoped))
+                    self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
                 elif case == "exec":  # read again: the new image is held
                     self.assertEqual(scan.problems, [])
                     self.assertIsNotNone(scan.user_of(str(new_image)))
-                else:
-                    self.assertTrue(any("process 4242 kept changing while it was read (3 times" in p for p in scan.problems),
-                                    scan.problems)
+                elif case == "keeps changing":  # git remapping its pack windows: no stop; what it mapped in
+                    # every read, the last too (the new image, in dead: Sol's check of 89025bc8), is held by inode
+                    self.assertEqual(scan.problems, [])
+                    self.assertTrue(any(c.startswith("4242 (") for c in scan.changing), scan.changing)
+                    self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
+                else:  # its last read cannot be read either: its stop
+                    self.assertTrue(any("was unmapped while process" in p for p in scan.problems), scan.problems)
+
+    def test_a_sandbox_view_holds_by_inode_only_the_candidate_it_is_in(self) -> None:
+        # The first run of #504 on sami-devbox: Bazel's linux-sandbox processes, each in a mount
+        # namespace of its own that hides a bind of the filesystem a step cleans, stopped every step on
+        # that filesystem. A path such a process holds under the hidden mount is held by its inode now:
+        # only the candidate holding it stays.
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            for d in (a / "sub", b / "x"):
+                d.mkdir(parents=True)
+            _ = (a / "sub" / "f").write_text("x", encoding="utf-8")
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", a / "sub", a / "sub" / "f", "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+            _ = (d / "mountinfo").write_text(
+                "10 9 0:99 / / rw - tmpfs tmpfs rw\n"
+                f"11 10 {dev} / /workspace rw - ext4 /dev/x rw\n12 11 {dev} /a /workspace/stack rw - ext4 /dev/x rw\n"
+                "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            real_readlink = os.readlink
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+                if str(path).endswith("/cwd") and str(proc) in str(path):
+                    return "/workspace/stack/sub"  # under the mount its view hides
+                if str(path).endswith("/fd/3") and str(proc) in str(path):
+                    return "/workspace/stack/sub/f"
+                return real_readlink(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertEqual(m.inode_held(str(a), scan)[0], "held")
+            self.assertIsNone(m.inode_held(str(b), scan))
+
+    def test_a_text_path_resolves_its_absolute_symlinks_in_its_own_root(self) -> None:
+        # Sol's check of 8de8a5f4: a text path stat'ed as /proc/<tid>/root/... resolves an absolute
+        # symlink on the way against this process's root, not the thread's. Now it is opened with
+        # openat2(RESOLVE_IN_ROOT) from the thread's root: a link to /only-in-view, which is there only
+        # in its view (and leads into candidate b), holds b.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"  # the thread's root, holding both candidates
+            a, b = view / "a", view / "b"
+            (a / "sub").mkdir(parents=True)
+            (b / "x").mkdir(parents=True)
+            _ = (b / "x" / "payload").write_text("x", encoding="utf-8")
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            (view / "workspace").mkdir(parents=True)
+            (view / "workspace" / "stack").symlink_to(os.path.relpath(a, view / "workspace"))
+            (view / "only-in-view").symlink_to(os.path.relpath(b / "x" / "payload", view))
+            (a / "sub" / "ln").symlink_to("/only-in-view")  # absolute: right only inside the view
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/stack/sub/ln\0")
+            _ = (d / "mountinfo").write_text(
+                "10 9 0:99 / / rw - tmpfs tmpfs rw\n"
+                f"11 10 {dev} / /workspace rw - ext4 /dev/x rw\n12 11 {dev} /a /workspace/stack rw - ext4 /dev/x rw\n"
+                "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertEqual(m.inode_held(str(b), scan)[0], "held")
+
+    def test_a_text_path_in_another_namespace_is_looked_up_as_its_kernel_would(self) -> None:
+        # Sol's check of 26d56ef4, in another mount namespace: /workspace/reference/../active, taken
+        # to the host as text (normalized), named another place than the process's kernel reaches,
+        # /sessions/active in its view. That is looked up through its root now and held by its inode.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace").mkdir()
+            (view / "workspace" / "reference").symlink_to("/sessions/active")  # absolute: right only inside the view
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/reference/../active\0")
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+            self.assertEqual(m.inode_held(str(active), scan)[0], "held")
+
+    def test_a_relative_argument_in_another_namespace_is_looked_up_from_its_working_directory(self) -> None:
+        # A process in another mount namespace (its root the scratch viewroot), its working directory
+        # /workspace/deep in its view, names ../sessions/active: that is spelled from its root as
+        # /workspace/deep/../sessions/active and looked up there, so what it reaches is held by its
+        # inode. (The /sessions/active inside the argument names nothing in the view.)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "workspace" / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace" / "deep").mkdir()
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+                (at / "cwd").unlink()
+                (at / "cwd").symlink_to(view / "workspace" / "deep")  # named from the namespace's root, its own root under it
+            _ = (d / "cmdline").write_bytes(b"tool\0../sessions/active\0")
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+
+    def scratch_view_process(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"") -> Any:
+        """A scan of a scratch /proc holding process 4242, its root the scratch viewroot under TMP, its
+        working directory CWD, its arguments ARGS and environment ENVIRON; in another mount namespace,
+        or with SAME_NAMESPACE this one, chrooted."""
+        m = self.scratch_view_module(tmp, cwd, args, same_namespace, environ)
+        scan = m.Scan()
+        m.scan_host(scan)
+        scan.finish()
+        return scan
+
+    def scratch_view_module(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"",
+                            workspace: str = "/") -> Any:
+        """agent-clean, reading the scratch /proc scratch_view_process describes, staging under TMP; the
+        view's /workspace is WORKSPACE of the test filesystem."""
+        view = Path(tmp) / "viewroot"
+        st = os.stat(tmp)
+        dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+        proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+        d = proc / "4242"
+        for at in (d, d / "task" / "4242"):
+            if not same_namespace:
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+            (at / "root").unlink()
+            (at / "root").symlink_to(view)
+            (at / "cwd").unlink()
+            (at / "cwd").symlink_to(cwd)
+        _ = (d / "cmdline").write_bytes(args)
+        _ = (d / "environ").write_bytes(environ)
+        _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} {workspace} /workspace rw - ext4 /dev/x rw\n",
+                                         encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
+            return load_agent_clean()
+
+    def test_a_folder_a_view_starts_naming_after_the_first_read_is_kept_when_staged(self) -> None:
+        # The reader of eaefca75 (fx4): the read that decides a staged folder walks after the move, so
+        # the walk stops at the parent with the folder's name left over; held by the parent's inode,
+        # nothing kept the folder, and it went. A process of another mount namespace that starts
+        # naming it after take()'s read now keeps it by the parent and the name; one of this
+        # namespace, chrooted, by the name, as before.
+        cases = {
+            "another namespace, a relative argument": (False, b"tool\0../sessions/active\0", b"", "workspace/sessions"),
+            "this namespace, chrooted, a relative argument": (True, b"tool\0../sessions/active\0", b"", "workspace/sessions"),
+            "another namespace, LOOKUP= with a tail not there yet": (
+                False, b"tool\0", b"LOOKUP=/workspace/reference/../active/not-created\0", "sessions"),
+        }
+        for case, (same, args, environ, parent) in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                view = Path(tmp) / "viewroot"
+                sessions = view / parent
+                active = sessions / "active"
+                (active / "work").mkdir(parents=True)
+                (view / "workspace" / "deep").mkdir(parents=True)
+                (view / "sessions" / "x").mkdir(parents=True)
+                (view / "workspace" / "reference").symlink_to("/sessions/x")  # absolute: right only inside the view
+                m = self.scratch_view_module(tmp, view / "workspace" / "deep", args, same, environ)
+                empty = m.Scan()
+                empty.finish()
+                reads = [empty]
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False, m: Any = m, reads: list[Any] = reads) -> Any:
+                    if reads:
+                        return reads.pop()  # the first read: before the process names the folder
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    return scan
+
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(Path(tmp) / ".staging")}), \
+                        mock.patch.object(m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = m.Step("session-tmp", True)
+                    _ = step.take(str(active), str(sessions))
+                    step.flush()
+                self.assertTrue((active / "work").is_dir(), out.getvalue())
+                self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
+
+    def test_a_folder_a_view_names_is_kept_whatever_bind_spells_it(self) -> None:
+        # Sol's check of 7e1df33f, and its reader's real bind (fx4 with the view's /workspace on a
+        # filesystem mounted twice): the translation held only the first alias, and the folder,
+        # spelled through the second, went. Every confirmed alias is held now, and the parent and
+        # name. The second mount: this machine's own (a pod's /work and /tmp), or a bind made with sudo
+        # (CI), made before the scratch /proc copies this machine's mount table.
+        with tempfile.TemporaryDirectory() as top:
+            tmp = os.path.join(top, "t")
+            os.mkdir(tmp)
+            alias, _ = alias_for(self, Path(tmp))
+            try:
+                self.view_names_through(tmp, alias)
+            finally:
+                if alias == Path(f"{tmp}-bind"):  # one made here: undone before the directory goes
+                    _ = subprocess.run(["sudo", "-n", "umount", "-l", str(alias)], check=False)
+
+    def view_names_through(self, tmp: str, alias: Path) -> None:
+        """fx4 for test_a_folder_a_view_names_is_kept_whatever_bind_spells_it: the folder staged and
+        judged spelled through ALIAS, another mount of TMP."""
+        view = Path(tmp) / "viewroot"
+        active = view / "workspace" / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        (view / "workspace" / "deep").mkdir()
+        inside = bind_alias(view / "workspace")
+        assert inside is not None
+        m = self.scratch_view_module(tmp, view / "workspace" / "deep", b"tool\0../sessions/active\0", workspace=inside[1])
+        empty = m.Scan()
+        empty.finish()
+        reads = [empty]
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if reads:
+                return reads.pop()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            return scan
+
+        spelled = alias / "viewroot" / "workspace" / "sessions"  # the folder through the other mount
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(alias / ".staging")}), \
+                mock.patch.object(m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = m.Step("session-tmp", True)
+            _ = step.take(str(spelled / "active"), str(spelled))
+            step.flush()
+        self.assertTrue((active / "work").is_dir(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
+
+    def test_a_working_directory_read_as_deleted_still_resolves_its_arguments(self) -> None:
+        # Sol's check of 0a9754f8: a relative argument was skipped when the working directory read
+        # "(deleted)", though its handle still reaches its parent through `..`. It is resolved through
+        # the handle now. (Stood in for: a directory whose name ends " (deleted)".)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "workspace" / "sessions" / "active"
+            active.mkdir(parents=True)
+            gone = view / "workspace" / "gone (deleted)"
+            gone.mkdir()
+            scan = self.scratch_view_process(tmp, gone, b"tool\0../sessions/active\0")
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+
+    def test_an_environment_path_not_there_yet_holds_its_existing_part_in_its_view(self) -> None:
+        # Sol's check of 525c6431: LOOKUP=/workspace/reference/../active/not-created in another
+        # namespace, where the view's absolute symlink makes the existing part sessions/active and the
+        # host text translation differs; the lookup returned on ENOENT. Environment paths are walked
+        # from the thread's root as arguments are now, a missing tail held under what is there.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "sessions" / "x").mkdir()
+            (view / "workspace").mkdir()
+            (view / "workspace" / "reference").symlink_to("/sessions/x")  # absolute: right only inside the view
+            scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0",
+                                             environ=b"LOOKUP=/workspace/reference/../active/not-created\0")
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino, "not-created"), scan.entries)
+
+    def test_a_chrooted_process_of_this_namespace_resolves_its_arguments_in_its_root(self) -> None:
+        # Sol's check of 0a9754f8: a process in this mount namespace with a root of its own was
+        # resolved against the cleaner's root. Its link to /sessions/active, right only inside its
+        # root, reaches the active it holds now.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace").mkdir()
+            (view / "workspace" / "link").symlink_to("/sessions/active")  # absolute: right only inside its root
+            scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0link\0", same_namespace=True)
+            self.assertIsNotNone(scan.user_of(str(active)), scan.problems)  # by name: its handles are named from this namespace's root
+
+    def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
+        # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
+        # ENOENT through a live thread's root (/proc/<tid>/root/...) names a path not there yet, a
+        # Bazel output not written yet, which can appear only under its nearest ancestor that is. That
+        # directory is held by its inode: the candidate holding it stays, another goes. (Before, the
+        # ENOENT asked whether the path's own parent was leaving, which a missing one always is.)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"  # the thread's root, holding both candidates: its /workspace/stack is a
+            a, b = view / "a", view / "b"
+            for d in (a / "sub", b / "x"):
+                d.mkdir(parents=True)
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            (view / "workspace").mkdir(parents=True)
+            (view / "workspace" / "stack").symlink_to(os.path.relpath(a, view / "workspace"))
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/stack/sub/not-written-yet/out.o\0")
+            _ = (d / "mountinfo").write_text(
+                "10 9 0:99 / / rw - tmpfs tmpfs rw\n"
+                f"11 10 {dev} / /workspace rw - ext4 /dev/x rw\n12 11 {dev} /a /workspace/stack rw - ext4 /dev/x rw\n"
+                "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("not there yet" in why for why in scan.inodes.values()), scan.inodes)
+            self.assertEqual(m.inode_held(str(a), scan)[0], "held")
+            self.assertIsNone(m.inode_held(str(b), scan))
 
     def test_an_unreadable_chrooted_process_blocks_everything(self) -> None:
         # Sol's check of 481a642b: an unreadable chrooted process was scoped by its chroot's mountinfo,
@@ -2343,6 +2839,7 @@ class InProcess(unittest.TestCase):
     replaced by a scan of the test's own making, so they run without root. Git runs as this user."""
 
     root: Path = Path()
+    staging: Path = Path()
     m: Any = None
     guard: Any = None
 
@@ -2368,6 +2865,16 @@ class InProcess(unittest.TestCase):
         quiet = mock.patch.object(self.m, "disks")
         quiet.start()
         self.addCleanup(quiet.stop)
+        # The staging directory: this user's, mode 0700, on the candidates' filesystem, as root's is
+        # at each mount point on a box.
+        self.staging = self.root / ".staging"
+        staged = mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(self.staging)})
+        staged.start()
+        self.addCleanup(staged.stop)
+
+    def staged(self) -> list[Path]:
+        """What is left in the staging directory."""
+        return sorted(self.staging.iterdir()) if self.staging.exists() else []
 
     def git(self, *args: str, cwd: Path) -> str:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
@@ -2398,6 +2905,1775 @@ class InProcess(unittest.TestCase):
         step = self.m.Step("session-tmp", True)
         self.m.clean_folders(step, [(str(e.parent), str(e)) for e in entries])
         return step
+
+    def test_an_object_held_by_its_inode_keeps_the_candidate_it_is_in(self) -> None:
+        # The final guard walks each candidate on its own filesystem before its rm: one holding an
+        # object a process holds by its inode stays, and the others go.
+        held, free = self.root / "held", self.root / "free"
+        for d in (held / "deep", free / "deep"):
+            d.mkdir(parents=True)
+        f = held / "deep" / "pack"
+        _ = f.write_text("x", encoding="utf-8")
+        st = os.stat(f)
+        self.guard.inodes[(st.st_dev, st.st_ino)] = "a test's object"
+        step = self.folders(held, free)
+        self.assertTrue(held.exists())
+        self.assertFalse(free.exists())
+        self.assertEqual((step.removed, step.kept["held"]), (1, 1))
+
+    def test_stale_tmp_keeps_what_a_directory_held_by_inode_after_a_fresh_read_holds(self) -> None:
+        # Sol's check of 89025bc8: stale-tmp worked out the directories held by inode before its read
+        # was refreshed after a wait on memory pressure, so a directory the fresh read held stayed
+        # while its file was unlinked.
+        base = self.root / "stale"
+        active = base / "active"
+        active.mkdir(parents=True)
+        f = active / "f"
+        _ = f.write_text("x", encoding="utf-8")
+        st = os.stat(active)
+        later = self.m.Scan()
+        later.inodes[(st.st_dev, st.st_ino)] = "a directory a process took up during the wait"
+        later.finish()
+        reads: list[Any] = [self.guard, later]
+        self.pressure(70.7)
+
+        def sleep(seconds: float) -> None:
+            if seconds == self.m.PRESSURE_SLEEP:
+                self.pressure(1.0)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base), "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: reads.pop(0) if reads else later), \
+                mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m.time, "sleep", sleep), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("stale-tmp", True)
+            self.m.step_stale_tmp(step)
+        self.assertEqual(reads, [], "the read was not refreshed after the wait")
+        self.assertTrue(f.exists())
+        self.assertEqual(step.removed, 0)
+
+    # Sol's check of 34d5b189: two more checks took an error for "not so".
+
+    def test_a_root_that_cannot_be_read_is_no_root(self) -> None:
+        # roots/* holds a symlink to an outside directory: an EIO on the symlink's lstat made
+        # os.path.islink() say False, and the outside directory became a root whose entries went.
+        # An error reading a root now fails the step.
+        (self.root / "roots").mkdir()
+        outside = self.root / "outside"
+        (outside / "victim").mkdir(parents=True)
+        link = self.root / "roots" / "link"
+        link.symlink_to(outside)
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(link):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "roots" / "*")}), \
+                mock.patch("os.lstat", side_effect=lstat), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("session-tmp", True)
+            with self.assertRaises(OSError):
+                self.m.step_session_tmp(step)
+        self.assertTrue((outside / "victim").is_dir())
+
+    def test_stale_tmp_keeps_a_directory_whose_inode_cannot_be_read(self) -> None:
+        # The scan holds the directory by its inode, and an EIO on the walk's fstat of it was passed
+        # over, so its file went. It keeps its files and what is under it now.
+        base = self.root / "stale"
+        held = base / "held"
+        held.mkdir(parents=True)
+        f = held / "f"
+        _ = f.write_text("x", encoding="utf-8")
+        st = os.stat(held)
+        guard = self.m.Scan()
+        guard.inodes[(st.st_dev, st.st_ino)] = "a directory a process holds"
+        guard.finish()
+        real_fstat = os.fstat
+
+        def fstat(fd: int, *args: Any, **kwargs: Any) -> Any:
+            try:
+                where = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                where = ""
+            if where == str(held):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_fstat(fd, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base), "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: guard), \
+                mock.patch("os.fstat", side_effect=fstat), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("stale-tmp", True)
+            self.m.step_stale_tmp(step)
+        self.assertTrue(f.exists())
+        self.assertEqual(step.removed, 0)
+
+    def test_stale_tmp_keeps_what_is_under_a_directory_whose_inode_cannot_be_read_again(self) -> None:
+        # After a fresh read, held_dirs() passed over an ancestor whose lstat failed, so a file
+        # under a directory the fresh read held by its inode went.
+        base = self.root / "stale"
+        active = base / "active"
+        active.mkdir(parents=True)
+        f = active / "f"
+        _ = f.write_text("x", encoding="utf-8")
+        st = os.stat(active)
+        later = self.m.Scan()
+        later.inodes[(st.st_dev, st.st_ino)] = "a directory a process took up during the wait"
+        later.finish()
+        reads: list[Any] = [self.guard, later]
+        self.pressure(70.7)
+        real_lstat = os.lstat
+
+        def sleep(seconds: float) -> None:
+            if seconds == self.m.PRESSURE_SLEEP:
+                self.pressure(1.0)
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(active):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base), "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: reads.pop(0) if reads else later), \
+                mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m.time, "sleep", sleep), \
+                mock.patch("os.lstat", side_effect=lstat), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("stale-tmp", True)
+            self.m.step_stale_tmp(step)
+        self.assertEqual(reads, [], "the read was not refreshed after the wait")
+        self.assertTrue(f.exists())
+        self.assertEqual(step.removed, 0)
+
+    def test_a_named_symlink_that_cannot_be_resolved_holds_its_target_by_inode(self) -> None:
+        # Sol's check of f62d3481: a live process names reference -> sessions/active in its
+        # arguments; with EIO when realpath() looked at reference, both reads held only the literal
+        # alias, with no problem, and the target went. A resolution error now holds the object by
+        # its inode (os.stat follows the link), or, when that fails too, makes the scan incomplete.
+        sessions = self.root / "sessions"
+        active = sessions / "active"
+        (active / "work").mkdir(parents=True)
+        reference = self.root / "reference"
+        reference.symlink_to(active)
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(reference):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("os.lstat", side_effect=lstat):
+            scan = self.m.Scan()
+            scan.add(str(reference), "named")
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scan), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                step = self.folders(active)
+        self.assertTrue((active / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+        # Neither the resolution nor the stat can reach it: the scan is incomplete.
+        real_stat = os.stat
+
+        def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(reference):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch("os.lstat", side_effect=lstat), mock.patch("os.stat", side_effect=stat):
+            scan = self.m.Scan()
+            scan.add(str(reference), "named")
+        self.assertTrue(any(str(reference) in p and "cannot be read" in p for p in scan.problems), scan.problems)
+
+    def keeps_what_a_named_path_reaches(self, named: Path, target: Path, *patches: Any) -> None:
+        """A scan that holds NAMED, built under PATCHES, keeps TARGET (a session-tmp candidate) in
+        session-tmp, with no scan problem."""
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                _ = stack.enter_context(patch)
+            scan = self.m.Scan()
+            scan.add(str(named), "named")
+            scan.finish()
+        self.assertEqual(scan.problems, [])
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scan), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(target)
+        self.assertTrue((target / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def test_a_named_symlink_is_resolved_once_and_checked(self) -> None:
+        # Sol's check of 8645b5a3: the checked resolution succeeded, then a second, unchecked one
+        # swallowed an EIO on lstat(reference) and held the literal alias only. One checked
+        # resolution is used now.
+        active = self.root / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        reference = self.root / "reference"
+        reference.symlink_to(active)
+        real_lstat = os.lstat
+        calls = [0]
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(reference):
+                calls[0] += 1
+                if calls[0] % 2 == 0:  # every second look at it fails
+                    raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        self.keeps_what_a_named_path_reaches(reference, active, mock.patch("os.lstat", side_effect=lstat))
+
+    def test_a_path_the_kernel_reaches_is_held_though_python_cannot_resolve_it(self) -> None:
+        # Sol's check of 8645b5a3: three short symlinks lead through a tree deeper than PATH_MAX and
+        # back to sessions/active; the kernel's stat reaches it, Python's realpath raises
+        # ENAMETOOLONG, and the target went. The object the kernel reaches is held by its inode now.
+        active = self.root / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        part = "d" * 200
+        fd = os.open(self.root, os.O_DIRECTORY)
+        try:
+            for level in range(30):
+                os.mkdir(part, dir_fd=fd)
+                down = os.open(part, os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = down
+                if level == 14:
+                    os.symlink("/".join([part] * 15), "s2", dir_fd=fd)  # on to the 30th level
+            os.symlink("/".join([".."] * 30) + "/sessions/active", "s3", dir_fd=fd)  # back up, to active
+        finally:
+            os.close(fd)
+        os.symlink("/".join([part] * 15), self.root / "s1")
+        named = self.root / "s1" / "s2" / "s3"
+        self.assertEqual(os.stat(named).st_ino, os.stat(active).st_ino)
+        with self.assertRaises(OSError):
+            _ = os.path.realpath(named, strict=True)
+        self.keeps_what_a_named_path_reaches(named, active)
+
+    def test_a_named_path_is_looked_up_as_spelled(self) -> None:
+        # Sol's check of 26d56ef4: reference -> sessions/active, and a live process names
+        # reference/../active. The kernel reaches sessions/active; normpath gave <temp>/active, which
+        # was looked up instead, and the target went. The spelling is looked up as it is now.
+        active = self.root / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        (self.root / "reference").symlink_to(active)
+        named = Path(f"{self.root}/reference/../active")
+        self.assertEqual(os.stat(named).st_ino, os.stat(active).st_ino)
+        self.assertFalse((self.root / "active").exists())
+        self.keeps_what_a_named_path_reaches(named, active)
+
+    def test_a_relative_argument_that_leaves_the_working_directory_holds_what_it_names(self) -> None:
+        # A live process whose working directory is a sibling of the candidate names ../sibling in its
+        # arguments: a relative path was not held, and only its working directory was. It is
+        # resolved from its working directory now, through the magic link, as its kernel would.
+        here, sibling = self.root / "here", self.root / "sibling"
+        here.mkdir()
+        (sibling / "work").mkdir(parents=True)
+        p = subprocess.Popen([sys.executable, "-c", "import sys, time; print('in', flush=True); time.sleep(60)", "../sibling"],
+                             cwd=here, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        self.assertEqual(p.stdout.readline().strip(), "in")
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(sibling)
+        self.assertTrue((sibling / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def live_process(self, args: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
+        """A live Python process running ARGS (its code first) in CWD, with ENV added to its
+        environment, once it says it is ready."""
+        p = subprocess.Popen([sys.executable, "-c", *args], cwd=cwd, stdout=subprocess.PIPE, text=True,
+                             env={**os.environ, **(env or {})})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        said = p.stdout.readline().strip()
+        if said == "no unshare":
+            self.skipTest("this machine refuses unshare(CLONE_FS)")
+        self.assertEqual(said, "in")
+
+    def scanned_keeps(self, target: Path) -> None:
+        """session-tmp, against reads of this machine's processes, keeps TARGET, held."""
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(target)
+        self.assertTrue((target / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def test_a_thread_that_unshares_its_fs_after_it_was_asked_is_walked_from_where_it_is(self) -> None:
+        # The reader of 684737ad: a thread kcmp said shared the main thread's fs was skipped; one that
+        # then unshared CLONE_FS and moved was walked only from the old working directory. Each skipped
+        # thread is asked again after the walks, and one that no longer shares is walked too.
+        probe = subprocess.run([sys.executable, "-c", "import ctypes, threading\nr = []\n"
+                                "t = threading.Thread(target=lambda: r.append(ctypes.CDLL(None).unshare(0x200)))\n"
+                                "t.start(); t.join(); print(r[0])"], capture_output=True, text=True, check=False)
+        if probe.stdout.strip() != "0":
+            self.skipTest("this machine refuses unshare(CLONE_FS)")
+        elsewhere, sessions = self.root / "elsewhere" / "x", self.root / "sessions"
+        elsewhere.mkdir(parents=True)
+        (sessions / "w").mkdir(parents=True)
+        active = sessions / "active"
+        (active / "work").mkdir(parents=True)
+        code = ("import ctypes, os, sys, threading, time\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "go = threading.Event()\n"
+                "def work():\n"
+                "    print(threading.get_native_id(), flush=True)\n"
+                "    go.wait()\n"
+                "    libc.unshare(0x200)\n"  # CLONE_FS, once asked
+                "    os.chdir(sys.argv[2])\n"
+                "    print('moved', flush=True)\n"
+                "    time.sleep(60)\n"
+                "threading.Thread(target=work, daemon=True).start()\n"
+                "sys.stdin.readline(); go.set(); time.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, "-c", code, "../active", str(sessions / "w")], cwd=elsewhere,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdin is not None and p.stdout is not None
+        worker = p.stdout.readline().strip()
+        real_shares = self.m.shares_fs
+        moved: list[bool] = []
+
+        def shares(pid: str, tid: str) -> bool:
+            answer = real_shares(pid, tid)
+            if tid == worker and not moved:  # asked, and said to share: now it unshares and moves
+                assert p.stdin is not None and p.stdout is not None
+                _ = p.stdin.write("go\n")
+                p.stdin.flush()
+                self.assertEqual(p.stdout.readline().strip(), "moved")
+                moved.append(True)
+            return answer
+
+        with mock.patch.object(self.m, "shares_fs", side_effect=shares):
+            self.scanned_keeps(active)
+        self.assertTrue(moved)
+
+    def test_a_folder_named_through_another_bind_of_it_is_kept(self) -> None:
+        # The reader of 7e1df33f: in this namespace a walk's target was held by its name only, so a
+        # process naming the folder through another bind of the same directory (the box's /home is a
+        # bind of /mnt/nvme/home) held another spelling, and the folder went, even with the process
+        # there at the first read. It is held by device and inode now, and, once staged, by its
+        # parent and name. The second spelling: this machine's own bind (a pod's /work and /tmp), or
+        # one made with sudo (CI).
+        (self.root / "real").mkdir()
+        alias, _ = alias_for(self, self.root / "real")
+        active = self.root / "real" / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)", str(alias / "sessions" / "active")], self.root)
+        self.scanned_keeps(active)
+
+    def test_a_staging_directory_of_the_runs_user_at_another_mode_still_stops_the_prune(self) -> None:
+        # The reader of 7e1df33f (fx6): a .agent-clean-staging of the run's user at mode 0755 (root ran
+        # chmod on it to look) was skipped as never staged into, so worktree b left staged there was
+        # missed, a's removal pruned it, and b was forgotten. Only one not of the run's user is
+        # skipped; this one is listed, and stops the prune.
+        main, trees = self.worktrees("a", "b")
+        y = self.root / "y"
+        staging = y / ".agent-clean-staging"
+        staging.mkdir(parents=True, mode=0o700)
+        b = staging / f"1.abc.{base64.urlsafe_b64encode(str(trees / 'b').encode()).decode().rstrip('=')}"
+        os.rename(trees / "b", b)  # left staged by an earlier run
+        os.chmod(staging, 0o755)
+        table = self.root / "mountinfo"
+        dev = os.stat(self.root).st_dev
+        _ = table.write_text(f"1 0 {os.major(dev)}:{os.minor(dev)} / {self.root} rw - ext4 /dev/x rw\n"
+                             f"2 1 {os.major(dev)}:{os.minor(dev)} / {y} rw - ext4 /dev/y rw\n", encoding="utf-8")
+        mounts = self.m.mountinfo(str(table))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "mountinfo", return_value=mounts), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists(), out.getvalue())
+        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
+        self.assertIn("b", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+
+    def test_procfs_self_in_an_argument_is_the_naming_process(self) -> None:
+        # Sol's check of 2b91fbc8: a live process in <tmp>/here names
+        # ../../../../proc/self/cwd/../active, which its kernel resolves to <tmp>/active; the walk read
+        # proc/self as the cleaner and missed it. procfs's self is the named process's now, and its
+        # cwd link is followed as the kernel follows it.
+        here, active = self.root / "here", self.root / "active"
+        here.mkdir()
+        (active / "work").mkdir(parents=True)
+        up = "/".join([".."] * len(here.parts[1:]))
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)", f"{up}/proc/self/cwd/../active"], here)
+        self.scanned_keeps(active)
+
+    def test_a_walk_through_procfs_self_is_never_shared(self) -> None:
+        # Sol's check of ecb87a5d: two live processes, in a/here and b/here, name
+        # /proc/self/cwd/../active; each reaches its own active, but the walk of the same absolute text
+        # was shared, and b's active went. A walk through procfs's self or a process's link is the
+        # thread's own now.
+        actives = []
+        for name in ("a", "b"):
+            (self.root / name / "here").mkdir(parents=True)
+            active = self.root / name / "active"
+            (active / "work").mkdir(parents=True)
+            actives.append(active)
+            self.live_process(["import time; print('in', flush=True); time.sleep(60)", "/proc/self/cwd/../active"],
+                              self.root / name / "here")
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(*actives)
+        self.assertTrue(all((a / "work").is_dir() for a in actives))
+        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+
+    def test_no_walk_stands_for_another_processs(self) -> None:
+        # Sol's check of 1f9fd878: two live processes with the same working directory name reference;
+        # the first walked reference -> a/active, the link was retargeted to b/active before the
+        # second was read, and the shared walk stood for the second's: b/active went while both
+        # holders lived. No walk is shared now.
+        here = self.root / "here"
+        here.mkdir()
+        actives = [self.root / "a" / "active", self.root / "b" / "active"]
+        for active in actives:
+            (active / "work").mkdir(parents=True)
+        reference = here / "reference"
+        reference.symlink_to(actives[0])
+        for _ in range(2):
+            self.live_process(["import time; print('in', flush=True); time.sleep(60)", "reference"], here)
+        retargeted: list[bool] = []
+        real_walk = self.m.walk_from
+
+        def walk(*args: Any, **kwargs: Any) -> Any:
+            done = real_walk(*args, **kwargs)
+            if args[2] == "reference" and not retargeted:  # after the first walk of it, before the second
+                reference.unlink()
+                reference.symlink_to(actives[1])
+                retargeted.append(True)
+            return done
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            reference.unlink()
+            reference.symlink_to(actives[0])
+            retargeted.clear()
+            return self.host_scan()
+
+        with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(*actives)
+        self.assertTrue(all((a / "work").is_dir() for a in actives))
+        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+
+    def test_no_resolution_stands_for_another_processs(self) -> None:
+        # Sol's check of 6475b51a: two live processes with the same LOOKUP=<tmp>/here/reference in
+        # their environment; resolved to a/active for the first, the link was retargeted to b/active
+        # before the second, and the scan skipped the second resolution of the same spelling. Every
+        # occurrence is resolved now.
+        here = self.root / "here"
+        here.mkdir()
+        actives = [self.root / "a" / "active", self.root / "b" / "active"]
+        for active in actives:
+            (active / "work").mkdir(parents=True)
+        reference = here / "reference"
+        reference.symlink_to(actives[0])
+        for _ in range(2):
+            self.live_process(["import time; print('in', flush=True); time.sleep(60)"], self.root,
+                              {"LOOKUP": str(reference)})
+        retargeted: list[bool] = []
+        real_names_of = self.m.Scan.names_of
+
+        def names_of(scan: Any, path: str) -> Any:
+            names = real_names_of(scan, path)
+            if path == str(reference) and not retargeted:  # after the first resolution, before the second
+                reference.unlink()
+                reference.symlink_to(actives[1])
+                retargeted.append(True)
+            return names
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            reference.unlink()
+            reference.symlink_to(actives[0])
+            retargeted.clear()
+            return self.host_scan()
+
+        with mock.patch.object(self.m.Scan, "names_of", names_of), mock.patch.object(self.m, "live_read", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(*actives)
+        self.assertTrue(all((a / "work").is_dir() for a in actives))
+        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+
+    def test_procfs_self_is_placed_by_its_nspid_as_well_as_its_start_time(self) -> None:
+        # Sol's check of ecb87a5d: the target is NSpid 1001 42; an inner procfs shows it as 42, and an
+        # unrelated 1001 with the same start time; the start time alone picked 1001. The candidate's
+        # own NSpid there must also be the rest of the target's.
+        def entry(at: Path, nspid: str) -> None:
+            at.mkdir(parents=True)
+            _ = (at / "status").write_text(f"Name:\tx\nNSpid:\t{nspid}\n", encoding="utf-8")
+            _ = (at / "stat").write_text("7 (x) S " + " ".join(["0"] * 18) + " 500 0 0\n", encoding="utf-8")
+
+        host, inner = self.root / "host" / "77", self.root / "inner"
+        entry(host, "1001\t42")
+        entry(inner / "1001", "1001")  # unrelated, the same number and start time
+        entry(inner / "42", "42")  # the target
+        fd = os.open(inner, os.O_PATH | os.O_DIRECTORY)
+        try:
+            self.assertEqual(self.m.proc_numbers(fd, str(host)), ("42", "42"))
+        finally:
+            os.close(fd)
+
+    def test_a_thread_that_moves_while_it_is_read_never_stands_for_another(self) -> None:
+        # Sol's check of 2b91fbc8: two processes name ../active from a/here; one moves to b/here between
+        # the stat that keyed the shared walk and the walk itself, so what it reached from b/here was
+        # shared under a/here, and the other's walk was skipped. The handles are opened first now, the
+        # key is theirs, and the walk is from them.
+        a, b = self.root / "a", self.root / "b"
+        (a / "here").mkdir(parents=True)
+        (b / "here").mkdir(parents=True)
+        active = a / "active"
+        (active / "work").mkdir(parents=True)
+        code = ("import os, sys\nprint('in', flush=True)\n"
+                "for line in sys.stdin:\n    os.chdir(line.strip())\n    print('moved', flush=True)\n")
+        mover = subprocess.Popen([sys.executable, "-c", code, "../active"], cwd=a / "here", stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(mover.wait)
+        self.addCleanup(mover.kill)
+        assert mover.stdin is not None and mover.stdout is not None
+        self.assertEqual(mover.stdout.readline().strip(), "in")
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)", "../active"], a / "here")
+
+        def move(to: Path) -> None:
+            assert mover.stdin is not None and mover.stdout is not None
+            _ = mover.stdin.write(f"{to}\n")
+            mover.stdin.flush()
+            self.assertEqual(mover.stdout.readline().strip(), "moved")
+
+        moved: list[bool] = []
+        real_walk = self.m.walk_from
+
+        def walk(*args: Any) -> Any:
+            if not moved and any(f"/{mover.pid}" in str(x) for x in args):  # between its key and its walk
+                move(b / "here")
+                moved.append(True)
+            return real_walk(*args)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            move(a / "here")
+            moved.clear()
+            return self.host_scan()
+
+        with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(active)
+        self.assertTrue((active / "work").is_dir())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def test_a_relative_operand_that_looks_like_a_flag_is_held(self) -> None:
+        # Sol's check of 0a9754f8: -ref/../active after `--` was passed over as a flag. Every piece
+        # is resolved now.
+        here, inner, active = self.root / "here", self.root / "inner", self.root / "active"
+        here.mkdir()
+        inner.mkdir()
+        (active / "work").mkdir(parents=True)
+        (here / "-ref").symlink_to(inner)
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)", "--", "-ref/../active"], here)
+        self.scanned_keeps(active)
+
+    def test_a_relative_argument_is_resolved_from_every_live_threads_working_directory(self) -> None:
+        # Sol's check of 0a9754f8: only one thread's working directory was used, and a worker that
+        # unshared its fs (CLONE_FS) and moved names ../active from there. Each live thread's is now.
+        elsewhere, sessions = self.root / "elsewhere" / "x", self.root / "sessions"
+        elsewhere.mkdir(parents=True)
+        (sessions / "w").mkdir(parents=True)
+        active = sessions / "active"
+        (active / "work").mkdir(parents=True)
+        code = ("import ctypes, os, sys, threading, time\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "def work():\n"
+                "    if libc.unshare(0x200) != 0:\n"  # CLONE_FS
+                "        print('no unshare', flush=True)\n"
+                "        return\n"
+                "    os.chdir(sys.argv[2])\n"
+                "    print('in', flush=True)\n"
+                "    time.sleep(60)\n"
+                "threading.Thread(target=work, daemon=True).start()\n"
+                "time.sleep(60)\n")
+        self.live_process([code, "../active", str(sessions / "w")], elsewhere)
+        self.scanned_keeps(active)
+
+    def held_open(self, path: Path) -> subprocess.Popen[str]:
+        """A process that holds PATH open, whatever it is renamed to."""
+        p = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); print('in', flush=True); time.sleep(60)",
+                              str(path)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        self.assertEqual(p.stdout.readline().strip(), "in")
+        return p
+
+    def test_what_a_read_before_the_quarantine_held_by_inode_stays_held(self) -> None:
+        # Sol's check of 8de8a5f4: a process reached the payload through an alias the quarantine
+        # rename broke, so the read after it no longer held the payload's inode, and it went. A
+        # candidate already known held is not quarantined, and a batch's later reads only add to what
+        # its earlier ones held.
+        candidate = self.root / "candidate"
+        (candidate / "deep").mkdir(parents=True)
+        payload = candidate / "deep" / "payload"
+        _ = payload.write_text("x", encoding="utf-8")
+        st = os.stat(payload)
+        before = self.m.Scan()
+        before.inodes[(st.st_dev, st.st_ino)] = "reached through an alias"
+        before.finish()
+        after = self.m.Scan()  # the alias broken: the payload is not held any more
+        after.finish()
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: after if quiet else before):
+            step = self.folders(candidate)
+        self.assertTrue(payload.exists())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+        self.assertEqual(self.staged(), [])
+
+    def test_a_candidate_is_removed_only_after_a_read_still_within_the_guard_age(self) -> None:
+        # Sol's check of 8de8a5f4: reads begun after the rename but taking 1.1 s against a guard age of
+        # 1 s, and an escape that let a second such read through, ended in an rm while a process had
+        # just started in the quarantined tree. A candidate goes only after a read still within the
+        # guard age when its rm starts; past READS reads it is kept, and renamed back.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        reads: list[bool] = []
+
+        def slow(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if not quiet:
+                return self.guard
+            reads.append(quiet)
+            scan = self.host_scan()
+            scan.taken = time.monotonic()  # begun now, and done 1.1 s later
+            time.sleep(1.1)
+            return scan
+
+        with mock.patch.object(self.m, "live_read", side_effect=slow), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+                mock.patch.object(self.m, "RECHECK_SET", True):
+            step = self.folders(candidate)
+        self.assertEqual(len(reads), self.m.READS)
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual((step.removed, step.kept["unknown"]), (0, 1))
+        self.assertEqual(self.staged(), [])
+
+    def test_a_handle_from_before_the_move_keeps_the_candidate_and_none_lets_it_go(self) -> None:
+        # Sol's check of 8de8a5f4: a candidate renamed in its own parent could still be entered by its
+        # hidden name, found by listing the parent, and a process that started in it during the walk
+        # was removed. Staged, it can be reached only through a handle held from before the move,
+        # which the read after the move sees: `held` (a process in it since before) is moved back,
+        # and `free` (no handle) goes.
+        held, free = self.root / "held", self.root / "free"
+        for d in (held, free):
+            (d / "sub").mkdir(parents=True)
+        p = subprocess.Popen(["sleep", "60"], cwd=held / "sub")
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(100):
+            if os.readlink(f"/proc/{p.pid}/cwd") == str(held / "sub"):
+                break
+            time.sleep(0.05)
+        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm):
+            step = self.folders(held, free)
+        self.assertEqual(os.readlink(f"/proc/{p.pid}/cwd"), str(held / "sub"))
+        self.assertFalse(free.exists())
+        self.assertEqual((step.removed, step.kept["held"]), (1, 1))
+        self.assertEqual(self.staged(), [])
+        self.assertEqual(os.stat(self.staging).st_mode & 0o777, 0o700)
+
+    def test_a_staged_candidate_is_not_found_by_listing_its_parent(self) -> None:
+        # Sol's fixture at 8de8a5f4: after the read that judged it, during a fast walk, a process of
+        # the same user listed the candidate's parent, found it under its hidden name, and started in
+        # it; the rm then removed that process's working directory. Staged, the candidate is no longer
+        # in its parent, and the process finds nothing to start in.
+        parent = self.root / "parent"
+        candidate = parent / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        elsewhere = self.root / "elsewhere"
+        _ = elsewhere.write_text("x", encoding="utf-8")
+        st = os.stat(elsewhere)
+        started: list[subprocess.Popen[bytes]] = []
+        real_inode_held = self.m.inode_held
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.guard if not quiet else self.host_scan()
+            scan.inodes[(st.st_dev, st.st_ino)] = "an object elsewhere on the filesystem, so the walk runs"
+            return scan
+
+        def listing_walk(path: str, scan: Any) -> Any:
+            if not candidate.exists() and not started:  # moved: start in whatever the parent lists
+                for e in parent.iterdir():
+                    if (e / "sub").is_dir():
+                        p = subprocess.Popen(["sleep", "60"], cwd=e / "sub")
+                        self.addCleanup(p.wait)
+                        self.addCleanup(p.kill)
+                        started.append(p)
+                        for _ in range(100):
+                            if os.path.exists(f"/proc/{p.pid}/cwd") and os.readlink(f"/proc/{p.pid}/cwd").endswith("/sub"):
+                                break
+                            time.sleep(0.05)
+            return real_inode_held(path, scan)
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "inode_held", side_effect=listing_walk):
+            _ = self.folders(candidate)
+        deleted = [os.readlink(f"/proc/{p.pid}/cwd") for p in started if os.readlink(f"/proc/{p.pid}/cwd").endswith("(deleted)")]
+        self.assertEqual(deleted, [], "a process's working directory was removed")
+        self.assertEqual(started, [])
+        self.assertFalse(candidate.exists())
+
+    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+    def test_a_staged_tree_cannot_be_entered_by_path(self) -> None:
+        # Sol's check of 8de8a5f4. Another user, who may enter the candidate where it was, gets EACCES
+        # at its staged path while the read that judges it runs: the staging directory is the run's
+        # user's (root's on a box), mode 0700.
+        os.chmod(self.root, 0o755)
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True, mode=0o755)
+        os.chmod(candidate, 0o755)
+
+        def enter(path: Path) -> subprocess.CompletedProcess[str]:
+            # bash, not sh: dash's cd says "can't cd to" with no errno.
+            return subprocess.run(["sudo", "-n", "-u", "nobody", "bash", "-c", 'cd "$1"', "bash", str(path)],
+                                  capture_output=True, text=True, check=False)
+
+        if enter(candidate / "sub").returncode != 0:
+            self.skipTest("nobody cannot reach the test's directory where it was")
+        tried: list[subprocess.CompletedProcess[str]] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:
+                tried.extend(enter(e / "sub") for e in self.staged())
+            return self.guard
+
+        with mock.patch.object(self.m, "live_read", side_effect=read):
+            step = self.folders(candidate)
+        self.assertEqual(len(tried), 1)
+        self.assertNotEqual(tried[0].returncode, 0)
+        self.assertIn("ermission denied", tried[0].stderr)
+        self.assertFalse(candidate.exists())
+        self.assertEqual(step.removed, 1)
+
+    def test_a_candidate_with_no_trusted_staging_directory_is_kept(self) -> None:
+        # The staging directory must be the run's user's, mode 0700, not a symlink, and on the
+        # candidate's filesystem; else the candidate is kept and the step fails.
+        shm = Path("/dev/shm")
+        cases = {"open to others": 0o755, "a symlink": "link"}
+        if shm.is_dir() and os.access(shm, os.W_OK) and os.stat(shm).st_dev != os.stat(self.root).st_dev:
+            cases["on another filesystem"] = "shm"
+        for case, how in cases.items():
+            with self.subTest(case=case):
+                candidate = self.root / "candidate"
+                (candidate / "sub").mkdir(parents=True, exist_ok=True)
+                staging = self.root / f"staging-{len(case)}"
+                if how == "link":
+                    real = self.root / "real-staging"
+                    real.mkdir(mode=0o700, exist_ok=True)
+                    staging.symlink_to(real)
+                elif how == "shm":
+                    other = tempfile.TemporaryDirectory(dir=shm)
+                    self.addCleanup(other.cleanup)
+                    staging = Path(other.name) / "staging"
+                else:
+                    staging.mkdir()
+                    os.chmod(staging, int(how))
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(staging)}), contextlib.redirect_stdout(out):
+                    step = self.folders(candidate)
+                self.assertTrue((candidate / "sub").exists(), out.getvalue())
+                self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False))
+                self.assertIn("cannot be staged", out.getvalue())
+
+    def test_the_staging_directory_is_at_the_mount_point_of_the_candidate(self) -> None:
+        # A rename does not cross a mount, so each candidate is staged at the mount point of the mount
+        # it is on, as the kernel walks its path.
+        findmnt = shutil.which("findmnt")
+        if findmnt is None:
+            self.skipTest("no findmnt")
+        point, fsroot = subprocess.run([findmnt, "-n", "-o", "TARGET,FSROOT", "--target", str(self.root)], capture_output=True,
+                                       text=True, check=True).stdout.split()
+        if fsroot != "/":
+            self.skipTest(f"the test's directory is on a bind of {fsroot} of its filesystem")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}):
+            self.assertEqual(self.m.staging_dir(str(self.root)), (os.path.join(point, ".agent-clean-staging"), str(self.root)))
+
+    def test_a_restore_never_renames_over_what_is_there(self) -> None:
+        # Sol's check of 8de8a5f4: a live empty directory made at the old name between the check and
+        # the rename back was replaced. The rename back never replaces anything: then the quarantine
+        # stays, under its name, and is reported.
+        name = self.root / "back"
+        q = self.quarantined(name)
+        q.mkdir()
+        name.mkdir()  # made meanwhile, a live process's working directory
+        p = subprocess.Popen(["sleep", "60"], cwd=name)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(100):
+            if os.readlink(f"/proc/{p.pid}/cwd") == str(name):
+                break
+            time.sleep(0.05)
+        out = io.StringIO()
+        # Whatever checked the old name before the rename saw nothing: the directory came right after.
+        with mock.patch("os.path.lexists", return_value=False), contextlib.redirect_stdout(out):
+            self.assertFalse(self.m.restore(str(q), str(name)))
+        self.assertEqual(os.readlink(f"/proc/{p.pid}/cwd"), str(name))
+        self.assertTrue(q.exists())
+        self.assertIn(f"FAILED to rename {q} back to {name}", out.getvalue())
+
+    def test_a_batch_of_candidates_is_judged_by_one_read(self) -> None:
+        # Main's batching: all of a step's candidates are quarantined first (renames are cheap), then
+        # one read of /proc, begun after the last rename, judges them all.
+        candidates = [self.root / f"c{n}" for n in range(5)]
+        for c in candidates:
+            (c / "x").mkdir(parents=True)
+        quiet: list[list[str]] = []
+
+        def read(step: Any, quiet_read: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet_read:  # every candidate is staged when the read begins
+                quiet.append([e.name for e in self.staged()])
+            return self.guard
+
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: read(step, quiet)):
+            step = self.folders(*candidates)
+        self.assertEqual(len(quiet), 1, quiet)
+        self.assertEqual(len(quiet[0]), 5, quiet)
+        self.assertEqual(step.removed, 5)
+        self.assertFalse(any(c.exists() for c in candidates))
+
+    def test_a_held_file_moved_in_after_the_walk_keeps_the_candidate(self) -> None:
+        # Sol's check of 89025bc8: a file a process held was moved into the candidate after the walk,
+        # and the candidate went. Now it is staged (moved out of its parent) and decided by a read
+        # begun after that: the moved file, open in its holder, is seen there, and it is renamed back.
+        candidate, outside = self.root / "candidate", self.root / "arrives"
+        candidate.mkdir()
+        _ = outside.write_text("x", encoding="utf-8")
+        _ = self.held_open(outside)
+        real_inode_held = self.m.inode_held
+
+        failed: list[BaseException] = []
+
+        def move_after_walk(path: str, scan: Any) -> Any:
+            why = real_inode_held(path, scan)
+            if outside.exists():
+                try:
+                    os.rename(outside, candidate / "arrived")  # by its absolute path, after the walk said nothing
+                except OSError as e:
+                    failed.append(e)
+            return why
+
+        other = self.root / "other"  # a second candidate, so a walk runs while the first sits quarantined
+        other.mkdir()
+        st = os.stat(outside)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.reads_host_before_rm(step, quiet)
+            scan.inodes[(st.st_dev, st.st_ino)] = "the held file, so the walk runs"
+            return scan
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), \
+                mock.patch.object(self.m, "inode_held", side_effect=move_after_walk):
+            step = self.folders(candidate, other)
+        if failed:  # the move by the old path failed: the file is still where it was, held
+            self.assertIsInstance(failed[0], FileNotFoundError)
+            self.assertTrue(outside.exists())
+        else:  # it arrived: the candidate is kept, the file in it
+            self.assertTrue((candidate / "arrived").exists())
+        self.assertEqual(self.staged(), [])
+
+    def test_a_move_into_a_quarantined_candidate_by_its_old_path_fails(self) -> None:
+        # Once quarantined, the candidate's old path is gone: a move into it by that path fails, and
+        # the candidate, held by nothing, goes.
+        candidate, late = self.root / "candidate", self.root / "late"
+        candidate.mkdir()
+        _ = late.write_text("x", encoding="utf-8")
+        moved: list[BaseException] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:
+                try:
+                    os.rename(late, candidate / "late")
+                except OSError as e:
+                    moved.append(e)
+            return self.guard
+
+        with mock.patch.object(self.m, "live_read", side_effect=read):
+            step = self.folders(candidate)
+        self.assertTrue(moved and isinstance(moved[0], FileNotFoundError), moved)
+        self.assertTrue(late.exists())
+        self.assertFalse(candidate.exists())
+        self.assertEqual(step.removed, 1)
+
+    def test_a_quarantined_candidate_a_process_holds_is_renamed_back(self) -> None:
+        # The read after the quarantine finds a process holding the candidate (its working directory,
+        # which the kernel names by its staged path now): it is moved back, whole.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        started: list[subprocess.Popen[bytes]] = []
+        real_stage = self.m.stage
+
+        def stage(source: str, root: str, staging: str, name: str) -> None:
+            real_stage(source, root, staging, name)
+            if not started:
+                started.append(subprocess.Popen(["sleep", "60"], cwd=Path(name) / "sub"))  # a handle inside
+                for _ in range(100):
+                    if os.path.exists(f"/proc/{started[0].pid}/cwd") and os.readlink(f"/proc/{started[0].pid}/cwd").endswith("/sub"):
+                        break
+                    time.sleep(0.05)
+
+        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+                mock.patch.object(self.m, "stage", side_effect=stage):
+            step = self.folders(candidate)
+        for p in started:
+            p.kill()
+            _ = p.wait()
+        self.assertTrue(started)
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+        self.assertEqual(self.staged(), [])
+
+    def test_a_walk_that_outlasts_the_guard_age_is_followed_by_another_read(self) -> None:
+        # Sol's check of 89025bc8: a walk of 1.1 s under a guard age of 1 s, during which a process
+        # took up candidate/sub, ended in an rm against the read before the walk. Now a walk that
+        # outlasts the guard age is followed by another read before the rm.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        other = self.root / "elsewhere"
+        _ = other.write_text("x", encoding="utf-8")
+        st = os.stat(other)
+        started: list[subprocess.Popen[bytes]] = []
+        real_inode_held = self.m.inode_held
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.guard if not quiet else self.host_scan()
+            scan.inodes[(st.st_dev, st.st_ino)] = "an object elsewhere on the filesystem, so the walk runs"
+            return scan
+
+        def slow_walk(path: str, scan: Any) -> Any:
+            if not started:
+                started.append(subprocess.Popen(["sleep", "60"], cwd=Path(path) / "sub"))
+                time.sleep(1.1)
+            return real_inode_held(path, scan)
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "inode_held", side_effect=slow_walk), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 1), mock.patch.object(self.m, "RECHECK_SET", True):
+            step = self.folders(candidate)
+        for p in started:
+            p.kill()
+            _ = p.wait()
+        self.assertTrue(started)
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    def quarantined(self, path: Path, suffix: str = "abc") -> Path:
+        """The staged name a run of this process would give PATH, with SUFFIX for its random part."""
+        self.staging.mkdir(mode=0o700, exist_ok=True)
+        encoded = base64.urlsafe_b64encode(str(path).encode()).decode().rstrip("=")
+        return self.staging / f"{os.getpid()}.{suffix}.{encoded}"
+
+    def test_a_removing_run_renames_back_what_an_earlier_one_left_quarantined(self) -> None:
+        # Sol's check of 8de8a5f4: the quarantined names were noted in a file under /run, lost on a
+        # reboot, and a restore that failed dropped its note, so the next run said all was well while
+        # the directory stayed hidden. Now each quarantine name carries the directory's own name: the
+        # next removing run finds it under the steps' roots, renames it back never over anything, and
+        # reports one whose name is taken, which stays for the run after.
+        left, taken = self.root / "left", self.root / "taken"
+        q_left, q_taken = self.quarantined(left), self.quarantined(taken)
+        for d in (q_left, q_taken, taken):
+            d.mkdir()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root)}), contextlib.redirect_stdout(out):
+            self.assertFalse(self.m.restore_leftovers())
+        self.assertTrue(left.exists())
+        self.assertFalse(q_left.exists())
+        self.assertTrue(q_taken.exists(), "a quarantine whose name is taken was dropped")
+        self.assertIn(f"FAILED to rename {q_taken} back to {taken}", out.getvalue())
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root)}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.m.restore_leftovers(), "the next run forgot it")
+
+    def test_a_leftover_goes_back_even_when_its_root_has_gone(self) -> None:
+        # Sol's fixture at 18f2df39: root/candidate was staged, then the emptied root went, and the
+        # next run, finding staging directories only through the roots there now, reported all well
+        # with the candidate still staged. Now every staging directory is found, and the parent is
+        # made again, never through a symlink.
+        root = self.root / "gone-root"
+        candidate = root / "candidate"
+        q = self.quarantined(candidate)
+        (q / "work").mkdir(parents=True)
+        (self.root / "elsewhere").mkdir()
+        (self.root / "link").symlink_to(self.root / "elsewhere")
+        through_link = self.quarantined(self.root / "link" / "c", "def")
+        through_link.mkdir()
+        out = io.StringIO()
+        roots = {"AGENT_CLEAN_SESSION_ROOTS": f"{root} {self.root / 'link'}"}
+        with mock.patch.dict(os.environ, roots), contextlib.redirect_stdout(out):
+            self.assertFalse(self.m.restore_leftovers())  # the one through a symlink stays
+        self.assertTrue((candidate / "work").is_dir(), out.getvalue())
+        self.assertFalse(q.exists())
+        self.assertEqual(os.stat(root).st_uid, os.stat(candidate).st_uid)
+        self.assertIn(f"made {root} again", out.getvalue())
+        self.assertTrue(through_link.exists())
+        self.assertFalse((self.root / "elsewhere" / "c").exists())
+        self.assertIn(f"{through_link} is staged for {self.root / 'link' / 'c'}, which is under no root", out.getvalue())
+
+    def test_leftovers_are_found_at_every_filesystem_root_but_pseudo_ones(self) -> None:
+        # Without AGENT_CLEAN_STAGING, the staging directories are those at the point of every mount of
+        # a filesystem's root but a pseudo filesystem's. CI at d592659c: /sys/fs/bpf was asked, and its
+        # lstat (EPERM) stopped every run. The reader of 684737ad: asking only the filesystems of the
+        # roots configured now missed a leftover staged under an earlier root setting.
+        point = self.root / "mnt"  # holds a root now
+        (point / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
+        earlier = self.root / "earlier"  # held a root of an earlier setting only
+        (earlier / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
+        bind = self.root / "bind"  # a bind of part of a filesystem: never a staging place
+        (bind / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
+        table = self.root / "mountinfo"
+        _ = table.write_text("2 1 0:30 / /sys/fs/bpf rw - bpf bpf rw\n7 1 0:31 / /sys rw - sysfs sysfs rw\n"
+                             f"3 1 0:1 / {point} rw - ext4 /dev/a rw\n4 1 0:2 / {earlier} rw - ext4 /dev/b rw\n"
+                             f"6 3 0:1 /sub {bind} rw - ext4 /dev/a rw\n", encoding="utf-8")
+        mounts = self.m.mountinfo(str(table))
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).startswith(("/sys/fs/bpf", "/sys/")):
+                raise PermissionError(errno.EPERM, "Operation not permitted", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_SESSION_ROOTS": str(point / "session")}), \
+                mock.patch.object(self.m, "mountinfo", return_value=mounts), mock.patch("os.lstat", side_effect=lstat):
+            self.assertEqual(self.m.stagings(), (sorted([str(point / ".agent-clean-staging"), str(earlier / ".agent-clean-staging")]), []))
+
+    def test_no_user_can_make_the_staging_search_fail(self) -> None:
+        # The reader of eaefca75 (fx5): a box user's own .agent-clean-staging on a tmpfs failed every
+        # recovery, and a FUSE mount refusing root (EACCES), or a dead one (ENOTCONN), made the search
+        # raise, stopping every prune. A staging directory not the run's user's with mode 0700, which
+        # no run staged into, is passed over, and said. A FUSE or network mount whose root cannot be
+        # read is named apart (Sol's check of 7e1df33f: what is staged there is not known, so a prune
+        # does not go on as if it were empty); recovery passes it over, and says so.
+        shm, fuse, dead = self.root / "shm", self.root / "fuse", self.root / "dead"
+        (shm / "theirs" / "1.abc.L2V0Yy9wYXNzd2Q").mkdir(parents=True)
+        (shm / ".agent-clean-staging").symlink_to(shm / "theirs")  # not a directory of the run's user (as one another made is not)
+        for d in (fuse, dead):
+            d.mkdir()
+        table = self.root / "mountinfo"
+        _ = table.write_text(f"3 1 0:40 / {shm} rw - tmpfs tmpfs rw\n4 1 0:41 / {fuse} rw - fuse.sshfs host: rw\n"
+                             f"5 1 0:42 / {dead} rw - fuse fuse rw\n", encoding="utf-8")
+        mounts = self.m.mountinfo(str(table))
+        real_stat, real_lstat = os.stat, os.lstat
+
+        def refused(real: Any, path: Any, *args: Any, **kwargs: Any) -> Any:
+            p = os.fsdecode(path)
+            if p == str(fuse) or p.startswith(str(fuse) + "/"):
+                raise PermissionError(errno.EACCES, "Permission denied", p)
+            if p == str(dead) or p.startswith(str(dead) + "/"):
+                raise OSError(errno.ENOTCONN, "Transport endpoint is not connected", p)
+            return real(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
+                mock.patch("os.stat", side_effect=lambda p, *a, **k: refused(real_stat, p, *a, **k)), \
+                mock.patch("os.lstat", side_effect=lambda p, *a, **k: refused(real_lstat, p, *a, **k)), contextlib.redirect_stdout(out):
+            entries, unreadable = self.m.staged()
+            self.assertTrue(self.m.restore_leftovers())
+        self.assertEqual(entries, [])
+        self.assertEqual(len(unreadable), 2, unreadable)
+        said = out.getvalue()
+        self.assertIn(f"not looking in {shm / '.agent-clean-staging'}", said)
+        self.assertIn(f"on {fuse} (fuse.sshfs), which cannot be read", said)
+        self.assertIn(f"on {dead} (fuse), which cannot be read", said)
+        self.assertTrue((shm / "theirs" / "1.abc.L2V0Yy9wYXNzd2Q").is_dir())
+
+    def test_an_unreadable_network_mount_stops_the_prune(self) -> None:
+        # Sol's check of 7e1df33f: an NFS mount that cannot be read now may hold a worktree staged
+        # while it could be; skipped as empty, removing sibling a pruned still-staged b. What is
+        # staged there is not known, so the repository is not pruned, and the step fails.
+        main, trees = self.worktrees("a")
+        real_stagings = self.m.stagings
+
+        def stagings() -> Any:
+            found, _ = real_stagings()
+            return found, [f"{self.root / 'nfs'} (nfs4), which cannot be read: [Errno 5] Input/output error"]
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "stagings", side_effect=stagings), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"`git worktree prune` not run: cannot tell what is staged on {self.root / 'nfs'} (nfs4)", out.getvalue())
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a"])
+
+    def test_a_stopped_walk_holds_every_alias_and_its_entry(self) -> None:
+        # Sol's check of 7e1df33f: a confirmed translation held only the first alias and recorded no
+        # entry, so a candidate under the second alias (a bind of the same directory) went. Every
+        # confirmed alias is held now, and the parent and name always.
+        first, second = self.root / "first", self.root / "second"
+        first.mkdir()
+        (second / "active").mkdir(parents=True)
+        real_stat = os.stat
+
+        def stat(path: Any, *args: Any, **kwargs: Any) -> Any:  # second: a bind of first
+            return real_stat(first if os.fsdecode(path) == str(second) else path, *args, **kwargs)
+
+        cwd = os.open(first, os.O_PATH | os.O_DIRECTORY)
+        root = os.open("/", os.O_PATH | os.O_DIRECTORY)
+        try:
+            with mock.patch("os.stat", side_effect=stat):
+                scan = self.m.Scan()
+                scan.hold_walked(cwd, root, "active", "/proc/4242", lambda thread, name: [str(first), str(second)])
+                scan.finish()
+                step = self.m.Step("session-tmp", True)
+                why = step.guarded(str(second / "active"), scan)
+        finally:
+            os.close(cwd)
+            os.close(root)
+        self.assertEqual(why[0] if why else None, "held")
+
+    def test_a_parent_that_cannot_be_read_keeps_a_named_entry(self) -> None:
+        # Sol's check of 7e1df33f: with the entry recorded, an EIO on its parent during the guard read
+        # as "not named": the candidate went with no problem. It keeps the candidate now, and fails
+        # the step.
+        parent = self.root / "parent"
+        (parent / "active").mkdir(parents=True)
+        st = os.stat(parent)
+        scan = self.m.Scan()
+        scan.entries[(st.st_dev, st.st_ino, "active")] = "a process names it"
+        scan.finish()
+        real_stat = os.stat
+
+        def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(parent):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_stat(path, *args, **kwargs)
+
+        step = self.m.Step("session-tmp", True)
+        with mock.patch("os.stat", side_effect=stat):
+            why = step.guarded(str(parent / "active"), scan)
+        self.assertEqual(why[0] if why else None, "unknown")
+        self.assertFalse(step.ok)
+
+    def test_a_root_glob_that_matches_a_dangling_symlink_never_stops_recovery(self) -> None:
+        # The reader of 684737ad: a glob of a root setting matching a dangling symlink made the search
+        # for leftovers raise, so every run failed. The search does not read the settings now.
+        (self.root / "g").mkdir()
+        (self.root / "g" / "dangling").symlink_to(self.root / "missing")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_WORKTREE_ROOTS": str(self.root / "g" / "*")}), \
+                mock.patch.object(self.m, "mountinfo", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.m.stagings(), ([], []))
+            self.assertTrue(self.m.restore_leftovers())
+
+    def test_a_root_swapped_for_a_symlink_before_the_move_leads_nowhere(self) -> None:
+        # The staging move used the candidate's path: a box user who swapped the root for a symlink
+        # between the check that the candidate is under it (outside) and the move made root stage,
+        # then remove, the same-named directory the symlink led to. Now the move is relative to the
+        # parent as opened without following a symlink, and only while it is still under the root.
+        root = self.root / "session"
+        candidate = root / "victim"
+        candidate.mkdir(parents=True)
+        precious = self.root / "precious"
+        _ = (precious / "victim").mkdir(parents=True)
+        _ = (precious / "victim" / "data").write_text("not the root's", encoding="utf-8")
+        real_outside = self.m.outside
+        swapped: list[bool] = []
+
+        def outside(path: str, under: str) -> Any:
+            why = real_outside(path, under)
+            if path == str(candidate) and not swapped:  # checked: now the root becomes a symlink
+                os.rename(root, self.root / "session-real")
+                root.symlink_to(precious)
+                swapped.append(True)
+            return why
+
+        out = io.StringIO()
+        with mock.patch.object(self.m, "outside", side_effect=outside), contextlib.redirect_stdout(out):
+            step = self.folders(candidate)
+        self.assertTrue(swapped)
+        self.assertEqual((precious / "victim" / "data").read_text(encoding="utf-8"), "not the root's")
+        self.assertTrue((self.root / "session-real" / "victim").is_dir())
+        self.assertEqual(self.staged(), [])
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), out.getvalue())
+
+    def test_a_parent_made_again_is_private(self) -> None:
+        # Sol's check of 146e2c43: a parent made again for a move back was 0755, whatever it had been,
+        # exposing what came back. It is 0700 now, and said, so a person can widen it.
+        candidate = self.root / "private" / "candidate"
+        q = self.quarantined(candidate)
+        q.mkdir()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "private")}), contextlib.redirect_stdout(out):
+            self.assertTrue(self.m.restore_leftovers())
+        self.assertTrue(candidate.is_dir())
+        self.assertEqual(os.stat(self.root / "private").st_mode & 0o777, 0o700)
+        self.assertIn(f"made {self.root / 'private'} again, with mode 0700", out.getvalue())
+
+    def test_a_move_back_never_follows_a_parent_swapped_for_a_symlink(self) -> None:
+        # Sol's check of 146e2c43: the parents were checked by lstat, then used by path, so a parent
+        # swapped for a symlink after its check led the move back into another directory. Now each
+        # part is opened without following a symlink and the move is made relative to the last.
+        candidate = self.root / "p1" / "p2" / "candidate"
+        (self.root / "p1").mkdir()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        q = self.quarantined(candidate)
+        (q / "payload").mkdir(parents=True)
+        real_mkdir = os.mkdir
+        swapped: list[bool] = []
+
+        def mkdir(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.path.basename(str(path)) == "p2" and not swapped:  # p1 checked: now swap it
+                os.rename(self.root / "p1", self.root / "p1-real")
+                (self.root / "p1").symlink_to(elsewhere)
+                swapped.append(True)
+            return real_mkdir(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "p1")}), \
+                mock.patch("os.mkdir", side_effect=mkdir), contextlib.redirect_stdout(io.StringIO()):
+            _ = self.m.restore_leftovers()
+        self.assertTrue(swapped)
+        self.assertEqual(list(elsewhere.iterdir()), [], "the move back followed the symlink")
+        self.assertTrue((self.root / "p1-real" / "p2" / "candidate" / "payload").is_dir())
+
+    def test_a_worktree_whose_rm_failed_keeps_its_repository_unpruned(self) -> None:
+        # Sol's check of 146e2c43: a worktree whose rm failed stayed staged, but only one that could
+        # not be moved back stopped the prune; removing a sibling pruned the repository, which forgot
+        # it, and the next run moved back a broken tree. Now nothing of a repository may be staged.
+        main, trees = self.worktrees("a", "b")
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(trees / "b") else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+            self.assertTrue(self.m.restore_leftovers())
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
+        r = subprocess.run(["git", "-C", str(trees / "b"), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def worktree_rm_fails(self, trees: Path, drop_git: bool, *patches: Any) -> tuple[Any, str]:
+        """Run the worktree step on a and b of TREES with b's rm failing (after removing b's .git, with
+        DROP_GIT), under PATCHES; the step and what it said."""
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("name") == str(trees / "b"):
+                if drop_git:
+                    (Path(path) / ".git").unlink()  # the rm got as far as b's .git
+                return False
+            return real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}),
+                          mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out), *patches):
+                _ = stack.enter_context(patch)
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        return step, out.getvalue()
+
+    def test_a_worktree_another_step_left_staged_blocks_the_prune(self) -> None:
+        # Sol's check of 2c11219f: a linked worktree b under session-tmp whose removal failed stayed
+        # staged as "no worktree", so the worktrees step's prune forgot it. What a staged copy is
+        # comes from the copy now, whatever step staged it.
+        main, trees = self.worktrees("a")
+        session = self.root / "session"
+        session.mkdir()
+        b = session / "b"
+        _ = self.git("worktree", "add", "-q", "--detach", str(b), cwd=main)
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(b) else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out):
+            _ = self.folders(b)
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        self.assertIn(f"not run while {b} is staged", out.getvalue())
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    # Sol's check of 4b49f624: whatever the walk of a staged copy does not examine fully counts as a
+    # worktree of any repository, never as "no worktree".
+
+    def session_worktree_left_staged(self, make: Callable[[Path, Path], Path], *patches: Any) -> tuple[Path, Path, str]:
+        """A repository with worktree a in its worktree root, and a session-tmp candidate MAKE(session,
+        main) holding another of its worktrees, whose rm fails: session-tmp, then the worktrees step,
+        under PATCHES. The repository, the candidate, and what they said."""
+        main, trees = self.worktrees("a")
+        session = self.root / "session"
+        session.mkdir()
+        candidate = make(session, main)
+        real_remove = self.m.remove
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(candidate) else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}),
+                          mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out), *patches):
+                _ = stack.enter_context(patch)
+            _ = self.folders(candidate)
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        return main, candidate, out.getvalue()
+
+    def test_a_symlinked_git_file_counts_as_any_repository(self) -> None:
+        # b's .git a symlink to its gitfile, which git follows: the walk recorded nothing.
+        def make(session: Path, main: Path) -> Path:
+            b = session / "b"
+            _ = self.git("worktree", "add", "-q", "--detach", str(b), cwd=main)
+            os.rename(b / ".git", b / "gitfile")
+            (b / ".git").symlink_to("gitfile")
+            return b
+
+        main, b, said = self.session_worktree_left_staged(make)
+        self.assertIn(f"not run while {b} is staged", said)
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    def test_a_worktree_inside_a_git_directory_is_found(self) -> None:
+        # A linked worktree inside a .git directory of the candidate: the walk skipped .git directories.
+        def make(session: Path, main: Path) -> Path:
+            x = session / "x"
+            (x / ".git").mkdir(parents=True)
+            _ = self.git("worktree", "add", "-q", "--detach", str(x / ".git" / "inner"), cwd=main)
+            return x
+
+        main, x, said = self.session_worktree_left_staged(make)
+        self.assertIn(f"not run while {x} is staged", said)
+        self.assertIn("inner", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+
+    def test_a_subtree_on_another_filesystem_counts_as_any_repository(self) -> None:
+        # A filesystem mounted in the candidate (stood in for: the staged copy's own device reads
+        # differently from its children's) is not walked: it may hold any worktree.
+        def make(session: Path, main: Path) -> Path:
+            x = session / "x"
+            x.mkdir()
+            _ = self.git("worktree", "add", "-q", "--detach", str(x / "w"), cwd=main)
+            return x
+
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            st = real_lstat(path, *args, **kwargs)
+            if Path(os.fsdecode(path)).parent == self.staging:  # the staged copy: another device than its children
+                fields = list(st)
+                fields[2] = st.st_dev + 1
+                return os.stat_result(fields)
+            return st
+
+        main, x, said = self.session_worktree_left_staged(make, mock.patch("os.lstat", side_effect=lstat))
+        self.assertIn(f"not run while {x} is staged", said)
+        self.assertIn("w", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+
+    def test_a_repository_path_that_is_not_utf8_never_strands_a_candidate(self) -> None:
+        # A repository at a path with byte 0xff, its worktree under session-tmp: reading the gitfile
+        # raised before the candidate was registered, so it stayed staged with nothing to decide it.
+        main = self.pushed_clone(self.root / os.fsdecode(b"repo\xff"))
+        session = self.root / "session"
+        session.mkdir()
+        b = session / "b"
+        _ = self.git("worktree", "add", "-q", "--detach", str(b), cwd=main)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            step = self.folders(b)
+        self.assertEqual(self.staged(), [], out.getvalue())
+        self.assertFalse(b.exists())
+        self.assertEqual(step.removed, 1)
+
+    def test_a_worktree_swapped_in_before_its_move_is_judged_by_its_staged_copy(self) -> None:
+        # Sol's check of 2c11219f: the repository was recorded from the candidate before its move.
+        # a-swap, a worktree of A, was replaced by a worktree of B before the move; its rm failed,
+        # another worktree of B went, and B's prune forgot the one staged as a-swap.
+        main_a = self.pushed_clone(self.root / "src" / "A")
+        main_b = self.pushed_clone(self.root / "src" / "B")
+        trees, aside = self.root / "trees", self.root / "aside"
+        aside.mkdir()
+        _ = self.git("worktree", "add", "-q", "--detach", str(trees / "a-swap"), cwd=main_a)
+        _ = self.git("worktree", "add", "-q", "--detach", str(trees / "b2"), cwd=main_b)
+        _ = self.git("worktree", "add", "-q", "--detach", str(aside / "b-in"), cwd=main_b)
+        real_outside, real_remove = self.m.outside, self.m.remove
+        swapped: list[bool] = []
+
+        def outside(path: str, under: str) -> Any:
+            why = real_outside(path, under)
+            if path == str(trees / "a-swap") and not swapped:  # checked: now B's worktree is in its place
+                os.rename(trees / "a-swap", aside / "a-orig")
+                os.rename(aside / "b-in", trees / "a-swap")
+                swapped.append(True)
+            return why
+
+        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
+            return False if kwargs.get("name") == str(trees / "a-swap") else real_remove(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "outside", side_effect=outside), mock.patch.object(self.m, "remove", side_effect=remove), \
+                contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertTrue(swapped)
+        self.assertFalse((trees / "b2").exists())
+        self.assertIn(f"`git worktree prune` in {main_b / '.git'} not run while {trees / 'a-swap'} is staged", out.getvalue())
+        self.assertIn("b-in", sorted(e.name for e in (main_b / ".git" / "worktrees").iterdir()))
+
+    def test_the_prune_follows_the_repository_the_staged_copy_names(self) -> None:
+        # Sol's check of 525c6431: the prune was chosen from what the worktree root held before the
+        # move; A's candidate replaced by a worktree of B, the removal pruned A only, and B kept its
+        # registration of the removed worktree. The repositories the staged copy names are pruned now.
+        main_a = self.pushed_clone(self.root / "src" / "A")
+        main_b = self.pushed_clone(self.root / "src" / "B")
+        trees, aside = self.root / "trees", self.root / "aside"
+        aside.mkdir()
+        _ = self.git("worktree", "add", "-q", "--detach", str(trees / "tree"), cwd=main_a)
+        _ = self.git("worktree", "add", "-q", "--detach", str(aside / "b-in"), cwd=main_b)
+        real_outside = self.m.outside
+        swapped: list[bool] = []
+
+        def outside(path: str, under: str) -> Any:
+            why = real_outside(path, under)
+            if path == str(trees / "tree") and not swapped:  # after the check: B's worktree in its place
+                os.rename(trees / "tree", aside / "a-orig")
+                os.rename(aside / "b-in", trees / "tree")
+                swapped.append(True)
+            return why
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "outside", side_effect=outside), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertTrue(swapped)
+        self.assertEqual(step.removed, 1)
+        self.assertFalse((main_b / ".git" / "worktrees" / "b-in").exists(), "B kept the removed worktree registered")
+
+    def test_a_staged_worktree_without_its_git_file_blocks_the_prune(self) -> None:
+        # Review of 76c5d6b5: the prune guard read the staged worktree's .git again, so once b's failed
+        # rm had removed it, b counted as of no repository and the prune forgot b. Each staged
+        # worktree's repository is now recorded, by device and inode, when it is staged.
+        main, trees = self.worktrees("a", "b")
+        step, out = self.worktree_rm_fails(trees, True)
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run while {trees / 'b'} is staged", out)
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    def test_a_staged_worktree_recorded_through_another_path_blocks_the_prune(self) -> None:
+        # Review of 76c5d6b5: a relative gitdir (git 2.48 --relative-paths) read from a staged name
+        # that records the worktree through another path to the same repository (/home bound from
+        # /mnt/nvme/home) gave another string, and the prune ran. The repositories are compared by
+        # device and inode now.
+        main, trees = self.worktrees("a", "b")
+        _ = (trees / "b" / ".git").write_text("gitdir: ../../.git/worktrees/b\n", encoding="utf-8")
+        top = main.parent  # the test's "src"
+        alias = self.root / "alias"
+        alias.symlink_to(top)
+        real_name = self.m.quarantine_name
+
+        def name(source: str, staging: str) -> Any:
+            return real_name(source.replace(str(top), str(alias), 1), staging)
+
+        step, out = self.worktree_rm_fails(trees, False, mock.patch.object(self.m, "quarantine_name", side_effect=name))
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run while {alias / 'repo' / '.worktrees' / 'b'} is staged", out)
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+
+    def test_bazel_judges_an_output_base_by_its_staged_pid_file(self) -> None:
+        # Review of 76c5d6b5: after the move, the output base's own check read the pid file at the old
+        # path, which is gone, so a server that started meanwhile never kept it. It reads the staged
+        # one now.
+        root = self.root / "bazel"
+        base = root / "out"
+        (base / "server").mkdir(parents=True)
+        real_stage = self.m.stage
+
+        def stage(source: str, under: str, staging: str, name: str) -> None:
+            real_stage(source, under, staging, name)
+            _ = (Path(name) / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")  # it started
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), mock.patch.object(self.m, "stage", side_effect=stage), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("bazel", True)
+            self.m.step_bazel(step)
+        self.assertTrue((base / "server" / "server.pid.txt").exists())
+        self.assertEqual((step.removed, step.kept["running"]), (0, 1))
+
+    def test_a_staging_directory_changed_after_its_check_is_not_used(self) -> None:
+        # Review of 76c5d6b5: the staging directory was checked by path (staging_for), then used. Its
+        # handle, as opened for the move, must still be the run's user's, mode 0700, on the
+        # candidate's filesystem; else the candidate is kept and the step fails.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        opened = self.root / "opened"
+        opened.mkdir()
+        os.chmod(opened, 0o755)  # what the staging directory became after its check
+        with mock.patch.object(self.m, "staging_for", return_value=(str(opened), str(candidate), None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(candidate)
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual(list(opened.iterdir()), [])
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False))
+
+    def test_a_leftover_recorded_through_its_filesystems_root_goes_back(self) -> None:
+        # Review of 6c57232c: a staged name records the path through its filesystem's root mount
+        # (/mnt/nvme/home/u/... where /home is a bind of /mnt/nvme/home), which never matched a ~
+        # setting as text, and the inode check needed the parent, gone with .worktrees: the leftover
+        # stayed staged and every run failed. Now a directory the roots' expansion reaches is placed
+        # on the leftover's way by its device and inode, as /home is at /mnt/nvme/home on the box.
+        nvme, home = self.root / "nvme", self.root / "home"
+        (nvme / "home" / "u" / "src" / "repo").mkdir(parents=True)
+        home.symlink_to(nvme / "home")  # the same directory, as the bind is on the box
+        bind_case = nvme / "home" / "u" / "src" / "repo" / ".worktrees" / "a"
+        q_bind = self.quarantined(bind_case)
+        q_bind.mkdir()
+        roots = {"AGENT_CLEAN_BUCK_ROOTS": str(home / "u" / "src"),
+                 "AGENT_CLEAN_WORKTREE_ROOTS": f"{home / 'u' / 'src' / '*' / '.worktrees'} {home / 'u' / '.worktrees'}"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, roots), contextlib.redirect_stdout(out):
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue(bind_case.is_dir())
+        self.assertFalse(q_bind.exists())
+        # The same through an existing root's directory on the way: a setting that names the root
+        # through a symlink, so not as text, and the leftover's parent gone.
+        real = self.root / "real"
+        (real / "src" / "repo").mkdir(parents=True)
+        (self.root / "link").symlink_to(real)
+        inode_case = real / "src" / "repo" / ".worktrees" / "b"
+        q_inode = self.quarantined(inode_case, "def")
+        q_inode.mkdir()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BUCK_ROOTS": str(self.root / "link" / "src")}), \
+                contextlib.redirect_stdout(out):
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue(inode_case.is_dir())
+
+    def recover(self, roots: dict[str, str], *patches: Any) -> str:
+        """restore_leftovers() under the root settings ROOTS and PATCHES; what it said."""
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, roots), contextlib.redirect_stdout(out), *patches):
+                _ = stack.enter_context(patch)
+            _ = self.m.restore_leftovers()
+        return out.getvalue()
+
+    # Sol's check of 2c11219f: recovery's text matching of the roots went wrong three ways. One rule
+    # replaces it: a directory the roots' expansion reaches now must be on the leftover's way by device
+    # and inode, and the rest must match the rest of the root as glob matches it.
+
+    def test_recovery_takes_no_path_a_mount_hides(self) -> None:
+        # A bind of disk/outside at allowed, then another filesystem stacked over allowed: the hidden
+        # bind's alias does not count (allowed, here a plain directory, is the stacked one's root).
+        T = self.root
+        (T / "disk" / "outside").mkdir(parents=True)
+        (T / "allowed").mkdir()
+        hidden = T / "disk" / "outside" / "candidate"
+        q = self.quarantined(hidden)
+        q.mkdir()
+        mounts = [self.m.Mount("1", "0", "/", "0:1", "/", None), self.m.Mount("10", "1", str(T / "disk"), "9:9", "/", None),
+                  self.m.Mount("11", "1", str(T / "allowed"), "9:9", "/outside", None),
+                  self.m.Mount("12", "11", str(T / "allowed"), "8:8", "/", None)]
+        said = self.recover({"AGENT_CLEAN_SESSION_ROOTS": str(T / "allowed")}, mock.patch.object(self.m, "mountinfo", return_value=mounts))
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(hidden.exists())
+        self.assertIn(f"{q} is staged for {hidden}, which is under no root", said)
+
+    def test_recovery_checks_every_part_the_expansion_has_by_identity(self) -> None:
+        # Sol's check of 4b49f624: allowed is a bind of disk/outside, another mount covers
+        # allowed/branch, and the setting is allowed/*/.worktrees: allowed's identity placed
+        # disk/outside/branch/.worktrees/victim, though the expansion's allowed/branch is another
+        # directory. Stood in for: allowed a symlink to disk/outside, and allowed/branch's stat that
+        # of the covering mount's root.
+        T = self.root
+        (T / "disk" / "outside" / "branch").mkdir(parents=True)
+        (T / "cover").mkdir()
+        (T / "allowed").symlink_to(T / "disk" / "outside")
+        victim = T / "disk" / "outside" / "branch" / ".worktrees" / "victim"
+        q = self.quarantined(victim)
+        q.mkdir()
+        real_stat = os.stat
+
+        def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(T / "allowed" / "branch"):
+                return real_stat(T / "cover", *args, **kwargs)
+            return real_stat(path, *args, **kwargs)
+
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(T / "allowed" / "*" / ".worktrees")},
+                            mock.patch("os.stat", side_effect=stat))
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(victim.exists())
+        self.assertIn(f"{q} is staged for {victim}, which is under no root", said)
+
+    def test_recovery_takes_no_unreadable_part_for_a_missing_one(self) -> None:
+        # Sol's check of b0fd90ba: in the covered-descendant case, an EIO on lstat(allowed/branch) made
+        # os.path.lexists say it was missing, so the rest was matched as text and the hidden
+        # directory moved. Only absence allows that now; any other error keeps the leftover, said.
+        T = self.root
+        (T / "disk" / "outside" / "branch").mkdir(parents=True)
+        (T / "allowed").symlink_to(T / "disk" / "outside")
+        victim = T / "disk" / "outside" / "branch" / ".worktrees" / "victim"
+        q = self.quarantined(victim)
+        q.mkdir()
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path) == str(T / "allowed" / "branch"):
+                raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)
+
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(T / "allowed" / "*" / ".worktrees")},
+                            mock.patch("os.lstat", side_effect=lstat))
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(victim.exists())
+        self.assertIn(f"{q} is staged for {victim}, whose way cannot be read", said)
+
+    def test_an_unreadable_path_is_never_taken_for_missing(self) -> None:
+        # Sol's check of b0fd90ba: every other test of a path that decides a move or a delete gets
+        # the same rule. An EIO on lstat or stat of the path:
+        base = self.root / "bazel" / "out"
+        (base / "server").mkdir(parents=True)
+        pid_file = base / "server" / "server.pid.txt"
+        gone = self.root / "gone"
+        gone.mkdir()
+        named = self.root / "named"
+        named.mkdir()
+        cases: dict[str, tuple[Path, Callable[[], Any], Callable[[Any], None]]] = {
+            "an rm counts it removed": (gone, lambda: self.m.remove(str(gone), True),
+                                        lambda r: self.assertFalse(r)),
+            "Bazel takes no pid file for none": (pid_file, lambda: self.m.bazel_running(str(base)),
+                                                 lambda r: self.assertEqual(r[0] if r else None, "unknown")),
+            "outside takes it for no symlink": (self.root, lambda: self.m.outside(str(self.root / "x"), str(self.root)),
+                                                lambda r: self.assertIsNotNone(r)),
+            "the scan holds no named directory": (named, lambda: self.scan_named(str(named)),
+                                                  lambda r: self.assertIsNotNone(r.tree_over(str(named / "f"), str(self.root)))),
+        }
+        for case, (path, call, check) in cases.items():
+            with self.subTest(case=case):
+                real_lstat, real_stat = os.lstat, os.stat
+
+                def fail(real: Any, p: Any, *args: Any, path: Path = path, **kwargs: Any) -> Any:
+                    if os.fsdecode(p) == str(path):
+                        raise OSError(errno.EIO, "Input/output error", os.fsdecode(p))
+                    return real(p, *args, **kwargs)
+
+                with mock.patch("os.lstat", side_effect=lambda p, *a, **k: fail(real_lstat, p, *a, **k)), \
+                        mock.patch("os.stat", side_effect=lambda p, *a, **k: fail(real_stat, p, *a, **k)), \
+                        mock.patch.object(self.m, "run"), contextlib.redirect_stdout(io.StringIO()):
+                    check(call())
+
+    def scan_named(self, path: str) -> Any:
+        """A scan holding PATH as a name in a process's arguments."""
+        scan = self.m.Scan()
+        scan.add(path, "named")
+        scan.finish()
+        return scan
+
+    def test_recovery_wildcards_take_no_leading_dot(self) -> None:
+        # Only projects/*/.worktrees: glob's * takes no leading dot, so projects/.private is no root.
+        (self.root / "projects" / ".private").mkdir(parents=True)
+        dotted = self.root / "projects" / ".private" / ".worktrees" / "victim"
+        q = self.quarantined(dotted)
+        q.mkdir()
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(self.root / "projects" / "*" / ".worktrees")})
+        self.assertTrue(q.exists(), said)
+        self.assertFalse(dotted.exists())
+        self.assertIn(f"{q} is staged for {dotted}, which is under no root", said)
+
+    def test_recovery_places_a_leftover_under_a_root_reached_through_a_symlink(self) -> None:
+        # link/src/*/.worktrees with link -> real: the leftover is named canonically, under real, and
+        # its repo and .worktrees are gone; real/src, reached through link, places it.
+        (self.root / "real" / "src").mkdir(parents=True)
+        (self.root / "link").symlink_to(self.root / "real")
+        canonical = self.root / "real" / "src" / "repo" / ".worktrees" / "a"
+        q = self.quarantined(canonical)
+        q.mkdir()
+        said = self.recover({"AGENT_CLEAN_WORKTREE_ROOTS": str(self.root / "link" / "src" / "*" / ".worktrees")})
+        self.assertTrue(canonical.is_dir(), said)
+        self.assertFalse(q.exists())
+
+    def test_a_leftover_for_a_path_under_no_root_is_left(self) -> None:
+        # Review of 76c5d6b5: recovery moved back whatever path a staged name decoded to. Only a path
+        # under a root of a step that stages directories goes back; any other is left, and said.
+        inside = self.root / "session" / "ok"
+        q_in = self.quarantined(inside)
+        q_in.mkdir()
+        (self.root / "session").mkdir()
+        elsewhere = self.root / "etc" / "cron.d"
+        q_out = self.quarantined(elsewhere, "def")
+        q_out.mkdir()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(self.root / "session")}), contextlib.redirect_stdout(out):
+            self.assertFalse(self.m.restore_leftovers())
+        self.assertTrue(inside.is_dir())
+        self.assertFalse(elsewhere.exists())
+        self.assertTrue(q_out.exists())
+        self.assertIn(f"{q_out} is staged for {elsewhere}, which is under no root", out.getvalue())
+
+    def test_a_directory_on_a_bind_is_staged_at_its_filesystems_root(self) -> None:
+        # Sol's check of 146e2c43: staged under a bind of part of a filesystem, a directory was left
+        # where nothing finds it once that bind goes. It is staged at the filesystem's root mount,
+        # through it, and kept when that is not mounted.
+        disk = self.root / "disk"
+        candidate = disk / "sub" / "candidate"
+        top = self.m.Mount("1", "0", "/", "0:1", "/", None)
+        whole = self.m.Mount("10", "1", str(disk), "9:9", "/", None)
+        part = self.m.Mount("11", "10", str(disk / "sub"), "9:9", "/sub", None)
+        for case, mounts in (("the root mounted", [top, whole, part]), ("the root not mounted", [top, part._replace(parent="1")])):
+            with self.subTest(case=case):
+                (candidate / "x").mkdir(parents=True)
+                seen: list[list[str]] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    if quiet:
+                        at_root = disk / ".agent-clean-staging"
+                        seen.append(sorted(os.listdir(at_root)) if at_root.exists() else [])
+                    return self.guard
+
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), \
+                        mock.patch.object(self.m, "mountinfo", return_value=mounts), \
+                        mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(out):
+                    step = self.folders(candidate)
+                self.assertFalse((disk / "sub" / ".agent-clean-staging").exists())
+                if case == "the root mounted":
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual(len(seen[0]), 1)
+                    self.assertFalse(candidate.exists())
+                    self.assertEqual(step.removed, 1)
+                else:
+                    self.assertTrue((candidate / "x").exists())
+                    self.assertEqual((step.removed, step.ok), (0, False))
+                    self.assertIn("whose root is not mounted", out.getvalue())
+
+    def test_a_path_too_long_to_stage_is_kept_and_fails_the_step(self) -> None:
+        # Sol's check of 18f2df39: a candidate whose path is too long to carry in a staged name was
+        # kept, rightly, but the step reported success.
+        candidate = self.root / ("p" * 120) / ("c" * 120)
+        (candidate / "sub").mkdir(parents=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            step = self.folders(candidate)
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False))
+        self.assertIn("too long to carry in a staged name", out.getvalue())
+
+    def test_a_quarantine_never_renames_over_what_is_there(self) -> None:
+        # Sol's check of 8de8a5f4: the quarantine name was fixed and os.rename replaced an empty
+        # directory there, which a process had as its working directory. Now the name has a random
+        # part, and the rename never replaces anything (renameat2 RENAME_NOREPLACE): a name taken is
+        # passed over for another.
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        q = self.quarantined(candidate, "fixed")
+        q.mkdir()
+        p = subprocess.Popen(["sleep", "60"], cwd=q)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(100):
+            if os.readlink(f"/proc/{p.pid}/cwd") == str(q):
+                break
+            time.sleep(0.05)
+        suffixes = iter(["fixed", "other", "third"])
+        with mock.patch.object(self.m.secrets, "token_hex", side_effect=lambda n=None: next(suffixes)):
+            step = self.folders(candidate)
+        self.assertEqual(os.readlink(f"/proc/{p.pid}/cwd"), str(q), "the live process's directory was replaced")
+        self.assertFalse(candidate.exists())
+        self.assertEqual(step.removed, 1)
 
     def test_stale_tmp_never_follows_a_directory_swapped_for_a_symlink(self) -> None:
         # Sol's review of 2b28d28f: a queued directory replaced by a symlink led outside the root.
@@ -2459,7 +4735,11 @@ class InProcess(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(self.m, "run", side_effect=recording_run), contextlib.redirect_stdout(out):
             step = self.folders(dead)
-        self.assertEqual(ran, [["rm", "-rf", "--one-file-system", "--", str(dead)]])
+        # The rm runs on its staged name, in the staging directory (Step.take).
+        self.assertEqual(len(ran), 1, ran)
+        self.assertEqual(ran[0][:4], ["rm", "-rf", "--one-file-system", "--"])
+        self.assertEqual(Path(ran[0][4]).parent, self.staging)
+        self.assertEqual(self.m.quarantined_from(ran[0][4]), str(dead))
         self.assertFalse(dead.exists())
         self.assertEqual(step.removed, 1)
         self.assertIn(f"removed {dead}\n", out.getvalue())
@@ -2573,17 +4853,19 @@ class InProcess(unittest.TestCase):
 
         def remove_and_start(path: str, *args: Any, **kwargs: Any) -> Any:
             done = real_remove(path, *args, **kwargs)
-            if not started:  # while a was being removed, someone started work in b
-                started.append(subprocess.Popen(["sleep", "60"], cwd=trees / "b"))
+            if not started:  # while a was being removed, work started in b, quarantined with it
+                b = next(e for e in self.staged() if self.m.quarantined_from(str(e)) == str(trees / "b"))
+                started.append(subprocess.Popen(["sleep", "60"], cwd=b))
                 for _ in range(100):
-                    if os.readlink(f"/proc/{started[0].pid}/cwd") == str(trees / "b"):
+                    if os.readlink(f"/proc/{started[0].pid}/cwd") == str(b):
                         break
                     time.sleep(0.05)
+                time.sleep(2.1)  # a slow rm: the batch's read is older than the guard age by b's turn
             return done
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
                 mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scans.pop() if scans else self.host_scan()), \
-                mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 0), \
+                mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 2), \
                 mock.patch.object(self.m, "RECHECK_SET", True):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
@@ -2593,6 +4875,70 @@ class InProcess(unittest.TestCase):
         self.assertFalse((trees / "a").exists())
         self.assertTrue((trees / "b").exists())
         self.assertEqual((step.removed, step.kept["held"]), (1, 1))
+        _ = self.git("-C", str(trees / "b"), "rev-parse", "--git-dir", cwd=self.root)  # still a worktree
+
+    def test_a_repository_is_pruned_only_once_none_of_its_worktrees_is_staged(self) -> None:
+        # Sol's fixture at 18f2df39: worktrees a and b of one repository; a process starts in b just
+        # before its move, and the read after it holds b. But removing a ran `git worktree prune`
+        # while b was still staged, so absent: the repository forgot b, which came back broken
+        # (`git -C b rev-parse` exited 128). The prune now runs once the batch is decided.
+        main, trees = self.worktrees("a", "b")
+        started: list[subprocess.Popen[bytes]] = []
+        real_stage = self.m.stage
+
+        def stage(source: str, *args: Any) -> None:
+            if source == str(trees / "b") and not started:  # just before b's move, a process starts in it
+                p = subprocess.Popen(["sleep", "60"], cwd=trees / "b")
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                started.append(p)
+                for _ in range(100):
+                    if os.readlink(f"/proc/{p.pid}/cwd") == str(trees / "b"):
+                        break
+                    time.sleep(0.05)
+            real_stage(source, *args)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+                mock.patch.object(self.m, "stage", side_effect=stage), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertTrue(started)
+        self.assertFalse((trees / "a").exists())
+        self.assertEqual((step.removed, step.kept["held"], step.ok), (1, 1, True))
+        r = subprocess.run(["git", "-C", str(trees / "b"), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        admin = main / ".git" / "worktrees"
+        self.assertEqual(sorted(e.name for e in admin.iterdir()), ["b"], "a was not forgotten, or b was")
+
+    def test_a_repository_with_a_worktree_left_staged_is_not_pruned(self) -> None:
+        # A worktree that could not be moved back stays staged for the next run: its repository is
+        # not pruned meanwhile, which would forget it, and the step fails.
+        main, trees = self.worktrees("a", "b")
+        real_restore = self.m.restore
+
+        def restore(q: str, name: str) -> bool:
+            return False if name == str(trees / "b") else real_restore(q, name)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:  # the read after the move holds b
+                b = next(e for e in self.staged() if self.m.quarantined_from(str(e)) == str(trees / "b"))
+                scan = self.m.Scan()
+                scan.add(str(b), "tree")
+                scan.finish()
+                return scan
+            return self.guard
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "restore", side_effect=restore), \
+                contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists())
+        self.assertFalse(step.ok)
+        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
+        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
 
     def test_every_step_that_removes_reads_with_live_read(self) -> None:
         # Review of 0adabee5: go-caches, bazel, buck2 and worktrees read /proc with neither the root
