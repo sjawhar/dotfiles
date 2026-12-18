@@ -104,6 +104,7 @@ async function start(
 		"GOOGLE_APPLICATION_CREDENTIALS",
 		"AGENT_SECRETS_HELPER_SOCK",
 		"AGENTBOX_BOX",
+		"DOTFILES_AGENT_SECRETS_POD_DIR",
 	]) {
 		delete env[key];
 	}
@@ -137,6 +138,19 @@ describe("a host omp session names itself to the secrets helper", () => {
 		await listen(path.join(home, "run", "agent-secrets", "helper.sock"));
 		await start({ kind: "main", file: transcript }, {});
 		expect(logged()).toEqual([`register --session-id ${ROOT}`]);
+	});
+
+	test("takesANameOfItsOwnInAPod", async () => {
+		// In a pod of Sami's image the pod's own enrollment holds the omp id as its session name,
+		// and the broker refuses a second identity under it (403 SESSION_HELD), so the helper's
+		// session takes the id with `.helper` after it.
+		const sock = await listen(path.join(home, "h.sock"));
+		const started = await start(
+			{ kind: "main", file: transcript, starts: 2 },
+			{ AGENT_SECRETS_HELPER_SOCK: sock, DOTFILES_AGENT_SECRETS_POD_DIR: path.join(home, "work", ".agent-secrets") },
+		);
+		expect(logged()).toEqual([`register --session-id ${ROOT}.helper`]);
+		expect(started.id).toBe(ROOT);
 	});
 
 	test("namesASessionTheLauncherDidNotRegister", async () => {
