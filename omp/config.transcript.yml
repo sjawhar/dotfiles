@@ -1,9 +1,0 @@
-# No longer added to any launch: since 2026-12-18 every omp session on the box runs
-# 18.18.6-sami.20261215-204018 or newer, so display.collapseCompacted: false is in omp/config.yml and
-# shims/omp no longer names this file (dispatch://INFRA-3530).
-#
-# The file stays only because sessions started before that change list it in their PI_CONFIG_FILES,
-# and omp refuses to load a missing overlay ("Config overlay not found"). Delete it once no live
-# process lists it: `grep -l config.transcript.yml /proc/[0-9]*/environ` finds none.
-display:
-  collapseCompacted: false
