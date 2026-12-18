@@ -3723,7 +3723,16 @@ def main(argv: list[str]) -> int:
     before = free_space()
     disks("before")
     steps: list[Step] = []
-    take_sigterm()
+    put_back = take_sigterm()
+    try:
+        return run_steps(names, apply, steps, leftovers_ok, started, before)
+    finally:
+        put_back()
+
+
+def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bool, started: float,
+              before: dict[str, tuple[int, int]]) -> int:
+    """main's steps, one at a time, into STEPS; then the run's record. The exit code."""
     for name in names:  # one step at a time
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
@@ -3778,22 +3787,37 @@ def sender(pid: int, uid: int) -> str:
     return f"pid {pid} ({comm}: {cmd[:200]}), uid {uid}"
 
 
-def take_sigterm() -> None:
-    """Take SIGTERM in a thread of its own, which learns who sent it (sigwaitinfo gives the sender's
+def take_sigterm() -> Callable[[], None]:
+    """Take SIGTERM in a thread of its own, which learns who sent it (sigtimedwait gives the sender's
     pid and uid) and then stops the main thread (SIGUSR1, raising Terminated there), so the stopped
     step's line names the sender: systemd for the unit's time limit, or whatever else sent it. The
-    signal is blocked for every thread for that; the commands the run starts get it unblocked (run)."""
+    signal is blocked in the main thread for that, and the commands the run starts get it unblocked
+    (run). What it returns puts all of it back as it was, at the run's end (main): a mask left blocked
+    would pass to every process the caller starts after (a test calling main, say)."""
     main_thread = threading.main_thread().ident
     assert main_thread is not None
-    signal.signal(signal.SIGUSR1, terminated)
-    _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    previous = signal.signal(signal.SIGUSR1, terminated)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    done = threading.Event()
 
     def wait() -> None:
-        info = signal.sigwaitinfo({signal.SIGTERM})
-        TERM_SENDER.append(sender(info.si_pid, info.si_uid))
-        signal.pthread_kill(main_thread, signal.SIGUSR1)
+        while not done.is_set():
+            info = signal.sigtimedwait({signal.SIGTERM}, 1)
+            if info is not None:
+                TERM_SENDER.append(sender(info.si_pid, info.si_uid))
+                signal.pthread_kill(main_thread, signal.SIGUSR1)
+                return
 
-    threading.Thread(target=wait, name="sigterm", daemon=True).start()
+    thread = threading.Thread(target=wait, name="sigterm", daemon=True)
+    thread.start()
+
+    def put_back() -> None:
+        done.set()
+        thread.join()
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        signal.signal(signal.SIGUSR1, previous if previous is not None else signal.SIG_DFL)
+
+    return put_back
 
 
 def terminated(signum: int, _frame: object) -> None:

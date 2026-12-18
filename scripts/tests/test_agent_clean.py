@@ -5391,6 +5391,9 @@ class InProcess(unittest.TestCase):
                 mock.patch.object(self.m, "ROOT", True):
             code = self.m.main(["session-tmp", "--apply"])
         self.assertEqual(code, 1)
+        # main takes SIGTERM while it runs (take_sigterm) and puts it back: the mask 43693be7 left
+        # blocked passed to every process this test process started after, and slowed CI's later tests.
+        self.assertNotIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))
         line = json.loads(log.read_text(encoding="utf-8"))
         self.assertFalse(line["ok"])
         self.assertEqual(line["steps"][0]["error"], "OSError: a live process's stat failed")
