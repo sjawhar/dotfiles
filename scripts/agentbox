@@ -1154,14 +1154,14 @@ enroll_open_settle() {
 # enroll_attempts BOX ATTEMPTS [fallback]: the broker call of an enrollment, for the key the box
 # holds, as ENROLLED_RUNTIME, ENROLLED_TP and ENROLLED_SID name it. The enrollment is made from the
 # host with the launcher credential, which no box can read, and the client writes the enrollment
-# id beside the key. Up to ATTEMPTS attempts 3 s apart, each one call (two with the 409 fallback
-# below), with the enrollment.pending marker renewed before each call: from the legion #1589
-# release a client in the box waits on a marker younger than 160 s, so it stays fresh for exactly
-# as long as the launcher is still working, however slow the broker. No retry starts once
-# cmd_new's HUP, TERM or INT trap has set `interrupted`. The 409 fallback call is not a retry: it
-# is part of its attempt. Success records the enrollment on the host, sets ENROLLED_BOX and
+# id beside the key. Up to ATTEMPTS attempts 3 s apart, each one call (up to three with the
+# fallbacks below), with the enrollment.pending marker renewed before each call: from the legion
+# #1589 release a client in the box waits on a marker younger than 160 s, so it stays fresh for
+# exactly as long as the launcher is still working, however slow the broker. No retry starts once
+# cmd_new's HUP, TERM or INT trap has set `interrupted`. A fallback call is not a retry: it is
+# part of its attempt. Success records the enrollment on the host, sets ENROLLED_BOX and
 # ENROLLED_ID, and removes the marker and every error file. A failure leaves the marker for its
-# caller to end, with the reason in ENROLL_ERROR. `fallback` allows the 409 fallback below.
+# caller to end, with the reason in ENROLL_ERROR. `fallback` allows the fallbacks below.
 # Each call also keeps ENROLL_OPEN up to date. A call that records an enrollment id removes the
 # entries of its runtime id and thumbprint: under one launcher credential and one runtime id the
 # broker gives a key the id of its live enrollment, so the id that the host recorded is that of
@@ -1239,6 +1239,20 @@ enroll_attempts() {
         if [[ -n "$fallback" && -n "$ENROLLED_SKD" && "$err" == *ALREADY_ENROLLED* ]]; then
             echo "agentbox: the broker still holds a live enrollment for session $ENROLLED_SID under a key this host does not have; $box enrolls under its own name and its pending broker cards will not follow the session" >&2
             ENROLLED_SKD="" ENROLLED_RUNTIME="$box"
+            continue
+        fi
+        # The broker holds the session's name for another identity, and refuses every enrollment
+        # under it 403 SESSION_HELD for as long as that identity keeps writing under it, so no
+        # retry can succeed. A session that first ran in a box enrolled under the box's own name
+        # has traded the machine's own identity under its session name since, which holds the name
+        # for the machine; the person whose machine login enrolls this box is another identity.
+        # Enroll under the box's own runtime id and no session name, as that first box did: its
+        # session keeps its Envoy trade under the machine's identity (scripts/agent-session finds
+        # no enrollment-session marker), and the box gets its secrets.
+        if [[ -n "$fallback" && -n "$ENROLLED_SID" \
+            && $'\n'"$err" == *$'\n''agent-secrets enroll: ENROLL_FAILED: broker 403 SESSION_HELD: '* ]]; then
+            echo "agentbox: the broker holds the name of session $ENROLLED_SID for another identity; $box enrolls under its own name, with no session name, and its pending broker cards will not follow the session" >&2
+            ENROLLED_SKD="" ENROLLED_RUNTIME="$box" ENROLLED_SID=""
             continue
         fi
         # No retry once cmd_new's HUP, TERM or INT trap has set `interrupted` (unset for any other
