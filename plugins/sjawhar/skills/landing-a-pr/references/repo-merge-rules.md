@@ -10,7 +10,7 @@ To change the sha or message auto-merge uses, disable it (`gh pr merge <N> --dis
 
 A jump to the front of a merge queue, or the removal of a queued PR, makes GitHub rebuild every merge group behind it. A rebuilt PR waited a median 104 minutes against 34 for one that was not, and jumps and removals caused about 40% of one repository's rebuild wait.
 
-- **Jump only a fix that makes everything behind it faster:** a fix for a production outage, or a CI fix for a large bottleneck you measured. Other urgent work waits its turn, about one merge group.
+- **Jump only a P0 fix:** a fix for something broken for everyone now, such as production down or the default branch unable to deploy. Everything else waits its turn, about one merge group, CI fixes included. Do not revert to unblock: fix forward, and jump the fix (dispatch://INFRA-5373/ask/734982aa-a0ce-47fd-840b-e68d01cdf9d9).
 - **Remove a queued PR only when it must not merge at all.** Disabling its auto-merge or a push to its branch removes it too. Leave a PR whose group is going to fail in the queue: the queue removes it when the group fails, and you push the fix after that.
 
 ## Whether your token can merge here
