@@ -33,11 +33,13 @@ ROUTE = (
     "export AGENT_SECRETS_MACHINE_IDENTITY=metadata\n"
     "export AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm\n"
     "export AGENT_SECRETS_SIGNIN_CLIENT_ID=signin-client\n"
+    "export AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE=/signin/client-secret\n"
 )
 NAMES = (
     "AGENT_SECRETS_MACHINE_IDENTITY",
     "AGENT_SECRETS_MACHINE_AUDIENCE",
     "AGENT_SECRETS_SIGNIN_CLIENT_ID",
+    "AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
     "AGENT_SECRETS_URL",
 )
 
@@ -115,13 +117,94 @@ class AgentSessionBrokerRoute(unittest.TestCase):
         )
         self.assertEqual(self.launch()["AGENT_SECRETS_MACHINE_AUDIENCE"], "from-env-local")
 
-    def test_a_route_the_caller_already_has_is_kept_whole(self) -> None:
-        """A box, a test or a caller trading as another machine keeps the identity it was given,
-        and no part of the file's route is mixed into it."""
+    def test_a_route_reader_that_cannot_be_read_still_lets_the_session_start(self) -> None:
+        """A broken install starts the session with the route it was handed, as one without the
+        reader does: sourcing an unreadable file under `set -e` would stop the launch."""
+        if os.geteuid() == 0:
+            self.skipTest("root reads a file of mode 0")
+        dotfiles = Path(self.base["DOTFILES_DIR"])
+        (dotfiles / "agent-secrets").unlink()
+        (dotfiles / "agent-secrets").mkdir()
+        reader = dotfiles / "agent-secrets" / "machine-route.sh"
+        shutil.copy(DOTFILES / "agent-secrets" / "machine-route.sh", reader)
+        reader.chmod(0)
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        given = self.launch(AGENT_SECRETS_MACHINE_IDENTITY="metadata")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "<unset>")
+
+    def test_a_route_the_caller_already_has_keeps_its_identity_whole(self) -> None:
+        """A test or a caller trading as another machine keeps the identity it was given, and no
+        part of the file's route, the sign-in client included, is mixed into it."""
         _ = self.profile.write_text(ROUTE, encoding="utf-8")
         given = self.launch(AGENT_SECRETS_MACHINE_IDENTITY="kubernetes")
         self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "kubernetes")
         self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "<unset>")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "<unset>")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE"], "<unset>")
+
+    def test_a_box_or_pod_takes_nothing_from_the_route_file(self) -> None:
+        """A box or a pod names its own key directory, which is its identity, and the host's
+        sign-in client never goes into one, though its identity kind is the file's."""
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        given = self.launch(
+            AGENT_SECRETS_KEY_DIR=str(self.root / "key-dir"),
+            AGENT_SECRETS_MACHINE_IDENTITY="metadata",
+        )
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "<unset>")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "<unset>")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE"], "<unset>")
+
+    def test_an_identity_set_by_the_session_env_file_still_gets_the_sign_in_client(self) -> None:
+        """The machine's agent-session env file sets the identity and its audience, and the
+        profile file holds the rest of the route. A session launched from a shell that never
+        read the profile file got no sign-in client, and a machine holding a person's sign-in
+        then traded no token for its Envoy connection: the client takes the person's sign-in
+        and refuses it without the client that renews it."""
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        session_env = self.root / "config" / "agent-session" / "env"
+        session_env.parent.mkdir(parents=True)
+        _ = session_env.write_text(
+            "export AGENT_SECRETS_MACHINE_IDENTITY=metadata\n"
+            "export AGENT_SECRETS_MACHINE_AUDIENCE=from-session-env\n",
+            encoding="utf-8",
+        )
+        session_env.chmod(0o600)
+        given = self.launch()
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "from-session-env")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "signin-client")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE"], "/signin/client-secret")
+
+    def test_a_caller_with_the_files_identity_kind_gets_each_setting_it_lacks(self) -> None:
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        given = self.launch(AGENT_SECRETS_MACHINE_IDENTITY="metadata")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "signin-client")
+
+    def test_a_value_the_caller_set_is_kept(self) -> None:
+        """The control: the file fills only what is missing, and never replaces a value the
+        caller or the session env file set, though the file holds one for each name here."""
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        given = self.launch(
+            AGENT_SECRETS_MACHINE_IDENTITY="metadata",
+            AGENT_SECRETS_MACHINE_AUDIENCE="callers-audience",
+            AGENT_SECRETS_SIGNIN_CLIENT_ID="callers-client",
+            AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE="/callers/secret",
+        )
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "callers-audience")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "callers-client")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE"], "/callers/secret")
+
+    def test_half_a_sign_in_client_the_caller_set_is_not_completed_from_the_file(self) -> None:
+        """The two sign-in client settings are filled together or not at all: the file's secret
+        file beside the caller's own client id would be another client's secret."""
+        _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        given = self.launch(AGENT_SECRETS_SIGNIN_CLIENT_ID="callers-client")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "callers-client")
+        self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE"], "<unset>")
 
     def test_a_machine_with_no_route_file_gives_the_session_no_route(self) -> None:
         """The control: without a route file the same launch sets nothing, so the identity above
