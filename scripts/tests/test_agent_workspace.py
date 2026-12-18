@@ -668,6 +668,39 @@ class BranchAndBaseTest(WorkspaceCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.head(dest), ("old", self.first), out)
 
+    def test_worktree_checks_out_a_branch_only_origin_has_tracking_it(self) -> None:
+        # A worktree made `-b <branch>` from origin's default branch whatever origin held, and two
+        # landers who asked for a pull request's branch got a tree on main (reported 2026-12-18).
+        # The source's tracking ref goes too, so only origin itself can say the branch exists.
+        git("update-ref", "-d", "refs/remotes/origin/feat/x", cwd=self.source)
+        code, out = self.aw("new", "proj", "wt", "--branch", "feat/x")
+        self.assertEqual(code, 0, out)
+        tree = self.wt / "proj" / "wt"
+        self.assertEqual(self.head(tree), ("feat/x", self.feature), out)
+        upstream = git("rev-parse", "--abbrev-ref", "feat/x@{upstream}", cwd=tree).stdout.strip()
+        self.assertEqual(upstream, "origin/feat/x")
+        self.assertIn(f"tracking origin/feat/x at {self.feature[:12]}", out)
+
+    def test_worktree_branch_origin_lacks_starts_at_the_default_base(self) -> None:
+        # A tracking ref of a branch origin no longer has is no evidence that origin has it.
+        git("update-ref", "refs/remotes/origin/gone", self.first, cwd=self.source)
+        code, out = self.aw("new", "proj", "wt", "--branch", "gone")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(self.wt / "proj" / "wt"), ("gone", self.main), out)
+
+    def test_worktree_refuses_to_guess_when_origin_cannot_be_read(self) -> None:
+        # Unknown is not "origin lacks it": a tree on the default branch is the defect itself.
+        git("remote", "set-url", "origin", str(self.base / "no-such-remote.git"), cwd=self.source)
+        dest = self.wt / "proj" / "wt"
+        code, out = self.aw("new", "proj", "wt", "--branch", "feat/x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("--base", out)
+        self.assert_nothing_left(dest, out)
+        # With --base the start is named, so origin is not asked.
+        code, out = self.aw("new", "proj", "wt", "--branch", "feat/x", "--base", "main")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(dest), ("feat/x", self.main), out)
+
     # ------------------------------------------------------------------ jj
 
     def jj_source(self) -> None:

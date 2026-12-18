@@ -38,9 +38,14 @@ Other processes can change the source while `new` runs, so the growth is not att
 
 BRANCH AND BASE. Every shape honors --branch and --base or refuses them; none drops one. A
 worktree and --separate-repo resolve --base in the source, --independent in the new clone (a full
-sha origin did not send is fetched). A jj workspace takes --base as its revision and refuses
---branch, since it has no current branch. On 2026-12-13 --independent dropped both without a word
-and a worker built on origin's default branch until it noticed.
+sha origin did not send is fetched). Without --base, a worktree checks out a local branch of that
+name as it is, else origin's, fetched and tracked, else starts a new one at origin's default
+branch; --independent does the same in its clone. A worktree asks origin itself, since a
+remote-tracking ref can be stale, and refuses when it cannot read origin rather than guess. A jj
+workspace takes --base as its revision and refuses --branch, since it has no current branch. On
+2026-12-13 --independent dropped both without a word and a worker built on origin's default branch
+until it noticed; until 2026-12-18 a worktree started every new local branch there, and two
+landers who asked for a pull request's branch got a tree on main.
 
 THE HAZARD. A worktree and a `--shared` clone both die with their source.
 
@@ -484,6 +489,38 @@ def commit_of(cwd: Path, rev: str) -> str | None:
     return res.stdout.strip() if res.returncode == 0 else None
 
 
+def origin_branch(source: Path, branch: str) -> str | None:
+    """Origin's BRANCH fetched into the source, as its remote-tracking ref; None when origin lacks it.
+
+    Asked of origin itself: the source's `refs/remotes/origin/<branch>` is its memory of origin,
+    absent for a branch pushed since its last fetch and stale for one origin has deleted. A
+    source with no origin has no branch there. An origin that cannot be read is refused: a new
+    branch from the default base would then be a guess, and the one this replaced.
+    """
+    if run(["git", "remote", "get-url", "origin"], cwd=source, check=False).returncode != 0:
+        return None
+    ref, tracking = f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"
+    # ls-remote matches a pattern against the end of each ref name, so the match is made exact below.
+    listed = run(["git", "ls-remote", "origin", ref], cwd=source, check=False)
+    if listed.returncode != 0:
+        why = (listed.stderr.strip().splitlines() or ["git ls-remote failed"])[0]
+    elif not any(line.split("\t", 1)[-1] == ref for line in listed.stdout.splitlines()):
+        return None
+    else:
+        # A full ref name as the refspec's source: under fetch.prune git deletes the destination of
+        # a short-named one instead of updating it (shims/git).
+        fetched = run(["git", "fetch", "--quiet", "origin", f"+{ref}:{tracking}"], cwd=source, check=False)
+        if fetched.returncode == 0:
+            return tracking
+        why = (fetched.stderr.strip().splitlines() or ["git fetch failed"])[0]
+    die(
+        f"cannot read branch {branch!r} from origin: {why}\n"
+        f"  A new branch would start at origin's default branch even if origin has {branch!r}.\n"
+        f"  Pass --base to say where it starts, or try again when origin can be read."
+    )
+    raise AssertionError("die() does not return")
+
+
 def start_branch(checkout: Path, dest: Path, branch: str, start: list[str]) -> None:
     """Check out BRANCH in a fresh `--no-checkout` clone, made by `git switch -C <branch> START...`."""
     # The fresh clone has one local branch, the one its origin's HEAD names. A requested branch
@@ -624,7 +661,6 @@ def cmd_new(args: argparse.Namespace) -> int:
             die(f"jj workspace add failed in {source}:\n{res.stderr.strip()}")
         made = "jj workspace" if args.base is None else f"jj workspace on {args.base}"
     else:
-        base = args.base or default_base(source, jj)
         branch = args.branch or name
         tip = commit_of(source, f"refs/heads/{branch}")
         # An existing branch is checked out as it is, so an explicit base it is not at would be dropped.
@@ -637,12 +673,21 @@ def cmd_new(args: argparse.Namespace) -> int:
                     f"branch {branch!r} already exists in {source} at {tip[:12]}, not at --base {args.base}.\n"
                     f"  Drop --base to check that branch out as it is, or name a new branch with --branch."
                 )
+        # Without --base, a branch origin has is checked out as origin has it, as --independent does.
+        tracking = origin_branch(source, branch) if tip is None and args.base is None else None
         add = ["git", "worktree", "add"]
-        add += [str(dest), branch] if tip is not None else ["-b", branch, str(dest), base]
+        if tip is not None:
+            add += [str(dest), branch]
+        elif tracking is not None:
+            add += ["--track", "-b", branch, str(dest), tracking]
+        else:
+            add += ["-b", branch, str(dest), args.base or default_base(source, jj)]
         res = run(add, cwd=source, check=False)
         if res.returncode != 0:
             die(f"git worktree add failed:\n{res.stderr.strip()}")
         made = f"worktree on branch {branch}"
+        if tracking is not None:
+            made += f", tracking origin/{branch} at {(commit_of(dest, 'HEAD') or '?')[:12]}"
 
     files = tree_size(dest)
     after_source = object_bytes(git_dir(source))
@@ -907,14 +952,16 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument(
         "--branch",
         help="branch to check out or create (default: the workspace name). Honored by a Git worktree, "
-        "--separate-repo and --independent, which checks out origin's branch of that name, tracking it, "
-        "when no --base is given. Refused for a jj workspace, which has no current branch: set a bookmark "
-        "in it after",
+        "--separate-repo and --independent. Without --base, a Git worktree checks out a local branch of "
+        "that name as it is, else origin's, tracking it (it asks origin, and refuses when it cannot read "
+        "it); --independent checks out origin's, tracking it; a branch origin lacks starts at the default "
+        "--base. Refused for a jj workspace, which has no current branch: set a bookmark in it after",
     )
     n.add_argument(
         "--base",
         help="commit a new branch starts at. Git worktree: resolved in the source (default: origin's "
-        "default branch); refused when the branch already exists and is not at it. "
+        "default branch, or origin's tip of a branch origin has); refused when the branch already exists "
+        "and is not at it. "
         "--separate-repo: resolved in the source (default: source HEAD). --independent: resolved in the "
         "new clone as a commit (a full sha the clone lacks is fetched from origin), a tag, origin/<x> or a "
         "branch on origin (default: origin's default branch). jj workspace: a jj revision, the parent of "
