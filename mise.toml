@@ -360,7 +360,16 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # bin/omp 3b60c353, `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. Neither hotfix
 # changes packages/mnemopi, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Rollback: 18.18.6-sami.20261218-014014.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261218-062443"
+# v18.18.6-sami.20261218-162745 (commit 10ddcaea, sami-build run 50337553530 attempt 2 on
+# release-candidate, published by run 50352754708) is hotfix 3 on 20261218-062443 with one member:
+# - INFRA-204/responses-cut-call-keeps-length (2691b8ad): when max_output_tokens cuts an OpenAI
+#   Responses turn inside a function call, the turn ends at `length` and the unfinished call is not run.
+# Linux x64 SHA-256: 1f07b38d1e2f94d31717161e97e14bd9755499d6148cc157a0e5f7c25b45e12f (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
+# bin/omp 58ae9a91, `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It changes only
+# packages/ai, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Rollback: 18.18.6-sami.20261218-062443.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261218-162745"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
