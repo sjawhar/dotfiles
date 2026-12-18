@@ -1985,9 +1985,9 @@ class HostScan(unittest.TestCase):
         # sami-devbox at 18:07Z on #504, and in the dry run of 55585ab7: a Postgres in Docker closes fd
         # 15 and opens another file at that number all the time, and the read stopped after three
         # looks. a05083af skipped any fd gone at its look; Sol's check of it: a handle moved onto that
-        # number (dup2) is then lost. Now the table is listed again: an fd no longer listed is skipped;
-        # one listed again is looked at again, as what it is now, up to FD_LOOKS times; past that, and
-        # on any other error, the read stops.
+        # number (dup2) is then lost. Now the process is read again whole, and in the read that settles
+        # it the table is listed again: an fd no longer listed is skipped; one listed again is looked at
+        # again, as what it is now, up to FD_LOOKS times; past that, and on any other error, the read stops.
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
             (dead / "sub").mkdir(parents=True)
@@ -2025,7 +2025,8 @@ class HostScan(unittest.TestCase):
                     with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m, "ROOT", True):
                         m.scan_host(scan)
                     scan.finish()
-                    self.assertEqual(len(failed), min(gone_looks, m.FD_LOOKS))
+                    # Gone at every look: READS reads of the whole process, then FD_LOOKS looks in the read that settles it.
+                    self.assertEqual(len(failed), 1 if gone_looks == 1 else m.READS + m.FD_LOOKS)
                     if stops:
                         self.assertTrue(any(f"{fd}" in p and ("Input/output error" in p or f"each of {m.FD_LOOKS} looks" in p)
                                             for p in scan.problems), scan.problems)
@@ -2063,6 +2064,45 @@ class HostScan(unittest.TestCase):
                     (fds / "3").unlink()  # closed at its look; then dup2(4, 3), close(4)
                     (fds / "3").symlink_to(dead / "inside")
                     (fds / "4").unlink()
+                    raise FileNotFoundError(2, "No such file or directory", str(path))
+                return real_readlink(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(moved)
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.user_of(str(dead / "inside")))
+
+    def test_a_handle_moved_to_a_new_higher_fd_is_held(self) -> None:
+        # The reader of a05083af: between the listing and the readlink a process does dup2(50, 60) and
+        # close(50); 60 was not in the listing, so ed010c9f, listing the table again for 50 alone,
+        # skipped 50 and never read 60. An fd gone at its look now reads the whole process again.
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = Path(tmp) / "dead"
+            (dead / "sub").mkdir(parents=True)
+            _ = (dead / "inside").write_text("x", encoding="utf-8")
+            other = Path(tmp) / "unrelated"
+            _ = other.write_text("y", encoding="utf-8")
+            mnt = self.real_mount_id(dead)
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), other, mnt)
+            fds, infos = proc / "4242" / "fd", proc / "4242" / "fdinfo"
+            (fds / "50").symlink_to(dead / "inside")
+            _ = shutil.copyfile(infos / "3", infos / "50")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            real_readlink = os.readlink
+            moved: list[bool] = []
+
+            def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == str(fds / "50") and not moved:
+                    moved.append(True)
+                    (fds / "60").symlink_to(dead / "inside")  # dup2(50, 60)
+                    _ = shutil.copyfile(infos / "50", infos / "60")
+                    (fds / "50").unlink()  # close(50)
+                    (infos / "50").unlink()
                     raise FileNotFoundError(2, "No such file or directory", str(path))
                 return real_readlink(path, *args, **kwargs)
 
@@ -3784,6 +3824,45 @@ class InProcess(unittest.TestCase):
         self.assertTrue((b / "sub").is_dir(), out.getvalue())
         self.assertEqual((step.removed, step.kept["unknown"], step.stopped, step.ok), (0, 2, True, False), out.getvalue())
         self.assertEqual(self.staged(), [])
+
+    def test_a_walked_piece_reaching_a_directory_named_over_path_max_is_held_by_its_inode(self) -> None:
+        # The reader of a05083af: a piece walked part by part (a0dedd30) that reaches an existing
+        # directory deeper than PATH_MAX made readlink(/proc/self/fd/N) fail with ENAMETOOLONG, and the
+        # read was incomplete: OUT=<that directory>, or relative pieces walked from a working directory
+        # there. What the walk reaches is held by its device and inode now, and only the name skipped.
+        active, free = self.root / "sessions" / "active", self.root / "sessions" / "free"
+        (free / "work").mkdir(parents=True)
+        part = "d" * 200
+        fd = os.open(self.root / "sessions", os.O_DIRECTORY)
+        try:
+            for name in ["active", *[part] * 25]:
+                os.mkdir(name, dir_fd=fd)
+                down = os.open(name, os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = down
+            deep = os.fstat(fd)
+        finally:
+            os.close(fd)
+        out_path = str(active) + f"/{part}" * 25
+        self.assertGreater(len(out_path.encode()), 4096)  # PATH_MAX
+        code = ("import os, sys, time\nfd = os.open(sys.argv[1], os.O_DIRECTORY)\nfor _ in range(25):\n"
+                "    down = os.open(sys.argv[2], os.O_DIRECTORY, dir_fd=fd)\n    os.close(fd)\n    fd = down\n"
+                "os.fchdir(fd)\nprint('in', flush=True)\ntime.sleep(60)")
+        p = subprocess.Popen([sys.executable, "-c", code, str(active), part, "relative-piece"], stdout=subprocess.PIPE,
+                             text=True, env={**os.environ, "OUT": out_path})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        self.assertEqual(p.stdout.readline().strip(), "in")
+        scan = self.host_scan()
+        self.assertEqual(scan.problems, [])
+        self.assertIn((deep.st_dev, deep.st_ino), scan.inodes)
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(active, free)
+        self.assertTrue(active.is_dir(), out.getvalue())
+        self.assertFalse(free.exists(), out.getvalue())
+        self.assertEqual(step.removed, 1, out.getvalue())
 
     def test_an_environment_path_longer_than_the_kernel_takes_whole_is_still_walked(self) -> None:
         # The reader of 55585ab7: a piece of PATH_MAX bytes or more was left out entirely, so a live

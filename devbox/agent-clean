@@ -46,10 +46,12 @@ device and inode a stat of its /proc link gives (a text path, stat'ed through th
 that is not there yet holds its nearest ancestor that is), as is everything a process that kept changing
 while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
 walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
-inode cannot be known (a link of a live thread that vanished) makes the scan incomplete; an fd gone
-when it is looked at (ENOENT) is skipped only when its table, listed again, no longer has its number;
-while the number is listed again (closed and taken by another open, as a database does all the time,
-or a handle moved onto it with dup2) it is looked at again as what it is now, up to FD_LOOKS (10)
+inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. An fd gone
+when it is looked at (ENOENT) may have been moved to a number the read has not listed (dup2, then
+close): the whole process is read again, as one that changed while it was read. On the read that
+settles it, an fd gone at its look is skipped only when its table, listed again, no longer has its
+number; while the number is listed again (closed and taken by another open, as a database does all
+the time, or a handle moved onto it) it is looked at again as what it is now, up to FD_LOOKS (10)
 times. A link whose name is longer than the kernel gives (over PATH_MAX) is held by the device and
 inode a stat through it reaches. An overlay's lower,
 upper, work and data directories are held as trees in use,
@@ -766,7 +768,8 @@ class Scan:
         directory (a bind: /home of /mnt/nvme/home) is held. It is held by name too: the name the
         kernel gives it, with the rest, for a thread of this mount namespace; for one of another
         (HOSTS_OF given), whose names the kernel builds from that namespace's root, each alias that
-        view's mounts give it (HOSTS_OF), confirmed by device and inode."""
+        view's mounts give it (HOSTS_OF), confirmed by device and inode. What it reaches whose name is
+        longer than the kernel gives (over PATH_MAX) is held by its device and inode only."""
         try:
             fd, rest = walk_from(cwd, root, text, thread)
         except OSError as e:  # a gone thread, too many links: nothing; anything else is not known
@@ -775,7 +778,18 @@ class Scan:
             return
         try:
             st = os.fstat(fd)
-            where = os.readlink(f"/proc/self/fd/{fd}")
+            try:
+                where = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError as e:
+                if e.errno != errno.ENAMETOOLONG:
+                    raise
+                # Its name is longer than the kernel gives (over PATH_MAX): held by what it is only.
+                self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names, reaches a directory "
+                                       "whose name is longer than the kernel gives (PATH_MAX)")
+                if rest:
+                    self.entries.setdefault((st.st_dev, st.st_ino, rest[0]), f"{text}, which {thread} names, names "
+                                            f"{rest[0]} in a directory whose name is longer than the kernel gives")
+                return
         except OSError as e:
             self.problems.append(f"{text}, which {thread} names, cannot be placed: {e}")
             return
@@ -1418,16 +1432,22 @@ class Reopened(Exception):
 FD_LOOKS = 10
 
 
+def own_fd(link: str) -> bool:
+    """Whether the fd LINK is this process's own: an fd of it gone at its look was one of its own
+    passing handles, such as the one its listing of the table opened, which each new listing opens
+    again at the same number."""
+    return REAL_PROC and os.path.relpath(link, PROC).split(os.sep)[0] == str(os.getpid())
+
+
 def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
     """After the fd LINK gave ENOENT (E) at a look, its table is listed again: True when the number is
     no longer there (closed since: it holds nothing at that look), or its thread is gone or leaving;
     False when the number is listed again, as when the fd was closed and its number taken by another
     open, or a handle moved onto it (dup2) from a number this read may already have passed: it is to
     be looked at again. A table that cannot be listed again makes the read incomplete (True, said).
-    An fd of this process gone at its look is skipped: it was one of its own passing handles, such as
-    the one its listing of the table opened, which each new listing opens again at the same number."""
+    An fd of this process is gone for good (own_fd)."""
     owner, number = os.path.split(link)
-    if REAL_PROC and os.path.relpath(owner, PROC).split(os.sep)[0] == str(os.getpid()):
+    if own_fd(link):
         return True
     try:
         return number not in os.listdir(owner)
@@ -1440,16 +1460,21 @@ def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
     return True
 
 
-def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str) -> None:
+def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling: bool) -> None:
     """Give ADD the file open at the fd LINK, with its fdinfo INFO (link_name). An fd gone when it is
-    looked at (ENOENT) is skipped only when its table, listed again, no longer has its number
-    (fd_gone); while the number is listed again it is looked at again, as what it is now, up to
-    FD_LOOKS times, and past that the read is incomplete for it."""
+    looked at (ENOENT) may have been moved to another number (dup2, then close), one this read's
+    listing has not got: the whole process is read again (Changed), up to READS times. On the read
+    that settles it (SETTLING), what every read saw is held by its inode, and such an fd is skipped
+    only when its table, listed again, no longer has its number (fd_gone); while the number is listed
+    again it is looked at again, as what it is now, up to FD_LOOKS times, and past that the read is
+    incomplete for it. This process's own fds are never read again for that (own_fd)."""
     last = f"{link} vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
             name = link_name(scan, link)
         except FileNotFoundError as e:
+            if not settling and not own_fd(link):
+                raise Changed(f"{link} was gone at its look") from e
             if fd_gone(scan, link, link, e):
                 return
             continue
@@ -1475,7 +1500,7 @@ class UnreadThread(Exception):
 def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                threads: Callable[[str], None] | None = None,
                view_of: Callable[[str], Callable[..., None]] | None = None,
-               hosts_of: Callable[[str, str], list[str] | None] | None = None) -> None:
+               hosts_of: Callable[[str, str], list[str] | None] | None = None, settling: bool = True) -> None:
     """Every path the process at D (read through SRC, a live thread when its main thread has exited)
     holds, given to ADD with its kind: working directory, executable and root; each live thread's
     working directory and root, and its fd table when it has one of its own, given to the adder
@@ -1484,7 +1509,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     directory. Each path the kernel names is given with its magic link (and an fd's fdinfo), so the
     adder can check what it is. OSError when a part read through SRC cannot be read; UnreadThread when
     a live thread cannot be read (or its view). A thread that is leaving, or leaves while it is read,
-    holds nothing it will use and is skipped."""
+    holds nothing it will use and is skipped. SETTLING: this is the read that settles a process that
+    kept changing (read_fd); Changed when the process changed while it was read."""
     for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
         link = os.path.join(src, name)
         held = link_name(scan, link)
@@ -1518,7 +1544,7 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             fds = os.listdir(os.path.join(task, "fd"))
             scan.fds += len(fds)
             for fd in fds:
-                read_fd(scan, task_add, os.path.join(task, "fd", fd), os.path.join(task, "fdinfo", fd))
+                read_fd(scan, task_add, os.path.join(task, "fd", fd), os.path.join(task, "fdinfo", fd), settling)
         except OSError as e:
             if isinstance(e, (FileNotFoundError, ProcessLookupError)) and exited(task):
                 continue  # the thread exited, or began to, while it was read: it holds nothing
@@ -1527,7 +1553,7 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     fds = os.listdir(fd_dir)
     scan.fds += len(fds)
     for fd in fds:
-        read_fd(scan, add, os.path.join(fd_dir, fd), os.path.join(src, "fdinfo", fd))
+        read_fd(scan, add, os.path.join(fd_dir, fd), os.path.join(src, "fdinfo", fd), settling)
     mapped: set[tuple[str, str, str]] = set()
     with open(os.path.join(src, "maps"), "rb") as f:
         for line in f.read().decode(errors="replace").splitlines():
@@ -1641,6 +1667,8 @@ def scan_host(scan: Scan) -> None:
                 return
             if table in ("fd", "map_files"):
                 if table == "fd" and isinstance(e, FileNotFoundError):
+                    if not settling[0] and not own_fd(link):  # moved to a number not listed yet, maybe: read it all again
+                        raise Changed(f"{link} ({path}) was gone at its look")
                     if fd_gone(scan, link, f"{link} ({path})", e):
                         return  # closed since its table was listed: it holds nothing at this look
                     raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again (read_fd)
@@ -1891,7 +1919,7 @@ def scan_host(scan: Scan) -> None:
                         own_view = spaces.key(task)
                         return add if own_view == view else adder(own_view, task)
                     reads += 1
-                    read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of)
+                    read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0])
                     if settling[0]:  # what it was seen to hold, in every read, is held by inode
                         for key, why in seen.items():
                             scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
