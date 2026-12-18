@@ -397,6 +397,35 @@ class AgentClean(unittest.TestCase):
         self.assertIn(f"keep {outs['boxed']}: a process holds {outs['boxed']}", r.stdout)
         self.assertIn(f"would remove {outs['free']}", r.stdout)
 
+    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+    def test_what_a_process_in_another_mount_namespace_names_through_its_binds_is_held(self) -> None:
+        # The reader of 684737ad: what a walk reached was held by the name the kernel gives its handle,
+        # but for a handle on a mount of another namespace the kernel builds that name from that
+        # namespace's root (fs/d_path.c): a path through a bind only it has was held under its
+        # spelling, and the host directory was not held. A thread of another view holds what it
+        # reaches by device and inode now. Here a process in a mount namespace of its own, where
+        # inside binds SRC, names inside/named/buck-out and ln, a link to inside/linked/buck-out by its
+        # absolute path (right only in its namespace); free goes.
+        outs = self.buck_outs("named", "linked", "free")
+        inside = self.root / "inside"
+        inside.mkdir()
+        (self.root / "ln").symlink_to(f"{inside}/linked/buck-out")
+        code = "import time; print('in', flush=True); time.sleep(120)"
+        p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
+                              f"mount --bind '{self.root / 'src'}' '{inside}' && cd '{self.root}' && "
+                              f"exec '{sys.executable}' -c \"{code}\" inside/named/buck-out ln"],
+                             stdout=subprocess.PIPE, text=True)
+        assert p.stdout is not None
+        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", "inside/named/buck-out"], check=False)
+        self.addCleanup(p.wait)
+        if p.stdout.readline().strip() != "in":
+            self.skipTest("cannot make a mount namespace here")
+        r = self.as_root("buck2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {outs['named']}", r.stdout)
+        self.assertIn(f"keep {outs['linked']}", r.stdout)
+        self.assertIn(f"would remove {outs['free']}", r.stdout)
+
     @unittest.skipIf(IS_ROOT, "this run is root")
     def test_without_root_a_running_container_stops_the_dry_run(self) -> None:
         # Review of 0adabee5: without root, a box's processes (Sysbox runs them as other uids) were read
@@ -2216,7 +2245,8 @@ class HostScan(unittest.TestCase):
             m.scan_host(scan)
             scan.finish()
             self.assertEqual(scan.problems, [])
-            self.assertIsNotNone(scan.user_of(str(active)))
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
 
     def scratch_view_process(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"") -> Any:
         """A scan of a scratch /proc holding process 4242, its root the scratch viewroot under TMP, its
@@ -2258,7 +2288,8 @@ class HostScan(unittest.TestCase):
             gone.mkdir()
             scan = self.scratch_view_process(tmp, gone, b"tool\0../sessions/active\0")
             self.assertEqual(scan.problems, [])
-            self.assertIsNotNone(scan.user_of(str(active)))
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
 
     def test_an_environment_path_not_there_yet_holds_its_existing_part_in_its_view(self) -> None:
         # Sol's check of 525c6431: LOOKUP=/workspace/reference/../active/not-created in another
@@ -2275,7 +2306,8 @@ class HostScan(unittest.TestCase):
             scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0",
                                              environ=b"LOOKUP=/workspace/reference/../active/not-created\0")
             self.assertEqual(scan.problems, [])
-            self.assertIsNotNone(scan.user_of(str(active)))
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
 
     def test_a_chrooted_process_of_this_namespace_resolves_its_arguments_in_its_root(self) -> None:
         # Sol's check of 0a9754f8: a process in this mount namespace with a root of its own was
@@ -2288,7 +2320,8 @@ class HostScan(unittest.TestCase):
             (view / "workspace").mkdir()
             (view / "workspace" / "link").symlink_to("/sessions/active")  # absolute: right only inside its root
             scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0link\0", same_namespace=True)
-            self.assertIsNotNone(scan.user_of(str(active)), scan.problems)
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes, scan.problems)
 
     def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
         # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
@@ -3021,6 +3054,55 @@ class InProcess(unittest.TestCase):
         self.assertTrue((target / "work").is_dir())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
 
+    def test_a_thread_that_unshares_its_fs_after_it_was_asked_is_walked_from_where_it_is(self) -> None:
+        # The reader of 684737ad: a thread kcmp said shared the main thread's fs was skipped; one that
+        # then unshared CLONE_FS and moved was walked only from the old working directory. Each skipped
+        # thread is asked again after the walks, and one that no longer shares is walked too.
+        probe = subprocess.run([sys.executable, "-c", "import ctypes, threading\nr = []\n"
+                                "t = threading.Thread(target=lambda: r.append(ctypes.CDLL(None).unshare(0x200)))\n"
+                                "t.start(); t.join(); print(r[0])"], capture_output=True, text=True, check=False)
+        if probe.stdout.strip() != "0":
+            self.skipTest("this machine refuses unshare(CLONE_FS)")
+        elsewhere, sessions = self.root / "elsewhere" / "x", self.root / "sessions"
+        elsewhere.mkdir(parents=True)
+        (sessions / "w").mkdir(parents=True)
+        active = sessions / "active"
+        (active / "work").mkdir(parents=True)
+        code = ("import ctypes, os, sys, threading, time\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "go = threading.Event()\n"
+                "def work():\n"
+                "    print(threading.get_native_id(), flush=True)\n"
+                "    go.wait()\n"
+                "    libc.unshare(0x200)\n"  # CLONE_FS, once asked
+                "    os.chdir(sys.argv[2])\n"
+                "    print('moved', flush=True)\n"
+                "    time.sleep(60)\n"
+                "threading.Thread(target=work, daemon=True).start()\n"
+                "sys.stdin.readline(); go.set(); time.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, "-c", code, "../active", str(sessions / "w")], cwd=elsewhere,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdin is not None and p.stdout is not None
+        worker = p.stdout.readline().strip()
+        real_shares = self.m.shares_fs
+        moved: list[bool] = []
+
+        def shares(pid: str, tid: str) -> bool:
+            answer = real_shares(pid, tid)
+            if tid == worker and not moved:  # asked, and said to share: now it unshares and moves
+                assert p.stdin is not None and p.stdout is not None
+                _ = p.stdin.write("go\n")
+                p.stdin.flush()
+                self.assertEqual(p.stdout.readline().strip(), "moved")
+                moved.append(True)
+            return answer
+
+        with mock.patch.object(self.m, "shares_fs", side_effect=shares):
+            self.scanned_keeps(active)
+        self.assertTrue(moved)
+
     def test_procfs_self_in_an_argument_is_the_naming_process(self) -> None:
         # Sol's check of 2b91fbc8: a live process in <tmp>/here names
         # ../../../../proc/self/cwd/../active, which its kernel resolves to <tmp>/active; the walk read
@@ -3639,34 +3721,42 @@ class InProcess(unittest.TestCase):
         self.assertFalse((self.root / "elsewhere" / "c").exists())
         self.assertIn(f"{through_link} is staged for {self.root / 'link' / 'c'}, which is under no root", out.getvalue())
 
-    def test_leftovers_are_found_where_the_cleaner_could_have_staged(self) -> None:
-        # Without AGENT_CLEAN_STAGING, the staging directories are those of the filesystems holding a
-        # root of a step that stages directories, at their root mounts, gone roots too; nothing else is
-        # asked. CI at d592659c: every mount was, and /sys/fs/bpf's lstat (EPERM) stopped every run.
-        top = self.m.Mount("1", "0", "/", "0:9", "/", None)
-        point = self.root / "mnt"  # holds a root, which is gone
+    def test_leftovers_are_found_at_every_filesystem_root_but_pseudo_ones(self) -> None:
+        # Without AGENT_CLEAN_STAGING, the staging directories are those at the point of every mount of
+        # a filesystem's root but a pseudo filesystem's. CI at d592659c: /sys/fs/bpf was asked, and its
+        # lstat (EPERM) stopped every run. The reader of 684737ad: asking only the filesystems of the
+        # roots configured now missed a leftover staged under an earlier root setting.
+        point = self.root / "mnt"  # holds a root now
         (point / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
-        below = self.root / "roots" / "deep"  # a filesystem mounted below an existing root
-        (below / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
-        other = self.root / "other-mnt"  # holds no root
-        (other / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
+        earlier = self.root / "earlier"  # held a root of an earlier setting only
+        (earlier / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
         bind = self.root / "bind"  # a bind of part of a filesystem: never a staging place
         (bind / ".agent-clean-staging").mkdir(parents=True, mode=0o700)
-        mounts = [top, self.m.Mount("2", "1", "/sys/fs/bpf", "0:30", "/", None),
-                  self.m.Mount("3", "1", str(point), "0:1", "/", None), self.m.Mount("4", "1", str(other), "0:2", "/", None),
-                  self.m.Mount("5", "1", str(below), "0:3", "/", None), self.m.Mount("6", "3", str(bind), "0:1", "/sub", None)]
+        table = self.root / "mountinfo"
+        _ = table.write_text("2 1 0:30 / /sys/fs/bpf rw - bpf bpf rw\n7 1 0:31 / /sys rw - sysfs sysfs rw\n"
+                             f"3 1 0:1 / {point} rw - ext4 /dev/a rw\n4 1 0:2 / {earlier} rw - ext4 /dev/b rw\n"
+                             f"6 3 0:1 /sub {bind} rw - ext4 /dev/a rw\n", encoding="utf-8")
+        mounts = self.m.mountinfo(str(table))
         real_lstat = os.lstat
 
         def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
-            if os.fsdecode(path).startswith("/sys/fs/bpf"):
+            if os.fsdecode(path).startswith(("/sys/fs/bpf", "/sys/")):
                 raise PermissionError(errno.EPERM, "Operation not permitted", os.fsdecode(path))
             return real_lstat(path, *args, **kwargs)
 
-        roots = {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_SESSION_ROOTS": f"{point / 'gone' / 'session'} {self.root / 'roots'}",
-                 "AGENT_CLEAN_SCRATCH_ROOTS": str(bind / "scratch")}
-        with mock.patch.dict(os.environ, roots), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
-                mock.patch("os.lstat", side_effect=lstat):
-            self.assertEqual(self.m.stagings(), sorted([str(point / ".agent-clean-staging"), str(below / ".agent-clean-staging")]))
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_SESSION_ROOTS": str(point / "session")}), \
+                mock.patch.object(self.m, "mountinfo", return_value=mounts), mock.patch("os.lstat", side_effect=lstat):
+            self.assertEqual(self.m.stagings(), sorted([str(point / ".agent-clean-staging"), str(earlier / ".agent-clean-staging")]))
+
+    def test_a_root_glob_that_matches_a_dangling_symlink_never_stops_recovery(self) -> None:
+        # The reader of 684737ad: a glob of a root setting matching a dangling symlink made the search
+        # for leftovers raise, so every run failed. The search does not read the settings now.
+        (self.root / "g").mkdir()
+        (self.root / "g" / "dangling").symlink_to(self.root / "missing")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_WORKTREE_ROOTS": str(self.root / "g" / "*")}), \
+                mock.patch.object(self.m, "mountinfo", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.m.stagings(), [])
+            self.assertTrue(self.m.restore_leftovers())
 
     def test_a_root_swapped_for_a_symlink_before_the_move_leads_nowhere(self) -> None:
         # The staging move used the candidate's path: a box user who swapped the root for a symlink

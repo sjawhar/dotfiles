@@ -122,7 +122,8 @@ check, and the walk for objects held by their inode, which only add to what the 
 reads held; then rm, or it is moved back. A directory goes only after a read begun after its move
 and still within the guard age when its rm starts (read again, up to READS times, else kept), with
 the memory pressure waited out first. The next removing run moves back what a run left staged, found
-in .agent-clean-staging at every filesystem's root mount whatever the roots are now, never over
+in .agent-clean-staging at every filesystem's root mount but a pseudo filesystem's (proc, sysfs,
+bpf, cgroup and the like), whatever the roots are now, never over
 anything, and only to a path a step that stages directories could have chosen, judged as its roots
 are expanded: a directory the expansion of its setting reaches now is on the way to the path's
 nearest existing ancestor by device and inode, each part below it the expansion also has is the
@@ -138,16 +139,19 @@ the host names another object; one it cannot read for any reason but naming noth
 of /proc incomplete. Every path in a process's arguments (every piece, relative or absolute, one
 that looks like a flag too), and every absolute path in its environment, is also walked as its
 kernel walks it, from each working directory and root its live threads have (one per fs_struct, so
-a thread that unshared CLONE_FS too): on that thread's working directory and root handles, opened
-once, from the working directory (a deleted one too, whose `..` still leads to its parent) or the
-root, never above the root (a chrooted process of this namespace too), symlinks followed, an
-absolute one from that root. On a procfs, `self` and `thread-self` are that process's and thread's numbers there (by their
-NSpid and start time), and a process's own links (cwd, root, exe, fd/N, so /dev/fd/63 too) are
-followed as the kernel follows them; a procfs `self` whose process cannot be placed there makes the
-read incomplete. No walk or resolution stands for another's: every occurrence of a path, in every
-thread and process, is resolved again, and only what it resolves to is shared. What a walk
-reaches is held by the name the kernel gives it, or by its inode. A chrooted process
-of this namespace is read as a view of its own, like a container's.
+a thread that unshared CLONE_FS too, before or while it is read: a thread that shared is asked
+again after the walks): on that thread's working directory and root handles, opened once, from the
+working directory (a deleted one too, whose `..` still leads to its parent) or the root, never
+above the root (a chrooted process of this namespace too), symlinks followed, an absolute one from
+that root. On a procfs, `self` and `thread-self` are that process's and thread's numbers there (by
+their NSpid and start time), and a process's own links (cwd, root, exe, fd/N, so /dev/fd/63 too)
+are followed as the kernel follows them; a procfs `self` whose process cannot be placed there makes
+the read incomplete. No walk or resolution stands for another's: every occurrence of a path, in
+every thread and process, is resolved again, and only what it resolves to is shared. What a walk
+reaches is held by the name the kernel gives it, for a thread of this mount namespace and root; for
+a thread of another (whose names the kernel builds from that namespace's root), by its device and
+inode, a path not there yet by the part that is. A chrooted process of this namespace is read as a
+view of its own, like a container's.
 
 The limit of reading arguments: what is covered are the paths a process names in its arguments,
 absolute or relative, resolved as its threads' kernel would, and the absolute paths in its
@@ -692,14 +696,24 @@ class Scan:
             return
         cwd, root = handles
         try:
+            # A thread of another mount namespace or root: the kernel names a handle on its mounts from
+            # its namespace's root (fs/d_path.c), not this process's, so what it reaches is held by
+            # its device and inode, as vanished() holds what it cannot name.
+            try:
+                ns = os.readlink(os.path.join(thread, "ns", "mnt"))
+            except OSError:
+                ns = OWN_NS
+            st_r = os.fstat(root)
+            by_inode = ns != OWN_NS or (st_r.st_dev, st_r.st_ino) != OWN_ROOT
             for text in texts:
-                self.hold_walked(cwd, root, text, thread)
+                self.hold_walked(cwd, root, text, thread, by_inode)
         finally:
             os.close(cwd)
             os.close(root)
 
-    def hold_walked(self, cwd: int, root: int, text: str, thread: str) -> None:
-        """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held."""
+    def hold_walked(self, cwd: int, root: int, text: str, thread: str, by_inode: bool = False) -> None:
+        """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held: by the name the
+        kernel gives it, or BY_INODE (for a path not there yet, the part that is)."""
         try:
             fd, rest = walk_from(cwd, root, text, thread)
         except OSError as e:  # a gone thread, too many links: nothing; anything else is not known
@@ -714,8 +728,9 @@ class Scan:
             return
         finally:
             os.close(fd)
-        if not where.startswith("/") or where.endswith(" (deleted)"):
-            self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names")
+        if by_inode or not where.startswith("/") or where.endswith(" (deleted)"):
+            self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names"
+                                   + (f", can appear only under {where}" if rest else ""))
         else:
             self.hold(os.path.normpath(os.path.join(where, *rest)) if rest else where, "named")
 
@@ -825,6 +840,9 @@ class Scan:
         return directory in self.files or (directory == root and root in self.trees)
 
 
+# This process's own mount namespace and root, to tell a thread of another view (Scan.add_from).
+OWN_NS = os.readlink(os.path.join(PROC, "self", "ns", "mnt")) if REAL_PROC else ""
+OWN_ROOT = (lambda st: (st.st_dev, st.st_ino))(os.stat("/"))
 PROC_SUPER_MAGIC = 0x9FA0
 PROC_ROOT_INO = 1
 
@@ -1007,13 +1025,22 @@ def unescape(field: str) -> str:
 class Mount(NamedTuple):
     """A line of a mountinfo file: its mount ID and its parent's, its mount point, its device, the
     directory of that device's filesystem mounted there, and, for an overlay, the directories it is
-    made of (lowerdir, upperdir, workdir, data layers; None when its options do not say)."""
+    made of (lowerdir, upperdir, workdir, data layers; None when its options do not say), and its
+    filesystem type."""
     id: str
     parent: str
     point: str
     dev: str
     root: str
     backing: list[str] | None
+    fstype: str = ""
+
+
+# Filesystems no step cleans or stages on: the kernel's own views (a staging directory is never asked
+# for there; /sys/fs/bpf refuses even a look, EPERM).
+PSEUDO_FILESYSTEMS = frozenset({"proc", "sysfs", "bpf", "cgroup", "cgroup2", "tracefs", "debugfs", "securityfs",
+                                "devpts", "devtmpfs", "mqueue", "pstore", "configfs", "fusectl", "hugetlbfs",
+                                "binfmt_misc", "autofs", "efivarfs", "rpc_pipefs", "nsfs", "selinuxfs"})
 
 
 OVERLAY_DIRS = ("lowerdir", "lowerdir+", "datadir+", "upperdir", "workdir")
@@ -1029,6 +1056,7 @@ def mountinfo(path: str) -> list[Mount]:
             if len(fields) < 5:
                 continue
             backing: list[str] | None = []
+            fstype = ""
             if " - " in line:
                 fstype, _, rest = line.split(" - ", 1)[1].partition(" ")
                 if fstype == "overlay":
@@ -1038,7 +1066,7 @@ def mountinfo(path: str) -> list[Mount]:
                     dirs = [unescape(d) for option in options.split(",") for name, _, value in [option.partition("=")]
                             if name in OVERLAY_DIRS for d in (value.split(":") if name == "lowerdir" else [value]) if d]
                     backing = dirs or None
-            found.append(Mount(fields[0], fields[1], unescape(fields[4]), fields[2], unescape(fields[3]), backing))
+            found.append(Mount(fields[0], fields[1], unescape(fields[4]), fields[2], unescape(fields[3]), backing, fstype))
     return found
 
 
@@ -1298,6 +1326,7 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     # The live threads whose working directory and root the paths it names are walked from: the one
     # read through, and each with an fs of its own (one fs_struct is one working directory and root).
     live = [src]
+    shared: list[str] = []  # the threads that shared src's fs when asked
     for tid in os.listdir(os.path.join(d, "task")):
         task = os.path.join(d, "task", tid)
         try:
@@ -1305,8 +1334,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             # process not read whole, scoped by that thread's own view (UnreadThread).
             if leaving(task):
                 continue
-            if tid != src_tid and not shares_fs(src_tid, tid):  # its own working directory and root
-                live.append(task)
+            if tid != src_tid:
+                (shared if shares_fs(src_tid, tid) else live).append(task)  # an fs of its own, or one walked with src
             task_add = view_of(task) if view_of else add
             for name in ("cwd", "root"):
                 link = os.path.join(task, name)
@@ -1346,8 +1375,14 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             for path in text_paths(word.decode(errors="surrogateescape"), env=True):
                 add(path, "named")
                 texts.add(path)  # an absolute one, walked from each thread's root as an argument is
-    for thread in live:  # each argument and absolute environment path, as each live thread's kernel resolves it
-        scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), sorted(texts), thread)
+    walked: list[str] = []
+    while live:  # each argument and absolute environment path, as each live thread's kernel resolves it
+        for thread in live:
+            scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), sorted(texts), thread)
+        walked += live
+        # One that shared src's fs and has unshared it since (CLONE_FS; it cannot share one again)
+        # may be somewhere else now: it is walked too.
+        live = [t for t in shared if t not in walked and not shares_fs(src_tid, os.path.basename(t))]
 
 
 def scan_host(scan: Scan) -> None:
@@ -2161,42 +2196,16 @@ def stage(source: str, root: str, staging: str, name: str) -> None:
 
 
 def stagings() -> list[str]:
-    """Every staging directory there is, where the cleaner could have made one: the staging directory
-    staging_dir chooses for each filesystem holding a root of a step that stages directories, at that
-    filesystem's root mount, whatever those roots are now. That is, for each word of such a setting
-    (root_words): every directory its glob reaches now and every filesystem mounted below one (a
-    candidate may be on it), and, for one gone since a run staged under it, its nearest part that is
-    there. A pseudo filesystem (bpf, sysfs, proc, cgroup) holds no root, so it is never asked.
-    AGENT_CLEAN_STAGING alone, when set, for a test. OSError when one of those cannot be read."""
+    """Every staging directory there is: .agent-clean-staging at the point of each mount of a
+    filesystem's root (staging_dir stages nowhere else) this process's mount table shows, whatever the
+    steps' roots are now (a leftover of an earlier setting too), except on a pseudo filesystem
+    (PSEUDO_FILESYSTEMS), which no step stages on. AGENT_CLEAN_STAGING alone, when set, for a test.
+    OSError when one of them cannot be read (EPERM, EACCES): only its absence counts as none."""
     override = os.environ.get("AGENT_CLEAN_STAGING")
     if override:
         return [override]
-    points = [m.point for m in mountinfo("/proc/self/mountinfo")]
-    places: set[str] = set()
-    for name in ROOT_SETTINGS:
-        if name == "AGENT_CLEAN_STALE_ROOTS":
-            continue  # stale-tmp removes files, never stages a directory
-        for word in root_words(name):
-            if not os.path.isabs(word):
-                continue  # refused by its step (roots)
-            for top in sorted(glob.glob(word)):
-                real = os.path.realpath(top, strict=True)
-                places.add(real)
-                places.update(p for p in points if p.startswith(real.rstrip("/") + "/"))
-            parts = word.split("/")
-            here = "/".join(parts[:next((n for n, part in enumerate(parts) if glob.has_magic(part)), len(parts))]) or "/"
-            while not there(here):  # gone since: what is left of it
-                here = os.path.dirname(here)
-            places.add(os.path.realpath(here, strict=True))
-    found: set[str] = set()
-    for place in places:
-        try:
-            staging, _ = staging_dir(place)
-        except ValueError:
-            continue  # the root of its filesystem is not mounted: nothing could be staged there
-        if there(staging):
-            found.add(staging)
-    return sorted(found)
+    points = {m.point for m in mountinfo("/proc/self/mountinfo") if m.root == "/" and m.fstype not in PSEUDO_FILESYSTEMS}
+    return sorted(s for s in {os.path.join(point, STAGING) for point in points} if there(s))
 
 
 def there(path: str) -> bool:
