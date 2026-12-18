@@ -47,9 +47,11 @@ that is not there yet holds its nearest ancestor that is), as is everything a pr
 while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
 walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
 inode cannot be known (a link of a live thread that vanished) makes the scan incomplete; an fd gone
-when it is looked at (ENOENT: closed since its table was listed, as a database does all the time)
-holds nothing at that look and is skipped, and a link whose name is longer than the kernel gives
-(over PATH_MAX) is held by the device and inode a stat through it reaches. An overlay's lower,
+when it is looked at (ENOENT) is skipped only when its table, listed again, no longer has its number;
+while the number is listed again (closed and taken by another open, as a database does all the time,
+or a handle moved onto it with dup2) it is looked at again as what it is now, up to FD_LOOKS (10)
+times. A link whose name is longer than the kernel gives (over PATH_MAX) is held by the device and
+inode a stat through it reaches. An overlay's lower,
 upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
@@ -1405,16 +1407,60 @@ def link_name(scan: Scan, link: str) -> str | None:
     return None
 
 
+class Reopened(Exception):
+    """An fd gone when it was looked at is listed again (fd_gone): it is to be looked at again
+    (read_fd). MESSAGE says what vanished."""
+
+
+# How many times read_fd looks at an fd that is gone at each look while its number is listed again
+# each time, before the read is incomplete for it. A database closes and opens files all the time:
+# three looks were not enough for a Postgres on sami-devbox.
+FD_LOOKS = 10
+
+
+def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
+    """After the fd LINK gave ENOENT (E) at a look, its table is listed again: True when the number is
+    no longer there (closed since: it holds nothing at that look), or its thread is gone or leaving;
+    False when the number is listed again, as when the fd was closed and its number taken by another
+    open, or a handle moved onto it (dup2) from a number this read may already have passed: it is to
+    be looked at again. A table that cannot be listed again makes the read incomplete (True, said).
+    An fd of this process gone at its look is skipped: it was one of its own passing handles, such as
+    the one its listing of the table opened, which each new listing opens again at the same number."""
+    owner, number = os.path.split(link)
+    if REAL_PROC and os.path.relpath(owner, PROC).split(os.sep)[0] == str(os.getpid()):
+        return True
+    try:
+        return number not in os.listdir(owner)
+    except (FileNotFoundError, ProcessLookupError):
+        if leaving_or_unread(os.path.dirname(owner)):
+            return True
+        scan.problems.append(f"{what} vanished, and its fd table with it, while its thread lives: {e}")
+    except OSError as err:
+        scan.problems.append(f"cannot list {owner} again after {what} vanished: {err}")
+    return True
+
+
 def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str) -> None:
     """Give ADD the file open at the fd LINK, with its fdinfo INFO (link_name). An fd gone when it is
-    looked at (ENOENT) was closed since its table was listed, and holds nothing at that look: an open
-    since, at its number or another, can reach a staged directory only through a handle a read sees."""
-    try:
-        name = link_name(scan, link)
-    except FileNotFoundError:
-        return  # closed since the table was listed
-    if name is not None:
-        add(name, "file", link, info)
+    looked at (ENOENT) is skipped only when its table, listed again, no longer has its number
+    (fd_gone); while the number is listed again it is looked at again, as what it is now, up to
+    FD_LOOKS times, and past that the read is incomplete for it."""
+    last = f"{link} vanished while its thread lives"
+    for _ in range(FD_LOOKS):
+        try:
+            name = link_name(scan, link)
+        except FileNotFoundError as e:
+            if fd_gone(scan, link, link, e):
+                return
+            continue
+        if name is None:
+            return
+        try:
+            add(name, "file", link, info)
+            return
+        except Reopened as e:
+            last = str(e)
+    scan.problems.append(f"{last} (gone at each of {FD_LOOKS} looks, its number listed again each time)")
 
 
 class UnreadThread(Exception):
@@ -1563,9 +1609,10 @@ def scan_host(scan: Scan) -> None:
         mount names its files from its own root, fs/d_path.c; a wrong translation of any kind), or
         its name cannot be trusted at all (UNCLEAR, why), the object itself is held by the device and
         inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. LINK vanishing
-        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd gone at that look (ENOENT: closed
-        since its table was listed, read_fd), or a thread that is leaving; anything else of a live
-        thread that vanishes, whose inode cannot be known, makes the read incomplete."""
+        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its table, listed again, no longer
+        has (fd_gone; one listed again is looked at again, read_fd), or a thread that is leaving;
+        anything else of a live thread that vanishes, whose inode cannot be known, makes the read
+        incomplete."""
 
         def vanished(e: OSError) -> None:
             owner, name = os.path.split(link)
@@ -1594,7 +1641,9 @@ def scan_host(scan: Scan) -> None:
                 return
             if table in ("fd", "map_files"):
                 if table == "fd" and isinstance(e, FileNotFoundError):
-                    return  # closed since its table was listed: it holds nothing at this look (read_fd)
+                    if fd_gone(scan, link, f"{link} ({path})", e):
+                        return  # closed since its table was listed: it holds nothing at this look
+                    raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again (read_fd)
                 owner = os.path.dirname(owner)
             if table == "map_files":
                 # A map is the process's, read through a live thread of it (a zombie leader maps
