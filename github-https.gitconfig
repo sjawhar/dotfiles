@@ -1,0 +1,9 @@
+# GitHub remotes go over https even when their URL uses SSH, so the github.com credential helper
+# answers for them: gh-app-token in an agent session, or on a host shell the App route that
+# installers/gh-app-host.sh names. Included by the machine's own git config on a machine that holds
+# no person's GitHub login (installers/gh-app-host.sh, sami-devbox), and by a pod of Sami's image
+# (theorem-labs/sami devpods/). Not by .gitconfig, which every machine reads: a person's own
+# machine keeps its SSH remotes.
+[url "https://github.com/"]
+	insteadOf = git@github.com:
+	insteadOf = ssh://git@github.com/

@@ -5,7 +5,9 @@
 # included. jj run with no JJ_CONFIG reads this file (the ~/.jjconfig.toml link)
 # first and the per-machine file after it, so the per-machine user.email wins
 # over every identity scope: such a jj commits with the per-machine identity in
-# every repository.
+# every repository. A pod of Sami's image (theorem-labs/sami devpods/) loads it
+# through JJ_CONFIG too, followed by a file of its own that turns signing off
+# (the pod holds no key) and the watchman monitor off (the pod runs none).
 
 [revset-aliases]
 'closest_bookmark(to)' = 'heads(::to & bookmarks())'
@@ -73,7 +75,7 @@ key = "~/.ssh/jj-signing.pub"
 [signing.backends.ssh]
 allowed-signers = "~/.dotfiles/jj-allowed-signers"
 
-# A repository commits as the identity git resolves for it: .gitconfig's
+# A repository commits as the identity git resolves for it: identities.gitconfig's
 # remote-URL rules (every cybermonklabs repository as sami@thecybermonk.com,
 # every theorem-labs one as sami@theorem.dev) and a checkout's own git config
 # (~/src/oh-my-pi's noreply address) decide jj's identity too, in every

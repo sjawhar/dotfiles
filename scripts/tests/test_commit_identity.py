@@ -3,7 +3,7 @@
 
 Every cybermonklabs and sjawhar repository commits as sami@thecybermonk.com unless its own config
 overrides it; every theorem-labs repository commits as sami@theorem.dev. git
-matches a clone by its remote URL (.gitconfig's includes), so a git clone with a remote in both
+matches a clone by its remote URL (identities.gitconfig's includes, which .gitconfig includes), so a git clone with a remote in both
 organizations commits as cybermonk. jj takes the identity git resolves for the backing git repository,
 through shims/jj. Each case makes one commit in a scratch repository under a HOME of its own, whose
 ~/.dotfiles is this checkout, and reads the commit's author and committer.
@@ -146,7 +146,7 @@ class GitIdentityTest(Home):
                     self.assertEqual(self.commit_identity(*remotes), (expected, expected))
 
     def test_a_remote_in_both_organizations_commits_as_cybermonk(self) -> None:
-        # Both orders of the remotes: the include that comes later in .gitconfig decides, not the remote.
+        # Both orders of the remotes: the include that comes later in identities.gitconfig decides, not the remote.
         for remotes in (("https://github.com/theorem-labs/verification-skills", "https://github.com/cybermonklabs/legion.git"),
                         ("git@github.com:cybermonklabs/legion.git", "git@github.com:theorem-labs/verification-skills.git")):
             with self.subTest(remotes=remotes):
@@ -194,19 +194,44 @@ class GitIdentityTest(Home):
                 self.assertEqual(self.commit_identity(url, local_email="sjawhar@users.noreply.github.com"), (NOREPLY, NOREPLY))
 
     def test_without_personal_rules_remotes_in_both_organizations_commit_as_theorem(self) -> None:
-        # Without the later personal rules, the theorem-labs rule decides for either personal owner.
-        text = (DOTFILES / ".gitconfig").read_text(encoding="utf-8")
+        # Without the later personal rules, the theorem-labs rule decides for either personal owner. The edited
+        # rules sit beside the identity files they name, as identities.gitconfig sits in the checkout.
+        text = (DOTFILES / "identities.gitconfig").read_text(encoding="utf-8")
         stanza = re.compile(r'^\[includeIf "hasconfig:remote\.\*\.url:[^"]*"\]\n'
-                            r'\tpath = ~/\.dotfiles/cybermonk-identity\.gitconfig\n', re.M)
+                            r'\tpath = cybermonk-identity\.gitconfig\n', re.M)
         without, removed = stanza.subn("", text)
         self.assertEqual(removed, 8, "the cybermonklabs and sjawhar rules were not found")
+        edited = self.tmp / "edited"
+        edited.mkdir()
+        for name in ("theorem-identity.gitconfig", "cybermonk-identity.gitconfig"):
+            shutil.copy(DOTFILES / name, edited / name)
+        (edited / "identities.gitconfig").write_text(without, encoding="utf-8")
         (self.home / ".gitconfig").unlink()
-        (self.home / ".gitconfig").write_text(without, encoding="utf-8")
+        (self.home / ".gitconfig").write_text(f"[include]\n\tpath = {edited / 'identities.gitconfig'}\n", encoding="utf-8")
         for url in ("https://github.com/cybermonklabs/legion.git", "https://github.com/sjawhar/pivot"):
             for theorem in ("https://github.com/theorem-labs/verification-skills",
                             "https://user@github.com/theorem-labs/verification-skills"):
                 with self.subTest(url=url, theorem=theorem):
                     self.assertEqual(self.commit_identity(theorem, url), (THEOREM, THEOREM))
+
+    def test_a_checkout_at_another_path_with_no_dotfiles_link_gives_the_same_identities(self) -> None:
+        # A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles, with no ~/.dotfiles, and its
+        # ~/.gitconfig includes .gitconfig and identities.gitconfig by those paths (theorem-labs/sami devpods/).
+        # The control is the same HOME with .gitconfig alone, whose ~/.dotfiles include finds nothing there.
+        (self.home / ".dotfiles").unlink()
+        (self.home / ".gitconfig").unlink()
+        (self.home / ".gitconfig").write_text(f"[include]\n\tpath = {DOTFILES / '.gitconfig'}\n", encoding="utf-8")
+        repo = Path(tempfile.mkdtemp(dir=self.tmp, prefix="repo-"))
+        self.git("init", "-q", str(repo), cwd=self.tmp)
+        self.git("remote", "add", "origin", "https://github.com/theorem-labs/verification-skills", cwd=repo)
+        self.assertNotEqual(self.run_command(REAL_GIT, "config", "user.email", cwd=repo).stdout.strip(), "sami@theorem.dev")
+        (self.home / ".gitconfig").write_text(
+            f"[include]\n\tpath = {DOTFILES / '.gitconfig'}\n\tpath = {DOTFILES / 'identities.gitconfig'}\n", encoding="utf-8")
+        for remotes, expected in (((), DEFAULT), (("https://github.com/theorem-labs/verification-skills",), THEOREM),
+                                  (("git@github.com:sjawhar/pivot.git",), CYBERMONK),
+                                  (("https://github.com/cybermonklabs/legion",), CYBERMONK)):
+            with self.subTest(remotes=remotes):
+                self.assertEqual(self.commit_identity(*remotes), (expected, expected))
 
 
 class JjIdentityTest(Home):

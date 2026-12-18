@@ -18,7 +18,7 @@
 #
 # Every theorem-labs repository (sami@theorem.dev) and every cybermonklabs
 # repository but oh-my-pi (sami@thecybermonk.com) get their identity by rule:
-# git matches a clone's remote URL (.gitconfig), and jj, through shims/jj, takes
+# git matches a clone's remote URL (identities.gitconfig), and jj, through shims/jj, takes
 # the identity git resolves for the repository, in every checkout and workspace
 # wherever it lives. oh-my-pi commits as noreply by ~/src/oh-my-pi's own git
 # config, which every workspace of it shares, so any other clone of it needs
