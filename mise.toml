@@ -335,7 +335,21 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # from afe40511 to 9ae88b95 (`git diff --name-only` lists no file; its control, 60c09c1f to
 # afe40511, lists 5), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Rollback: 18.18.6-sami.20261215-204018.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261216-034156"
+# v18.18.6-sami.20261218-014014 (commit eceee3e9, sami-build run 50202542423 on release-candidate,
+# published by run 50212498358) is a hotfix on 20261216-034156 with three fork members:
+# - INFRA-9228/sqlite-lock-shim-no-proc-locks (00786973): the SQLite lock shim no longer reads
+#   /proc/locks when a connection takes its first lock on a file; on this box omp main threads were
+#   blocking in D state on the kernel's file-lock rwsem (percpu_rwsem_wait) at load ~937.
+# - INFRA-3530/job-widget-readers (102ead05): a job widget drops the text of sources it no longer reads.
+# - INFRA-9256/test-plugins-dir-isolated (bfa287e1): a bun test process keeps plugin state out of
+#   the developer's ~/.omp/plugins (test code paths only).
+# Linux x64 SHA-256: bd21c8dc5004e47154f6331044e27858eed8d59a32a8a1c15430cae1f012f2c6 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi does not change
+# from 9ae88b95 to eceee3e9 (`git diff --name-only` lists no file; its control, 60c09c1f to
+# afe40511, lists 5), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Rollback: 18.18.6-sami.20261216-034156.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261218-014014"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
