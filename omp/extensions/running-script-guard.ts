@@ -29,10 +29,11 @@
 // call whose target a shell is running, by inode, is refused with the file, the pid, its command
 // line and what to do instead. Edit targets come from omp's own parser (`editInspect` in
 // pi-natives), so every edit mode's headers count; ast_edit's `paths` may name a directory or a
-// glob, and a running script under it counts. The check fails open (the call runs, one debug line
-// goes to omp's log) on any exception and when it takes longer than WALK_DEADLINE_MS (2 s;
-// OMP_RUNNING_SCRIPT_GUARD_MS overrides it): omp refuses a call whose tool_call handler outlives
-// `extensionHandlers.toolCallTimeoutMs`, and a /proc read can hang.
+// glob, and a running script under it counts. A refusal counts toward the no-progress cap
+// (no-progress-cap.ts), which ends the turn after 8 refused replies in a row. The check fails open
+// (the call runs, one debug line goes to omp's log) on any exception and when it takes longer than
+// WALK_DEADLINE_MS (2 s; OMP_RUNNING_SCRIPT_GUARD_MS overrides it): omp refuses a call whose
+// tool_call handler outlives `extensionHandlers.toolCallTimeoutMs`, and a /proc read can hang.
 //
 // The guard no longer protects the running copy itself. From 2026-10-31 to 2026-11-01 it did, against
 // writers it cannot see (a bash or eval call), first by taking the script's write bits (005cb5b),
@@ -80,8 +81,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { editInspect } from "@oh-my-pi/pi-natives";
+import { type CallEvent, noProgressCap } from "./no-progress-cap";
 
-type CallEvent = { toolName: string; input: Record<string, unknown> };
 type ResultEvent = { content: Array<{ type: string; text?: string }> };
 type Ctx = { cwd: string };
 export type Holder = { pid: number; fd: number; cmdline: string; dev: number; ino: number; file: string };
@@ -398,6 +399,7 @@ export function createRunningScriptGuard(options: GuardOptions) {
 	return (pi: ExtensionAPI): void => {
 		const debug = (message: string, data: Record<string, unknown>) => pi.logger.debug(message, data);
 		const protector = fsSync.existsSync("/proc/self/fd") ? createProtector(options, pi.logger) : undefined;
+		const refuse = noProgressCap(pi, "running-script guard");
 		pi.on("session_start", () => void protector?.kick(0));
 		pi.on("turn_start", () => void protector?.kick(0));
 		// omp gives a session_shutdown handler 2 s.
@@ -424,7 +426,7 @@ export function createRunningScriptGuard(options: GuardOptions) {
 					debug("running-script-guard: check took longer than its deadline; skipped", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS });
 					return undefined;
 				}
-				if (found) return { block: true, reason: refusal(found, event.toolName) };
+				if (found) return refuse(event, refusal(found, event.toolName));
 			} catch (error) {
 				debug("running-script-guard: check skipped", { tool: event.toolName, error: errorText(error) });
 			}
