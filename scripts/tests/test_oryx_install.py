@@ -2,8 +2,8 @@
 """oryx/install.sh arms dotfiles-follow without changing forward or using Tailscale.
 
 Its op step, alone or first in a full run, links oryx's mise pin of op into
-~/.config/mise/conf.d and runs `mise install op` under the install lock, with no sudo,
-systemctl or loginctl.
+~/.config/mise/conf.d and runs `mise install op` under the install lock. No step runs sudo or
+loginctl, and a full run calls systemctl only for the dotfiles-follow timer.
 """
 
 # unittest runs setUp, not __init__, before each test, and setUp sets every instance attribute.
@@ -43,20 +43,13 @@ case "$*" in
     "--user show -p NextElapseUSecRealtime --value dotfiles-follow.timer")
         echo 'Thu 2026-11-13 00:00:00 UTC'
         ;;
-    "is-enabled --quiet bluetooth" | "is-active --quiet bluetooth")
-        [[ "$STUB_BLUETOOTH" == on ]]
-        ;;
 esac
 '''
 
-# sudo logs its argv and runs the command, as root would: the stubs log under their own names.
+# sudo and loginctl log their argv, so a call to either shows in a test's call list.
 SUDO = 'echo "sudo $*" >>"$STUB_LOG"\nexec "$@"'
 
-LOGINCTL = r'''echo "loginctl $*" >>"$STUB_LOG"
-if [[ "$*" == "show-user sami -p Linger --value" ]]; then
-    echo "$STUB_LINGER"
-fi
-'''
+LOGINCTL = 'echo "loginctl $*" >>"$STUB_LOG"'
 
 HOSTNAME = 'echo "hostname $*" >>"$STUB_LOG"\nprintf "%s\\n" "$STUB_HOSTNAME"'
 
@@ -141,9 +134,6 @@ class OryxInstall(unittest.TestCase):
             "MISE_DATA_DIR": str(self.data_dir()),
             "MISE_GLOBAL_CONFIG_FILE": str(root / "wrong-global-config.toml"),
             "MISE_CONFIG_DIR": str(root / "wrong-mise-config"),
-            # The agent phone line's settings as a new oryx has them: bluetooth off, no linger.
-            "STUB_BLUETOOTH": "off",
-            "STUB_LINGER": "no",
         }
         self.forward_config = self.home / ".config/forward/config.toml"
         self.forward_config.parent.mkdir(parents=True)
@@ -214,12 +204,6 @@ class OryxInstall(unittest.TestCase):
             "--user enable --now dotfiles-follow.timer",
             "--user list-timers --all dotfiles-follow.timer",
             "--user show -p NextElapseUSecRealtime --value dotfiles-follow.timer",
-            "is-enabled --quiet bluetooth",
-            "sudo systemctl enable --now bluetooth",
-            "enable --now bluetooth",
-            "loginctl show-user sami -p Linger --value",
-            "sudo loginctl enable-linger sami",
-            "loginctl enable-linger sami",
         ])
         self.assertEqual(self.forward_config.read_bytes(), self.forward_bytes)
         self.assertFalse(self.forward_log.exists())
@@ -235,17 +219,6 @@ class OryxInstall(unittest.TestCase):
         self.assertFalse((self.home / ".config/systemd/user/dotfiles-follow.timer").exists())
         self.assertEqual(self.calls(), ["hostname -s"])
         self.assertEqual(self.forward_config.read_bytes(), self.forward_bytes)
-
-    def test_leaves_bluetooth_and_linger_alone_when_already_on(self) -> None:
-        result = self.install(STUB_BLUETOOTH="on", STUB_LINGER="yes")
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls()[-3:], [
-            "is-enabled --quiet bluetooth",
-            "is-active --quiet bluetooth",
-            "loginctl show-user sami -p Linger --value",
-        ])
-        self.assertFalse([call for call in self.calls() if call.startswith("sudo ")])
 
     def test_op_alone_links_only_the_pinned_config_and_installs_under_lock(self) -> None:
         before = self.home_paths()
