@@ -11,7 +11,7 @@ moves a session (step 5).
 | `devbox/gce-disks`, `gce-disks.service`, `gce-disks-ready.conf` | sami-devbox, root, every boot | the disks and their binds (`devbox/gce-disks`' header; "The boot disk holds the OS only" below) |
 | `devbox/gce-host.sh` | sami-devbox, sudo, once | the root layer (its header lists each part) |
 | `devbox/sami-devbox-provision` | sami-rocqperf, or sami-devbox itself (its header says which steps) | the whole provisioning run, step by step (its header lists the steps) |
-| `devbox/sami-devbox-model-routes` | sami-devbox, by `sami-devbox-provision` step install | omp's model routes for the cross-family agents (its header says which, and why) |
+| `devbox/sami-devbox-model-routes` | sami-devbox, by `sami-devbox-provision` step install | the gateway's Flex tiers in omp's models, and no OpenAI route in the box's omp overlay, so `omp/config.yml`'s Codex-then-API-credits order holds (its header says why) |
 | `devbox/sami-devbox-check` | sami-devbox | A2, and the disks half of A5 (its header lists its modes) |
 | `devbox/sami-devbox-drill` | sami-rocqperf | A5 and A6: `restart`, then `silence` |
 

@@ -16,49 +16,30 @@ modelRoles:
   slow: openai-codex/gpt-6.1-terra:xhigh
   task: anthropic/claude-opus-5-5:xhigh
   vision: google/gemini-3.7-flash:medium
-  # The review gates and the oracle advisors run cross-family on GPT-6.1 Sol
-  # through Theorem's model gateway (team `box`; no OpenAI key sits on the box,
-  # but the gateway's own OpenAI credential IS billed PER TOKEN -- measured
-  # 2026-11-04: one client on sami-devbox took gateway Sol from $14/h at 22Z to
-  # $973/h at 05:55Z, and two OpenAI auto top-ups of about $4k hit the card that
-  # night. An earlier wording here said "no per-token OpenAI key", which read as
-  # "this route is not billed per token" and is false), not
-  # the Codex subscription, whose window is spent until 2026-11-04T06:35Z: a
-  # gate that answers from Claude is a same-family read wearing a
-  # cross-family label. Until 2026-11-03 they ran per-token
-  # openai/gpt-5.6-terra, about $560-1,065/day in telemetry (which sees about
-  # half the key's bill; agent_spend.spend_daily, 11-01 to 11-03), moved with
-  # Astra (dispatch://INFRA-165, Sami's Sol preference dispatch://BET-545).
-  # A role may list models; the first one the machine declares is used. The
-  # gateway's GPT-6.1 Sol (`openai/gpt-6.1-sol-flex`, then `openai/gpt-6.1-sol`)
-  # is named only in the machine-local omp/config.local.yml of a machine whose
-  # built-in `openai` provider points at the gateway (sami-devbox), so a machine
-  # without the gateway never resolves these roles to a per-token OpenAI key
-  # (dispatch://INFRA-5923). Here they name GPT-6.1 Sol on the Codex
-  # subscription. Their chains below and in that file end on Codex Sol and name
-  # no Anthropic model, so a gate with nothing reachable refuses.
-  #
-  # 2026-11-04: on the gateway machine both roles lead on the gateway's Flex
-  # tier (`openai/gpt-6.1-sol-flex`, the cheaper queued tier of the same
-  # model), approved by the INFRA lead on agentvm's measurement of 40
-  # review-sized calls: p50 6.9 s, p95 30.2 s, max 48.6 s, 0 failures. `-flex`
-  # (not `-flex-only`) promotes itself to standard on a real 429, a
-  # server-fault 5xx or a timeout with no answer, and the standard id follows
-  # it in that machine's list. The triggers to undo it are fallback share over
-  # 10%, p95 over 90 s, or any handler timeout.
+  # The review gates and the oracle advisors run cross-family on GPT-6.1 Sol: on Sami's Codex
+  # subscription first, then the same model on OpenAI API credits (the `openai-codex/gpt-6.1-sol`
+  # chain below), never on Claude, so a gate with neither OpenAI route refuses: a gate that answers
+  # from Claude is a same-family read wearing a cross-family label. Sami, 2026-12-18 20:16Z
+  # (dispatch://SAMI-11/ask/823180dc-eb24-40ff-9b9b-af7d9a91fc6b, dispatch://SAMI-12): "use my codex
+  # subscription first and fallback on openai credits afterward (for openai models)". API credits
+  # are billed PER TOKEN, the gateway's too -- measured 2026-11-04: one client on sami-devbox took
+  # gateway Sol from $14/h at 22Z to $973/h at 05:55Z, and two OpenAI auto top-ups of about $4k hit
+  # the card that night. Until 2026-11-03 they ran per-token openai/gpt-5.6-terra
+  # (dispatch://INFRA-165, Sami's Sol preference dispatch://BET-545); from 2026-11-04 to 2026-12-18 a
+  # gateway machine's omp/config.local.yml sent them to the gateway's Sol, Flex tier first, before
+  # the subscription. A role may list models; the first one the machine declares is used.
   review:
     - openai-codex/gpt-6.1-sol:xhigh
   # The Legion plugin's agents name these two roles: oracle for oracle and
   # plan-gap-analyst, deep for deep-worker. Unmapped, those agents fail with
   # "No model selected". Same models as omp/agents/oracle.md and deep.md (@slow).
   #
-  # `oracle` is read-only advice, so it moves to the API lane with the gates.
-  # `slow` and `deep` stay on the subscription deliberately: they carry the
-  # fleet's implementation volume, and moving that to per-token billing is a
-  # spend decision rather than a routing one. While the window is spent they
-  # fall to Anthropic and are therefore same-family -- which their own agent
-  # descriptions say, and which a caller who needs a cross-family read answers
-  # by dispatching sol by name.
+  # `oracle` is read-only advice, so it runs with the gates. `slow` and `deep` carry the fleet's
+  # implementation volume: the subscription first, then the same model on API credits (Sami's
+  # 2026-12-18 answer above is the spend decision this note used to reserve for him), and Claude
+  # only once both OpenAI routes fail. On Claude they are same-family -- which their own agent
+  # descriptions say, and which a caller who needs a cross-family read answers by dispatching sol
+  # by name.
   oracle:
     - openai-codex/gpt-6.1-sol:high
   deep: openai-codex/gpt-6.1-terra:xhigh
@@ -83,17 +64,14 @@ modelRoles:
 # openai/gpt-6-astra and gpt-api served openai/gpt-5.6-terra, read back from
 # each subagent's own transcript.
 #
-# The boundary that comes with it, and where it does not hold. No wildcard
-# chain routes to an OpenAI model: `openai/*: []` below stops every OpenAI
-# model that is not one of the named ones from inheriting the Anthropic
-# `default` chain, and a plain `task` subagent serves Claude. Since 2026-11-03
-# (dispatch://INFRA-165) no role, agent or chain here names a per-token
-# `openai/` model as a target: the `review` and `oracle` roles, the astra
-# chains, astra-api, gpt-api and oracle all run GPT-6.1 Sol through the OSS
-# Verify gateway, which still calls OpenAI (billed to team `box`). A stream
-# that must stay off OpenAI entirely avoids every cross-family agent and the
-# @review agents (bug-finder, code-reviewer, comment-analyzer, test-analyzer,
-# both thermonuclear-*) by name.
+# The boundary that comes with it. `openai/*: []` below stops every OpenAI API model from inheriting
+# the Anthropic `default` chain, and a plain `task` subagent serves Claude. Since 2026-12-18 each
+# `openai-codex/` chain's first link is `openai/*`, the same model on API credits
+# (dispatch://SAMI-12), and no role or agent names an `openai/` model as its own. On a machine whose
+# built-in `openai` provider points at Theorem's model gateway (sami-devbox, Sami's pods) that link
+# is the gateway, billed to team `box`; elsewhere it is the provider's own key, and a machine with
+# none skips it. A stream that must stay off OpenAI entirely avoids every cross-family agent and
+# every agent on the `slow`, `deep`, `review` or `oracle` role by name.
 # The model-spend records (scripts/agent-spend-env.sh, one per model call) carry
 # the spend. openai-codex (the Codex subscription) is a separate provider and
 # was never paused.
@@ -132,19 +110,33 @@ retry:
       - anthropic/claude-opus-4-8:high
       - anthropic/claude-opus-4-7:high
       - anthropic/claude-opus-4-6:high
-    # Codex (ChatGPT Pro subscription) falls to the Anthropic tier that matches
-    # the failing model; exact keys beat the wildcard. Model keys beat every
-    # role chain, a subagent's own included, and an effort-suffixed key matches
-    # only that effort.
+    # Codex (ChatGPT Pro subscription) falls first to the same model on OpenAI
+    # API credits, then to the Anthropic tier that matches the failing model.
+    # `openai/*` keeps the failing id and swaps the provider; an id the
+    # provider does not serve is skipped. Sami, 2026-12-18 (dispatch://SAMI-12),
+    # the order he first set on 2026-09-09 (d35eb7227). The usage preflight
+    # (`usageAwareFallback`, default 10% reserve) moves a call off the
+    # subscription once its window is at or below the reserve, and a session
+    # with no Codex login starts on the chain's first link that has a
+    # credential. A walk keeps the chain it started on, so Claude answers only
+    # after the `openai/` link fails too. Measured 2026-12-18 20:27-20:34Z in
+    # throwaway sessions on sami-devbox, window 96% used: before this order
+    # openai-codex/gpt-6.1-terra was served by anthropic/claude-opus-5-5, and
+    # after it by openai/gpt-6.1-terra through the gateway; with the reserve at
+    # 0 the subscription served it; with no Codex login a `deep` subagent
+    # started on openai/gpt-6.1-terra (anthropic/claude-opus-5-5 before).
+    # Exact keys beat the wildcard. Model keys beat every role chain, a
+    # subagent's own included, and an effort-suffixed key matches only that
+    # effort.
     #
-    # The three cross-family keys below are the exception, and none of them
-    # names an Anthropic model: a cross-family review answered by Claude is a
-    # same-family review wearing the wrong label, and it reads as a pass. Each
-    # degrades inside non-Anthropic models only — the OpenAI API ids this box's
-    # key reaches, then the Codex subscription when its window is open — and
-    # when no link is usable the spawn refuses, naming the chain key and every
-    # link it tried, instead of answering. The caller then runs a Claude reader
-    # that did not write the change.
+    # The cross-family keys below (Codex Sol and Astra, and the `openai/` ones)
+    # are the exception, and none of them names an Anthropic model: a
+    # cross-family review answered by Claude is a same-family review wearing
+    # the wrong label, and it reads as a pass. Each degrades inside OpenAI
+    # models only -- the Codex subscription, then API credits -- and when no
+    # link is usable the spawn refuses, naming the chain key and every link it
+    # tried, instead of answering. The caller then runs a Claude reader that
+    # did not write the change.
     #
     # They were `[]` until 2026-10-29, which is why no cross-family review ran
     # between the Codex usage limit of 2026-10-29 and its 2026-11-04 reset, and
@@ -152,7 +144,7 @@ retry:
     # `vertex` provider (omp's built-in `google-vertex` since 2026-12-05). Those
     # Gemini entries are gone: no key owns a `google-vertex` model, so a walk
     # that lands on one and then fails resolves `default` and answers from
-    # Claude — the single outcome these three keys exist to prevent. Re-adding
+    # Claude — the single outcome these keys exist to prevent. Re-adding
     # Gemini needs a `google-vertex/*` (or per-id) key of its own, and that also
     # changes what the Verified Linux Gemini sessions fall back to, so it is
     # theirs to call.
@@ -165,33 +157,30 @@ retry:
     # 2026-11-03 (INFRA cost cut, dispatch://INFRA-165): per-token
     # openai/gpt-6-astra cost about $19.8k/day once the Codex window was spent
     # (11-02 ~21:00Z), since it was the astra chain's first link. Both astra
-    # keys now go to GPT-6.1 Sol and never to a per-token `openai/` model: on a
-    # machine whose built-in `openai` provider points at Theorem's model
-    # gateway, its omp/config.local.yml sends them to the gateway's Sol first
-    # (Sami's preference, dispatch://BET-545); here they go to Codex Sol. Codex
-    # Astra stays the `astra` agent's own model: a subscription, not per-token,
-    # used whenever its window is open.
+    # keys go to GPT-6.1 Sol and never to a per-token Astra (Sami's Sol
+    # preference, dispatch://BET-545): Codex Astra to Codex Sol, then Sol on
+    # credits. Codex Astra stays the `astra` agent's own model: a subscription,
+    # not per-token, used whenever its window is open.
     openai-codex/gpt-6-astra:
       - openai-codex/gpt-6.1-sol
+      - openai/gpt-6.1-sol
     openai/*: []
     openai/gpt-6-astra:
       - openai-codex/gpt-6.1-sol
     openai/gpt-5.6-terra:
       - openai-codex/gpt-6.1-sol
     # The `sol` agent (agents/sol.md), the default cross-family subagent since
-    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.1 Sol:
-    # through Theorem's model gateway where a machine has it (that machine's
-    # omp/config.local.yml names `openai/gpt-6.1-sol` and the keys that send it
-    # and Codex Sol to each other), else on the Codex subscription. No per-token
-    # `openai/` link: the gateway bills OpenAI under team `box`'s budget instead
-    # -- which is still PER TOKEN, not flat-rate (measured 2026-11-04, see the
-    # note at the top of this file). Reaching OpenAI through the gateway changes
-    # who is billed, not how. Measured 2026-11-03 03:42-03:45Z from scratch
-    # sessions: the gateway served `openai/gpt-6.1-sol` through a bash tool
-    # call; with the gateway unreachable, and on a machine without it, the spawn
-    # fell to Codex Sol and refused (`usage_limit_reached`) instead of answering.
-    # The empty key below keeps Codex Sol off `openai-codex/*`, which ends on
-    # Claude, so a machine without the gateway refuses there as well.
+    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.1 Sol on
+    # the Codex subscription, then the same model on API credits (the key
+    # below). The gateway bills OpenAI under team `box`'s budget -- which is
+    # still PER TOKEN, not flat-rate (measured 2026-11-04, see the note at the
+    # top of this file). Reaching OpenAI through the gateway changes who is
+    # billed, not how. Measured 2026-11-03 03:42-03:45Z from scratch sessions:
+    # the gateway served `openai/gpt-6.1-sol` through a bash tool call; with
+    # the gateway unreachable, and on a machine without it, the spawn fell to
+    # Codex Sol and refused (`usage_limit_reached`) instead of answering. The
+    # key below names no Claude model and keeps Codex Sol off `openai-codex/*`,
+    # which ends on Claude, so a machine with neither route refuses.
     #
     # 2026-11-06 23:4xZ: the old OSS-named provider aliases and their mirror chains are
     # GONE, with those aliases in each machine's models.local.yml, in one cutover (Sami,
@@ -206,16 +195,19 @@ retry:
     # were written by Anthropic under a Sol verdict. The lesson is kept as the rule below, not
     # as a second set of names: NO chain key may resolve to `default`, and the cutover check is
     # that every id named by an agent or a chain resolves to a declared provider.
-    openai-codex/gpt-6.1-sol: []
+    openai-codex/gpt-6.1-sol:
+      - openai/*
     # openai-codex/gpt-5.5 was retired from the catalog; the resolver already
     # matched it to gpt-5.6-terra, which has its own chain below.
     openai-codex/gpt-5.6-sol:
+      - openai/*
       - anthropic/claude-opus-5-5
       - anthropic/claude-opus-5
       - anthropic/claude-opus-4-8:high
       - anthropic/claude-opus-4-7:high
       - anthropic/claude-opus-4-6:high
     openai-codex/gpt-6.1-terra:
+      - openai/*
       - anthropic/claude-opus-5-5
       - anthropic/claude-opus-5
       - anthropic/claude-opus-4-8:high
@@ -223,8 +215,10 @@ retry:
       - anthropic/claude-opus-4-6:high
       - anthropic/claude-sonnet-5-5
     openai-codex/gpt-5.6-luna:
+      - openai/*
       - anthropic/claude-sonnet-5-5
     openai-codex/*:
+      - openai/*
       - anthropic/claude-opus-5-5
       - anthropic/claude-opus-5
       - anthropic/claude-opus-4-8:high
