@@ -296,55 +296,142 @@ def git_dir(source: Path) -> Path:
     return source / ".git"
 
 
-def not_on_a_remote(cwd: Path, rev: str) -> str:
+class RemoteRefs:
+    """What the remotes of one repository advertise now, read once, and the answers given from it.
+
+    `rm` asks about the tree's HEAD, then about the branch it deletes in the source checkout: one
+    repository and, as a rule, one commit, so the second answer is the first. A reading lives only
+    as long as the command that made it, since a remote moves on.
+    """
+
+    def __init__(self) -> None:
+        self.loaded: bool = False
+        self.shas: set[str] = set()
+        self.origin_head: str | None = None
+        self.unread: list[str] = []
+        self.answers: dict[str, str] = {}
+
+    def load(self, cwd: Path) -> None:
+        if self.loaded:
+            return
+        self.loaded = True
+        for remote in run(["git", "remote"], cwd=cwd, check=False).stdout.split():
+            listed = run(["git", "ls-remote", remote], cwd=cwd, check=False)
+            if listed.returncode != 0:
+                self.unread.append(f"{remote}: {(listed.stderr.strip().splitlines() or ['git ls-remote failed'])[0]}")
+                continue
+            for line in listed.stdout.splitlines():
+                sha, tab, ref = line.partition("\t")
+                if not tab:
+                    continue
+                self.shas.add(sha)
+                if remote == "origin" and ref == "HEAD":
+                    self.origin_head = sha
+
+
+def held_by_a_fresh_tracking_ref(cwd: Path, rev: str, tip: str, remotes: RemoteRefs) -> bool:
+    """True when a likely remote-tracking ref holds `tip` and a remote still advertises its commit.
+
+    The likely refs: the upstream of the branch `rev` names (HEAD's branch, for HEAD), each tracking
+    ref of that branch's name, each remote's HEAD, and each tracking ref at `tip`. One such ref is
+    the whole proof `not_on_a_remote` asks for: a tracking ref holds `tip`, and a commit a remote
+    advertises holds it. The walk reads only the commits between `tip` and those few refs. False is
+    no answer; the caller then makes the full check.
+    """
+    head = rev
+    if rev == "HEAD":
+        head = run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=cwd, check=False).stdout.strip()
+    branch = head.removeprefix("refs/heads/") if head.startswith("refs/heads/") else ""
+    listed = run(
+        ["git", "for-each-ref", "--format=%(objectname) %(refname) %(upstream)", "refs/remotes/",
+         *([f"refs/heads/{branch}"] if branch else [])],
+        cwd=cwd, check=False,
+    )
+    tracking: dict[str, str] = {}
+    upstream = ""
+    for line in listed.stdout.splitlines():
+        sha, ref, up = (line.split(" ") + ["", ""])[:3]
+        if branch and ref == f"refs/heads/{branch}":
+            upstream = up
+        elif ref.startswith("refs/remotes/"):
+            tracking[ref] = sha
+    likely = {
+        sha for ref, sha in tracking.items()
+        if sha == tip or ref == upstream or ref.endswith("/HEAD") or (branch and ref.endswith(f"/{branch}"))
+    }
+    proofs = sorted(likely & remotes.shas)
+    if tip in proofs:
+        return True
+    if not proofs:
+        return False
+    walk = run(["git", "rev-list", "-1", tip, "--not", *proofs], cwd=cwd, check=False)
+    return walk.returncode == 0 and not walk.stdout.strip()
+
+
+def not_on_a_remote(cwd: Path, rev: str, remotes: RemoteRefs | None = None) -> str:
     """Why no remote may hold every commit of `rev`, as one line; empty when a remote does.
 
-    A fresh advertised origin HEAD equal to `rev` proves the remote holds it without an ancestry
-    walk. Otherwise check the local remote-tracking refs first, then confirm against live remote
-    refs: tracking refs can be stale after a remote branch is deleted. Never use them alone as
-    proof that a commit is safe to remove.
+    A remote holds `rev` when a remote-tracking ref holds it and a commit some remote advertises
+    now holds it too. The tracking refs are this checkout's memory of each remote, and one can be
+    stale after the remote deletes a branch, so a tracking ref is never the proof alone. An origin
+    HEAD advertised at `rev` itself is proof as well.
+
+    The question touches as few commits as answer it. On legion on 2026-12-18 origin advertised
+    23,241 commits and no ref of the shared checkout named 5,993 of them. For each such commit the
+    checkout lacks, git searches all 15,892 packs, lists the pack directory again, and searches
+    again: one check took 385 s, rm made it twice, and a lane's rm took 830 s. So a likely tracking
+    ref is tried first (`held_by_a_fresh_tracking_ref`), then the full check: every tracking ref,
+    then the advertised commits a local ref names, which the checkout has, and only then the rest.
     """
+    remotes = remotes or RemoteRefs()
     tip = commit_of(cwd, rev)
-    if tip:
-        head = run(["git", "ls-remote", "origin", "HEAD"], cwd=cwd, check=False)
-        if head.returncode == 0 and any(
-            line.split("\t", 1) == [tip, "HEAD"] for line in head.stdout.splitlines()
-        ):
+    if tip is None:
+        return why_not_held(cwd, rev, None, remotes)
+    if tip not in remotes.answers:
+        remotes.answers[tip] = why_not_held(cwd, rev, tip, remotes)
+    return remotes.answers[tip]
+
+
+def why_not_held(cwd: Path, rev: str, tip: str | None, remotes: RemoteRefs) -> str:
+    """`not_on_a_remote`'s answer, computed; `tip` is the commit `rev` names, None when none."""
+    if tip is not None:
+        remotes.load(cwd)
+        if remotes.origin_head == tip or held_by_a_fresh_tracking_ref(cwd, rev, tip, remotes):
             return ""
     local = run(["git", "rev-list", "-1", rev, "--not", "--remotes"], cwd=cwd, check=False)
     if local.returncode != 0:
         return (local.stderr.strip().splitlines() or ["git rev-list failed"])[0]
     if local.stdout.strip():
         return "a commit on it is on no remote"
-    advertised: set[str] = set()
-    unread: list[str] = []
-    for remote in run(["git", "remote"], cwd=cwd, check=False).stdout.split():
-        listed = run(["git", "ls-remote", remote], cwd=cwd, check=False)
-        if listed.returncode != 0:
-            unread.append(f"{remote}: {(listed.stderr.strip().splitlines() or ['git ls-remote failed'])[0]}")
-            continue
-        advertised.update(line.split("\t", 1)[0] for line in listed.stdout.splitlines() if "\t" in line)
+    remotes.load(cwd)
+    if tip in remotes.shas:
+        return ""
+    named = set(run(["git", "for-each-ref", "--format=%(objectname)"], cwd=cwd, check=False).stdout.split())
     # Only a commit this checkout holds can bound the walk; a tip it lacks cannot contain `rev`'s
     # commits as far as this checkout can tell, so --ignore-missing drops it. Asking about a tip the
     # checkout lacks must not fetch it: in a partial clone each such question starts a lazy `git
     # fetch`, and --missing turns that off. A shared checkout was a blob:none clone whose origin
     # advertised 17,690 refs, and on 2026-12-07 a `git cat-file` over them started one fetch about
     # every 40 s and rm ran 16 min without ending. `--not` does not reach revisions read from
-    # --stdin, so each one carries its own `^`.
-    beyond = run(
-        ["git", "rev-list", "-1", "--missing=allow-promisor", "--ignore-missing", rev, "--stdin"],
-        cwd=cwd, check=False, input="".join(f"^{sha}\n" for sha in sorted(advertised)),
-    )
-    if beyond.returncode != 0:
-        return (beyond.stderr.strip().splitlines() or ["git rev-list failed"])[0]
-    if not beyond.stdout.strip():
-        return ""
-    if unread:
-        return "cannot read " + "; ".join(unread)
+    # --stdin, so each one carries its own `^`. The commits a local ref names go first: the
+    # checkout has each one, so no lookup misses, and one of them holds `rev` as a rule.
+    for advertised in (remotes.shas & named, remotes.shas - named):
+        if not advertised:
+            continue
+        beyond = run(
+            ["git", "rev-list", "-1", "--missing=allow-promisor", "--ignore-missing", tip or rev, "--stdin"],
+            cwd=cwd, check=False, input="".join(f"^{sha}\n" for sha in sorted(advertised)),
+        )
+        if beyond.returncode != 0:
+            return (beyond.stderr.strip().splitlines() or ["git rev-list failed"])[0]
+        if not beyond.stdout.strip():
+            return ""
+    if remotes.unread:
+        return "cannot read " + "; ".join(remotes.unread)
     return "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
 
 
-def unpushed_work(ws: Path) -> str:
+def unpushed_work(ws: Path, remotes: RemoteRefs | None = None) -> str:
     """What THIS tree holds that no remote has, as one line; empty when nothing.
 
     Scoped to the tree's own HEAD on purpose. A worktree shares the source's refs, and the
@@ -360,7 +447,7 @@ def unpushed_work(ws: Path) -> str:
     found: list[str] = []
     if status.stdout.strip():
         found.append(f"{len(status.stdout.strip().splitlines())} uncommitted paths")
-    why = not_on_a_remote(ws, "HEAD")
+    why = not_on_a_remote(ws, "HEAD", remotes)
     if why:
         branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ws, check=False).stdout.strip()
         found.append(f"commits on {branch or 'a detached HEAD'}: {why}")
@@ -849,9 +936,11 @@ def cmd_rm(args: argparse.Namespace) -> int:
     if not dest.exists():
         return clear_stale_registration(candidates, repo_name)
     info = classify(dest)
+    # One reading of the remotes serves both checks below: the tree's HEAD, then its branch.
+    remotes = RemoteRefs()
 
     if not args.force:
-        work = unpushed_work(dest) if info["kind"] != "not-a-repository" else ""
+        work = unpushed_work(dest, remotes) if info["kind"] != "not-a-repository" else ""
         if work:
             die(
                 f"{dest} holds work its remote does not have ({work}).\n"
@@ -892,7 +981,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
         # sits on a branch of its own, so -d kept every pushed workspace branch (two on 2026-11-21).
         # git still refuses -D for a branch checked out in any worktree, and says so.
         if branch and not args.keep_branch:
-            why = not_on_a_remote(source, f"refs/heads/{branch}")
+            why = not_on_a_remote(source, f"refs/heads/{branch}", remotes)
             if not why:
                 gone = run(["git", "branch", "-D", branch], cwd=source, check=False)
                 why = "" if gone.returncode == 0 else (gone.stderr.strip().splitlines() or ["git branch -D failed"])[0]
