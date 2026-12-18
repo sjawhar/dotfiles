@@ -1886,6 +1886,39 @@ class EnrollWhenUp(EnrollFixture):
         (enroll,) = self.calls_matching("enroll ")
         self.assertIn(f"--session-id {self.SID}", enroll)
 
+    def test_a_resumed_omp_enrolls_with_the_session_it_resumes_before_its_session_file(self) -> None:
+        """`omp --resume <uuid>` (cmd_new's resume_sid) enrolls the box under that session as soon
+        as it runs, with no session file and no wait: a resumed omp whose old directory is gone
+        asks whether to re-root before it writes that file, and 01a27705's box (2026-12-18) passed
+        the 120 s at that question and enrolled under its own name."""
+        result = self.when_up(f"omp {self.SID}")
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        (enroll,) = self.calls_matching("enroll ")
+        self.assertIn(f"--session-id {self.SID}", enroll)
+        self.assertIn(f"--runtime-id session-{self.SID}", enroll)
+        self.assertEqual(self.calls_matching("sleep "), [], "the launcher waited for a session file")
+        self.assertEqual((self.keydir / "enrollment-session").read_text(), f"{self.SID}\n")
+
+    def test_a_resume_naming_no_full_session_id_waits_for_the_session_file(self) -> None:
+        """A short prefix or anything else that is no full UUID is no session to enroll under: the
+        box waits for its omp's session file as a fresh one does, and enrolls with that file's id."""
+        for name in ("0192f3a4", "not-a-session", ""):
+            with self.subTest(name or "empty"):
+                self.reset_box()
+                result = self.when_up(f"omp '{name}'", STUB_SESSION_AT="3", STUB_SESSION_ID=self.SID)
+                self.assertIn("rc=0", result.stdout, result.stderr)
+                calls = self.calls.read_text().splitlines()
+                sleeps = [i for i, c in enumerate(calls) if c.startswith("sleep ")]
+                (enroll,) = [i for i, c in enumerate(calls) if c.startswith("enroll ")]
+                self.assertGreater(enroll, sleeps[2], "the launcher enrolled before the session file came")
+                self.assertIn(f"--session-id {self.SID}", calls[enroll])
+
+    def test_a_resume_id_is_ignored_for_another_command(self) -> None:
+        result = self.when_up(f"bash {self.SID}")
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        (enroll,) = self.calls_matching("enroll ")
+        self.assertNotIn("--session-id", enroll)
+
     def test_enroll_uses_the_reported_session_within_120s(self) -> None:
         """A fresh `-- omp` box has no transcript until its first reply, so before
         dispatch://INFRA-1720 its launcher found no id and enrolled it under the box's name (two
@@ -2424,6 +2457,15 @@ class CmdNew(EnrollFixture):
         self.assertEqual(list(keydir.iterdir()), [])
         self.assertEqual(self.calls_matching("enroll "), [])
         self.assertEqual([c for c in self.calls_matching("docker ") if " keygen " in c], [])
+
+    def test_a_box_resuming_a_session_enrolls_under_it_before_its_omp_reports_it(self) -> None:
+        """`agentbox new … -- omp --resume <uuid>` enrolls the box under the session it resumes,
+        though the box's omp never writes its session file here (as one waiting at its re-root
+        question has not): cmd_new hands the id it read for omp-session-live to the enrollment."""
+        keydir = self.new_box(f"omp --resume {self.SID}", STUB_LOGIN_STATUS="0")
+        (enroll,) = self.calls_matching("enroll ")
+        self.assertIn(f"--session-id {self.SID}", enroll)
+        self.assertEqual((keydir / "enrollment-session").read_text(), f"{self.SID}\n")
 
     def test_the_suite_writes_no_box_outside_its_temp_dir(self) -> None:
         """Each place the script writes a box to is this fixture's temp dir, and a launch's exit row
