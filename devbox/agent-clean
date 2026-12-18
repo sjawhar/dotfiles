@@ -124,8 +124,9 @@ and still within the guard age when its rm starts (read again, up to READS times
 the memory pressure waited out first. The next removing run moves back what a run left staged, found
 in .agent-clean-staging at every filesystem's root mount but a pseudo filesystem's (proc, sysfs,
 bpf, cgroup and the like), whatever the roots are now (one not of the run's user with mode 0700,
-which no run staged into, and a FUSE or network mount whose root it cannot read are passed over, and
-said), never over
+which no run staged into, is passed over, and said; a FUSE or network mount whose root it cannot
+read is passed over too, and said, and stops every prune, since what is staged there is not known),
+never over
 anything, and only to a path a step that stages directories could have chosen, judged as its roots
 are expanded: a directory the expansion of its setting reaches now is on the way to the path's
 nearest existing ancestor by device and inode, each part below it the expansion also has is the
@@ -150,12 +151,14 @@ their NSpid and start time), and a process's own links (cwd, root, exe, fd/N, so
 are followed as the kernel follows them; a procfs `self` whose process cannot be placed there makes
 the read incomplete. No walk or resolution stands for another's: every occurrence of a path, in
 every thread and process, is resolved again, and only what it resolves to is shared. What a walk
-reaches is held by the name the kernel gives it, for a thread of this mount namespace (a chrooted
-one too: its handles are named from this namespace's root); for a thread of another, whose names the
-kernel builds from that namespace's root, by its device and inode, and a path not there yet by the
-part that is, taken to the host through that view's mounts and confirmed by device and inode, or
-else by that part's device and inode with the next name, which keeps a directory of that name in
-it, staged or not. A chrooted process of this namespace is read as a view of its own, like a
+reaches is held by what it is, in every view: its device and inode, and for a path not there yet the
+part that is with the next name, which keeps a directory of that name in it by any spelling (a bind:
+/home of /mnt/nvme/home), staged or not (a parent that cannot be read keeps it, and fails the step).
+It is held by name too: the name the kernel gives it, for a thread of this mount namespace (a
+chrooted one too: its handles are named from this namespace's root); for a thread of another, whose
+names the kernel builds from that namespace's root, every alias that view's mounts give it, confirmed
+by device and inode. stale-tmp's root held by its inode keeps none of its entries by that alone, as
+a name of it does not. A chrooted process of this namespace is read as a view of its own, like a
 container's.
 
 The limit of reading arguments: what is covered are the paths a process names in its arguments,
@@ -721,14 +724,14 @@ class Scan:
 
     def hold_walked(self, cwd: int, root: int, text: str, thread: str,
                     hosts_of: Callable[[str, str], list[str] | None] | None = None) -> None:
-        """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held: by the name the
-        kernel gives it, a path not there yet by the part that is and the rest as named. For a thread
-        of another mount namespace (HOSTS_OF given), whose names the kernel builds from that
-        namespace's root: what it reaches whole is held by its device and inode; for a path not there
-        yet, the part that is is taken to the host through that view's mounts (HOSTS_OF), confirmed by
-        device and inode, and held by that name with the rest; failing that, the part that is and the
-        next name are held as an entry (Scan.entries), which keeps a directory of that name in it,
-        staged or not (named_entry)."""
+        """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held by what it is, in
+        every view: the device and inode of what it reaches whole; for a path not there yet, the part
+        that is and the next name, an entry (Scan.entries) that keeps a directory of that name in it,
+        staged or not (named_entry). So a directory named through another spelling of the same
+        directory (a bind: /home of /mnt/nvme/home) is held. It is held by name too: the name the
+        kernel gives it, with the rest, for a thread of this mount namespace; for one of another
+        (HOSTS_OF given), whose names the kernel builds from that namespace's root, each alias that
+        view's mounts give it (HOSTS_OF), confirmed by device and inode."""
         try:
             fd, rest = walk_from(cwd, root, text, thread)
         except OSError as e:  # a gone thread, too many links: nothing; anything else is not known
@@ -743,34 +746,31 @@ class Scan:
             return
         finally:
             os.close(fd)
-        if hosts_of is not None:
-            self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names")
-            if not rest:
-                return
-            for host in hosts_of(thread, where) or []:
-                try:
-                    here = os.stat(host)
-                except OSError:
-                    continue
-                if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
-                    self.hold(os.path.normpath(os.path.join(host, *rest)), "named")
-                    return
+        if rest:
             self.entries.setdefault((st.st_dev, st.st_ino, rest[0]), f"{text}, which {thread} names, names {rest[0]} "
-                                    f"in the directory it reaches, {where} in its view")
-        elif not where.startswith("/") or where.endswith(" (deleted)"):
-            self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names"
-                                   + (f", can appear only under {where}" if rest else ""))
+                                    f"in the directory it reaches, {where}")
         else:
-            self.hold(os.path.normpath(os.path.join(where, *rest)) if rest else where, "named")
+            self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names")
+        if hosts_of is None:
+            if where.startswith("/") and not where.endswith(" (deleted)"):
+                self.hold(os.path.normpath(os.path.join(where, *rest)) if rest else where, "named")
+            return
+        for host in hosts_of(thread, where) or []:  # every alias the view's mounts give, confirmed
+            try:
+                here = os.stat(host)
+            except OSError:
+                continue
+            if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
+                self.hold(os.path.normpath(os.path.join(host, *rest)) if rest else host, "named")
 
     def named_entry(self, path: str) -> str | None:
-        """Why PATH stays as an entry a process names in its parent (entries), or None. An error
-        reading the parent is no reason by itself: the guard has its own."""
+        """Why PATH stays as an entry a process names in its parent (entries), or None. A parent that
+        is gone holds no entry; OSError when it cannot be read: whether one is held is not known."""
         if not self.entries:
             return None
         try:
             st = os.stat(os.path.dirname(path))
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             return None
         return self.entries.get((st.st_dev, st.st_ino, os.path.basename(path)))
 
@@ -2251,37 +2251,40 @@ def stage(source: str, root: str, staging: str, name: str) -> None:
         os.close(parent)
 
 
-def stagings() -> list[str]:
+def stagings() -> tuple[list[str], list[str]]:
     """Every staging directory there is: .agent-clean-staging at the point of each mount of a
     filesystem's root (staging_dir stages nowhere else) this process's mount table shows, whatever the
     steps' roots are now (a leftover of an earlier setting too), except on a pseudo filesystem
     (PSEUDO_FILESYSTEMS), which no step stages on. AGENT_CLEAN_STAGING alone, when set, for a test.
-    OSError when one of them cannot be read (EPERM, EACCES): only its absence counts as none. Two
-    are passed over, and said: one not of the run's user with mode 0700 (staging_trusted), which no
-    run staged into (stage() checks its handle so), whoever made it; and a FUSE or network mount
-    whose own root cannot be read (a FUSE mount refusing root, a dead one, ENOTCONN), on which
-    nothing could have been staged either."""
+    OSError when one of them cannot be read (EPERM, EACCES): only its absence counts as none. One
+    that is not a directory of the run's user, which no run staged into (stage() checks its handle
+    so), whoever made it, is passed over, and said; one of the run's user at the wrong mode is
+    returned (restore_leftovers refuses it; staged() lists what is in it). A FUSE or network mount whose own root
+    cannot be read now (refusing root, dead, ENOTCONN) may hold what was staged while it could be:
+    its contents are not known, and it is returned apart, with why: (staging directories, mounts
+    whose staging directory cannot be read)."""
     override = os.environ.get("AGENT_CLEAN_STAGING")
     mounts = [] if override else [m for m in mountinfo("/proc/self/mountinfo") if m.root == "/" and m.fstype not in PSEUDO_FILESYSTEMS]
     candidates = [override] if override else []
+    unreadable: list[str] = []
     for m in mounts:
         if m.fstype.startswith(REMOTE_FILESYSTEMS):
             try:
                 _ = os.stat(m.point)
             except OSError as e:
-                say(f"not looking for what earlier runs left staged on {m.point} ({m.fstype}), which cannot be read: {e}")
+                unreadable.append(f"{m.point} ({m.fstype}), which cannot be read: {e}")
                 continue
         candidates.append(os.path.join(m.point, STAGING))
     found: list[str] = []
     for staging in sorted(set(candidates)):
         if not there(staging):
             continue
-        why = staging_trusted(staging)
-        if why:
-            say(f"not looking in {staging}: {why}, so no run staged into it")
+        st = os.lstat(staging)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            say(f"not looking in {staging}: not a directory of uid {os.geteuid()}, so no run staged into it")
             continue
-        found.append(staging)
-    return found
+        found.append(staging)  # one at the wrong mode is the run's user's still: recovery refuses it, said
+    return found, unreadable
 
 
 def there(path: str) -> bool:
@@ -2294,16 +2297,19 @@ def there(path: str) -> bool:
         return False
 
 
-def staged() -> list[tuple[str, str]]:
+def staged() -> tuple[list[tuple[str, str]], list[str]]:
     """Every directory staged now, in every staging directory (stagings), with the path it had; one
-    whose name does not say its path is left out. OSError when a staging directory cannot be read."""
+    whose name does not say its path is left out; and the mounts whose staging directory cannot be
+    read, where what is staged is not known (stagings). OSError when a staging directory cannot be
+    read."""
     found: list[tuple[str, str]] = []
-    for staging in stagings():
+    stagings_now, unreadable = stagings()
+    for staging in stagings_now:
         for e in sorted(os.listdir(staging)):
             path = quarantined_from(os.path.join(staging, e))
             if path is not None:
                 found.append((os.path.join(staging, e), path))
-    return found
+    return found, unreadable
 
 
 def root_part(name: str, pattern: str) -> bool:
@@ -2398,11 +2404,18 @@ def restore_leftovers() -> bool:
     (its old name taken, say), which stays staged, under its name, for the next run."""
     ok = True
     try:
-        found_stagings = stagings()
+        found_stagings, unreadable = stagings()
     except OSError as e:
         say(f"FAILED: cannot find what earlier runs left staged: {e}")
         return False
-    for staging in found_stagings:  # there, and trusted (stagings)
+    for mount in unreadable:
+        say(f"not looking for what earlier runs left staged on {mount}")
+    for staging in found_stagings:  # there, and the run's user's (stagings)
+        why = staging_trusted(staging)
+        if why:  # at the wrong mode: not as a run left it
+            say(f"FAILED: {why}; what is staged there is not restored")
+            ok = False
+            continue
         try:
             found = [os.path.join(staging, e) for e in sorted(os.listdir(staging))]
         except OSError as e:
@@ -2668,7 +2681,11 @@ class Step:
         user = scan.user_of(path) or scan.backing_over(path)
         if user is not None:
             return ("held", f"a process holds {user}")
-        entry = scan.named_entry(path)
+        try:
+            entry = scan.named_entry(path)
+        except OSError as e:
+            self.ok = False
+            return ("unknown", f"whether a process names it cannot be told: its parent cannot be read: {e}")
         if entry is not None:
             return ("held", f"a process names it: {entry}")
         return None
@@ -2865,9 +2882,13 @@ def step_worktrees(step: Step) -> None:
             say("FAILED: a worktree removed held a .git that cannot be read or resolved; its repository is not pruned")
             step.ok = False
         try:
-            now = staged()
+            now, unreadable = staged()
         except OSError as e:
             say(f"FAILED: `git worktree prune` not run: cannot list what is staged: {e}")
+            step.ok = False
+            return
+        if unreadable:  # what is staged there is not known: it may be one of these repositories' worktrees
+            say(f"FAILED: `git worktree prune` not run: cannot tell what is staged on {'; '.join(unreadable)}")
             step.ok = False
             return
         for repo, common in targets.items():
@@ -3073,7 +3094,7 @@ def step_stale_tmp(step: Step) -> None:
                               if rel != "." else [])
             found: list[str] = []
             held = guard.inodes if guard is not None else {}
-            for c in chain:
+            for c in chain[1:]:  # ROOT itself held reaches none of its entries by that alone (tree_over)
                 try:
                     st_c = os.lstat(c)
                 except OSError:
@@ -3096,7 +3117,7 @@ def step_stale_tmp(step: Step) -> None:
                 step.not_entered["unreadable"] += 1
                 dirs[:] = []
                 continue
-            if (at.st_dev, at.st_ino) in guard.inodes:
+            if here != root and (at.st_dev, at.st_ino) in guard.inodes:  # ROOT itself: as tree_over
                 inode_trees.append(here)
             # A directory moved after the walk opened it (under a held working directory, say) is
             # no longer where its path says: the guard would judge the wrong place.
