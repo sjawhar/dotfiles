@@ -6,7 +6,7 @@
       "name": "omp-plugins",
       "dependencies": {
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#228954889c3fafdce1c1abeb317538ac8499e1d6",
-        "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.3.4",
+        "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.3.5",
         "@sjawhar/pi-envoy": "25.2.0",
         "@sjawhar/pi-legion": "27.0.0",
         "ctx-memory": "github:sjawhar/ctx-memory#v0.4.14",
@@ -152,7 +152,7 @@
 
     "@silvia-odwyer/photon-node": ["@silvia-odwyer/photon-node@0.3.4", "", {}, "sha512-bnly4BKB3KDTFxrUIcgCLbaeVVS8lrAkri1pEzskpmxu9MdfGQTy8b8EgcD83ywD3RPMsIulY8xJH5Awa+t9fA=="],
 
-    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#e006559", {}, "sjawhar-knives-e006559", "sha512-VrsFuxCOQXBDjdN8LtqPEkf12R1RbpiappA4qd3rV3DZeNqwKLt8UlJeO7xvJEFXTN249OJ9vWHp7gv1Ra4M3w=="],
+    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#e44f003", {}, "sjawhar-knives-e44f003", "sha512-cyJFXr3XjWoj774nHv9FHptc1nbAKLDq0QNGZE5IFEOKUCHcoQ+rB2wi2v1s4B6gq+p1p1s9mH39lP8IzB1Z3g=="],
 
     "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@25.2.0", "", {}, "sha512-fFE6kNsWYqwGtcwUIcnAI2aqkVVxO7OA41lzoDwWT5yHk0rQd7C7o4e2dFqOEkjcNdnRAwnBKkpMMU2T2uBOPg=="],
 
