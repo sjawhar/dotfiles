@@ -34,9 +34,10 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   (of any of its threads), executable, an open file (in any thread's fd table) or a mapped file of a
   process, or a path in its arguments or environment (a `TMPDIR`, an `AGENT_SESSION_SCRATCH`). An
   argument or environment value is held whole, and in its pieces split at `=`, `:` and `,`, so a name
-  with a space or a comma counts. A process whose main thread has exited, or is exiting, is read
-  through its other threads, the next one when the one read starts exiting during the read, and a
-  live thread that cannot be read makes the scan incomplete;
+  with a space or a comma counts; a piece of 4,096 bytes or more, which the kernel refuses whole, is
+  only walked a directory at a time, as `mkdir -p` follows it. A process whose main thread has
+  exited, or is exiting, is read through its other threads, the next one when the one read starts
+  exiting during the read, and a live thread that cannot be read makes the scan incomplete;
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
   ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. The
   table of every network namespace any thread is in is read through a live thread in it, the next
@@ -53,7 +54,12 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   that kept changing while it was read (git) was seen to hold, is held by the device and inode its
   `/proc` link gives. Before its `rm` a candidate is walked on its own filesystem and kept when it
   is, or holds, such an object; only an object whose inode cannot be known stops the read. A
-  chrooted process's paths are taken from under its root, and one outside it is held by its inode.
+  chrooted process's paths are taken from under its root, and one outside it is held by its inode
+  (a later range of a mapped file, which has no link of its own, adds nothing). A process in another
+  root or pid namespace (every box's, Chrome's sandbox) is read as any other, its arguments and
+  environment walked from its threads' roots and working directories; a name of it that cannot be
+  placed on the host (a `/proc/self` of its own pid namespace, as `/dev/stderr` leads to) holds
+  nothing more and does not stop the read.
   An overlay's lower, upper, work and data directories are held as its options name them and at
   their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;
@@ -67,7 +73,11 @@ it was about, and the run exits 1. What processes hold is read for this user's p
 process names its paths as its mount namespace sees them, so each is also held at the host path that
 namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
-memory, files and working directory), holds nothing and is skipped. A container's process that
+memory, files and working directory), holds nothing and is skipped. An open file or a map gone when
+it is looked at may have moved to a number or range not read yet: the process is read again whole,
+and on its last read the fd table or the maps are listed again, what they list that they did not is
+read too, and one listed again is looked at again (up to 10 times; past that the read is
+incomplete). A container's process that
 cannot be read blocks only the directories at, under or above the host paths its namespace's mounts
 show: each is kept, logged with what blocked it, and the rest go on. A host process that cannot be
 read, or one whose namespace's mounts cannot be read, keeps everything its step would remove.

@@ -2408,6 +2408,335 @@ class HostScan(unittest.TestCase):
             self.assertEqual(m.inode_held(str(a), scan)[0], "held")
             self.assertIsNone(m.inode_held(str(b), scan))
 
+    def test_a_folder_a_view_names_is_kept_whatever_bind_spells_it(self) -> None:
+        # Sol's check of 7e1df33f, and its reader's real bind (fx4 with the view's /workspace on a
+        # filesystem mounted twice): the translation held only the first alias, and the folder,
+        # spelled through the second, went. Every confirmed alias is held now, and the parent and
+        # name. The second mount: this machine's own (a pod's /work and /tmp), or a bind made with sudo
+        # (CI), made before the scratch /proc copies this machine's mount table.
+        with tempfile.TemporaryDirectory() as top:
+            tmp = os.path.join(top, "t")
+            os.mkdir(tmp)
+            alias, _ = alias_for(self, Path(tmp))
+            try:
+                self.view_names_through(tmp, alias)
+            finally:
+                if alias == Path(f"{tmp}-bind"):  # one made here: undone before the directory goes
+                    _ = subprocess.run(["sudo", "-n", "umount", "-l", str(alias)], check=False)
+
+    def view_names_through(self, tmp: str, alias: Path) -> None:
+        """fx4 for test_a_folder_a_view_names_is_kept_whatever_bind_spells_it: the folder staged and
+        judged spelled through ALIAS, another mount of TMP."""
+        view = Path(tmp) / "viewroot"
+        active = view / "workspace" / "sessions" / "active"
+        (active / "work").mkdir(parents=True)
+        (view / "workspace" / "deep").mkdir()
+        inside = bind_alias(view / "workspace")
+        assert inside is not None
+        m = self.scratch_view_module(tmp, view / "workspace" / "deep", b"tool\0../sessions/active\0", workspace=inside[1])
+        empty = m.Scan()
+        empty.finish()
+        reads = [empty]
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if reads:
+                return reads.pop()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            return scan
+
+        spelled = alias / "viewroot" / "workspace" / "sessions"  # the folder through the other mount
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(alias / ".staging")}), \
+                mock.patch.object(m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = m.Step("session-tmp", True)
+            _ = step.take(str(spelled / "active"), str(spelled))
+            step.flush()
+        self.assertTrue((active / "work").is_dir(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
+
+    def test_a_folder_a_view_starts_naming_after_the_first_read_is_kept_when_staged(self) -> None:
+        # The reader of eaefca75 (fx4): the read that decides a staged folder walks after the move, so
+        # the walk stops at the parent with the folder's name left over; held by the parent's inode,
+        # nothing kept the folder, and it went. A process of another mount namespace that starts
+        # naming it after take()'s read now keeps it by the parent and the name; one of this
+        # namespace, chrooted, by the name, as before.
+        cases = {
+            "another namespace, a relative argument": (False, b"tool\0../sessions/active\0", b"", "workspace/sessions"),
+            "this namespace, chrooted, a relative argument": (True, b"tool\0../sessions/active\0", b"", "workspace/sessions"),
+            "another namespace, LOOKUP= with a tail not there yet": (
+                False, b"tool\0", b"LOOKUP=/workspace/reference/../active/not-created\0", "sessions"),
+        }
+        for case, (same, args, environ, parent) in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                view = Path(tmp) / "viewroot"
+                sessions = view / parent
+                active = sessions / "active"
+                (active / "work").mkdir(parents=True)
+                (view / "workspace" / "deep").mkdir(parents=True)
+                (view / "sessions" / "x").mkdir(parents=True)
+                (view / "workspace" / "reference").symlink_to("/sessions/x")  # absolute: right only inside the view
+                m = self.scratch_view_module(tmp, view / "workspace" / "deep", args, same, environ)
+                empty = m.Scan()
+                empty.finish()
+                reads = [empty]
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False, m: Any = m, reads: list[Any] = reads) -> Any:
+                    if reads:
+                        return reads.pop()  # the first read: before the process names the folder
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    return scan
+
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(Path(tmp) / ".staging")}), \
+                        mock.patch.object(m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = m.Step("session-tmp", True)
+                    _ = step.take(str(active), str(sessions))
+                    step.flush()
+                self.assertTrue((active / "work").is_dir(), out.getvalue())
+                self.assertEqual((step.removed, step.kept["held"]), (0, 1), out.getvalue())
+
+    def test_a_relative_argument_in_another_namespace_is_looked_up_from_its_working_directory(self) -> None:
+        # A process in another mount namespace (its root the scratch viewroot), its working directory
+        # /workspace/deep in its view, names ../sessions/active: that is spelled from its root as
+        # /workspace/deep/../sessions/active and looked up there, so what it reaches is held by its
+        # inode. (The /sessions/active inside the argument names nothing in the view.)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "workspace" / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace" / "deep").mkdir()
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+                (at / "cwd").unlink()
+                (at / "cwd").symlink_to(view / "workspace" / "deep")  # named from the namespace's root, its own root under it
+            _ = (d / "cmdline").write_bytes(b"tool\0../sessions/active\0")
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+
+    def test_a_text_path_in_another_namespace_is_looked_up_as_its_kernel_would(self) -> None:
+        # Sol's check of 26d56ef4, in another mount namespace: /workspace/reference/../active, taken
+        # to the host as text (normalized), named another place than the process's kernel reaches,
+        # /sessions/active in its view. That is looked up through its root now and held by its inode.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace").mkdir()
+            (view / "workspace" / "reference").symlink_to("/sessions/active")  # absolute: right only inside the view
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/reference/../active\0")
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+            self.assertEqual(m.inode_held(str(active), scan)[0], "held")
+
+    def test_a_text_path_not_there_yet_holds_its_nearest_ancestor(self) -> None:
+        # Sol's check of 89025bc8, as Main settled it: a text path under a hidden mount that gives
+        # ENOENT through a live thread's root (/proc/<tid>/root/...) names a path not there yet, a
+        # Bazel output not written yet, which can appear only under its nearest ancestor that is. That
+        # directory is held by its inode: the candidate holding it stays, another goes. (Before, the
+        # ENOENT asked whether the path's own parent was leaving, which a missing one always is.)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"  # the thread's root, holding both candidates: its /workspace/stack is a
+            a, b = view / "a", view / "b"
+            for d in (a / "sub", b / "x"):
+                d.mkdir(parents=True)
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            (view / "workspace").mkdir(parents=True)
+            (view / "workspace" / "stack").symlink_to(os.path.relpath(a, view / "workspace"))
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/stack/sub/not-written-yet/out.o\0")
+            _ = (d / "mountinfo").write_text(
+                "10 9 0:99 / / rw - tmpfs tmpfs rw\n"
+                f"11 10 {dev} / /workspace rw - ext4 /dev/x rw\n12 11 {dev} /a /workspace/stack rw - ext4 /dev/x rw\n"
+                "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("not there yet" in why for why in scan.inodes.values()), scan.inodes)
+            self.assertEqual(m.inode_held(str(a), scan)[0], "held")
+            self.assertIsNone(m.inode_held(str(b), scan))
+
+    def test_a_text_path_resolves_its_absolute_symlinks_in_its_own_root(self) -> None:
+        # Sol's check of 8de8a5f4: a text path stat'ed as /proc/<tid>/root/... resolves an absolute
+        # symlink on the way against this process's root, not the thread's. Now it is opened with
+        # openat2(RESOLVE_IN_ROOT) from the thread's root: a link to /only-in-view, which is there only
+        # in its view (and leads into candidate b), holds b.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"  # the thread's root, holding both candidates
+            a, b = view / "a", view / "b"
+            (a / "sub").mkdir(parents=True)
+            (b / "x").mkdir(parents=True)
+            _ = (b / "x" / "payload").write_text("x", encoding="utf-8")
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            (view / "workspace").mkdir(parents=True)
+            (view / "workspace" / "stack").symlink_to(os.path.relpath(a, view / "workspace"))
+            (view / "only-in-view").symlink_to(os.path.relpath(b / "x" / "payload", view))
+            (a / "sub" / "ln").symlink_to("/only-in-view")  # absolute: right only inside the view
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"tool\0/workspace/stack/sub/ln\0")
+            _ = (d / "mountinfo").write_text(
+                "10 9 0:99 / / rw - tmpfs tmpfs rw\n"
+                f"11 10 {dev} / /workspace rw - ext4 /dev/x rw\n12 11 {dev} /a /workspace/stack rw - ext4 /dev/x rw\n"
+                "13 12 0:88 / /workspace/stack rw - tmpfs tmpfs rw\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertEqual(m.inode_held(str(b), scan)[0], "held")
+
+    def test_a_working_directory_read_as_deleted_still_resolves_its_arguments(self) -> None:
+        # Sol's check of 0a9754f8: a relative argument was skipped when the working directory read
+        # "(deleted)", though its handle still reaches its parent through `..`. It is resolved through
+        # the handle now. (Stood in for: a directory whose name ends " (deleted)".)
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "workspace" / "sessions" / "active"
+            active.mkdir(parents=True)
+            gone = view / "workspace" / "gone (deleted)"
+            gone.mkdir()
+            scan = self.scratch_view_process(tmp, gone, b"tool\0../sessions/active\0")
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+
+    def test_an_environment_path_not_there_yet_holds_its_existing_part_in_its_view(self) -> None:
+        # Sol's check of 525c6431: LOOKUP=/workspace/reference/../active/not-created in another
+        # namespace, where the view's absolute symlink makes the existing part sessions/active and the
+        # host text translation differs; the lookup returned on ENOENT. Environment paths are walked
+        # from the thread's root as arguments are now, a missing tail held under what is there.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "sessions" / "x").mkdir()
+            (view / "workspace").mkdir()
+            (view / "workspace" / "reference").symlink_to("/sessions/x")  # absolute: right only inside the view
+            scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0",
+                                             environ=b"LOOKUP=/workspace/reference/../active/not-created\0")
+            self.assertEqual(scan.problems, [])
+            held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino, "not-created"), scan.entries)
+
+    def scratch_view_process(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"") -> Any:
+        """A scan of a scratch /proc holding process 4242, its root the scratch viewroot under TMP, its
+        working directory CWD, its arguments ARGS and environment ENVIRON; in another mount namespace,
+        or with SAME_NAMESPACE this one, chrooted."""
+        m = self.scratch_view_module(tmp, cwd, args, same_namespace, environ)
+        scan = m.Scan()
+        m.scan_host(scan)
+        scan.finish()
+        return scan
+
+    def test_a_chrooted_process_of_this_namespace_resolves_its_arguments_in_its_root(self) -> None:
+        # Sol's check of 0a9754f8: a process in this mount namespace with a root of its own was
+        # resolved against the cleaner's root. Its link to /sessions/active, right only inside its
+        # root, reaches the active it holds now.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            active = view / "sessions" / "active"
+            active.mkdir(parents=True)
+            (view / "workspace").mkdir()
+            (view / "workspace" / "link").symlink_to("/sessions/active")  # absolute: right only inside its root
+            scan = self.scratch_view_process(tmp, view / "workspace", b"tool\0link\0", same_namespace=True)
+            self.assertIsNotNone(scan.user_of(str(active)), scan.problems)  # by name: its handles are named from this namespace's root
+
+    def test_a_chrooted_process_is_translated_from_under_its_root(self) -> None:
+        # Review of 0adabee5: the host reads a chrooted process's working directory from its
+        # namespace's root (<jail>/scratch/...), while its mountinfo is from the chroot (/scratch) and
+        # leaves out the mounts outside it: the path had no host path, and its directory was removed.
+        # A path outside the root has no known host path: the read is not complete.
+        with tempfile.TemporaryDirectory() as tmp:
+            jail = Path(tmp) / "jail"
+            jail.mkdir()
+            for case, cwd in (("inside", f"{jail}/scratch/session-tmp/abc"), ("outside", "/elsewhere/x")):
+                with self.subTest(case=case):
+                    proc = Path(tmp) / case
+                    (proc / "self").mkdir(parents=True)
+                    _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                                                 "2 1 259:3 / /mnt/scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+                    (proc / "net").mkdir()
+                    _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+                    d = proc / "4242"
+                    for where in (d, d / "task" / "4242"):
+                        (where / "ns").mkdir(parents=True)
+                        (where / "ns" / "mnt").symlink_to("mnt:[1]")
+                        (where / "fd").mkdir()
+                        (where / "root").symlink_to(jail)
+                        (where / "cwd").symlink_to(cwd)
+                        _ = (where / "stat").write_text("4242 (x) S 1 1 1\n", encoding="utf-8")
+                        _ = (where / "mountinfo").write_text("11 10 259:3 /sami /scratch rw - ext4 /dev/nvme0n3 rw\n", encoding="utf-8")
+                    (d / "exe").symlink_to(f"{jail}/usr/bin/sh")
+                    for name in ("cmdline", "environ", "maps"):
+                        _ = (d / name).write_text("", encoding="utf-8")
+                    with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                        m = load_agent_clean()
+                    scan = m.Scan()
+                    m.scan_host(scan)
+                    scan.finish()
+                    if case == "inside":
+                        self.assertEqual(scan.problems, [])
+                        self.assertIsNotNone(scan.user_of("/mnt/scratch/sami/session-tmp/abc"))
+                    else:
+                        self.assertTrue(scan.problems)  # read through the process, and through its thread
+                        for problem in scan.problems:
+                            self.assertIn(f"holds /elsewhere/x, outside its root {jail}", problem)
+
     def scratch_view_module(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"",
                             workspace: str = "/") -> Any:
         """agent-clean, reading a scratch /proc holding process 4242 of another view: its root the scratch
@@ -2483,10 +2812,9 @@ class HostScan(unittest.TestCase):
         # its root /proc/2351899/fdinfo: where that is on the host is not known" (375 such lines:
         # Chrome's sandbox chroots into an empty /proc/self/fdinfo), and 132 each for a container's
         # libraries. A second range of a mapped file has no link of its own, so its name was translated,
-        # and outside the root it cannot be. A process in another root or pid namespace is held now by
-        # device and inode through its links (working directory, root, executable, fds, maps), whatever
-        # names they have; a name without a link, and the paths in its arguments and environment, are
-        # not read.
+        # and outside the root it cannot be: it adds nothing now (its first range's link holds the
+        # file, by device and inode). The reader of 514da67a: a pseudo map ([heap]) has no map_files
+        # entry, and 43693be7 looked for one. Its arguments and environment are read, as any process's.
         with tempfile.TemporaryDirectory() as tmp:
             view = Path(tmp) / "viewroot"
             (view / "workspace" / "deep").mkdir(parents=True)
@@ -2500,23 +2828,77 @@ class HostScan(unittest.TestCase):
             (d / "map_files").mkdir()
             (d / "map_files" / "1000-2000").symlink_to(chrome)
             _ = (d / "maps").write_text(f"00001000-00002000 r-xp 00000000 00:00 0 {chrome}\n"
-                                        f"00003000-00004000 r--p 00002000 00:00 0 {chrome}\n", encoding="utf-8")
+                                        f"00003000-00004000 r--p 00002000 00:00 0 {chrome}\n"
+                                        "00005000-00006000 rw-p 00000000 00:00 0 [heap]\n", encoding="utf-8")
             scan = m.Scan()
             m.scan_host(scan)
             scan.finish()
             self.assertEqual(scan.problems, [])
-            for held in (chrome, view / "workspace" / "deep"):
-                st = os.stat(held)
-                self.assertIn((st.st_dev, st.st_ino), scan.inodes, held)
-            st = os.stat(named)
-            self.assertNotIn((st.st_dev, st.st_ino), scan.inodes)
-            self.assertIsNone(scan.user_of(str(named)))
+            st = os.stat(chrome)
+            self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+            st = os.stat(named)  # named in its arguments and environment: walked, and held
+            self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+
+    def test_an_open_file_of_a_process_in_another_root_keeps_its_old_siblings(self) -> None:
+        # The reader of 514da67a: 43693be7 held a process in another root or pid namespace by inode
+        # only, so an old sibling of a file it holds open, which stale-tmp keeps (the process may open
+        # it again by name), went. Its names are taken to the host again wherever they can be placed.
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp)
+            while not os.path.ismount(mount):
+                mount = mount.parent
+            rel = os.path.relpath(tmp, mount)  # the view's /workspace is the test filesystem's root
+            view = Path(tmp) / "viewroot"
+            (view / "workspace" / "deep").mkdir(parents=True)
+            spelled = view / "workspace" / rel / "stale" / "open"  # its fd, as its namespace names it
+            spelled.parent.mkdir(parents=True)
+            _ = spelled.write_text("x", encoding="utf-8")
+            (Path(tmp) / "stale").mkdir()
+            m = self.scratch_view_module(tmp, view / "workspace" / "deep", b"tool\0")
+            fd = Path(tmp) / "proc" / "4242" / "fd" / "3"
+            fd.unlink()
+            fd.symlink_to(spelled)
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(scan.files_held_in(str(Path(tmp) / "stale"), tmp), scan.files)
+
+    @unittest.skipIf(IS_ROOT, "this runs as this user")
+    def test_a_users_dry_run_passes_over_a_link_it_may_not_stat(self) -> None:
+        # The reader of 514da67a: as a user, a stat of a map_files link can give EPERM, and with a name
+        # outside the process's root that made a user's dry run incomplete. Without root, a link this
+        # user may not stat is passed over, as any path it may not see is.
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            (view / "workspace" / "deep").mkdir(parents=True)
+            chrome = Path(tmp) / "chrome"  # outside its root
+            _ = chrome.write_text("x", encoding="utf-8")
+            m = self.scratch_view_module(tmp, view / "workspace" / "deep", b"tool\0")
+            d = Path(tmp) / "proc" / "4242"
+            (d / "map_files").mkdir()
+            link = d / "map_files" / "1000-2000"
+            link.symlink_to(chrome)
+            _ = (d / "maps").write_text(f"00001000-00002000 r-xp 00000000 00:00 0 {chrome}\n", encoding="utf-8")
+            real_stat = os.stat
+
+            def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == str(link):
+                    raise PermissionError(1, "Operation not permitted", str(path))
+                return real_stat(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "stat", side_effect=stat):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
 
     def test_a_process_in_another_pid_namespace_names_its_own_fds_in_dev_stderr(self) -> None:
         # The dry run of a05083af: "/dev/stderr, which /proc/76228 names, cannot be resolved as it
         # would: [Errno 18] cannot place /proc/76228 in the procfs its /proc/self is on", a process in
-        # another pid namespace. Its texts are not read now: /dev/stderr is its own fd 2, which its fd
-        # links hold, and what they reach is held by device and inode.
+        # another pid namespace. A path such a process's walk cannot place names nothing now
+        # (/dev/stderr is its own fd 2, which its fd links hold). And a [heap] map, which has no
+        # map_files entry, adds nothing (the reader of 514da67a).
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
             (dead / "sub").mkdir(parents=True)
@@ -2527,6 +2909,7 @@ class HostScan(unittest.TestCase):
                 (at / "ns").mkdir()
                 (at / "ns" / "pid").symlink_to("pid:[4026532999]")
             _ = (d / "cmdline").write_bytes(b"tool\0--log\0/dev/stderr\0")
+            _ = (d / "maps").write_text("00005000-00006000 rw-p 00000000 00:00 0 [heap]\n", encoding="utf-8")
             with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
                                               "AGENT_CLEAN_PROC_LINKS": "1"}):
                 m = load_agent_clean()
