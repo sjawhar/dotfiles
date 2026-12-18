@@ -23,13 +23,17 @@ follows it),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a live thread in it, one that is
 still in it after the read). Run as root, that one read of the host's /proc covers every
-container's processes too (every agent box is one): a process in another mount namespace names its
-paths as that namespace sees them, so each is held both as named and as the host path its view's
-mountinfo gives it (the mount at or above it, to the same device's directory wherever the host
-mounts it); a view is a mount namespace and a root, and each thread is read through its own. The
-kernel names a working directory, root, fd or map from the namespace's root, and a chrooted view's
-mountinfo is from under its root, so such a path is first taken from under the view's root; one
-outside it has no known host path and makes the scan incomplete. Each mount of such a view is held
+container's processes too (every agent box is one). A process in another root or pid namespace
+than this one's (a container's, a chrooted sandbox such as Chrome's) is held only by device and
+inode, through its links (each thread's working directory and root, its executable, each fd and
+each map_files entry, a stat through each following it whatever name the kernel gives), plus what
+its view's mounts reach (below); a name of it that cannot be placed on the host is no reason the
+read is incomplete, and the paths in its arguments and environment are not read (a magic
+/proc/self path in another pid namespace, /dev/stderr, is its own fd, which its fd links cover).
+A process in another mount namespace with this root and pid namespace names its paths as that
+namespace sees them, so each is held both as named and as the host path its view's mountinfo gives
+it (the mount at or above it, to the same device's directory wherever the host mounts it); a view
+is a mount namespace and a root, and each thread is read through its own. Each mount of such a view is held
 as in use, one another is stacked on too, and so is the directory it is mounted on (through its
 parent mount, by mount ID); a path is on the mount the kernel's walk reaches: from the root, into
 the mount mounted at each prefix on the mount reached so far, and onto each mount stacked there
@@ -46,12 +50,13 @@ device and inode a stat of its /proc link gives (a text path, stat'ed through th
 that is not there yet holds its nearest ancestor that is), as is everything a process that kept changing
 while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
 walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
-inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. An fd gone
-when it is looked at (ENOENT) may have been moved to a number the read has not listed (dup2, then
-close): the whole process is read again, as one that changed while it was read. On the read that
-settles it, an fd gone at its look is skipped only when its table, listed again, no longer has its
-number; while the number is listed again (closed and taken by another open, as a database does all
-the time, or a handle moved onto it) it is looked at again as what it is now, up to FD_LOOKS (10)
+inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. An fd or
+map gone when it is looked at (ENOENT) may have been moved to a number or range the read has not
+listed (dup2, then close; a remap): the whole process is read again, as one that changed while it
+was read. On the read that settles it, an fd or map gone at its look is skipped only when its
+table, or its process's maps, listed again, no longer have it (closed, unmapped: it holds nothing at
+that look); while it is listed again (closed and taken by another open, as a database does all the
+time, or a handle moved onto it) it is looked at again as what it is now, up to FD_LOOKS (10)
 times. A link whose name is longer than the kernel gives (over PATH_MAX) is held by the device and
 inode a stat through it reaches. An overlay's lower,
 upper, work and data directories are held as trees in use,
@@ -255,6 +260,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -508,8 +514,10 @@ def run(args: list[str], cwd: str | None = None, timeout: int = 600,
         stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
     """ARGS' result, with STDIN as its input, or None when it could not be run or ran past TIMEOUT."""
     try:
+        # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
         return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
-                              check=False, stdin=None if stdin is not None else subprocess.DEVNULL)
+                              check=False, stdin=None if stdin is not None else subprocess.DEVNULL,
+                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -956,8 +964,10 @@ class Scan:
         return directory in self.files or (directory == root and root in self.trees)
 
 
-# This process's own mount namespace, to tell a thread of another (Scan.add_from).
+# This process's own mount namespace, to tell a thread of another (Scan.add_from), and its pid
+# namespace, to tell a process of another (scan_host).
 OWN_NS = os.readlink(os.path.join(PROC, "self", "ns", "mnt")) if REAL_PROC else ""
+OWN_PIDNS = os.readlink(os.path.join(PROC, "self", "ns", "pid")) if REAL_PROC else ""
 PROC_SUPER_MAGIC = 0x9FA0
 PROC_ROOT_INO = 1
 
@@ -1488,6 +1498,20 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
     scan.problems.append(f"{last} (gone at each of {FD_LOOKS} looks, its number listed again each time)")
 
 
+def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> None:
+    """Give ADD the mapped file PATH, through its map_files LINK. A map gone at its look whose range
+    the process's maps list again is looked at again (Reopened), up to FD_LOOKS times, as read_fd
+    looks at an fd; one they no longer list was unmapped, and holds nothing at that look."""
+    last = f"{link} ({path}) vanished while its thread lives"
+    for _ in range(FD_LOOKS):
+        try:
+            add(path, "file", link)
+            return
+        except Reopened as e:
+            last = str(e)
+    scan.problems.append(f"{last} (gone at each of {FD_LOOKS} looks, its range listed again each time)")
+
+
 class UnreadThread(Exception):
     """A live thread of a process that could not be read: TASK, its directory, and ERROR, why."""
 
@@ -1500,7 +1524,8 @@ class UnreadThread(Exception):
 def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                threads: Callable[[str], None] | None = None,
                view_of: Callable[[str], Callable[..., None]] | None = None,
-               hosts_of: Callable[[str, str], list[str] | None] | None = None, settling: bool = True) -> None:
+               hosts_of: Callable[[str, str], list[str] | None] | None = None, settling: bool = True,
+               texts: bool = True) -> None:
     """Every path the process at D (read through SRC, a live thread when its main thread has exited)
     holds, given to ADD with its kind: working directory, executable and root; each live thread's
     working directory and root, and its fd table when it has one of its own, given to the adder
@@ -1510,7 +1535,9 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     adder can check what it is. OSError when a part read through SRC cannot be read; UnreadThread when
     a live thread cannot be read (or its view). A thread that is leaving, or leaves while it is read,
     holds nothing it will use and is skipped. SETTLING: this is the read that settles a process that
-    kept changing (read_fd); Changed when the process changed while it was read."""
+    kept changing (read_fd); Changed when the process changed while it was read. Without TEXTS (a
+    process in another root or pid namespace than this one's) the paths in its arguments and
+    environment are not read: its kernel's links are all that is held."""
     for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
         link = os.path.join(src, name)
         held = link_name(scan, link)
@@ -1562,20 +1589,25 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                 # By the device and inode maps gives it, not its name alone: a file replaced at the
                 # same name and mapped again is another file. map_files is the process's (a thread has none).
                 mapping = (parts[3], parts[4], parts[5])
-                add(parts[5], "file", None if mapping in mapped else os.path.join(d, "map_files", map_range(parts[0])))
+                if mapping in mapped:
+                    add(parts[5], "file")
+                else:
+                    read_map(scan, add, parts[5], os.path.join(d, "map_files", map_range(parts[0])))
                 mapped.add(mapping)
+    if not texts:  # a process in another root or pid namespace: its names are not resolved here
+        return
     add_cmdline(scan, src, add)
-    texts = set(walked_args(src))
+    named = set(walked_args(src))
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="surrogateescape"), env=True):
                 if nameable(path):  # a longer one is only walked
                     add(path, "named")
-                texts.add(path)  # an absolute one, walked from each thread's root as an argument is
+                named.add(path)  # an absolute one, walked from each thread's root as an argument is
     walked: list[str] = []
     while live:  # each argument and absolute environment path, as each live thread's kernel resolves it
         for thread in live:
-            scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), sorted(texts), thread, hosts_of)
+            scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), sorted(named), thread, hosts_of)
         walked += live
         # One that shared src's fs and has unshared it since (CLONE_FS; it cannot share one again)
         # may be somewhere else now: it is walked too.
@@ -1680,13 +1712,13 @@ def scan_host(scan: Scan) -> None:
                     reader = live_dir(owner)
                     if reader is None:
                         return  # every thread of it is leaving
+                    if not settling[0] and not own_fd(link):
+                        # What replaced it (a remap, an exec) was never read: read it all again.
+                        raise Changed(f"{link} ({path}) was gone at its look")
                     with open(os.path.join(reader, "maps"), "rb") as f:
                         if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
-                            if settling[0]:  # its inode cannot be known any more: its process's stop
-                                scan.problems.append(f"{link} ({path}) was unmapped while process {owner} kept changing")
-                                return
-                            # What replaced it (a remap, an exec) was never read: read it all again.
-                            raise Changed(f"{link} ({path}) is no longer mapped")
+                            return  # unmapped since: it holds nothing at this look
+                    raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again
                 except (FileNotFoundError, ProcessLookupError):
                     pass  # gone or going: asked below
                 except OSError as err:
@@ -1762,16 +1794,35 @@ def scan_host(scan: Scan) -> None:
             return None
         return spaces.to_host(key, where)
 
+    def foreign(view: tuple[str, int, int] | None, through: str) -> bool:
+        """Whether the thread at THROUGH, of VIEW, has another root or pid namespace than this
+        process's. OSError when its pid namespace cannot be read."""
+        if view is not None and view[1:] != spaces.own_root:
+            return True
+        ns_pid = os.path.join(through, "ns", "pid")
+        return (os.readlink(ns_pid) if REAL_PROC or os.path.islink(ns_pid) else OWN_PIDNS) != OWN_PIDNS
+
     def adder(view: tuple[str, int, int] | None, through: str) -> Callable[..., None]:
         """How to hold a path seen in VIEW (read through the thread at THROUGH): as it is, in this mount
         namespace; else also at each host path VIEW's mounts give it, VIEW's own mounts held as in use.
-        A path given with its magic link is checked (check)."""
-        if view is None or (view[0] == spaces.own and view[1:] == spaces.own_root):
+        A path given with its magic link is checked (check). A thread in another root or pid namespace
+        than this process's (foreign) has what its links reach held by device and inode only (a stat
+        through each link, which follows it whatever name the kernel gives), and a name of it that
+        cannot be placed on the host is no reason the read is incomplete; a name it gives without a
+        link (text, a second range of a mapped file) is not resolved."""
+        alien = foreign(view, through)
+        if not alien and (view is None or (view[0] == spaces.own and view[1:] == spaces.own_root)):
             def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
                 scan.add(path, kind)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
                     check(path, [path], link, info, spaces.host_ids, through, kind)
             return held
+        if view is None or (view[0] == spaces.own and view[1:] == spaces.own_root):
+            def by_inode(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
+                if link is not None:
+                    check(path, [], link, info, spaces.host_ids, through, kind,
+                          f"the process at {through}, in another pid namespace, holds {path}")
+            return by_inode
         fresh = view not in spaces.tables
         table = spaces.table(view, through)
         ids = set(spaces.ids[view])
@@ -1788,6 +1839,12 @@ def scan_host(scan: Scan) -> None:
                     for under in (named, *spaces.to_host(view, named)):
                         scan.add(under, "tree")
                         scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
+        if alien:
+            def held_by_inode(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
+                if link is not None:
+                    check(path, [], link, info, ids, through, kind,
+                          f"the process at {through}, in another root or pid namespace, holds {path}")
+            return held_by_inode
 
         def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None) -> None:
             scan.add(path, kind)
@@ -1919,7 +1976,8 @@ def scan_host(scan: Scan) -> None:
                         own_view = spaces.key(task)
                         return add if own_view == view else adder(own_view, task)
                     reads += 1
-                    read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0])
+                    read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0],
+                               not foreign(view, src))
                     if settling[0]:  # what it was seen to hold, in every read, is held by inode
                         for key, why in seen.items():
                             scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
@@ -3665,13 +3723,14 @@ def main(argv: list[str]) -> int:
     before = free_space()
     disks("before")
     steps: list[Step] = []
-    signal.signal(signal.SIGTERM, terminated)
+    take_sigterm()
     for name in names:  # one step at a time
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
         steps.append(step)
-        # A step that raises, or a SIGTERM (systemd's time limit), still gets its log line and its
-        # notice, and the run exits 1, so a crash never reads as a quiet run.
+        # A step that raises, or a SIGTERM (systemd's time limit, or whatever else sent it: the line names
+        # the sender, take_sigterm), still gets its log line and its notice, and the run exits 1, so a
+        # crash never reads as a quiet run.
         try:
             try:
                 STEPS[name](step)
@@ -3703,8 +3762,42 @@ class Terminated(Exception):
     """The run was sent SIGTERM."""
 
 
+# Who sent the run SIGTERM (sender), for the line of the step it stopped.
+TERM_SENDER: list[str] = []
+
+
+def sender(pid: int, uid: int) -> str:
+    """The process PID, of user UID, as it is now: its name and command line, when it is still there."""
+    try:
+        with open(f"/proc/{pid}/comm", "rb") as f:
+            comm = f.read().decode(errors="replace").strip()
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        return f"pid {pid} (gone), uid {uid}"
+    return f"pid {pid} ({comm}: {cmd[:200]}), uid {uid}"
+
+
+def take_sigterm() -> None:
+    """Take SIGTERM in a thread of its own, which learns who sent it (sigwaitinfo gives the sender's
+    pid and uid) and then stops the main thread (SIGUSR1, raising Terminated there), so the stopped
+    step's line names the sender: systemd for the unit's time limit, or whatever else sent it. The
+    signal is blocked for every thread for that; the commands the run starts get it unblocked (run)."""
+    main_thread = threading.main_thread().ident
+    assert main_thread is not None
+    signal.signal(signal.SIGUSR1, terminated)
+    _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+    def wait() -> None:
+        info = signal.sigwaitinfo({signal.SIGTERM})
+        TERM_SENDER.append(sender(info.si_pid, info.si_uid))
+        signal.pthread_kill(main_thread, signal.SIGUSR1)
+
+    threading.Thread(target=wait, name="sigterm", daemon=True).start()
+
+
 def terminated(signum: int, _frame: object) -> None:
-    raise Terminated(f"signal {signum}")
+    raise Terminated(f"SIGTERM from {TERM_SENDER[0]}" if TERM_SENDER else f"signal {signum}")
 
 
 if __name__ == "__main__":
