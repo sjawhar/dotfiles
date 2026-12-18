@@ -51,12 +51,12 @@
       "enabled": true
     },
     "engineering": {
-      "version": "0.16.2",
+      "version": "0.17.3",
       "enabledFeatures": null,
       "enabled": true
     },
     "verification": {
-      "version": "0.26.0",
+      "version": "0.26.1",
       "enabledFeatures": null,
       "enabled": true
     }
