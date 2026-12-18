@@ -46,9 +46,11 @@ device and inode a stat of its /proc link gives (a text path, stat'ed through th
 that is not there yet holds its nearest ancestor that is), as is everything a process that kept changing
 while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
 walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
-inode cannot be known (a link of a live thread that vanished) makes the scan incomplete; an fd that
-vanished but is listed again (closed, and its number taken by another open, as a database does all
-the time) is read again as what it is now, up to READS times. An overlay's lower, upper, work and data directories are held as trees in use,
+inode cannot be known (a link of a live thread that vanished) makes the scan incomplete; an fd gone
+when it is looked at (ENOENT: closed since its table was listed, as a database does all the time)
+holds nothing at that look and is skipped, and a link whose name is longer than the kernel gives
+(over PATH_MAX) is held by the device and inode a stat through it reaches. An overlay's lower,
+upper, work and data directories are held as trees in use,
 as its options name them and at their host paths. An unreadable process in a chrooted view blocks everything, since its mountinfo leaves out
 what is outside its root. Of a process the kernel does not let this user inspect (another user's
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
@@ -242,6 +244,7 @@ import json
 import os
 import pwd
 import re
+import resource
 import secrets
 import signal
 import socket
@@ -685,8 +688,9 @@ class Scan:
         # root, or a process that kept changing while it was read). A directory that holds one of
         # them, or is one, stays (inode_held).
         self.inodes: dict[tuple[int, int], str] = {}
-        # What each path a process holds reached when names_of looked it up, by (device, inode): added
-        # to INODES when the scan is finished, under any more telling reason the scan gave the same object.
+        # What each path a process holds reached when names_of looked it up, by (device, inode), with the
+        # path: added to INODES when the scan is finished, under any more telling reason the scan gave
+        # the same object, and dropped.
         self.reached: dict[tuple[int, int], str] = {}
         # A name a process names in a directory, held by that directory's device and inode and the
         # name, where the directory's own name cannot be placed (hold_walked; named_entry).
@@ -867,11 +871,11 @@ class Scan:
         # What the lookup opened is held by its device and inode, whatever the kernel names it: a handle
         # reached through another process's root or an fd link is named from that process's mount
         # namespace, and an absolute name alone never places it on the host.
-        what = path if reached == path else f"{path}, which can appear only under {reached},"
-        self.reached.setdefault((st.st_dev, st.st_ino), f"{what} held by a process"
-                                + (f" and not resolved ({why})" if why is not None else ""))
         if why is not None:
+            what = path if reached == path else f"{path}, which can appear only under {reached},"
+            self.reached.setdefault((st.st_dev, st.st_ino), f"{what} held by a process and not resolved ({why})")
             return names
+        self.reached.setdefault((st.st_dev, st.st_ino), path)  # the path alone says why: no string made for each
         rest = path[len(reached):].lstrip("/")  # what is not there yet, as spelled
         if rest:
             names[os.path.normpath(os.path.join(real, rest))] = None
@@ -883,6 +887,7 @@ class Scan:
         self.ordered = sorted(self.held)
         for key, why in self.reached.items():
             self.inodes.setdefault(key, why)
+        self.reached = {}
 
     def user_of(self, path: str) -> str | None:
         """A held path at or under PATH, or None."""
@@ -1385,25 +1390,31 @@ class Changed(Exception):
 READS = 3
 
 
-class Reopened(Exception):
-    """An fd that vanished while it was checked is listed again: it was closed and its number taken
-    by another open (a database opens and closes files all the time). MESSAGE says what vanished."""
+def link_name(scan: Scan, link: str) -> str | None:
+    """The name the kernel gives the magic link LINK (a working directory, root, executable or fd), or
+    None when that name is longer than the kernel gives (ENAMETOOLONG: a path over PATH_MAX). The
+    object is then held by the device and inode a stat through LINK reaches, as the stat follows the
+    link whatever its name's length. OSError otherwise, and when that stat fails."""
+    try:
+        return os.readlink(link)
+    except OSError as e:
+        if e.errno != errno.ENAMETOOLONG:
+            raise
+    st = os.stat(link)
+    scan.inodes.setdefault((st.st_dev, st.st_ino), f"{link}, whose name is longer than the kernel gives (PATH_MAX)")
+    return None
 
 
 def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str) -> None:
-    """Give ADD the file open at the fd LINK, with its fdinfo INFO. When the fd vanished while it was
-    checked and its number is listed again (Reopened), the file open there now is read and checked
-    in its place, up to READS times: an open since can reach a staged directory only through a handle
-    a read sees. Past that, the read is incomplete for it."""
-    for attempt in range(READS):
-        try:
-            add(os.readlink(link), "file", link, info)
-            return
-        except FileNotFoundError:
-            return  # closed while the directory was read
-        except Reopened as e:
-            if attempt + 1 == READS:
-                scan.problems.append(f"{e} (its number was listed again each of the {READS} times it was read)")
+    """Give ADD the file open at the fd LINK, with its fdinfo INFO (link_name). An fd gone when it is
+    looked at (ENOENT) was closed since its table was listed, and holds nothing at that look: an open
+    since, at its number or another, can reach a staged directory only through a handle a read sees."""
+    try:
+        name = link_name(scan, link)
+    except FileNotFoundError:
+        return  # closed since the table was listed
+    if name is not None:
+        add(name, "file", link, info)
 
 
 class UnreadThread(Exception):
@@ -1430,7 +1441,9 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     holds nothing it will use and is skipped."""
     for name, kind in (("cwd", "tree"), ("exe", "exe"), ("root", "tree")):
         link = os.path.join(src, name)
-        add(os.readlink(link), kind, link)
+        held = link_name(scan, link)
+        if held is not None:
+            add(held, kind, link)
     src_tid = os.path.basename(src) if src != d else pid
     # The live threads whose working directory and root the paths it names are walked from: the one
     # read through, and each with an fs of its own (one fs_struct is one working directory and root).
@@ -1448,7 +1461,9 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             task_add = view_of(task) if view_of else add
             for name in ("cwd", "root"):
                 link = os.path.join(task, name)
-                task_add(os.readlink(link), "tree", link)
+                held = link_name(scan, link)
+                if held is not None:
+                    task_add(held, "tree", link)
             if threads:
                 threads(task)
             # A thread with an fd table of its own holds files its process's table does not show.
@@ -1548,10 +1563,9 @@ def scan_host(scan: Scan) -> None:
         mount names its files from its own root, fs/d_path.c; a wrong translation of any kind), or
         its name cannot be trusted at all (UNCLEAR, why), the object itself is held by the device and
         inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. LINK vanishing
-        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its thread's fd table no longer
-        lists, or a thread that is leaving; an fd the table lists again is read again as what it is
-        now (Reopened, read_fd); anything else of a live thread that vanishes, whose inode cannot be
-        known, makes the read incomplete."""
+        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd gone at that look (ENOENT: closed
+        since its table was listed, read_fd), or a thread that is leaving; anything else of a live
+        thread that vanishes, whose inode cannot be known, makes the read incomplete."""
 
         def vanished(e: OSError) -> None:
             owner, name = os.path.split(link)
@@ -1579,17 +1593,8 @@ def scan_host(scan: Scan) -> None:
                 scan.problems.append(f"{link} ({path}) vanished, and the root of {through} cannot be resolved: {e}")
                 return
             if table in ("fd", "map_files"):
-                if table == "fd":
-                    try:
-                        if name not in os.listdir(owner):
-                            return  # the fd was closed after its table was listed
-                        # Listed again: closed, and the number taken by another open (read_fd).
-                        raise Reopened(f"{link} ({path}) vanished while its thread lives: {e}")
-                    except (FileNotFoundError, ProcessLookupError):
-                        pass  # the thread is gone or going: asked below
-                    except OSError as err:
-                        scan.problems.append(f"cannot list {owner} again after {link} vanished: {err}")
-                        return
+                if table == "fd" and isinstance(e, FileNotFoundError):
+                    return  # closed since its table was listed: it holds nothing at this look (read_fd)
                 owner = os.path.dirname(owner)
             if table == "map_files":
                 # A map is the process's, read through a live thread of it (a zombie leader maps
@@ -1978,7 +1983,11 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
     scan.taken = started
     took = time.monotonic() - started
     if not quiet:
-        say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s")
+        # This process's own peak (VmHWM), apart from what the unit's cgroup is charged for the kernel's
+        # dentries, inodes and page cache that reading /proc and walking the trees fill.
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+        say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s; "
+            f"this process's peak memory so far {peak} MB")
         step.timed(took)
     why = None
     if scan.problems:  # a problem whose reach is not known; a container's alone blocks only its reach

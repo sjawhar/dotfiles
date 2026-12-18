@@ -1904,8 +1904,8 @@ class HostScan(unittest.TestCase):
                         self.assertTrue(scan.inodes, "nothing was held by its inode")
                         self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
                         self.assertIsNone(m.inode_held(str(spare), scan))
-                    elif not problem:  # held by name, and by the inode each lookup of a name reached, only
-                        self.assertEqual([why for why in scan.inodes.values() if not why.endswith(" held by a process")], [])
+                    elif not problem:  # held by name, and by the inode each lookup of a name reached (its path), only
+                        self.assertEqual([why for why in scan.inodes.values() if " " in why], [])
                         self.assertIsNotNone(scan.user_of(str(dead)))
 
     def test_a_working_directory_on_a_mount_its_view_does_not_show_is_held_by_its_inode(self) -> None:
@@ -1931,7 +1931,9 @@ class HostScan(unittest.TestCase):
     def test_a_path_that_vanishes_while_it_is_checked_is_skipped_only_when_that_is_confirmed(self) -> None:
         # Sol's check of 5d349a7b: a stat, or an O_PATH open, of a live thread's working directory that
         # gave ENOENT was skipped as gone, so the directory was lost. It is skipped only when its
-        # thread is leaving, or, for an fd, when the fd table no longer lists it.
+        # thread is leaving, or, for an fd, when the fd is gone at that look (ENOENT), listed again or
+        # not: closed since its table was listed, it holds nothing at that look (sami-devbox, the dry
+        # run of 55585ab7: a Postgres fd that vanished on each of 3 reads stopped stale-tmp).
         exiting = "4242 (x) R 1 1 1 0 -1 4\n"
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
@@ -1944,7 +1946,8 @@ class HostScan(unittest.TestCase):
                     ("a leaving thread's working directory: stat", "stat", "task/4242/cwd", "leave", False),
                     ("a leaving thread's working directory: O_PATH", "mount_id", "task/4242/cwd", "leave", False),
                     ("an fd closed after the table was listed", "stat", "fd/3", "close", False),
-                    ("an fd still listed", "stat", "fd/3", None, True))):
+                    ("an fd still listed", "stat", "fd/3", None, False),
+                    ("an fd still listed: O_PATH", "mount_id", "fd/3", None, False))):
                 with self.subTest(case=case):
                     proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
                     with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
@@ -1979,19 +1982,21 @@ class HostScan(unittest.TestCase):
                     else:
                         self.assertEqual(scan.problems, [])
 
-    def test_an_fd_whose_number_another_open_took_is_read_as_what_it_is_now(self) -> None:
-        # sami-devbox at 18:07Z on #504: a Postgres in Docker closed fd 8 while the read checked it,
-        # and opened another file at fd 8 before the table was listed again; the fd, still listed,
-        # stopped stale-tmp as a live thread's vanished file. Now the fd is read again as what it is
-        # now, up to READS times; only an fd that vanishes every time stops the read.
+    def test_an_fd_gone_at_its_look_holds_nothing_and_any_other_error_stops_the_read(self) -> None:
+        # sami-devbox at 18:07Z on #504, and again in the dry run of 55585ab7: a Postgres in Docker
+        # closed fd 15 while the read checked it and opened another file at that number, on each of 3
+        # reads, and stale-tmp stopped ("vanished while its thread lives"). An fd gone at its look
+        # (ENOENT) was closed since its table was listed, and holds nothing at that look: skipped, the
+        # read complete. Any other error on it still stops the read.
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
             (dead / "sub").mkdir(parents=True)
             _ = (dead / "open").write_text("x", encoding="utf-8")
             _ = (dead / "reopened").write_text("y", encoding="utf-8")
             mnt = self.real_mount_id(dead)
-            for n, (case, vanishes, stops) in enumerate((("closed, and the number taken by a new open", 1, False),
-                                                         ("vanishing every time it is read", 99, True))):
+            for n, (case, error, stops) in enumerate((
+                    ("closed at each look, and the number taken by a new open", FileNotFoundError(2, "No such file or directory"), False),
+                    ("an error other than its absence", OSError(errno.EIO, "Input/output error"), True))):
                 with self.subTest(case=case):
                     proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
                     with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
@@ -2001,24 +2006,63 @@ class HostScan(unittest.TestCase):
                     real_stat = os.stat
                     failed: list[str] = []
 
-                    def stat(path: Any, *args: Any, fd: Path = fd, vanishes: int = vanishes, **kwargs: Any) -> Any:
-                        if str(path) == str(fd) and len(failed) < vanishes:
+                    def stat(path: Any, *args: Any, fd: Path = fd, error: OSError = error, **kwargs: Any) -> Any:
+                        if str(path) == str(fd):
                             failed.append(str(path))
                             fd.unlink()  # closed, and the number taken by another file
-                            fd.symlink_to(dead / "reopened" if vanishes == 1 else dead / "open")
-                            raise FileNotFoundError(2, "No such file or directory", str(path))
+                            fd.symlink_to(dead / "reopened")
+                            raise type(error)(error.errno, error.strerror, str(path))
                         return real_stat(path, *args, **kwargs)
 
                     scan = m.Scan()
-                    with mock.patch.object(m.os, "stat", side_effect=stat):
+                    # As root, as a removing run reads: without root an error on a link stops nothing.
+                    with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m, "ROOT", True):
                         m.scan_host(scan)
                     scan.finish()
+                    self.assertEqual(len(failed), 1)  # looked at once, never read again
                     if stops:
-                        self.assertEqual(len(failed), m.READS)
-                        self.assertTrue(any(f"{fd} (" in p and "listed again each of the" in p for p in scan.problems), scan.problems)
+                        self.assertTrue(any(f"{fd}" in p and "Input/output error" in p for p in scan.problems), scan.problems)
                     else:
                         self.assertEqual(scan.problems, [])
-                        self.assertIsNotNone(scan.user_of(str(dead / "reopened")))
+                        self.assertIsNotNone(scan.user_of(str(dead / "sub")))  # the rest of the process is read
+
+    def test_a_link_whose_name_is_longer_than_the_kernel_gives_is_held_by_its_inode(self) -> None:
+        # sami-devbox, the dry run of 55585ab7: scratch-mktemp stopped at entry 46 of 8,538 on "could
+        # not be read whole: [Errno 36] File name too long: /proc/2363504/fd/1999", an fd open on a
+        # directory whose path is over PATH_MAX, which readlink cannot give. Its object is held by the
+        # device and inode a stat through the fd link reaches now, and the read goes on.
+        m = load_agent_clean()
+        if not m.REAL_PROC:
+            self.skipTest("needs the real /proc")
+        with tempfile.TemporaryDirectory() as tmp:
+            part = "d" * 200
+            fd = os.open(tmp, os.O_DIRECTORY)
+            try:
+                for _ in range(25):  # 25 levels of 201 bytes: over PATH_MAX
+                    os.mkdir(part, dir_fd=fd)
+                    down = os.open(part, os.O_DIRECTORY, dir_fd=fd)
+                    os.close(fd)
+                    fd = down
+                deep = os.fstat(fd)
+            finally:
+                os.close(fd)
+            code = ("import os, sys, time\nfd = os.open(sys.argv[1], os.O_DIRECTORY)\nfor _ in range(25):\n"
+                    "    down = os.open(sys.argv[2], os.O_DIRECTORY, dir_fd=fd)\n    os.close(fd)\n    fd = down\n"
+                    "print('in', flush=True)\ntime.sleep(60)")
+            p = subprocess.Popen([sys.executable, "-c", code, tmp, part], stdout=subprocess.PIPE, text=True)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            assert p.stdout is not None
+            self.assertEqual(p.stdout.readline().strip(), "in")
+            links = [f"/proc/{p.pid}/fd/{n}" for n in os.listdir(f"/proc/{p.pid}/fd")]
+            self.assertTrue(any(os.stat(link).st_ino == deep.st_ino for link in links))
+            with self.assertRaises(OSError):
+                _ = [os.readlink(link) for link in links]  # one of them is longer than the kernel gives
+            scan = m.Scan()
+            m.scan_host(scan)
+            scan.finish()
+            self.assertEqual([q for q in scan.problems if str(p.pid) in q], [])
+            self.assertIn((deep.st_dev, deep.st_ino), scan.inodes)
 
     def test_a_map_that_vanishes_counts_while_any_thread_of_the_process_lives(self) -> None:
         # Sol's check of 5ca1a66a: a map's link is the process's (map_files), so its vanishing was
