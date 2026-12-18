@@ -398,14 +398,7 @@ display:
   smoothStreaming: false
   hideToolActivity: false
   shimmer: disabled
-  # On until omp's terminal UI builds the transcript before a compaction on
-  # demand: with false it keeps every earlier message's display object in
-  # memory, which held about 3.6 GiB of a 7.3 GiB session on 2026-12-14
-  # (dispatch://INFRA-3530/ask/9cfed36c-0733-4ebc-849f-d7d6fa952d07). With
-  # true, the transcript before the latest compaction leaves the fullscreen
-  # viewport and the scrollback; it stays in the session file and in /tree.
-  # Set it back to false when the on-demand display is released.
-  collapseCompacted: true
+  collapseCompacted: false
 tui:
   resizeScrollback: preserve
 # No inline word predictions (dim ghost text after the cursor, accepted with

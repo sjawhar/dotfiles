@@ -139,16 +139,6 @@ case ":${PI_CONFIG_FILES:-}:" in
     *) export PI_CONFIG_FILES="$overlay${PI_CONFIG_FILES:+:$PI_CONFIG_FILES}" ;;
 esac
 
-# omp/config.transcript.yml turns the full transcript back on for each new launch, which runs the
-# pinned omp. It is not in config.yml because every running session watches config.yml and
-# rebuilds its transcript when that key changes; one on an older release would rebuild its whole
-# history with the old code. The file's header says when it goes.
-transcript_overlay="$DOTFILES_DIR/omp/config.transcript.yml"
-case ":$PI_CONFIG_FILES:" in
-    *":$transcript_overlay:"*) ;;
-    *) export PI_CONFIG_FILES="${PI_CONFIG_FILES/"$overlay"/"$overlay:$transcript_overlay"}" ;;
-esac
-
 # installers/omp-embed.sh runs one embedding server per machine and records its URL. Pointed at
 # it, mnemopi spawns no ~1 GB embedding worker per session. Only while it answers: a dead server
 # would leave the session on keyword-only recall, while no URL keeps the in-process worker.
