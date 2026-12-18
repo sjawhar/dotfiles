@@ -62,7 +62,13 @@ as one that changed while it was read. On the read that settles it, what every r
 its inode; an fd or map gone at its look that is listed again (closed and taken by another open, as
 a database does all the time, or a handle moved onto it) is looked at again as what it is now, up
 to FD_LOOKS (10) times; what differs at the check is read, and the table or maps checked again, up
-to FD_LOOKS times; past either the process is not read whole. A link whose name is longer than
+to FD_LOOKS times. A process that has not settled then (one opening thousands of files a second, a
+busy build or database) fails closed for itself only: everything any read of it showed (each fd,
+map, working directory, root and executable, in any read or check) is held by its device and inode,
+with what its arguments and environment reach, and the scan goes on; the run names it on an
+"unsettled" line with its pid, name, reads and the number of objects held. Only a handle that
+escaped every read and check of it, which takes a process timing its moves against the reads, is
+not held. A link whose name is longer than
 the kernel gives (over PATH_MAX) is held by the device and inode a stat through it reaches. An
 overlay's lower,
 upper, work and data directories are held as trees in use,
@@ -605,6 +611,15 @@ def stat_fields(pid_dir: str) -> list[str] | None:
     return raw.rsplit(")", 1)[-1].split()
 
 
+def process_name(pid_dir: str) -> str:
+    """The name (comm) of the process at PID_DIR, or "?" when it cannot be read."""
+    try:
+        with open(os.path.join(pid_dir, "comm"), "rb") as f:
+            return f.read().decode(errors="replace").strip()
+    except OSError:
+        return "?"
+
+
 def leaving(task_dir: str) -> bool:
     """True when the process or thread at TASK_DIR is gone or going: no stat, a zombie or dead
     state, or PF_EXITING in its stat flags. The kernel sets PF_EXITING first thing in do_exit and
@@ -719,6 +734,10 @@ class Scan:
         # directories at, under or above one of them.
         self.scoped: list[tuple[str, list[str]]] = []
         self.unread: list[str] = []
+        # Why the process being read did not settle on the read that settles it (its fd tables or maps
+        # still changing at every check: read_fds, read_maps), and each such process, for the run's line.
+        self.restless: list[str] = []
+        self.unsettled: list[str] = []
         self.ordered: list[str] = []
         self.processes = 0
         self.fds = 0
@@ -1466,11 +1485,6 @@ class Gone(Exception):
     vanished."""
 
 
-class Unsettled(Exception):
-    """On the read that settles a process, its fd table or maps were still not the same when checked
-    again after the read, FD_LOOKS times (read_fds, read_maps): the process is not read whole."""
-
-
 def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
     """After the fd LINK gave ENOENT (E) at a look, its table is listed again: True when the number is
     no longer there, or its thread is gone or leaving; False when the number is listed again, as when
@@ -1497,9 +1511,9 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
     (ENOENT) may have been moved to another number (dup2, then close): the whole process is read
     again (Changed), up to READS times. On the read that settles it (SETTLING), what every read saw
     is held by its inode; while its table, listed again, still has its number, it is looked at again,
-    as what it is now, up to FD_LOOKS times, and past that the read is incomplete for it; one its
-    table no longer has is skipped (fd_gone), and the check after the read (read_fds) reads whatever
-    moved. This process's own fds are never read again for that (own_fd)."""
+    as what it is now, up to FD_LOOKS times, and past that the process did not settle (Scan.restless);
+    one its table no longer has is skipped (fd_gone), and the check after the read (read_fds) reads
+    whatever moved. This process's own fds are never read again for that (own_fd)."""
     last = f"{link} vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
@@ -1523,7 +1537,7 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
             last = str(e)
         except Gone:
             return None
-    scan.problems.append(f"{last} (gone at each of {FD_LOOKS} looks, its number listed again each time)")
+    scan.restless.append(f"{last} (gone at each of {FD_LOOKS} looks, its number listed again each time)")
     return None
 
 
@@ -1562,10 +1576,12 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
     again, each number's object by device and inode against what was read (fds_changed): a handle
     moved onto a number already read (dup2) changes it, and one moved to a number not read yet is new
     to it. Any difference reads the whole process again (Changed), up to READS times; on the read that
-    settles it (SETTLING) what differs is read and the table checked again, up to FD_LOOKS times, and
-    a table that is still not the same then makes the process not read whole (Unsettled). This
-    process's own table, which its own listing changes, and a scratch /proc whose links say nothing,
-    are not checked again."""
+    settles it (SETTLING) what differs is read and the table checked again, up to FD_LOOKS times, or
+    until it has listed more distinct numbers than twice its first listing and 1024 (a churning table
+    reuses the lowest free numbers, a growing one does not); a table still not the same then is one
+    that did not settle (Scan.restless): what every read of the process showed is held by its inode
+    (scan_host). This process's own table, which its own listing changes, and a scratch /proc whose
+    links say nothing, are not checked again."""
     numbers = os.listdir(fd_dir)
     scan.fds += len(numbers)
     read: dict[str, tuple[int, int] | None] = {}
@@ -1573,16 +1589,22 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
         read[n] = read_fd(scan, add, os.path.join(fd_dir, n), os.path.join(info_dir, n), settling)
     if not CHECK_LINKS or own_fd(os.path.join(fd_dir, "0")):
         return
+    distinct, most = set(numbers), 2 * len(numbers) + 1024
+    why = ""
     for _ in range(FD_LOOKS):
         to_read, why = fds_changed(fd_dir, read)
         if not why:
             return
         if not settling:
             raise Changed(f"{fd_dir} changed while it was read: {why}")
+        distinct.update(to_read)
+        if len(distinct) > most:
+            scan.restless.append(f"{fd_dir} listed {len(distinct)} distinct fds while it was checked again ({why})")
+            return
         scan.fds += len(to_read)
         for n in to_read:
             read[n] = read_fd(scan, add, os.path.join(fd_dir, n), os.path.join(info_dir, n), settling)
-    raise Unsettled(f"{fd_dir} was not the same when checked again after the read, each of {FD_LOOKS} times")
+    scan.restless.append(f"{fd_dir} was not the same at any of {FD_LOOKS} checks after the read ({why})")
 
 
 def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> None:
@@ -1599,7 +1621,7 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> None
             last = str(e)
         except Gone:
             return
-    scan.problems.append(f"{last} (gone at each of {FD_LOOKS} looks, its range listed again each time)")
+    scan.restless.append(f"{last} (gone at each of {FD_LOOKS} looks, its range listed again each time)")
 
 
 def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: bool) -> None:
@@ -1610,9 +1632,9 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
     compared, range by range, with what was read (the device, inode and path the kernel gives each
     range): a mapping moved onto a range already read changes it, one moved elsewhere is new. Any
     difference reads the whole process again (Changed), up to READS times; on the read that settles it
-    (SETTLING) what differs is read and the maps compared again, up to FD_LOOKS times, and maps that
-    are still not the same then make the process not read whole (Unsettled). OSError when the maps
-    cannot be read."""
+    (SETTLING) what differs is read and the maps compared again, up to FD_LOOKS times, and maps still
+    not the same then did not settle (Scan.restless): what every read of the process showed is held by
+    its inode (scan_host). OSError when the maps cannot be read."""
     def listing() -> dict[str, tuple[str, str, str]]:
         """The file-backed ranges ([heap], [stack], [vvar], [vdso] have no file and no map_files entry)."""
         with open(os.path.join(src, "maps"), "rb") as f:
@@ -1642,7 +1664,7 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
             raise Changed(f"the maps of {d} changed while they were read")
         read({r: m for r, m in now.items() if seen.get(r) != m})
         seen = now
-    raise Unsettled(f"the maps of {d} were not the same when read again after the read, each of {FD_LOOKS} times")
+    scan.restless.append(f"the maps of {d} were not the same at any of {FD_LOOKS} readings after the read")
 
 
 class UnreadThread(Exception):
@@ -1988,7 +2010,10 @@ def scan_host(scan: Scan) -> None:
         try:
             st = stat_in_root(os.path.join(through, "root"), text)
         except OSError as e:
-            if names_nothing(e, text) or e.errno == errno.ENOSYS or (not ROOT and isinstance(e, PermissionError)):
+            # EXDEV: a magic link on the way (/dev/stderr to /proc/self/fd/2, the host's procfs in another
+            # mount namespace), which openat2 will not follow in a root; the host text is held already.
+            if (names_nothing(e, text) or e.errno in (errno.ENOSYS, errno.EXDEV)
+                    or (not ROOT and isinstance(e, PermissionError))):
                 return
             if not leaving_or_unread(through):
                 scan.problems.append(f"{text}, which the process at {through} names, cannot be looked up in its view: {e}")
@@ -2076,11 +2101,16 @@ def scan_host(scan: Scan) -> None:
                         own_view = spaces.key(task)
                         return add if own_view == view else adder(own_view, task)
                     reads += 1
+                    scan.restless = []
                     read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0],
                                foreign(view, src))
                     if settling[0]:  # what it was seen to hold, in every read, is held by inode
                         for key, why in seen.items():
                             scan.inodes.setdefault(key, f"process {pid} kept changing while it was read: {why}")
+                    if scan.restless:  # a process that never settled fails closed for itself only
+                        scan.unsettled.append(f"{pid} ({process_name(d)}): {reads} reads, the last with up to {FD_LOOKS} "
+                                              f"checks; {len(seen)} objects it showed are held by their inode "
+                                              f"({scan.restless[0]})")
                     break
                 except Changed as e:
                     if settling[0] or reads >= READS:
@@ -2097,11 +2127,6 @@ def scan_host(scan: Scan) -> None:
                     if following is None:
                         raise  # every thread is leaving: the handlers below skip it as exited
                     src = following
-        except Unsettled as e:  # its fds or maps kept moving on the read that settles it
-            if exited(d):
-                continue
-            unread(f"process {pid}{whose + ',' if whose else ''} could not be read whole: {e}", src)
-            continue
         except UnreadThread as e:
             if exited(d):
                 continue
@@ -2167,6 +2192,8 @@ def scan_processes() -> Scan:
     scan.finish()
     if scan.changing:
         say(f"these processes kept changing while they were read, and what they held is kept by its inode: {', '.join(scan.changing)}")
+    for line in scan.unsettled:
+        say(f"unsettled: process {line}")
     if scan.inodes:
         say(f"{len(scan.inodes)} objects processes hold are kept by their inode as well; e.g. {next(iter(scan.inodes.values()))}")
     if scan.unread:

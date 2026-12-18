@@ -1231,6 +1231,22 @@ def load_agent_clean() -> Any:
     return module
 
 
+# A busy process: THREADS threads opening and closing files in DIR as fast as they can (a build server,
+# a database), and HOLD, a file it keeps open throughout. It says "in" once it runs.
+CHURN = r"""
+import os, sys, threading, time
+d, threads, hold = sys.argv[1], int(sys.argv[2]), os.open(sys.argv[3], os.O_RDONLY)
+def churn(t):
+    while True:
+        fds = [os.open(os.path.join(d, f"f{t}-{i}"), os.O_RDONLY | os.O_CREAT, 0o600) for i in range(8)]
+        for fd in fds:
+            os.close(fd)
+for t in range(threads):
+    threading.Thread(target=churn, args=(t,), daemon=True).start()
+print("in", flush=True)
+time.sleep(600)
+"""
+
 # The cases of test_a_process_that_changes_while_it_is_read_is_read_again_whole that remap like git.
 GIT = ("keeps changing", "moves in its last read", "never settles")
 
@@ -1958,7 +1974,8 @@ class HostScan(unittest.TestCase):
         # Sol's check of 5d349a7b: a stat, or an O_PATH open, of a live thread's working directory that
         # gave ENOENT was skipped as gone, so the directory was lost. It is skipped only when its
         # thread is leaving, or, for an fd, when its table, listed again, no longer has its number; one
-        # listed again is looked at again, and one gone at every look stops the read.
+        # listed again is looked at again, and one gone at every look leaves the process unsettled: what
+        # any read of it showed is held by its inode, and the scan goes on (the owner's decision at 27ad3192).
         exiting = "4242 (x) R 1 1 1 0 -1 4\n"
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
@@ -1971,8 +1988,8 @@ class HostScan(unittest.TestCase):
                     ("a leaving thread's working directory: stat", "stat", "task/4242/cwd", "leave", False),
                     ("a leaving thread's working directory: O_PATH", "mount_id", "task/4242/cwd", "leave", False),
                     ("an fd closed after the table was listed", "stat", "fd/3", "close", False),
-                    ("an fd still listed, gone at every look", "stat", "fd/3", None, True),
-                    ("an fd still listed, gone at every look: O_PATH", "mount_id", "fd/3", None, True))):
+                    ("an fd still listed, gone at every look", "stat", "fd/3", None, "unsettled"),
+                    ("an fd still listed, gone at every look: O_PATH", "mount_id", "fd/3", None, "unsettled"))):
                 with self.subTest(case=case):
                     proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
                     with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp, "AGENT_CLEAN_PROC_LINKS": "1"}):
@@ -2001,7 +2018,10 @@ class HostScan(unittest.TestCase):
                     with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m, "mount_id", side_effect=mount_id):
                         m.scan_host(scan)
                     scan.finish()
-                    if stops:
+                    if stops == "unsettled":  # churn of that number: the process fails closed for itself only
+                        self.assertEqual(scan.problems, [])
+                        self.assertTrue(any(u.startswith("4242 (") for u in scan.unsettled), scan.unsettled)
+                    elif stops:
                         self.assertTrue(any(p.startswith(f"{target} ") and "vanished while its thread lives" in p for p in scan.problems),
                                         scan.problems)
                     else:
@@ -2013,7 +2033,8 @@ class HostScan(unittest.TestCase):
         # looks. a05083af skipped any fd gone at its look; Sol's check of it: a handle moved onto that
         # number (dup2) is then lost. Now the process is read again whole, and in the read that settles
         # it the table is listed again: an fd no longer listed is skipped; one listed again is looked at
-        # again, as what it is now, up to FD_LOOKS times; past that, and on any other error, the read stops.
+        # again, as what it is now, up to FD_LOOKS times; past that the process is unsettled (held by what
+        # any read of it showed), and on any other error the read stops.
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
             (dead / "sub").mkdir(parents=True)
@@ -2024,7 +2045,7 @@ class HostScan(unittest.TestCase):
             for n, (case, error, gone_looks, then, stops) in enumerate((
                     ("closed, and gone from its table", enoent, 1, "close", False),
                     ("closed, and the number taken by a new open", enoent, 1, "reopen", False),
-                    ("gone at every look, its number listed again each time", enoent, 99, "reopen", True),
+                    ("gone at every look, its number listed again each time", enoent, 99, "reopen", "unsettled"),
                     ("an error other than its absence", OSError(errno.EIO, "Input/output error"), 1, None, True))):
                 with self.subTest(case=case):
                     proc = self.real_mount_proc(Path(tmp) / f"proc-{n}", dead / "sub", dead / "open", mnt)
@@ -2054,9 +2075,13 @@ class HostScan(unittest.TestCase):
                     # Gone at every look: READS reads of the whole process, then FD_LOOKS looks in the read that settles
                     # it, then FD_LOOKS checks of the table after that read.
                     self.assertEqual(len(failed), 1 if gone_looks == 1 else m.READS + 2 * m.FD_LOOKS)
-                    if stops:
-                        self.assertTrue(any(f"{fd}" in p and ("Input/output error" in p or f"each of {m.FD_LOOKS} looks" in p)
-                                            for p in scan.problems), scan.problems)
+                    if stops == "unsettled":  # its number churns: the process fails closed for itself only
+                        self.assertEqual(scan.problems, [])
+                        self.assertTrue(any(u.startswith("4242 (") and f"each of {m.FD_LOOKS} looks" in u for u in scan.unsettled),
+                                        scan.unsettled)
+                        self.assertIsNotNone(scan.user_of(str(dead / "sub")))  # the rest of the process is read
+                    elif stops:
+                        self.assertTrue(any(f"{fd}" in p and "Input/output error" in p for p in scan.problems), scan.problems)
                     else:
                         self.assertEqual(scan.problems, [])
                         self.assertIsNotNone(scan.user_of(str(dead / "sub")))  # the rest of the process is read
@@ -2291,28 +2316,37 @@ class HostScan(unittest.TestCase):
             self.assertEqual(scan.problems, [])
             self.assertIsNotNone(scan.user_of(str(dead / "inside")))
 
-    def test_a_table_that_never_settles_keeps_what_it_may_hold(self) -> None:
-        # A process whose fd table is not the same at any check after the read (a new fd at each) is
-        # read again whole READS times, and in the read that settles it the table is checked FD_LOOKS
-        # times: then it is not read whole, and the read is incomplete.
-        with tempfile.TemporaryDirectory() as tmp:
-            m, fds, infos, _ = self.settling_fd_proc(tmp)
-            real_listdir = os.listdir
-            opened = [100]
+    def test_a_table_that_never_settles_holds_what_any_read_of_it_showed(self) -> None:
+        # A process whose fd table is not the same at any check after the read (a new fd at each, or
+        # many new ones: a table that grows rather than churns) is read again whole READS times, and in
+        # the read that settles it the table is checked up to FD_LOOKS times, or until it has listed
+        # more distinct numbers than twice its first listing and 1024. Then it fails closed for itself
+        # only (the owner's decision at 27ad3192): what any read of it showed is held by its inode, it
+        # is named as unsettled, and the read is complete.
+        for case, per_look in (("a new fd at each look", 1), ("400 new fds at each look", 400)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                m, fds, infos, dead = self.settling_fd_proc(tmp)
+                real_listdir = os.listdir
+                opened = [100]
 
-            def listdir(path: Any = ".") -> Any:
-                if str(path) == str(fds):  # a new fd since the last look, each time
-                    opened[0] += 1
-                    (fds / str(opened[0])).symlink_to(Path(tmp) / "unrelated")
-                    _ = shutil.copyfile(infos / "3", infos / str(opened[0]))
-                return real_listdir(path)
+                def listdir(path: Any = ".", fds: Path = fds, infos: Path = infos, tmp: str = tmp, per_look: int = per_look,
+                            opened: list[int] = opened) -> Any:
+                    if str(path) == str(fds):  # new fds since the last look, each time
+                        for _ in range(per_look):
+                            opened[0] += 1
+                            (fds / str(opened[0])).symlink_to(Path(tmp) / "unrelated")
+                            _ = shutil.copyfile(infos / "3", infos / str(opened[0]))
+                    return real_listdir(path)
 
-            scan = m.Scan()
-            with mock.patch.object(m.os, "listdir", side_effect=listdir), mock.patch.object(m, "ROOT", True):
-                m.scan_host(scan)
-            scan.finish()
-            self.assertTrue(any("process 4242" in p and f"not the same when checked again after the read, each of {m.FD_LOOKS} times" in p
-                                for p in scan.problems), scan.problems)
+                scan = m.Scan()
+                with mock.patch.object(m.os, "listdir", side_effect=listdir), mock.patch.object(m, "ROOT", True):
+                    m.scan_host(scan)
+                scan.finish()
+                self.assertEqual(scan.problems, [])
+                why = "distinct fds" if per_look > 1 else f"any of {m.FD_LOOKS} checks"
+                self.assertTrue(any(u.startswith("4242 (") and why in u for u in scan.unsettled), scan.unsettled)
+                inside = os.stat(dead / "inside")
+                self.assertIn((inside.st_dev, inside.st_ino), scan.inodes)  # fd 50, seen in a read
 
     def test_a_link_whose_name_is_longer_than_the_kernel_gives_is_held_by_its_inode(self) -> None:
         # sami-devbox, the dry run of 55585ab7: scratch-mktemp stopped at entry 46 of 8,538 on "could
@@ -2355,7 +2389,8 @@ class HostScan(unittest.TestCase):
     def test_a_map_that_vanishes_counts_while_any_thread_of_the_process_lives(self) -> None:
         # Sol's check of 5ca1a66a: a map's link is the process's (map_files), so its vanishing was
         # skipped when the leader was leaving, though a worker that still runs maps the file. A map is
-        # gone only when the whole process is, or when its maps, read again, no longer list it.
+        # gone only when the whole process is, or when its maps, read again, no longer list it; one gone
+        # at every look while they list it leaves the process unsettled (the owner's decision at 27ad3192).
         for unmapped in (False, True):
             with self.subTest(unmapped=unmapped):
                 self.vanishing_map(unmapped)
@@ -2397,11 +2432,11 @@ class HostScan(unittest.TestCase):
             with mock.patch.object(m.os, "stat", side_effect=stat):
                 m.scan_host(scan)
             scan.finish()
-            if unmapped:
-                self.assertEqual(scan.problems, [])
-            else:
-                self.assertTrue(any(f"{target} ({live})" in p and "vanished while its thread lives" in p for p in scan.problems),
-                                scan.problems)
+            self.assertEqual(scan.problems, [])
+            if not unmapped:  # gone at each look while its maps list it: the process is unsettled, its file held by name
+                self.assertTrue(any(u.startswith("4242 (") and f"{target} ({live})" in u and f"each of {m.FD_LOOKS} looks" in u
+                                    for u in scan.unsettled), scan.unsettled)
+                self.assertIsNotNone(scan.user_of(str(live)))
 
     def test_a_process_that_changes_while_it_is_read_is_read_again_whole(self) -> None:
         # Sol's check of ca9067a1: when a map's range was gone on its check, the read only asked whether
@@ -2490,9 +2525,11 @@ class HostScan(unittest.TestCase):
                     window = os.stat(Path(tmp) / "window-4")
                     self.assertIn((window.st_dev, window.st_ino), scan.inodes)
                 else:  # moved at every look, a new range each time: the maps are not the same at any of the
-                    # FD_LOOKS checks after the read that settles it, and the process is not read whole
-                    self.assertTrue(any(f"not the same when read again after the read, each of {m.FD_LOOKS} times" in p
-                                        for p in scan.problems), scan.problems)
+                    # FD_LOOKS readings after the read that settles it; what any read showed is held by its inode
+                    self.assertEqual(scan.problems, [])
+                    self.assertTrue(any(u.startswith("4242 (") and f"any of {m.FD_LOOKS} readings" in u for u in scan.unsettled),
+                                    scan.unsettled)
+                    self.assertEqual(m.inode_held(str(dead), scan)[0], "held")
 
     def test_a_sandbox_view_holds_by_inode_only_the_candidate_it_is_in(self) -> None:
         # The first run of #504 on sami-devbox: Bazel's linux-sandbox processes, each in a mount
@@ -3019,6 +3056,33 @@ class HostScan(unittest.TestCase):
                 m.scan_host(scan)
             scan.finish()
             self.assertEqual(scan.problems, [])
+
+    def test_dev_stderr_through_the_hosts_procfs_in_another_namespace_names_nothing_more(self) -> None:
+        # The reader of 27ad3192: a process in another mount and pid namespace that still has the
+        # host's procfs (unshare --mount --pid --fork without --mount-proc), its root the host's /,
+        # names /dev/stderr. Its lookup in its root reaches the magic link /proc/self/fd/2, which
+        # openat2 with RESOLVE_IN_ROOT refuses (EXDEV), and the scan was incomplete. EXDEV is taken as
+        # ENOSYS is now: the host text is held already, and the read goes on.
+        if not os.path.islink("/dev/stderr"):
+            self.skipTest("this machine's /dev/stderr is not a link")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "ns" / "pid").symlink_to("pid:[4026532999]")
+            _ = shutil.copyfile("/proc/self/mountinfo", d / "mountinfo")  # the host's mounts, its root /
+            _ = (d / "cmdline").write_bytes(b"tool\0--log\0/dev/stderr\0")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            with mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.user_of("/dev/stderr"))
 
     def test_a_process_in_another_pid_namespace_names_its_own_fds_in_dev_stderr(self) -> None:
         # The dry run of a05083af: "/dev/stderr, which /proc/76228 names, cannot be resolved as it
@@ -5946,6 +6010,40 @@ class InProcess(unittest.TestCase):
                          [("session-tmp", True, "paused out on memory pressure")])
         tell.assert_called_once()
         self.assertIn("session-tmp (paused out on memory pressure) failed", tell.call_args.args[0])
+
+    def test_a_busy_process_that_never_settles_keeps_what_it_holds_and_stops_nothing_else(self) -> None:
+        # The owner's decision at 27ad3192: with every fd table checked again after the read, a process
+        # opening and closing thousands of files a second never settles (the reviewer's fixture, 3 of 3
+        # scans at about 15,000 opens/s), and one such process stopped the whole step. It fails closed
+        # for itself only now: what any read of it showed is held by its inode, and the scan goes on.
+        # Here it keeps held/work/open open throughout, so held stays; free, which it never touched, goes.
+        held, free, churn = self.root / "held", self.root / "free", self.root / "churn"
+        for d in (held / "work", free / "work", churn):
+            d.mkdir(parents=True)
+        _ = (held / "work" / "open").write_text("x", encoding="utf-8")
+        p = subprocess.Popen([sys.executable, "-c", CHURN, str(churn), "16", str(held / "work" / "open")],
+                             stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        assert p.stdout is not None
+        self.assertEqual(p.stdout.readline().strip(), "in")
+        line, scan = None, self.m.Scan()
+        for _ in range(3):  # it churns far faster than a check of its table: unsettled, nearly always at once
+            scan = self.host_scan()
+            self.assertEqual([q for q in scan.problems if str(p.pid) in q], [])
+            line = next((u for u in scan.unsettled if u.startswith(f"{p.pid} (")), None)
+            if line is not None:
+                break
+        self.assertIsNotNone(line, "it settled in each of 3 scans")
+        self.assertRegex(line or "", r"; [1-9][0-9]* objects it showed are held by their inode")
+        opened = os.stat(held / "work" / "open")
+        self.assertIn((opened.st_dev, opened.st_ino), scan.inodes)
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(held, free)
+        self.assertTrue((held / "work").is_dir(), out.getvalue())
+        self.assertFalse(free.exists(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"], step.ok), (1, 1, True), out.getvalue())
 
     def test_taking_sigterm_leaves_nothing_changed_when_it_fails_or_is_interrupted(self) -> None:
         # Sol's check of 514da67a: a helper thread that failed to start left SIGTERM blocked and
