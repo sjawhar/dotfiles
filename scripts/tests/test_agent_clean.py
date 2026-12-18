@@ -3046,38 +3046,41 @@ class InProcess(unittest.TestCase):
         # Sol's check of f62d3481: a live process names reference -> sessions/active in its
         # arguments; with EIO when realpath() looked at reference, both reads held only the literal
         # alias, with no problem, and the target went. A resolution error now holds the object by
-        # its inode (os.stat follows the link), or, when that fails too, makes the scan incomplete.
+        # its inode (the kernel's lookup reaches it), or, when that lookup fails too, makes the scan
+        # incomplete. The resolution is the name the kernel gives the handle its lookup opened (a
+        # readlink of /proc/self/fd/N), and the lookup an open of the path: here they fail.
         sessions = self.root / "sessions"
         active = sessions / "active"
         (active / "work").mkdir(parents=True)
         reference = self.root / "reference"
         reference.symlink_to(active)
-        real_lstat = os.lstat
+        real_readlink = os.readlink
 
-        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
-            if os.fsdecode(path) == str(reference):
+        def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).startswith("/proc/self/fd/"):
                 raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
-            return real_lstat(path, *args, **kwargs)
+            return real_readlink(path, *args, **kwargs)
 
-        with mock.patch("os.lstat", side_effect=lstat):
+        with mock.patch("os.readlink", side_effect=readlink):
             scan = self.m.Scan()
             scan.add(str(reference), "named")
             scan.finish()
-            self.assertEqual(scan.problems, [])
-            with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scan), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                step = self.folders(active)
+        self.assertEqual(scan.problems, [])
+        self.assertEqual(len(scan.inodes), 1, scan.inodes)
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: scan), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.folders(active)
         self.assertTrue((active / "work").is_dir())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
-        # Neither the resolution nor the stat can reach it: the scan is incomplete.
-        real_stat = os.stat
+        # Neither the resolution nor the lookup can reach it: the scan is incomplete.
+        real_open = os.open
 
-        def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        def open_(path: Any, *args: Any, **kwargs: Any) -> Any:
             if os.fsdecode(path) == str(reference):
                 raise OSError(errno.EIO, "Input/output error", os.fsdecode(path))
-            return real_stat(path, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
 
-        with mock.patch("os.lstat", side_effect=lstat), mock.patch("os.stat", side_effect=stat):
+        with mock.patch("os.readlink", side_effect=readlink), mock.patch("os.open", side_effect=open_):
             scan = self.m.Scan()
             scan.add(str(reference), "named")
         self.assertTrue(any(str(reference) in p and "cannot be read" in p for p in scan.problems), scan.problems)
@@ -3520,31 +3523,93 @@ class InProcess(unittest.TestCase):
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
         self.assertEqual(self.staged(), [])
 
-    def test_a_candidate_is_removed_only_after_a_read_still_within_the_guard_age(self) -> None:
+    def test_a_read_slower_than_the_guard_age_stops_the_step_and_fails_it(self) -> None:
         # Sol's check of 8de8a5f4: reads begun after the rename but taking 1.1 s against a guard age of
         # 1 s, and an escape that let a second such read through, ended in an rm while a process had
         # just started in the quarantined tree. A candidate goes only after a read still within the
-        # guard age when its rm starts; past READS reads it is kept, and renamed back.
+        # guard age when its rm starts. And the first dry run on sami-devbox (e9cfa31b) took 311-334 s
+        # a read: a read slower than the guard age could pass no candidate, and the step read again
+        # READS times for each, kept it, and passed. Such a read now stops the step, which fails, said;
+        # the candidate is kept, and renamed back.
         candidate = self.root / "candidate"
         (candidate / "sub").mkdir(parents=True)
         reads: list[bool] = []
 
         def slow(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            if not quiet:
-                return self.guard
-            reads.append(quiet)
             scan = self.host_scan()
+            if not quiet:
+                return scan  # the first read: begun just now
+            reads.append(quiet)
             scan.taken = time.monotonic()  # begun now, and done 1.1 s later
             time.sleep(1.1)
             return scan
 
         with mock.patch.object(self.m, "live_read", side_effect=slow), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
-                mock.patch.object(self.m, "RECHECK_SET", True):
+                mock.patch.object(self.m, "RECHECK_SET", True), contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(candidate)
-        self.assertEqual(len(reads), self.m.READS)
+        self.assertEqual(len(reads), 1, out.getvalue())
         self.assertTrue((candidate / "sub").exists())
-        self.assertEqual((step.removed, step.kept["unknown"]), (0, 1))
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok, step.stopped), (0, 1, False, True), out.getvalue())
+        self.assertIn("longer than the final guard's age of 1 s, so no candidate could pass the guard", out.getvalue())
         self.assertEqual(self.staged(), [])
+
+    def test_a_candidate_no_read_stays_in_time_for_fails_the_step(self) -> None:
+        # Each read is in time when it is handed over (0.9 s old against a guard age of 1 s), and the
+        # walk for objects held by their inode takes 0.2 s more, so no read is within the guard age
+        # when the rm would start. Past READS reads the candidate is kept and renamed back, as before,
+        # and now the step fails, said.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        reads: list[bool] = []
+        real_inode_held = self.m.inode_held
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.host_scan()
+            other = self.root / f"elsewhere-{len(reads)}"  # a new object each read, so each read walks
+            _ = other.write_text("x", encoding="utf-8")
+            st = os.stat(other)
+            scan.inodes[(st.st_dev, st.st_ino)] = "an object elsewhere on the filesystem"
+            if quiet:
+                reads.append(quiet)
+                scan.taken = time.monotonic() - 0.9
+            return scan
+
+        def slow_walk(path: str, scan: Any) -> Any:
+            time.sleep(0.2)
+            return real_inode_held(path, scan)
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "inode_held", side_effect=slow_walk), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 1), mock.patch.object(self.m, "RECHECK_SET", True), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(candidate)
+        self.assertEqual(len(reads), self.m.READS, out.getvalue())
+        self.assertTrue((candidate / "sub").exists())
+        self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), out.getvalue())
+        self.assertIn(f"no read of /proc stayed within the guard age (1 s) until its rm, in {self.m.READS} reads", out.getvalue())
+        self.assertEqual(self.staged(), [])
+
+    def test_a_path_value_longer_than_the_kernel_takes_still_holds_each_of_its_entries(self) -> None:
+        # The first dry run on sami-devbox (e9cfa31b): a PATH whose first entry is a deep scratch
+        # directory, many times over, is longer than PATH_MAX as a whole. The whole value, a piece of
+        # its own since a name may hold a colon, failed its lookup with ENAMETOOLONG, and every read of
+        # /proc was incomplete (10,776 such lines), so the run removed nothing. A piece the kernel
+        # refuses by its length alone names nothing now, and each entry is still held.
+        deep = self.root.joinpath("session-tmp", "3970395-VlhFat6e", "9134r12.RE2PB9", "tmp", "m-fork.DPvQSv",
+                                  "tmp.9oTPsXT8O1", "forking-python")
+        deep.mkdir(parents=True)
+        active, free = self.root / "sessions" / "active", self.root / "sessions" / "free"
+        for d in (active, free):
+            (d / "work").mkdir(parents=True)
+        value = ":".join([str(deep)] * 40 + [str(active / "work"), "/usr/bin", "/bin"])
+        self.assertGreater(len(value.encode()), 4096)  # PATH_MAX
+        self.live_process(["import time; print('in', flush=True); time.sleep(60)"], self.root, {"PATH": value})
+        self.assertEqual([p for p in self.host_scan().problems if str(deep) in p], [])
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(active, free)
+        self.assertTrue((active / "work").is_dir(), out.getvalue())
+        self.assertFalse(free.exists(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"], step.ok), (1, 1, True), out.getvalue())
 
     def test_a_handle_from_before_the_move_keeps_the_candidate_and_none_lets_it_go(self) -> None:
         # Sol's check of 8de8a5f4: a candidate renamed in its own parent could still be entered by its
