@@ -73,11 +73,12 @@ it was about, and the run exits 1. What processes hold is read for this user's p
 process names its paths as its mount namespace sees them, so each is also held at the host path that
 namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
-memory, files and working directory), holds nothing and is skipped. An open file or a map gone when
-it is looked at may have moved to a number or range not read yet: the process is read again whole,
-and on its last read the fd table or the maps are listed again, what they list that they did not is
-read too, and one listed again is looked at again (up to 10 times; past that the read is
-incomplete). A container's process that
+memory, files and working directory), holds nothing and is skipped. A process's open files and maps
+are read one at a time, so a handle can move while they are read: after its fd tables and maps are
+read they are checked again (each fd's file by device and inode, each mapped range by the file the
+kernel gives it), and an open file or map gone at its look, or a table or maps that changed, reads
+the process again whole. On its last read what differs is read and checked again, up to 10 times;
+past that the process is not read whole. A container's process that
 cannot be read blocks only the directories at, under or above the host paths its namespace's mounts
 show: each is kept, logged with what blocked it, and the rest go on. A host process that cannot be
 read, or one whose namespace's mounts cannot be read, keeps everything its step would remove.

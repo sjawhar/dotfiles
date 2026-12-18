@@ -2002,7 +2002,7 @@ class HostScan(unittest.TestCase):
                         m.scan_host(scan)
                     scan.finish()
                     if stops:
-                        self.assertTrue(any(f"{target} (" in p and "vanished while its thread lives" in p for p in scan.problems),
+                        self.assertTrue(any(p.startswith(f"{target} ") and "vanished while its thread lives" in p for p in scan.problems),
                                         scan.problems)
                     else:
                         self.assertEqual(scan.problems, [])
@@ -2051,8 +2051,9 @@ class HostScan(unittest.TestCase):
                     with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m, "ROOT", True):
                         m.scan_host(scan)
                     scan.finish()
-                    # Gone at every look: READS reads of the whole process, then FD_LOOKS looks in the read that settles it.
-                    self.assertEqual(len(failed), 1 if gone_looks == 1 else m.READS + m.FD_LOOKS)
+                    # Gone at every look: READS reads of the whole process, then FD_LOOKS looks in the read that settles
+                    # it, then FD_LOOKS checks of the table after that read.
+                    self.assertEqual(len(failed), 1 if gone_looks == 1 else m.READS + 2 * m.FD_LOOKS)
                     if stops:
                         self.assertTrue(any(f"{fd}" in p and ("Input/output error" in p or f"each of {m.FD_LOOKS} looks" in p)
                                             for p in scan.problems), scan.problems)
@@ -2188,6 +2189,130 @@ class HostScan(unittest.TestCase):
             self.assertEqual(looks, {"3": m.READS + 1, "50": 1})
             self.assertEqual(scan.problems, [])
             self.assertIsNotNone(scan.user_of(str(dead / "inside")))
+
+    def settling_fd_proc(self, tmp: str) -> tuple[Any, Path, Path, Path]:
+        """A scratch /proc with process 4242 holding fd 3, open on an unrelated file, and fd 50, open on
+        a file in the candidate dead; and agent-clean reading it: the module, the fd table, the fdinfo
+        directory and dead."""
+        dead = Path(tmp) / "dead"
+        (dead / "sub").mkdir(parents=True)
+        _ = (dead / "inside").write_text("x", encoding="utf-8")
+        other = Path(tmp) / "unrelated"
+        _ = other.write_text("y", encoding="utf-8")
+        proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), other, self.real_mount_id(dead))
+        fds, infos = proc / "4242" / "fd", proc / "4242" / "fdinfo"
+        (fds / "50").symlink_to(dead / "inside")
+        _ = shutil.copyfile(infos / "3", infos / "50")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                          "AGENT_CLEAN_PROC_LINKS": "1"}):
+            m = load_agent_clean()
+        return m, fds, infos, dead
+
+    def test_a_handle_moved_onto_an_fd_already_read_is_held(self) -> None:
+        # Sol's check of 27ad3192: three reads stop at fd 3, gone at its look; in the read that settles
+        # the process, after fd 3 was read, it moves fd 50, open on a file in the candidate, onto fd 3
+        # (dup2), straight or through fd 60, and closes 50. The relisting read only numbers it had not
+        # seen, and the candidate went with no scan problem. Now the table is checked again after the
+        # read, each number's object by device and inode: fd 3 is open on another object, and is read.
+        for case in ("50 -> 3", "50 -> 60 -> 3"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                m, fds, infos, dead = self.settling_fd_proc(tmp)
+                real_readlink, real_listdir = os.readlink, os.listdir
+                looks: dict[str, int] = {"3": 0, "50": 0}
+                moving: list[str] = []
+
+                def readlink(path: Any, *args: Any, m: Any = m, fds: Path = fds, infos: Path = infos, dead: Path = dead,
+                             looks: dict[str, int] = looks, moving: list[str] = moving, case: str = case, **kwargs: Any) -> Any:
+                    name = os.path.basename(str(path))
+                    if os.path.dirname(str(path)) == str(fds) and name in looks:
+                        looks[name] += 1
+                        if name == "3" and looks["3"] <= m.READS:
+                            raise FileNotFoundError(2, "No such file or directory", str(path))  # each earlier read stops here
+                        if name == "50" and looks["50"] == 1:  # the read that settles it, fd 3 read already
+                            target = fds / ("3" if case == "50 -> 3" else "60")
+                            target.unlink(missing_ok=True)
+                            target.symlink_to(dead / "inside")  # dup2(50, 3), or dup2(50, 60)
+                            (fds / "50").unlink()  # close(50)
+                            moving.append(case)
+                            raise FileNotFoundError(2, "No such file or directory", str(path))
+                    return real_readlink(path, *args, **kwargs)
+
+                def listdir(path: Any = ".", fds: Path = fds, moving: list[str] = moving) -> Any:
+                    if str(path) == str(fds) and (fds / "60").is_symlink() and moving:  # then dup2(60, 3), close(60)
+                        (fds / "3").unlink()
+                        (fds / "3").symlink_to(os.readlink(fds / "60"))
+                        (fds / "60").unlink()
+                    found = real_listdir(path)
+                    return sorted(found, key=int) if str(path) == str(fds) else found  # 3 before 50
+
+                scan = m.Scan()
+                with mock.patch.object(m.os, "readlink", side_effect=readlink), \
+                        mock.patch.object(m.os, "listdir", side_effect=listdir), mock.patch.object(m, "ROOT", True):
+                    m.scan_host(scan)
+                scan.finish()
+                self.assertTrue(moving)
+                self.assertEqual(scan.problems, [])
+                self.assertIsNotNone(scan.user_of(str(dead / "inside")))
+
+    def test_a_mapping_moved_onto_a_range_already_read_is_held(self) -> None:
+        # Sol's check of 27ad3192: after the range 1000-2000 was read, the process maps a file in the
+        # candidate over it (MAP_FIXED, from a range the read never listed), and nothing vanished, so
+        # nothing read the maps again: the candidate went. The maps are read again after the read
+        # now, range by range: 1000-2000 is another file, and the process is read again.
+        with tempfile.TemporaryDirectory() as tmp:
+            m, _, _, dead = self.settling_fd_proc(tmp)
+            d = Path(tmp) / "proc" / "4242"
+            other, second = Path(tmp) / "unrelated", Path(tmp) / "second"
+            _ = second.write_text("z", encoding="utf-8")
+            (d / "map_files").mkdir()
+            (d / "map_files" / "1000-2000").symlink_to(other)
+            (d / "map_files" / "5000-6000").symlink_to(second)
+            (d / "fd" / "50").unlink()  # the file in dead is mapped only, and only after the listing
+            maps = d / "maps"
+            _ = maps.write_text(f"00001000-00002000 r--p 00000000 00:00 1 {other}\n"
+                                f"00005000-00006000 r--p 00000000 00:00 3 {second}\n", encoding="utf-8")
+            real_stat = os.stat
+            moved: list[bool] = []
+
+            def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == str(d / "map_files" / "5000-6000") and not moved:  # 1000-2000 read already
+                    moved.append(True)
+                    (d / "map_files" / "1000-2000").unlink()
+                    (d / "map_files" / "1000-2000").symlink_to(dead / "inside")  # mapped over it
+                    _ = maps.write_text(f"00001000-00002000 r--p 00000000 00:00 2 {dead / 'inside'}\n"
+                                        f"00005000-00006000 r--p 00000000 00:00 3 {second}\n", encoding="utf-8")
+                return real_stat(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "stat", side_effect=stat), mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(moved)
+            self.assertEqual(scan.problems, [])
+            self.assertIsNotNone(scan.user_of(str(dead / "inside")))
+
+    def test_a_table_that_never_settles_keeps_what_it_may_hold(self) -> None:
+        # A process whose fd table is not the same at any check after the read (a new fd at each) is
+        # read again whole READS times, and in the read that settles it the table is checked FD_LOOKS
+        # times: then it is not read whole, and the read is incomplete.
+        with tempfile.TemporaryDirectory() as tmp:
+            m, fds, infos, _ = self.settling_fd_proc(tmp)
+            real_listdir = os.listdir
+            opened = [100]
+
+            def listdir(path: Any = ".") -> Any:
+                if str(path) == str(fds):  # a new fd since the last look, each time
+                    opened[0] += 1
+                    (fds / str(opened[0])).symlink_to(Path(tmp) / "unrelated")
+                    _ = shutil.copyfile(infos / "3", infos / str(opened[0]))
+                return real_listdir(path)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "listdir", side_effect=listdir), mock.patch.object(m, "ROOT", True):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertTrue(any("process 4242" in p and f"not the same when checked again after the read, each of {m.FD_LOOKS} times" in p
+                                for p in scan.problems), scan.problems)
 
     def test_a_link_whose_name_is_longer_than_the_kernel_gives_is_held_by_its_inode(self) -> None:
         # sami-devbox, the dry run of 55585ab7: scratch-mktemp stopped at entry 46 of 8,538 on "could
@@ -2364,8 +2489,10 @@ class HostScan(unittest.TestCase):
                     self.assertEqual(scan.problems, [])
                     window = os.stat(Path(tmp) / "window-4")
                     self.assertIn((window.st_dev, window.st_ino), scan.inodes)
-                else:  # moved at every look, a new range each time: past FD_LOOKS readings, the read stops
-                    self.assertTrue(any(f"listed new ranges each of {m.FD_LOOKS} times" in p for p in scan.problems), scan.problems)
+                else:  # moved at every look, a new range each time: the maps are not the same at any of the
+                    # FD_LOOKS checks after the read that settles it, and the process is not read whole
+                    self.assertTrue(any(f"not the same when read again after the read, each of {m.FD_LOOKS} times" in p
+                                        for p in scan.problems), scan.problems)
 
     def test_a_sandbox_view_holds_by_inode_only_the_candidate_it_is_in(self) -> None:
         # The first run of #504 on sami-devbox: Bazel's linux-sandbox processes, each in a mount
