@@ -2,7 +2,7 @@
 
 An agent cleans this box by hand, with `devbox/agent-clean`. This file says what it removes, what it
 keeps, and how to run it, biggest first. Two timers run on their own: `agent-clean.timer`, which
-runs three of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
+runs four of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
 of this file. Nothing else cleans the disks.
 
 ## How to run it
@@ -20,10 +20,10 @@ not finish in minutes, and `df` answers at once. It exits 0 when every
 check it ran had an answer and every removal worked, 1 otherwise, and 2 on a step it does not know.
 
 It needs root: `--apply` refuses to run without it, and every step that removes reads `/proc` as
-root first. Without root, `session-tmp`, `scratch-mktemp` and `stale-tmp` refuse to run, and exit 1.
-A dry run of the other steps reads only this user's processes, and stops, exiting 1, while a
-container runs or `docker ps` fails: an agent box's processes run as other users, so only root
-reads them and what is bound into the box.
+root first. Without root, `session-tmp`, `scratch-mktemp`, `stale-tmp` and `docker-volumes` refuse to
+run, and exit 1. A dry run of the other steps reads only this user's processes, and stops, exiting 1,
+while a container runs or `docker ps` fails: an agent box's processes run as other users, so only
+root reads them and what is bound into the box.
 
 ## What it keeps
 
@@ -65,7 +65,8 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   bound (every box has all of `~/src`) does not hold the path by that alone;
 - **anything with a filesystem mounted in it**;
 - **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
-  give back.
+  give back;
+- **a named Docker volume**, and an anonymous one that a container, running or stopped, uses.
 
 **Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
 it was about, and the run exits 1. What processes hold is read for this user's processes from
@@ -106,6 +107,7 @@ any error on a live one, a permission error too, makes the scan incomplete.
 | `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole | it is dead. A named folder (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`), and the mktemp names whose suffix lacks one of the three (about 4 in 10), `gocache` (the shared `GOCACHE` every session uses, on a deny list whatever its name) and anything not a directory (a swap file) are never touched |
 | `stale-tmp` | as root: each regular file of the box user's under `/tmp`, `/mnt/scratch/<user>/tmp` and `/mnt/nvme/<user>/tmp`, in batches of 5,000 with the count and bytes of each | its mtime and ctime are both over 2 days old, and no process may reach it: it is not a file a process holds, not beside a file a process has open or mapped, and not below a process's working directory, root or tool directory (the parent of its executable's `bin`), or a directory its arguments or environment name. A working directory at a root keeps only the root's own files. It never enters a repository, a folder with an `OWNER` file, another filesystem or a service's private `/tmp` (`systemd-private-*`, `snap-private-tmp`), whose processes name what they hold there as `/tmp/...`. Each directory is opened without following a symlink and checked to be the one listed, and each file is unlinked relative to it, so a directory swapped for a symlink never leads out of the root. Directories stay |
 | `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and the tags of each image no container uses that is over 7 days old and that a registry can give back: the tag's repository names a registry host (`gcr.io/...`, `localhost:5000/...`) and the image holds a digest from that repository | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A local build's tags stay. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
+| `docker-volumes` | as root: each anonymous Docker volume (label `com.docker.volume.anonymous`), one at a time, with `docker volume rm`, never `-f` (below) | no container, running or stopped, uses it (`docker volume ls --filter dangling=true`, asked again right before its removal), and nothing in its mountpoint has changed (mtime and ctime) for 2 days. Never a named volume |
 
 **A dead directory** (`session-tmp`, `scratch-mktemp`): no process holds it (no working directory,
 root, open or mapped file, or path named in arguments or environment at or under it, on the host or
@@ -128,6 +130,23 @@ Docker dates an image by when it was built, not by when it was pulled or last us
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
 `docker builder prune` walks every build record and takes tens of seconds even when it frees nothing.
 
+**Anonymous Docker volumes** (`docker-volumes`). Docker makes an anonymous volume for each `VOLUME`
+of a container's image, such as Postgres's data directory, and keeps it after the container goes
+unless the container was run with `--rm` or removed with `-v`. On 2026-12-19 `/mnt/nvme` held 1,336
+volumes that no container used, 638.9 GiB: 1,324 anonymous ones (579.2 GiB), most of them left by
+agents' Postgres test containers, and 12 named ones (59.6 GiB). 333 of the anonymous ones (85.6 GiB)
+had not changed for over 2 days. So the step removes an anonymous volume once nothing in it has
+changed for 2 days (`AGENT_CLEAN_VOLUME_DAYS`, in `devbox/agent-clean`'s header). It reads every
+entry of the volume's mountpoint with `lstat`, at the unit's idle priority, and takes the newest
+mtime or ctime; it stops at the first entry under 2 days old. Right before each `docker volume rm`
+it asks `docker volume ls --filter dangling=true` again, so a container made since keeps the
+volume, and `docker volume rm` without `-f` refuses one that a container takes after that. It
+removes one volume at a time and logs each with its size and how long it stood unchanged. A removal
+that fails is counted (`failed`), the rest go on, and the run fails. A named volume is never
+removed: give a volume worth keeping a name (`docker volume create`, `-v NAME:/path`). Neither is a
+volume of another driver, or one made with driver options (`--mount ...,volume-opt=...`), whose
+data is not in its mountpoint.
+
 For `session-tmp`, `devbox/session-scratch-reap` removes a session's directory sooner: by whether
 the session is still alive, not by age. Run it with `--dry-run` first.
 
@@ -137,9 +156,11 @@ at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header 
 
 ## Every 6 hours, as root (`agent-clean.timer`)
 
-`agent-clean.timer`, a system timer, runs `agent-clean session-tmp scratch-mktemp stale-tmp --apply`
-as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10 minutes, and catches
-up a run missed while the box was down. Each run may take 5 hours (`TimeoutStartSec`).
+`agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp scratch-mktemp
+stale-tmp --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
+minutes, and catches up a run missed while the box was down. Each run may take 5 hours
+(`TimeoutStartSec`). `docker-volumes` runs first: a later step that pauses out on memory pressure,
+or runs into that limit, would otherwise keep it from running at all.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
@@ -159,7 +180,8 @@ user, through `sudo -n`, on a box with `/mnt/scratch/<user>` only. `devbox/insta
 so does every update (below). To stop the timer, mask it (`sudo systemctl mask --now
 agent-clean.timer`); the installer leaves a masked timer alone.
 
-Each step reads `/proc` once as root before it removes anything, and stops, removing nothing more,
+Each step but `docker-volumes`, which goes by Docker's record of which container uses which volume,
+reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
 longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
 into `.agent-clean-staging` at its filesystem's root mount, root's and mode 0700, so no process but

@@ -6,10 +6,12 @@ scan of the processes that cannot read a live process whole, a container scan th
 finish, a Docker query that fails or a pid file that cannot be read keeps what it was about and fails
 the run; a git, jj or fetch call that fails keeps its folder as UNKNOWN.
 
-The steps agent-clean.timer runs (session-tmp, scratch-mktemp, stale-tmp) read every process as root
-and refuse to run otherwise, so their tests run the script through `sudo -n` (`env` passes the test's
-settings through it), with the floors of the pass over /proc set to 1 for a small machine, and are
-skipped where `sudo -n` does not work. Git there runs as this user, through runuser.
+The steps agent-clean.timer runs that remove folders and files (session-tmp, scratch-mktemp,
+stale-tmp) read every process as root and refuse to run otherwise, so their tests run the script
+through `sudo -n` (`env` passes the test's settings through it), with the floors of the pass over
+/proc set to 1 for a small machine, and are skipped where `sudo -n` does not work. Git there runs as
+this user, through runuser. The timer's docker-volumes step reads no /proc, so its tests
+(DockerVolumes) call it in this process with ROOT set, and run without sudo.
 
 Technique: the real script, run with its roots pointed at a scratch tree and HOME there too. `docker`
 is a stub driven by STUB_* variables that logs each call; its `exec` can run the script's in-container
@@ -64,6 +66,18 @@ case "$1 $2" in
     "image inspect") fail image-inspect; echo "${STUB_DOCKER_IMAGES_JSON:-[]}" ;;
     "image rm") fail image-rm ;;
     "image prune" | "builder prune") ;;
+    # The volumes no container uses: STUB_DOCKER_DANGLING, then STUB_DOCKER_DANGLING_AFTER, when set,
+    # for every later list (the check right before each removal).
+    "volume ls") fail volume-ls
+        if [[ $(grep -c '^volume ls' "$STUB_LOG") -gt 1 && -n "${STUB_DOCKER_DANGLING_AFTER+set}" ]]; then
+            printf '%s\n' ${STUB_DOCKER_DANGLING_AFTER}
+        else
+            printf '%s\n' ${STUB_DOCKER_DANGLING:-}
+        fi ;;
+    "volume inspect") fail volume-inspect; echo "${STUB_DOCKER_VOLUMES_JSON:-[]}" ;;
+    "volume rm") fail volume-rm
+        [[ " ${STUB_DOCKER_IN_USE:-} " == *" $3 "* ]] && { echo "Error response from daemon: remove $3: volume is in use - [c2]" >&2; exit 1; }
+        [[ " ${STUB_DOCKER_RM_FAIL:-} " == *" $3 "* ]] && { echo "Error response from daemon: remove $3: input/output error" >&2; exit 1; } ;;
     inspect*) fail containers; echo "${STUB_DOCKER_CONTAINERS_JSON:-[]}" ;;
 esac
 exit 0
@@ -1367,6 +1381,165 @@ class EnvoyCommand(unittest.TestCase):
             self.assertEqual(args[:4], ["runuser", "-u", ME, "--"])
             self.assertEqual(stdin, message)
             self.assertFalse([a for a in args if message in a], args)
+
+
+DAY = 86400
+
+
+@final
+class DockerVolumes(unittest.TestCase):
+    """docker-volumes, called in this process with the script loaded as a module and ROOT set, so it
+    runs without sudo. `docker` is the stub; each volume's mountpoint is a scratch directory whose
+    entries' mtimes the test sets, and AGENT_CLEAN_VOLUME_NOW puts the run's clock 30 days after the
+    test's start. Every entry's ctime, the moment the test made it, is then 30 days old, so a volume's
+    age is its newest mtime's, up to 30 days."""
+
+    m: Any = None
+    root: Path = Path()
+    log: Path = Path()
+    now: float = 0.0
+    volumes: list[dict[str, object]] = []
+
+    @override
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        stubs = self.root / "bin"
+        stubs.mkdir()
+        docker = stubs / "docker"
+        _ = docker.write_text(DOCKER_STUB, encoding="utf-8")
+        docker.chmod(0o755)
+        self.log = self.root / "docker.log"
+        _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
+        self.now = time.time() + 30 * DAY
+        env = mock.patch.dict(os.environ, {"PATH": f"{stubs}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
+                                           "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure"),
+                                           "AGENT_CLEAN_VOLUME_NOW": str(self.now)})
+        _ = env.start()
+        self.addCleanup(env.stop)
+        self.m = load_agent_clean()
+        as_root = mock.patch.object(self.m, "ROOT", True)
+        _ = as_root.start()
+        self.addCleanup(as_root.stop)
+        self.volumes = []
+
+    def volume(self, name: str, idle_days: float, anonymous: bool = True) -> Path:
+        """A local volume NAME holding a Postgres data directory, whose newest entry, a file two levels
+        down, last changed IDLE_DAYS days before the run's clock, and every other entry 10 days before
+        that; its mountpoint."""
+        data = self.root / "volumes" / name / "_data"
+        (data / "base" / "1").mkdir(parents=True)
+        _ = (data / "PG_VERSION").write_text("17\n", encoding="utf-8")
+        _ = (data / "base" / "1" / "1259").write_bytes(b"\1" * 65536)
+        old = self.now - (idle_days + 10) * DAY
+        for path in (data / "PG_VERSION", data / "base" / "1", data / "base", data):
+            os.utime(path, (old, old), follow_symlinks=False)
+        newest = self.now - idle_days * DAY
+        os.utime(data / "base" / "1" / "1259", (newest, newest))
+        self.volumes.append({"Name": name, "Driver": "local", "Mountpoint": str(data), "Scope": "local", "Options": None,
+                             "Labels": {"com.docker.volume.anonymous": ""} if anonymous else None,
+                             "CreatedAt": "2026-11-01T00:00:00Z"})
+        return data
+
+    def run_step(self, apply: bool, **stub: str) -> tuple[Any, str]:
+        """The step over the volumes made so far, which no container uses at first; the step and what
+        it said."""
+        env = {"STUB_DOCKER_DANGLING": " ".join(str(v["Name"]) for v in self.volumes),
+               "STUB_DOCKER_VOLUMES_JSON": json.dumps(self.volumes), **stub}
+        step = self.m.Step("docker-volumes", apply)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            self.m.step_docker_volumes(step)
+        return step, out.getvalue()
+
+    def calls(self, prefix: str) -> list[str]:
+        calls = self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+        return [c for c in calls if c.startswith(prefix)]
+
+    def test_an_anonymous_volume_no_container_uses_unchanged_for_3_days_is_removed(self) -> None:
+        _ = self.volume("idle3", 3)
+        step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), ["volume rm idle3"])  # one at a time, never -f
+        self.assertTrue(step.ok, said)
+        self.assertEqual(step.removed, 1)
+        self.assertGreaterEqual(step.bytes, 65536)
+        self.assertRegex(said, r"removed volume idle3: \d+\.\d GB, unchanged for 3\.0 days")
+
+    def test_an_anonymous_volume_whose_newest_file_changed_1_day_ago_is_kept(self) -> None:
+        # The file two levels down decides: every other entry is 11 days old.
+        _ = self.volume("idle1", 1)
+        step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), [])
+        self.assertEqual(dict(step.kept), {"recent": 1})
+        self.assertIn("/base/1/1259 changed 1.0 days ago, under 2 days", said)
+        self.assertTrue(step.ok, said)
+
+    def test_a_named_volume_no_container_uses_unchanged_for_30_days_is_kept(self) -> None:
+        _ = self.volume("prodshape-data", 30, anonymous=False)
+        step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), [])
+        self.assertEqual(dict(step.kept), {"named": 1})
+        self.assertIn("keep volume prodshape-data: a named volume, which this step never removes", said)
+        self.assertTrue(step.ok, said)
+
+    def test_a_volume_a_container_uses_by_the_check_right_before_its_removal_is_kept(self) -> None:
+        # Both were in the first list of volumes no container uses; by the check right before its
+        # removal, a container uses `taken`.
+        _ = self.volume("taken", 3)
+        _ = self.volume("unused", 3)
+        step, said = self.run_step(True, STUB_DOCKER_DANGLING_AFTER="unused")
+        self.assertEqual(self.calls("volume rm"), ["volume rm unused"])
+        self.assertEqual(dict(step.kept), {"used": 1})
+        self.assertIn("keep volume taken: a container uses it now, or it is gone", said)
+        self.assertEqual(len(self.calls("volume ls")), 3)  # the first list, then once before each removal
+        self.assertTrue(step.ok, said)
+
+    def test_a_volume_docker_refuses_as_in_use_is_kept_without_failing_the_step(self) -> None:
+        _ = self.volume("raced", 3)
+        step, said = self.run_step(True, STUB_DOCKER_IN_USE="raced")
+        self.assertEqual(self.calls("volume rm"), ["volume rm raced"])
+        self.assertEqual(dict(step.kept), {"used": 1})
+        self.assertIn("docker volume rm refused it: Error response from daemon: remove raced: volume is in use", said)
+        self.assertTrue(step.ok, said)
+
+    def test_a_dry_run_removes_nothing_and_says_what_it_would_with_its_size(self) -> None:
+        data = self.volume("idle3", 3)
+        _ = self.volume("idle1", 1)
+        step, said = self.run_step(False)
+        self.assertEqual(self.calls("volume rm"), [])
+        self.assertTrue(data.is_dir())
+        self.assertRegex(said, r"would remove volume idle3: \d+\.\d GB, unchanged for 3\.0 days")
+        self.assertIn("docker-volumes: would remove 1 of 2 anonymous volumes no container uses", said)
+        self.assertTrue(step.ok, said)
+
+    def test_a_failed_removal_is_counted_and_the_rest_go_on(self) -> None:
+        _ = self.volume("a-fails", 3)
+        _ = self.volume("b-goes", 3)
+        step, said = self.run_step(True, STUB_DOCKER_RM_FAIL="a-fails")
+        self.assertEqual(self.calls("volume rm"), ["volume rm a-fails", "volume rm b-goes"])
+        self.assertEqual((step.removed, dict(step.kept)), (1, {"failed": 1}))
+        self.assertIn("keep volume a-fails: docker volume rm failed: Error response from daemon: remove a-fails: "
+                      "input/output error", said)
+        self.assertFalse(step.ok)
+
+    def test_no_volume_goes_when_a_docker_query_fails(self) -> None:
+        _ = self.volume("idle3", 3)
+        for failing in ("volume-ls", "volume-inspect"):
+            with self.subTest(failing=failing):
+                self.log.unlink(missing_ok=True)
+                step, said = self.run_step(True, STUB_DOCKER_FAIL=failing)
+                self.assertIn("docker-volumes: remove no volume", said)
+                self.assertEqual(self.calls("volume rm"), [])
+                self.assertFalse(step.ok)
+
+    def test_without_root_it_refuses_and_reads_nothing(self) -> None:
+        _ = self.volume("idle3", 3)
+        with mock.patch.object(self.m, "ROOT", False):
+            step, said = self.run_step(False)
+        self.assertIn("docker-volumes: refused", said)
+        self.assertEqual(self.calls("volume"), [])
+        self.assertFalse(step.ok)
 
 
 @final
