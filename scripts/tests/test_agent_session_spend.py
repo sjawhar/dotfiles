@@ -7,7 +7,8 @@ theorem.project, unless it is the machine default every shell gets; agent-spend/
 machine default; `shared`. Old project names become their COS stream. A caller already on this
 machine's collector is re-tagged, its inherited tags replaced; a caller on a different collector
 keeps everything. The collector is the tailnet endpoint, which takes no token: no harness gets a
-header, and an inherited one is dropped; omp gets the machine's lane.
+header, and an inherited one is dropped; omp gets the machine's lane and its content switch, and Claude Code its span
+switches (both harnesses' spans go to Langfuse through the collector, dispatch://INFRA-9284), each without the other's.
 
 Technique: a scratch DOTFILES_DIR holding the real agent-spend/projects and a test person, and an
 agent-secrets-session stub that execs its argv; a scratch XDG_CONFIG_HOME holding the endpoint and
@@ -30,6 +31,10 @@ SCRIPT = DOTFILES / "scripts" / "agent-session"
 ENDPOINT = "http://100.64.0.1"  # as the spend setup writes it: svc:spend's tailnet address
 HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
            "OTEL_EXPORTER_OTLP_METRICS_HEADERS")
+# The span switches of Claude Code (the first three) and omp (the last), which each harness's launch sets for itself
+# and takes off the other's.
+SWITCHES = ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT",
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT")
 PARENT = "01a13dca-e979-7264-af32-f654ef57a6f5"
 CHILD = "01a179b6-0b94-75ec-ac3b-2a5b132018c0"
 
@@ -64,6 +69,7 @@ class AgentSessionSpendTest(unittest.TestCase):
             '"OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES-}" '
             '"OTEL_LOGS_EXPORTER=${OTEL_LOGS_EXPORTER-<unset>}" "OTEL_TRACES_EXPORTER=${OTEL_TRACES_EXPORTER-<unset>}" '
             '"CLAUDE_CODE_ENABLE_TELEMETRY=${CLAUDE_CODE_ENABLE_TELEMETRY-<unset>}" '
+            + "".join(f' "{k}=${{{k}-<unset>}}"' for k in SWITCHES)
             + "".join(f' "{h}=${{{h}-<unset>}}"' for h in HEADERS),
         )
         self.cwd = self.root / "work"
@@ -170,13 +176,19 @@ class AgentSessionSpendTest(unittest.TestCase):
             {
                 "OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
                 "OTEL_LOGS_EXPORTER": "otlp",
-                "OTEL_TRACES_EXPORTER": "none",
+                "OTEL_TRACES_EXPORTER": "otlp",
                 "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+                "OTEL_LOG_TOOL_DETAILS": "1",
+                "OTEL_LOG_TOOL_CONTENT": "1",
             }
         )
         self.assertEqual(out["OTEL_LOGS_EXPORTER"], "none")
         self.assertEqual(out["OTEL_TRACES_EXPORTER"], "<unset>")
         self.assertEqual(out["CLAUDE_CODE_ENABLE_TELEMETRY"], "<unset>")
+        self.assertEqual(out["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"], "true")
+        for k in SWITCHES[:3]:
+            self.assertEqual(out[k], "<unset>", k)
 
     def test_the_working_directory_glob_then_shared(self) -> None:
         task_repo = self.root / "src" / "binary-equivalence-example"
@@ -185,22 +197,25 @@ class AgentSessionSpendTest(unittest.TestCase):
         self.assertEqual(self.run_agent({})["THEOREM_PROJECT"], "shared")
 
     def test_tailnet_endpoint_without_token_exports_and_sets_no_header(self) -> None:
-        # An endpoint file and no token file: omp gets the endpoint, the tags and no header; an inherited header (an
-        # earlier setup's token in omp's traces header, a generic one Codex's metrics exporter would send to OpenAI) is
-        # dropped; Claude Code gets its logs exporter.
+        # An endpoint file and no token file: omp gets the endpoint, the tags, its content switch and no header; an
+        # inherited header (an earlier setup's token in omp's traces header, a generic one Codex's metrics exporter
+        # would send to OpenAI) is dropped; Claude Code gets its logs and traces exporters and its span switches, and
+        # loses omp's.
         inherited = {h: "Authorization=Bearer old" for h in HEADERS}
         out = self.run_agent({"THEOREM_PROJECT": "rocq-speed", **inherited})
         self.assertEqual(out["OTEL_EXPORTER_OTLP_ENDPOINT"], ENDPOINT)
         self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=rocq-speed,theorem.person=sami@theorem.dev")
         self.assertEqual(out["OTEL_LOGS_EXPORTER"], "none")
+        self.assertEqual(out["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"], "true")
         for h in HEADERS:
             self.assertEqual(out[h], "<unset>", h)
         claude = self.root / "claude"
         shutil.copy(self.agent, claude)
         self.agent = claude
-        out = self.run_agent(inherited)
+        out = self.run_agent({**inherited, "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "true"})
         self.assertEqual((out["CLAUDE_CODE_ENABLE_TELEMETRY"], out["OTEL_LOGS_EXPORTER"], out["OTEL_TRACES_EXPORTER"]),
-                         ("1", "otlp", "none"))
+                         ("1", "otlp", "otlp"))
+        self.assertEqual([out[k] for k in SWITCHES], ["1", "1", "1", "<unset>"])
         for h in HEADERS:
             self.assertEqual(out[h], "<unset>", h)
 

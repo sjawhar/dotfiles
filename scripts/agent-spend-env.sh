@@ -33,7 +33,11 @@
 # ~/.claude/settings.json); Codex as a log record through the setup's exporter in ~/.codex/config.toml (it takes only
 # OTEL_RESOURCE_ATTRIBUTES from the environment). No harness gets a header from here, and each loses a generic,
 # metrics, traces or logs header it inherited (an earlier version of this function gave omp the public endpoint's
-# token in its traces header). The exporter switches are set for every harness.
+# token in its traces header). The exporter switches are set for every harness. Beside its record, omp's spans and
+# Claude Code's go to the collector, which sends them to Langfuse (dispatch://INFRA-9284) with each tool call's input
+# and output and no model call's messages: omp gets OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true, which puts
+# tool arguments and output on its spans, and Claude Code its traces exporter, its span beta and its tool details and
+# content switches (its settings keep prompts and replies off). Each harness loses the other's switches, and Codex both.
 agent_spend_env() {
     local agent="${1##*/}"
     shift
@@ -134,11 +138,19 @@ agent_spend_env() {
         OTEL_EXPORTER_OTLP_LOGS_HEADERS
     # omp's other logs carry local paths the collector would only drop.
     case "$agent" in
-        claude) export CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_TRACES_EXPORTER=none ;;
-        codex) unset OTEL_LOGS_EXPORTER OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY ;;
+        claude)
+            export CLAUDE_CODE_ENABLE_TELEMETRY=1 CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 OTEL_LOGS_EXPORTER=otlp \
+                OTEL_TRACES_EXPORTER=otlp OTEL_LOG_TOOL_DETAILS=1 OTEL_LOG_TOOL_CONTENT=1
+            unset OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+            ;;
+        codex)
+            unset OTEL_LOGS_EXPORTER OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY CLAUDE_CODE_ENHANCED_TELEMETRY_BETA \
+                OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+            ;;
         *)
-            export OTEL_LOGS_EXPORTER=none
-            unset OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY
+            export OTEL_LOGS_EXPORTER=none OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
+            unset OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY CLAUDE_CODE_ENHANCED_TELEMETRY_BETA \
+                OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT
             ;;
     esac
 }
