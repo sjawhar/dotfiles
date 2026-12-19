@@ -3094,22 +3094,59 @@ class AgentboxMove(unittest.TestCase):
         for key in (first, second):
             self.assertTrue(key.startswith("agentbox/oldbox/move-halted/devbox/"), key)
 
+    def test_a_both_machines_halt_after_a_clear_the_same_day_is_a_notice_of_its_own(self) -> None:
+        """A session found on both machines halts every move to the target. A retry while that halt
+        lasts is the same notice; once the box's owner clears it, the same session found on both
+        machines again that day is a new hazard, and a key without the halt's episode hid it."""
+        job = self.refused_job()
+        self.set_pids(999999901)  # the session runs here
+        proc = self.remote / "proc/4000000099"
+        (proc / "fd").mkdir(parents=True)
+        (proc / "cmdline").write_text(f"omp\0--resume\0{self.TO}\0", encoding="utf-8")
+        (self.remote / "PGREP").write_text("4000000099\n", encoding="utf-8")  # and on the target
+        self.run_refused(job, "one session is running on both machines")
+        self.assertEqual(self.move_log()[-1][5], "both-machines")
+        self.run_refused(job, f"moves to devbox are halted: session {self.TO}")
+        with (self.cutover / "move-log.tsv").open("a", encoding="utf-8") as out:
+            out.write("2026-11-02T10:30:00Z\t-\t-\toldbox\tdevbox\thalt-cleared\t-\n")
+        self.run_refused(job, "one session is running on both machines")
+        found, retry, again = [post["notification"]["key"] for post in published(self.root)]
+        self.assertNotEqual(again, found)
+        # The control: the retry in the same halt is the same notice.
+        self.assertEqual(retry, found)
+        self.assertEqual((found, again), ("agentbox/oldbox/move-halted/devbox/halt-0",
+                                          "agentbox/oldbox/move-halted/devbox/halt-1"))
+
     def test_a_refused_move_is_keyed_by_its_condition_and_its_sessions(self) -> None:
-        def key(halt: str, *sids: str, halted: str = "") -> str:
-            r = self.run_bash(f'MOVE_TO_HALT="{halt}" MOVE_TO_HALTED="{halted}"\n'
+        def key(halt: str, *sids: str, episode: str = "") -> str:
+            r = self.run_bash(f'MOVE_TO_HALT="{halt}" MOVE_TO_HALT_EPISODE="{episode}"\n'
                               f'move_refused_key devbox {" ".join(sids)}')
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout.strip()
 
         self.assertEqual(key("", self.TO), f"move-refused/devbox/{self.TO}")
-        self.assertEqual(key("both-machines", self.TO), f"move-both-machines/devbox/{self.TO}")
         both = key("", self.TO, self.TO2)
         self.assertTrue(both.startswith("move-refused/devbox/2-sessions-"), both)
         self.assertEqual(key("", self.TO2, self.TO), both)
-        first = key("halted", self.TO, halted="the last two moves failed (group g-2, group g-3)")
-        self.assertTrue(first.startswith("move-halted/devbox/"), first)
-        self.assertEqual(key("halted", self.TO2, halted="the last two moves failed (group g-2, group g-3)"), first)
-        self.assertNotEqual(key("halted", self.TO, halted="the last two moves failed (group g-4, group g-5)"), first)
+        # A halt is one notice per episode, whichever way it started and whichever sessions retry.
+        self.assertEqual(key("halted", self.TO, episode="2"), "move-halted/devbox/halt-2")
+        self.assertEqual(key("both-machines", self.TO2, episode="2"), "move-halted/devbox/halt-2")
+        self.assertEqual(key("halted", self.TO, episode="3"), "move-halted/devbox/halt-3")
+
+    def test_the_move_log_names_the_halt_episode(self) -> None:
+        self.target()
+        log = self.cutover / "move-log.tsv"
+        failed = ("2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
+                  "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n")
+        cleared = "2026-11-02T10:30:00Z\t-\t-\toldbox\tdevbox\thalt-cleared\t-\n"
+        two_failed = "the last two moves failed (group g-2 at 2026-11-02T10:10:00Z, group g-3 at 2026-11-02T10:20:00Z)"
+        for text, want in (("", ["0", ""]), (failed, ["0", two_failed]), (failed + cleared, ["1", ""]),
+                           (failed + cleared + failed, ["1", two_failed])):
+            with self.subTest(want=want):
+                log.write_text(text, encoding="utf-8")
+                r = self.run_bash("move_to_halted devbox")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.rstrip("\n").split("\t"), want)
 
     def test_a_moved_session_keeps_the_name_of_the_window_it_came_from(self) -> None:
         """A stream's windows are named for the stream and pilot.py counts a stream's sessions by

@@ -13,10 +13,10 @@ OnFailure= handler were told twice; a condition was said again after 2 h with no
 message ran to 3,625 characters.
 
 UNIT_HEALTH_WATCH_SCRIPT=<copy> runs these against another copy of the script. The copy needs
-scripts/envoy_client.py and scripts/fleet-alert beside it: the script imports the shared Envoy
-client from its own directory and posts through the fleet-alert there, so that a copy under test
-never reaches the live checkout's. Every post goes through that real fleet-alert to a stand-in
-gcloud (gcloud_stub.py), and every Envoy request to a stand-in that sends nothing.
+scripts/fleet-alert beside it: the script posts through the fleet-alert in its own directory, so
+that a copy under test never reaches the live checkout's. Every post goes through that real
+fleet-alert to a stand-in gcloud (gcloud_stub.py). An Envoy listener stand-in (envoy_cli_stub's
+Listener) is where any Envoy client of the run would send, and the watch must send it nothing.
 """
 
 import argparse
@@ -34,6 +34,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from envoy_cli_stub import Listener, envoy_cli_env
 from gcloud_stub import gcloud_env, published
 
 SCRIPT = Path(
@@ -60,37 +61,11 @@ DEVBOX_FQDN = "sami-devbox.us-west4-a.c.theorem-agent-infra.internal"
 RUN_KEY = "unit-health-watch/sami-devbox/20261102T110000Z"
 
 
-class FakeEnvoy(WATCH.envoy_client.Envoy):
-    """The Envoy listener as this watch's client meets it: every request recorded, none sent, each
-    answered CODE. BOX_HEALTH_OWNER's session is the one route left over Envoy; any other request
-    is one this watch must no longer make."""
-
-    code = 200
-    last: "FakeEnvoy"
-
-    def __init__(self, timeout: float = 8.0) -> None:  # pyright: ignore[reportMissingSuperCall]
-        # Not the real constructor, which reads this machine's envoy.json.
-        self.timeout = timeout
-        self.log = lambda _message: None
-        self.requests: list[tuple[str, dict]] = []
-        FakeEnvoy.last = self
-
-    def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-        self.requests.append((path, dict(body or {})))
-        return self.code, {"event_id": "e1"}
-
-    @property
-    def sent(self) -> list[tuple[str, str]]:
-        """Each send to a session, as (session, message)."""
-        return [(body["target_session"], body["message"])
-                for path, body in self.requests if path == "/v1/messages/send"]
-
-
 class Told:
     """What one run said: each post the stand-in gcloud published for #fleet-alerts, as (key,
-    summary), and the stand-in Envoy with every request the run made of it."""
+    summary), and each request the Envoy listener stand-in got, as (path, body)."""
 
-    def __init__(self, notifications: list[dict], envoy: FakeEnvoy) -> None:
+    def __init__(self, notifications: list[dict], envoy: list[tuple[str, dict]]) -> None:
         self.notifications = notifications
         self.posts = [(notification["key"], notification["summary"]) for notification in notifications]
         self.texts = [summary for _, summary in self.posts]
@@ -99,7 +74,7 @@ class Told:
     @property
     def said(self) -> list:
         """Everything the run said anywhere: empty when it said nothing."""
-        return [*self.posts, *self.envoy.requests]
+        return [*self.posts, *self.envoy]
 
 
 def options(state: Path, **overrides) -> argparse.Namespace:
@@ -297,23 +272,37 @@ class Harness(unittest.TestCase):
             directory.mkdir()
         # The stand-in gcloud the real scripts/fleet-alert publishes to, and its record.
         self.gcloud = Path(self.tmp.name) / "gcloud"
+        # Where any Envoy client of the run would send (ENVOY_URL, with a stand-in credential and no
+        # envoy.json of this machine's): the watch must send it nothing, whatever it would answer.
+        self.listener = Listener()
+        envoy = Path(self.tmp.name) / "envoy"
+        envoy.mkdir()
         self.patches = [
-            unittest.mock.patch.object(WATCH, "Envoy", FakeEnvoy),
             unittest.mock.patch.object(WATCH, "last_own_line", lambda *a: (None, "")),
-            unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": "", **gcloud_env(self.gcloud)}),
+            unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": "", **gcloud_env(self.gcloud),
+                                                  **envoy_cli_env(envoy, self.listener.url)}),
             # The machine this watch runs on, by the name Python reads there: its own host
             # decides nothing about these messages.
             unittest.mock.patch.object(WATCH.socket, "gethostname", lambda: DEVBOX_FQDN),
         ]
         for patch in self.patches:
             patch.start()
-        FakeEnvoy.code = 200
         self.journal_reads: list[tuple[float, float]] = []
 
     def tearDown(self) -> None:
         for patch in reversed(self.patches):
             patch.stop()
+        self.listener.close()
         self.tmp.cleanup()
+
+    def answer(self, code: int) -> None:
+        """Make the Envoy listener stand-in answer CODE to a publish and to a send."""
+        self.listener.codes.update({"/v1/messages/publish": code, "/v1/messages/send": code})
+
+    def told_since(self, posts: int, requests: int) -> Told:
+        """What was said after the stand-in gcloud had POSTS publishes and the listener REQUESTS."""
+        return Told([post["notification"] for post in published(self.gcloud)[posts:]],
+                    self.listener.posts[requests:])
 
     def run_watch(
         self, units: list[dict], records: list[dict], now: float, **overrides
@@ -331,15 +320,14 @@ class Harness(unittest.TestCase):
                 if since <= int(r["__REALTIME_TIMESTAMP"]) / 1e6 <= until + 1
             ]
 
-        before = len(published(self.gcloud))
-        FakeEnvoy()  # a fresh one: a run that builds no Envoy client made no request of one
+        before = len(published(self.gcloud)), len(self.listener.posts)
         with (
             unittest.mock.patch.object(WATCH, "discover", lambda: units),
             unittest.mock.patch.object(WATCH, "journal_records", read),
             unittest.mock.patch.object(WATCH.time, "time", lambda: now),
         ):
             WATCH.run_once(options(self.state, **overrides))
-        return Told([post["notification"] for post in published(self.gcloud)[before:]], FakeEnvoy.last)
+        return self.told_since(*before)
 
     def report_of(self, text: str) -> str:
         """The report file a message names in its `Full report: <path>` ending."""
@@ -810,8 +798,11 @@ class EveryMessage(Harness):
 
 class Routing(Harness):
     """Every notice is posted in #fleet-alerts through scripts/fleet-alert (dispatch://INFRA-7300's
-    approved R2: alerts reach each fan through Slack, and no alert route names a fan's role). Only
-    BOX_HEALTH_OWNER's session hears them over Envoy, instead."""
+    approved R2: alerts reach each fan through Slack, and no alert route names a fan's role). There
+    is no other route: BOX_HEALTH_OWNER, whose session once heard them over Envoy, is not read."""
+
+    # A session id as BOX_HEALTH_OWNER named one, and a value the watch once refused at start.
+    OWNERS = ("01a19999-0000-7000-8000-000000000001", "not-a-session-id")
 
     REFUSED = ("COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: gcloud pubsub"
                " topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: the"
@@ -826,7 +817,7 @@ class Routing(Harness):
             "UNIT RUNS NOT COMPLETING on sami-devbox, for the box's owner: "), notification)
         # The summary is the whole message the run composed, and the log says it was posted.
         self.assertIn(f"told #fleet-alerts: {notification['summary']}\n", out.getvalue())
-        self.assertEqual(told.envoy.requests, [])
+        self.assertEqual(told.envoy, [])
 
     def test_a_post_that_fails_is_said_with_fleet_alerts_last_line(self) -> None:
         with unittest.mock.patch.dict(os.environ, {"STUB_GCLOUD_PUBLISH_EXIT": "1"}), \
@@ -836,38 +827,38 @@ class Routing(Harness):
         self.assertIn(self.REFUSED, out.getvalue())
         self.assertIn("refusals.log): UNIT RUNS NOT COMPLETING on sami-devbox", out.getvalue())
         self.assertNotIn("told #fleet-alerts", out.getvalue())
-        self.assertEqual(told.envoy.requests, [])
+        self.assertEqual(told.envoy, [])
 
     def test_whatever_envoy_would_answer_no_notice_goes_to_envoy(self) -> None:
         # The control for the old routes, a publish to the box owner's role and a send to a fixed
-        # session: with no BOX_HEALTH_OWNER, whatever a listener would answer, the run makes no
-        # Envoy request at all, and its one notice is the post.
-        for code in (200, 202, 404, 0):
+        # session: whatever a listener would answer, the run makes no Envoy request at all, and
+        # its one notice is the post.
+        for code in (200, 202, 404, 500):
             with self.subTest(code=code):
-                FakeEnvoy.code = code
+                self.answer(code)
                 self.state.unlink(missing_ok=True)
                 with contextlib.redirect_stdout(io.StringIO()):
                     told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
-                self.assertEqual(told.envoy.requests, [])
+                self.assertEqual(told.envoy, [])
                 self.assertEqual([key for key, _ in told.posts], [RUN_KEY])
 
-    def test_owner_set_hears_it_alone(self) -> None:
-        owner = "01a19999-0000-7000-8000-000000000001"
-        with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": owner}):
-            told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
-        self.assertEqual(told.posts, [])
-        self.assertEqual([target for target, _ in told.envoy.sent], [owner])
-        self.assertEqual(len(told.envoy.requests), 1)
-
-    def test_a_run_with_no_box_health_owner_builds_no_envoy_client(self) -> None:
-        # The client reads this machine's envoy.json and refuses to start where that turns Envoy
-        # off; a run whose notices go to #fleet-alerts does not depend on it.
-        def refuse(*_args: object, **_kwargs: object) -> None:
-            raise SystemExit("envoy.json sets envoy.enabled to false: Envoy is off")
-
-        with unittest.mock.patch.object(WATCH, "Envoy", refuse), contextlib.redirect_stdout(io.StringIO()):
-            told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
-        self.assertEqual([key for key, _ in told.posts], [RUN_KEY])
+    def test_a_box_health_owner_in_the_environment_is_ignored(self) -> None:
+        # Until this change a session id there heard the run's message over Envoy instead, through
+        # a send no deadline could cut short, and any other value stopped the watch at start. Now
+        # the message is posted once through fleet-alert, and whatever the listener would answer,
+        # no request reaches it.
+        for owner in self.OWNERS:
+            for code in (200, 202):
+                with self.subTest(owner=owner, code=code):
+                    self.answer(code)
+                    self.state.unlink(missing_ok=True)
+                    with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": owner}), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
+                    self.assertEqual([key for key, _ in told.posts], [RUN_KEY])
+                    self.assertEqual(told.envoy, [])
+                    self.assertNotIn("told session", out.getvalue())
+                    self.assertNotIn("SEND to session", out.getvalue())
 
     def test_dry_run_sends_nothing_and_writes_no_state(self) -> None:
         told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z, dry_run=True)
@@ -886,16 +877,14 @@ class DeadSessions(Harness):
     def report(self, role: str = "", lead: str = "", data: dict | None = None) -> tuple[Told, list[str], dict, str]:
         item = {"session": self.SESSION, "title": "SOMEONE", "note": "a promised rerun", "role": role,
                 "lead": lead, "auto_restart": "no", "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600}
-        envoy = FakeEnvoy()
         state = SavedState(data)
         opts = options(self.state, registry=self.input_dirs["registry"], transcripts=self.input_dirs["transcripts"],
                        reboot_window=Path(self.tmp.name) / "reboot-window")
-        before = len(published(self.gcloud))
+        before = len(published(self.gcloud)), len(self.listener.posts)
         with unittest.mock.patch.object(WATCH, "dead_sessions", lambda *a: ([item], 1)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            said = WATCH.report_dead_sessions(envoy, state, opts, ELEVEN_Z)
-        told = Told([post["notification"] for post in published(self.gcloud)[before:]], envoy)
-        return told, said, state.data, out.getvalue()
+            said = WATCH.report_dead_sessions(state, opts, ELEVEN_Z)
+        return self.told_since(*before), said, state.data, out.getvalue()
 
     def test_a_gone_session_is_posted_once_under_its_own_key(self) -> None:
         told, said, data, out = self.report()
@@ -904,7 +893,7 @@ class DeadSessions(Harness):
         self.assertTrue(notification["summary"].startswith(
             f"SESSION GONE AND NOT RESTARTED on {DEVBOX_FQDN}: {self.SESSION} (SOMEONE)."), notification)
         self.assertIn(f"told #fleet-alerts: {notification['summary']}\n", out)
-        self.assertEqual(told.envoy.requests, [])
+        self.assertEqual(told.envoy, [])
         self.assertEqual(said, [self.SESSION])
         self.assertIn(self.SESSION, data["dead_sessions"])
 
@@ -913,7 +902,7 @@ class DeadSessions(Harness):
         [(key, text)] = told.posts
         self.assertEqual(key, self.KEY)
         self.assertIn(f"{self.SESSION} (SOMEONE, role some-worker, lead=some-lead).", text)
-        self.assertEqual(told.envoy.requests, [])
+        self.assertEqual(told.envoy, [])
         self.assertEqual(said, [self.SESSION])
 
     def test_a_post_that_fails_is_said_and_told_again_the_next_pass(self) -> None:
@@ -931,20 +920,20 @@ class DeadSessions(Harness):
 
     def test_whatever_envoy_would_answer_no_gone_session_goes_to_envoy(self) -> None:
         # The control for the old routes, a publish to the entry's lead and to the box owner's role.
-        for code in (200, 202, 404, 0):
+        for code in (200, 202, 404, 500):
             with self.subTest(code=code):
-                FakeEnvoy.code = code
+                self.answer(code)
                 told, _, _, _ = self.report(lead="some-lead")
-                self.assertEqual(told.envoy.requests, [])
+                self.assertEqual(told.envoy, [])
                 self.assertEqual([key for key, _ in told.posts], [self.KEY])
 
-    def test_box_health_owner_hears_a_gone_session_instead(self) -> None:
-        owner = "01a19999-0000-7000-8000-000000000001"
-        with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": owner}):
-            told, said, _, _ = self.report()
-        self.assertEqual(told.posts, [])
-        self.assertEqual([target for target, _ in told.envoy.sent], [owner])
-        self.assertEqual(said, [self.SESSION])
+    def test_a_box_health_owner_in_the_environment_is_ignored_for_a_gone_session(self) -> None:
+        for owner in Routing.OWNERS:
+            with self.subTest(owner=owner), unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": owner}):
+                told, said, _, _ = self.report()
+                self.assertEqual([key for key, _ in told.posts], [self.KEY])
+                self.assertEqual(told.envoy, [])
+                self.assertEqual(said, [self.SESSION])
 
 
 class SavedState:
@@ -994,20 +983,6 @@ class SlowPosts:
             return False, f"fleet-alert did not finish within {timeout:.0f} s"
         self.now += self.seconds
         return True, ""
-
-
-def slow_envoy(posts: SlowPosts) -> type:
-    """The stand-in Envoy whose every request takes posts.seconds on posts' fake clock, recorded in
-    posts.calls as a post is: a send to BOX_HEALTH_OWNER's session that cannot be cut short."""
-
-    class SlowEnvoy(FakeEnvoy):
-        def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-            posts.record(str((body or {}).get("target_session", "")), str((body or {}).get("message", "")),
-                         self.timeout)
-            posts.wait(posts.seconds)
-            return super().request(method, path, body)
-
-    return SlowEnvoy
 
 
 # The run's time for its notices: 30 s inside devbox/unit-health-watch.service's 180 s
@@ -1076,29 +1051,18 @@ class DeliveryDeadline(Harness):
                          sorted([RUN_KEY] + [self.gone_key(session) for session in self.GONE]))
         self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
 
-    def test_slow_sends_to_the_owners_session_end_inside_the_budget(self) -> None:
-        # A send to BOX_HEALTH_OWNER's session cannot be cut short: the Envoy client reads the
-        # machine's broker route, mints a credential and makes the request under its own limits,
-        # 10 s, 20 s and the 8 s --http-timeout. Each send here takes 28 s, inside those: the run's
-        # message ends at 28 s and the gone sessions at 56, 84, 112 and 140 s, and the fifth, with
-        # 10 s left, is not started, since it could end at 178 s.
-        slow = SlowPosts(28.0, self.state)
-        with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": OWNER}), \
-                unittest.mock.patch.object(WATCH, "Envoy", slow_envoy(slow)):
-            out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z)
+    def test_with_a_box_health_owner_set_every_notice_still_posts_inside_the_budget(self) -> None:
+        # Until this change a session BOX_HEALTH_OWNER named heard every notice over Envoy, through
+        # a send whose urllib timeout bounds each blocking step and not the whole request, so no
+        # deadline could cut it short. Now the owner is not read: every notice is a post, which
+        # fleet-alert's subprocess timeout cuts at what is left, exactly as with no owner set.
+        slow = SlowPosts(60.0, self.state)
+        with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": OWNER}):
+            self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z)
+        self.assertEqual([call["key"] for call in slow.calls],
+                         [RUN_KEY, self.gone_key(self.GONE[0]), self.gone_key(self.GONE[1])])
         self.assertLessEqual(slow.now, SlowPosts.START + BUDGET)
-        self.assertEqual([call["key"] for call in slow.calls], [OWNER] * 5)
-        self.assertTrue(slow.calls[0]["text"].startswith("UNIT RUNS NOT COMPLETING on sami-devbox"))
-        self.assertIn(f"COULD NOT SEND to session {OWNER}: not tried, 10 s are left", out)
-        # The four told are saved; the fifth waits, and the next pass tells it alone.
-        self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE[:4]))
-        quick = SlowPosts(1.0, self.state)
-        with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": OWNER}), \
-                unittest.mock.patch.object(WATCH, "Envoy", slow_envoy(quick)):
-            self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60)
-        self.assertEqual(len(quick.calls), 1, quick.calls)
-        self.assertIn(self.GONE[4], quick.calls[0]["text"])
-        self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
+        self.assertEqual(self.listener.posts, [])
 
     def test_a_run_message_not_tried_for_lack_of_time_is_posted_by_the_next_pass(self) -> None:
         # The work before delivery leaves 5 s of the 150: the run's message is not tried. Its news
@@ -1219,14 +1183,15 @@ class ALeftoverStreamJobFile(Harness):
         os.utime(job, (ELEVEN_Z - 3600, ELEVEN_Z - 3600))
         self.expected.write_text("fixture-gone.timer  owner=the test\n", encoding="utf-8")
         with unittest.mock.patch.object(WATCH, "show", lambda names, props: {}):
-            envoy = self.run_watch(
+            told = self.run_watch(
                 [],
                 [],
                 ELEVEN_Z,
                 stream_jobs=jobs,
                 stream_job_state=Path(self.tmp.name) / "stream_job_state",
             )
-        texts = [text for _, text in envoy.published + envoy.sent]
+        self.assertEqual(told.envoy, [])
+        texts = told.texts
         self.assertEqual(len(texts), 1, texts)
         self.assertIn("EXPECTED TIMER MISSING", texts[0])
         self.assertIn("fixture-gone.timer", texts[0])
