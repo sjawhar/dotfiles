@@ -305,13 +305,30 @@ user_unit_stopped_on_purpose() {
         "$remedy arms it again."
 }
 
+# Run `systemctl ARGS`, saying on stderr what it said there. On failure that is one line: LABEL, the
+# command, its exit status, and its stderr (lines joined with "; "), so a caller that keeps the line
+# can tell which command failed and why. Returns systemctl's exit status. Its stdout is not kept.
+systemctl_reporting() {
+    local label="$1" err status=0
+    shift
+    err="$(systemctl "$@" 2>&1 >/dev/null)" || status=$?
+    if ((status)); then
+        echo "$label: systemctl $* exited $status${err:+: ${err//$'\n'/; }}" >&2
+    elif [[ -n "$err" ]]; then
+        printf '%s\n' "$err" >&2
+    fi
+    return "$status"
+}
+
 # Arm the systemd user timer <name> whose units are <unit-dir>/<name>.service and
 # <unit-dir>/<name>.timer in ~/.dotfiles: link both into ~/.config/systemd/user,
 # enable and start the timer, and prove systemd scheduled it. The links come from
 # ~/.dotfiles, not DOTFILES_DIR, so a unit armed from a workspace checkout does
 # not point into a directory that will be removed. A timer someone stopped on purpose
-# stays stopped, and the run says so (user_unit_stopped_on_purpose). Returns 1 on any
-# refusal or failure; an installer keeps its own preconditions (its script, its tools).
+# stays stopped, and the run says so (user_unit_stopped_on_purpose). Returns non-zero on any
+# refusal or failure: a systemctl step that fails returns its exit status, after one stderr line
+# naming the command, that status and its stderr (systemctl_reporting); anything else returns 1.
+# An installer keeps its own preconditions (its script, its tools).
 arm_user_timer() {
     local dir="$1" name="$2" suffix listed
     local units="$HOME/.dotfiles/$dir"
@@ -343,14 +360,18 @@ arm_user_timer() {
     for suffix in service timer; do
         ensure_link "$units/$name.$suffix" "$HOME/.config/systemd/user/$name.$suffix" || return 1
     done
-    systemctl --user daemon-reload || return 1
-    systemctl --user enable --now "$name.timer" || return 1
+    systemctl_reporting "$name" --user daemon-reload || return
+    systemctl_reporting "$name" --user enable --now "$name.timer" || return
     # Prove the timer is actually scheduled. `enable --now` on a timer whose unit
     # fails to load still exits 0 on some systemd versions, which would leave the
     # installer claiming an armed timer that never runs. Captured before the grep:
     # under pipefail, `grep -q` quitting at the row can SIGPIPE systemctl's footer
     # write and fail a timer that did register (seen 2026-09-30).
-    listed="$(systemctl --user list-timers --all "$name.timer")" || return 1
+    listed="$(systemctl --user list-timers --all "$name.timer")" || {
+        local status=$?
+        echo "$name: systemctl --user list-timers --all $name.timer exited $status" >&2
+        return "$status"
+    }
     grep -q -- "$name" <<<"$listed" || {
         echo "$name: timer did not register; see systemctl --user status $name.timer" >&2
         return 1

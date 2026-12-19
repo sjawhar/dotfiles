@@ -6,7 +6,9 @@
 # A linked .service is not an armed timer. This installer asks systemd to enable and start
 # each timer in the list. It is idempotent: enabling an enabled timer and starting a running
 # one change nothing. A timer someone disabled and stopped stays stopped, and the run names
-# it and counts it as left alone; take its line out of the list to retire it.
+# it and counts it as left alone; take its line out of the list to retire it. Each timer it could
+# not arm is named on a line of its own ("expected-timers: could not arm <name>: ..."), with the
+# systemctl command that failed, its exit status and its stderr, before the run's count line.
 #
 # A timer this repository retired by deleting its unit files is still armed on a box that linked
 # it: its link in ~/.config/systemd/user points at ~/.dotfiles/omp/<name>.timer or
@@ -58,6 +60,26 @@ if [[ "$check" == no ]]; then
 fi
 
 armed=0 already=0 left=0 failed=0 retired=0 services=0
+
+# Arm the timer NAME (BASE without .timer) by the command after them: its stdout passes through and
+# its stderr is kept. On success its stderr passes through too. On failure the timer is named on a
+# line of its own with what the command said on stderr (each line without its "BASE: " prefix,
+# joined with "; "): arm_user_timer and systemctl_reporting say which systemctl step failed, its exit
+# status and its stderr. Returns the command's exit status.
+arm() {
+    local name="$1" base="$2" err status=0 said="" line
+    shift 2
+    { err="$("$@" 2>&1 >&3 3>&-)" || status=$?; } 3>&1
+    if ((status == 0)); then
+        [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+        return 0
+    fi
+    while IFS= read -r line; do
+        if [[ -n "$line" ]]; then said+="${said:+; }${line#"$base: "}"; fi
+    done <<<"$err"
+    echo "expected-timers: could not arm $name: ${said:-$1 exited $status}" >&2
+    return "$status"
+}
 
 # The retired timers first: a link that leads, however it is written (relative, or through another
 # name of ~/.dotfiles), to a unit file ~/.dotfiles no longer has.
@@ -154,16 +176,20 @@ while read -r line; do
     fi
     if [[ -n "$dir" ]]; then
         # Links both units and proves systemd scheduled the timer.
-        if arm_user_timer "$dir" "$base"; then armed=$((armed + 1)); else failed=$((failed + 1)); fi
+        if arm "$name" "$base" arm_user_timer "$dir" "$base"; then
+            armed=$((armed + 1))
+        else
+            failed=$((failed + 1))
+        fi
         continue
     fi
     if ! systemctl --user cat "$name" >/dev/null 2>&1; then
-        echo "$name: no unit file in ~/.dotfiles/omp, ~/.dotfiles/devbox or this user manager." >&2
+        echo "expected-timers: could not arm $name: no unit file in ~/.dotfiles/omp, ~/.dotfiles/devbox or this user manager." >&2
         echo "  Its owner must put the unit back, or take the name out of $list." >&2
         failed=$((failed + 1))
         continue
     fi
-    if systemctl --user enable --now "$name"; then
+    if arm "$name" "$base" systemctl_reporting "$base" --user enable --now "$name"; then
         echo "$name: armed where it stands (its units are not in ~/.dotfiles)"
         armed=$((armed + 1))
     else

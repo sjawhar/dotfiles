@@ -108,6 +108,36 @@ class ExpectedTimers(unittest.TestCase):
         self.assertIn("--user enable --now demo.timer", self.calls())
         self.assertIn("0 already armed, 1 armed now, 0 left alone, 0 could not be armed", result.stdout)
 
+    def test_what_systemctl_says_on_stderr_while_arming_still_shows(self) -> None:
+        # Its "Created symlink" lines: the stderr kept to name a failure passes through on success.
+        result = self.install(STUB_ENABLE_STDERR="Created symlink demo.timer.")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Created symlink demo.timer.", result.stderr)
+        self.assertNotIn("could not arm", result.stderr)
+
+    def test_a_timer_that_cannot_be_armed_is_named_with_systemctls_exit_status_and_stderr(self) -> None:
+        # A box sync said "1 could not be armed", and nobody could tell which timer or why.
+        said = "Failed to enable unit: Unit demo.timer is masked."
+        result = self.install(STUB_ENABLE_EXIT="1", STUB_ENABLE_STDERR=said)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"expected-timers: could not arm demo.timer: systemctl --user enable --now demo.timer exited 1: "
+                      f"{said}\n", result.stderr)
+        self.assertIn("0 already armed, 0 armed now, 0 left alone, 1 could not be armed", result.stdout)
+        self.assertNotIn("--user list-timers --all demo.timer", self.calls())  # it stopped at the failed step
+
+    def test_a_timer_of_this_user_manager_that_cannot_be_armed_is_named_too(self) -> None:
+        # A lane's timer whose unit files stand in ~/.config/systemd/user, enabled where it stands.
+        for path in self.units.iterdir():
+            path.unlink()
+        self.user_units.mkdir(parents=True)
+        (self.user_units / "demo.timer").write_text("[Timer]\nOnCalendar=hourly\n")
+        result = self.install(STUB_ENABLE_EXIT="3", STUB_ENABLE_STDERR="Failed to start demo.timer.\nSee the journal.")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("expected-timers: could not arm demo.timer: systemctl --user enable --now demo.timer exited 3: "
+                      "Failed to start demo.timer.; See the journal.\n", result.stderr)
+        self.assertIn("1 could not be armed", result.stdout)
+
+
     def assert_retired_timer_disarmed(self, how: str) -> None:
         links = self.link_retired(how)
         result = self.install(STUB_ACTIVE="active", STUB_INACTIVE_UNITS="gone.service")
