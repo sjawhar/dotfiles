@@ -15,7 +15,8 @@ Technique: the real script, run with its roots pointed at a scratch tree and HOM
 is a stub driven by STUB_* variables that logs each call; its `exec` can run the script's in-container
 scan for real against this machine's /proc, with a PATH the test chooses. A process that holds a path
 is a real `sleep` or Python process; a process the scan cannot read, a zombie, a Go build or a Bazel
-server is a directory of a scratch /proc (AGENT_CLEAN_PROC). Envoy is a local HTTP server.
+server is a directory of a scratch /proc (AGENT_CLEAN_PROC). Envoy is a local HTTP server, reached
+through this checkout's scripts/envoy with a stand-in for the credential command it asks.
 """
 
 from __future__ import annotations
@@ -42,6 +43,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
+
+from envoy_cli_stub import ENVOY_CLI, MINTED, NO_CREDENTIAL, PROOF, envoy_cli_env
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
 IS_ROOT = os.getuid() == 0
@@ -81,7 +84,8 @@ NEEDS_SUDO = "needs `sudo -n` to run as root"
 
 
 class Envoy:
-    """A listener that records each POST and answers it with CODES[path], 200 by default."""
+    """A listener that records each POST, with its Authorization and DPoP headers, and answers it with
+    CODES[path], 200 by default."""
 
     def __init__(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False) -> None:
         self.codes: dict[str, int] = codes or {}
@@ -89,6 +93,7 @@ class Envoy:
         self.reflect = reflect
         self.posts: list[tuple[str, dict[str, str]]] = []
         self.auth: list[str] = []
+        self.proofs: list[str] = []
         envoy = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -96,6 +101,7 @@ class Envoy:
                 body: dict[str, str] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 envoy.posts.append((self.path, body))
                 envoy.auth.append(self.headers.get("Authorization", ""))
+                envoy.proofs.append(self.headers.get("DPoP", ""))
                 if self.path in envoy.stall:  # an error whose body never comes
                     self.send_response(500)
                     self.send_header("Content-Length", "1000")
@@ -851,15 +857,23 @@ class AgentClean(unittest.TestCase):
         self.addCleanup(envoy.close)
         return envoy
 
+    def cli(self, envoy: Envoy, **extra: str) -> dict[str, str]:
+        """The settings of a run whose notice goes through this checkout's Envoy CLI to ENVOY, which asks
+        the stand-in credential command (envoy_cli_stub) for each request's credential; EXTRA
+        sets its STUB_CREDENTIAL_EXIT or STUB_CREDENTIAL_TOKEN."""
+        stubs = self.root / "credential"
+        stubs.mkdir(exist_ok=True)
+        return {"AGENT_CLEAN_ENVOY": str(ENVOY_CLI), **envoy_cli_env(stubs, envoy.url), **extra}
+
     def test_a_failed_run_tells_the_box_health_lead_and_logs_one_line(self) -> None:
         if IS_ROOT:
             self.skipTest("this run is root")
         envoy = self.envoy()
         log = self.root / "state" / "log.jsonl"
-        r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url,
-                       AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB="0")
+        r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
+                       AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"])
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
         body = envoy.posts[0][1]
         self.assertEqual(body["topic"], "notifications.role.lead-box-health")
         self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
@@ -872,17 +886,72 @@ class AgentClean(unittest.TestCase):
         self.assertGreater(line["disks"][0]["free_before"], 0)
         self.assertEqual(line["told"], body["message"])
 
+    def test_a_notice_carries_the_box_users_broker_credential(self) -> None:
+        # dispatch://INFRA-7414: the root service posted to the hub itself, and a root service has no
+        # session to trade for a token, so the hub logged each of its notices, five publish and send
+        # pairs in a day, with no credential. Through the box user's Envoy CLI each request carries the
+        # credential `dispatch envoy-credential` mints for it, as the user's own timers' notices do.
+        if IS_ROOT:
+            self.skipTest("this run is root")
+        # Nobody holds the role (202): the SRE's session is told, with a credential of its own.
+        for codes, paths in (({}, ["/v1/messages/publish"]),
+                             ({"/v1/messages/publish": 202}, ["/v1/messages/publish", "/v1/messages/send"])):
+            with self.subTest(codes=codes):
+                envoy = self.envoy(codes)
+                r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
+                               AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual([path for path, _ in envoy.posts], paths, r.stderr)
+                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"] * len(paths))
+                self.assertEqual(envoy.proofs, [PROOF] * len(paths))
+                for _, body in envoy.posts:
+                    self.assertEqual(body["source"], "envoy")
+                    self.assertNotIn("source_session", body)
+                    self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\.")
+                self.assertEqual(envoy.posts[0][1]["topic"], "notifications.role.lead-box-health")
+                if len(paths) == 2:
+                    self.assertEqual(envoy.posts[1][1]["target_session"], "01a18385-f8c8-74a9-b6ff-694fb5fe87a7")
+                self.assertNotIn(MINTED, r.stdout + r.stderr)
+
+    def test_a_machine_with_no_credential_sends_bare_and_says_why(self) -> None:
+        # The control of the test above: the credential command finds no credential at all (exit 3),
+        # so the CLI sends as it did before, bare, and its reason reaches agent-clean's stderr.
+        envoy = self.envoy()
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
+                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="3"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
+        self.assertEqual((envoy.auth, envoy.proofs), ([""], [""]))
+        self.assertIn(f"agent-clean: envoy notify: dispatch envoy-credential: {NO_CREDENTIAL}", r.stderr)
+        self.assertIn(f"agent-clean: envoy notify: envoy: POST {envoy.url}/v1/messages/publish carries no credential",
+                      r.stderr)
+        self.assertIn("agent-clean: told the box-health lead: DISK UNDER", r.stdout)
+
+    def test_a_credential_that_cannot_be_minted_sends_nothing_and_is_said(self) -> None:
+        # The other control: a credential exists and cannot be minted (exit 1), so the CLI sends
+        # nothing, and each run's exit status and the last line of its stderr are said.
+        envoy = self.envoy()
+        log = self.root / "log.jsonl"
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
+                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="1"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(envoy.posts, [])
+        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: publish: envoy notify exited 1: .*the credential for "
+                                   + f"POST {envoy.url}/v1/messages/publish could not be minted.*; send: envoy send "
+                                   + f"exited 1: .*the credential for POST {envoy.url}/v1/messages/send could not be minted")
+        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
+
     def test_a_low_disk_after_a_run_is_told_and_room_to_spare_is_not(self) -> None:
         out = self.buck_outs("old")["old"]
         envoy = self.envoy({"/v1/messages/publish": 202})
         log = self.root / "log.jsonl"
-        notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_ENVOY_URL": envoy.url, "AGENT_CLEAN_LOG": str(log),
-                  "AGENT_CLEAN_DISKS": str(self.root)}
+        notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_DISKS": str(self.root),
+                  **self.cli(envoy)}
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB=str(10**9), **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"would remove {out}", r.stdout)
         # Nobody holds the role (202), so the SRE's session is told.
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish", "/v1/messages/send"])
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish", "/v1/messages/send"], r.stderr)
         message = envoy.posts[1][1]["message"]
         self.assertEqual(envoy.posts[1][1]["target_session"], "01a18385-f8c8-74a9-b6ff-694fb5fe87a7")
         self.assertRegex(message, rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
@@ -896,64 +965,47 @@ class AgentClean(unittest.TestCase):
     def test_a_notice_nobody_got_is_said_and_logged(self) -> None:
         envoy = self.envoy({"/v1/messages/publish": 500, "/v1/messages/send": 404})
         log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_LOG=str(log),
-                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
+                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # What each call answered is said (Sol's ask after #502's first run, whose report could not be sent).
-        self.assertIn(f"COULD NOT SEND over Envoy (without a token): publish: {envoy.url}/v1/messages/publish answered 500; "
-                      f"send: {envoy.url}/v1/messages/send answered 404", r.stderr)
+        # What each run did is said (Sol's ask after #502's first run, whose report could not be sent):
+        # its exit status, and the last line of its stderr, which names the status the listener answered.
+        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: publish: envoy notify exited 1: [^;]*500[^;]*; "
+                                   + r"send: envoy send exited 1: [^\n]*404")
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
 
-    def test_a_notice_carries_the_envoy_token_when_one_is_named(self) -> None:
-        # #502's first run could not send its notice from the root service, which has no session and
-        # so no broker token; a token named for it now goes as a bearer.
-        envoy = self.envoy()
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_TOKEN="t0k",
-                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.auth[:1], ["Bearer t0k"])
-
-    def test_a_bad_token_is_never_said(self) -> None:
-        # Sol's review of 9822a89c: a token that is not a valid header value put the token, in the
-        # header, into the logged error.
-        envoy = self.envoy()
-        log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_TOKEN="s3cr3t\nbad",
-                       AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("s3cr3t", r.stdout + r.stderr + log.read_text(encoding="utf-8"))
-        self.assertIn("the Envoy token is not a valid header value, so it was not sent", r.stderr)
-        self.assertEqual(envoy.posts, [])
-
-    def test_a_reply_that_echoes_the_token_is_never_logged(self) -> None:
+    def test_a_reply_that_echoes_the_credential_is_never_said(self) -> None:
         # Sol's review of 4dac9226: a reply body that echoed a 621-character bearer leaked its first
-        # 100-odd characters past the redaction, since the body was cut at 300.
+        # 100-odd characters past the redaction, since the body was cut at 300. The CLI's error ends
+        # with the listener's reply, so of a failed run only the last line of its stderr is said, which
+        # for an error status is curl's.
         token = "t0ken" + "x" * 616
         envoy = self.envoy({"/v1/messages/publish": 401, "/v1/messages/send": 401}, reflect=True)
         log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_TOKEN=token,
-                       AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
+                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_TOKEN=token))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(envoy.auth, [f"DPoP {token}"] * 2)  # what each reply echoed
         said = r.stdout + r.stderr + log.read_text(encoding="utf-8")
         self.assertNotIn(token[:8], said)
-        self.assertIn(f"publish: {envoy.url}/v1/messages/publish answered 401", r.stderr)
+        self.assertRegex(r.stderr, r"publish: envoy notify exited 1: [^;]*401")
 
     def test_an_error_body_that_never_comes_still_logs_the_run(self) -> None:
         # Sol's review of 9822a89c: a timeout reading an HTTP error's body escaped main, and the run
-        # wrote no log line.
+        # wrote no log line. Each run of the CLI is cut off at AGENT_CLEAN_ENVOY_SECONDS.
         envoy = self.envoy(stall=("/v1/messages/publish", "/v1/messages/send"))
         log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_ENVOY_SECONDS="1",
-                       AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9))
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_SECONDS="1", AGENT_CLEAN_LOG=str(log),
+                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
-        self.assertIn("answered 500", r.stderr)
+        self.assertIn("publish: envoy notify exited 124 (past 1 s)", r.stderr)
+        self.assertIn("send: envoy send exited 124 (past 1 s)", r.stderr)
 
     def test_a_run_by_hand_tells_nobody_and_logs_nothing(self) -> None:
         envoy = self.envoy()
-        r = self.clean("buck2", AGENT_CLEAN_ENVOY_URL=envoy.url, AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9))
+        r = self.clean("buck2", AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(envoy.posts, [])
 
@@ -1206,6 +1258,69 @@ def load_agent_clean() -> Any:
     module.__file__ = str(SCRIPT)
     loader.exec_module(module)
     return module
+
+
+@final
+class EnvoyCommand(unittest.TestCase):
+    """How a notice runs the box user's Envoy CLI, called in this process with ROOT set as a case needs:
+    as root, as the box user through runuser in a clean environment of that user's, never as root; the
+    message on its stdin, never in an argv."""
+
+    m: Any = None
+    home: str = ""
+    without: dict[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        self.m = load_agent_clean()
+        self.home = pwd.getpwnam(ME).pw_dir
+        # No AGENT_CLEAN_ENVOY: the CLI is the box user's own.
+        self.without = {k: v for k, v in os.environ.items() if k != "AGENT_CLEAN_ENVOY"}
+
+    def test_as_root_the_cli_runs_as_the_box_user_in_a_clean_environment(self) -> None:
+        args = ["notify", "--message-file", "-", "notifications.role.lead-box-health"]
+        cli = f"{self.home}/.dotfiles/scripts/envoy"
+        with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "USER", ME):
+            with mock.patch.object(self.m, "ROOT", True):
+                as_root = self.m.envoy_command(args)
+            with mock.patch.object(self.m, "ROOT", False):
+                as_user = self.m.envoy_command(args)
+        self.assertEqual(as_root, ["runuser", "-u", ME, "--", "timeout", str(self.m.ENVOY_SECONDS), "env", "-i",
+                                   f"HOME={self.home}", f"USER={ME}", f"LOGNAME={ME}",
+                                   f"PATH={self.home}/.local/bin:{self.home}/.mise/shims:/usr/local/bin:/usr/bin:/bin",
+                                   "LANG=C.UTF-8", cli, *args])
+        # The control: not root, the same CLI runs as this user, in this process's environment.
+        self.assertEqual(as_user, ["timeout", str(self.m.ENVOY_SECONDS), cli, *args])
+
+    def test_as_root_a_box_user_that_is_root_runs_no_cli(self) -> None:
+        with mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "USER", "root"):
+            said = self.m.envoy_command(["notify"])
+        self.assertEqual(said, "the box user root is root, and the Envoy CLI never runs as root")
+
+    def test_as_root_a_notice_goes_through_runuser_with_the_message_on_stdin(self) -> None:
+        message = "AGENT-CLEAN FAILED on box: stale-tmp failed. Read its output and `journalctl -u agent-clean`."
+        calls: list[tuple[list[str], str | None]] = []
+
+        def ran(args: list[str], cwd: str | None = None, timeout: int = 600,
+                stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+            calls.append((args, stdin))
+            # The publish is answered 202 (nobody holds the role), so the SRE's session is told.
+            failed = len(calls) == 1
+            return subprocess.CompletedProcess(args, 1 if failed else 0, "", "error: HTTP 202, not 200\n" if failed else "")
+
+        with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "ROOT", True), \
+                mock.patch.object(self.m, "USER", ME), mock.patch.object(self.m, "run", ran), \
+                contextlib.redirect_stdout(io.StringIO()):
+            told = self.m.tell(message)
+        self.assertTrue(told)
+        cli = f"{self.home}/.dotfiles/scripts/envoy"
+        self.assertEqual([args[args.index(cli) + 1:] for args, _ in calls],
+                         [["notify", "--message-file", "-", "notifications.role.lead-box-health"],
+                          ["send", "--source", "envoy", "--message-file", "-", "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"]])
+        for args, stdin in calls:
+            self.assertEqual(args[:4], ["runuser", "-u", ME, "--"])
+            self.assertEqual(stdin, message)
+            self.assertFalse([a for a in args if message in a], args)
 
 
 @final
