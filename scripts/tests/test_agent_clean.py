@@ -43,7 +43,7 @@ import threading
 import time
 import types
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
@@ -74,9 +74,13 @@ case "$1 $2" in
         else
             printf '%s\n' ${STUB_DOCKER_DANGLING:-}
         fi ;;
-    "volume inspect") fail volume-inspect; echo "${STUB_DOCKER_VOLUMES_JSON:-[]}" ;;
+    # STUB_DOCKER_INSPECT_GONE and STUB_DOCKER_RM_GONE: volumes removed since the list, which Docker
+    # answers "no such volume" for, exit 1 (inspect still answers the rest).
+    "volume inspect") fail volume-inspect; echo "${STUB_DOCKER_VOLUMES_JSON:-[]}"
+        [[ -z "${STUB_DOCKER_INSPECT_GONE:-}" ]] || { printf 'Error: No such volume: %s\n' ${STUB_DOCKER_INSPECT_GONE} >&2; exit 1; } ;;
     "volume rm") fail volume-rm
         [[ " ${STUB_DOCKER_IN_USE:-} " == *" $3 "* ]] && { echo "Error response from daemon: remove $3: volume is in use - [c2]" >&2; exit 1; }
+        [[ " ${STUB_DOCKER_RM_GONE:-} " == *" $3 "* ]] && { echo "Error response from daemon: get $3: no such volume" >&2; exit 1; }
         [[ " ${STUB_DOCKER_RM_FAIL:-} " == *" $3 "* ]] && { echo "Error response from daemon: remove $3: input/output error" >&2; exit 1; } ;;
     inspect*) fail containers; echo "${STUB_DOCKER_CONTAINERS_JSON:-[]}" ;;
 esac
@@ -1547,6 +1551,137 @@ class DockerVolumes(unittest.TestCase):
         self.assertEqual(dict(steps[0].kept), {"unreadable": len(odd)})
         for name, why in odd.items():
             self.assertIn(f"keep volume {name}: {why}", said)
+
+    def test_a_bind_mount_in_a_volume_on_its_own_filesystem_keeps_it(self) -> None:
+        # The owner proxy's review of 54100f6d: a bind mount of the same filesystem shares the device,
+        # so the walk cannot see it, and Docker's local driver would remove the volume's directory down
+        # into it. The mount table, read right before the rm, keeps it. A real mount needs root: the
+        # script reads a mount table that has one under the volume's _data.
+        data = self.volume("bound", 3)
+        _ = self.volume("free", 3)
+        mountinfo = self.root / "mountinfo"
+        _ = mountinfo.write_text(Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+                                 + f"999 1 0:99 /elsewhere {data}/base rw,relatime - ext4 /dev/fake rw\n", encoding="utf-8")
+        real_open = open
+
+        def opened(file: Any, *args: Any, **kwargs: Any) -> Any:
+            return real_open(mountinfo if file == "/proc/self/mountinfo" else file, *args, **kwargs)
+
+        with mock.patch.object(self.m, "open", opened, create=True):
+            step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), ["volume rm free"])
+        self.assertEqual(dict(step.kept), {"mount": 1})
+        self.assertIn(f"keep volume bound: a filesystem is mounted at {data}/base", said)
+        self.assertTrue(step.ok, said)
+
+    def test_an_entry_on_another_filesystem_keeps_the_volume(self) -> None:
+        # A real mount needs root: the walk is shown `base` on another device, as a mount there shows it.
+        data = self.volume("mounted", 3)
+        _ = self.volume("free", 3)
+        moved = str(data / "base")
+        real_scandir = os.scandir
+
+        class Entry:
+            def __init__(self, entry: os.DirEntry[str]) -> None:
+                self.entry: os.DirEntry[str] = entry
+                self.path: str = entry.path
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                st = self.entry.stat(follow_symlinks=follow_symlinks)
+                if self.path != moved:
+                    return st
+                fields = list(st[:10])
+                fields[2] = st.st_dev + 1
+                return os.stat_result(fields)
+
+        @contextlib.contextmanager
+        def scandir(path: str) -> Iterator[list[Entry]]:
+            with real_scandir(path) as entries:
+                yield [Entry(e) for e in entries]
+
+        with mock.patch.object(self.m.os, "scandir", scandir):
+            step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), ["volume rm free"])
+        self.assertEqual(dict(step.kept), {"mount": 1})
+        self.assertIn(f"keep volume mounted: a filesystem is mounted at {moved}", said)
+
+    def test_a_volume_whose_files_have_old_mtimes_but_new_ctimes_is_kept(self) -> None:
+        # Files copied into a new volume can keep old mtimes; their ctime is when they came. Here the
+        # run's clock is a minute after the real time, so every entry's ctime is about a minute old and
+        # every mtime 3 days or more.
+        self.now = time.time() + 60
+        _ = self.volume("copied", 3)
+        step, said = self.run_step(True, AGENT_CLEAN_VOLUME_NOW=str(self.now))
+        self.assertEqual(self.calls("volume rm"), [])
+        self.assertEqual(dict(step.kept), {"recent": 1})
+        self.assertRegex(said, r"keep volume copied: \S+ changed 0\.0 days ago, under 2 days")
+
+    def test_a_volume_of_another_driver_or_with_driver_options_is_kept(self) -> None:
+        _ = self.volume("plugin", 3)
+        _ = self.volume("tmpfs", 3)
+        _ = self.volume("plain", 3)
+        self.volumes[0]["Driver"] = "nfs-plugin"
+        self.volumes[1]["Options"] = {"type": "tmpfs", "device": "tmpfs"}
+        step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), ["volume rm plain"])
+        self.assertEqual(dict(step.kept), {"driver": 2})
+        self.assertIn("keep volume plugin: driver nfs-plugin: its data is not in a mountpoint of its own", said)
+        self.assertIn("keep volume tmpfs: driver local with options: its data is not in a mountpoint of its own", said)
+
+    def test_the_walk_does_not_follow_a_symlink_out_of_the_volume(self) -> None:
+        # The volume holds a symlink to a directory outside it that changed at the run's clock. Read by
+        # lstat, the link's own old times count, and the volume goes; followed, the outside directory's
+        # times would keep it.
+        outside = self.root / "outside"
+        outside.mkdir()
+        _ = (outside / "fresh").write_text("x", encoding="utf-8")
+        for path in (outside / "fresh", outside):
+            os.utime(path, (self.now, self.now))
+        data = self.volume("linked", 3)
+        (data / "base" / "link").symlink_to(outside)
+        old = self.now - 13 * DAY
+        for path in (data / "base" / "link", data / "base"):
+            os.utime(path, (old, old), follow_symlinks=False)
+        step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), ["volume rm linked"])
+        self.assertTrue(step.ok, said)
+
+    def test_a_volume_the_first_list_did_not_name_is_not_judged(self) -> None:
+        # docker volume inspect is asked about the volumes no container uses; another volume in its
+        # answer is left alone, even when a later list names it.
+        _ = self.volume("unused", 3)
+        _ = self.volume("not-listed", 3)
+        step, said = self.run_step(True, STUB_DOCKER_DANGLING="unused", STUB_DOCKER_DANGLING_AFTER="unused not-listed")
+        self.assertEqual(self.calls("volume rm"), ["volume rm unused"])
+        self.assertEqual(dict(step.kept), {})
+        self.assertNotIn("not-listed", said)
+        self.assertIn("docker-volumes: removed 1 of 1 anonymous volumes", said)
+
+    def test_a_volume_removed_since_it_was_listed_counts_as_gone(self) -> None:
+        # Between the list and the inspect, Docker answers the rest and "no such volume" for it, exit 1;
+        # between the check and the rm, its rm says the same. Neither fails the step.
+        _ = self.volume("a-gone-before-inspect", 3)
+        _ = self.volume("b-gone-before-rm", 3)
+        _ = self.volume("c-goes", 3)
+        step, said = self.run_step(True, STUB_DOCKER_VOLUMES_JSON=json.dumps(self.volumes[1:]),
+                                   STUB_DOCKER_INSPECT_GONE="a-gone-before-inspect", STUB_DOCKER_RM_GONE="b-gone-before-rm")
+        self.assertEqual(self.calls("volume rm"), ["volume rm b-gone-before-rm", "volume rm c-goes"])
+        self.assertEqual((step.removed, dict(step.kept)), (1, {"gone": 2}))
+        self.assertIn("keep volume a-gone-before-inspect: removed since it was listed", said)
+        self.assertIn("keep volume b-gone-before-rm: removed since it was listed", said)
+        self.assertTrue(step.ok, said)
+
+    def test_a_bad_age_or_clock_setting_fails_the_step_before_any_removal(self) -> None:
+        _ = self.volume("idle3", 3)
+        for case, days, clock in (("0 days", 0, str(self.now)), ("nan", 2, "nan"), ("inf", 2, "inf"),
+                                  ("-inf", 2, "-inf"), ("not a number", 2, "soon")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                with mock.patch.object(self.m, "VOLUME_DAYS", days):
+                    step, said = self.run_step(True, AGENT_CLEAN_VOLUME_NOW=clock)
+                self.assertIn("docker-volumes: refused: AGENT_CLEAN_VOLUME_DAYS must be 1 or more", said)
+                self.assertEqual(self.calls("volume"), [])
+                self.assertFalse(step.ok)
 
     def test_no_volume_goes_when_a_docker_query_fails(self) -> None:
         _ = self.volume("idle3", 3)

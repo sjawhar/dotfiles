@@ -119,11 +119,13 @@ The steps, biggest first:
   docker-volumes  as root: each anonymous Docker volume (label com.docker.volume.anonymous) that no
                   container uses (`docker volume ls --filter dangling=true`, asked again right
                   before its removal) and in whose mountpoint nothing has changed (mtime and ctime,
-                  every entry, read by lstat) for AGENT_CLEAN_VOLUME_DAYS days (2), one at a time,
-                  with `docker volume rm`, never -f; never a named volume, nor one of another
-                  driver or with driver options. A volume whose files cannot be read is kept and
-                  said ("unreadable") without failing the step. Like docker, it goes by Docker's
-                  own record of what each container uses, not by /proc
+                  every entry, read by lstat) for AGENT_CLEAN_VOLUME_DAYS days (2, at least 1), one
+                  at a time, with `docker volume rm`, never -f; never a named volume, nor one of
+                  another driver or with driver options, nor one with a filesystem mounted at or
+                  under its directory (the mount table, read right before the rm). A volume whose
+                  files cannot be read is kept and said ("unreadable"), and one Docker no longer has
+                  counts as gone, without failing the step. Like docker, it goes by Docker's own
+                  record of what each container uses, not by /proc
 
 A dead directory (session-tmp, scratch-mktemp): no process holds it (no working directory, root,
 open file, mapped file or path named in arguments or environment at or under it, in any process on
@@ -269,8 +271,8 @@ AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
 AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
 links lead to the files, checked as /proc's are); AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
 cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_VOLUME_DAYS,
-AGENT_CLEAN_VOLUME_NOW (an epoch second, the clock docker-volumes reads a volume's age against),
-AGENT_CLEAN_FILE_BATCH (files per stale-tmp batch), and those above.
+AGENT_CLEAN_VOLUME_NOW (an epoch second, finite, the clock docker-volumes reads a volume's age
+against), AGENT_CLEAN_FILE_BATCH (files per stale-tmp batch), and those above.
 """
 
 from __future__ import annotations
@@ -284,6 +286,7 @@ import fcntl
 import fnmatch
 import glob
 import json
+import math
 import os
 import pwd
 import re
@@ -376,7 +379,8 @@ PRESSURE_WAIT = setting("AGENT_CLEAN_PRESSURE_WAIT", 1200)
 # (mtime and ctime) for VOLUME_DAYS days. Docker makes one for each VOLUME of a container's image
 # (postgres's data directory) and leaves it behind when the container is removed without -v. On
 # 2026-12-19 sami-devbox's /mnt/nvme held 1,324 of them, 579.2 GiB, mostly agents' Postgres test
-# containers', and 333 of them (85.6 GiB) had not changed for over 2 days.
+# containers', and 333 of them (85.6 GiB) had not changed for over 2 days. Under 1 day, the step
+# refuses and removes nothing.
 VOLUME_DAYS = setting("AGENT_CLEAN_VOLUME_DAYS", 2)
 # The label Docker gives a volume it makes for a container; a named one (docker volume create,
 # -v NAME:/path, compose) has none, and docker-volumes never removes it.
@@ -3777,6 +3781,31 @@ def dangling_volumes() -> set[str]:
     return set(r.stdout.split())
 
 
+# What Docker says of a volume removed since it was listed (`docker volume inspect`: "Error: No such
+# volume: X"; `docker volume rm`: "Error response from daemon: get X: no such volume").
+NO_SUCH_VOLUME = re.compile(r"no such volume", re.IGNORECASE)
+
+
+def inspect_volumes(names: list[str]) -> list[dict[str, object]]:
+    """`docker volume inspect` of NAMES, 100 at a time. A volume removed since it was listed is left
+    out of the answer: Docker says "no such volume" for it, exits 1, and still answers the rest.
+    RuntimeError on any other failure."""
+    found: list[dict[str, object]] = []
+    for i in range(0, len(names), 100):
+        r = run(["docker", "volume", "inspect", *names[i:i + 100]], timeout=600)
+        if r is None:
+            raise RuntimeError("docker volume inspect failed: could not run it")
+        errors = [line for line in r.stderr.splitlines() if line.strip()]
+        if r.returncode != 0 and not (errors and all(NO_SUCH_VOLUME.search(line) for line in errors)):
+            raise RuntimeError(f"docker volume inspect failed: {r.stderr.strip()}")
+        data = json.loads(r.stdout.strip() or "[]")
+        if not isinstance(data, list):
+            raise RuntimeError("docker volume inspect did not answer a list")
+        found += data
+    return found
+
+
+
 def volume_walk(top: str, now: float, days: int) -> tuple[Keep | None, float, int]:
     """A reason to keep the volume whose mountpoint is TOP, or None; the newest change (mtime or
     ctime) of TOP and of every entry under it, read by lstat, never following a symlink; and the bytes
@@ -3824,21 +3853,33 @@ def volume_walk(top: str, now: float, days: int) -> tuple[Keep | None, float, in
 
 def step_docker_volumes(step: Step) -> None:
     """Remove each anonymous Docker volume no container uses whose files have not changed for
-    VOLUME_DAYS days (header), one at a time, with `docker volume rm`, never -f: Docker's own check
-    that no container uses it, after this step's, right before. A named volume always stays."""
+    VOLUME_DAYS days (header), one at a time, with `docker volume rm`, never -f. Right before each rm
+    the dangling list is asked again and the mount table read; Docker's own check that no container
+    uses it comes after both. A named volume always stays."""
     if not ROOT:
         say("docker-volumes: refused: it reads each volume's files under Docker's root, which only root may, and this "
             "run is not root (run it with sudo, or leave it to agent-clean.timer)")
         step.ok = False
         return
-    now = float(os.environ.get("AGENT_CLEAN_VOLUME_NOW") or time.time())
+    now_set = os.environ.get("AGENT_CLEAN_VOLUME_NOW")
+    try:
+        now = float(now_set) if now_set else time.time()
+    except ValueError:
+        now = math.nan
+    if VOLUME_DAYS < 1 or not math.isfinite(now):
+        say(f"docker-volumes: refused: AGENT_CLEAN_VOLUME_DAYS must be 1 or more (it is {VOLUME_DAYS}), and "
+            f"AGENT_CLEAN_VOLUME_NOW a finite number of seconds (it is {now_set!r}); removing nothing")
+        step.ok = False
+        return
     try:
         names = sorted(dangling_volumes())
-        volumes = [v for i in range(0, len(names), 100) for v in docker_json(["volume", "inspect", *names[i:i + 100]])]
+        volumes = inspect_volumes(names)
     except (RuntimeError, ValueError) as e:
         say(f"docker-volumes: remove no volume: {e}")
         step.ok = False
         return
+    for name in sorted(set(names) - {str(v.get("Name")) for v in volumes}):
+        step.keep(f"volume {name}", ("gone", "removed since it was listed: Docker has no such volume now"))
     anonymous = 0
     stopped = ""
     for v in sorted(volumes, key=lambda v: str(v.get("Name"))):
@@ -3860,7 +3901,10 @@ def step_docker_volumes(step: Step) -> None:
         if not isinstance(mountpoint, str) or not os.path.isabs(mountpoint):
             step.keep(f"volume {name}", ("unreadable", f"no mountpoint to read ({mountpoint!r})"))
             continue
-        if not PACER.check():  # waited out before the walk, so nothing slow comes between it and the rm
+        # The memory pressure is waited out before the walk; the walk itself may wait on it again (up to
+        # PRESSURE_WAIT seconds in the run), so the checks that a container does not use the volume and
+        # that nothing is mounted in it come after the walk, right before the rm.
+        if not PACER.check():
             break
         why, newest, size = volume_walk(mountpoint, now, VOLUME_DAYS)
         if PACER.paused:
@@ -3880,6 +3924,15 @@ def step_docker_volumes(step: Step) -> None:
         if not unused:
             step.keep(f"volume {name}", ("used", "a container uses it now, or it is gone"))
             continue
+        # Docker's local driver removes the volume's directory, the parent of _data, with everything
+        # in it (os.RemoveAll), and would go down into a bind mount there, which shares the
+        # filesystem, so the walk's device check cannot see it: only the mount table shows it.
+        mount = mounts_inside(os.path.dirname(mountpoint))
+        if mount:
+            step.keep(f"volume {name}", mount)
+            # A mount table that cannot be read keeps every volume, and fails the step.
+            step.ok = step.ok and mount[0] != "unknown"
+            continue
         if not step.apply:
             say(f"would remove {what}")
             step.removed += 1
@@ -3895,13 +3948,15 @@ def step_docker_volumes(step: Step) -> None:
         said = lines[-1] if lines else f"exit {r.returncode}" if r else "could not run it"
         if "volume is in use" in said:  # a container took it after the check: Docker refuses, as it should
             step.keep(f"volume {name}", ("used", f"docker volume rm refused it: {said}"))
+        elif NO_SUCH_VOLUME.search(said):  # removed by someone else since the check
+            step.keep(f"volume {name}", ("gone", f"removed since it was listed: {said}"))
         else:  # counted, and the rest go on
             step.keep(f"volume {name}", ("failed", f"docker volume rm failed: {said}"))
             step.ok = False
     if PACER.paused and not stopped:
         stopped = "; paused out on memory pressure"
-    say(f"docker-volumes: {'removed' if step.apply else 'would remove'} {step.removed} of {anonymous} anonymous volumes no "
-        f"container uses, {gb(step.bytes)} GB; kept {dict(sorted(step.kept.items()))}{stopped}")
+    say(f"docker-volumes: {'removed' if step.apply else 'would remove'} {step.removed} of {anonymous} anonymous "
+        f"volumes no container uses, {gb(step.bytes)} GB; kept {dict(sorted(step.kept.items()))}{stopped}")
 
 
 STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2, "worktrees": step_worktrees,

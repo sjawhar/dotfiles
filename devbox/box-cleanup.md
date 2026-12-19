@@ -136,18 +136,23 @@ unless the container was run with `--rm` or removed with `-v`. On 2026-12-19 `/m
 volumes that no container used, 638.9 GiB: 1,324 anonymous ones (579.2 GiB), most of them left by
 agents' Postgres test containers, and 12 named ones (59.6 GiB). 333 of the anonymous ones (85.6 GiB)
 had not changed for over 2 days. So the step removes an anonymous volume once nothing in it has
-changed for 2 days (`AGENT_CLEAN_VOLUME_DAYS`, in `devbox/agent-clean`'s header). It reads every
-entry of the volume's mountpoint with `lstat`, at the unit's idle priority, and takes the newest
-mtime or ctime; it stops at the first entry under 2 days old. Right before each `docker volume rm`
-it asks `docker volume ls --filter dangling=true` again, so a container made since keeps the
-volume, and `docker volume rm` without `-f` refuses one that a container takes after that. It
-removes one volume at a time and logs each with its size and how long it stood unchanged. A removal
-that fails is counted (`failed`), the rest go on, and the run fails; so does a failed `docker volume
-ls` or `docker volume inspect`, which removes nothing. A volume whose mountpoint is missing or cannot
-be read is kept and logged with its name (`unreadable`), and, unlike the rest of this file's checks,
-does not fail the run: one odd volume would otherwise fail every run, and alert, every 6 hours. A
-named volume is never removed: give a volume worth keeping a name (`docker volume create`, `-v
-NAME:/path`). Neither is a volume of another driver, or one made with driver options (`--mount
+changed for 2 days (`AGENT_CLEAN_VOLUME_DAYS`, in `devbox/agent-clean`'s header; under 1, the step
+refuses and removes nothing). It reads every entry of the volume's mountpoint with `lstat`, never
+following a symlink, at the unit's idle priority, and takes the newest mtime or ctime; it stops at
+the first entry under 2 days old. An entry on another filesystem keeps the volume (`mount`). After
+that walk, right before each `docker volume rm`, it asks `docker volume ls --filter dangling=true`
+again, so a container made since keeps the volume, and reads the mount table: a mount at or under
+the volume's directory (the parent of `_data`, which Docker's local driver removes whole), a bind
+mount of the same filesystem too, keeps it (`mount`). `docker volume rm` without `-f` refuses one
+that a container takes after that. It removes one volume at a time and logs each with its size and
+how long it stood unchanged. A volume removed by someone else since it was listed, which Docker
+then answers "no such volume" for, counts as gone (`gone`). A removal that fails for any other
+reason is counted (`failed`), the rest go on, and the run fails; so does a failed `docker volume
+ls` or `docker volume inspect`, which removes nothing. A volume whose mountpoint is missing or
+cannot be read is kept and logged with its name (`unreadable`), and, unlike the rest of this file's
+checks, does not fail the run: one odd volume would otherwise fail every run, and alert, every 6
+hours. A named volume is never removed: give a volume worth keeping a name (`docker volume create`,
+`-v NAME:/path`). Neither is a volume of another driver, or one made with driver options (`--mount
 ...,volume-opt=...`), whose data is not in its mountpoint.
 
 For `session-tmp`, `devbox/session-scratch-reap` removes a session's directory sooner: by whether
