@@ -11,7 +11,7 @@ Armed by `devbox/install.sh` as the `unit-health-watch` user timer
 unit-health-watch --report                          # every timer's reading now
 unit-health-watch --report --at 2026-11-02T11:00Z   # the hour that ended then, from the journal
 unit-health-watch --report --json
-unit-health-watch --dry-run --print-alert           # decide and print; send nothing, write no state
+unit-health-watch --dry-run --print-alert           # decide and print; post nothing, write no state
 ```
 
 ## The incident it is built from
@@ -154,14 +154,14 @@ nobody.
 
 All of one run's news is one message of at most 600 characters:
 
-- `UNIT RUNS NOT COMPLETING on <host>, for the lead-box-health role:` and one item per new condition,
+- `UNIT RUNS NOT COMPLETING on <host>, for the box's owner:` and one item per new condition,
   `<service> <CONDITION> - <why>`; items that do not fit are counted (`N more in the report.`);
   conditions that cleared in the same run follow as `also <service> <CONDITION> cleared after
   <time>`;
 - when the run found nothing about a unit's runs and only something about the expected list,
   the first words are that condition instead, so the reader is not sent to the
-  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box-health
-  lead: <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
+  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box's owner:
+  <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
   manager has no such timer (not-found); nothing starts its service, and nothing will say so.
   Full report: <path>`;
 - or, when the run only clears, one line: `UNIT HEALTH CLEARED on <host>: <name> <CONDITION>
@@ -195,10 +195,33 @@ days is said once.
 
 ## Where notices go
 
-The same route as every box watch here (`load-swap-watch.md`, "Where alerts go"):
-`BOX_HEALTH_OWNER` when the service's environment sets it, else the `lead-box-health` role
-(`notifications.role.lead-box-health`), else the SRE session
-(`01a18385-f8c8-74a9-b6ff-694fb5fe87a7`). Agent sessions only, never a person.
+Slack's #fleet-alerts, through `scripts/fleet-alert` beside the script, as program
+`unit-health-watch`: dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack,
+and no alert route names a fan's role. `superfans/alert-areas.yaml` in theorem-labs/agent-infra
+gives the program its fan. The alert sink posts `agent-infra alert from unit-health-watch: <the
+message>`, one line per key and UTC day. A run's message has the key
+`unit-health-watch/<short host>/<UTC run stamp>`, so every message the watch decides to send is
+posted: it says each fact once by itself. A gone session's has
+`unit-health-watch/<short host>/session-gone/<id>`.
+
+The route is fleet-alert's own default, so a machine needs nothing installed for it;
+`FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the service's environment override it.
+fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`, and each post has 70 s here:
+its at most three `gcloud` calls have 20 s each. A route that hangs makes each post wait that long,
+so a pass with more than two such posts reaches the unit's 180 s limit.
+
+The log says what came of each notice: `told #fleet-alerts: <message>`, or `COULD NOT POST to
+#fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert counts the
+refusal in its own log. A run's message that could not be posted is not said again: the state
+records the news either way. A gone session's is not counted as said, so the next pass tells it
+again.
+
+`BOX_HEALTH_OWNER`, when the service's environment names a session id, hears every notice over
+Envoy instead, and nothing is posted; the log says `told session <id>` or `COULD NOT SEND to
+session <id>`. Without it the watch makes no Envoy request at all.
+
+Until this change the notices went to the Envoy role of the retired box-health lead, which no
+session held, and then to that lead's own session, which had ended (dispatch://INFRA-2397).
 
 ## What it will not catch
 
@@ -241,14 +264,16 @@ A registered session is gone when both hold:
 `auto_restart` decides nothing here; it decides only whether anything would restart the
 session, and the message says which it was.
 
-Each newly gone id is **one Envoy message naming its id, title, role, last transcript write
-and its `owner_note`** — the promise about to be inherited by nobody, which gets whatever room
-is left of the 600 characters, with the entry file named for the rest and for the resume
-command. It goes to the stream lead the entry names in `lead=` (`notifications.role.<lead>`),
-and to the SRE's session id when it names none: nothing else in an entry says who a session's
-lead is, since `role` is the dead session's *own* role and sending there reaches the session
-that just died. A lead topic nobody holds falls back to the SRE, logged. Whoever owns the
-registry adds `lead=<role>` to an entry to route it straight.
+Each newly gone id is **one notice naming its id, title, its own role and the `lead=` its entry
+names, its last transcript write and its `owner_note`** — the promise about to be inherited by
+nobody, which gets whatever room is left of the 600 characters, with the entry file named for the
+rest and for the resume command. It is posted in #fleet-alerts like every notice here, under its
+own key. The role and the `lead=` are named so that whoever reads it can hand it on, and neither
+is where it goes: `role` is the dead session's *own* role, so sending there reaches the session
+that just died, and a `lead=` names a standing lead's role, and those leads are retired
+(dispatch://INFRA-2397). A notice that could not be posted is not counted as said, so the next pass
+tells it again. The sink posts one line per key and UTC day, so a session that dies twice in one
+day is posted once.
 
 An id that comes back — written again, or held again — clears, so a later death is said again.
 A `fuser` that cannot run (no passwordless sudo, no binary, a timeout) answers nothing and no

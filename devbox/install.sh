@@ -72,7 +72,7 @@ for retired in tmp-empty-prune tmp-stale-reap session-tmp-reap session-scratch-r
     disarm_user_timer devbox "$retired"
 done
 
-# Every 5 min, tell the box-health owner over Envoy when a timer-driven user unit stops completing
+# Every 5 min, post in #fleet-alerts when a timer-driven user unit stops completing
 # its runs, has them killed at its time limit, or its timer stops firing; the units come from the
 # timers themselves (scripts/unit-health-watch.md). BOX_HEALTH_OWNER, when set, goes in its drop-in.
 ensure_box_health_owner unit-health-watch
