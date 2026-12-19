@@ -98,9 +98,7 @@ The steps, biggest first:
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   buck2           each buck-out directory
-  worktrees       each linked git worktree nothing holds, whole, whatever it holds; then the
-                  repositories its staged copy names forget it (`git worktree prune`), once the
-                  batch it was removed in is decided and none of their worktrees is staged
+  worktrees       each linked git worktree nothing holds, whole, whatever it holds
   session-tmp     as root: each dead top-level directory of the session roots; anything else there
                   is not this step's
   scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
@@ -165,8 +163,7 @@ the memory pressure waited out first. The next removing run moves back what a ru
 in .agent-clean-staging at every filesystem's root mount but a pseudo filesystem's (proc, sysfs,
 bpf, cgroup and the like), whatever the roots are now (one not of the run's user with mode 0700,
 which no run staged into, is passed over, and said; a FUSE or network mount whose root it cannot
-read is passed over too, and said, and stops every prune, since what is staged there is not known),
-never over
+read is passed over too, and said), never over
 anything, and only to a path a step that stages directories could have chosen, judged as its roots
 are expanded: a directory the expansion of its setting reaches now is on the way to the path's
 nearest existing ancestor by device and inode, each part below it the expansion also has is the
@@ -211,11 +208,13 @@ stdin, from relative names in its environment, or from the network, until it ope
 kernel's record of what it holds (working directories, roots, open files, maps), read above, holds
 those, and the age rules (a candidate unchanged for days) protect what it has not opened yet. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
-(its old name taken) it reports, and it stays for the next; a repository is never pruned while any of
-its worktrees is staged, by any step or run (by the repository's device and inode, as the .git files
-in each staged copy named it right after its move, a walk of all of the copy; whatever that walk
-does not examine fully, a symlinked .git, a filesystem mounted in the copy, anything it cannot read
-or resolve, and an earlier run's staged directory count as one of them). stale-tmp unlinks single files
+(its old name taken) it reports, and it stays for the next. Once a batch is decided, the git record of
+each linked worktree a directory it removed held goes too, by name: `git worktree remove --force
+--force` of the path the record names, as the repository's owner, read from the .git files of the
+staged copy right after its move. Never `git worktree prune`, which passes over a locked record for
+good and, from inside a box, takes every other box's live worktree for one whose folder is gone. A
+record whose path is there again stays, and so does every record of a worktree this run did not
+remove, one an earlier run or another step left staged included. stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -2408,7 +2407,7 @@ def mounts_inside(path: str) -> Keep | None:
     return None
 
 
-# --- running git as a repository's owner (the worktree step's prune) -----------------------------
+# --- running git as a repository's owner (Step.forget_records) ---------------------------------
 
 
 def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
@@ -2709,7 +2708,7 @@ def stagings() -> tuple[list[str], list[str]]:
     OSError when one of them cannot be read (EPERM, EACCES): only its absence counts as none. One
     that is not a directory of the run's user, which no run staged into (stage() checks its handle
     so), whoever made it, is passed over, and said; one of the run's user at the wrong mode is
-    returned (restore_leftovers refuses it; staged() lists what is in it). A FUSE or network mount whose own root
+    returned (restore_leftovers refuses it). A FUSE or network mount whose own root
     cannot be read now (refusing root, dead, ENOTCONN) may hold what was staged while it could be:
     its contents are not known, and it is returned apart, with why: (staging directories, mounts
     whose staging directory cannot be read)."""
@@ -2745,21 +2744,6 @@ def there(path: str) -> bool:
         return True
     except (FileNotFoundError, NotADirectoryError):
         return False
-
-
-def staged() -> tuple[list[tuple[str, str]], list[str]]:
-    """Every directory staged now, in every staging directory (stagings), with the path it had; one
-    whose name does not say its path is left out; and the mounts whose staging directory cannot be
-    read, where what is staged is not known (stagings). OSError when a staging directory cannot be
-    read."""
-    found: list[tuple[str, str]] = []
-    stagings_now, unreadable = stagings()
-    for staging in stagings_now:
-        for e in sorted(os.listdir(staging)):
-            path = quarantined_from(os.path.join(staging, e))
-            if path is not None:
-                found.append((os.path.join(staging, e), path))
-    return found, unreadable
 
 
 def root_part(name: str, pattern: str) -> bool:
@@ -2907,15 +2891,13 @@ def dir_age(path: str, cutoff: float) -> Keep | None:
     return None
 
 
-Pending = tuple[str, str, str, str, bool, Callable[[str], Keep | None] | None, Callable[[], None] | None]
+Pending = tuple[str, str, str, str, bool, Callable[[str], Keep | None] | None]
 
-# A repository that cannot be told (worktree_repos): it may be any.
-UNKNOWN_REPO = (-1, -1)
 # What each directory this run staged holds, read from the staged copy right after its move, before
-# any rm (Step.take): the repositories of the linked worktrees in it, each with its directory when
-# known (worktree_repos). A staged directory not listed (an earlier run's) may hold a worktree of any
-# repository (step_worktrees).
-STAGED_REPOS: dict[str, dict[tuple[int, int], str | None]] = {}
+# any rm (Step.take): its name, the git records of the linked worktrees in it (worktree_records), and
+# whether that walk left anything unexamined. Step.forget_records removes the records of the ones
+# removed.
+STAGED_RECORDS: dict[str, tuple[str, list[str], bool]] = {}
 
 
 class Step:
@@ -2936,9 +2918,10 @@ class Step:
         self.read: Callable[[], Scan | None] = lambda: live_read(self, quiet=True)
         # Directories staged and not yet decided (take, flush): staged name, name, where it is moved
         # back to (its name through its filesystem's root mount, staging_dir), staging directory,
-        # whether to give write access back, the step's own last check, and what to do once removed.
+        # whether to give write access back, and the step's own last check.
         self.pending: list[Pending] = []
-        # The staged names of the directories removed and not yet followed up (step_worktrees).
+        # The staged names of the directories removed whose worktree records are not yet removed
+        # (forget_records).
         self.removed_staged: list[str] = []
         # What every read since the batch began held by inode: a later read only adds to it (a rename
         # may break the alias a process reached an object by), until the batch is decided.
@@ -2976,8 +2959,7 @@ class Step:
         self.kept[why[0]] += 1
         say(f"keep {path}: {why[1]}")
 
-    def take(self, path: str, root: str, writable: bool = False,
-             also: Callable[[str], Keep | None] | None = None, after: Callable[[], None] | None = None) -> bool:
+    def take(self, path: str, root: str, writable: bool = False, also: Callable[[str], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: wait out the memory pressure (a run
         paused out on it removes nothing more); the guard, against a read of what processes hold at
         most RECHECK_SECONDS old (read again when older, and after any wait on the pressure, however
@@ -2986,9 +2968,8 @@ class Step:
         removing, PATH is staged: moved into the staging directory of its mount (staging_for), which
         only the run's user may enter, so nobody can enter it by any path and only a handle a process
         already holds reaches inside, and left for flush() to judge with the rest of its batch (up to
-        QUARANTINE_BATCH; each step flushes at its end). AFTER runs once it is removed. True when it
-        is staged (or would be removed, in a dry run). A failure, or a path outside its root, fails
-        the step."""
+        QUARANTINE_BATCH; each step flushes at its end). True when it is staged (or would be removed,
+        in a dry run). A failure, or a path outside its root, fails the step."""
         if self.stopped:  # a read failed its checks, or was too slow for the guard: nothing more goes
             self.keep(path, ("unknown", "the step stopped on its read of /proc"))
             return False
@@ -3050,8 +3031,9 @@ class Step:
             self.ok = False  # no free name after 5 tries, or one of the reasons above
             self.keep(path, why)
             return False
-        self.pending.append((q, path, source, staging, writable, also, after))  # decided whatever follows
-        STAGED_REPOS[q] = worktree_repos(q, source)
+        self.pending.append((q, path, source, staging, writable, also))  # decided whatever follows
+        admins, unknown = worktree_records(q, source)
+        STAGED_RECORDS[q] = (path, admins, unknown)
         if len(self.pending) >= QUARANTINE_BATCH:
             self.flush()
         return True
@@ -3064,24 +3046,53 @@ class Step:
         back. Before each rm, the memory pressure is waited out, and /proc read again when that read
         is older than the guard age (after a wait, or a slow walk or rm): the walk is then done again
         only for objects the last walk did not look for. A run paused out renames the rest back.
-        The AFTER of each directory removed runs once the whole batch is decided and moved back, so
-        none of its directories is still staged then; each distinct AFTER runs once."""
+        Once the whole batch is decided and moved back, the worktree records of the directories
+        removed go (forget_records)."""
         if not self.pending:
             self.batch_inodes = {}
             return
         pending, self.pending = self.pending, []
-        afters: list[Callable[[], None]] = []
         try:
-            self.decide(pending, afters)
+            self.decide(pending)
         finally:
             self.batch_inodes = {}
-        for after in afters:
-            after()
+        self.forget_records()
 
-    def decide(self, pending: list[Pending], afters: list[Callable[[], None]]) -> None:
-        """flush()'s decisions on PENDING; the AFTER of each directory removed is added to AFTERS. A
-        step that has stopped (a read failed its checks, or was too slow for the guard) removes nothing
-        more: every pending directory is kept, and renamed back."""
+    def forget_records(self) -> None:
+        """The git record of each linked worktree a directory this step removed held goes too: `git
+        worktree remove --force --force` of the path the record names, run as the repository's owner
+        (as_owner), which removes that record and no other. Every worktree an agent session adds is
+        locked (shims/git, AGENTC-431), and `git worktree prune` passes over a locked record for good:
+        on sami-devbox on 2026-12-19 two clones held 1,122 records of worktrees whose folders were
+        gone, this tool's and others'. A record whose path is there again stays: the folder came back,
+        or the one removed was a copy of it. No record of a worktree this run did not remove is
+        touched, so one another step or run left staged, or one in a box this host cannot see, keeps
+        its record."""
+        removed, self.removed_staged = self.removed_staged, []
+        for q in removed:
+            name, admins, unknown = STAGED_RECORDS.pop(q, (q, [], True))
+            if unknown:
+                say(f"{self.name}: {name} held what could not be read whole; the record of any worktree there stays")
+            for admin in admins:
+                tree = recorded_tree(admin)
+                if tree is None:
+                    continue  # no such record any more, or it names no worktree
+                if os.path.lexists(tree):
+                    say(f"keep the git record of {tree}: it is there")
+                    continue
+                common = os.path.dirname(os.path.dirname(admin))
+                r = as_owner(common, ["git", "--git-dir", common, "worktree", "remove", "--force", "--force", tree])
+                if r is None or r.returncode != 0 or os.path.lexists(admin):
+                    said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run, or left the record"
+                    say(f"FAILED: `git worktree remove` of the record of {tree} in {common}: {said}")
+                    self.ok = False
+                else:
+                    say(f"forgot the git record of {tree} in {common}")
+
+    def decide(self, pending: list[Pending]) -> None:
+        """flush()'s decisions on PENDING; the staged name of each directory removed is added to
+        removed_staged. A step that has stopped (a read failed its checks, or was too slow for the
+        guard) removes nothing more: every pending directory is kept, and renamed back."""
         if self.stopped:
             for q, path, source, *_ in pending:
                 self.keep(path, ("unknown", "the step stopped on its read of /proc"))
@@ -3090,7 +3101,7 @@ class Step:
             return
         fresh = self.read()
         late = time.monotonic() - fresh.taken if fresh is not None else 0.0  # its age as it was handed over
-        for n, (q, path, source, staging, writable, also, after) in enumerate(pending):
+        for n, (q, path, source, staging, writable, also) in enumerate(pending):
             why: Keep | None = None
             walked: set[tuple[int, int]] = set()  # what this candidate's last walk looked for
             for attempt in range(READS):
@@ -3147,8 +3158,6 @@ class Step:
                 continue
             self.removed += 1
             self.removed_staged.append(q)
-            if after and after not in afters:
-                afters.append(after)
 
     def guarded(self, path: str, scan: Scan | None) -> Keep | None:
         """Why PATH stays whatever else holds, from the scan and the mount table. A scan that is not
@@ -3350,78 +3359,29 @@ def step_worktrees(step: Step) -> None:
         return
     if not step.first_read(dry_as_user=True):
         return
-    def prune_removed() -> None:
-        # The repositories of the worktrees the batch removed forget them, so their branches can be
-        # checked out again; until each does, they count as checked out at their removed paths. The
-        # repositories are those the staged copies named right after their moves (STAGED_REPOS), not
-        # what was there before. Step.flush runs this once the batch is decided, when none of its
-        # directories is staged; a repository any of whose trees is still staged, whatever step or
-        # run left it there (a failed rm or move back), is not pruned (`git worktree prune` would
-        # forget a staged one, absent from its path, and it would come back broken): by device and
-        # inode, one that cannot be told, or a staged directory not recorded (an earlier run's),
-        # counting as any.
-        targets: dict[tuple[int, int], str | None] = {}
-        for q in step.removed_staged:
-            targets.update(STAGED_REPOS.get(q, {UNKNOWN_REPO: None}))
-        step.removed_staged.clear()
-        if UNKNOWN_REPO in targets:
-            say("FAILED: a worktree removed held a .git that cannot be read or resolved; its repository is not pruned")
-            step.ok = False
-        try:
-            now, unreadable = staged()
-        except OSError as e:
-            say(f"FAILED: `git worktree prune` not run: cannot list what is staged: {e}")
-            step.ok = False
-            return
-        if unreadable:  # what is staged there is not known: it may be one of these repositories' worktrees
-            say(f"FAILED: `git worktree prune` not run: cannot tell what is staged on {'; '.join(unreadable)}")
-            step.ok = False
-            return
-        for repo, common in targets.items():
-            if repo == UNKNOWN_REPO or common is None:
-                continue
-            left = sorted(path for q, path in now if {repo, UNKNOWN_REPO} & set(STAGED_REPOS.get(q, {UNKNOWN_REPO: None})))
-            if left:
-                say(f"FAILED: `git worktree prune` in {common} not run while {', '.join(left)} is staged")
-                step.ok = False
-                continue
-            r = as_owner(common, ["git", "--git-dir", common, "worktree", "prune"], timeout=600)
-            if r is None or r.returncode != 0:
-                said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run"
-                say(f"FAILED: `git worktree prune` in {common}: {said}")
-                step.ok = False
-
     for root, tree in trees:
         why = step.guarded(tree, step.scan)
         if why:
             step.keep(tree, why)
             continue
-        _ = step.take(tree, root, after=prune_removed)
+        _ = step.take(tree, root)  # its record goes once its batch is decided (Step.forget_records)
     step.flush()
 
 
-def repo_of(common: str | None) -> tuple[int, int]:
-    """The repository directory COMMON by its device and inode; UNKNOWN_REPO when it cannot be read."""
-    try:
-        st = os.stat(common) if common is not None else None
-    except OSError:
-        st = None
-    return (st.st_dev, st.st_ino) if st is not None else UNKNOWN_REPO
-
-
-def worktree_repos(q: str, path: str) -> dict[tuple[int, int], str | None]:
-    """The repositories (repo_of) of the linked worktrees in the staged directory Q, which was PATH,
-    each with its directory (worktree_common_dir), or None for UNKNOWN_REPO,
-    read from the staged copy: each .git file a walk of all of Q finds (into .git directories too,
-    following no symlink), its gitdir resolved, a relative one from where that worktree was under
-    PATH. UNKNOWN_REPO among them for whatever it does not examine fully: a .git that is neither a
-    file nor a directory (a symlink git would follow), a directory on another filesystem mounted in
-    Q, or anything it cannot read or resolve."""
-    found: dict[tuple[int, int], str | None] = {}
+def worktree_records(q: str, path: str) -> tuple[list[str], bool]:
+    """The git records (`<repository>/worktrees/<name>`, worktree_record) of the linked worktrees in the
+    staged directory Q, which was PATH, and whether anything was left unexamined: read from the staged
+    copy, each .git file a walk of all of Q finds (into .git directories too, following no symlink),
+    its gitdir resolved, a relative one from where that worktree was under PATH. Unexamined: a .git
+    that is neither a file nor a directory (a symlink git would follow), a .git file that names no
+    gitdir, a directory on another filesystem mounted in Q, or anything it cannot read or resolve; the
+    record of a worktree there stays (Step.forget_records)."""
+    found: list[str] = []
+    unknown = False
     try:
         dev = os.lstat(q).st_dev
     except OSError:
-        return {UNKNOWN_REPO: None}
+        return found, True
     stack = [q]
     while stack:
         d = stack.pop()
@@ -3429,39 +3389,50 @@ def worktree_repos(q: str, path: str) -> dict[tuple[int, int], str | None]:
             with os.scandir(d) as it:
                 entries = list(it)
         except OSError:
-            found[UNKNOWN_REPO] = None
+            unknown = True
             continue
         for e in entries:  # by d_type: only a directory is stat'ed, for its filesystem
             try:
                 if e.name == ".git" and e.is_file(follow_symlinks=False):
-                    was = os.path.normpath(os.path.join(path, os.path.relpath(d, q)))
-                    common = worktree_common_dir(was, e.path)
-                    repo = repo_of(common)
-                    found[repo] = common if repo != UNKNOWN_REPO else None
+                    record = worktree_record(os.path.normpath(os.path.join(path, os.path.relpath(d, q))), e.path)
+                    if record is None:
+                        unknown = True
+                    else:
+                        found.append(record)
                 elif e.is_dir(follow_symlinks=False):
                     if e.stat(follow_symlinks=False).st_dev == dev:
                         stack.append(e.path)
                     else:
-                        found[UNKNOWN_REPO] = None  # another filesystem, mounted in it: not walked
+                        unknown = True  # another filesystem, mounted in it: not walked
                 elif e.name == ".git":
-                    found[UNKNOWN_REPO] = None  # a symlink, say, which git would follow
+                    unknown = True  # a symlink, say, which git would follow
             except (OSError, ValueError):
-                found[UNKNOWN_REPO] = None
-    return found
+                unknown = True
+    return found, unknown
 
 
-def worktree_common_dir(tree: str, git_file: str | None = None) -> str | None:
-    """The repository directory a linked worktree's .git file points into (`gitdir: <it>/worktrees/<name>`),
-    the file read at GIT_FILE when given (a staged copy's), a relative gitdir taken from TREE."""
+def worktree_record(tree: str, git_file: str) -> str | None:
+    """The git record a linked worktree's .git file at GIT_FILE points to (`gitdir: <repository>/worktrees/<name>`),
+    a relative gitdir taken from TREE, where the worktree was; None when the file names no gitdir."""
     try:
-        with open(git_file or os.path.join(tree, ".git"), "rb") as f:
+        with open(git_file, "rb") as f:
             line = f.readline().strip()
     except OSError:
         return None
     if not line.startswith(b"gitdir: "):
         return None
-    gitdir = os.path.join(tree, os.fsdecode(line[len(b"gitdir: "):]))  # surrogateescape: any bytes
-    return os.path.dirname(os.path.dirname(os.path.normpath(gitdir)))
+    return os.path.normpath(os.path.join(tree, os.fsdecode(line[len(b"gitdir: "):])))  # surrogateescape: any bytes
+
+
+def recorded_tree(record: str) -> str | None:
+    """The worktree path the git record RECORD names (its gitdir file, less /.git; a relative one taken
+    from RECORD); None when there is no such record any more, or it names none."""
+    try:
+        with open(os.path.join(record, "gitdir"), "rb") as f:
+            named = os.fsdecode(f.readline().strip())
+    except OSError:
+        return None
+    return os.path.dirname(os.path.normpath(os.path.join(record, named))) if named else None
 
 
 # --- dead directories (session-tmp, scratch-mktemp) ---------------------------------------------

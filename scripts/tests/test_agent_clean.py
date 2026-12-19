@@ -58,6 +58,8 @@ IS_ROOT = os.getuid() == 0
 ME = pwd.getpwuid(os.getuid()).pw_name
 OLD = "2026-01-01T00:00:00.123456789Z"
 NEW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+# The lock shims/git puts on every worktree an agent session adds (AGENTC-431).
+AGENT_LOCK = "agent session: locked on add (AGENTC-431)"
 
 DOCKER_STUB = r"""#!/bin/bash
 echo "$*" >>"$STUB_LOG"
@@ -4425,11 +4427,11 @@ class InProcess(unittest.TestCase):
         self.live_process(["import time; print('in', flush=True); time.sleep(60)", str(alias / "sessions" / "active")], self.root)
         self.scanned_keeps(active)
 
-    def test_a_staging_directory_of_the_runs_user_at_another_mode_still_stops_the_prune(self) -> None:
+    def test_a_worktree_an_earlier_run_left_staged_keeps_its_record_at_any_staging_mode(self) -> None:
         # The reader of 7e1df33f (fx6): a .agent-clean-staging of the run's user at mode 0755 (root ran
         # chmod on it to look) was skipped as never staged into, so worktree b left staged there was
-        # missed, a's removal pruned it, and b was forgotten. Only one not of the run's user is
-        # skipped; this one is listed, and stops the prune.
+        # missed, a's removal pruned it, and b was forgotten. Records go by name now (INFRA-9309): a's
+        # goes, and b's, which this run did not remove, stays wherever b is staged.
         main, trees = self.worktrees("a", "b")
         y = self.root / "y"
         staging = y / ".agent-clean-staging"
@@ -4448,8 +4450,8 @@ class InProcess(unittest.TestCase):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists(), out.getvalue())
-        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
-        self.assertIn("b", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
+        self.assertTrue(b.is_dir(), out.getvalue())
 
     def test_procfs_self_in_an_argument_is_the_naming_process(self) -> None:
         # Sol's check of 2b91fbc8: a live process in <tmp>/here names
@@ -5332,10 +5334,9 @@ class InProcess(unittest.TestCase):
     def test_no_user_can_make_the_staging_search_fail(self) -> None:
         # The reader of eaefca75 (fx5): a box user's own .agent-clean-staging on a tmpfs failed every
         # recovery, and a FUSE mount refusing root (EACCES), or a dead one (ENOTCONN), made the search
-        # raise, stopping every prune. A staging directory not the run's user's with mode 0700, which
-        # no run staged into, is passed over, and said. A FUSE or network mount whose root cannot be
-        # read is named apart (Sol's check of 7e1df33f: what is staged there is not known, so a prune
-        # does not go on as if it were empty); recovery passes it over, and says so.
+        # raise. A staging directory not the run's user's with mode 0700, which no run staged into, is
+        # passed over, and said. A FUSE or network mount whose root cannot be read is named apart (Sol's
+        # check of 7e1df33f: what is staged there is not known); recovery passes it over, and says so.
         shm, fuse, dead = self.root / "shm", self.root / "fuse", self.root / "dead"
         (shm / "theirs" / "1.abc.L2V0Yy9wYXNzd2Q").mkdir(parents=True)
         (shm / ".agent-clean-staging").symlink_to(shm / "theirs")  # not a directory of the run's user (as one another made is not)
@@ -5359,9 +5360,9 @@ class InProcess(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
                 mock.patch("os.stat", side_effect=lambda p, *a, **k: refused(real_stat, p, *a, **k)), \
                 mock.patch("os.lstat", side_effect=lambda p, *a, **k: refused(real_lstat, p, *a, **k)), contextlib.redirect_stdout(out):
-            entries, unreadable = self.m.staged()
+            found, unreadable = self.m.stagings()
             self.assertTrue(self.m.restore_leftovers())
-        self.assertEqual(entries, [])
+        self.assertEqual(found, [])
         self.assertEqual(len(unreadable), 2, unreadable)
         said = out.getvalue()
         self.assertIn(f"not looking in {shm / '.agent-clean-staging'}", said)
@@ -5369,10 +5370,10 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"on {dead} (fuse), which cannot be read", said)
         self.assertTrue((shm / "theirs" / "1.abc.L2V0Yy9wYXNzd2Q").is_dir())
 
-    def test_an_unreadable_network_mount_stops_the_prune(self) -> None:
-        # Sol's check of 7e1df33f: an NFS mount that cannot be read now may hold a worktree staged
-        # while it could be; skipped as empty, removing sibling a pruned still-staged b. What is
-        # staged there is not known, so the repository is not pruned, and the step fails.
+    def test_an_unreadable_network_mount_keeps_no_removed_trees_record(self) -> None:
+        # Sol's check of 7e1df33f made the prune stop while an NFS mount that could not be read might
+        # hold a staged worktree. A record now goes by name, so what another mount holds staged keeps
+        # no removed tree's record (INFRA-9309).
         main, trees = self.worktrees("a")
         real_stagings = self.m.stagings
 
@@ -5386,9 +5387,8 @@ class InProcess(unittest.TestCase):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
-        self.assertFalse(step.ok)
-        self.assertIn(f"`git worktree prune` not run: cannot tell what is staged on {self.root / 'nfs'} (nfs4)", out.getvalue())
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a"])
+        self.assertTrue(step.ok, out.getvalue())
+        self.assertEqual(self.records(main), [], out.getvalue())
 
     def test_a_stopped_walk_holds_every_alias_and_its_entry(self) -> None:
         # Sol's check of 7e1df33f: a confirmed translation held only the first alias and recorded no
@@ -5520,10 +5520,10 @@ class InProcess(unittest.TestCase):
         self.assertEqual(list(elsewhere.iterdir()), [], "the move back followed the symlink")
         self.assertTrue((self.root / "p1-real" / "p2" / "candidate" / "payload").is_dir())
 
-    def test_a_worktree_whose_rm_failed_keeps_its_repository_unpruned(self) -> None:
-        # Sol's check of 146e2c43: a worktree whose rm failed stayed staged, but only one that could
-        # not be moved back stopped the prune; removing a sibling pruned the repository, which forgot
-        # it, and the next run moved back a broken tree. Now nothing of a repository may be staged.
+    def test_a_worktree_whose_rm_failed_keeps_its_record(self) -> None:
+        # Sol's check of 146e2c43: a worktree whose rm failed stayed staged, and removing a sibling
+        # pruned the repository, which forgot it, so the next run moved back a broken tree. Only the
+        # removed sibling's record goes now (INFRA-9309).
         main, trees = self.worktrees("a", "b")
         real_remove = self.m.remove
 
@@ -5538,7 +5538,7 @@ class InProcess(unittest.TestCase):
             self.assertTrue(self.m.restore_leftovers())
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
         r = subprocess.run(["git", "-C", str(trees / "b"), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -5563,10 +5563,10 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         return step, out.getvalue()
 
-    def test_a_worktree_another_step_left_staged_blocks_the_prune(self) -> None:
+    def test_a_worktree_another_step_left_staged_keeps_its_record(self) -> None:
         # Sol's check of 2c11219f: a linked worktree b under session-tmp whose removal failed stayed
-        # staged as "no worktree", so the worktrees step's prune forgot it. What a staged copy is
-        # comes from the copy now, whatever step staged it.
+        # staged as "no worktree", so the worktrees step's prune forgot it. Only a removed tree's
+        # record goes now, whatever step staged it (INFRA-9309).
         main, trees = self.worktrees("a")
         session = self.root / "session"
         session.mkdir()
@@ -5584,37 +5584,28 @@ class InProcess(unittest.TestCase):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
-        self.assertIn(f"not run while {b} is staged", out.getvalue())
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
 
-    # Sol's check of 4b49f624: whatever the walk of a staged copy does not examine fully counts as a
-    # worktree of any repository, never as "no worktree".
+    # Sol's check of 4b49f624: whatever the walk of a staged copy does not examine fully could hold a
+    # worktree. A record goes only when the walk found it (INFRA-9309); anything else stays, and is said.
 
-    def session_worktree_left_staged(self, make: Callable[[Path, Path], Path], *patches: Any) -> tuple[Path, Path, str]:
-        """A repository with worktree a in its worktree root, and a session-tmp candidate MAKE(session,
-        main) holding another of its worktrees, whose rm fails: session-tmp, then the worktrees step,
-        under PATCHES. The repository, the candidate, and what they said."""
-        main, trees = self.worktrees("a")
+    def session_worktree_removed(self, make: Callable[[Path, Path], Path], *patches: Any) -> tuple[Path, Path, str]:
+        """A repository and a session-tmp candidate MAKE(session, main) holding one of its worktrees,
+        removed by session-tmp under PATCHES. The repository, the candidate, and what was said."""
+        main = self.pushed_clone(self.root / "src" / "repo")
         session = self.root / "session"
         session.mkdir()
         candidate = make(session, main)
-        real_remove = self.m.remove
-
-        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
-            return False if kwargs.get("name") == str(candidate) else real_remove(path, *args, **kwargs)
-
         out = io.StringIO()
         with contextlib.ExitStack() as stack:
-            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}),
-                          mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out), *patches):
+            for patch in (contextlib.redirect_stdout(out), *patches):
                 _ = stack.enter_context(patch)
-            _ = self.folders(candidate)
-            step = self.m.Step("worktrees", True)
-            self.m.step_worktrees(step)
-        self.assertFalse((trees / "a").exists())
+            step = self.folders(candidate)
+        self.assertFalse(candidate.exists(), out.getvalue())
+        self.assertEqual(step.removed, 1, out.getvalue())
         return main, candidate, out.getvalue()
 
-    def test_a_symlinked_git_file_counts_as_any_repository(self) -> None:
+    def test_a_symlinked_git_file_keeps_its_record_and_is_said(self) -> None:
         # b's .git a symlink to its gitfile, which git follows: the walk recorded nothing.
         def make(session: Path, main: Path) -> Path:
             b = session / "b"
@@ -5623,9 +5614,9 @@ class InProcess(unittest.TestCase):
             (b / ".git").symlink_to("gitfile")
             return b
 
-        main, b, said = self.session_worktree_left_staged(make)
-        self.assertIn(f"not run while {b} is staged", said)
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        main, b, said = self.session_worktree_removed(make)
+        self.assertIn(f"{b} held what could not be read whole", said)
+        self.assertEqual(self.records(main), ["b"], said)
 
     def test_a_worktree_inside_a_git_directory_is_found(self) -> None:
         # A linked worktree inside a .git directory of the candidate: the walk skipped .git directories.
@@ -5635,11 +5626,10 @@ class InProcess(unittest.TestCase):
             _ = self.git("worktree", "add", "-q", "--detach", str(x / ".git" / "inner"), cwd=main)
             return x
 
-        main, x, said = self.session_worktree_left_staged(make)
-        self.assertIn(f"not run while {x} is staged", said)
-        self.assertIn("inner", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+        main, x, said = self.session_worktree_removed(make)
+        self.assertEqual(self.records(main), [], said)
 
-    def test_a_subtree_on_another_filesystem_counts_as_any_repository(self) -> None:
+    def test_a_subtree_on_another_filesystem_keeps_its_record_and_is_said(self) -> None:
         # A filesystem mounted in the candidate (stood in for: the staged copy's own device reads
         # differently from its children's) is not walked: it may hold any worktree.
         def make(session: Path, main: Path) -> Path:
@@ -5658,9 +5648,9 @@ class InProcess(unittest.TestCase):
                 return os.stat_result(fields)
             return st
 
-        main, x, said = self.session_worktree_left_staged(make, mock.patch("os.lstat", side_effect=lstat))
-        self.assertIn(f"not run while {x} is staged", said)
-        self.assertIn("w", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+        main, x, said = self.session_worktree_removed(make, mock.patch("os.lstat", side_effect=lstat))
+        self.assertIn(f"{x} held what could not be read whole", said)
+        self.assertEqual(self.records(main), ["w"], said)
 
     def test_a_repository_path_that_is_not_utf8_never_strands_a_candidate(self) -> None:
         # A repository at a path with byte 0xff, its worktree under session-tmp: reading the gitfile
@@ -5676,11 +5666,13 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.staged(), [], out.getvalue())
         self.assertFalse(b.exists())
         self.assertEqual(step.removed, 1)
+        self.assertEqual(self.records(main), [], out.getvalue())
 
     def test_a_worktree_swapped_in_before_its_move_is_judged_by_its_staged_copy(self) -> None:
         # Sol's check of 2c11219f: the repository was recorded from the candidate before its move.
         # a-swap, a worktree of A, was replaced by a worktree of B before the move; its rm failed,
-        # another worktree of B went, and B's prune forgot the one staged as a-swap.
+        # another worktree of B went, and B's prune forgot the one staged as a-swap. Only b2's record
+        # goes now (INFRA-9309).
         main_a = self.pushed_clone(self.root / "src" / "A")
         main_b = self.pushed_clone(self.root / "src" / "B")
         trees, aside = self.root / "trees", self.root / "aside"
@@ -5710,13 +5702,12 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertTrue(swapped)
         self.assertFalse((trees / "b2").exists())
-        self.assertIn(f"`git worktree prune` in {main_b / '.git'} not run while {trees / 'a-swap'} is staged", out.getvalue())
-        self.assertIn("b-in", sorted(e.name for e in (main_b / ".git" / "worktrees").iterdir()))
+        self.assertEqual(self.records(main_b), ["b-in"], out.getvalue())
 
-    def test_the_prune_follows_the_repository_the_staged_copy_names(self) -> None:
+    def test_the_record_removed_is_the_one_the_staged_copy_names(self) -> None:
         # Sol's check of 525c6431: the prune was chosen from what the worktree root held before the
         # move; A's candidate replaced by a worktree of B, the removal pruned A only, and B kept its
-        # registration of the removed worktree. The repositories the staged copy names are pruned now.
+        # registration of the removed worktree. The record goes by what the staged copy names.
         main_a = self.pushed_clone(self.root / "src" / "A")
         main_b = self.pushed_clone(self.root / "src" / "B")
         trees, aside = self.root / "trees", self.root / "aside"
@@ -5740,24 +5731,23 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertTrue(swapped)
         self.assertEqual(step.removed, 1)
-        self.assertFalse((main_b / ".git" / "worktrees" / "b-in").exists(), "B kept the removed worktree registered")
+        self.assertEqual(self.records(main_b), [], "B kept the removed worktree registered")
+        self.assertEqual(self.records(main_a), ["tree"], "A's record of the tree moved aside was touched")
 
-    def test_a_staged_worktree_without_its_git_file_blocks_the_prune(self) -> None:
+    def test_a_staged_worktree_without_its_git_file_keeps_its_record(self) -> None:
         # Review of 76c5d6b5: the prune guard read the staged worktree's .git again, so once b's failed
-        # rm had removed it, b counted as of no repository and the prune forgot b. Each staged
-        # worktree's repository is now recorded, by device and inode, when it is staged.
+        # rm had removed it, b counted as of no repository and the prune forgot b. Records are read
+        # when a tree is staged, and only a removed tree's goes (INFRA-9309).
         main, trees = self.worktrees("a", "b")
         step, out = self.worktree_rm_fails(trees, True)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {trees / 'b'} is staged", out)
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out)
 
-    def test_a_staged_worktree_recorded_through_another_path_blocks_the_prune(self) -> None:
+    def test_a_staged_worktree_recorded_through_another_path_keeps_its_record(self) -> None:
         # Review of 76c5d6b5: a relative gitdir (git 2.48 --relative-paths) read from a staged name
         # that records the worktree through another path to the same repository (/home bound from
-        # /mnt/nvme/home) gave another string, and the prune ran. The repositories are compared by
-        # device and inode now.
+        # /mnt/nvme/home) gave another string, and the prune ran. Only a removed tree's record goes.
         main, trees = self.worktrees("a", "b")
         _ = (trees / "b" / ".git").write_text("gitdir: ../../.git/worktrees/b\n", encoding="utf-8")
         top = main.parent  # the test's "src"
@@ -5771,8 +5761,7 @@ class InProcess(unittest.TestCase):
         step, out = self.worktree_rm_fails(trees, False, mock.patch.object(self.m, "quarantine_name", side_effect=name))
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {alias / 'repo' / '.worktrees' / 'b'} is staged", out)
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out)
 
     def test_bazel_judges_an_output_base_by_its_staged_pid_file(self) -> None:
         # Review of 76c5d6b5: after the move, the output base's own check read the pid file at the old
@@ -6286,11 +6275,11 @@ class InProcess(unittest.TestCase):
         self.assertEqual((step.removed, step.kept["held"]), (1, 1))
         _ = self.git("-C", str(trees / "b"), "rev-parse", "--git-dir", cwd=self.root)  # still a worktree
 
-    def test_a_repository_is_pruned_only_once_none_of_its_worktrees_is_staged(self) -> None:
+    def test_a_worktree_held_after_its_move_keeps_its_record_while_its_sibling_goes(self) -> None:
         # Sol's fixture at 18f2df39: worktrees a and b of one repository; a process starts in b just
         # before its move, and the read after it holds b. But removing a ran `git worktree prune`
         # while b was still staged, so absent: the repository forgot b, which came back broken
-        # (`git -C b rev-parse` exited 128). The prune now runs once the batch is decided.
+        # (`git -C b rev-parse` exited 128). Only a removed tree's record goes now (INFRA-9309).
         main, trees = self.worktrees("a", "b")
         started: list[subprocess.Popen[bytes]] = []
         real_stage = self.m.stage
@@ -6320,9 +6309,9 @@ class InProcess(unittest.TestCase):
         admin = main / ".git" / "worktrees"
         self.assertEqual(sorted(e.name for e in admin.iterdir()), ["b"], "a was not forgotten, or b was")
 
-    def test_a_repository_with_a_worktree_left_staged_is_not_pruned(self) -> None:
-        # A worktree that could not be moved back stays staged for the next run: its repository is
-        # not pruned meanwhile, which would forget it, and the step fails.
+    def test_a_worktree_left_staged_keeps_its_record(self) -> None:
+        # A worktree that could not be moved back stays staged for the next run: its record stays,
+        # which would otherwise leave it broken, and the step fails. Its removed sibling's record goes.
         main, trees = self.worktrees("a", "b")
         real_restore = self.m.restore
 
@@ -6346,8 +6335,7 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
 
     def test_every_step_that_removes_reads_with_live_read(self) -> None:
         # Review of 0adabee5: go-caches, bazel, buck2 and worktrees read /proc with neither the root
@@ -6379,26 +6367,113 @@ class InProcess(unittest.TestCase):
                 self.assertTrue(target.exists())
                 self.assertEqual(step.removed, 0)
 
-    def test_a_failed_prune_fails_the_worktree_step(self) -> None:
+    def test_a_failed_record_removal_fails_the_worktree_step(self) -> None:
         # Sol's review of f3b13f75: a failed `git worktree prune` left the worktree registered at its
-        # removed path, and the step still read as fine.
-        _, trees = self.worktrees("a")
+        # removed path, and the step still read as fine. The same holds for the removal of the record.
+        main, trees = self.worktrees("a")
         real_as_owner = self.m.as_owner
 
-        def failing_prune(repo: str, args: list[str], timeout: int = 300) -> Any:
-            if "prune" in args:
-                return subprocess.CompletedProcess(args, 1, "", "fatal: cannot prune\n")
+        def failing_remove(repo: str, args: list[str], timeout: int = 300) -> Any:
+            if args[-4:-1] == ["remove", "--force", "--force"]:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: cannot remove\n")
             return real_as_owner(repo, args, timeout)
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
-                mock.patch.object(self.m, "as_owner", side_effect=failing_prune), contextlib.redirect_stdout(out):
+                mock.patch.object(self.m, "as_owner", side_effect=failing_remove), contextlib.redirect_stdout(out):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn("FAILED: `git worktree prune`", out.getvalue())
-        self.assertIn("fatal: cannot prune", out.getvalue())
+        self.assertIn(f"FAILED: `git worktree remove` of the record of {trees / 'a'}", out.getvalue())
+        self.assertIn("fatal: cannot remove", out.getvalue())
+        self.assertEqual(self.records(main), ["a"], out.getvalue())
+
+    # --- the git records of the worktrees a removed folder held (INFRA-9309) -----------------------
+    # Every worktree an agent session adds is locked (shims/git, AGENTC-431), and `git worktree prune`
+    # passes over a locked record for good: on sami-devbox on 2026-12-19 two clones held 1,122 records of
+    # worktrees whose folders were gone, removed by this step and others. Each record of a worktree a
+    # removed folder held goes now, by its path; no other record of any repository is touched.
+
+    def locked_worktree(self, main: Path, path: Path) -> None:
+        _ = self.git("worktree", "add", "-q", "--detach", "--lock", "--reason", AGENT_LOCK, str(path), cwd=main)
+
+    def records(self, main: Path) -> list[str]:
+        """The worktree records MAIN keeps, by the name of each one's directory under .git/worktrees."""
+        admin = main / ".git" / "worktrees"
+        return sorted(e.name for e in admin.iterdir()) if admin.is_dir() else []
+
+    def fresh_guard(self) -> None:
+        """A guard read of now: making worktrees on a loaded machine can outlast the guard age."""
+        self.guard = self.m.Scan()
+        self.guard.finish()
+
+    def test_a_removed_folders_locked_worktree_record_goes_in_each_step_that_removes_folders(self) -> None:
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees, sessions, scratch = main / ".worktrees", self.root / "session-tmp", self.root / "scratch"
+        cases = (("worktrees", self.m.step_worktrees, trees / "tw", trees / "tw", "tw"),
+                 ("session-tmp", self.m.step_session_tmp, sessions / "s1", sessions / "s1" / "tmp.Xy3abc" / "sw", "sw"),
+                 ("scratch-mktemp", self.m.step_scratch_mktemp, scratch / "rev.aB3dE9", scratch / "rev.aB3dE9" / "mw", "mw"))
+        for _, _, _, tree, _ in cases:
+            self.locked_worktree(main, tree)
+        env = {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees), "AGENT_CLEAN_SESSION_ROOTS": str(sessions),
+               "AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}
+        for name, run, folder, tree, record in cases:
+            with self.subTest(step=name):
+                self.assertIn(record, self.records(main), "the premise: git records the worktree")
+                out = io.StringIO()
+                self.fresh_guard()
+                with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+                    step = self.m.Step(name, True)
+                    run(step)
+                self.assertFalse(folder.exists(), out.getvalue())
+                self.assertTrue(step.ok, out.getvalue())
+                self.assertNotIn(record, self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
+
+    def test_a_folder_kept_from_staging_keeps_its_worktree_record(self) -> None:
+        # a goes; b, which the read after its move holds, goes back, and its record stays with it.
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees = main / ".worktrees"
+        for name in ("a", "b"):
+            self.locked_worktree(main, trees / name)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:  # the read after the move holds b
+                b = next(e for e in self.staged() if self.m.quarantined_from(str(e)) == str(trees / "b"))
+                scan = self.m.Scan()
+                scan.add(str(b), "tree")
+                scan.finish()
+                return scan
+            return self.guard
+
+        out = io.StringIO()
+        self.fresh_guard()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"]), (1, 1), out.getvalue())
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
+        _ = self.git("-C", str(trees / "b"), "rev-parse", "--git-dir", cwd=self.root)  # still a worktree
+
+    def test_no_other_worktree_record_of_the_repository_is_touched(self) -> None:
+        # The step's `git worktree prune` forgot every unlocked record whose folder this machine could
+        # not see, wherever it was; seen from inside a box, that is every other box's live worktree.
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees, elsewhere = main / ".worktrees", self.root / "elsewhere"
+        self.locked_worktree(main, trees / "a")
+        self.locked_worktree(main, elsewhere / "c")
+        _ = self.git("worktree", "add", "-q", "--detach", str(elsewhere / "d"), cwd=main)
+        _ = subprocess.run(["git", "-C", str(main), "worktree", "unlock", str(elsewhere / "d")], capture_output=True, check=False)
+        shutil.rmtree(elsewhere)  # not here: in another box, say, or deleted by hand
+        out = io.StringIO()
+        self.fresh_guard()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists(), out.getvalue())
+        self.assertEqual(self.records(main), ["c", "d"], out.getvalue())
 
     def test_a_root_swapped_for_a_symlink_is_refused(self) -> None:
         # Sol's review of f3b13f75: a root swapped for a symlink after it was read led rm out of it.

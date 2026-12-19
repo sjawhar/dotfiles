@@ -762,8 +762,10 @@ on 2026-09-26.
 A prune runs only where no other session can have a worktree: a repository whose store lies
 under a temporary root (\$TMPDIR, /tmp, /var/tmp, /mnt/nvme/<user>/session-tmp,
 /mnt/nvme/<user>/tmp-omp-batch, /mnt/nvme/tmp-omp-batch), such as one a test made with mkdtemp.
-Remove your own worktree with \`git worktree remove <path>\` or \`jj workspace forget <name>\`;
-\`git worktree prune -n\` shows what a prune would delete without deleting it.
+Remove your own worktree with \`agent-workspace rm <path>\` or \`git worktree remove <path>\`,
+never \`rm -rf\`: a folder deleted by hand leaves its locked registration for good. Make a
+temporary worktree under \$TMPDIR, not /tmp. \`git worktree prune -n\` shows what a prune
+would delete without deleting it.
 EOF
         exit 1
         ;;
