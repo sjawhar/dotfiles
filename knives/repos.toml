@@ -23,6 +23,10 @@ workspaces = "~/.worktrees/hawk"
 upstream = "https://github.com/jj-vcs/jj"
 origin = "https://github.com/sjawhar/jj"
 ledger = "sjawhar/.knives-ledger"
+# Without its own `workspaces`, the release claim on `sami` opens its workspace at ~/src/sami,
+# which is a clone of theorem-labs/sami, and `knives start sami` refuses (found 2026-12-19,
+# INFRA-759, as with cosmic-comp below). Existing claims keep their original location.
+workspaces = "~/.worktrees/jj"
 
 [repos.k8s-sandbox]
 upstream = "https://github.com/UKGovernmentBEIS/inspect_k8s_sandbox"
