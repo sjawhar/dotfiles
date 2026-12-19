@@ -182,11 +182,10 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   machine provisioning writes and which only a login shell reads (`agent-secrets/machine-route.sh`).
   A session there can trade the relay's identity at the secrets broker. A box gets no route if the host has
   no route, a route of another kind, or no metadata relay. The host's sign-in client never goes into a box.
-  A running box keeps the environment it started with. A box enrolled under its omp session's id is the
-  exception: the broker holds that session's name for the person whose machine login enrolled the box and
-  refuses the machine identity's trade under it, so the launcher writes the id to the key dir's
-  `enrollment-session` and that session's `scripts/agent-session` drops the route and sets `NATS_AUTH=none`
-  (no broker credential, as boxes ran before the route reached them).
+  A running box keeps the environment it started with. A box enrolled under its omp session's id keeps the
+  route too: the broker holds that session's name for the person whose machine login enrolled the box, and
+  admits the machine identity's trade under it when the trade proves the key that enrollment holds, the
+  box's own key, which the Envoy plugin's client proves (cybermonklabs/legion#10711).
 - **Envoy.** The host API is relayed into the box. `ENVOY_MACHINE_ID` is the physical host's short name,
   not the container name. Profile connection settings still come from `envoy.json` without launcher overrides.
   See [the access audit](access-audit.md) for the restriction history and authorization.
