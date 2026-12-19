@@ -147,15 +147,19 @@ class ExpectedTimers(unittest.TestCase):
 
     def link_retired_service(self) -> list[Path]:
         """A service an installer linked with no timer (a box watch's .service, say), whose unit file
-        this repository has since deleted: its link, and the one `enable` made in a .wants directory."""
+        this repository has since deleted: its link, the one `enable` made in a .wants directory to
+        that link, and one in another .wants directory straight to the unit file."""
         self.user_units.mkdir(parents=True, exist_ok=True)
         target = self.home / ".dotfiles" / "devbox" / "gone-svc.service"
         link = self.user_units / "gone-svc.service"
         link.symlink_to(target)
         wants = self.user_units / "default.target.wants"
         wants.mkdir()
-        (wants / "gone-svc.service").symlink_to(target)
-        return [link, wants / "gone-svc.service"]
+        (wants / "gone-svc.service").symlink_to(link)
+        other = self.user_units / "multi-user.target.wants"
+        other.mkdir()
+        (other / "gone-svc.service").symlink_to(target)
+        return [link, wants / "gone-svc.service", other / "gone-svc.service"]
 
     def link_kept_services(self) -> list[Path]:
         """The controls: a link to a service unit ~/.dotfiles still has, and a dangling link to a unit
@@ -178,7 +182,7 @@ class ExpectedTimers(unittest.TestCase):
             self.assertIn(f"gone-svc.service: removed {link}", result.stdout)
         for link in kept:
             self.assertTrue(link.is_symlink(), link)
-        self.assertIn(", 2 retired service links removed", result.stdout)
+        self.assertIn(", 3 retired service links removed", result.stdout)
 
     def test_check_names_a_retired_service_link_and_changes_nothing(self) -> None:
         links = self.link_retired_service()
