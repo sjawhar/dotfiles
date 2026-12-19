@@ -262,9 +262,10 @@ Slack's #fleet-alerts when the run fails (a step failed, or what an earlier run 
 be moved back) or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it, as the removed
 15-minute pass spoke for a disk under its floor. It posts through the box user's copy of
 scripts/fleet-alert, AGENT_CLEAN_ALERT (~/.dotfiles/scripts/fleet-alert in that user's home), with
-the message on its stdin, as program agent-clean, under a key that names what is wrong:
-agent-clean/<host>/failed or agent-clean/<host>/disk-low. The alert sink posts one line per key and
-UTC day, and superfans/alert-areas.yaml in theorem-labs/agent-infra gives the program its fan, the
+the message on its stdin, as program agent-clean, under agent-clean/<host>/<failed|disk-low>/<run>.
+The run is systemd's INVOCATION_ID, or the start time for a run outside systemd. The alert sink
+posts one line per key and UTC day, so distinct runs post separately and a retry on the same day
+does not post again. superfans/alert-areas.yaml in theorem-labs/agent-infra gives the program its fan, the
 cloud fan, whose area is the infrastructure agents run on: dispatch://INFRA-7300's approved R2 has
 alerts reach each fan through Slack, and no alert route names a fan's role. The helper publishes to
 its default route, the alert sink's topic as the account the sink lets publish, the two values
@@ -4336,15 +4337,14 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
     log = os.environ.get("AGENT_CLEAN_LOG", "")
     told: str | None = None
     if os.environ.get("AGENT_CLEAN_NOTIFY") == "1" and (not ok or low):
-        told = notice(steps, ok, low, floor, log)
+        told = notice(steps, ok, low, floor, log, started)
     if not log:
         return
     record_line(steps, ok, started, before, after, told, log)
 
 
-def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str) -> str:
-    """The run's notice, posted under a key that names what is wrong (agent-clean/<host>/failed for a
-    run that failed, else agent-clean/<host>/disk-low), and what the log records of it. Posting it
+def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, started: float) -> str:
+    """Post the run's notice under its host, condition and invocation or start time. Posting it
     never fails the run."""
     try:
         failed = [f"{s.name} ({s.error})" if s.error else s.name for s in steps if not s.ok]
@@ -4360,7 +4360,8 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str) ->
         message = (f"{head} on {host}: {'; '.join(facts)}. It removed "
                    f"{sum(s.removed for s in steps)}{f' ({gb(files)} GB of files)' if files else ''} and kept "
                    f"{dict(kept.most_common(4))}. Read {log or 'its output'} and `journalctl -u agent-clean`.")
-        return tell(message, f"{ALERT_PROGRAM}/{host}/{'failed' if failed else 'disk-low'}")
+        run = os.environ.get("INVOCATION_ID") or f"{started:.9f}"
+        return tell(message, f"{ALERT_PROGRAM}/{host}/{'failed' if failed else 'disk-low'}/{run}")
     except Exception as e:  # noqa: BLE001 - the report never fails the run, and the log line is still written
         print(f"agent-clean: COULD NOT POST to #fleet-alerts: {type(e).__name__} while the notice was made",
               file=sys.stderr, flush=True)
