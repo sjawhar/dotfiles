@@ -633,7 +633,7 @@ fi
 # reset by the first run of that step that succeeds.
 #
 # Both rules below are said ONCE and repeated only when the streak has DOUBLED since it was
-# last said, which is load-swap-watch's rule and for its reason: a longer streak is time
+# last said, which was the retired load-swap-watch's rule, for its reason: a longer streak is time
 # passing, not a new fact, and an alert that repeats daily while nobody acts teaches the reader
 # to skip it. A run that works clears the count and the fact that it was said.
 streak_said=() said_now=()

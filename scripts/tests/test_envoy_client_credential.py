@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """scripts/envoy_client gives each request a credential when the envoy.json names no bearer.
 
-Seven watches import this client (unit-health-watch, load-swap-watch, disk-fill-watch,
-omp-dup-watch, omp-login-watch, src-symlink-watch and envoy-role-holder-watch). Each runs as a
+unit-health-watch imports this client; six more watches did until INFRA-2397 deleted them
+(load-swap-watch, disk-fill-watch, omp-dup-watch, omp-login-watch, src-symlink-watch and
+envoy-role-holder-watch). Each ran as a
 systemd user unit, whose environment holds only what its unit file sets, and this machine's
 envoy.json names no token, so every message they sent reached the Envoy hub with no credential.
 They were silent through the day whose 807 untokened sends were counted — a watch speaks only on

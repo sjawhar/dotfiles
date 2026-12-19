@@ -271,7 +271,7 @@ class Harness(unittest.TestCase):
         self.expected.write_text("", encoding="utf-8")
         self.input_dirs = {
             name: Path(self.tmp.name) / name
-            for name in ("stream_jobs", "stream_job_state", "registry", "transcripts")
+            for name in ("registry", "transcripts")
         }
         for directory in self.input_dirs.values():
             directory.mkdir()
