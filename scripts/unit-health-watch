@@ -81,6 +81,9 @@ POST_MIN_SECONDS = 10.0
 # What came of one notice (tell_box_owner): said; tried and not taken; or not tried, because what
 # was left of the run's time could not hold it.
 TOLD, FAILED, NOT_TRIED = "told", "failed", "not tried"
+# How many times a run's message is tried before it is dropped: the pass that found it and up to
+# three more (run_once's `pending_alerts`).
+RUN_ALERT_TRIES = 4
 
 # Where the state file goes, as the sibling watches place theirs: the big disk on an agent box,
 # ~/.local/state on a machine without one.
@@ -2050,10 +2053,16 @@ def run_once(options: argparse.Namespace) -> int:
     # The run's message, under a key of its own: this watch says each fact once by itself, so every
     # message it decides to send is posted. It goes before the gone sessions, so a run whose posts
     # are slow still says what it found, and the state is written right after it, with the news
-    # recorded as said. So a message this run had no time to try is kept in the state with its key
-    # (`pending_alerts`), and the next pass tries it before its own, oldest first: nothing else
-    # would say it. One that was tried and not taken is not tried again; the log line
-    # tell_box_owner writes is its only trace.
+    # recorded as said. So a message not yet posted is kept in the state with its key
+    # (`pending_alerts`), and the next pass tries it before its own, oldest first, inside the same
+    # 150 s: nothing else would say it. One this run had no time to try waits as long as it takes.
+    # One that was tried and not taken (a failed gcloud or Pub/Sub call) counts the try (`failed`),
+    # and is tried on up to three more passes, then dropped with a log line that names its key. A
+    # retry under the same key is normally not posted twice: the alert sink claims each post as
+    # `agent-infra/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done
+    # (agent-infra's envoy-cluster/alertsink.go, programPost and own). It can post twice when a try
+    # fleet-alert called failed had reached Pub/Sub and the retry is published on another UTC day,
+    # or when the sink could not save a claim as done or lost Slack's answer.
     if not options.dry_run:
         pending = list(state.data.get("pending_alerts", []))
         if message:
@@ -2061,7 +2070,14 @@ def run_once(options: argparse.Namespace) -> int:
             pending.append({"key": f"{PROGRAM}/{host.split('.')[0]}/{stamp}", "text": message})
         kept = []
         for alert in pending:
-            if tell_box_owner(alert["key"], alert["text"], options.deliver_by) == NOT_TRIED:
+            told = tell_box_owner(alert["key"], alert["text"], options.deliver_by)
+            if told == FAILED:
+                alert = {**alert, "failed": int(alert.get("failed", 0)) + 1}
+                if alert["failed"] >= RUN_ALERT_TRIES:
+                    log(f"dropped the run's message {alert['key']} after {alert['failed']} failed tries:"
+                        f" {alert['text']}")
+                    continue
+            if told != TOLD:
                 kept.append(alert)
         if kept:
             state.data["pending_alerts"] = kept

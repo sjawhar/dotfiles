@@ -220,14 +220,22 @@ it needs, so the next pass says it: <message>`.
 
 A notice that was not tried waits for a later pass: a gone session is not recorded as said, and a
 run's message is kept in the state file with its key (`pending_alerts`), since its news is already
-recorded, and the next pass tries it before its own message, oldest first. A clear is a run's
-message like any other.
+recorded, and the next pass tries it before its own message, oldest first, inside its own 150 s.
+A clear is a run's message like any other.
 
 The log says what came of each notice that was tried: `told #fleet-alerts: <message>`, or `COULD
 NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
-counts the refusal in its own log. A run's message that was tried and not posted is not tried
-again: the state records its news either way, and that log line is its only trace. A gone
-session's is not counted as said, so the next pass tells it again.
+counts the refusal in its own log. A run's message that was tried and not posted (a failed `gcloud`
+or Pub/Sub call) stays in `pending_alerts` under its own key with a count of failed tries, and is
+tried again on up to three more passes, as one not tried is; a pass that has no time to try it
+counts no try. After its fourth failed try it is dropped, and the log says `dropped the run's
+message <key> after 4 failed tries: <message>`. A post that is taken removes it. A retry under the
+same key is normally not posted twice: the alert sink claims each post as
+`agent-infra/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done
+(agent-infra's `envoy-cluster/alertsink.go`, `programPost` and `own`). It can post twice when a try
+fleet-alert called failed had reached Pub/Sub and the retry is published on another UTC day, or when
+the sink could not save a claim as done or lost Slack's answer. A gone session's
+notice is not counted as said, so the next pass tells it again.
 
 There is no other route. `BOX_HEALTH_OWNER` is no longer read by this watch: a session it named got
 every notice over Envoy, whose send could not be bounded by the run's 150 s, and a box notice goes
