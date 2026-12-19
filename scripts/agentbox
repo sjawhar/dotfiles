@@ -6475,16 +6475,23 @@ move_wake_landed() {
 # slow box for two hours (agentbox-b329476e6638, 20:28Z to 22:19Z on 2026-12-18).
 BOX_REGISTERED_ERROR=""
 box_registered() {
-    local sid="$1" since="$2" seen listing err status=0
+    local sid="$1" since="$2" seen listing err why="" status=0
     BOX_REGISTERED_ERROR=""
-    err="$(mktemp)"
-    listing="$(envoy ps --json 2>"$err")" || status=$?
-    if (( status != 0 )); then
-        BOX_REGISTERED_ERROR="$(<"$err")"
-        BOX_REGISTERED_ERROR="envoy ps --json exited $status: ${BOX_REGISTERED_ERROR//$'\n'/ }"
+    # With no file for its stderr the read still runs and only its reason is lost: a full or
+    # missing TMPDIR must not end the waker.
+    err="$(mktemp 2>/dev/null)" || err=""
+    listing="$(envoy ps --json 2>"${err:-/dev/null}")" || status=$?
+    if [[ -z "$err" ]]; then
+        why="no temporary file could be made to keep its stderr"
+    else
+        (( status == 0 )) || why="$(<"$err")"
+        rm -f -- "$err"
     fi
-    rm -f -- "$err"
-    (( status == 0 )) || return 1
+    if (( status != 0 )); then
+        BOX_REGISTERED_ERROR="envoy ps --json exited $status: ${why:-it wrote nothing on stderr}"
+        BOX_REGISTERED_ERROR="${BOX_REGISTERED_ERROR//$'\n'/ }"
+        return 1
+    fi
     seen="$(jq -r --arg s "$sid" \
         '[(if type == "array" then . else (.sessions // []) end)[] | select(.session_id == $s) | .updated_at // 0] | max // 0' \
         <<<"$listing" 2>/dev/null || true)"
