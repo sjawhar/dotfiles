@@ -10,7 +10,9 @@ STUB_CREDENTIAL_TOKEN the token (MINTED by default). Nothing here is a credentia
 
 As a library: `envoy_cli_env(directory, url)` writes the credential command into DIRECTORY and
 returns the settings that send scripts/envoy's requests to the listener at URL with its credential;
-`Listener(codes)` is such a listener for POSTs.
+`Listener(codes, held)` is such a listener for POSTs. With HELD, it is a hub that holds those roles:
+it answers a publish to a role it holds 200, and a publish to any other topic 202 with KEPT, as the
+real listener keeps a role message no live session holds for the role's next holder.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ MINTED = "t0k-minted-for-this-request"
 PROOF = "pr00f-bound-to-this-request"
 NO_CREDENTIAL = "no credential: this machine has no broker route and no bearer"
 NOT_MINTED = "the broker refused the trade"
+# The real listener's answer to a role publish no live session holds: 202, and this body.
+KEPT = b'{"event_id":"e1","kept":true,"kept_reason":"unclaimed","kept_until":1}'
 STUB = f"""#!/bin/bash
 case "${{STUB_CREDENTIAL_EXIT:-0}}" in
     0) printf 'Authorization: DPoP %s\\nDPoP: {PROOF}\\n' "${{STUB_CREDENTIAL_TOKEN:-{MINTED}}}" ;;
@@ -56,12 +60,22 @@ def envoy_cli_env(directory: Path, url: str) -> dict[str, str]:
     }
 
 
+def answer(path: str, body: dict[str, str], codes: dict[str, int], held: set[str] | None) -> int:
+    """The status a stand-in listener answers a POST to PATH with BODY: CODES[PATH], 200 by default;
+    with HELD, a publish is answered 200 when its topic is a role HELD names, and 202 otherwise."""
+    if held is not None and path == "/v1/messages/publish":
+        return 200 if body.get("topic") in held else 202
+    return codes.get(path, 200)
+
+
 class Listener:
     """An Envoy listener on 127.0.0.1 that records each POST's path and JSON body (posts) and its
-    Authorization and DPoP headers (auth, proofs), and answers CODES[path], 200 by default."""
+    Authorization and DPoP headers (auth, proofs), and answers it as `answer` says, with KEPT as the
+    body of a 202."""
 
-    def __init__(self, codes: dict[str, int] | None = None) -> None:
+    def __init__(self, codes: dict[str, int] | None = None, held: set[str] | None = None) -> None:
         self.codes: dict[str, int] = codes or {}
+        self.held: set[str] | None = held
         self.posts: list[tuple[str, dict[str, str]]] = []
         self.auth: list[str] = []
         self.proofs: list[str] = []
@@ -73,9 +87,12 @@ class Listener:
                 listener.posts.append((self.path, body))
                 listener.auth.append(self.headers.get("Authorization", ""))
                 listener.proofs.append(self.headers.get("DPoP", ""))
-                self.send_response(listener.codes.get(self.path, 200))
-                self.send_header("Content-Length", "0")
+                code = answer(self.path, body, listener.codes, listener.held)
+                reply = KEPT if code == 202 else b""
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(reply)))
                 self.end_headers()
+                _ = self.wfile.write(reply)
 
             @override
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (the http.server name)

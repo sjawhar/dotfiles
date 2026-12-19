@@ -34,9 +34,9 @@ SCRIPT = DEVBOX / "box-cleanup"
 STEPS = ["tmp-empty-prune", "tmp-stale-reap", "session-tmp-reap"]
 START = 1797379200  # 2026-12-16T00:00:00Z
 HOUR = 3600
-# Envoy's notice topic for the box-health lead, and the SRE's session it falls back to.
-TOPIC = "notifications.role.lead-box-health"
-FALLBACK = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+# Where a notice goes: the Envoy role of the box's owner, the cloud fan (dispatch://INFRA-7300/spec,
+# approved at version 13), and never a session id.
+TOPIC = "notifications.role.superfan-cloud"
 CLOSED = "http://127.0.0.1:9"
 
 
@@ -85,8 +85,8 @@ class DailySweeps(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return results[-1]
 
-    def listener(self, codes: dict[str, int] | None = None) -> Listener:
-        listener = Listener(codes)
+    def listener(self, codes: dict[str, int] | None = None, held: set[str] | None = None) -> Listener:
+        listener = Listener(codes, held)
         self.addCleanup(listener.close)
         return listener
 
@@ -218,31 +218,78 @@ class DailySweeps(unittest.TestCase):
 
     def test_three_days_of_freeing_nothing_are_said(self) -> None:
         r = self.freed_nothing_for_three_days(CLOSED)
-        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: publish: envoy notify exited 1: .*; "
-                                   + r"send: envoy send exited 1: .*: THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS")
+        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: envoy notify exited 1: .*: "
+                                   + r"THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS")
+        self.assertNotIn("envoy send", r.stderr)
+        # A failure to send is not a role with no holder.
+        self.assertNotIn("NOT TAKEN", r.stdout + r.stderr)
+        self.assertEqual(self.state()["notices_not_taken"], 0)
+
+    def test_a_notice_reaches_the_owners_role(self) -> None:
+        # A hub where a session holds the owner's role, and no other: a notice to any other topic is
+        # answered 202, so only a publish to the owner's role is taken.
+        envoy = self.listener(held={TOPIC})
+        r = self.freed_nothing_for_three_days(envoy.url)
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stdout + r.stderr)
+        self.assertEqual(envoy.posts[0][1]["topic"], TOPIC)
+        self.assertIn("box-cleanup: told the box's owner, Envoy role superfan-cloud: THE DAILY CLEANUP HAS FREED "
+                      "NOTHING", r.stdout)
+        self.assertNotIn("NOT TAKEN", r.stdout + r.stderr)
+        self.assertNotIn("COULD NOT SEND", r.stdout + r.stderr)
+        self.assertEqual(self.state()["alerted_at_days"], 3)
+        self.assertEqual(self.state()["notices_not_taken"], 0)
+
+    def test_a_role_nobody_holds_is_said_and_counted_and_goes_to_no_session(self) -> None:
+        # No live session holds the owner's role: the hub answers 202 and keeps the notice for the
+        # role's next holder for one hour, so nobody has it now. That is said as NOT TAKEN, not as a
+        # failure to send, and counted in the state; it goes on to no session id (the fixed session
+        # the retired lead's notices fell back to was gone, 404). It is not taken as said, so the next
+        # day that frees nothing says it again.
+        envoy = self.listener(held=set())
+        r = self.freed_nothing_for_three_days(envoy.url)
+        self.assertIn("box-cleanup: NOT TAKEN: no live session holds Envoy role superfan-cloud, so nobody has this "
+                      "notice now", r.stderr)
+        self.assertNotIn("COULD NOT SEND", r.stdout + r.stderr)
+        self.assertNotIn("told the box's owner", r.stdout)
+        self.assertEqual(self.state()["notices_not_taken"], 1)
+        self.assertEqual(self.state()["alerted_at_days"], 0)
+        r = self.run_cleanup(steps=self.steps(reclaimed=0), alert=True, now=START + 3 * 86400 + 60, envoy=envoy.url)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("THE DAILY CLEANUP HAS FREED NOTHING FOR 4 RUNS", r.stderr)
+        self.assertEqual(self.state()["notices_not_taken"], 2)
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"] * 2, r.stdout + r.stderr)
+        self.assertEqual([body["topic"] for _, body in envoy.posts], [TOPIC] * 2)
+
+    def test_no_answer_sends_a_notice_to_a_session_id(self) -> None:
+        # The control for a fixed fallback: whatever the hub answers, the one request is a publish to
+        # the owner's role. A request to /v1/messages/send, or a body naming a target_session, fails
+        # here.
+        for case, codes, held in (("the role is held", None, {TOPIC}), ("nobody holds it", None, set[str]()),
+                                  ("404", {"/v1/messages/publish": 404}, None),
+                                  ("500", {"/v1/messages/publish": 500}, None)):
+            with self.subTest(case=case):
+                envoy = self.listener(codes, held)
+                r = self.freed_nothing_for_three_days(envoy.url, XDG_STATE_HOME=str(self.root / case))
+                self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stdout + r.stderr)
+                self.assertEqual([body.get("topic") for _, body in envoy.posts], [TOPIC])
+                self.assertEqual([body for _, body in envoy.posts if "target_session" in body], [])
 
     def test_a_notice_carries_the_users_broker_credential(self) -> None:
         # dispatch://INFRA-7414: box-cleanup posted to the hub itself, with no credential. Through the
         # user's Envoy CLI each request carries the credential `dispatch envoy-credential` mints for it,
-        # as the user's other timers' notices do. Nobody holds the role (202): the SRE's session is
-        # told, with a credential of its own.
-        for case, codes, paths in (("taken", {}, ["/v1/messages/publish"]),
-                                   ("not taken", {"/v1/messages/publish": 202},
-                                    ["/v1/messages/publish", "/v1/messages/send"])):
+        # as the user's other timers' notices do, whether a session holds the role or nobody does (202).
+        for case, held in (("taken", {TOPIC}), ("not taken", set[str]())):
             with self.subTest(case=case):
-                envoy = self.listener(codes)
+                envoy = self.listener(held=held)
                 r = self.freed_nothing_for_three_days(envoy.url, XDG_STATE_HOME=str(self.root / case))
-                self.assertEqual([path for path, _ in envoy.posts], paths, r.stdout + r.stderr)
-                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"] * len(paths))
-                self.assertEqual(envoy.proofs, [PROOF] * len(paths))
-                for _, body in envoy.posts:
-                    self.assertEqual(body["source"], "envoy")
-                    self.assertNotIn("source_session", body)
-                    self.assertTrue(body["message"].startswith("THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS"), body)
-                self.assertEqual(envoy.posts[0][1]["topic"], TOPIC)
-                if len(paths) == 2:
-                    self.assertEqual(envoy.posts[1][1]["target_session"], FALLBACK)
-                self.assertIn("box-cleanup: told the box-health lead: THE DAILY CLEANUP HAS FREED NOTHING", r.stdout)
+                self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stdout + r.stderr)
+                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"])
+                self.assertEqual(envoy.proofs, [PROOF])
+                body = envoy.posts[0][1]
+                self.assertEqual(body["source"], "envoy")
+                self.assertNotIn("source_session", body)
+                self.assertTrue(body["message"].startswith("THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS"), body)
+                self.assertEqual(body["topic"], TOPIC)
                 self.assertNotIn(MINTED, r.stdout + r.stderr)
 
     def test_a_machine_with_no_credential_sends_bare_and_says_why(self) -> None:
@@ -258,13 +305,13 @@ class DailySweeps(unittest.TestCase):
 
     def test_a_credential_that_cannot_be_minted_sends_nothing_and_is_said(self) -> None:
         # The other control: a credential exists and cannot be minted (exit 1), so the CLI sends
-        # nothing, and each run's exit status and the last line of its stderr are said.
+        # nothing, and the run's exit status and the last line of its stderr are said.
         envoy = self.listener()
         r = self.freed_nothing_for_three_days(envoy.url, STUB_CREDENTIAL_EXIT="1")
         self.assertEqual(envoy.posts, [])
-        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: publish: envoy notify exited 1: .*the credential for "
-                                   + f"POST {envoy.url}/v1/messages/publish could not be minted.*; send: envoy send "
-                                   + f"exited 1: .*the credential for POST {envoy.url}/v1/messages/send could not be minted")
+        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: envoy notify exited 1: .*the credential for "
+                                   + f"POST {envoy.url}/v1/messages/publish could not be minted")
+        self.assertNotIn("envoy send", r.stderr)
 
     def test_a_dry_run_lists_the_steps_and_runs_nothing(self) -> None:
         r = self.run_cleanup("--dry-run")

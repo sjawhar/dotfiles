@@ -44,9 +44,12 @@ from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
 
-from envoy_cli_stub import ENVOY_CLI, MINTED, NO_CREDENTIAL, PROOF, envoy_cli_env
+from envoy_cli_stub import ENVOY_CLI, KEPT, MINTED, NO_CREDENTIAL, PROOF, answer, envoy_cli_env
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
+# Where a notice goes: the Envoy role of the box's owner, the cloud fan (dispatch://INFRA-7300/spec,
+# approved at version 13), and never a session id.
+OWNER_TOPIC = "notifications.role.superfan-cloud"
 IS_ROOT = os.getuid() == 0
 ME = pwd.getpwuid(os.getuid()).pw_name
 OLD = "2026-01-01T00:00:00.123456789Z"
@@ -84,13 +87,16 @@ NEEDS_SUDO = "needs `sudo -n` to run as root"
 
 
 class Envoy:
-    """A listener that records each POST, with its Authorization and DPoP headers, and answers it with
-    CODES[path], 200 by default."""
+    """A listener that records each POST, with its Authorization and DPoP headers, and answers it as
+    envoy_cli_stub's `answer` says: CODES[path], 200 by default, or with HELD, a hub that holds those
+    roles (200 for a publish to one of them, 202 with KEPT for any other topic)."""
 
-    def __init__(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False) -> None:
+    def __init__(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False,
+                 held: set[str] | None = None) -> None:
         self.codes: dict[str, int] = codes or {}
         self.stall = stall
         self.reflect = reflect
+        self.held = held
         self.posts: list[tuple[str, dict[str, str]]] = []
         self.auth: list[str] = []
         self.proofs: list[str] = []
@@ -109,14 +115,18 @@ class Envoy:
                     self.wfile.flush()
                     time.sleep(12)  # past the test's 4 s cut-off of each CLI run
                     return
-                self.send_response(envoy.codes.get(self.path, 200))
+                code = answer(self.path, body, envoy.codes, envoy.held)
+                self.send_response(code)
                 if envoy.reflect:  # a reply that echoes the request's header back
                     echoed = self.headers.get("Authorization", "").encode()
                     self.send_header("Content-Length", str(len(echoed)))
                     self.end_headers()
                     self.wfile.write(echoed)
                     return
+                reply = KEPT if code == 202 else b""
+                self.send_header("Content-Length", str(len(reply)))
                 self.end_headers()
+                self.wfile.write(reply)
 
             @override
             def log_message(self, format: str, *args: object) -> None:
@@ -852,8 +862,9 @@ class AgentClean(unittest.TestCase):
 
     # --- the run's record and its notice ------------------------------------------------------
 
-    def envoy(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False) -> Envoy:
-        envoy = Envoy(codes, stall, reflect)
+    def envoy(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False,
+              held: set[str] | None = None) -> Envoy:
+        envoy = Envoy(codes, stall, reflect, held)
         self.addCleanup(envoy.close)
         return envoy
 
@@ -865,18 +876,22 @@ class AgentClean(unittest.TestCase):
         stubs.mkdir(exist_ok=True)
         return {"AGENT_CLEAN_ENVOY": str(ENVOY_CLI), **envoy_cli_env(stubs, envoy.url), **extra}
 
-    def test_a_failed_run_tells_the_box_health_lead_and_logs_one_line(self) -> None:
+    def test_a_failed_run_tells_the_owners_role_and_logs_one_line(self) -> None:
         if IS_ROOT:
             self.skipTest("this run is root")
-        envoy = self.envoy()
+        # A hub where a session holds the owner's role, and no other: a notice to any other topic is
+        # answered 202, so only a publish to the owner's role is taken.
+        envoy = self.envoy(held={OWNER_TOPIC})
         log = self.root / "state" / "log.jsonl"
         r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
                        AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
         body = envoy.posts[0][1]
-        self.assertEqual(body["topic"], "notifications.role.lead-box-health")
+        self.assertEqual(body["topic"], OWNER_TOPIC)
         self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
+        self.assertIn(f"agent-clean: told the box's owner, Envoy role superfan-cloud: {body['message']}", r.stdout)
+        self.assertNotIn("NOT TAKEN", r.stdout + r.stderr)
         lines = log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1)
         line = json.loads(lines[0])
@@ -885,6 +900,7 @@ class AgentClean(unittest.TestCase):
         self.assertEqual([d["mount"] for d in line["disks"]], [str(self.root)])
         self.assertGreater(line["disks"][0]["free_before"], 0)
         self.assertEqual(line["told"], body["message"])
+        self.assertEqual(line["not_taken"], 0)
 
     def test_a_notice_carries_the_box_users_broker_credential(self) -> None:
         # dispatch://INFRA-7414: the root service posted to the hub itself, and a root service has no
@@ -893,24 +909,21 @@ class AgentClean(unittest.TestCase):
         # credential `dispatch envoy-credential` mints for it, as the user's own timers' notices do.
         if IS_ROOT:
             self.skipTest("this run is root")
-        # Nobody holds the role (202): the SRE's session is told, with a credential of its own.
-        for codes, paths in (({}, ["/v1/messages/publish"]),
-                             ({"/v1/messages/publish": 202}, ["/v1/messages/publish", "/v1/messages/send"])):
-            with self.subTest(codes=codes):
-                envoy = self.envoy(codes)
+        # Nobody holds the role (202): the one publish carries the credential too, and nothing goes on.
+        for held in ({OWNER_TOPIC}, set[str]()):
+            with self.subTest(held=held):
+                envoy = self.envoy(held=held)
                 r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
                                AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertEqual([path for path, _ in envoy.posts], paths, r.stderr)
-                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"] * len(paths))
-                self.assertEqual(envoy.proofs, [PROOF] * len(paths))
-                for _, body in envoy.posts:
-                    self.assertEqual(body["source"], "envoy")
-                    self.assertNotIn("source_session", body)
-                    self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\.")
-                self.assertEqual(envoy.posts[0][1]["topic"], "notifications.role.lead-box-health")
-                if len(paths) == 2:
-                    self.assertEqual(envoy.posts[1][1]["target_session"], "01a18385-f8c8-74a9-b6ff-694fb5fe87a7")
+                self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
+                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"])
+                self.assertEqual(envoy.proofs, [PROOF])
+                body = envoy.posts[0][1]
+                self.assertEqual(body["source"], "envoy")
+                self.assertNotIn("source_session", body)
+                self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\.")
+                self.assertEqual(body["topic"], OWNER_TOPIC)
                 self.assertNotIn(MINTED, r.stdout + r.stderr)
 
     def test_a_machine_with_no_credential_sends_bare_and_says_why(self) -> None:
@@ -925,35 +938,34 @@ class AgentClean(unittest.TestCase):
         self.assertIn(f"agent-clean: envoy notify: dispatch envoy-credential: {NO_CREDENTIAL}", r.stderr)
         self.assertIn(f"agent-clean: envoy notify: envoy: POST {envoy.url}/v1/messages/publish carries no credential",
                       r.stderr)
-        self.assertIn("agent-clean: told the box-health lead: DISK UNDER", r.stdout)
+        self.assertIn("agent-clean: told the box's owner, Envoy role superfan-cloud: DISK UNDER", r.stdout)
 
     def test_a_credential_that_cannot_be_minted_sends_nothing_and_is_said(self) -> None:
         # The other control: a credential exists and cannot be minted (exit 1), so the CLI sends
-        # nothing, and each run's exit status and the last line of its stderr are said.
+        # nothing, and the run's exit status and the last line of its stderr are said.
         envoy = self.envoy()
         log = self.root / "log.jsonl"
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
                        AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="1"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(envoy.posts, [])
-        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: publish: envoy notify exited 1: .*the credential for "
-                                   + f"POST {envoy.url}/v1/messages/publish could not be minted.*; send: envoy send "
-                                   + f"exited 1: .*the credential for POST {envoy.url}/v1/messages/send could not be minted")
+        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: envoy notify exited 1: .*the credential for "
+                                   + f"POST {envoy.url}/v1/messages/publish could not be minted")
+        self.assertNotIn("envoy send", r.stderr)
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
 
     def test_a_low_disk_after_a_run_is_told_and_room_to_spare_is_not(self) -> None:
         out = self.buck_outs("old")["old"]
-        envoy = self.envoy({"/v1/messages/publish": 202})
+        envoy = self.envoy(held={OWNER_TOPIC})
         log = self.root / "log.jsonl"
         notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_DISKS": str(self.root),
                   **self.cli(envoy)}
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB=str(10**9), **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"would remove {out}", r.stdout)
-        # Nobody holds the role (202), so the SRE's session is told.
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish", "/v1/messages/send"], r.stderr)
-        message = envoy.posts[1][1]["message"]
-        self.assertEqual(envoy.posts[1][1]["target_session"], "01a18385-f8c8-74a9-b6ff-694fb5fe87a7")
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
+        self.assertEqual(envoy.posts[0][1]["topic"], OWNER_TOPIC)
+        message = envoy.posts[0][1]["message"]
         self.assertRegex(message, rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
         self.assertIn("It removed 1 and kept", message)
         envoy.posts.clear()
@@ -963,16 +975,58 @@ class AgentClean(unittest.TestCase):
         self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 2)
 
     def test_a_notice_nobody_got_is_said_and_logged(self) -> None:
-        envoy = self.envoy({"/v1/messages/publish": 500, "/v1/messages/send": 404})
+        envoy = self.envoy({"/v1/messages/publish": 500})
         log = self.root / "log.jsonl"
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
                        AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # What each run did is said (Sol's ask after #502's first run, whose report could not be sent):
+        # What the run did is said (Sol's ask after #502's first run, whose report could not be sent):
         # its exit status, and the last line of its stderr, which names the status the listener answered.
-        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: publish: envoy notify exited 1: [^;]*500[^;]*; "
-                                   + r"send: envoy send exited 1: [^\n]*404")
-        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
+        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: envoy notify exited 1: [^\n]*500")
+        # A failure to send is not a role with no holder.
+        self.assertNotIn("NOT TAKEN", r.stdout + r.stderr)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertTrue(line["told"].startswith("COULD NOT SEND: DISK UNDER"))
+        self.assertEqual(line["not_taken"], 0)
+
+    def test_a_role_nobody_holds_is_said_and_counted_and_goes_to_no_session(self) -> None:
+        # No live session holds the owner's role: the hub answers 202 and keeps the notice for the
+        # role's next holder for one hour, so nobody has it now. That is said as NOT TAKEN, not as a
+        # failure to send, each one is counted in the log across runs, and it goes on to no session id:
+        # the fixed session the retired lead's notices fell back to was gone (404).
+        envoy = self.envoy(held=set())
+        log = self.root / "log.jsonl"
+        notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_DISKS": str(self.root),
+                  "AGENT_CLEAN_FREE_GIB": str(10**9), **self.cli(envoy)}
+        for _ in range(2):
+            r = self.clean("buck2", **notify)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("agent-clean: NOT TAKEN: no live session holds Envoy role superfan-cloud, so nobody has "
+                          "this notice now", r.stderr)
+            self.assertNotIn("COULD NOT SEND", r.stdout + r.stderr)
+            self.assertNotIn("told the box's owner", r.stdout)
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"] * 2, r.stderr)
+        self.assertEqual([body["topic"] for _, body in envoy.posts], [OWNER_TOPIC] * 2)
+        lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([line["not_taken"] for line in lines], [1, 2])
+        for line in lines:
+            self.assertTrue(line["told"].startswith("NOT TAKEN: DISK UNDER"), line["told"])
+
+    def test_no_answer_sends_a_notice_to_a_session_id(self) -> None:
+        # The control for a fixed fallback: whatever the hub answers, the one request is a publish to
+        # the owner's role. A request to /v1/messages/send, or a body naming a target_session, fails
+        # here.
+        for case, codes, held in (("the role is held", None, {OWNER_TOPIC}), ("nobody holds it", None, set[str]()),
+                                  ("404", {"/v1/messages/publish": 404}, None),
+                                  ("500", {"/v1/messages/publish": 500}, None)):
+            with self.subTest(case=case):
+                envoy = self.envoy(codes, held=held)
+                r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
+                               AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
+                self.assertEqual([body.get("topic") for _, body in envoy.posts], [OWNER_TOPIC])
+                self.assertEqual([body for _, body in envoy.posts if "target_session" in body], [])
 
     def test_an_error_reply_that_echoes_the_credential_is_not_said(self) -> None:
         # Sol's review of 4dac9226: a reply body that echoed a 621-character bearer leaked its first
@@ -981,30 +1035,30 @@ class AgentClean(unittest.TestCase):
         # not the reply its error quotes above it. (A 2xx answer other than 200 ends the CLI's error
         # line itself, for this caller as for every other.)
         token = "t0ken" + "x" * 616
-        envoy = self.envoy({"/v1/messages/publish": 401, "/v1/messages/send": 401}, reflect=True)
+        envoy = self.envoy({"/v1/messages/publish": 401}, reflect=True)
         log = self.root / "log.jsonl"
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
                        AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_TOKEN=token))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.auth, [f"DPoP {token}"] * 2)  # what each reply echoed
+        self.assertEqual(envoy.auth, [f"DPoP {token}"])  # what the reply echoed
         said = r.stdout + r.stderr + log.read_text(encoding="utf-8")
         self.assertNotIn(token[:8], said)
-        self.assertRegex(r.stderr, r"publish: envoy notify exited 1: [^;]*401")
+        self.assertRegex(r.stderr, r"envoy notify exited 1: [^\n]*401")
 
     def test_an_error_body_that_never_comes_still_logs_the_run(self) -> None:
         # Sol's review of 9822a89c: a timeout reading an HTTP error's body escaped main, and the run
         # wrote no log line. Each run of the CLI is cut off at AGENT_CLEAN_ENVOY_SECONDS, here after
         # its request reached the listener, which sends a status and never the body it announced.
-        envoy = self.envoy(stall=("/v1/messages/publish", "/v1/messages/send"))
+        envoy = self.envoy(stall=("/v1/messages/publish",))
         log = self.root / "log.jsonl"
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_SECONDS="4", AGENT_CLEAN_LOG=str(log),
                        AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish", "/v1/messages/send"], r.stderr)
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
-        self.assertIn("publish: envoy notify exited 124 (past 4 s)", r.stderr)
-        self.assertIn("send: envoy send exited 124 (past 4 s)", r.stderr)
+        self.assertIn("envoy notify exited 124 (past 4 s)", r.stderr)
+        self.assertNotIn("envoy send", r.stderr)
 
     def test_a_run_by_hand_tells_nobody_and_logs_nothing(self) -> None:
         envoy = self.envoy()
@@ -1281,7 +1335,7 @@ class EnvoyCommand(unittest.TestCase):
         self.without = {k: v for k, v in os.environ.items() if k != "AGENT_CLEAN_ENVOY"}
 
     def test_as_root_the_cli_runs_as_the_box_user_in_a_clean_environment(self) -> None:
-        args = ["notify", "--message-file", "-", "notifications.role.lead-box-health"]
+        args = ["notify", "--message-file", "-", OWNER_TOPIC]
         cli = f"{self.home}/.dotfiles/scripts/envoy"
         with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "USER", ME):
             with mock.patch.object(self.m, "ROOT", True):
@@ -1302,28 +1356,32 @@ class EnvoyCommand(unittest.TestCase):
 
     def test_as_root_a_notice_goes_through_runuser_with_the_message_on_stdin(self) -> None:
         message = "AGENT-CLEAN FAILED on box: stale-tmp failed. Read its output and `journalctl -u agent-clean`."
-        calls: list[tuple[list[str], str | None]] = []
+        # The CLI's answer to a publish a session took (exit 0), and to one no session holds the role for:
+        # exit 1, and its error naming the listener's 202 (scripts/envoy). Either way the one call is the
+        # publish to the owner's role, and nothing goes on to a session.
+        kept = ("error: Envoy at http://127.0.0.1:1 answered POST /v1/messages/publish with HTTP 202, not 200, so "
+                f"no session took the message: {KEPT.decode()}\n")
+        for code, stderr, said in ((0, "", message), (1, kept, f"NOT TAKEN: {message}")):
+            with self.subTest(code=code):
+                calls: list[tuple[list[str], str | None]] = []
 
-        def ran(args: list[str], cwd: str | None = None, timeout: int = 600,
-                stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-            calls.append((args, stdin))
-            # The publish is answered 202 (nobody holds the role), so the SRE's session is told.
-            failed = len(calls) == 1
-            return subprocess.CompletedProcess(args, 1 if failed else 0, "", "error: HTTP 202, not 200\n" if failed else "")
+                def ran(args: list[str], cwd: str | None = None, timeout: int = 600, stdin: str | None = None,
+                        code: int = code, stderr: str = stderr) -> subprocess.CompletedProcess[str]:
+                    calls.append((args, stdin))
+                    return subprocess.CompletedProcess(args, code, "", stderr)
 
-        with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "ROOT", True), \
-                mock.patch.object(self.m, "USER", ME), mock.patch.object(self.m, "run", ran), \
-                contextlib.redirect_stdout(io.StringIO()):
-            told = self.m.tell(message)
-        self.assertTrue(told)
-        cli = f"{self.home}/.dotfiles/scripts/envoy"
-        self.assertEqual([args[args.index(cli) + 1:] for args, _ in calls],
-                         [["notify", "--message-file", "-", "notifications.role.lead-box-health"],
-                          ["send", "--source", "envoy", "--message-file", "-", "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"]])
-        for args, stdin in calls:
-            self.assertEqual(args[:4], ["runuser", "-u", ME, "--"])
-            self.assertEqual(stdin, message)
-            self.assertFalse([a for a in args if message in a], args)
+                with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "ROOT", True), \
+                        mock.patch.object(self.m, "USER", ME), mock.patch.object(self.m, "run", ran), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    told = self.m.tell(message)
+                self.assertEqual(told, said)
+                cli = f"{self.home}/.dotfiles/scripts/envoy"
+                self.assertEqual([args[args.index(cli) + 1:] for args, _ in calls],
+                                 [["notify", "--message-file", "-", OWNER_TOPIC]])
+                for args, stdin in calls:
+                    self.assertEqual(args[:4], ["runuser", "-u", ME, "--"])
+                    self.assertEqual(stdin, message)
+                    self.assertFalse([a for a in args if message in a], args)
 
 
 @final
@@ -5364,7 +5422,8 @@ class InProcess(unittest.TestCase):
         self.pressure(70.7)
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
                 mock.patch.dict(self.m.STEPS, {"session-tmp": walking, "stale-tmp": walking}), \
-                mock.patch.object(self.m, "tell", return_value=True) as tell, mock.patch.object(self.m, "ROOT", True), \
+                mock.patch.object(self.m, "tell", side_effect=lambda message: message) as tell, \
+                mock.patch.object(self.m, "ROOT", True), \
                 mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 0):
             code = self.m.main(["session-tmp", "stale-tmp", "--apply"])
         self.assertEqual(code, 1)
@@ -5384,7 +5443,7 @@ class InProcess(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
                 mock.patch.dict(self.m.STEPS, {"session-tmp": crashing}), \
-                mock.patch.object(self.m, "tell", return_value=True) as tell, \
+                mock.patch.object(self.m, "tell", side_effect=lambda message: message) as tell, \
                 mock.patch.object(self.m, "ROOT", True):
             code = self.m.main(["session-tmp", "--apply"])
         self.assertEqual(code, 1)
