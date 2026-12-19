@@ -7,9 +7,10 @@ theorem.project, unless it is the machine default every shell gets; agent-spend/
 machine default; `shared`. Old project names become their COS stream. A caller already on this
 machine's collector is re-tagged, its inherited tags replaced; a caller on a different collector
 keeps everything. The collector is the tailnet endpoint, which takes no token: no harness gets a
-header, and an inherited one is dropped; omp gets the machine's lane, its host name (host.name, unless it inherited
-one; left out when it is not 1 to 255 of A-Z a-z 0-9 . _ @ + -) and its content switch, and Claude Code its span
-switches (both harnesses' spans go to Langfuse through the collector, dispatch://INFRA-9284), each without the other's.
+header, and an inherited one is dropped; omp gets the machine's lane and its content switch, and Claude Code its span
+switches (both harnesses' spans go to Langfuse through the collector, dispatch://INFRA-9284), each without the other's;
+both get the machine's host name (host.name, unless they inherited one; left out when it is not 1 to 255 of
+A-Z a-z 0-9 . _ @ + -).
 
 Technique: a scratch DOTFILES_DIR holding the real agent-spend/projects and a test person, and an
 agent-secrets-session stub that execs its argv; a scratch XDG_CONFIG_HOME holding the endpoint and
@@ -236,7 +237,7 @@ class AgentSessionSpendTest(unittest.TestCase):
         self.assertEqual((out["CLAUDE_CODE_ENABLE_TELEMETRY"], out["OTEL_LOGS_EXPORTER"], out["OTEL_TRACES_EXPORTER"]),
                          ("1", "otlp", "otlp"))
         self.assertEqual({k: out[k] for k in SWITCHES}, {**CLAUDE_SWITCHES, OMP_SWITCH: "<unset>"})
-        self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=shared,theorem.person=sami@theorem.dev")
+        self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], f"theorem.project=shared,theorem.person=sami@theorem.dev,host.name={HOST}")
         for h in HEADERS:
             self.assertEqual(out[h], "<unset>", h)
 

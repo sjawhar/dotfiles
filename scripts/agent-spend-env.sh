@@ -35,14 +35,14 @@
 # metrics, traces or logs header it inherited (an earlier version of this function gave omp the public endpoint's
 # token in its traces header). The exporter switches are set for every harness. Beside its record, omp's spans and
 # Claude Code's go to the collector, which sends them to Langfuse (dispatch://INFRA-9284) with each tool call's input
-# and output, the machine's host.name and no model call's messages. omp gets
-# OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true, which puts tool arguments and output on its spans, and
-# host.name=<this machine's host name> among its tags unless it inherited one (the setup's shell line gives every shell
-# one); a name that is not 1 to 255 of A-Z a-z 0-9 . _ @ + - is left out, as the setup leaves it out. Claude Code gets
-# its traces exporter, its span beta, its tool details and content switches, a content limit of 10485760 characters
-# (61440 by default, which cuts a long tool output) and OTEL_RESOURCE_INCLUDE_HOST, with which it names its machine
-# itself (v2.1.326 and later); its settings keep prompts and replies off. Each harness loses the other's switches, and
-# Codex both.
+# and output, the machine's host.name and no model call's messages. omp and Claude Code get
+# host.name=<this machine's host name> among their tags unless they inherited one (the setup's shell line gives every
+# shell one); a name that is not 1 to 255 of A-Z a-z 0-9 . _ @ + - is left out, as the setup leaves it out. omp gets
+# OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true, which puts tool arguments and output on its spans. Claude
+# Code gets its traces exporter, its span beta, its tool details and content switches, a content limit of 10485760
+# characters (61440 by default, which cuts a long tool output) and OTEL_RESOURCE_INCLUDE_HOST, which adds host.id from
+# v2.1.326 on (the host.name tag names the machine on any version); its settings keep prompts and replies off. Each
+# harness loses the other's switches, and Codex both; Codex keeps a host.name it inherited and gets none of its own.
 agent_spend_env() {
     local agent="${1##*/}"
     shift
@@ -136,6 +136,10 @@ agent_spend_env() {
     [[ -z "$subproject" ]] || attrs+=",theorem.subproject=$subproject"
     [[ ! -s "$conf/person" ]] || attrs+=",theorem.person=$(< "$conf/person")"
     if [[ ",$inherited," != *,theorem.lane=* && -s "$local_dir/lane" ]]; then attrs+=",theorem.lane=$(< "$local_dir/lane")"; fi
+    # The letters spelled out: in a UTF-8 locale a range such as a-z can take in other letters.
+    local host tag='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._@+-]{1,255}$'
+    host="${HOSTNAME:-$(hostname 2> /dev/null || true)}"
+    if [[ "$agent" != codex && ",$inherited," != *,host.name=* && "$host" =~ $tag ]]; then attrs+=",host.name=$host"; fi
     export OTEL_EXPORTER_OTLP_ENDPOINT="$endpoint"
     export OTEL_RESOURCE_ATTRIBUTES="${inherited:+$inherited,}$attrs"
     export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_METRICS_EXPORTER=none
@@ -158,12 +162,6 @@ agent_spend_env() {
             export OTEL_LOGS_EXPORTER=none OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
             unset OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY CLAUDE_CODE_ENHANCED_TELEMETRY_BETA \
                 OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT OTEL_RESOURCE_INCLUDE_HOST CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH
-            # The letters spelled out: in a UTF-8 locale a range such as a-z can take in other letters.
-            local host tag='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._@+-]{1,255}$'
-            host="${HOSTNAME:-$(hostname 2> /dev/null || true)}"
-            if [[ ",$inherited," != *,host.name=* && "$host" =~ $tag ]]; then
-                export OTEL_RESOURCE_ATTRIBUTES="$OTEL_RESOURCE_ATTRIBUTES,host.name=$host"
-            fi
             ;;
     esac
 }
