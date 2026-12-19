@@ -1877,21 +1877,20 @@ class HostScan(unittest.TestCase):
         scan.finish()
         return scan, alive, joiners
 
-    def test_a_gone_reader_holds_nothing_and_a_namespace_with_no_thread_left_stops_the_scan(self) -> None:
+    def test_a_reader_gone_before_its_namespace_is_read_holds_nothing(self) -> None:
         # The first removing run on sami-devbox (2026-12-19, at 736fb007): stale-tmp stopped on "the
         # read of /proc is not complete (cannot read the unix sockets of net:[4026577591]:
         # /proc/578114/task/578114 left it)". The scan takes minutes; a thread recorded early is gone
         # by the time its namespace's table is read, and its id can name a later thread elsewhere. A
-        # gone thread holds nothing, and no table is read through it. With no thread in the namespace
-        # now the read is still not complete: a namespace kept alive only by a socket's handle or a
-        # bound nsfs can hold a bound path no thread can show.
+        # gone thread holds nothing and no table is read through it; with no thread in the namespace
+        # now, nobody is left to hold a socket there, and the read is complete. (A namespace a live
+        # thread left, with none in it now, still stops the scan:
+        # test_a_namespace_every_member_left_and_no_thread_is_in_stops_the_scan.)
         for how in ("exited", "reused"):
             with self.subTest(how=how):
                 scan, alive, _ = self.scan_with_a_reader_gone(how)
                 self.assertEqual(alive, ["alive"])  # the scan did not outlive it
-                problems = [p for p in scan.problems if FAKE_NS in p]
-                self.assertEqual(len(problems), 1, scan.problems)
-                self.assertIn("every thread seen in it is gone, and no thread is in it now", problems[0])
+                self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
 
     def test_a_thread_that_came_into_a_namespace_after_the_listing_has_its_sockets_held(self) -> None:
         # The owner proxy's review of 44edea53: when every thread seen in a namespace was gone, its

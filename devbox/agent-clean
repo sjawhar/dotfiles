@@ -25,7 +25,8 @@ the path of every live unix socket (a socket shows in a process's fds only as so
 table of every network namespace any thread is in is read through a thread seen in it, one that is
 in it before and after the read; a thread gone by then, or whose id a later thread has, holds
 nothing; when every thread seen in a namespace is gone or has left it, up to 3 passes over every
-thread look for one now in it, and with none in it the read is not complete: namespace_tables).
+thread look for one now in it, and with none in it the namespace is passed over when every thread
+seen in it is gone, and the read is not complete when a live one left it: namespace_tables).
 Every openat2 lookup (stat_in_root's in a process's root, walk_from's) the kernel answers with
 EAGAIN, a rename or mount racing a `..`, is tried 5 times, after pauses of EAGAIN_PAUSES.
 Run as root, that one read of the host's /proc covers every container's processes too (every agent
@@ -1348,10 +1349,12 @@ def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -
     that inherited a bound socket, a joiner by nsenter or docker exec): a pass over every
     thread (threads_in) looks for one and reads the table through it, and another pass follows while
     the threads a pass found are gone or have left before the read, up to NAMESPACE_PASSES passes in
-    all. A namespace no thread is in now makes the scan incomplete, whether the threads seen in it are
-    gone or left it: one kept alive only by a socket's handle or a bound nsfs can hold a bound path no
-    thread can show. A table a live thread cannot give, a pass that cannot finish, or a table still
-    unread after the last pass, makes the scan incomplete too; each is said in SCAN's problems."""
+    all. A namespace no thread is in now is passed over when every thread seen in it is gone (exited,
+    leaving, or its id taken by a later thread), since nobody is left to hold a socket there; it
+    makes the scan incomplete when a live thread seen in it left it, since a namespace kept alive only
+    by a socket's handle (that thread may hold one) or a bound nsfs can hold a bound path no thread
+    can show. A table a live thread cannot give, a pass that cannot finish, or a table still unread
+    after the last pass, makes the scan incomplete too; each is said in SCAN's problems."""
     unread: dict[str, str] = {}  # namespace: the live thread that left it, or "" when all are gone
     for namespace, members in namespaces.items():
         got = namespace_table(scan, namespace, members)
@@ -1369,8 +1372,9 @@ def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -
             return
         for namespace, left in list(unread.items()):
             if namespace not in found:
-                scan.problems.append(f"cannot read the unix sockets of {namespace}: "
-                                     f"{left or 'every thread seen in it is gone'}, and no thread is in it now")
+                if left:
+                    scan.problems.append(f"cannot read the unix sockets of {namespace}: {left}, "
+                                         "and no thread is in it now")
                 del unread[namespace]
                 continue
             got = namespace_table(scan, namespace, found[namespace])
@@ -1971,7 +1975,8 @@ def scan_host(scan: Scan) -> None:
     socket of the network namespaces its threads are in (namespace_tables): each namespace's table
     is read through one of the threads read in it, the next one when that one is gone (exited,
     leaving, or its id names a later thread: start_time) or has left the namespace; when all are,
-    passes over every thread look for one now in it, and with none in it the read is not complete.
+    passes over every thread look for one now in it; with none in it, the namespace is passed over
+    when every thread seen in it is gone, and the read is not complete when a live one left it.
 
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
