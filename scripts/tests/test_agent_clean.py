@@ -1574,6 +1574,23 @@ class DockerVolumes(unittest.TestCase):
         self.assertIn(f"keep volume bound: a filesystem is mounted at {data}/base", said)
         self.assertTrue(step.ok, said)
 
+    def test_a_mount_table_that_cannot_be_read_keeps_the_volume_and_fails_the_step(self) -> None:
+        # Whether anything is mounted in the volume's directory is then not known: it stays, as unknown.
+        _ = self.volume("idle3", 3)
+        real_open = open
+
+        def opened(file: Any, *args: Any, **kwargs: Any) -> Any:
+            if file == "/proc/self/mountinfo":
+                raise PermissionError(errno.EACCES, "Permission denied", file)
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch.object(self.m, "open", opened, create=True):
+            step, said = self.run_step(True)
+        self.assertEqual(self.calls("volume rm"), [])
+        self.assertEqual(dict(step.kept), {"unknown": 1})
+        self.assertIn("keep volume idle3: the mount table cannot be read", said)
+        self.assertFalse(step.ok)
+
     def test_an_entry_on_another_filesystem_keeps_the_volume(self) -> None:
         # A real mount needs root: the walk is shown `base` on another device, as a mount there shows it.
         data = self.volume("mounted", 3)
