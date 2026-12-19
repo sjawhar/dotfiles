@@ -552,6 +552,23 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[0], f"REGISTER --exec KEYDIR=unset SOCK={self.sock}")
         self.assertEqual(result.stderr.splitlines(), [self.no_person(f"this pod has no readable projected token at {self.token}")])
 
+    def test_a_pod_that_is_no_persons_says_only_what_is_true_of_its_login(self) -> None:
+        """The line that says why the pod is no person's names the helper and claims nothing of a
+        machine login: the start learns the login's state only once the helper answers. The command
+        that starts a login is on stderr exactly when the helper holds none and none is pending."""
+        why = f"this pod has no readable projected token at {self.token}"
+        for state in ("none", "denied", "expired", "issued", "pending"):
+            with self.subTest(state=state):
+                self.helper_answers(state)
+                result, _ = self.session()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = result.stderr.splitlines()
+                self.assertIn(why, lines[0])
+                self.assertIn("helper", lines[0])
+                self.assertNotIn("machine login", lines[0])
+                commands = [line for line in lines if line.endswith(" agent-secrets machine login")]
+                self.assertEqual(len(commands), 0 if state in ("issued", "pending") else 1, lines)
+
     def test_a_lapsed_login_starts_none_and_says_how_to_start_one(self) -> None:
         for state in ("none", "denied", "expired"):
             with self.subTest(state=state):
@@ -635,7 +652,7 @@ class PodHelper(unittest.TestCase):
     @staticmethod
     def no_person(why: str) -> str:
         """The one line a pod that is no person's prints before its helper starts."""
-        return f"agent-secrets-session: {why}, so this pod keeps its helper and machine login"
+        return f"agent-secrets-session: {why}, so this pod uses its own agent-secrets helper"
 
     def no_login(self, approve: str | None = "https://dispatch.example") -> str:
         """The line a pod start prints while its helper holds no machine login and none is pending:
