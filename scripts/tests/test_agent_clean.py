@@ -107,7 +107,7 @@ class Envoy:
                     self.send_header("Content-Length", "1000")
                     self.end_headers()
                     self.wfile.flush()
-                    time.sleep(12)  # past the old fixed 10 s timeout, and the test's 1 s
+                    time.sleep(12)  # past the test's 4 s cut-off of each CLI run
                     return
                 self.send_response(envoy.codes.get(self.path, 200))
                 if envoy.reflect:  # a reply that echoes the request's header back
