@@ -1523,6 +1523,31 @@ class DockerVolumes(unittest.TestCase):
                       "input/output error", said)
         self.assertFalse(step.ok)
 
+    def test_a_volume_whose_mountpoint_is_missing_or_unreadable_is_kept_and_the_run_exits_0(self) -> None:
+        # One odd volume must not fail every run, and tell the box-health lead, every 6 hours. The run
+        # goes through run_steps, which gives main's exit code; the volume after them still goes.
+        shutil.rmtree(self.volume("a-missing", 3))
+        odd = {"a-missing": "cannot read its mountpoint"}
+        if not IS_ROOT:  # root reads a directory of mode 0 all the same
+            unreadable = self.volume("b-unreadable", 3)
+            unreadable.chmod(0)
+            self.addCleanup(unreadable.chmod, 0o755)
+            odd["b-unreadable"] = "cannot read"
+        _ = self.volume("c-goes", 3)
+        env = {"STUB_DOCKER_DANGLING": " ".join(str(v["Name"]) for v in self.volumes),
+               "STUB_DOCKER_VOLUMES_JSON": json.dumps(self.volumes), "AGENT_CLEAN_LOG": "", "AGENT_CLEAN_NOTIFY": "0"}
+        steps: list[Any] = []
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            code = self.m.run_steps(["docker-volumes"], True, steps, True, time.time(), {})
+        said = out.getvalue()
+        self.assertEqual(code, 0, said)
+        self.assertTrue(steps[0].ok, said)
+        self.assertEqual(self.calls("volume rm"), ["volume rm c-goes"])
+        self.assertEqual(dict(steps[0].kept), {"unreadable": len(odd)})
+        for name, why in odd.items():
+            self.assertIn(f"keep volume {name}: {why}", said)
+
     def test_no_volume_goes_when_a_docker_query_fails(self) -> None:
         _ = self.volume("idle3", 3)
         for failing in ("volume-ls", "volume-inspect"):

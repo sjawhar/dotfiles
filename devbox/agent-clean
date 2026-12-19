@@ -121,8 +121,9 @@ The steps, biggest first:
                   before its removal) and in whose mountpoint nothing has changed (mtime and ctime,
                   every entry, read by lstat) for AGENT_CLEAN_VOLUME_DAYS days (2), one at a time,
                   with `docker volume rm`, never -f; never a named volume, nor one of another
-                  driver or with driver options. Like docker, it goes by Docker's own record of what
-                  each container uses, not by /proc
+                  driver or with driver options. A volume whose files cannot be read is kept and
+                  said ("unreadable") without failing the step. Like docker, it goes by Docker's
+                  own record of what each container uses, not by /proc
 
 A dead directory (session-tmp, scratch-mktemp): no process holds it (no working directory, root,
 open file, mapped file or path named in arguments or environment at or under it, in any process on
@@ -3781,13 +3782,14 @@ def volume_walk(top: str, now: float, days: int) -> tuple[Keep | None, float, in
     ctime) of TOP and of every entry under it, read by lstat, never following a symlink; and the bytes
     they take, a hard-linked file once. It is kept when an entry changed less than DAYS days before NOW
     (the walk stops there), is on another filesystem (one is mounted in it), went while it was read
-    (something is changing it), or cannot be read."""
+    (something is changing it), or cannot be read ("unreadable": the mountpoint missing, not a
+    directory, or a directory in it that cannot be listed)."""
     try:
         st = os.lstat(top)
     except OSError as e:
-        return ("unknown", f"cannot read its mountpoint {top}: {e}"), 0.0, 0
+        return ("unreadable", f"cannot read its mountpoint {top}: {e}"), 0.0, 0
     if not stat.S_ISDIR(st.st_mode):
-        return ("unknown", f"its mountpoint {top} is not a directory"), 0.0, 0
+        return ("unreadable", f"its mountpoint {top} is not a directory"), 0.0, 0
     cutoff = now - days * 86400
     dev, newest, size = st.st_dev, 0.0, 0
     linked: set[int] = set()
@@ -3816,7 +3818,7 @@ def volume_walk(top: str, now: float, days: int) -> tuple[Keep | None, float, in
                 went = ("recent", f"an entry of {path} went while it was read: something is changing it")
                 return went, newest, size
             except OSError as e:
-                return ("unknown", f"cannot read {path}: {e}"), newest, size
+                return ("unreadable", f"cannot read {path}: {e}"), newest, size
     return None, newest, size
 
 
@@ -3853,9 +3855,10 @@ def step_docker_volumes(step: Step) -> None:
             step.keep(f"volume {name}", ("driver", f"driver {driver}{' with options' if options else ''}: its data is "
                                                    "not in a mountpoint of its own"))
             continue
+        # A volume whose files cannot be read is kept and said, and fails nothing: one odd volume must
+        # not fail every run, and tell the box-health lead, every 6 hours.
         if not isinstance(mountpoint, str) or not os.path.isabs(mountpoint):
-            step.keep(f"volume {name}", ("unknown", f"no mountpoint to read ({mountpoint!r})"))
-            step.ok = False
+            step.keep(f"volume {name}", ("unreadable", f"no mountpoint to read ({mountpoint!r})"))
             continue
         if not PACER.check():  # waited out before the walk, so nothing slow comes between it and the rm
             break
@@ -3864,7 +3867,6 @@ def step_docker_volumes(step: Step) -> None:
             break
         if why:
             step.keep(f"volume {name}", why)
-            step.ok = step.ok and why[0] != "unknown"
             continue
         what = f"volume {name}: {gb(size)} GB, unchanged for {(now - newest) / 86400:.1f} days"
         # Asked again: a container made since the first list (docker run -v <name>:...) keeps it.
