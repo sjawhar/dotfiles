@@ -1497,6 +1497,72 @@ class AddLockTest(WorkspaceCase):
         self.assertIn("made", self.jj_names(), out)
         self.assertEqual(self.locks()[str(made)], ADD_LOCK, out)
 
+    # ------------------------------------------------------------------ a main checkout
+    # `scripts/agent-new` and devbox/sami-devbox.md name a tree `rm ~/src/<repo>-<N>`; without its
+    # `-<N>` that is the main checkout, which rm deleted once it was clean and pushed, and with it the
+    # objects of every tree cut from it (a reviewer reproduced it for INFRA-9309 on 2026-12-19).
+
+    def test_rm_refuses_a_main_checkout_another_worktree_is_registered_in(self) -> None:
+        tree = self.wt / "proj" / "alpha"
+        code, out = self.aw(self.inside, "new", "proj", "alpha")
+        self.assertEqual(code, 0, out)
+        for flags in ([], ["--force"]):
+            with self.subTest(flags=flags):
+                code, out = self.aw(self.inside, "rm", *flags, str(self.source))
+                self.assertEqual(code, 1, out)
+                self.assertIn(str(tree), out, "the refusal names the trees that depend on the checkout")
+                self.assertTrue((self.source / ".git").is_dir() and (self.source / "file.txt").is_file(), out)
+                self.assertEqual(list(self.src.glob(AW.TRASH + "*")), [], out)
+                self.assertEqual(self.locks()[str(tree)], ADD_LOCK, out)
+                self.assertEqual(git("rev-parse", "HEAD", cwd=tree).stdout.strip(),
+                                 git("rev-parse", "main", cwd=self.source).stdout.strip(), out)
+        code, out = self.aw(self.inside, "rm", "proj", "alpha")
+        self.assertEqual(code, 0, f"the worktree itself is still removed as before:\n{out}")
+        self.assertNotIn(str(tree), self.locks(), out)
+
+    def test_rm_refuses_a_main_checkout_a_shared_clone_borrows_from(self) -> None:
+        clone = self.wt / "proj" / "shared"
+        code, out = self.aw(self.inside, "new", "proj", "shared", "--separate-repo")
+        self.assertEqual(code, 0, out)
+        code, out = self.aw(self.inside, "rm", "--force", str(self.source))
+        self.assertEqual(code, 1, out)
+        self.assertIn(str(clone.resolve()), out)
+        self.assertTrue((self.source / ".git" / "objects").is_dir(), out)
+
+    @unittest.skipUnless(HAVE_JJ, "jj is not installed")
+    def test_rm_refuses_a_jj_main_checkout_another_workspace_is_registered_in(self) -> None:
+        # A workspace `new` makes has a git worktree too; one added with --no-colocate has none, and
+        # only jj knows it.
+        self.jj_source()
+        for n, how in enumerate(("made by new", "jj only")):
+            with self.subTest(workspace=how):
+                name = f"wsa-{n}"
+                tree = self.wt / "proj" / name
+                if n == 0:
+                    code, out = self.aw(self.inside, "new", "proj", name)
+                    self.assertEqual(code, 0, out)
+                else:
+                    tree.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["jj", "-R", str(self.source), "workspace", "add", "--no-colocate",
+                                    "--name", name, str(tree)], check=True, capture_output=True)
+                    self.assertNotIn(str(tree), self.locks(), "the premise: no git worktree")
+                code, out = self.aw(self.inside, "rm", "--force", str(self.source))
+                self.assertEqual(code, 1, out)
+                self.assertIn(str(tree), out)
+                self.assertTrue((self.source / ".jj" / "repo").is_dir() and (self.source / ".git").is_dir(), out)
+                self.assertIn(name, self.jj_names(), out)
+                code, out = self.aw(self.inside, "rm", "proj", name)
+                self.assertEqual(code, 0, f"the workspace itself is still removed as before:\n{out}")
+                self.assertNotIn(name, self.jj_names(), out)
+
+    def test_rm_still_removes_a_clone_nothing_is_cut_from(self) -> None:
+        clone = self.wt / "proj" / "solo"
+        code, out = self.aw(self.inside, "new", "proj", "solo", "--independent")
+        self.assertEqual(code, 0, out)
+        code, out = self.aw(self.inside, "rm", "proj", "solo")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(clone.exists(), out)
+
 
 class ObjectBytesTest(WorkspaceCase):
     """A file that vanishes while `du` walks an object store is left out of its size, not fatal.

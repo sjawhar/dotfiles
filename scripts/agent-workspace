@@ -52,7 +52,9 @@ landers who asked for a pull request's branch got a tree on main.
 THE HAZARD. A worktree and a `--shared` clone both die with their source.
 
   - Remove or move `~/src/<repo>` and every worktree of it, and every `--shared` clone of it,
-    loses its objects. `list` names such a tree as BROKEN and says what to do.
+    loses its objects. `list` names such a tree as BROKEN and says what to do. `rm` refuses that
+    checkout while any worktree, jj workspace or recorded `--shared` clone is cut from it, and
+    names them (`trees_cut_from`); `--force` does not change that.
   - A `--shared` clone is NOT registered with the source: the source's `git gc` can prune an
     object the borrower alone still needs. So `--separate-repo` turns automatic maintenance off
     in the source (`gc.auto 0`, `maintenance.auto false`) before it clones, records the borrower
@@ -1054,6 +1056,20 @@ def jj_workspaces_at(source: Path, dest: Path, *, required: bool) -> list[str]:
     """
     if not is_jj(source):
         return []
+    rows, why = jj_roots(source)
+    if not why:
+        want = os.path.realpath(dest)
+        # Only a recorded path can match; a root jj did not record matches nothing.
+        return [name for name, root in rows if root and os.path.realpath(root) == want]
+    if required:
+        die(f"cannot read the jj workspaces {source} has, so rm cannot tell which of them is at {dest}: {why}")
+    print(f"agent-workspace: cannot read the jj workspaces {source} has ({why}); jj is left as it is.")
+    return []
+
+
+def jj_roots(source: Path) -> tuple[list[tuple[str, str]], str]:
+    """Each workspace SOURCE's jj store has, with the root jj recorded for it ("" when jj recorded
+    none), and why jj gave no answer ("" when it did; `jj_workspaces_at` says what counts as none)."""
     try:
         listed = run(
             ["jj", "-R", str(source), "--ignore-working-copy", "workspace", "list",
@@ -1062,13 +1078,11 @@ def jj_workspaces_at(source: Path, dest: Path, *, required: bool) -> list[str]:
         )
     except OSError as error:  # no jj to run
         listed = subprocess.CompletedProcess([], 127, "", f"Error: {error}")
-    why = ""
     if listed.returncode != 0:
         said = listed.stderr.strip().splitlines() or ["jj workspace list failed"]
-        why = next((line for line in said if line.startswith("Error")), said[0])
-    want = os.path.realpath(dest)
-    names: list[str] = []
-    for line in [] if why else listed.stdout.splitlines():
+        return [], next((line for line in said if line.startswith("Error")), said[0])
+    rows: list[tuple[str, str]] = []
+    for line in listed.stdout.splitlines():
         name, tab, root = line.partition("\t")
         if not tab:
             continue
@@ -1076,17 +1090,45 @@ def jj_workspaces_at(source: Path, dest: Path, *, required: bool) -> list[str]:
             # json.loads answers Any; as object, only the isinstance checks below let a value in.
             title, recorded = cast(object, json.loads(name)), cast(object, json.loads(root))
         except json.JSONDecodeError:
-            why = f"jj printed {name} {root}"
-            break
-        # Only a recorded path can match; a root jj did not record matches nothing.
-        if isinstance(title, str) and isinstance(recorded, str) and recorded and os.path.realpath(recorded) == want:
-            names.append(title)
-    if not why:
-        return names
-    if required:
-        die(f"cannot read the jj workspaces {source} has, so rm cannot tell which of them is at {dest}: {why}")
-    print(f"agent-workspace: cannot read the jj workspaces {source} has ({why}); jj is left as it is.")
-    return []
+            return [], f"jj printed {name} {root}"
+        if isinstance(title, str):
+            rows.append((title, recorded if isinstance(recorded, str) else ""))
+    return rows, ""
+
+
+def trees_cut_from(checkout: Path) -> list[str]:
+    """The trees that need CHECKOUT, their source, to keep working: the git worktrees it registers,
+    the jj workspaces its store has at other paths, and the shared clones that borrow its objects
+    (`read_borrowers`). [] for a tree that is no source: in a worktree or a jj workspace, .git and
+    .jj/repo are files.
+
+    rm takes a tree away by its path, and `scripts/agent-new` and devbox/sami-devbox.md name one
+    `~/src/<repo>-<N>`. Without its `-<N>` that path is the main checkout, which rm deleted once it
+    was clean and pushed, and with it the objects of every tree cut from it (a reviewer reproduced it
+    for INFRA-9309 on 2026-12-19). A listing git or jj cannot give stops rm as well: an empty one
+    would then be no answer. A jj workspace jj recorded no root for counts as one elsewhere, unless
+    it is `default`, the store's own.
+    """
+    found: dict[str, str] = {}
+    if git_dir(checkout).is_dir():
+        listed = run(["git", "worktree", "list", "--porcelain"], cwd=checkout, check=False)
+        if listed.returncode != 0:
+            why = (listed.stderr.strip().splitlines() or ["git worktree list failed"])[0]
+            die(f"cannot read the worktrees {checkout} registers, so rm cannot tell whether other trees need it: {why}")
+        worktrees = [line[len("worktree "):] for line in listed.stdout.splitlines() if line.startswith("worktree ")]
+        for path in worktrees[1:] + read_borrowers(checkout):  # the first is the checkout itself
+            found[os.path.realpath(path)] = path
+    if (checkout / ".jj" / "repo").is_dir():
+        rows, why = jj_roots(checkout)
+        if why:
+            die(f"cannot read the jj workspaces {checkout} has, so rm cannot tell whether other workspaces need it: {why}")
+        own = os.path.realpath(checkout)
+        for name, root in rows:
+            if root and os.path.realpath(root) != own:
+                found[os.path.realpath(root)] = root  # a colocated workspace's git worktree, listed once
+            elif not root and name != "default":
+                found[f"jj:{name}"] = f"the jj workspace {name}, whose path jj did not record"
+    return sorted(found.values())
 
 
 def jj_folder_workspace(dest: Path) -> list[str]:
@@ -1324,6 +1366,16 @@ def cmd_rm(args: argparse.Namespace) -> int:
         delete_files(dest, again)
         print(f"agent-workspace: finished removing {dest}")
         return 0
+    needed_by = trees_cut_from(dest)
+    if needed_by:
+        shown = "\n".join(f"    {p}" for p in needed_by[:20])
+        if len(needed_by) > 20:
+            shown += f"\n    and {len(needed_by) - 20} more: git -C {dest} worktree list"
+        die(
+            f"{dest} is the checkout {len(needed_by)} other tree(s) are cut from, so nothing was removed:\n"
+            f"  without it each of them breaks. --force does not change this.\n{shown}\n"
+            f"  Name the tree you meant to remove, or remove each of these first (agent-workspace rm <path>)."
+        )
     info = classify(dest)
     # One reading of the remotes serves both checks: the tree's HEAD, then its branch.
     remotes = RemoteRefs()
