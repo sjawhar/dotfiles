@@ -232,9 +232,9 @@ class BoxEnrolledAsItsSession(RouteFixture):
 
     The broker holds the session's name for the person whose machine login enrolled the box, and
     admits the machine identity's trade under it when the trade proves the key that enrollment
-    holds, the box's own key in AGENT_SECRETS_KEY_DIR (cybermonklabs/legion, oauthstore
-    ExchangeClaim.Key; the plugin's client proves that key). A box enrolled before this change
-    still has the enrollment-session file agentbox wrote into its key dir, which nothing reads now.
+    holds, the key in AGENT_SECRETS_KEY_DIR, which the launcher enrolled (cybermonklabs/legion,
+    oauthstore ExchangeClaim.Key; the plugin's client proves that key). A box enrolled before this
+    change still has the enrollment-session file agentbox wrote into its key dir, which nothing reads now.
     """
 
     keydir: Path
