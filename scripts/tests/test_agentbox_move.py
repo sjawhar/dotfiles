@@ -1802,7 +1802,8 @@ class AgentboxMove(unittest.TestCase):
         """`envoy ps --json` that fails is not a box slow to come up: agentbox-b329476e6638's
         waker logged only "slow to come up" (20:28:05Z) and "did not register" (22:19:33Z) on
         2026-12-18, while each read was refused for want of a credential. The waker logs the
-        reason the first time and again each time it changes; a read that works logs none."""
+        reason the first time and again each time it changes; a read that works logs none. With
+        no temporary file for the reason (TMPDIR missing or full), the waker still polls."""
         sid = "01a19700-0000-7000-8000-000000020006"
         plan = self.root / "STUB_PS_PLAN"
         count = self.root / "STUB_PS_COUNT"
@@ -1822,7 +1823,7 @@ class AgentboxMove(unittest.TestCase):
         wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=100\nMOVE_WAKE_TOTAL=100\nmove_wake {sid}"
         env = {"STUB_PS_PLAN": str(plan), "STUB_PS_COUNT": str(count)}
         said = "Envoy's session list could not be read, so this waker cannot see the session register: "
-        cases: list[tuple[str, list[str], list[str]]] = [
+        cases: list[tuple[str, list[str], list[str], dict[str, str]]] = [
             ("refused, refused again, then refused for another reason", [
                 "the broker refused the trade: reason A",
                 "the broker refused the trade: reason A",
@@ -1830,15 +1831,18 @@ class AgentboxMove(unittest.TestCase):
             ], [
                 "envoy ps --json exited 1: the broker refused the trade: reason A",
                 "envoy ps --json exited 1: the broker refused the trade: reason B its second line",
-            ]),
-            ("read at once", [], []),
+            ], {}),
+            ("read at once", [], [], {}),
+            ("refused, with no temporary file", ["the broker refused the trade: reason A"], [
+                "envoy ps --json exited 1: no temporary file could be made to keep its stderr",
+            ], {"TMPDIR": str(self.root / "no-such-dir")}),
         ]
-        for name, steps, logged in cases:
+        for name, steps, logged, extra in cases:
             with self.subTest(name):
                 plan.write_text("".join(f"{step}\n" for step in steps), encoding="utf-8")
                 count.unlink(missing_ok=True)
                 (self.root / "STUB_ENVOY").write_text("", encoding="utf-8")
-                result = self.run_bash(wake, env)
+                result = self.run_bash(wake, {**env, **extra})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 why = [line.split(said, 1)[1] for line in result.stdout.splitlines() if said in line]
                 self.assertEqual(why, logged, result.stdout)
