@@ -544,6 +544,11 @@ envoy_send_text() {
     envoy send ${opts[@]+"${opts[@]}"} --message-file - "$sid" <<<"$text"
 }
 
+# BOX_OWNER_TOPIC: where a notice about this box goes besides its sessions: the Envoy role of the
+# box's owner, the cloud fan (dispatch://INFRA-7300/spec, approved at version 13), and never a
+# fixed session id, since a session ends and a role passes to its next holder.
+BOX_OWNER_TOPIC="notifications.role.superfan-cloud"
+
 # A docker size (b/k/m/g, 1024-based; no suffix means bytes) in bytes; non-zero on anything else.
 size_bytes() {
     local value="${1,,}"
@@ -6346,7 +6351,7 @@ move_hand_off() {
         waited=$((waited + 1))
     done
     wait "$child" 2>/dev/null || true
-    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box-health lead"
+    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box's owner (the Envoy role superfan-cloud)"
 }
 # How long move_hand_off waits for its relauncher's first line.
 MOVE_HAND_OFF_WAIT="${AGENTBOX_HAND_OFF_WAIT:-30}"
@@ -7299,7 +7304,7 @@ cmd_move_notify() {
 # every marker is removed, and each session resumes here in a box (`agentbox new … -- omp
 # --resume <path>`, as `move --self` would), whose files the move never changed. Nothing is
 # moved while the target's provisioning has not written $MOVE_TO_READY, after two failed moves
-# in a row, or once a session id was found running on both machines, until the box-health lead
+# in a row, or once a session id was found running on both machines, until the box's owner
 # runs `agentbox move --to <machine> --clear-halt`.
 #
 # A session of a group of several only says it is at its safe point (a ready file); the last one
@@ -7464,7 +7469,7 @@ move_to_session_scopes() {
 }
 # move_to_stop_services SID: stop what SID left running here, AFTER it is confirmed on the target.
 # Everything it finds is logged, stopped or not; what will not stop is said to the session and to
-# the box-health role, since a service that runs twice writes twice.
+# the box owner's role, since a service that runs twice writes twice.
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
     local sid="$1" dir name scope left=() found=0
@@ -7493,7 +7498,7 @@ move_to_stop_services() {
     if (( ${#left[@]} )); then
         local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        envoy notify --message-file - "$BOX_OWNER_TOPIC" <<<"$text" >/dev/null 2>&1 || true
     fi
     return 0
 }
@@ -7546,14 +7551,14 @@ move_to_check_state() {
     name="$(sed -n 1p <<<"$out")"
     rest="$(sed -n 2p <<<"$out")"
     if [[ -z "$name" ]]; then
-        echo "Its health check (devbox/sami-devbox-check) has written no log there; the box-health lead decides"
+        echo "Its health check (devbox/sami-devbox-check) has written no log there; the box's owner decides"
         return 0
     fi
     name="${name##*/a2-}"
     name="${name%.log}"
     local when="${name:0:4}-${name:4:2}-${name:6:2} ${name:9:2}:${name:11:2}:${name:13:2}Z"
     if [[ "${rest:-0}" != 0 ]]; then
-        echo "The last health check (devbox/sami-devbox-check, started $when) FAILED, so it is not written again until a check passes; the box-health lead decides"
+        echo "The last health check (devbox/sami-devbox-check, started $when) FAILED, so it is not written again until a check passes; the box's owner decides"
     else
         echo "A health check (devbox/sami-devbox-check) started at $when deletes it while it runs and writes it again when it passes, usually 8-13 min after its start. Run the move again then"
     fi
@@ -7590,7 +7595,7 @@ move_to_preflight() {
     fi
     halted="$(move_to_halted "$target")" || { MOVE_TO_WHY="the move log on $target cannot be read"; return 1; }
     if [[ -n "$halted" ]]; then
-        MOVE_TO_WHY="moves to $target are halted: $halted. The box-health lead decides, then runs \`agentbox move --to $target --clear-halt\`"
+        MOVE_TO_WHY="moves to $target are halted: $halted. The box's owner decides, then runs \`agentbox move --to $target --clear-halt\`"
         return 1
     fi
     running="$(move_to_running "$target" "$@")" || { MOVE_TO_WHY="the omp processes on $target cannot be listed"; return 1; }
@@ -7600,7 +7605,7 @@ move_to_preflight() {
         # A session that runs on the target and NOT here has already moved: this job is stale (a
         # relaunch job named LANE-E after it had landed on sami-devbox at 01:40Z, 2026-11-04).
         # That refuses this job alone. One that runs on BOTH machines is the dangerous one, and
-        # it halts every move to the target for the box-health lead.
+        # it halts every move to the target for the box's owner.
         while IFS=$'\t' read -r sid pid; do
             [[ -n "$sid" ]] || continue
             if [[ -n "$(move_to_running "" "$sid")" ]]; then
@@ -7612,7 +7617,7 @@ move_to_preflight() {
         done <<<"$running"
         if (( ${#both[@]} )); then
             move_to_log "$target" "${lines[@]}" || true
-            MOVE_TO_WHY="${both[*]} already runs on $target while it runs here: one session is running on both machines, so moves to $target are halted for the box-health lead"
+            MOVE_TO_WHY="${both[*]} already runs on $target while it runs here: one session is running on both machines, so moves to $target are halted for the box's owner"
             return 1
         fi
         MOVE_TO_WHY="${landed[*]} is on $target already and not here: this session has moved, and this job is stale. Nothing was hung up and no move is halted"
@@ -10005,27 +10010,27 @@ move_to_run() {
         [[ -n "$MOVE_TMUX_BIN" ]] || MOVE_TMUX_BIN=tmux
     }
     # A member that is DOWN: said in the log, and told at once to the session, to the lead that
-    # asked for the move (MOVE_LEAD_SESSION in the job) and to the box-health role. R3A was down
+    # asked for the move (MOVE_LEAD_SESSION in the job) and to the box owner's role. R3A was down
     # 15 min with no alert on 2026-11-03, and its line read "rolled back … resume here".
     move_down() {
         local sid="$1" why="$2" text lead
         text="agentbox: the move of session $sid to $target FAILED and the session is DOWN on $me: $why (An automated notice from agentbox.)"
         say "$sid: DOWN: $why"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        envoy notify --message-file - "$BOX_OWNER_TOPIC" <<<"$text" >/dev/null 2>&1 || true
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }
 
     # A move that stops BEFORE the hang-up: every session goes on here, so none is DOWN, but the
     # move did not happen and nobody watches its log. The sessions, the lead that asked for the
-    # move and the box-health role are told; before this only the sessions were (2026-11-03).
+    # move and the box owner's role are told; before this only the sessions were (2026-11-03).
     move_refused() {
         local why="$1" text lead sid
         shift
         text="agentbox: the move to $target did NOT start and these sessions were not hung up ($*): $why (An automated notice from agentbox.)"
         for sid in "$@"; do envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true; done
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        envoy notify --message-file - "$BOX_OWNER_TOPIC" <<<"$text" >/dev/null 2>&1 || true
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }
@@ -10608,7 +10613,7 @@ MOVE_USAGE='usage:
   agentbox move --run-queue                        start the moves a box queued for this host
   agentbox move --go                               run by a session whose move to another machine is
                                                     holding before the hang-up: hang up now
-  agentbox move --to <machine> --clear-halt        the box-health lead lets moves to <machine> go
+  agentbox move --to <machine> --clear-halt        the box owner lets moves to <machine> go
                                                     on after a halt (two failed moves in a row, or
                                                     a session found running on both machines)
 Every move refuses before the hang-up while the session has a process still under its omp by

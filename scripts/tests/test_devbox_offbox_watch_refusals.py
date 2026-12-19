@@ -115,7 +115,7 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             state_path.write_text(json.dumps(state))
         box = FakeBox(probe if probe is not None else probe_text(), live)
         monkeypatch.setattr(watch, "Remote", lambda *a, **k: box)
-        code = watch.main(["--state", str(state_path), "--sre", "SRE",
+        code = watch.main(["--state", str(state_path), "--owner", "OWNER",
                            "--chief", "CHIEF", *(extra or [])])
         assert code == 0, f"the pass exited {code}"
         return box, sent, json.loads(state_path.read_text())
@@ -272,14 +272,14 @@ def test_every_refusal_prints_one_structured_line_for_a_log_monitor(
     """
     box = FakeBox(probe_text(), live_text(f"live {SESSION} 0", f"restarting {SESSION} 11"))
     monkeypatch.setattr(watch, "Remote", lambda *a, **k: box)
-    assert watch.main(["--state", str(tmp_path / "state.json"), "--sre", "SRE", "--chief", "CHIEF",
+    assert watch.main(["--state", str(tmp_path / "state.json"), "--owner", "OWNER", "--chief", "CHIEF",
                        "--dry-run"]) == 0
     lines = [line for line in capsys.readouterr().out.splitlines()
              if line.startswith(watch.ALERT_MARKER + " ")]
     assert len(lines) == 1, lines
     alert = json.loads(lines[0][len(watch.ALERT_MARKER) + 1:])
     assert alert["kind"] == "refuse-box-restart"
-    assert alert["targets"] == ["SRE"]
+    assert alert["targets"] == ["OWNER"]
     assert alert["host"] == "sami-devbox"
     assert SESSION in alert["text"] and "11 s into its relaunch" in alert["text"]
     assert alert["iso"].endswith("Z") and alert["dry_run"] is True

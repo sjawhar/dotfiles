@@ -85,14 +85,14 @@ never inferred from a title or directory. There is no separate window key or pla
 
 ## What it does each run
 
-1. One ssh probe. Two failures in a row alert the SRE and the chief of staff.
+1. One ssh probe. Two failures in a row alert the box's owner and the chief of staff.
 2. The writeback-stall test: a process in state D running `umount` or `fusermount3`, or
    `/proc/pressure/io` full avg10 above 5. A stall that holds for 10 minutes is its own alert, and
    while one holds **no session is restarted** — a resume into a stalled box hangs, as 87 did on
    2026-11-04. `--remote-proc` points the test at a private procfs, which is how it is tested
    without stalling anything.
 3. The merge train, `/mnt/nvme/sami/tmp/verified-linux/redesign/merge-train`: its operator (the
-   `agent` in `runner.lock`) and the Verified Linux lead hear when the queue holds work and
+   `agent` in `runner.lock`) and LINUX's Legion controller hear when the queue holds work and
    `events.tsv` has not moved for 30 minutes, when `runner.lock` names a pid that is not
    running, when `gate.lock` does, and when any of the three standing train processes
    (`operator/revert_watch.py`, `operator/nightly_accept_load.py`, `operator/snapshot.sh
@@ -173,9 +173,18 @@ never inferred from a title or directory. There is no separate window key or pla
   `scripts/tests/test_devbox_offbox_watch_refusals.py` holds a fresh marker refusing and an
   expired one not.
 
-Every one of them is an Envoy message, deduped to one per condition, to the SRE and to the holder
-of the session's role. Every restart names the full `--dir` list its resume gave the box: a box
-with too few of them looks healthy and fails hours later at one path (CURL, 2026-11-04).
+Every one of them is an Envoy message, deduped to one per condition, to the box's owner and to the
+holder of the session's role. Every restart names the full `--dir` list its resume gave the box: a
+box with too few of them looks healthy and fails hours later at one path (CURL, 2026-11-04).
+
+The box's owner is the Envoy role of the cloud fan, `notifications.role.superfan-cloud` (`--owner`,
+or `BOX_HEALTH_OWNER`), whose area is the infrastructure agents run on, VMs among them
+(dispatch://INFRA-7300/spec, approved at version 13). The merge train's alarms go to LINUX's
+Legion controller, `notifications.role.legion-linux-controller` (`--merge-train-owner`, or
+`OFFBOX_MERGE_TRAIN_OWNER`), which holds the Verified Linux lane's work
+(dispatch://INFRA-2700/spec, R2). Neither default is a fixed session id: a role passes to its next
+holder. Until 2026-12-19 the defaults were the roles of two retired standing leads
+(dispatch://INFRA-2397), which no session held.
 
 ## When Envoy will not take a message
 
@@ -189,7 +198,7 @@ journal says so.
 
 It restarts nothing while `DEVBOX_OFFBOX_REPORT_ONLY` is set (the drop-in
 `~/.config/systemd/user/devbox-offbox-watch.service.d/report-only.conf` on sami-rocqperf) or
-`--report-only` is given. Every run then logs what it would have restarted and sends the SRE one
+`--report-only` is given. Every run then logs what it would have restarted and sends the box's owner one
 message naming each session with its tmux stream target, cwd, `--dir` list and resume line. The
 target uses `chief` if absent on the server. Alerts and refusals
 go out as usual. That is how it runs until a person says automatic restarting is live; removing

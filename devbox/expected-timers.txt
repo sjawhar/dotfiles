@@ -32,7 +32,7 @@
 # its unit files; installers/expected-timers.sh then disarms it on each box at its next update. A
 # name left here for a timer nobody wants makes an alert every 5 minutes.
 
-# --- box health: the watches the box-health lead (the SRE) owns ---
+# --- box health: the watches of the box's owner, the cloud fan (Envoy role superfan-cloud) ---
 # disk-fill-watch.timer was retired on 2026-11-09, with the four below. Same decision as
 # load-swap-watch (dispatch://INFRA-2022/ask/b5ddab54-8ba0-40e8-b4ba-c2dcb291ca5c): dotfiles
 # presence is not authorization, and a dev box is monitored by the standard agent. Its owner,
@@ -51,7 +51,7 @@
 # system.load.1, system.swap.used and system.mem.used series for these hosts. earlyoom-kill-watch
 # went the same day for the same reason, replaced by "Process killed (earlyoom)" and
 # "Process killed (kernel OOM)"; it was a service rather than a timer, so it never had a line here.
-unit-health-watch.timer            # owner: box-health lead. This list, and every timer's runs.
+unit-health-watch.timer            # owner: the cloud fan (Envoy role superfan-cloud). This list, and every timer's runs.
 # envoy-role-holder-watch.timer, omp-dup-watch.timer and omp-login-watch.timer were retired on
 # 2026-11-09 with disk-fill-watch, under the same decision of Sami's and the same owner's choice.
 # Two of them watched things that are not cgroup-shaped, so the standard agent will not cover

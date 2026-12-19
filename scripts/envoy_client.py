@@ -223,6 +223,12 @@ class Envoy:
         return status == 200
 
     def publish(self, topic: str, message: str) -> bool:
+        return self.publish_status(topic, message) == 200
+
+    def publish_status(self, topic: str, message: str) -> int:
+        """The listener's answer to a publish, 0 when none came. 200 is a session that took it;
+        202 is a role no live session holds, which the listener keeps for the role's next holder
+        for one hour, so nobody has the message now though nothing refused it."""
         status, body = self.request(
             "POST",
             "/v1/messages/publish",
@@ -230,7 +236,7 @@ class Envoy:
         )
         if status != 200:
             self.log(f"  publish to {topic} failed: {status} {body}")
-        return status == 200
+        return status
 
 
 def bearer(token: str) -> str:

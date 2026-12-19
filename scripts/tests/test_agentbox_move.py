@@ -2959,7 +2959,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("your move goes on.", sent)
         self.assertIn(self.TO, sent)
 
-    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_box_health(self) -> None:
+    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_the_boxs_owner(self) -> None:
         """A move that stops before the hang-up leaves every session running, so none is DOWN and
         nobody watches the log. Only the sessions were told before (2026-11-03)."""
         self.moving_session()
@@ -3214,7 +3214,7 @@ class AgentboxMove(unittest.TestCase):
         services keep running on the source: the chief's six loops ran twice for five hours after
         its move (two sweeps, two ticks, two pilot schedulers, 2026-11-03). After the session is
         confirmed on the target, each service of its own and each of its scopes is stopped here,
-        and whatever will not stop is said to the session and to the box-health role."""
+        and whatever will not stop is said to the session and to the box owner's role."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -3977,7 +3977,7 @@ class AgentboxMove(unittest.TestCase):
         """R3A, 2026-11-03: its rollback retried a gone pane 40 times over 10 minutes, never took
         the new-window path, logged "rolled back … resume here" while the session was down, and
         alerted nobody. A pane its server does not have is not retried; a member that did not come
-        back is logged DOWN and the session, the lead and the box-health role are told."""
+        back is logged DOWN and the session, the lead and the box owner's role are told."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
