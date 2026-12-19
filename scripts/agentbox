@@ -2714,7 +2714,9 @@ mount_args() {
 # it can find it through the external-account credential named by GOOGLE_APPLICATION_CREDENTIALS
 # (DetectMachineIdentity, packages/envoy/internal/cipherclient/detect.go, legion-envoy-v34.12.0).
 # A route of another kind could change or remove that identity.
-# The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, the box's own key.
+# The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, and, from the pi-envoy
+# release that carries cybermonklabs/legion#10711, the metadata trade too: the box's enrolled key,
+# which is what lets a box enrolled as its session trade under that session's name.
 # Only these two: the sign-in client is the host's machine login, which never goes into a box
 # (agent-secrets/AGENTS.md), and the other kinds' variables name files a box does not have.
 box_broker_route() {

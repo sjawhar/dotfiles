@@ -185,7 +185,11 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   A running box keeps the environment it started with. A box enrolled under its omp session's id keeps the
   route too: the broker holds that session's name for the person whose machine login enrolled the box, and
   admits the machine identity's trade under it when the trade proves the key that enrollment holds, the
-  box's own key, which the Envoy plugin's client proves (cybermonklabs/legion#10711).
+  box's own key, which the Envoy plugin's client proves (cybermonklabs/legion#10711). So such a box's Envoy
+  connection depends on that enrollment being live: if it lapses, the box drops out of Envoy at its next
+  token renewal until the launcher enrolls it again, which `agentbox` does by itself. The plugin's client waits
+  while the launcher's `enrollment.pending` is fresh for the key and the enrollment, so `agentbox` writes that
+  marker before it starts the box.
 - **Envoy.** The host API is relayed into the box. `ENVOY_MACHINE_ID` is the physical host's short name,
   not the container name. Profile connection settings still come from `envoy.json` without launcher overrides.
   See [the access audit](access-audit.md) for the restriction history and authorization.
