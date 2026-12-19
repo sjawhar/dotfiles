@@ -862,7 +862,7 @@ class AgentClean(unittest.TestCase):
         settings["PATH"] = f"{self.gcloud / 'bin'}:{self.env['PATH']}"
         return {"AGENT_CLEAN_ALERT": str(FLEET_ALERT), **settings, **extra}
 
-    def test_two_failed_invocations_have_distinct_claims_but_a_retry_keeps_its_claim(self) -> None:
+    def test_two_failed_invocations_have_distinct_keys(self) -> None:
         if IS_ROOT:
             self.skipTest("this run is root")
         alert = self.alert()
@@ -871,19 +871,6 @@ class AgentClean(unittest.TestCase):
                              AGENT_CLEAN_FREE_GIB="0", INVOCATION_ID=invocation, **alert)
             self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         first, second = [p["notification"] for p in published(self.gcloud)]
-        # The sink claims the sanitized key and UTC publish day. Both publishes and the retry
-        # are on the same day; model that claim here without posting to the real Slack channel.
-        def claim(notification: dict) -> str:
-            return re.sub(r"[^A-Za-z0-9._-]", "_", notification["key"][:120]) + "/same-day"
-
-        claims: set[str] = set()
-        posted: list[dict] = []
-        for delivery in (first, first, first, second):
-            key = claim(delivery)
-            if key not in claims:
-                claims.add(key)
-                posted.append(delivery)
-        self.assertEqual(posted, [first, second])
         self.assertEqual(first["key"], f"agent-clean/{HOST}/failed/11111111111111111111111111111111")
         self.assertEqual(second["key"], f"agent-clean/{HOST}/failed/22222222222222222222222222222222")
 
@@ -937,8 +924,7 @@ class AgentClean(unittest.TestCase):
         self.assertIn(f"would remove {out}", r.stdout)
         [post] = published(self.gcloud)
         notification = post["notification"]
-        self.assertEqual(notification["program"], "agent-clean")
-        self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/disk-low/[0-9a-f.]+$")
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/disk-low"))
         self.assertRegex(notification["summary"],
                          rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
         self.assertIn("It removed 1 and kept", notification["summary"])
@@ -1040,9 +1026,8 @@ class AgentClean(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(listener.posts, [], r.stdout + r.stderr)
                 self.assertFalse(record.exists(), record.read_text(encoding="utf-8") if record.exists() else "")
-                [post] = published(self.gcloud)
-                self.assertRegex(post["notification"]["key"],
-                                 rf"^agent-clean/{re.escape(HOST)}/disk-low/[0-9a-f.]+$")
+                self.assertEqual([p["notification"]["key"] for p in published(self.gcloud)],
+                                 [f"agent-clean/{HOST}/disk-low"], r.stdout + r.stderr)
 
     def test_a_run_by_hand_posts_nothing_and_logs_nothing(self) -> None:
         r = self.clean("buck2", AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.alert())
@@ -7345,6 +7330,14 @@ class InProcess(unittest.TestCase):
 
         _ = stack.enter_context(mock.patch.object(self.m, "alert_command", as_this_user))
         return stack
+
+    def test_low_disk_from_two_invocations_uses_one_condition_key(self) -> None:
+        with self.posting():
+            for invocation in ("11111111111111111111111111111111", "22222222222222222222222222222222"):
+                with mock.patch.dict(os.environ, {"INVOCATION_ID": invocation}):
+                    self.m.notice([], True, ["disk 1 GiB free"], 300, "", 1.0)
+        keys = [p["notification"]["key"] for p in published(self.root / "gcloud")]
+        self.assertEqual(keys, [f"agent-clean/{HOST}/disk-low"] * 2)
 
     def test_a_spent_wait_ends_the_run_and_posts(self) -> None:
         # Sol's check of 8d297b71: main cleared the pause between steps, so stale-tmp deleted on, two

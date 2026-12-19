@@ -247,10 +247,11 @@ A step that raises, or a run systemd stops at its time limit, still writes its l
 
 It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
 15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
-`agent-clean`, under `agent-clean/<host>/<failed|disk-low>/<run>`. The run is systemd's
-`INVOCATION_ID`, or the run's start time when systemd did not provide one. The sink posts separate
-runs separately and deduplicates retries published on the same UTC day. It sends nothing to the
-box's sessions. It posts through the box user's own copy
+`agent-clean`, under `agent-clean/<host>/failed/<run>` for a failed run and
+`agent-clean/<host>/disk-low` for low disk. The run is systemd's `INVOCATION_ID`, or the run's start
+time when systemd did not provide one. The sink posts separate failed runs separately, and
+deduplicates repeated low-disk notices and retries published on the same UTC day. It sends nothing
+to the box's sessions. It posts through the box user's own copy
 of the helper, `~/.dotfiles/scripts/fleet-alert`, with the message on its stdin. Root runs the
 helper as the box user, through `runuser` in a clean environment of that user's whose `PATH` holds
 `/usr/bin`, where `gcloud` is, never as root, so it takes the default route (below) and publishes
