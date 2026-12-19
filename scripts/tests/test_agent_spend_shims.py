@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """shims/claude and shims/codex: the model-spend environment (scripts/agent-spend-env.sh), then the real binary.
 
-A claude a script or a session's bash tool starts by name inherits its omp parent's collector and
-OTEL_LOGS_EXPORTER=none; through the shim it gets Claude Code's telemetry switches and the project the parent
-session's file names, and no header: the collector's tailnet endpoint takes no token (dispatch://INFRA-832). It loses a
-generic, metrics, traces or logs header it inherited, and so does Codex (Codex's built-in metrics exporter would send a
-generic or metrics header to OpenAI). A caller on a different collector keeps everything. The shim takes the first
+A claude a script or a session's bash tool starts by name inherits its omp parent's collector,
+OTEL_LOGS_EXPORTER=none and omp's content switch; through the shim it gets Claude Code's telemetry and span switches
+(its spans, with tool details and tool content, go to the collector, which sends them to Langfuse,
+dispatch://INFRA-9284), loses omp's switch, and gets the project the parent session's file names, and no header: the
+collector's tailnet endpoint takes no token (dispatch://INFRA-832). It loses a generic, metrics, traces or logs header
+it inherited, and so does Codex (Codex's built-in metrics exporter would send a generic or metrics header to OpenAI),
+which loses every harness's switches. A caller on a different collector keeps everything. The shim takes the first
 real binary past its own PATH entry, never mise's shims dir (which hands the call back to PATH) or another shims/ copy,
 and hands it its arguments and PATH unchanged.
 
@@ -42,6 +44,10 @@ KEYS = (
     "OTEL_TRACES_EXPORTER",
     "OTEL_METRICS_EXPORTER",
     "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+    "OTEL_LOG_TOOL_DETAILS",
+    "OTEL_LOG_TOOL_CONTENT",
+    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
 )
 
 
@@ -103,6 +109,7 @@ class AgentSpendShimTest(unittest.TestCase):
                 "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "Authorization=Bearer t0ken",
                 "OTEL_RESOURCE_ATTRIBUTES": "theorem.project=binary-equivalence,theorem.person=sami@theorem.dev",
                 "OTEL_LOGS_EXPORTER": "none",
+                "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "true",
                 "THEOREM_PROJECT": "binary-equivalence",
                 "OMP_SESSION_ID": PARENT,
             },
@@ -113,8 +120,11 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["ARGS"], "-p say ok")
         self.assertEqual(out["PATH"], self.path)
         self.assertEqual(out["CLAUDE_CODE_ENABLE_TELEMETRY"], "1")
+        self.assertEqual(out["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"], "1")
         self.assertEqual(out["OTEL_LOGS_EXPORTER"], "otlp")
-        self.assertEqual(out["OTEL_TRACES_EXPORTER"], "none")
+        self.assertEqual(out["OTEL_TRACES_EXPORTER"], "otlp")
+        self.assertEqual((out["OTEL_LOG_TOOL_DETAILS"], out["OTEL_LOG_TOOL_CONTENT"]), ("1", "1"))
+        self.assertEqual(out["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"], "<unset>")
         self.assertEqual(out["OTEL_METRICS_EXPORTER"], "none")
         self.assertEqual(out["OTEL_EXPORTER_OTLP_ENDPOINT"], ENDPOINT)
         self.assertEqual(out["OTEL_EXPORTER_OTLP_HEADERS"], "<unset>")
@@ -147,7 +157,9 @@ class AgentSpendShimTest(unittest.TestCase):
         out = self.run_shim(
             "codex",
             {"OMP_SESSION_ID": PARENT, "OTEL_LOGS_EXPORTER": "none", "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer x",
-             "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "Authorization=Bearer x"},
+             "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "Authorization=Bearer x",
+             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "true", "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+             "OTEL_LOG_TOOL_DETAILS": "1", "OTEL_LOG_TOOL_CONTENT": "1"},
             "exec",
             "hi",
         )
@@ -155,6 +167,9 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=oss-verify,theorem.person=sami@theorem.dev")
         self.assertEqual(out["OTEL_LOGS_EXPORTER"], "<unset>")
         self.assertEqual(out["CLAUDE_CODE_ENABLE_TELEMETRY"], "<unset>")
+        for k in ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT",
+                  "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"):
+            self.assertEqual(out[k], "<unset>", k)
         self.assertEqual((out["OTEL_EXPORTER_OTLP_HEADERS"], out["OTEL_EXPORTER_OTLP_METRICS_HEADERS"]), ("<unset>", "<unset>"))
 
     def test_no_endpoint_file_runs_claude_untouched(self) -> None:
@@ -178,9 +193,10 @@ class AgentSpendShimTest(unittest.TestCase):
 
 class TrackedClaudeSettingsTest(unittest.TestCase):
     """The tracked .claude/settings.json (every machine's CLAUDE_CONFIG_DIR, .bashrc) makes a claude started by its
-    path record its spend: telemetry on, logs only, to the collector's tailnet endpoint (svc:spend's tailnet address,
-    http:// and an IPv4 address in 100.64.0.0/10), content
-    capture off, the four header variables emptied, and no otelHeadersHelper, so the file holds no token and no
+    path record its spend: telemetry on, logs and spans to the collector's tailnet endpoint (svc:spend's tailnet
+    address, http:// and an IPv4 address in 100.64.0.0/10), its spans with tool details and tool content, which the
+    collector sends to Langfuse (dispatch://INFRA-9284), and no prompt or reply text, which the model gateway records,
+    metrics off, the four header variables emptied, and no otelHeadersHelper, so the file holds no token and no
     machine's path. The tailnet endpoint takes no token (dispatch://INFRA-832); a machine off the tailnet cannot reach
     it. The address is svc:spend's, bootstrap's output spendCollectorTailnetUrl of the 2026-10-31 06:48Z apply."""
 
@@ -192,16 +208,19 @@ class TrackedClaudeSettingsTest(unittest.TestCase):
         env = settings["env"]
         self.assertNotIn("otelHeadersHelper", settings)
         self.assertEqual(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1")
+        self.assertEqual(env["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"], "1")
         self.assertEqual((env["OTEL_LOGS_EXPORTER"], env["OTEL_TRACES_EXPORTER"], env["OTEL_METRICS_EXPORTER"]),
-                         ("otlp", "none", "none"))
+                         ("otlp", "otlp", "none"))
         self.assertRegex(env["OTEL_EXPORTER_OTLP_ENDPOINT"],
                          r"^http://100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])(\.[0-9]{1,3}){2}$")
         self.assertEqual(env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"], env["OTEL_EXPORTER_OTLP_ENDPOINT"] + "/v1/logs")
         for k in ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
                   "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "OTEL_LOG_RAW_API_BODIES", "BETA_TRACING_ENDPOINT"):
             self.assertEqual(env[k], "", k)
-        for k in ("OTEL_LOG_USER_PROMPTS", "OTEL_LOG_ASSISTANT_RESPONSES", "OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT"):
+        for k in ("OTEL_LOG_USER_PROMPTS", "OTEL_LOG_ASSISTANT_RESPONSES"):
             self.assertEqual(env[k], "0", k)
+        for k in ("OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT"):
+            self.assertEqual(env[k], "1", k)
         self.assertNotIn("OTEL_RESOURCE_ATTRIBUTES", env)  # a settings env would override every launcher's tags
         self.assertNotIn("Bearer", text)
         self.assertNotIn("agent-spend", text)
