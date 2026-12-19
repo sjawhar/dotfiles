@@ -98,8 +98,13 @@ linux-sandbox, which mounts for each action) is tried again at once, up to 200 t
 10 ms, until 2 s have passed since its first `EAGAIN` (`OPENAT2_EAGAIN_SECONDS`): measured in a
 live Bazel sandbox, `EAGAIN` comes in bursts that clear within milliseconds (the worst of 2,000
 lookups needed 94 tries in a row over 11.07 ms). A read of `/proc` spends 60 s on `EAGAIN` in all
-(`OPENAT2_EAGAIN_SCAN_SECONDS`); after that a lookup that meets it fails. A lookup still answering
-`EAGAIN` makes the read not complete. A
+(`OPENAT2_EAGAIN_SCAN_SECONDS`); after that a lookup that meets it fails. An exhausted `openat2`
+lookup raises `EAGAIN`. `stat_in_root` (a path a process names, looked up in its own root) passes it
+to the scan, which makes the read not complete for a live thread: as root always, and without root
+unless the lookup was the check of a held object whose name the scan does not already doubt.
+`walk_from` (an argument or environment path walked from a thread's root or working directory)
+falls back to its part-by-part walk, which does not use `openat2`, and only that walk's own failure
+makes the read not complete. A
 network namespace's unix sockets are read as the list above says. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
 memory, files and working directory), holds nothing and is skipped. A process's open files and maps
