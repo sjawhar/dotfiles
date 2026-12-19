@@ -14,9 +14,9 @@
 #      says what each cleaner gave back. It records as skipped, with the reason, a step whose
 #      target is not on this machine;
 #   3. writes one human line to the journal and one JSON object to the log;
-#   4. alerts the box-health lead over Envoy when a cleaner has failed three runs in a row, and when
-#      the run freed nothing at all on three days running, which is what a cleaner that has
-#      quietly stopped working looks like from outside; in no other case.
+#   4. alerts the box's owner over Envoy when a cleaner has failed three runs in a row, and when the
+#      run freed nothing at all on three days running, which is what a cleaner that has quietly
+#      stopped working looks like from outside; in no other case.
 #
 # A step that fails is counted, said, and does not stop the rest: a broken tmp-empty-prune must
 # not keep /tmp from being swept. unit-health-watch reports the unit itself if a run never ends.
@@ -54,16 +54,16 @@ ENVOY_SECONDS=60
 # Each step is killed at this.
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 
-# Where a box-health notice goes. `lead-box-health` is an Envoy TOPIC NAME, not a standing lead:
-# Sami ended standing leads on 2026-11-09 (dispatch://INFRA-2397). The name stays until the
-# INFRA-2397 tree renames it together with its callers - the agent-session watch (#2824),
-# unit-health-watch, load-swap-watch, disk-fill-watch and agentbox all publish here, so renaming
-# it alone silently drops their reports, which is how they were lost until 20:13Z that day.
-BOX_HEALTH_TOPIC="notifications.role.lead-box-health"
-# Fallback when nobody holds the topic. One specific session, not a role: it is whoever last
-# watched this box, and it may well be gone. A notice that reaches nobody is the expected
-# outcome here, not a fault to work around.
-BOX_HEALTH_FALLBACK_SESSION="01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+# Where a notice goes: the Envoy role of the box's owner, and no session id. The owner is the cloud
+# fan, whose area is the infrastructure agents run on, VMs among them (dispatch://INFRA-7300/spec,
+# approved at version 13). A session id names one session, which ends; a role passes to its next
+# holder.
+OWNER_ROLE="superfan-cloud"
+OWNER_TOPIC="notifications.role.$OWNER_ROLE"
+# The Envoy CLI's words when the listener answers a role publish 202 (scripts/envoy, pinned by
+# scripts/tests/test_envoy_send.py): no live session holds the role, and the listener keeps the copy
+# for the role's next holder for one hour. Nobody has the notice now, though the send did not fail.
+NOT_TAKEN_ANSWER="with HTTP 202, not 200"
 # One Envoy notice, and the detail is in the log this names. The sibling watches use 600.
 MESSAGE_LIMIT=600
 # Days of freeing nothing before the second rule speaks. Three, not one: a box whose temporary
@@ -235,8 +235,9 @@ json_string() { # minimal JSON escaping for the strings this writes
 #   step_fails         per step, how many attempted runs in a row it has failed
 #   step_last_exit     per step, the exit of its last attempted run, for the message
 #   step_alerted       per step, the streak its alert last went out at
+#   notices_not_taken  how many notices no session took because nobody held the owner's role
 declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED
-zero_days=0 alerted_at=0 zero_checked_at=0
+zero_days=0 alerted_at=0 zero_checked_at=0 notices_not_taken=0
 
 load_state() {
     [[ -r "$state_file" ]] || return 0
@@ -249,6 +250,7 @@ load_state() {
             zero_days) zero_days="$name" ;;
             alerted_at) alerted_at="$name" ;;
             zero_checked_at) zero_checked_at="$name" ;;
+            not_taken) notices_not_taken="$name" ;;
             fail) STEP_FAILS["$name"]="$value" ;;
             exit) STEP_LAST_EXIT["$name"]="$value" ;;
             alerted) STEP_ALERTED["$name"]="$value" ;;
@@ -264,6 +266,7 @@ except Exception:
 steps = set(sys.argv[2:])
 print("zero_days", int(data.get("zero_days", 0)))
 print("alerted_at", int(data.get("alerted_at_days", 0)))
+print("not_taken", int(data.get("notices_not_taken", 0)))
 # Older state may lack zero_checked_at; take its "at" so that observation is not counted again today.
 checked_at = data.get("zero_checked_at")
 if checked_at is None:
@@ -291,13 +294,14 @@ write_state() {
         printf '%s\t%d\t%d\t%d\n' "$name" "${STEP_FAILS[$name]:-0}" \
             "${STEP_LAST_EXIT[$name]:-0}" "${STEP_ALERTED[$name]:-0}"
     done >"$steps"
-    python3 -c "$WRITE_STATE_PY" "$state_file" "$(stamp)" "$zero_days" "$alerted_at" "$zero_checked_at" "$steps"
+    python3 -c "$WRITE_STATE_PY" "$state_file" "$(stamp)" "$zero_days" "$alerted_at" "$zero_checked_at" "$steps" \
+        "$notices_not_taken"
     rm -f "$steps"
 }
 
 read -r -d '' WRITE_STATE_PY <<'PY' || true
 import json, sys
-path, at, zero_days, alerted_at, zero_checked_at, steps = sys.argv[1:7]
+path, at, zero_days, alerted_at, zero_checked_at, steps, not_taken = sys.argv[1:8]
 fails, exits, alerted = {}, {}, {}
 for line in open(steps):
     parts = line.rstrip("\n").split("\t")
@@ -313,6 +317,7 @@ json.dump({
     "step_fails": fails,
     "step_last_exit": exits,
     "step_alerted": alerted,
+    "notices_not_taken": int(not_taken),
 }, open(path, "w"), indent=1, sort_keys=True)
 open(path, "a").write("\n")
 PY
@@ -321,8 +326,8 @@ PY
 # Exit 0 only when the CLI did, which it does only when the listener answers 200: a role publish
 # that no live session holds is answered 202, and the listener keeps the copy for the role's next
 # holder for one hour (cybermonklabs/legion#4079), so nobody has the alert now; the CLI exits 1 on
-# it, and the SRE's session must still be told, as on a 404. On a failure, envoy_failure holds the
-# exit status and the last line of the CLI's stderr, never all of it; the CLI's error about an answer
+# it, and its error says so in NOT_TAKEN_ANSWER's words. On a failure, envoy_failure holds the exit
+# status and the last line of the CLI's stderr, never all of it; the CLI's error about an answer
 # quotes the listener's reply, so the line can hold the end of one. The stderr of a run that sent (a
 # note that the request carried no credential, and why) is said. Its stdout, the reply to a request
 # that was taken, never is.
@@ -343,20 +348,25 @@ envoyed() {
     return 1
 }
 
-# tell MESSAGE: the role topic, and the SRE's session when nothing holds the role. Failing to
-# send is said in the journal and never swallowed: an alert nobody got is the thing this job
-# exists to prevent.
+# tell MESSAGE: the owner's role, and nowhere else. What came of it is said, and the status says it
+# too: 0 when the role's holder took it; 2 when no live session holds the role (202), said as NOT
+# TAKEN and counted in notices_not_taken, which is not a failure to send; 1 when it was not sent, said
+# as COULD NOT SEND. Neither 1 nor 2 counts as said, so a later run says it again: an alert nobody got
+# is the thing this job exists to prevent.
 tell() {
-    local message="$1" published=""
+    local message="$1"
     message="${message:0:$MESSAGE_LIMIT}"
-    if ! envoyed "$message" notify --message-file - "$BOX_HEALTH_TOPIC"; then
-        published="$envoy_failure"
-        if ! envoyed "$message" send --source envoy --message-file - "$BOX_HEALTH_FALLBACK_SESSION"; then
-            say "COULD NOT SEND over Envoy: publish: $published; send: $envoy_failure: $message" >&2
-            return 1
-        fi
+    if envoyed "$message" notify --message-file - "$OWNER_TOPIC"; then
+        say "told the box's owner, Envoy role $OWNER_ROLE: $message"
+        return 0
     fi
-    say "told the box-health lead: $message"
+    if [[ "$envoy_failure" == *"$NOT_TAKEN_ANSWER"* ]]; then
+        notices_not_taken=$((notices_not_taken + 1))
+        say "NOT TAKEN: no live session holds Envoy role $OWNER_ROLE, so nobody has this notice now ($notices_not_taken so far). The listener answered 202 and keeps it for the role's next holder for one hour; the send itself did not fail: $message" >&2
+        return 2
+    fi
+    say "COULD NOT SEND over Envoy: $envoy_failure: $message" >&2
+    return 1
 }
 
 if [[ "$report" == yes ]]; then

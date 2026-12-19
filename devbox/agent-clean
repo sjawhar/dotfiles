@@ -201,22 +201,30 @@ in all for the run; past that the step stops, "paused out on memory pressure", k
 had not yet decided, and the run ends there: no later step runs, and the run fails.
 
 With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes and
-keeps by reason, and the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme)
-before and after. With AGENT_CLEAN_NOTIFY=1 it tells the box-health lead over Envoy, as the
-15-minute pass did for a disk under its floor, when the run fails or a disk has under
-AGENT_CLEAN_FREE_GIB (300) GiB free after it. It sends through the box user's own Envoy CLI,
-AGENT_CLEAN_ENVOY (~/.dotfiles/scripts/envoy in that user's home), with the message on its stdin:
-`envoy notify` to the role's topic, then, when that exits nonzero (a role nobody holds is answered
-202), `envoy send --source envoy` to the SRE's session. As root the CLI runs as the box user, never
-as root: through runuser, in a clean environment of that user's (HOME, USER, LOGNAME, a PATH of that
-home's tools, LANG), so each request carries the broker credential `dispatch envoy-credential` mints
-for that user's sessionless send, as the user's own timers' notices do. Otherwise it runs as this
-user, in this environment. Each run is cut off after AGENT_CLEAN_ENVOY_SECONDS (60: the CLI's own
-30 s request limit, and the mint of the request's credential). A notice that cannot be sent says
-each run's exit status and the last line of its stderr, never all of it. The CLI prints no credential
-of its own, but its error about an answer quotes the listener's reply, so that line can hold the end
-of a reply, as it does for every caller of the CLI. Such a notice never fails the run or keeps its
-log line from being written.
+keeps by reason, the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme) before
+and after, what came of its notice (`told`), and how many notices nobody took, counted across runs
+(`not_taken`). With AGENT_CLEAN_NOTIFY=1 it tells the box's owner over Envoy, as the 15-minute pass
+did for a disk under its floor, when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300)
+GiB free after it. The owner is the cloud fan, whose area is the infrastructure agents run on, VMs
+among them (dispatch://INFRA-7300/spec, approved at version 13): the notice goes to its Envoy role,
+`superfan-cloud`, and to no session id, since a session ends and a role passes to its next holder.
+It sends through the box user's own Envoy CLI, AGENT_CLEAN_ENVOY (~/.dotfiles/scripts/envoy in that
+user's home), with the message on its stdin: one `envoy notify` to the role's topic. As root the CLI
+runs as the box user, never as root: through runuser, in a clean environment of that user's (HOME,
+USER, LOGNAME, a PATH of that home's tools, LANG), so each request carries the broker credential
+`dispatch envoy-credential` mints for that user's sessionless send, as the user's own timers'
+notices do. Otherwise it runs as this user, in this environment. Each run is cut off after
+AGENT_CLEAN_ENVOY_SECONDS (60: the CLI's own 30 s request limit, and the mint of the request's
+credential).
+
+What came of a notice is said, and is one of three. The role's holder took it (the listener answered
+200): `told the box's owner`. Nobody holds the role (202): the listener keeps the notice for the
+role's next holder for one hour, so nobody has it now, but the send did not fail; that is said as
+NOT TAKEN and counted, and nothing is sent anywhere else. It was not sent (any other answer, no
+answer, or a credential that could not be minted): COULD NOT SEND, with the CLI's exit status and
+the last line of its stderr, never all of it. The CLI prints no credential of its own, but its error
+about an answer quotes the listener's reply, so that line can hold the end of a reply, as it does
+for every caller of the CLI. No notice fails the run or keeps its log line from being written.
 
 Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
@@ -251,7 +259,7 @@ import time
 import traceback
 from collections import Counter
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 ROOT = os.geteuid() == 0
 USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
@@ -283,10 +291,17 @@ MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z]
 # on missing cache entries meanwhile (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1).
 SHARED_GOCACHE = "gocache"
 
-# Envoy, as devbox/box-cleanup's tell() reaches it: the box-health lead's role topic, and the SRE's
-# session when nothing holds the role.
-BOX_HEALTH_TOPIC = "notifications.role.lead-box-health"
-BOX_HEALTH_FALLBACK_SESSION = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+# Envoy, as devbox/box-cleanup's tell() reaches it: the role of the box's owner, the cloud fan
+# (dispatch://INFRA-7300/spec, approved at version 13), and no session id.
+OWNER_ROLE = "superfan-cloud"
+OWNER_TOPIC = f"notifications.role.{OWNER_ROLE}"
+# The Envoy CLI's words when the listener answers a role publish 202 (scripts/envoy; test_envoy_send.py
+# pins them): no live session holds the role, and the listener keeps the copy for the role's next
+# holder for one hour. Nobody has the notice now, though the send did not fail.
+NOT_TAKEN_ANSWER = "with HTTP 202, not 200"
+# How the log's `told` starts for a notice nobody took, and for one that was not sent.
+NOT_TAKEN = "NOT TAKEN: "
+NOT_SENT = "COULD NOT SEND: "
 MESSAGE_LIMIT = 600
 
 
@@ -3374,22 +3389,25 @@ def envoyed(args: list[str], message: str) -> str:
     return said + (f": {lines[-1]}" if lines else "")
 
 
-def tell(message: str) -> bool:
-    """MESSAGE to the box-health lead's role topic, and to the SRE's session when nothing holds the
-    role, each through the box user's Envoy CLI (envoyed). A failure to send is said, never
-    swallowed."""
+def tell(message: str) -> str:
+    """MESSAGE to the role of the box's owner (OWNER_TOPIC) through the box user's Envoy CLI (envoyed),
+    and what the log records of it, which is also said: MESSAGE when the role's holder took it;
+    NOT_TAKEN and MESSAGE when no live session holds the role, which the listener answers 202, keeping
+    the notice for the role's next holder for one hour, so nobody has it now though the send did not
+    fail; NOT_SENT and MESSAGE when it was not sent. Nothing goes on to a session id: a session ends,
+    and the role is the owner."""
     message = message[:MESSAGE_LIMIT]
-    published = envoyed(["notify", "--message-file", "-", BOX_HEALTH_TOPIC], message)
-    # Not taken by the role (the CLI exits 1 on its 202), or not sent at all: the SRE's session is told
-    # instead.
-    sent = published and envoyed(["send", "--source", "envoy", "--message-file", "-", BOX_HEALTH_FALLBACK_SESSION],
-                                 message)
-    if sent:
-        print(f"agent-clean: COULD NOT SEND over Envoy: publish: {published}; send: {sent}: {message}",
-              file=sys.stderr, flush=True)
-        return False
-    say(f"told the box-health lead: {message}")
-    return True
+    published = envoyed(["notify", "--message-file", "-", OWNER_TOPIC], message)
+    if not published:
+        say(f"told the box's owner, Envoy role {OWNER_ROLE}: {message}")
+        return message
+    if NOT_TAKEN_ANSWER in published:
+        print(f"agent-clean: NOT TAKEN: no live session holds Envoy role {OWNER_ROLE}, so nobody has this notice "
+              "now. The listener answered 202 and keeps it for the role's next holder for one hour; the send "
+              f"itself did not fail: {message}", file=sys.stderr, flush=True)
+        return NOT_TAKEN + message
+    print(f"agent-clean: COULD NOT SEND over Envoy: {published}: {message}", file=sys.stderr, flush=True)
+    return NOT_SENT + message
 
 
 def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]]) -> None:
@@ -3420,15 +3438,28 @@ def notice(steps: list[Step], low: list[str], floor: int, log: str) -> str:
         message = (f"{head} on {socket.gethostname().split('.')[0]}: {'; '.join(facts)}. It removed "
                    f"{sum(s.removed for s in steps)}{f' ({gb(files)} GB of files)' if files else ''} and kept "
                    f"{dict(kept.most_common(4))}. Read {log or 'its output'} and `journalctl -u agent-clean`.")
-        return message if tell(message) else f"COULD NOT SEND: {message}"
+        return tell(message)
     except Exception as e:  # noqa: BLE001 - the report never fails the run, and the log line is still written
         print(f"agent-clean: COULD NOT SEND the notice: {type(e).__name__}", file=sys.stderr, flush=True)
-        return f"COULD NOT SEND: {type(e).__name__} while it was sent"
+        return f"{NOT_SENT}{type(e).__name__} while it was sent"
+
+
+def not_taken_so_far(f: IO[str]) -> int:
+    """The count of notices nobody took, as the last line of the log open as F that carries one has it:
+    0 when none does (a new log, or one written before the count). A line that does not parse is
+    passed over, so it cannot reset the count."""
+    _ = f.seek(0)
+    for raw in reversed(f.read().splitlines()):  # read whole, so the append that follows is a plain write
+        try:
+            return int(json.loads(raw)["not_taken"])
+        except (ValueError, KeyError, TypeError):
+            continue
+    return 0
 
 
 def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]],
                 after: dict[str, tuple[int, int]], told: str | None, log: str) -> None:
-    """The run's line in LOG."""
+    """The run's line in LOG, with the count of notices nobody took, this run's among them."""
     line = {
         "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "seconds": int(time.time() - started),
@@ -3442,8 +3473,9 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
     }
     try:
         os.makedirs(os.path.dirname(log) or ".", exist_ok=True)
-        with open(log, "a", encoding="utf-8") as f:
+        with open(log, "a+", encoding="utf-8") as f:  # a+ reads the count, and still only appends
             fcntl.flock(f, fcntl.LOCK_EX)
+            line["not_taken"] = not_taken_so_far(f) + (1 if told is not None and told.startswith(NOT_TAKEN) else 0)
             _ = f.write(json.dumps(line, sort_keys=True) + "\n")
     except OSError as e:
         print(f"agent-clean: cannot append to {log}: {e}", file=sys.stderr, flush=True)

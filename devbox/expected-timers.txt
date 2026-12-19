@@ -99,7 +99,7 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # report-only session-tmp-reap) one after another, with one log. Caches, worktrees, build outputs
 # and Docker are an agent's to clean by hand (devbox/box-cleanup.md). max_run is the unit's own
 # TimeoutStartSec: three steps, one after another, each killed at 30 min.
-box-cleanup.timer         max_run=2h     # owner: box-health lead. Daily: the temporary-file sweeps.
+box-cleanup.timer         max_run=2h     # owner: the cloud fan (Envoy role superfan-cloud). Daily: the temporary-file sweeps.
 
 # --- model routes ---
 # No timer. Every gateway provider mints this machine's own Google identity token when omp asks

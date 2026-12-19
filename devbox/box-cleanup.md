@@ -132,7 +132,7 @@ lock. Before each directory it removes, and every 500 entries `stale-tmp` walks,
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
-run ends: no later step runs, and the run fails and tells the box-health lead. The unit runs at
+run ends: no later step runs, and the run fails and tells the box's owner. The unit runs at
 `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so the
 page cache and slab its walks and removals fill are reclaimed before any other process's memory. The lock,
 the thresholds and the cap are settings (`devbox/agent-clean`'s header).
@@ -160,22 +160,30 @@ limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
-directories `stale-tmp` did not enter and why, and the free and total bytes of `/mnt/scratch` and
-`/mnt/nvme` before and after. `journalctl -u agent-clean` has every line it printed.
+directories `stale-tmp` did not enter and why, the free and total bytes of `/mnt/scratch` and
+`/mnt/nvme` before and after, what came of the run's notice (`told`), and how many notices nobody
+took, counted across runs (`not_taken`). `journalctl -u agent-clean` has every line it printed.
 
 A step that raises, or a run systemd stops at its time limit, still writes its line, with the error, and still speaks; the run then exits 1.
 
 It speaks only when the run fails or either disk has under 300 GiB free after it, over Envoy, as the
-removed 15-minute pass did for a disk under its floor: to `notifications.role.lead-box-health`,
-falling back to the SRE's session when nobody holds the role. It sends nothing to the box's
-sessions. It sends through the box user's own Envoy CLI, `~/.dotfiles/scripts/envoy`, with the
-message on its stdin: `envoy notify` to the role, then `envoy send --source envoy` to the SRE's
-session. Root runs the CLI as the box user, through `runuser` in a clean environment of that
-user's, never as root, so each request carries the broker credential `dispatch envoy-credential`
-mints for that user's sessionless send, as the user's own timers' notices do. Before INFRA-7414 the
-service posted to the hub itself, and a root service has no session to trade for a token, so the
-hub logged each of its notices with no credential. A notice that cannot be sent is logged with each
-CLI run's exit status and the last line of its stderr, and never fails the run.
+removed 15-minute pass did for a disk under its floor: to the box's owner, the Envoy role
+`superfan-cloud` (below), and to no session id. It sends nothing to the box's sessions. It sends
+through the box user's own Envoy CLI, `~/.dotfiles/scripts/envoy`, with the message on its stdin:
+one `envoy notify` to the role. Root runs the CLI as the box user, through `runuser` in a clean
+environment of that user's, never as root, so each request carries the broker credential `dispatch
+envoy-credential` mints for that user's sessionless send, as the user's own timers' notices do.
+Before INFRA-7414 the service posted to the hub itself, and a root service has no session to trade
+for a token, so the hub logged each of its notices with no credential. What came of a notice is
+said, as for the daily sweeps (below), and no notice fails the run.
+
+**The box's owner** is the cloud fan: its area is the infrastructure that agents run on, VMs among
+them, and it holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at version 13).
+Both timers notify its Envoy role, `superfan-cloud`, whose holder takes a message to it. A notice
+goes to the role and never to a session id: a session ends, and a role passes to its next holder.
+Before 2026-12-19 both sent to `notifications.role.lead-box-health`, the role of a standing lead that
+ended (dispatch://INFRA-2397), which no session held, and then to a fixed session that had ended: the
+hub answered the one 202 and the other 404, so their notices reached nobody.
 
 ## The daily sweeps (`box-cleanup.timer`)
 
@@ -204,18 +212,25 @@ nothing to the run's total. **`moved` is what that filesystem did while the step
 session writes to these disks, so it can read negative, and it is never attributed to the step.
 
 The state, `~/.local/state/box-cleanup/state.json`, holds each step's failure streak, last exit and
-alert, and the freed-nothing count. The state of a step the script no longer has is dropped at the
-next run.
+alert, the freed-nothing count, and how many notices nobody took (`notices_not_taken`). The state of
+a step the script no longer has is dropped at the next run.
 
 ### When it speaks
 
-Over Envoy, to `notifications.role.lead-box-health`, falling back to the SRE's session when nobody
-holds the role. It sends through the user's Envoy CLI beside it, `scripts/envoy` (`envoy notify`,
-then `envoy send --source envoy`, the message on stdin), which reads where Envoy is from the user's
-`envoy.json` and gives each request the broker credential `dispatch envoy-credential` mints for the
-user's sessionless send. Before INFRA-7414 it posted to the hub itself, with no credential. A notice
-that cannot be sent is said as `COULD NOT SEND`, with each CLI run's exit status and the last line
-of its stderr. It speaks:
+Over Envoy, to the box's owner, the Envoy role `superfan-cloud` (above), and to no session id. It
+sends through the user's Envoy CLI beside it, `scripts/envoy` (one `envoy notify`, the message on
+stdin), which reads where Envoy is from the user's `envoy.json` and gives each request the broker
+credential `dispatch envoy-credential` mints for the user's sessionless send. Before INFRA-7414 it
+posted to the hub itself, with no credential. What came of a notice is said, and is one of three:
+
+- **Taken**: the role's holder took it (the listener answered 200): `told the box's owner`.
+- **NOT TAKEN**: no live session holds the role. The listener answers 202 and keeps the notice for
+  the role's next holder for one hour, so nobody has it now, but the send did not fail. It is said
+  as `NOT TAKEN`, counted, and sent nowhere else.
+- **COULD NOT SEND**: it was not sent (any other answer, no answer, or a credential that could not
+  be minted), said with the CLI run's exit status and the last line of its stderr.
+
+It speaks:
 
 1. **A cleaner has stopped working**: a step has failed three attempted runs in a row.
 2. **The cleaning freed nothing for three days**: three daily observations in a row in which the
@@ -223,9 +238,10 @@ of its stderr. It speaks:
    reported, does not count. Observations count once per UTC day, so the timer's jitter skips no
    day and a second run by hand the same day does not count again.
 
-Both notices repeat only when their count doubles. `unit-health-watch` reports a run that fails or
-never ends, using the timer's `max_run` in `devbox/expected-timers.txt`, which is the unit's
-`TimeoutStartSec` (2 h).
+Both notices repeat only when their count doubles. A notice nobody took, or one that could not be
+sent, does not count as said, so the next run that qualifies says it again. `unit-health-watch`
+reports a run that fails or never ends, using the timer's `max_run` in
+`devbox/expected-timers.txt`, which is the unit's `TimeoutStartSec` (2 h).
 
 ### Running it by hand
 
