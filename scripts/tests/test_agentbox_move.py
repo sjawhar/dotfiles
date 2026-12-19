@@ -26,6 +26,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import stat
 import shlex
 import shutil
@@ -48,6 +49,18 @@ ENVOY_RECORD = (
     'printf "%s\\n" "$@" >>"$STUB_ENVOY"; '
     'if [[ " $* " == *" --message-file - "* ]]; then cat >>"$STUB_ENVOY"; fi'
 )
+
+# Where a notice about the box goes: the Envoy role of the box's owner, the cloud fan
+# (dispatch://INFRA-7300/spec, approved at version 13), and never a fixed session id.
+OWNER_TOPIC = "notifications.role.superfan-cloud"
+
+
+def envoy_targets(record: str) -> tuple[list[str], list[str]]:
+    """The session ids `envoy send` was given, and the topics `envoy notify` was given, in a
+    STUB_ENVOY record."""
+    sends = re.findall(r"(?m)^send\n(?:--source\nenvoy\n)?--message-file\n-\n(.+)$", record)
+    topics = re.findall(r"(?m)^notify\n--message-file\n-\n(.+)$", record)
+    return sends, topics
 
 
 def bun_dirs() -> list[str]:
@@ -2961,9 +2974,12 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn("refused, nothing was hung up", run.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
-        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("did NOT start and these sessions were not hung up", sent)
-        self.assertIn(self.TO, sent)
+        sends, topics = envoy_targets(sent)
+        # The box's owner by its role, the session itself, and no fixed session id.
+        self.assertEqual(topics, [OWNER_TOPIC], sent)
+        self.assertEqual(set(sends), {self.TO}, sent)
+        self.assertNotIn("lead-box-health", sent)
 
     def test_a_moved_session_keeps_the_name_of_the_window_it_came_from(self) -> None:
         """A stream's windows are named for the stream and pilot.py counts a stream's sessions by
@@ -3243,7 +3259,10 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"{self.TO}: service Ticks ({self.lane}) would NOT stop here", run_out.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("these background services stay on oldbox", sent)
-        self.assertIn("notifications.role.lead-box-health", sent)
+        sends, topics = envoy_targets(sent)
+        self.assertEqual(topics, [OWNER_TOPIC], sent)
+        self.assertEqual(set(sends), {self.TO}, sent)
+        self.assertNotIn("lead-box-health", sent)
 
     def test_an_omp_is_the_session_only_when_it_holds_or_resumes_it(self) -> None:
         """A lane's prompt held another session's id, so an argv substring match hung up the wrong
@@ -3963,7 +3982,8 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target(resume=False)
-        self.env["AGENTBOX_MOVE_LEAD"] = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+        lead = "01a1aaaa-0000-7000-8000-00000000a001"
+        self.env["AGENTBOX_MOVE_LEAD"] = lead
         # The real budget, to show a gone pane is tried once and not 40 times.
         self.env["AGENTBOX_RESPAWN_TRIES"] = "40"
         self.assertEqual(self.move_to().returncode, 0)
@@ -3991,9 +4011,12 @@ class AgentboxMove(unittest.TestCase):
         [line] = self.move_log()
         self.assertTrue(line[5].startswith("DOWN after failed:"), line)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
-        self.assertIn("01a18385-f8c8-74a9-b6ff-694fb5fe87a7", sent)
-        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("the session is DOWN on", sent)
+        sends, topics = envoy_targets(sent)
+        # The session, the lead the job names, the box's owner by its role, and no fixed session id.
+        self.assertEqual(topics, [OWNER_TOPIC], sent)
+        self.assertEqual(set(sends), {self.TO, lead}, sent)
+        self.assertNotIn("lead-box-health", sent)
 
     def test_a_rollback_cancels_the_target_s_pending_box_start(self) -> None:
         """PUB and PEER, 2026-11-03: a rollback killed the target's windows, and four `agentbox

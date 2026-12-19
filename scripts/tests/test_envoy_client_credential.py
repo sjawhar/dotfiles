@@ -30,7 +30,7 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPTS = DOTFILES / "scripts"
-TOPIC = "notifications.role.lead-box-health"
+TOPIC = "notifications.role.superfan-cloud"
 ROUTE = (
     "export AGENT_SECRETS_URL=https://broker.example\n"
     "export AGENT_SECRETS_MACHINE_IDENTITY=metadata\n"

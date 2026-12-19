@@ -19,13 +19,16 @@ directory, so that a copy under test never reaches the live checkout's.
 
 import argparse
 import calendar
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
 import time
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -49,10 +52,17 @@ ELEVEN_Z = TEN_Z + 3600
 DESCRIPTION = "Alert when an Envoy role's holder process is gone, or an agent tmux pane sits at a shell"
 # What socket.gethostname() reads on sami-devbox, where this watch runs.
 DEVBOX_FQDN = "sami-devbox.us-west4-a.c.theorem-agent-infra.internal"
+# Where an alert goes: the Envoy role of the box's owner, the cloud fan (dispatch://INFRA-7300/spec,
+# approved at version 13), and never a fixed session id.
+OWNER_TOPIC = "notifications.role.superfan-cloud"
 
 
 class FakeEnvoy:
-    publish_ok = True
+    """Records each publish and send. A publish is answered CODES[topic], else PUBLISH_CODE: 200
+    when a session took it, 202 when no live session holds the role, anything else a refusal."""
+
+    publish_code = 200
+    codes: dict[str, int] = {}
     send_ok = True
 
     def __init__(self, timeout: float = 8.0) -> None:
@@ -60,9 +70,12 @@ class FakeEnvoy:
         self.sent: list[tuple[str, str]] = []
         FakeEnvoy.last = self
 
-    def publish(self, topic: str, message: str) -> bool:
+    def publish_status(self, topic: str, message: str) -> int:
         self.published.append((topic, message))
-        return self.publish_ok
+        return self.codes.get(topic, self.publish_code)
+
+    def publish(self, topic: str, message: str) -> bool:
+        return self.publish_status(topic, message) == 200
 
     def send(self, session_id: str, message: str) -> bool:
         self.sent.append((session_id, message))
@@ -272,7 +285,8 @@ class Harness(unittest.TestCase):
         ]
         for patch in self.patches:
             patch.start()
-        FakeEnvoy.publish_ok = True
+        FakeEnvoy.publish_code = 200
+        FakeEnvoy.codes = {}
         FakeEnvoy.send_ok = True
         self.journal_reads: list[tuple[float, float]] = []
 
@@ -334,7 +348,9 @@ class TheIncidentHour(Harness):
             len(envoy.published), 1, "one message for the run, not one per condition"
         )
         topic, text = envoy.published[0]
-        self.assertEqual(topic, WATCH.BOX_HEALTH_ROLE_TOPIC)
+        self.assertEqual(topic, OWNER_TOPIC)
+        self.assertIn(", for the box's owner: ", text)
+        self.assertNotIn("lead-box-health", text)
         self.assertLessEqual(len(text), 600)
         self.assertTrue(text.startswith("UNIT RUNS NOT COMPLETING on "))
         self.assertIn("NO RUN COMPLETED - completed 0 of 118 runs", text)
@@ -783,16 +799,80 @@ class Routing(Harness):
         self.assertEqual(envoy.published, [])
         self.assertEqual([target for target, _ in envoy.sent], [owner])
 
-    def test_unheld_role_falls_back_to_the_sre(self) -> None:
-        FakeEnvoy.publish_ok = False
-        envoy = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
-        self.assertEqual([target for target, _ in envoy.sent], [WATCH.SRE])
+    def test_a_role_nobody_holds_is_said_and_counted_and_goes_to_no_session(self) -> None:
+        # No live session holds the owner's role: the hub answers 202 and keeps the message for the
+        # role's next holder for one hour. That is said as NOT TAKEN, not as a refusal, counted in
+        # the state, and sent on to no session id: the fixed session the retired lead's alerts fell
+        # back to was gone.
+        FakeEnvoy.publish_code = 202
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            envoy = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
+        self.assertEqual([topic for topic, _ in envoy.published], [OWNER_TOPIC])
+        self.assertEqual(envoy.sent, [])
+        self.assertIn("NOT TAKEN: no live session holds Envoy role superfan-cloud", out.getvalue())
+        self.assertNotIn("refused by every Envoy route", out.getvalue())
+        self.assertEqual(json.loads(self.state.read_text())["notices_not_taken"], 1)
+
+    def test_no_answer_sends_an_alert_to_a_session_id(self) -> None:
+        # The control for a fixed fallback: with no BOX_HEALTH_OWNER, whatever the hub answers,
+        # the one request is a publish to the owner's role, and nothing is sent to a session.
+        for code in (200, 202, 404, 0):
+            with self.subTest(code=code):
+                FakeEnvoy.publish_code = code
+                self.state.unlink(missing_ok=True)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    envoy = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
+                self.assertEqual([topic for topic, _ in envoy.published], [OWNER_TOPIC])
+                self.assertEqual(envoy.sent, [])
 
     def test_dry_run_sends_nothing_and_writes_no_state(self) -> None:
         envoy = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z, dry_run=True)
         self.assertEqual(envoy.published + envoy.sent, [])
         self.assertEqual(self.state.read_text(), "")
         self.assertFalse((self.state.parent / "reports").exists())
+
+
+class DeadSessions(Harness):
+    """A registered session that is gone and that nothing restarts: told to the role its entry's
+    `lead=` names, else to the box owner's role, and never to a fixed session id."""
+
+    SESSION = "01a1dead-0000-7000-8000-000000000001"
+
+    def report(self, lead: str = "") -> tuple[FakeEnvoy, list[str], dict, str]:
+        item = {"session": self.SESSION, "title": "SOMEONE", "note": "a promised rerun", "role": "",
+                "lead": lead, "auto_restart": "no", "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600}
+        envoy = FakeEnvoy()
+        state = types.SimpleNamespace(data={})
+        opts = options(self.state, registry=self.input_dirs["registry"], transcripts=self.input_dirs["transcripts"],
+                       reboot_window=Path(self.tmp.name) / "reboot-window")
+        with unittest.mock.patch.object(WATCH, "dead_sessions", lambda *a: ([item], 1)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            said = WATCH.report_dead_sessions(envoy, state, opts, ELEVEN_Z)
+        return envoy, said, state.data, out.getvalue()
+
+    def test_an_entry_with_no_lead_goes_to_the_owners_role(self) -> None:
+        envoy, said, _, _ = self.report()
+        self.assertEqual([topic for topic, _ in envoy.published], [OWNER_TOPIC])
+        self.assertIn(self.SESSION, envoy.published[0][1])
+        self.assertEqual(envoy.sent, [])
+        self.assertEqual(said, [self.SESSION])
+
+    def test_a_lead_nobody_holds_falls_back_to_the_owners_role(self) -> None:
+        FakeEnvoy.codes = {"notifications.role.some-lead": 202}
+        envoy, said, _, _ = self.report(lead="some-lead")
+        self.assertEqual([topic for topic, _ in envoy.published], ["notifications.role.some-lead", OWNER_TOPIC])
+        self.assertEqual(envoy.sent, [])
+        self.assertEqual(said, [self.SESSION])
+
+    def test_nobody_holding_the_owners_role_is_said_counted_and_tried_again(self) -> None:
+        FakeEnvoy.publish_code = 202
+        envoy, said, data, out = self.report()
+        self.assertEqual([topic for topic, _ in envoy.published], [OWNER_TOPIC])
+        self.assertEqual(envoy.sent, [])
+        # Not recorded as said, so the next pass tells it again.
+        self.assertEqual(said, [])
+        self.assertEqual(data["notices_not_taken"], 1)
+        self.assertIn("NOT TAKEN: no live session holds Envoy role superfan-cloud", out)
 
 
 class Parsing(unittest.TestCase):

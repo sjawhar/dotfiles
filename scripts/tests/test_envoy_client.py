@@ -256,13 +256,25 @@ class Transport(EnvoyClientCase):
         self.assertEqual(self.said, [])
 
     def test_publish_posts_the_topic_message_and_source(self) -> None:
-        self.assertTrue(self.client().publish("notifications.role.lead-box-health", "a notice"))
+        self.assertTrue(self.client().publish("notifications.role.superfan-cloud", "a notice"))
         sent = self.heard.seen[0]
         self.assertEqual(sent["path"], "/v1/messages/publish")
         self.assertEqual(
             sent["body"],
-            {"topic": "notifications.role.lead-box-health", "message": "a notice", "source": "envoy"},
+            {"topic": "notifications.role.superfan-cloud", "message": "a notice", "source": "envoy"},
         )
+
+    def test_publish_status_is_the_listeners_answer(self) -> None:
+        """A role publish no live session holds is answered 202 and kept for the role's next
+        holder: a caller that must tell that from a refusal reads the status itself."""
+        self.heard.status = 202
+        self.heard.body = {"event_id": "e1", "kept": True, "kept_reason": "unclaimed"}
+        self.assertEqual(self.client().publish_status("notifications.role.superfan-cloud", "a notice"), 202)
+        self.assertFalse(self.client().publish("notifications.role.superfan-cloud", "a notice"))
+        self.heard.status = 200
+        self.heard.body = {"event_id": "e2"}
+        self.assertEqual(self.client().publish_status("notifications.role.superfan-cloud", "a notice"), 200)
+        self.assertEqual([row["path"] for row in self.heard.seen], ["/v1/messages/publish"] * 3)
 
     def test_a_get_carries_no_body_and_no_content_type(self) -> None:
         status, body = self.client().request("GET", "/v1/sessions")
