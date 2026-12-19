@@ -1208,18 +1208,6 @@ enroll_attempts() {
                 # enrollment to the session's waiter instead of revoking it at once.
                 rm -f "$RUN_BASE/$box/enrollment-session"
             fi
-            # The session whose name this enrollment holds at the broker, for the box's own
-            # scripts/agent-session. Each call made with --session-id (the 409 fallback's too)
-            # binds that name to the person whose machine login enrolled the box (namePrincipal,
-            # packages/envoy/internal/cipher/enroll/enroll.go in cybermonklabs/legion), and the
-            # broker then refuses the machine's own identity a trade under it ("belongs to another
-            # identity"), so a box session that finds its id here presents no broker credential.
-            # A failed re-enrollment keeps the file: the name stays the person's past the lease.
-            if [[ -n "$ENROLLED_SID" ]]; then
-                put_keyfile "$box" enrollment-session "$ENROLLED_SID"$'\n' || true
-            else
-                rm -f "$keydir/enrollment-session"
-            fi
             rm -f "$keydir/enrollment.pending" "$keydir/enrollment.error" "$errfile"
             enroll_open_settle
             ENROLLED_BOX="$box" ENROLLED_ID="$eid"
@@ -1249,8 +1237,7 @@ enroll_attempts() {
         # has traded the machine's own identity under its session name since, which holds the name
         # for the machine; the person whose machine login enrolls this box is another identity.
         # Enroll under the box's own runtime id and no session name, as that first box did: its
-        # session keeps its Envoy trade under the machine's identity (scripts/agent-session finds
-        # no enrollment-session marker), and the box gets its secrets.
+        # session keeps its Envoy trade under the machine's identity, and the box gets its secrets.
         if [[ -n "$fallback" && -n "$ENROLLED_SID" \
             && $'\n'"$err" == *$'\n''agent-secrets enroll: ENROLL_FAILED: broker 403 SESSION_HELD: '* ]]; then
             echo "agentbox: the broker holds the name of session $ENROLLED_SID for another identity; $box enrolls under its own name, with no session name, and its pending broker cards will not follow the session" >&2
