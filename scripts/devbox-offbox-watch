@@ -369,10 +369,11 @@ def describe_dirs(resume: str) -> str:
 # the log line is the only thing that leaves a finished pod: a log monitor on this marker posts to
 # #fleet-alerts and to the box-health role through the notification path the fleet already has,
 # with no second credential for the job (the INFRA lead's call on agent-infra#2194, 2026-11-05).
-# That monitor is agent-infra's monitoring/offboxwatch.go, which today posts each line in
-# #fleet-alerts and, through the alert sink's box-health route, to INFRA's Legion controller (the
-# Envoy role legion-infra-controller); the targets this script names do not change it. On
-# sami-rocqperf it is one more line in the journal.
+# That monitor is agent-infra's monitoring/offboxwatch.go. Today it opens an incident for each kind
+# of line it matches and sends a notification for it, at most one per 300 s, to #fleet-alerts and,
+# through the alert sink's box-health route, to INFRA's Legion controller (the Envoy role
+# legion-infra-controller); the whole line stays in the pod's log. The targets this script names
+# do not change it. On sami-rocqperf it is one more line in the journal.
 ALERT_MARKER = "OFFBOX-ALERT"
 
 

@@ -83,6 +83,14 @@ POST_TIMEOUT = 70.0
 # POST_MIN_SECONDS left; its notice waits for the next pass.
 DELIVERY_BUDGET = 150.0
 POST_MIN_SECONDS = 10.0
+# The Envoy client's longest send to BOX_HEALTH_OWNER's session, besides its request timeout:
+# this machine's broker route read and a credential minted for the request, each under its own
+# limit (scripts/envoy_client.py). A send cannot be cut short from here, so it is started only when
+# all of it, request included, fits in what is left.
+ENVOY_ROUTE_AND_CREDENTIAL = envoy_client.TOKEN_COMMAND_TIMEOUT + envoy_client.CREDENTIAL_TIMEOUT
+# What came of one notice (tell_box_owner): said; tried and not taken; or not tried, because what
+# was left of the run's time could not hold it.
+TOLD, FAILED, NOT_TRIED = "told", "failed", "not tried"
 # BOX_HEALTH_OWNER names a session that hears the notices over Envoy instead.
 OWNER_RE = re.compile(
     r"01[0-9a-f]{6}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
@@ -277,32 +285,37 @@ def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]
     return False, f"fleet-alert exited {done.returncode}" + (f": {last}" if last else "")
 
 
-def tell_box_owner(envoy: Envoy | None, key: str, text: str, deliver_by: float) -> bool:
-    """Tell this box's owner TEXT, say in the log what came of it, and return whether it was said:
-    in #fleet-alerts under KEY, or to BOX_HEALTH_OWNER's session when that is set, through ENVOY.
-    No notice goes to an Envoy role. Nothing is tried once less than POST_MIN_SECONDS are left
-    before DELIVER_BY (time.monotonic()), and a post never runs past it."""
+def tell_box_owner(envoy: Envoy | None, key: str, text: str, deliver_by: float) -> str:
+    """Tell this box's owner TEXT, say in the log what came of it, and return that: TOLD, FAILED
+    or NOT_TRIED. It goes in #fleet-alerts under KEY, or to BOX_HEALTH_OWNER's session when that is
+    set, through ENVOY; no notice goes to an Envoy role. Nothing is started that could run past
+    DELIVER_BY (time.monotonic()): a post gets what is left, and a send to the session, which cannot
+    be cut short, starts only when the client's own limits all fit."""
     owner = box_health_owner()
     left = deliver_by - time.monotonic()
-    if left < POST_MIN_SECONDS:
+    need = POST_MIN_SECONDS
+    if owner:
+        need = max(need, ENVOY_ROUTE_AND_CREDENTIAL + (envoy.timeout if envoy is not None else 0.0))
+    if left < need:
         where = f"SEND to session {owner}" if owner else "POST to #fleet-alerts"
         log(
             f"COULD NOT {where}: not tried, {max(left, 0.0):.0f} s are left of the run's"
-            f" {DELIVERY_BUDGET:.0f} s for its notices, so the next pass says it: {text}"
+            f" {DELIVERY_BUDGET:.0f} s for its notices, under the {need:.0f} s it needs, so the next"
+            f" pass says it: {text}"
         )
-        return False
+        return NOT_TRIED
     if owner:
         if envoy is not None and envoy.send(owner, text):
             log(f"told session {owner}: {text}")
-            return True
+            return TOLD
         log(f"COULD NOT SEND to session {owner}: {text}")
-        return False
+        return FAILED
     posted, why = post(key, text, min(POST_TIMEOUT, left))
     if posted:
         log(f"told #fleet-alerts: {text}")
-    else:
-        log(f"COULD NOT POST to #fleet-alerts: {why}: {text}")
-    return posted
+        return TOLD
+    log(f"COULD NOT POST to #fleet-alerts: {why}: {text}")
+    return FAILED
 
 
 # ------------------------------------------------------------- sessions nobody will restart
@@ -605,7 +618,7 @@ def report_dead_sessions(
             said.append(item["session"])
             continue
         key = f"{PROGRAM}/{host.split('.')[0]}/session-gone/{item['session']}"
-        if not tell_box_owner(envoy, key, message, options.deliver_by):
+        if tell_box_owner(envoy, key, message, options.deliver_by) != TOLD:
             # Not recorded as said, so the next pass tells it again.
             continue
         said.append(item["session"])
@@ -2090,12 +2103,24 @@ def run_once(options: argparse.Namespace) -> int:
 
     # The run's message, under a key of its own: this watch says each fact once by itself, so every
     # message it decides to send is posted. It goes before the gone sessions, so a run whose posts
-    # are slow still says what it found, and the state is written right after it: it records the
-    # news as said either way, so the log line tell_box_owner writes is the only trace of a message
-    # that could not be posted.
-    if message and not options.dry_run:
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
-        tell_box_owner(envoy, f"{PROGRAM}/{host.split('.')[0]}/{stamp}", message, options.deliver_by)
+    # are slow still says what it found, and the state is written right after it, with the news
+    # recorded as said. So a message this run had no time to try is kept in the state with its key
+    # (`pending_alerts`), and the next pass tries it before its own, oldest first: nothing else
+    # would say it. One that was tried and not taken is not tried again; the log line
+    # tell_box_owner writes is its only trace.
+    if not options.dry_run:
+        pending = list(state.data.get("pending_alerts", []))
+        if message:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+            pending.append({"key": f"{PROGRAM}/{host.split('.')[0]}/{stamp}", "text": message})
+        kept = []
+        for alert in pending:
+            if tell_box_owner(envoy, alert["key"], alert["text"], options.deliver_by) == NOT_TRIED:
+                kept.append(alert)
+        if kept:
+            state.data["pending_alerts"] = kept
+        else:
+            state.data.pop("pending_alerts", None)
 
     state.data["last_run"] = now
     state.data["last_summary"] = {
@@ -2257,6 +2282,12 @@ def main() -> int:
     box_health_owner()  # refuse an unusable BOX_HEALTH_OWNER before any work
     if options.at is not None and not options.report:
         parser.error("--at reads the past and only works with --report")
+    if box_health_owner() and ENVOY_ROUTE_AND_CREDENTIAL + options.http_timeout > DELIVERY_BUDGET:
+        parser.error(
+            f"--http-timeout {options.http_timeout:g} s and the Envoy client's"
+            f" {ENVOY_ROUTE_AND_CREDENTIAL:g} s for its route and credential do not fit the run's"
+            f" {DELIVERY_BUDGET:g} s for its notices, so BOX_HEALTH_OWNER would never be told"
+        )
     # When every notice of this run must be delivered by (DELIVERY_BUDGET).
     options.deliver_by = time.monotonic() + DELIVERY_BUDGET
     return run_once(options)

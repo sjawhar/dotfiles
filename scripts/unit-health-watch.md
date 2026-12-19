@@ -209,24 +209,33 @@ The route is fleet-alert's own default, so a machine needs nothing installed for
 fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`; its at most three `gcloud`
 calls have 20 s each, so one post has at most 70 s here.
 
-**Every post of a run ends 150 s after the run starts**, 30 s inside the unit's 180 s
+**Every notice of a run is delivered by 150 s after the run starts**, 30 s inside the unit's 180 s
 `TimeoutStartSec`: a run that systemd kills there writes no state, so its next pass would post the
 same notices again and could be killed the same way. The run's message goes first, and the state is
 written right after it. The gone sessions follow, each in what is left of the 150 s, and each is
 written to the state file the moment it is posted, so a later kill does not post it again. A post
-is not started with less than 10 s left: the log says `COULD NOT POST to #fleet-alerts: not tried,
-<n> s are left of the run's 150 s for its notices, so the next pass says it: <message>`, and the
-next pass, which posts nothing it already said, tells it.
+gets at most what is left, and is not started with less than 10 s left: the log says `COULD NOT
+POST to #fleet-alerts: not tried, <n> s are left of the run's 150 s for its notices, under the 10 s
+it needs, so the next pass says it: <message>`.
 
-The log says what came of each notice: `told #fleet-alerts: <message>`, or `COULD NOT POST to
-#fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert counts the
-refusal in its own log. A run's message that could not be posted is not said again: the state
-records the news either way. A gone session's is not counted as said, so the next pass tells it
-again.
+A notice that was not tried waits for a later pass: a gone session is not recorded as said, and a
+run's message is kept in the state file with its key (`pending_alerts`), since its news is already
+recorded, and the next pass tries it before its own message, oldest first. A clear is a run's
+message like any other.
+
+The log says what came of each notice that was tried: `told #fleet-alerts: <message>`, or `COULD
+NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
+counts the refusal in its own log. A run's message that was tried and not posted is not tried
+again: the state records its news either way, and that log line is its only trace. A gone
+session's is not counted as said, so the next pass tells it again.
 
 `BOX_HEALTH_OWNER`, when the service's environment names a session id, hears every notice over
 Envoy instead, and nothing is posted; the log says `told session <id>` or `COULD NOT SEND to
-session <id>`. Without it the watch makes no Envoy request at all.
+session <id>`. Such a send cannot be cut short, so it is started only when what is left holds the
+Envoy client's own limits: 10 s to read this machine's broker route, 20 s to mint a credential, and
+the request's `--http-timeout` (8 s by default), 38 s in all; otherwise it waits for a later pass
+like a post. A `--http-timeout` that could never fit the 150 s is refused at start. Without
+`BOX_HEALTH_OWNER` the watch makes no Envoy request at all.
 
 Until this change the notices went to the Envoy role of the retired box-health lead, which no
 session held, and then to that lead's own session, which had ended (dispatch://INFRA-2397).

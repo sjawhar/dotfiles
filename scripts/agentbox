@@ -7558,17 +7558,37 @@ MOVE_TO_WHY=""
 # MOVE_TO_HALT: what kind of refusal move_to_preflight's last one was, when it is about every move
 # to the target: `halted` (the move log halts them until the box's owner runs --clear-halt) or
 # `both-machines` (a session was found running on both machines, which halts them from now on).
-# Empty for any other refusal, and when the preflight passed.
+# Empty for any other refusal, and when the preflight passed. MOVE_TO_HALTED is a halt's own account
+# (move_to_halted): it names the move-log records after the last --clear-halt that started it, so
+# it stays the same while one halt lasts and is new for the next.
 MOVE_TO_HALT=""
-# move_refused_key TARGET GROUP: the key of a refused move's notice in #fleet-alerts, whose sink
-# posts one line per key and UTC day. A halt is one key per target, since one --clear-halt answers
-# it. A session on both machines and any other refusal also name the move's GROUP: each needs its
-# own answer, and an ordinary refusal earlier the same day must not hide a halt or a hazard.
+MOVE_TO_HALTED=""
+# move_sessions_key SID…: the sessions a notice is about, for its key: the one full id, or
+# `<n>-sessions-<digest of the sorted ids>`. Never a move's group, which is cut from the first
+# eight characters of one id and so is the same for distinct sessions.
+move_sessions_key() {
+    local ids n
+    ids="$(printf '%s\n' "$@" | sort -u)"
+    n="$(wc -l <<<"$ids")"
+    if (( n == 1 )); then
+        printf '%s\n' "$ids"
+    else
+        printf '%s-sessions-%s\n' "$n" "$(sha256sum <<<"$ids" | cut -c1-12)"
+    fi
+}
+# move_refused_key TARGET SID…: the key of a refused move's notice in #fleet-alerts, whose sink
+# posts one line per key and UTC day. A halt is keyed by the target and that halt (a digest of
+# MOVE_TO_HALTED), since one --clear-halt answers it and a halt after that clear needs its own
+# answer. A session on both machines and any other refusal are keyed by the move's sessions (SID…):
+# each needs its own answer, and an ordinary refusal earlier the same day must not hide a halt or a
+# hazard.
 move_refused_key() {
+    local target="$1"
+    shift
     case "$MOVE_TO_HALT" in
-        halted) printf 'move-halted/%s\n' "$1" ;;
-        both-machines) printf 'move-both-machines/%s/%s\n' "$1" "$2" ;;
-        *) printf 'move-refused/%s/%s\n' "$1" "$2" ;;
+        halted) printf 'move-halted/%s/%s\n' "$target" "$(printf '%s' "$MOVE_TO_HALTED" | sha256sum | cut -c1-12)" ;;
+        both-machines) printf 'move-both-machines/%s/%s\n' "$target" "$(move_sessions_key "$@")" ;;
+        *) printf 'move-refused/%s/%s\n' "$target" "$(move_sessions_key "$@")" ;;
     esac
 }
 # The state of the target's health check (devbox/sami-devbox-check), from its newest log
@@ -7596,7 +7616,7 @@ move_to_check_state() {
 move_to_preflight() {
     local target="$1" halted running me
     shift
-    MOVE_TO_WHY="" MOVE_TO_HALT=""
+    MOVE_TO_WHY="" MOVE_TO_HALT="" MOVE_TO_HALTED=""
     if ! move_remote "$target" true </dev/null >/dev/null 2>&1; then
         MOVE_TO_WHY="$target does not answer \`${MOVE_TO_SSH[*]} $MOVE_TO_USER@$target\`"
         return 1
@@ -7624,7 +7644,7 @@ move_to_preflight() {
     fi
     halted="$(move_to_halted "$target")" || { MOVE_TO_WHY="the move log on $target cannot be read"; return 1; }
     if [[ -n "$halted" ]]; then
-        MOVE_TO_WHY="moves to $target are halted: $halted. The box's owner decides, then runs \`agentbox move --to $target --clear-halt\`" MOVE_TO_HALT=halted
+        MOVE_TO_WHY="moves to $target are halted: $halted. The box's owner decides, then runs \`agentbox move --to $target --clear-halt\`" MOVE_TO_HALT=halted MOVE_TO_HALTED="$halted"
         return 1
     fi
     running="$(move_to_running "$target" "$@")" || { MOVE_TO_WHY="the omp processes on $target cannot be listed"; return 1; }
@@ -10059,7 +10079,7 @@ move_to_run() {
         shift
         text="agentbox: the move to $target did NOT start and these sessions were not hung up ($*): $why (An automated notice from agentbox.)"
         for sid in "$@"; do envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true; done
-        tell_box_owner "$(move_refused_key "$target" "$group")" "$text"
+        tell_box_owner "$(move_refused_key "$target" "$@")" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }

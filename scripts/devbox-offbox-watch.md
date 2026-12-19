@@ -62,10 +62,11 @@ address every pass — and it is read once with `tailscale ip -4 <the node name>
 its targets. In the cluster there is no Envoy client in the pod at all and its state directory dies
 with the pass, so that line is the only thing that leaves a finished pod; a log monitor on the
 marker posts to `#fleet-alerts` and to the box-health role, and the job needs no second credential
-for it (agent-infra#2194). That monitor is agent-infra's `monitoring/offboxwatch.go`, which today
-posts each line in #fleet-alerts and, through the alert sink's box-health route, to INFRA's Legion
-controller (the Envoy role `legion-infra-controller`); the targets this script names do not change
-it.
+for it (agent-infra#2194). That monitor is agent-infra's `monitoring/offboxwatch.go`. Today it opens
+an incident for each kind of line it matches and sends a notification for it, at most one per
+300 s, to #fleet-alerts and, through the alert sink's box-health route, to INFRA's Legion controller
+(the Envoy role `legion-infra-controller`); the whole line stays in the pod's log. The targets this
+script names do not change it.
 
 ## Why it exists
 
