@@ -138,10 +138,19 @@ the same list, and is safe to run again at any time. A link is not an armed time
 the whole of what went wrong on 2026-11-04. `installers/expected-timers.sh --check` says what
 is unarmed and changes nothing.
 
+## The streams' standing jobs
+
+`scripts/stream-job` runs each stream's own standing job from a job file the stream owns
+(`scripts/stream-job.md`). This watch reads the same state, `~/.local/state/stream-jobs/<name>/`,
+and says **STREAM JOB NOT FINISHING** when a job has not finished within three times its own
+`every`, naming the owner its job file gives, when it last started and finished, its last exit
+and the last line it printed. It clears on the first run that finishes. The runner itself
+alerts nobody: one voice for a quiet job, and it is this one.
+
 ## Units with their own failure handler
 
-A unit whose `OnFailure=` names a handler (omp-session-sql-sweep and transcript-mirror here)
-says its own failed runs, so NO RUN COMPLETED and RUNS KILLED are not
+A unit whose `OnFailure=` names a handler (omp-session-sql-sweep, omp-login-watch,
+transcript-mirror here) says its own failed runs, so NO RUN COMPLETED and RUNS KILLED are not
 judged for it: each failure gets one message, from the handler. Its timer stopping and a run
 that never ends fail nothing and start no handler, so those two are still said. The list comes
 from each service's `OnFailure=` property, not from a list in this script; `--report` marks these
@@ -154,14 +163,14 @@ nobody.
 
 All of one run's news is one message of at most 600 characters:
 
-- `UNIT RUNS NOT COMPLETING on <host>, for the box's owner:` and one item per new condition,
+- `UNIT RUNS NOT COMPLETING on <host>, for the lead-box-health role:` and one item per new condition,
   `<service> <CONDITION> - <why>`; items that do not fit are counted (`N more in the report.`);
   conditions that cleared in the same run follow as `also <service> <CONDITION> cleared after
   <time>`;
-- when the run found nothing about a unit's runs and only something about the expected list,
-  the first words are that condition instead, so the reader is not sent to the
-  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box's owner:
-  <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
+- when the run found nothing about a unit's runs and only something about the expected list or
+  a stream job, the first words are that condition instead, so the reader is not sent to the
+  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box-health
+  lead: <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
   manager has no such timer (not-found); nothing starts its service, and nothing will say so.
   Full report: <path>`;
 - or, when the run only clears, one line: `UNIT HEALTH CLEARED on <host>: <name> <CONDITION>
@@ -195,19 +204,10 @@ days is said once.
 
 ## Where notices go
 
-`BOX_HEALTH_OWNER` when the service's environment sets it, else the Envoy role of the box's
-owner, the cloud fan (`notifications.role.superfan-cloud`), whose area is the infrastructure agents
-run on, VMs among them (dispatch://INFRA-7300/spec, approved at version 13). Never a fixed session
-id: a session ends, and a role passes to its next holder. Agent sessions only, never a person.
-
-When no live session holds the role, Envoy answers 202 and keeps the message for the role's next
-holder for one hour, so nobody has it now. That is not a refusal: the log says `NOT TAKEN`, and the
-state counts it (`notices_not_taken`). The watch's messages name no sending session, and the hub
-keeps a role message from no session only while it runs with
-`ENVOY_KEEP_ROLE_WITHOUT_SOURCE_SESSION=1`, as it did on 2026-12-19; without it, nobody holding the
-role is answered 404, which the log says as a message nobody heard. Until this change the route
-was the role of the retired box-health lead, which no session held, and then that lead's own
-session, which had ended (dispatch://INFRA-2397).
+The same route as every box watch here (`load-swap-watch.md`, "Where alerts go"):
+`BOX_HEALTH_OWNER` when the service's environment sets it, else the `lead-box-health` role
+(`notifications.role.lead-box-health`), else the SRE session
+(`01a18385-f8c8-74a9-b6ff-694fb5fe87a7`). Agent sessions only, never a person.
 
 ## What it will not catch
 
@@ -254,10 +254,9 @@ Each newly gone id is **one Envoy message naming its id, title, role, last trans
 and its `owner_note`** — the promise about to be inherited by nobody, which gets whatever room
 is left of the 600 characters, with the entry file named for the rest and for the resume
 command. It goes to the stream lead the entry names in `lead=` (`notifications.role.<lead>`),
-and to the box owner's role when it names none: nothing else in an entry says who a session's
+and to the SRE's session id when it names none: nothing else in an entry says who a session's
 lead is, since `role` is the dead session's *own* role and sending there reaches the session
-that just died. A lead's role nobody holds falls back to the box owner's role, logged. A message
-no session took is not counted as said, so the next pass tells it again. Whoever owns the
+that just died. A lead topic nobody holds falls back to the SRE, logged. Whoever owns the
 registry adds `lead=<role>` to an entry to route it straight.
 
 An id that comes back — written again, or held again — clears, so a later death is said again.

@@ -58,6 +58,13 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(post["notification"]["summary"], "x" * 600)
         self.assertEqual(post["notification"]["instructions"], "Read journalctl -u agent-clean.")
 
+    def test_the_summary_is_cut_by_characters_not_bytes_whatever_the_callers_locale(self) -> None:
+        # unit-health-watch's messages hold `…` and `[…]`. A cut that counts bytes under the C locale
+        # a timer runs in would split a character and lose the end of the message.
+        r = self.post("…" * 700, LC_ALL="C", LANG="C")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(published(self.root)[0]["notification"]["summary"], "…" * 600)
+
     def test_a_mint_that_fails_falls_back_to_the_application_default_token(self) -> None:
         r = self.post(STUB_GCLOUD_MINT_EXIT="1")
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -26,7 +26,6 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import re
 import stat
 import shlex
 import shutil
@@ -49,18 +48,6 @@ ENVOY_RECORD = (
     'printf "%s\\n" "$@" >>"$STUB_ENVOY"; '
     'if [[ " $* " == *" --message-file - "* ]]; then cat >>"$STUB_ENVOY"; fi'
 )
-
-# Where a notice about the box goes: the Envoy role of the box's owner, the cloud fan
-# (dispatch://INFRA-7300/spec, approved at version 13), and never a fixed session id.
-OWNER_TOPIC = "notifications.role.superfan-cloud"
-
-
-def envoy_targets(record: str) -> tuple[list[str], list[str]]:
-    """The session ids `envoy send` was given, and the topics `envoy notify` was given, in a
-    STUB_ENVOY record."""
-    sends = re.findall(r"(?m)^send\n(?:--source\nenvoy\n)?--message-file\n-\n(.+)$", record)
-    topics = re.findall(r"(?m)^notify\n--message-file\n-\n(.+)$", record)
-    return sends, topics
 
 
 def bun_dirs() -> list[str]:
@@ -302,37 +289,6 @@ class AgentboxMove(unittest.TestCase):
     # sessions: at load 300 a move that takes 20 s idle takes minutes, and a cap that fits an
     # idle host fails tests for the load alone (AGENTBOX_TEST_TIMEOUT to change it).
     TIMEOUT = float(os.environ.get("AGENTBOX_TEST_TIMEOUT", "900"))
-
-    def test_a_notice_to_the_box_owner_is_said_and_one_nobody_takes_is_counted(self) -> None:
-        # The owner's role has no live holder: the CLI exits 1 and its error names the listener's 202.
-        # That is said as NOT TAKEN and counted, never as a failure to send, and goes to no session.
-        count = self.root / "not-taken"
-        kept = ("error: Envoy at http://127.0.0.1:1 answered POST /v1/messages/publish with HTTP 202, not 200, "
-                "so no session took the message: {}")
-        env = {"AGENTBOX_NOTICES_NOT_TAKEN": str(count)}
-        write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; echo '{kept}' >&2; exit 1")
-        for n in (1, 2):
-            r = self.run_bash('tell_box_owner "a notice"', env)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("agentbox: NOT TAKEN: no live session holds Envoy role superfan-cloud, so nobody has this "
-                          f"notice now ({n} so far)", r.stderr)
-            self.assertNotIn("COULD NOT SEND", r.stderr)
-        self.assertEqual(count.read_text(encoding="utf-8").strip(), "2")
-        # A refusal is said as one, with the CLI's last line, and not counted.
-        write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; echo 'a first line' >&2; echo 'error: HTTP 500' >&2; exit 1")
-        r = self.run_bash('tell_box_owner "a notice"', env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("agentbox: COULD NOT SEND to the box's owner over Envoy: error: HTTP 500", r.stderr)
-        self.assertNotIn("NOT TAKEN", r.stderr)
-        self.assertEqual(count.read_text(encoding="utf-8").strip(), "2")
-        # Taken.
-        write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; exit 0")
-        r = self.run_bash('tell_box_owner "a notice"', env)
-        self.assertIn("agentbox: told the box's owner, Envoy role superfan-cloud", r.stderr)
-        self.assertEqual(count.read_text(encoding="utf-8").strip(), "2")
-        sends, topics = envoy_targets((self.root / "STUB_ENVOY").read_text(encoding="utf-8"))
-        self.assertEqual(topics, [OWNER_TOPIC] * 4)
-        self.assertEqual(sends, [])
 
     def run_bash(self, script: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         with subprocess.Popen(
@@ -1528,8 +1484,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("under its 20.0 GiB reserve", refused.stderr)
         self.assertEqual(refused.stdout, "")
-        # 74.5 GiB free is under the retired disk-fill-watch's 84 GB alert floor, but an alert floor is
-        # not a reason to refuse: the same box is allowed through to its dry run.
+        # 74.5 GiB free is under disk-fill-watch's 84 GB alert floor, but an alert floor is not a
+        # reason to refuse: the same box is allowed through to its dry run.
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /mnt/nvme; else echo avail; echo 80000000000; fi')
         allowed = self.run_bash(
             'move_own_omp() { echo 801; }\nmove_image_bytes() { echo 280000000; }\ncmd_move_self --dry-run'
@@ -2990,7 +2946,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("your move goes on.", sent)
         self.assertIn(self.TO, sent)
 
-    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_the_boxs_owner(self) -> None:
+    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_box_health(self) -> None:
         """A move that stops before the hang-up leaves every session running, so none is DOWN and
         nobody watches the log. Only the sessions were told before (2026-11-03)."""
         self.moving_session()
@@ -3005,12 +2961,9 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn("refused, nothing was hung up", run.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
+        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("did NOT start and these sessions were not hung up", sent)
-        sends, topics = envoy_targets(sent)
-        # The box's owner by its role, the session itself, and no fixed session id.
-        self.assertEqual(topics, [OWNER_TOPIC], sent)
-        self.assertEqual(set(sends), {self.TO}, sent)
-        self.assertNotIn("lead-box-health", sent)
+        self.assertIn(self.TO, sent)
 
     def test_a_moved_session_keeps_the_name_of_the_window_it_came_from(self) -> None:
         """A stream's windows are named for the stream and pilot.py counts a stream's sessions by
@@ -3245,7 +3198,7 @@ class AgentboxMove(unittest.TestCase):
         services keep running on the source: the chief's six loops ran twice for five hours after
         its move (two sweeps, two ticks, two pilot schedulers, 2026-11-03). After the session is
         confirmed on the target, each service of its own and each of its scopes is stopped here,
-        and whatever will not stop is said to the session and to the box owner's role."""
+        and whatever will not stop is said to the session and to the box-health role."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -3290,10 +3243,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"{self.TO}: service Ticks ({self.lane}) would NOT stop here", run_out.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("these background services stay on oldbox", sent)
-        sends, topics = envoy_targets(sent)
-        self.assertEqual(topics, [OWNER_TOPIC], sent)
-        self.assertEqual(set(sends), {self.TO}, sent)
-        self.assertNotIn("lead-box-health", sent)
+        self.assertIn("notifications.role.lead-box-health", sent)
 
     def test_an_omp_is_the_session_only_when_it_holds_or_resumes_it(self) -> None:
         """A lane's prompt held another session's id, so an argv substring match hung up the wrong
@@ -4008,13 +3958,12 @@ class AgentboxMove(unittest.TestCase):
         """R3A, 2026-11-03: its rollback retried a gone pane 40 times over 10 minutes, never took
         the new-window path, logged "rolled back … resume here" while the session was down, and
         alerted nobody. A pane its server does not have is not retried; a member that did not come
-        back is logged DOWN and the session, the lead and the box owner's role are told."""
+        back is logged DOWN and the session, the lead and the box-health role are told."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target(resume=False)
-        lead = "01a1aaaa-0000-7000-8000-00000000a001"
-        self.env["AGENTBOX_MOVE_LEAD"] = lead
+        self.env["AGENTBOX_MOVE_LEAD"] = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
         # The real budget, to show a gone pane is tried once and not 40 times.
         self.env["AGENTBOX_RESPAWN_TRIES"] = "40"
         self.assertEqual(self.move_to().returncode, 0)
@@ -4042,12 +3991,9 @@ class AgentboxMove(unittest.TestCase):
         [line] = self.move_log()
         self.assertTrue(line[5].startswith("DOWN after failed:"), line)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
+        self.assertIn("01a18385-f8c8-74a9-b6ff-694fb5fe87a7", sent)
+        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("the session is DOWN on", sent)
-        sends, topics = envoy_targets(sent)
-        # The session, the lead the job names, the box's owner by its role, and no fixed session id.
-        self.assertEqual(topics, [OWNER_TOPIC], sent)
-        self.assertEqual(set(sends), {self.TO, lead}, sent)
-        self.assertNotIn("lead-box-health", sent)
 
     def test_a_rollback_cancels_the_target_s_pending_box_start(self) -> None:
         """PUB and PEER, 2026-11-03: a rollback killed the target's windows, and four `agentbox
@@ -4460,8 +4406,7 @@ class AgentboxMove(unittest.TestCase):
         # recommends the failing move is worse than no message.
         self.assertIn("Plain `setsid` does NOT save them", refused.stderr)
         self.assertNotIn("which outlives the pane", refused.stderr)
-        self.assertIn("a systemd user unit", refused.stderr)
-        self.assertNotIn("stream-jobs", refused.stderr)
+        self.assertIn("stream-jobs", refused.stderr)
         self.assertNotIn("systemd-run", refused.stderr)
         dry = self.run_bash(env + "cmd_move_self --dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)

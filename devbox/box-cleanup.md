@@ -177,7 +177,7 @@ lock. Before each directory it removes, and every 500 entries `stale-tmp` walks,
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
-run ends: no later step runs, and the run fails and tells the box's owner. The unit runs at
+run ends: no later step runs, and the run fails and posts in `#fleet-alerts`. The unit runs at
 `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so the
 page cache and slab its walks and removals fill are reclaimed before any other process's memory. The lock,
 the thresholds and the cap are settings (`devbox/agent-clean`'s header).
@@ -207,29 +207,43 @@ limits are settings (`devbox/agent-clean`'s header).
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
 directories `stale-tmp` did not enter and why, the free and total bytes of `/mnt/scratch` and
-`/mnt/nvme` before and after, what came of the run's notice (`told`), and how many notices nobody
-took, counted across runs (`not_taken`). `journalctl -u agent-clean` has every line it printed.
+`/mnt/nvme` before and after, and what came of the run's notice (`told`). `journalctl -u
+agent-clean` has every line it printed.
 
 A step that raises, or a run systemd stops at its time limit, still writes its line, with the error, and still speaks; the run then exits 1.
 
-It speaks only when the run fails or either disk has under 300 GiB free after it, over Envoy, as the
-removed 15-minute pass did for a disk under its floor: to the box's owner, the Envoy role
-`superfan-cloud` (below), and to no session id. It sends nothing to the box's sessions. It sends
-through the box user's own Envoy CLI, `~/.dotfiles/scripts/envoy`, with the message on its stdin:
-one `envoy notify` to the role. Root runs the CLI as the box user, through `runuser` in a clean
-environment of that user's, never as root, so each request carries the broker credential `dispatch
-envoy-credential` mints for that user's sessionless send, as the user's own timers' notices do.
-Before INFRA-7414 the service posted to the hub itself, and a root service has no session to trade
-for a token, so the hub logged each of its notices with no credential. What came of a notice is
-said, as for the daily sweeps (below), and no notice fails the run.
+It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
+15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
+`agent-clean`, under the key `agent-clean/<host>/failed` for a run that failed (a step failed, or
+what an earlier run left staged could not be moved back) or `agent-clean/<host>/disk-low` for a
+disk under 300 GiB. It sends nothing to the box's sessions. It posts through the box user's own copy
+of the helper, `~/.dotfiles/scripts/fleet-alert`, with the message on its stdin. Root runs the
+helper as the box user, through `runuser` in a clean environment of that user's whose `PATH` holds
+`/usr/bin`, where `gcloud` is, never as root, so it takes the default route (below) and publishes
+with that user's Application Default Credentials. What came of a notice is said, as for the daily
+sweeps (below), and the log's `told` is the message, or starts `COULD NOT POST: ` when it was not
+posted. No notice fails the run.
 
-**The box's owner** is the cloud fan: its area is the infrastructure that agents run on, VMs among
-them, and it holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at version 13).
-Both timers notify its Envoy role, `superfan-cloud`, whose holder takes a message to it. A notice
-goes to the role and never to a session id: a session ends, and a role passes to its next holder.
-Until this change both sent to `notifications.role.lead-box-health`, the role of a standing lead
-that ended (dispatch://INFRA-2397), which no session held, and then to a fixed session that had
-ended: the hub answered the one 202 and the other 404, so their notices reached nobody.
+**Where notices go.** Both timers post in Slack's `#fleet-alerts` through `scripts/fleet-alert`,
+each as its own program (`agent-clean`, `box-cleanup`): dispatch://INFRA-7300's approved R2 has
+alerts reach each fan through Slack, and no alert route names a fan's role. The alert sink posts a
+notice as `agent-infra alert from <program>: <message>`, once per key and UTC day, so each key names
+the thing that is wrong. `superfans/alert-areas.yaml` in theorem-labs/agent-infra gives each program
+its fan: the box's owner, the cloud fan, whose area is the infrastructure that agents run on, VMs
+among them, and which holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at
+version 13).
+
+The route is the helper's default: the alert sink's topic, published as the account the sink lets
+publish, the two values theorem-labs/agent-infra's `omp-session-sql/failed.sh` names, so a box
+posts with nothing installed. `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` override them for
+another deployment. The helper counts each notice it could not post in its user's refusal log,
+`~/.local/state/fleet-alert/refusals.log` (one line each: when, the program, the key and why), and
+its `NOT POSTED` line names the count.
+
+Until this change both timers sent over Envoy to `notifications.role.lead-box-health`, the role of a
+standing lead that ended (dispatch://INFRA-2397), which no session held, and then to a fixed
+session that had ended: the hub answered the one 202 and the other 404, so their notices reached
+nobody.
 
 ## The daily sweeps (`box-cleanup.timer`)
 
@@ -258,26 +272,22 @@ nothing to the run's total. **`moved` is what that filesystem did while the step
 session writes to these disks, so it can read negative, and it is never attributed to the step.
 
 The state, `~/.local/state/box-cleanup/state.json`, holds each step's failure streak, last exit and
-alert, the freed-nothing count, and how many notices nobody took (`notices_not_taken`). The state of
-a step the script no longer has is dropped at the next run.
+alert, and the freed-nothing count. The state of a step the script no longer has is dropped at the
+next run.
 
 ### When it speaks
 
-Over Envoy, to the box's owner, the Envoy role `superfan-cloud` (above), and to no session id. It
-sends through the user's Envoy CLI beside it, `scripts/envoy` (one `envoy notify`, the message on
-stdin), which reads where Envoy is from the user's `envoy.json` and gives each request the broker
-credential `dispatch envoy-credential` mints for the user's sessionless send. Before INFRA-7414 it
-posted to the hub itself, with no credential. What came of a notice is said, and is one of three:
+In `#fleet-alerts` (above), as program `box-cleanup`, through `scripts/fleet-alert` beside it with
+the message on its stdin, under the key `box-cleanup/<host>/step-<step>` for a cleaner that has
+stopped working (each such step's, joined with `+`, when several are said at once) or
+`box-cleanup/<host>/freed-nothing` for the cleaning that freed nothing. What came of a notice is
+said, and is one of two:
 
-- **Taken**: the role's holder took it (the listener answered 200): `told the box's owner`.
-- **NOT TAKEN**: no live session holds the role. The listener answers 202 and keeps the notice for
-  the role's next holder for one hour, so nobody has it now, but the send did not fail. It is said
-  as `NOT TAKEN`, counted, and sent nowhere else. A notice names no sending session, and the hub
-  keeps a role message from no session only while it runs with
-  `ENVOY_KEEP_ROLE_WITHOUT_SOURCE_SESSION=1`, as it did on 2026-12-19; without it, nobody holding
-  the role is answered 404 and said as COULD NOT SEND.
-- **COULD NOT SEND**: it was not sent (any other answer, no answer, or a credential that could not
-  be minted), said with the CLI run's exit status and the last line of its stderr.
+- **Posted**: Pub/Sub took it (the helper exited 0): `told #fleet-alerts: <message>`.
+- **COULD NOT POST**: it was not posted (no access token, a refused publish, or the helper cut off
+  after 90 s), said as `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last stderr
+  line>: <message>`. When the helper itself refused (no route, no token, a refused publish), that
+  line names the count in its refusal log (above); a helper cut off by the timeout counts nothing.
 
 It speaks:
 
@@ -287,8 +297,8 @@ It speaks:
    reported, does not count. Observations count once per UTC day, so the timer's jitter skips no
    day and a second run by hand the same day does not count again.
 
-Both notices repeat only when their count doubles. A notice nobody took, or one that could not be
-sent, does not count as said, so the next run that qualifies says it again. `unit-health-watch`
+Both notices repeat only when their count doubles. A notice that could not be posted does not count
+as said, so the next run that qualifies says it again. `unit-health-watch`
 reports a run that fails or never ends, using the timer's `max_run` in
 `devbox/expected-timers.txt`, which is the unit's `TimeoutStartSec` (2 h).
 
@@ -298,15 +308,15 @@ reports a run that fails or never ends, using the timer's `max_run` in
 box-cleanup --dry-run                      # the steps and the filesystems; runs nothing
 box-cleanup                                # the sweeps now
 box-cleanup --only tmp-stale-reap          # one cleaner, repeatable, still logged
-box-cleanup --no-alert                     # run and log, send nothing
+box-cleanup --no-alert                     # run and log, post nothing
 box-cleanup --report                       # the state and the last five runs
 ```
 
 For a test against a scratch tree: `BOX_CLEANUP_STATE` (the state file), `BOX_CLEANUP_LOG`,
 `BOX_CLEANUP_STEP_TIMEOUT`, `BOX_CLEANUP_STEPS` (stand-in step lines, `<name>|<paths>|<command>`),
 `BOX_CLEANUP_NOW` (the run's clock, in epoch seconds) and `BOX_CLEANUP_DF`, a command printing
-`<mount> <avail> <total>` lines. The Envoy CLI reads its own: `ENVOY_URL` and
-`ENVOY_CREDENTIAL_COMMAND`.
+`<mount> <avail> <total>` lines. `scripts/fleet-alert` reads its own: `FLEET_ALERT_TOPIC`,
+`FLEET_ALERT_PUBLISHER` and `FLEET_ALERT_REFUSALS` (a refusal log in place of its default).
 
 ### Updating a dev box
 
