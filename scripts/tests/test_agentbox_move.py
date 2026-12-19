@@ -26,6 +26,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import stat
 import shlex
 import shutil
@@ -38,6 +39,8 @@ import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from gcloud_stub import gcloud_env, published
+
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 
@@ -48,6 +51,14 @@ ENVOY_RECORD = (
     'printf "%s\\n" "$@" >>"$STUB_ENVOY"; '
     'if [[ " $* " == *" --message-file - "* ]]; then cat >>"$STUB_ENVOY"; fi'
 )
+
+
+def envoy_targets(record: str) -> tuple[list[str], list[str]]:
+    """The session ids `envoy send` was given, and the topics `envoy notify` was given, in a
+    STUB_ENVOY record. A notice about the box goes to no topic: it is posted in #fleet-alerts."""
+    sends = re.findall(r"(?m)^send\n(?:--source\nenvoy\n)?--message-file\n-\n(.+)$", record)
+    topics = re.findall(r"(?m)^notify\n--message-file\n-\n(.+)$", record)
+    return sends, topics
 
 
 def bun_dirs() -> list[str]:
@@ -175,6 +186,10 @@ class AgentboxMove(unittest.TestCase):
             # not in this host's /tmp.
             "TMPDIR": str(self.tmpdir),
         }
+        # A notice about the box goes through this checkout's scripts/fleet-alert to a stand-in gcloud,
+        # which gcloud_env writes into self.root/bin: the stubs directory, already first on PATH. No
+        # test may reach the real gcloud, whose default route would post in #fleet-alerts.
+        self.env.update({name: value for name, value in gcloud_env(self.root).items() if name != "PATH"})
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -289,6 +304,41 @@ class AgentboxMove(unittest.TestCase):
     # sessions: at load 300 a move that takes 20 s idle takes minutes, and a cap that fits an
     # idle host fails tests for the load alone (AGENTBOX_TEST_TIMEOUT to change it).
     TIMEOUT = float(os.environ.get("AGENTBOX_TEST_TIMEOUT", "900"))
+
+    def test_a_notice_to_the_box_owner_is_posted_once_through_fleet_alert(self) -> None:
+        r = self.run_bash('tell_box_owner "move-down/S1" "a notice"', {"AGENTBOX_HOST": "oldbox"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agentbox: told #fleet-alerts: a notice", r.stderr)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"], notification["summary"]),
+                         ("agentbox", "agentbox/oldbox/move-down/S1", "a notice"))
+
+    def test_a_notice_fleet_alert_could_not_post_is_said_and_fails_nothing(self) -> None:
+        r = self.run_bash('tell_box_owner "move-down/S1" "a notice"; echo went-on',
+                          {"AGENTBOX_HOST": "oldbox", "STUB_GCLOUD_PUBLISH_EXIT": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "went-on")
+        self.assertIn("agentbox: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+                      "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
+                      "the stand-in refused the publish (refusal 1 on this machine, counted in ", r.stderr)
+        self.assertIn("refusals.log): a notice", r.stderr)
+        self.assertNotIn("told #fleet-alerts", r.stderr)
+        self.assertEqual(len(published(self.root)), 1)  # the one publish gcloud refused
+
+    def test_whatever_envoy_would_answer_a_notice_to_the_box_owner_goes_to_no_envoy_route(self) -> None:
+        # The control for the old route, `envoy notify` to the box owner's role: whether the CLI
+        # would take it, or say the hub kept it for a role nobody holds, nothing runs `envoy`.
+        kept = ("error: Envoy at http://127.0.0.1:1 answered POST /v1/messages/publish with HTTP 202, not 200, "
+                "so no session took the message: {}")
+        for answer in ("exit 0", f"echo '{kept}' >&2; exit 1"):
+            with self.subTest(answer=answer):
+                write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; {answer}")
+                r = self.run_bash('tell_box_owner "move-down/S1" "a notice"', {"AGENTBOX_HOST": "oldbox"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((self.root / "STUB_ENVOY").read_text(encoding="utf-8"), "")
+        self.assertEqual([post["notification"]["key"] for post in published(self.root)],
+                         ["agentbox/oldbox/move-down/S1"] * 2)
 
     def run_bash(self, script: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         with subprocess.Popen(
@@ -1484,8 +1534,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("under its 20.0 GiB reserve", refused.stderr)
         self.assertEqual(refused.stdout, "")
-        # 74.5 GiB free is under disk-fill-watch's 84 GB alert floor, but an alert floor is not a
-        # reason to refuse: the same box is allowed through to its dry run.
+        # 74.5 GiB free is under the retired disk-fill-watch's 84 GB alert floor, but an alert floor is
+        # not a reason to refuse: the same box is allowed through to its dry run.
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /mnt/nvme; else echo avail; echo 80000000000; fi')
         allowed = self.run_bash(
             'move_own_omp() { echo 801; }\nmove_image_bytes() { echo 280000000; }\ncmd_move_self --dry-run'
@@ -2946,7 +2996,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("your move goes on.", sent)
         self.assertIn(self.TO, sent)
 
-    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_box_health(self) -> None:
+    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_the_boxs_owner(self) -> None:
         """A move that stops before the hang-up leaves every session running, so none is DOWN and
         nobody watches the log. Only the sessions were told before (2026-11-03)."""
         self.moving_session()
@@ -2961,9 +3011,16 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn("refused, nothing was hung up", run.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
-        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("did NOT start and these sessions were not hung up", sent)
-        self.assertIn(self.TO, sent)
+        sends, topics = envoy_targets(sent)
+        # The session itself over Envoy, the box's owner in #fleet-alerts, and no Envoy role.
+        self.assertEqual(topics, [], sent)
+        self.assertEqual(set(sends), {self.TO}, sent)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("agentbox", "agentbox/oldbox/move-refused/devbox"))
+        self.assertIn("did NOT start and these sessions were not hung up", notification["summary"])
 
     def test_a_moved_session_keeps_the_name_of_the_window_it_came_from(self) -> None:
         """A stream's windows are named for the stream and pilot.py counts a stream's sessions by
@@ -3198,7 +3255,7 @@ class AgentboxMove(unittest.TestCase):
         services keep running on the source: the chief's six loops ran twice for five hours after
         its move (two sweeps, two ticks, two pilot schedulers, 2026-11-03). After the session is
         confirmed on the target, each service of its own and each of its scopes is stopped here,
-        and whatever will not stop is said to the session and to the box-health role."""
+        and whatever will not stop is said to the session and in #fleet-alerts."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -3243,7 +3300,15 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"{self.TO}: service Ticks ({self.lane}) would NOT stop here", run_out.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("these background services stay on oldbox", sent)
-        self.assertIn("notifications.role.lead-box-health", sent)
+        sends, topics = envoy_targets(sent)
+        # The session itself over Envoy, the box's owner in #fleet-alerts, and no Envoy role.
+        self.assertEqual(topics, [], sent)
+        self.assertEqual(set(sends), {self.TO}, sent)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("agentbox", f"agentbox/oldbox/services-left/{self.TO}"))
+        self.assertIn("these background services stay on oldbox", notification["summary"])
 
     def test_an_omp_is_the_session_only_when_it_holds_or_resumes_it(self) -> None:
         """A lane's prompt held another session's id, so an argv substring match hung up the wrong
@@ -3958,12 +4023,13 @@ class AgentboxMove(unittest.TestCase):
         """R3A, 2026-11-03: its rollback retried a gone pane 40 times over 10 minutes, never took
         the new-window path, logged "rolled back … resume here" while the session was down, and
         alerted nobody. A pane its server does not have is not retried; a member that did not come
-        back is logged DOWN and the session, the lead and the box-health role are told."""
+        back is logged DOWN and the session and the lead are told, and #fleet-alerts."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target(resume=False)
-        self.env["AGENTBOX_MOVE_LEAD"] = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+        lead = "01a1aaaa-0000-7000-8000-00000000a001"
+        self.env["AGENTBOX_MOVE_LEAD"] = lead
         # The real budget, to show a gone pane is tried once and not 40 times.
         self.env["AGENTBOX_RESPAWN_TRIES"] = "40"
         self.assertEqual(self.move_to().returncode, 0)
@@ -3991,9 +4057,17 @@ class AgentboxMove(unittest.TestCase):
         [line] = self.move_log()
         self.assertTrue(line[5].startswith("DOWN after failed:"), line)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
-        self.assertIn("01a18385-f8c8-74a9-b6ff-694fb5fe87a7", sent)
-        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("the session is DOWN on", sent)
+        sends, topics = envoy_targets(sent)
+        # The session and the lead the job names over Envoy, the box's owner in #fleet-alerts, and
+        # no Envoy role.
+        self.assertEqual(topics, [], sent)
+        self.assertEqual(set(sends), {self.TO, lead}, sent)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("agentbox", f"agentbox/oldbox/move-down/{self.TO}"))
+        self.assertIn("the session is DOWN on", notification["summary"])
 
     def test_a_rollback_cancels_the_target_s_pending_box_start(self) -> None:
         """PUB and PEER, 2026-11-03: a rollback killed the target's windows, and four `agentbox

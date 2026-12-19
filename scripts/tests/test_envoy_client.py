@@ -256,12 +256,12 @@ class Transport(EnvoyClientCase):
         self.assertEqual(self.said, [])
 
     def test_publish_posts_the_topic_message_and_source(self) -> None:
-        self.assertTrue(self.client().publish("notifications.role.lead-box-health", "a notice"))
+        self.assertTrue(self.client().publish("notifications.role.some-role", "a notice"))
         sent = self.heard.seen[0]
         self.assertEqual(sent["path"], "/v1/messages/publish")
         self.assertEqual(
             sent["body"],
-            {"topic": "notifications.role.lead-box-health", "message": "a notice", "source": "envoy"},
+            {"topic": "notifications.role.some-role", "message": "a notice", "source": "envoy"},
         )
 
     def test_a_get_carries_no_body_and_no_content_type(self) -> None:
