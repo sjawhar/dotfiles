@@ -6470,11 +6470,31 @@ move_wake_landed() {
 # box_registered SID SINCE: the one test for "the resumed session is up HERE" - an Envoy
 # registration of SID newer than SINCE (epoch milliseconds) and an omp of it on this machine.
 # The wake sends its notice on it; the predecessor reaper removes an old box only on it, so a
-# box that never comes up removes nothing.
+# box that never comes up removes nothing. A listing that could not be read at all leaves its
+# reason in BOX_REGISTERED_ERROR (empty otherwise): unread, the log called a refused credential a
+# slow box for two hours (agentbox-b329476e6638, 20:28Z to 22:19Z on 2026-12-18).
+BOX_REGISTERED_ERROR=""
 box_registered() {
-    local sid="$1" since="$2" seen
-    seen="$(envoy ps --json 2>/dev/null | jq -r --arg s "$sid" \
-        '[(if type == "array" then . else (.sessions // []) end)[] | select(.session_id == $s) | .updated_at // 0] | max // 0' 2>/dev/null || true)"
+    local sid="$1" since="$2" seen listing err why="" status=0
+    BOX_REGISTERED_ERROR=""
+    # With no file for its stderr the read still runs and only its reason is lost: a full or
+    # missing TMPDIR must not end the waker.
+    err="$(mktemp 2>/dev/null)" || err=""
+    listing="$(envoy ps --json 2>"${err:-/dev/null}")" || status=$?
+    if [[ -z "$err" ]]; then
+        why="no temporary file could be made to keep its stderr"
+    else
+        (( status == 0 )) || why="$(<"$err")"
+        rm -f -- "$err"
+    fi
+    if (( status != 0 )); then
+        BOX_REGISTERED_ERROR="envoy ps --json exited $status: ${why:-it wrote nothing on stderr}"
+        BOX_REGISTERED_ERROR="${BOX_REGISTERED_ERROR//$'\n'/ }"
+        return 1
+    fi
+    seen="$(jq -r --arg s "$sid" \
+        '[(if type == "array" then . else (.sessions // []) end)[] | select(.session_id == $s) | .updated_at // 0] | max // 0' \
+        <<<"$listing" 2>/dev/null || true)"
     # An Envoy registration says the session is up SOMEWHERE: R3A's rolled-back copy on its old
     # machine registered, and its move sent "the move is done" although nothing had been hung up
     # (01:39Z, 2026-11-04). So the registration must be this machine's.
@@ -6484,12 +6504,33 @@ move_wake() {
     # The notice is the move's unless the caller names its own (agentbox-run.ts: a restart's).
     local sid="$1" notice="${2:-$MOVE_WAKE_NOTICE}" since waited=0 step=5 slow_said=false
     notice="${notice//%HOST%/${AGENTBOX_HOST:-$(hostname -s)}}"
+    # In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
+    # OMP_SESSION_ID, and its notice goes --source envoy, so neither box_registered's `envoy ps`
+    # nor the notice names a session, and a box's broker trade that names none is refused: the
+    # credential command exits 1, `envoy ps` fails and the session is never woken (INFRA-7414).
+    # For a request that names no session, the Dispatch CLI trades the machine under
+    # AGENT_SECRETS_SESSION (tradeSession, packages/cipher-client/src/environment.ts in
+    # sjawhar/legion), so both calls trade under the session this wakes, the name the box's own
+    # session holds at the broker. The name is the credential's alone: the notice still carries
+    # no source_session. Set here and not in the runner, which a box keeps from its start, while
+    # this file is read again at each wake. A host's waker, and a value already set, are left.
+    if [[ -n "${AGENTBOX_BOX:-}" || -e "$AGENTBOX_IDENTITY_FILE" ]]; then
+        local AGENT_SECRETS_SESSION="${AGENT_SECRETS_SESSION:-$sid}"
+        export AGENT_SECRETS_SESSION
+    fi
     since="$(date +%s%3N)"
+    local said_why=""
     while (( waited < MOVE_WAKE_TOTAL )); do
         if box_registered "$sid" "$since" \
             && envoy_send_text --source envoy "$sid" "$notice" >/dev/null; then
             echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
             return 0
+        fi
+        # Why the listing could not be read, the first time and each time it changes: a refused
+        # credential is otherwise the same few lines as a box slow to come up.
+        if [[ -n "$BOX_REGISTERED_ERROR" && "$BOX_REGISTERED_ERROR" != "$said_why" ]]; then
+            said_why="$BOX_REGISTERED_ERROR"
+            echo "$(date -u +%FT%TZ) move $sid: Envoy's session list could not be read, so this waker cannot see the session register: $said_why"
         fi
         # The slow phase: the box is taking longer than a healthy one does, which is not a
         # reason to stop waiting for it. Said once, so a reader of the log sees the stall and

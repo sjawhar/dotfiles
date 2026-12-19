@@ -1761,6 +1761,96 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
         self.assertIn("not a person", sent[6])
 
+    def test_a_boxs_waker_trades_under_the_session_it_wakes(self) -> None:
+        """In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
+        OMP_SESSION_ID, and its notice goes `--source envoy`, so neither of its Envoy calls names a
+        session. A box's broker trade that names none is refused: envoy-credential exits 1, `envoy
+        ps` fails, and the session is never woken (dispatch://INFRA-7414). In a box both calls
+        carry AGENT_SECRETS_SESSION, the name the Dispatch CLI trades the machine under for a
+        request that acts as no session: the session the waker wakes. On the host, and where the
+        variable is already set, nothing changes."""
+        sid = "01a19700-0000-7000-8000-000000020005"
+        seen = self.root / "STUB_ENVOY_SESSION"
+        write_stub(
+            self.stubs,
+            "envoy",
+            'printf "%s %s\\n" "$1" "${AGENT_SECRETS_SESSION-<unset>}" >>"$STUB_ENVOY_SESSION"; '
+            f'if [[ "$1" == ps ]]; then echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; '
+            f'else {ENVOY_RECORD}; fi; exit 0',
+        )
+        write_stub(self.stubs, "sleep", "exit 0")
+        # The omp of the session runs here: the census of that is the test above's.
+        wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=10\nMOVE_WAKE_TOTAL=10\nmove_wake {sid}"
+        box = {"AGENTBOX_BOX": "agentbox-0123456789ab", "STUB_ENVOY_SESSION": str(seen)}
+        cases = [
+            ("in a box", box, sid),
+            ("on the host", {"STUB_ENVOY_SESSION": str(seen)}, "<unset>"),
+            ("in a box that names its own", {**box, "AGENT_SECRETS_SESSION": "box-own-name"}, "box-own-name"),
+        ]
+        for name, env, expected in cases:
+            with self.subTest(name):
+                seen.write_text("", encoding="utf-8")
+                (self.root / "STUB_ENVOY").write_text("", encoding="utf-8")
+                result = self.run_bash(wake, env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), [f"ps {expected}", f"send {expected}"])
+                # The name is the credential's alone: the notice still speaks for the platform.
+                sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
+
+    def test_the_waker_logs_why_it_could_not_read_the_session_list(self) -> None:
+        """`envoy ps --json` that fails is not a box slow to come up: agentbox-b329476e6638's
+        waker logged only "slow to come up" (20:28:05Z) and "did not register" (22:19:33Z) on
+        2026-12-18, while each read was refused for want of a credential. The waker logs the
+        reason the first time and again each time it changes; a read that works logs none. With
+        no temporary file for the reason (TMPDIR missing or full), the waker still polls."""
+        sid = "01a19700-0000-7000-8000-000000020006"
+        plan = self.root / "STUB_PS_PLAN"
+        count = self.root / "STUB_PS_COUNT"
+        # One line a poll: a reason makes `envoy ps` print it on stderr (printf %b, so \n is a
+        # second line) and exit 1; past the plan, `envoy ps` lists the session as registered.
+        write_stub(
+            self.stubs,
+            "envoy",
+            'if [[ "$1" == ps ]]; then '
+            'n=$(( $(cat "$STUB_PS_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$STUB_PS_COUNT"; '
+            'step="$(sed -n "${n}p" "$STUB_PS_PLAN")"; '
+            'if [[ -n "$step" ]]; then printf "%b\\n" "$step" >&2; exit 1; fi; '
+            f'echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; exit 0; fi; '
+            f'{ENVOY_RECORD}; exit 0',
+        )
+        write_stub(self.stubs, "sleep", "exit 0")
+        wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=100\nMOVE_WAKE_TOTAL=100\nmove_wake {sid}"
+        env = {"STUB_PS_PLAN": str(plan), "STUB_PS_COUNT": str(count)}
+        said = "Envoy's session list could not be read, so this waker cannot see the session register: "
+        cases: list[tuple[str, list[str], list[str], dict[str, str]]] = [
+            ("refused, refused again, then refused for another reason", [
+                "the broker refused the trade: reason A",
+                "the broker refused the trade: reason A",
+                "the broker refused the trade: reason B\\nits second line",
+            ], [
+                "envoy ps --json exited 1: the broker refused the trade: reason A",
+                "envoy ps --json exited 1: the broker refused the trade: reason B its second line",
+            ], {}),
+            ("read at once", [], [], {}),
+            ("refused, with no temporary file", ["the broker refused the trade: reason A"], [
+                "envoy ps --json exited 1: no temporary file could be made to keep its stderr",
+            ], {"TMPDIR": str(self.root / "no-such-dir")}),
+        ]
+        for name, steps, logged, extra in cases:
+            with self.subTest(name):
+                plan.write_text("".join(f"{step}\n" for step in steps), encoding="utf-8")
+                count.unlink(missing_ok=True)
+                (self.root / "STUB_ENVOY").write_text("", encoding="utf-8")
+                result = self.run_bash(wake, {**env, **extra})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                why = [line.split(said, 1)[1] for line in result.stdout.splitlines() if said in line]
+                self.assertEqual(why, logged, result.stdout)
+                # The session registered on the last poll, and the notice went.
+                self.assertEqual(count.read_text(encoding="utf-8").strip(), str(len(steps) + 1))
+                sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
+
     def test_the_waker_never_notifies_the_old_registration(self) -> None:
         # An Envoy row last updated before the waker started is the old process's; a notice to it
         # would be lost, so the waker waits for a newer one and, without it, sends nothing.

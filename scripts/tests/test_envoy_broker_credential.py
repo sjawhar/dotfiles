@@ -26,11 +26,15 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import cast
 
 DOTFILES = Path(__file__).resolve().parents[2]
 ENVOY = DOTFILES / "scripts" / "envoy"
 TARGET = "01a220d7-7e15-7561-b708-2cfe79bb2c60"
 SESSION = "01a24497-6c2d-7bb3-9f3a-5f5b2d4a1c77"
+# The name a box's restart waker hands the Dispatch CLI in AGENT_SECRETS_SESSION: the session it
+# wakes (scripts/agentbox move_wake).
+WOKEN = "01a2b0c5-0000-7000-8000-00000000b0c5"
 ROUTE = (
     "export AGENT_SECRETS_URL=https://broker.example\n"
     "export AGENT_SECRETS_MACHINE_IDENTITY=metadata\n"
@@ -45,6 +49,7 @@ CREDENTIAL_STUB = r"""
 printf '%s\0' "$@" >>"$STUB_ARGV"
 printf 'AGENT_SECRETS_MACHINE_IDENTITY=%s\n' "${AGENT_SECRETS_MACHINE_IDENTITY-<unset>}" >>"$STUB_ENV"
 printf 'AGENT_SECRETS_MACHINE_AUDIENCE=%s\n' "${AGENT_SECRETS_MACHINE_AUDIENCE-<unset>}" >>"$STUB_ENV"
+printf 'AGENT_SECRETS_SESSION=%s\n' "${AGENT_SECRETS_SESSION-<unset>}" >>"$STUB_ENV"
 printf 'AGENT_SECRETS_URL=%s\n' "${AGENT_SECRETS_URL-<unset>}" >>"$STUB_ENV"
 case "${STUB_EXIT:-0}" in
     0) printf 'Authorization: DPoP tok\nDPoP: proof\n' ;;
@@ -94,17 +99,19 @@ def broker_env_url() -> str:
 
 
 class Listener:
-    """An HTTP server on 127.0.0.1 that records each request's method, path and headers."""
+    """An HTTP server on 127.0.0.1 that records each request's method, path and headers, and
+    each request's body apart."""
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.bodies: list[bytes] = []
         requests = self.requests
+        bodies = self.bodies
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def record(self, method: str) -> None:
                 length = int(self.headers.get("content-length", "0"))
-                if length:
-                    _ = self.rfile.read(length)
+                bodies.append(self.rfile.read(length) if length else b"")
                 requests.append((method, self.path, {k.lower(): v for k, v in self.headers.items()}))
                 body = b"[]" if self.path.endswith("/v1/sessions") else b'{"ok":true}'
                 self.send_response(200)
@@ -220,6 +227,8 @@ class TimerSend(CredentialCase):
         # The broker's address comes from agent-secrets/broker-url.sh, which owns that rule: the
         # committed broker.env, not the profile file's line (https://broker.example here).
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_URL"], broker_env_url())
+        # The host timer's case: nothing names the machine's trade, so it stays sessionless.
+        self.assertEqual(self.credential_saw()["AGENT_SECRETS_SESSION"], "<unset>")
 
     def test_a_machine_with_no_credential_sends_as_before_and_says_why(self) -> None:
         """The control for the test above: with the same send and no credential to be had, the
@@ -252,6 +261,47 @@ class TimerSend(CredentialCase):
             "envoy-credential", "--method", "POST", "--url", f"{self.listener.url}/v1/messages/send",
             "--session", SESSION,
         ])
+
+    def test_a_sessionless_send_hands_agent_secrets_session_to_the_credential_command(self) -> None:
+        """A box's restart waker sends `--source envoy` with AGENT_SECRETS_SESSION naming the
+        session it wakes. For a request that acts as no session, the Dispatch CLI trades the
+        machine under that variable (tradeSession, packages/cipher-client/src/environment.ts in
+        sjawhar/legion), so the script hands the variable on and adds neither a --session nor a
+        source_session: the hub still records a notice from the platform, from no session."""
+        result = self.send(TARGET, AGENT_SECRETS_SESSION=WOKEN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.credential_argv(), [
+            "envoy-credential", "--method", "POST", "--url", f"{self.listener.url}/v1/messages/send",
+        ])
+        self.assertEqual(self.credential_saw()["AGENT_SECRETS_SESSION"], WOKEN)
+        payload = cast(dict[str, object], json.loads(self.listener.bodies[0]))
+        self.assertEqual(payload["source"], "envoy")
+        self.assertNotIn("source_session", payload)
+
+    def test_a_read_with_no_harness_session_hands_agent_secrets_session_on(self) -> None:
+        """The waker's other call, `envoy ps --json`, from the runner's environment: no
+        OMP_SESSION_ID and no CLAUDE_CODE_SESSION_ID."""
+        result = self.envoy("ps", "--json", AGENT_SECRETS_SESSION=WOKEN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.credential_argv(), [
+            "envoy-credential", "--method", "GET", "--url", f"{self.listener.url}/v1/sessions",
+        ])
+        self.assertEqual(self.credential_saw()["AGENT_SECRETS_SESSION"], WOKEN)
+
+    def test_a_send_that_names_its_session_trades_under_it_whatever_the_variable_says(self) -> None:
+        """The control: a message that names a source_session trades under that session, whose
+        --session the Dispatch CLI puts before AGENT_SECRETS_SESSION, and stamps it."""
+        result = self.envoy(
+            "send", "--message-file", "-", TARGET, stdin="a message",
+            OMP_SESSION_ID=SESSION, AGENT_SECRETS_SESSION=WOKEN,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.credential_argv(), [
+            "envoy-credential", "--method", "POST", "--url", f"{self.listener.url}/v1/messages/send",
+            "--session", SESSION,
+        ])
+        payload = cast(dict[str, object], json.loads(self.listener.bodies[0]))
+        self.assertEqual((payload["source"], payload["source_session"]), ("agent", SESSION))
 
     def test_a_read_trades_under_the_shells_own_session(self) -> None:
         result = self.envoy("ps", "--json", OMP_SESSION_ID=SESSION)
