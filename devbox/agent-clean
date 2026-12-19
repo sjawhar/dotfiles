@@ -23,8 +23,9 @@ kernel refuses whole by its length alone, is only walked part by part, as `mkdir
 follows it),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a live thread in it, one that is
-still in it after the read). Run as root, that one read of the host's /proc covers every
-container's processes too (every agent box is one). A process in another root or pid namespace
+still in it after the read; a thread gone by then, or whose id a later thread has, holds nothing).
+Run as root, that one read of the host's /proc covers every container's processes too (every agent
+box is one). A process in another root or pid namespace
 than this one's (a container's, a chrooted sandbox such as Chrome's) is read as any other, and a
 name of it that cannot be placed on the host is no reason the read is incomplete: a name the kernel
 gives outside its root has its object held by the device and inode a stat through its link gives (a
@@ -708,6 +709,23 @@ def exited(pid_dir: str) -> bool:
     state cannot be read counts as alive."""
     try:
         return live_dir(pid_dir) is None
+    except OSError:
+        return False
+
+
+def start_time(task_dir: str) -> str:
+    """The start time (stat field 22) of the thread at TASK_DIR, which tells it from a later thread
+    the kernel gives the same id; empty when it is gone. OSError when its state cannot be read."""
+    fields = stat_fields(task_dir)
+    return fields[19] if fields is not None and len(fields) > 19 else ""
+
+
+def task_gone(task_dir: str, start: str) -> bool:
+    """True when the thread at TASK_DIR is no longer the one that started at START (start_time): it
+    is gone or leaving (`leaving`), or its id names a later thread now, as the kernel reuses ids. Such
+    a thread holds nothing. One whose state cannot be read counts as live and the same."""
+    try:
+        return leaving(task_dir) or (bool(start) and start_time(task_dir) not in ("", start))
     except OSError:
         return False
 
@@ -1813,8 +1831,10 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
 def scan_host(scan: Scan) -> None:
     """This user's processes, read whole; of the rest, only their arguments; and every bound unix
     socket of the network namespaces its threads are in: each namespace's table is read through one
-    of the threads read in it, the next one when that one has exited or left the namespace, and a
-    table that cannot be read while its thread lives makes the scan incomplete.
+    of the threads read in it, the next one when that one has exited, is leaving, has left the
+    namespace or its id names a later thread (start_time), and a table that cannot be read while its
+    thread lives makes the scan incomplete, as does a live thread that left the namespace when no
+    other thread read in it is still there.
 
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
@@ -1833,8 +1853,9 @@ def scan_host(scan: Scan) -> None:
     me = os.getuid()
     whose = "" if ROOT else ", this user's"
     seen_self = False
-    # Each network namespace other than this process's, and the processes read in it, in order.
-    namespaces: dict[str, list[str]] = {}
+    # Each network namespace other than this process's, and the threads read in it, in order, each
+    # with its start time (start_time), so a thread gone by the time the table is read is told apart.
+    namespaces: dict[str, list[tuple[str, str]]] = {}
     own = ""
     if REAL_PROC:
         try:
@@ -2101,9 +2122,10 @@ def scan_host(scan: Scan) -> None:
 
     def thread_namespace(task: str) -> None:
         if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
+            start = start_time(task)
             namespace = net_namespace(task)
             if namespace != own:
-                namespaces.setdefault(namespace, []).append(task)
+                namespaces.setdefault(namespace, []).append((task, start))
 
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
@@ -2239,10 +2261,12 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
     for namespace, members in namespaces.items():
         # A thread's table is its namespace's only while it stays in it, so its namespace is read
-        # before and after; one that left gives way to the next thread. When every thread read in it
-        # has exited, nobody is left to hold a socket there.
+        # before and after; one that left gives way to the next thread. A thread that is gone by then
+        # (exited, leaving, or its id taken by a later thread, which may be in another namespace)
+        # holds nothing, and gives way too. When every thread read in it is gone, nobody is left to
+        # hold a socket there.
         done, why = False, ""
-        for src in members:
+        for src, start in members:
             table = os.path.join(src, "net", "unix")
             try:
                 if net_namespace(src) == namespace:
@@ -2250,9 +2274,11 @@ def scan_host(scan: Scan) -> None:
                     if net_namespace(src) == namespace:
                         done = True
                         break
+                if task_gone(src, start):
+                    continue
                 why = f"{src} left it"
             except OSError as e:
-                if not exited(src):
+                if not (exited(src) or task_gone(src, start)):
                     why = f"{table}: {e}"
                     break
         if not done and why:

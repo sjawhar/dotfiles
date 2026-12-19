@@ -1817,6 +1817,61 @@ class HostScan(unittest.TestCase):
                     self.assertEqual(len(problems), 1, scan.problems)
                     self.assertIn("left it", problems[0])
 
+    def scan_with_a_reader_gone(self, reused: bool) -> Any:
+        """The scan, with a `sleep` in a network namespace of its own (FAKE_NS) whose thread is gone by
+        the time that namespace's socket table is read, right after the host's table: killed and
+        reaped, its id then showing another namespace as a later process's would (REUSED False); or
+        its id taken by a later thread, in another namespace and with another start time (REUSED
+        True). No table is read through it."""
+        m = load_agent_clean()
+        if not m.REAL_PROC:
+            self.skipTest("needs the real /proc")
+        kid = subprocess.Popen(["sleep", "120"])
+        self.addCleanup(kid.wait)
+        self.addCleanup(kid.kill)
+        later = [False]
+        real_ns, real_add, real_stat = m.net_namespace, m.add_unix_sockets, m.stat_fields
+
+        def of_kid(src: str) -> bool:
+            return os.path.relpath(src, m.PROC).split(os.sep)[0] == str(kid.pid)
+
+        def ns(src: str) -> str:
+            return ("net:[4026500002]" if later[0] else FAKE_NS) if of_kid(src) else real_ns(src)
+
+        def add(scan: Any, table: str) -> None:
+            if table == os.path.join(m.PROC, "net", "unix"):  # the host's, read right before the namespaces'
+                later[0] = True
+                if not reused:
+                    kid.kill()
+                    _ = kid.wait()
+            elif of_kid(os.path.dirname(os.path.dirname(table))):
+                raise AssertionError(f"a table read through a thread that is gone: {table}")
+            real_add(scan, table)
+
+        def stat(pid_dir: str) -> list[str] | None:
+            fields: list[str] | None = real_stat(pid_dir)
+            if reused and later[0] and fields is not None and of_kid(pid_dir):
+                fields = [*fields[:19], str(int(fields[19]) + 1), *fields[20:]]
+            return fields
+
+        scan = m.Scan()
+        with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "add_unix_sockets", add), \
+                mock.patch.object(m, "stat_fields", stat):
+            m.scan_host(scan)
+        scan.finish()
+        return scan
+
+    def test_a_reader_gone_before_its_namespace_is_read_holds_nothing(self) -> None:
+        # The first removing run on sami-devbox (2026-12-19, at 736fb007): stale-tmp stopped on "the
+        # read of /proc is not complete (cannot read the unix sockets of net:[4026577591]:
+        # /proc/578114/task/578114 left it)". The scan takes minutes; a thread recorded early is gone
+        # by the time its namespace's table is read, and its id can name a later process elsewhere.
+        # A gone thread holds nothing, so the read is complete.
+        for reused in (False, True):
+            with self.subTest(reused=reused):
+                scan = self.scan_with_a_reader_gone(reused)
+                self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
+
     def test_a_thread_in_a_namespace_of_its_own_has_its_table_read(self) -> None:
         # Sol's re-review of 586869e6: only the main thread's network namespace was read.
         code = ("import threading, time\n"
