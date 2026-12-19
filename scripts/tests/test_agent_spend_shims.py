@@ -2,16 +2,17 @@
 """shims/claude and shims/codex: the model-spend environment (scripts/agent-spend-env.sh), then the real binary.
 
 A claude a script or a session's bash tool starts by name inherits its omp parent's collector,
-OTEL_LOGS_EXPORTER=none and omp's content switch; through the shim it gets Claude Code's telemetry and span switches
-(its spans, with tool details, tool content up to 10485760 characters and its machine's host.name, go to the
-collector, which sends them to Langfuse, dispatch://INFRA-9284), loses omp's switch, and gets the project the parent
-session's file names, and no header: the collector's tailnet endpoint takes no token (dispatch://INFRA-832). It loses
-a generic, metrics, traces or logs header it inherited, and so does Codex (Codex's built-in metrics exporter would
-send a generic or metrics header to OpenAI), which loses every harness's switches. Claude Code gets host.name, the
-machine's host name, among its tags (Claude Code before v2.1.326 cannot name it itself) unless it inherited one, under
-the setup's rule; Codex keeps a host.name it inherited and gets none of its own. A caller on a different collector
-keeps everything. The shim takes the first real binary past its own PATH entry, never mise's shims dir (which hands
-the call back to PATH) or another shims/ copy, and hands it its arguments and PATH unchanged.
+OTEL_LOGS_EXPORTER=none and any content switch of omp's (which an earlier launch set); through the shim it gets Claude
+Code's telemetry and span switches (its spans, with tool details, tool content up to 10485760 characters and its
+machine's host.name, go to the collector, which sends them to Langfuse, dispatch://INFRA-9284), loses omp's switch,
+and gets the project the parent session's file names, and no header: the collector's tailnet endpoint takes no token
+(dispatch://INFRA-832). It loses a generic, metrics, traces or logs header it inherited, and so does Codex (Codex's
+built-in metrics exporter would send a generic or metrics header to OpenAI), which loses every harness's switches.
+Claude Code gets host.name, the machine's host name, among its tags (Claude Code before v2.1.326 cannot name it
+itself) unless it inherited one, under the setup's rule; Codex keeps a host.name it inherited and gets none of its
+own. A caller on a different collector keeps everything. The shim takes the first real binary past its own PATH
+entry, never mise's shims dir (which hands the call back to PATH) or another shims/ copy, and hands it its arguments
+and PATH unchanged.
 
 Technique: the real shims, run with DOTFILES_DIR at a scratch copy holding scripts/agent-spend-env.sh and a test
 person, XDG_CONFIG_HOME holding the endpoint as the company's spend setup writes it; PATH is the shims dir, a
