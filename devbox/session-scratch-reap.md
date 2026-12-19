@@ -182,8 +182,8 @@ and no repository in it holds work. So "unowned: never removed" no longer holds 
 | The entry | What happens to it |
 |---|---|
 | No `OWNER`, an `OWNER` holding a **prefix** (`01a16551-5d7c`), two ids, a comment, or an `OWNER` that is a symlink | **unowned**: never removed, whatever its age. It is counted in every run's summary and named in the weekly report once it passes 1 GB |
-| `OWNER` names a session Envoy lists live **on this box** | kept. A paused agent is still a live session, and it resumes expecting its work |
-| Envoy does not answer | **every** owner counts as live and nothing is a candidate. A reaper that cannot ask must not conclude the asker is gone |
+| `OWNER` names a session Envoy lists live **on this box** | kept. A paused agent is still a live session, and it resumes expecting its work. The list is read through the user's Envoy CLI, `scripts/envoy ps --json --sub-agents` (every row of `GET /v1/sessions`), so the request carries the broker credential `dispatch envoy-credential` mints for it |
+| Envoy does not answer, or the CLI fails | **every** owner counts as live and nothing is a candidate. A reaper that cannot ask must not conclude the asker is gone |
 | A process of this user stands in it, holds a file open in it, or names it in `TMPDIR`/`AGENT_SESSION_SCRATCH` | kept, by the same `/proc` pass the `session-tmp` root uses |
 | Anything inside it was written in the last `TMP_REAP_IDLE_DAYS` (7) | kept |
 | One metadata walk of the whole root measures that. A path it could not read keeps **that** entry (a container that ran as root leaves files this user cannot read, and a root this size always holds some); a walk that runs past `TMP_REAP_WALK_SECONDS` (2 h) keeps every entry | kept |
@@ -222,8 +222,9 @@ devbox/session-scratch-reap --tmp --report     # …and name the unowned entries
 journalctl --user -u box-cleanup.service | grep '  session-tmp-reap: '
 ```
 
-`TMP_REAP_ROOT`, `TMP_REAP_IDLE_DAYS`, `TMP_REAP_WALK_SECONDS`, `TMP_REAP_ENVOY_SECONDS`,
-`TMP_REAP_REPORT_MIN_BYTES`, `ENVOY_URL` and `TMP_REAP_LIVE` override the defaults, which is how
+`TMP_REAP_ROOT`, `TMP_REAP_IDLE_DAYS`, `TMP_REAP_WALK_SECONDS`, `TMP_REAP_ENVOY_SECONDS` (60: one
+run of the Envoy CLI), `TMP_REAP_REPORT_MIN_BYTES` and `TMP_REAP_LIVE` override the defaults, and
+the Envoy CLI reads its own `ENVOY_URL` and `ENVOY_CREDENTIAL_COMMAND`, which is how
 `scripts/tests/test_session_tmp_reap.py` runs every rule above against a scratch root and a fake
 Envoy. Removing its entry from `STEPS` in `devbox/box-cleanup` turns the whole root off.
 

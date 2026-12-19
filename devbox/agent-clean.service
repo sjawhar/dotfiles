@@ -21,12 +21,6 @@ MemoryHigh=8G
 StateDirectory=agent-clean
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1
-# The Envoy notice needs a bearer token, and a root service has no session to trade for one: the
-# box user's envoy.json holds none where the envoy CLI uses its session's credential. A token for it
-# goes in this root-only file (AGENT_CLEAN_ENVOY_TOKEN=..., mode 0600), which no installer writes or
-# overwrites, unlike the 50-user.conf drop-in. Without it the notice is sent with no token, and the
-# hub refuses all but a role publish nobody holds (202).
-EnvironmentFile=-/etc/agent-clean/envoy.env
 ExecStart=/usr/local/sbin/agent-clean session-tmp scratch-mktemp stale-tmp --apply
 # A run walks every folder and every temporary file, and fetches the remotes of each checkout that
 # looks unpushed; 5 h stays inside the timer's 6.

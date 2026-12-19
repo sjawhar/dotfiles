@@ -32,22 +32,25 @@
 #   box-cleanup --report        print the state and the log's last runs, run nothing
 #
 # Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the state file, by default
-# $XDG_STATE_HOME/box-cleanup/state.json), BOX_CLEANUP_LOG, BOX_CLEANUP_ENVOY_URL,
-# BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF (a command printing df's output, so a test can feed it
-# filesystems that are not this machine's), BOX_CLEANUP_STEPS (newline-separated step lines
-# replacing STEPS, so a test can run stand-in cleaners), BOX_CLEANUP_NOW (the run's clock in epoch
-# seconds, so a test can run days apart).
+# $XDG_STATE_HOME/box-cleanup/state.json), BOX_CLEANUP_LOG, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF
+# (a command printing df's output, so a test can feed it filesystems that are not this machine's),
+# BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can run stand-in
+# cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run days apart). The
+# Envoy CLI reads its own: ENVOY_URL and ENVOY_CREDENTIAL_COMMAND.
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup"
 log_file="${BOX_CLEANUP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/log.jsonl}"
-# Where Envoy is, read from the same file the `envoy` CLI reads, so the two cannot drift. A notice
-# that cannot be sent is said as COULD NOT SEND on stderr: a notifier that cannot notify looks
-# healthy until it is made to fire once (scripts/AGENTS.md).
-_envoy_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/legion/envoy.json"
-envoy_url="${BOX_CLEANUP_ENVOY_URL:-$([[ -r "$_envoy_cfg" ]] && python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("envoy",{}).get("url",""))' "$_envoy_cfg" 2>/dev/null)}"
-envoy_url="${envoy_url:-http://envoy-hub.tail12ec1c.ts.net:9020}"
+# A notice goes through the user's own Envoy CLI beside this script, which reads where Envoy is from
+# the user's envoy.json and gives each request the broker credential `dispatch envoy-credential`
+# mints for the user's sessionless send, as the user's other timers' notices do. A notice that
+# cannot be sent is said as COULD NOT SEND on stderr: a notifier that cannot notify looks healthy
+# until it is made to fire once (scripts/AGENTS.md).
+envoy_cli="$here/../scripts/envoy"
+# How long one run of it may take: its own 30 s request limit, and the mint of that request's
+# credential.
+ENVOY_SECONDS=60
 # Each step is killed at this.
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 
@@ -314,38 +317,45 @@ json.dump({
 open(path, "a").write("\n")
 PY
 
-# posted PATH BODY: exit 0 only when the listener answers PATH with 200. A role publish that no
-# live session holds is answered 202, a 2xx that `curl -f` passes: the listener keeps the copy
-# for the role's next holder for one hour (cybermonklabs/legion#4079), so nobody has the alert
-# now, and the SRE's session must still be told, as on a 404.
-posted() {
-    local code
-    code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST \
-        -H 'Content-Type: application/json' -d "$2" "$envoy_url$1" 2>/dev/null) || true
-    [[ "$code" == 200 ]]
+# envoyed MESSAGE ARG...: the Envoy CLI run with ARGs and MESSAGE on its stdin, under `timeout`.
+# Exit 0 only when the CLI did, which it does only when the listener answers 200: a role publish
+# that no live session holds is answered 202, and the listener keeps the copy for the role's next
+# holder for one hour (cybermonklabs/legion#4079), so nobody has the alert now; the CLI exits 1 on
+# it, and the SRE's session must still be told, as on a 404. On a failure, envoy_failure holds the
+# exit status and the last line of the CLI's stderr, never all of it: its error ends with the
+# listener's reply. The stderr of a run that sent (a note that the request carried no credential,
+# and why) is said. Its stdout, the reply to a request that was taken, never is.
+envoy_failure=""
+envoyed() {
+    local message="$1" name="envoy $2" err line last="" status=0
+    shift
+    err=$(printf '%s' "$message" | timeout "$ENVOY_SECONDS" "$envoy_cli" "$@" 2>&1 >/dev/null) || status=$?
+    while IFS= read -r line; do
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        last="$line"
+        ((status == 0)) && say "$name: $line" >&2
+    done <<<"$err"
+    ((status == 0)) && return 0
+    envoy_failure="$name exited $status"
+    ((status == 124)) && envoy_failure+=" (past ${ENVOY_SECONDS} s)"
+    [[ -n "$last" ]] && envoy_failure+=": $last"
+    return 1
 }
 
 # tell MESSAGE: the role topic, and the SRE's session when nothing holds the role. Failing to
 # send is said in the journal and never swallowed: an alert nobody got is the thing this job
 # exists to prevent.
 tell() {
-    local message="$1" body sent=no
+    local message="$1" published=""
     message="${message:0:$MESSAGE_LIMIT}"
-    body="{\"topic\": \"$BOX_HEALTH_TOPIC\", \"message\": \"$(json_string "$message")\", \"source\": \"envoy\"}"
-    if posted /v1/messages/publish "$body"; then
-        sent=yes
-    else
-        body="{\"target_session\": \"$BOX_HEALTH_FALLBACK_SESSION\", \"message\": \"$(json_string "$message")\", \"source\": \"envoy\"}"
-        if posted /v1/messages/send "$body"; then
-            sent=yes
+    if ! envoyed "$message" notify --message-file - "$BOX_HEALTH_TOPIC"; then
+        published="$envoy_failure"
+        if ! envoyed "$message" send --source envoy --message-file - "$BOX_HEALTH_FALLBACK_SESSION"; then
+            say "COULD NOT SEND over Envoy: publish: $published; send: $envoy_failure: $message" >&2
+            return 1
         fi
     fi
-    if [[ "$sent" == yes ]]; then
-        say "told the box-health lead: $message"
-    else
-        say "COULD NOT SEND over Envoy at $envoy_url: $message" >&2
-    fi
-    [[ "$sent" == yes ]]
+    say "told the box-health lead: $message"
 }
 
 if [[ "$report" == yes ]]; then

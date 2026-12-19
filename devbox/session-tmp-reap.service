@@ -11,5 +11,6 @@ ConditionPathIsDirectory=/mnt/nvme/%u/tmp
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# The Envoy CLI that reads the live sessions needs bun, from the user's mise shims.
+Environment=PATH=%h/.local/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.dotfiles/devbox/session-scratch-reap --tmp
