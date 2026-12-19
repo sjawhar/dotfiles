@@ -6,7 +6,9 @@
 # in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/sami@sha256:1bf93ccaf96430cb86c46ec4a3a6c7649eb206f6ba07858bfdfc5f8b12c2819c
+# Pinned to theorem-labs/sami 4b43c69 (published 2026-12-19 14:44Z): its agent omp is 18.18.6-sami.20261219-064046, the
+# box's dotfiles pin, in place of the Legion base's older omp, which read /proc/locks (dispatch://INFRA-9228).
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/sami@sha256:00b072f34b1cfc176d81c5f804b33ccdd02895b854453caf45ab57bdd4461e6c
 FROM ${POD_IMAGE}
 
 USER root
