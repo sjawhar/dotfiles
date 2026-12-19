@@ -62,10 +62,12 @@ THE HAZARD. A worktree and a `--shared` clone both die with their source.
 
 REMOVING. A directory deletion is not enough for a worktree: the source keeps a registration in
 `.git/worktrees/<name>` until it is cleared, and jj keeps the workspace in its op log until
-`jj workspace forget`. `rm` does the right one for the shape it finds. It refuses a tree holding
-work no remote has unless `--force` says otherwise; it removes a worktree together with either
-agent add-lock (`ADD_LOCKS`: shims/git's or shims/jj's, the two shims/git lets past in a session),
-wherever `rm` runs, and leaves a tree locked for any other reason standing; it clears a
+`jj workspace forget`. A jj workspace of a colocated source has both, and `rm` clears both: jj's
+first, by the name jj recorded for that folder, which is not the folder's name when `new --path`
+chose it (`jj_workspaces_at`), then git's. It refuses a tree holding work no remote has unless
+`--force` says otherwise; it removes a worktree together with either agent add-lock (`ADD_LOCKS`:
+shims/git's or shims/jj's, the two shims/git lets past in a session), wherever `rm` runs, and
+leaves a tree locked for any other reason standing, jj workspace included; it clears a
 registration an earlier plain deletion left behind, by removing that one entry (`git worktree
 remove` of the vanished path) rather than running a prune (shims/git refuses a bare `git worktree
 prune` in an agent session, because from inside a box every other box's worktree looks missing and
@@ -77,11 +79,15 @@ a remote, and refuses to remove a tree whose HEAD only a stale tracking ref hold
 `--keep-branch` leaves the branch alone.
 
 A removal cut short is finished by the same `rm` again. `rm` renames the tree to
-`.agent-workspace-rm.<name>` beside it before anything else changes, then removes the registration
-and the branch, and deletes the files last (`remove_worktree`), so a caller's time limit that kills
-it while it deletes leaves only files nothing registers; `list` names them. A tree an older `rm`
-left half deleted, without its .git file but still registered and locked, is found by its
-registration and finished the same way.
+`.agent-workspace-rm.<name>` beside it before anything else changes, then forgets the jj workspace,
+removes the registration and the branch, and deletes the files last (`remove_worktree`), so a
+caller's time limit that kills it while it deletes leaves only files nothing registers; `list`
+names them. A tree an older `rm` left half deleted, without its .git file (or its .jj/repo) but
+still registered and locked, is found by its registration or its jj workspace and finished the same
+way, and so is a folder already deleted, named by its path even outside the workspaces roots while
+git still registers it (`registering_source`). A jj workspace folder that is not where jj records
+it (moved by hand, or copied) is refused with what to run, since a deletion would leave its
+workspace and registration.
 
 WHERE THEY GO. `/mnt/nvme/<user>/worktrees` on a machine with that disk, else `~/.worktrees`
 (`ws_roots`). Trees already under `~/.worktrees` stay there and keep working: `list`, `rm` and
@@ -94,6 +100,7 @@ AGENT_WORKSPACE_ROOT (`ws_root`).
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pwd
 import re
@@ -103,7 +110,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 BORROWERS = "agent-workspace-borrowers"
@@ -824,10 +831,12 @@ def cmd_new(args: argparse.Namespace) -> int:
         print(f"  its objects are its own: {human(object_bytes(dest / '.git'))}; nothing is shared,")
         print("  and nothing breaks if the source goes.")
     else:
+        # `rm <repo> <name>` looks under the workspaces roots only, where a --path tree need not be.
+        rm = shlex.quote(str(dest.absolute())) if args.path else f"{Path(args.repo).name} {name}"
         print(
             f"  objects stay in {git_dir(source)} ({human(after_source)} of objects); this tree holds none of them.\n"
             f"  Remove or move that checkout and this tree stops working — `agent-workspace list` says so.\n"
-            f"  When the work ends: agent-workspace rm {Path(args.repo).name} {name}"
+            f"  When the work ends: agent-workspace rm {rm}"
         )
     print(str(dest))
     return 0
@@ -964,28 +973,166 @@ def registration(source: Path, dest: Path) -> dict[str, str] | None:
     return None
 
 
+def registration_dirs(source: Path, dest: Path) -> list[Path]:
+    """The directories under SOURCE's `.git/worktrees/` whose `gitdir` file names the tree at DEST.
+
+    One registration is one such directory. Matched by real path, as `registration` matches git's
+    listing, so a tree already deleted is found too. An entry another session removes while this
+    reads is skipped.
+    """
+    root = git_dir(source) / "worktrees"
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    want = os.path.realpath(dest)
+    found: list[Path] = []
+    for entry in entries:
+        try:
+            named = Path((entry / "gitdir").read_text().strip())
+        except OSError:
+            continue
+        # Relative to the entry when git writes relative paths (worktree.useRelativePaths).
+        if os.path.realpath((named if named.is_absolute() else entry / named).parent) == want:
+            found.append(entry)
+    return found
+
+
 def forget_registration(source: Path, dest: Path) -> None:
     """Remove the source's registration of THIS worktree, and no other, by hand.
 
     `git worktree prune` is what git offers here, and it is refused in an agent session
     (shims/git, AGENTC-431) because from inside a box every other box's worktree looks missing
-    and a prune deletes live registrations — it did so 17 times on 2026-09-26. One registration
-    is one directory under `.git/worktrees/` whose `gitdir` file names this tree, so removing
-    that directory clears this entry and touches nobody else's. `remove_worktree` falls back to
-    it only when `git worktree remove` reports success and the entry is still there.
+    and a prune deletes live registrations — it did so 17 times on 2026-09-26. Removing the
+    directory `registration_dirs` finds clears this entry and touches nobody else's.
+    `remove_worktree` falls back to it only when `git worktree remove` reports success and the
+    entry is still there.
     """
-    root = git_dir(source) / "worktrees"
-    if not root.is_dir():
-        return
+    for entry in registration_dirs(source, dest):
+        shutil.rmtree(entry, ignore_errors=True)
+
+
+def registering_source(dest: Path) -> Path | None:
+    """The canonical checkout under the source root that registers a git worktree at DEST; None when
+    none does.
+
+    `rm <path>` of a folder already deleted finds its source by the path's parent, `<root>/<repo>/`,
+    and a folder `new --path` made is not there: `~/src/<repo>-<name>` names no repository. Its git
+    registration still names it, so each checkout's `.git/worktrees/` is read, files only: 2.9 s for
+    the 230 checkouts under ~/src on sami-devbox on 2026-12-19. The jj stores are not asked: one
+    `jj workspace list` per store ran past three minutes there the same day, held up by one store. A
+    jj workspace whose git registration is gone too is found by `rm <repo> <name>` under a
+    workspaces root, or removed with `jj workspace forget`.
+    """
+    try:
+        children = sorted(src_root().iterdir())
+    except OSError:
+        return None
+    for checkout in children:
+        if registration_dirs(checkout, dest):
+            return checkout.resolve()
+    return None
+
+
+def jj_workspaces_at(source: Path, dest: Path, *, required: bool) -> list[str]:
+    """The names of the jj workspaces SOURCE's jj store has at DEST; [] for a source without one.
+
+    A workspace's name is not its folder's: `new <repo> <name> --path ~/src/<repo>-<name>` makes the
+    workspace <name> in the folder <repo>-<name>, and `jj workspace forget` of a name jj does not
+    have warns and exits 0. On 2026-12-19 rm forgot the folder's name so, deleted three such folders
+    under ~/src/, and left each workspace and its locked git worktree registered. So the names come
+    from jj, by the root it recorded for each workspace, matched by real path as `registration`
+    matches git's; that finds the workspace of a folder already deleted too. jj records a root for
+    every workspace made since jj 0.38: none of the 236 workspaces of the 36 jj checkouts under ~/src
+    on sami-devbox that jj could list lacked one on 2026-12-19.
+
+    A listing jj cannot give is no answer, and neither is one with a line jj could not render: jj
+    prints `<Error: ...>` in place of a root it cannot read and still exits 0, as jj 0.46.0-sami did
+    for every workspace of a store whose index did not decode, on 2026-12-19. Where the answer
+    decides what rm does to jj (REQUIRED: the folder is a jj workspace, or a forget is being
+    confirmed) that stops rm; for any other tree rm says so and leaves jj as it is.
+    """
+    if not is_jj(source):
+        return []
+    try:
+        listed = run(
+            ["jj", "-R", str(source), "--ignore-working-copy", "workspace", "list",
+             "-T", 'json(name) ++ "\\t" ++ json(root) ++ "\\n"'],
+            check=False,
+        )
+    except OSError as error:  # no jj to run
+        listed = subprocess.CompletedProcess([], 127, "", f"Error: {error}")
+    why = ""
+    if listed.returncode != 0:
+        said = listed.stderr.strip().splitlines() or ["jj workspace list failed"]
+        why = next((line for line in said if line.startswith("Error")), said[0])
     want = os.path.realpath(dest)
-    for entry in root.iterdir():
-        f = entry / "gitdir"
-        if not f.is_file():
+    names: list[str] = []
+    for line in [] if why else listed.stdout.splitlines():
+        name, tab, root = line.partition("\t")
+        if not tab:
             continue
-        named = Path(f.read_text().strip())
-        # Relative to the entry when git writes relative paths (worktree.useRelativePaths).
-        if os.path.realpath((named if named.is_absolute() else entry / named).parent) == want:
-            shutil.rmtree(entry, ignore_errors=True)
+        try:
+            # json.loads answers Any; as object, only the isinstance checks below let a value in.
+            title, recorded = cast(object, json.loads(name)), cast(object, json.loads(root))
+        except json.JSONDecodeError:
+            why = f"jj printed {name} {root}"
+            break
+        # Only a recorded path can match; a root jj did not record matches nothing.
+        if isinstance(title, str) and isinstance(recorded, str) and recorded and os.path.realpath(recorded) == want:
+            names.append(title)
+    if not why:
+        return names
+    if required:
+        die(f"cannot read the jj workspaces {source} has, so rm cannot tell which of them is at {dest}: {why}")
+    print(f"agent-workspace: cannot read the jj workspaces {source} has ({why}); jj is left as it is.")
+    return []
+
+
+def jj_folder_workspace(dest: Path) -> list[str]:
+    """The jj workspace the folder at DEST is, by the name its own working copy records, while jj
+    still has that workspace; [] once jj has forgotten it.
+
+    `jj_workspaces_at` finds a workspace by the root jj recorded, and a folder moved by hand, or
+    made before jj 0.38 recorded roots, is not at it. In a scratch repository on 2026-12-19 rm took
+    a moved jj workspace folder for one jj had forgotten, deleted it, and left the workspace and its
+    locked git worktree registered. So the folder is asked: `@` is its working-copy commit, and
+    `present(@)` is empty once jj has forgotten the workspace. Two names are two workspaces on one
+    commit. A folder jj cannot read (a deletion cut short can take its working copy) is no
+    workspace jj can use; its store, which already listed none at DEST, has the last word, and rm
+    says so.
+    """
+    shown = run(
+        ["jj", "-R", str(dest), "--ignore-working-copy", "log", "--no-graph", "-r", "present(@)",
+         "-T", "json(working_copies.map(|w| w.name()))"],
+        check=False,
+    )
+    held: object = None
+    if shown.returncode != 0:
+        said = shown.stderr.strip().splitlines() or ["jj log failed"]
+        why = next((line for line in said if line.startswith("Error")), said[0])
+    else:
+        try:
+            # json.loads answers Any; as object, only the isinstance checks below let a value in.
+            held = cast(object, json.loads(shown.stdout.strip() or "[]"))
+        except json.JSONDecodeError:
+            pass
+        why = "" if isinstance(held, list) else f"jj printed {shown.stdout.strip()!r}"
+    if why or not isinstance(held, list):
+        print(f"agent-workspace: jj cannot say which workspace the folder {dest} is ({why}).")
+        return []
+    return [name for name in cast(list[object], held) if isinstance(name, str)]
+
+
+def put_back(moved: Path | None, dest: Path) -> str:
+    """Move the tree `set_aside` moved to MOVED back to DEST, and say where it is now."""
+    if moved is None:
+        return "Nothing was at its path."
+    try:
+        moved.rename(dest)
+        return f"The tree is back at {dest}."
+    except OSError as error:
+        return f"The tree is at {moved} and could not go back to {dest}: {error}."
 
 
 def drop_branch(source: Path, branch: str) -> str:
@@ -995,28 +1142,44 @@ def drop_branch(source: Path, branch: str) -> str:
 
 
 def remove_worktree(
-    source: Path, dest: Path, reg: dict[str, str], args: argparse.Namespace, remotes: RemoteRefs, again: str
+    source: Path,
+    dest: Path,
+    reg: dict[str, str] | None,
+    names: list[str],
+    args: argparse.Namespace,
+    remotes: RemoteRefs,
+    again: str,
 ) -> int:
-    """Take away the tree SOURCE registers at DEST (REG), in an order that leaves, wherever a run
-    is cut short, what the next `rm` finishes.
+    """Take away the tree at DEST: the jj workspaces SOURCE's jj store has there (NAMES, from
+    `jj_workspaces_at`), the git worktree SOURCE registers there (REG, None when none), the branch it
+    held and its files, in an order that leaves, wherever a run is cut short, what the next `rm`
+    finishes.
 
     1. What can take long and changes nothing: the remote check for the branch. The check of the
        tree's HEAD that `unpushed_work` made is the same answer as a rule, and is reused.
     2. The tree is renamed aside (`set_aside`).
-    3. The registration goes, by `git worktree remove` of the path that is now empty, which then
+    3. jj forgets each workspace, by the name jj gave it. With the folder aside, jj has no git
+       worktree to take away and leaves it to step 4. jj is asked again afterwards: a forget that
+       leaves the workspace stops rm, and so does a listing jj cannot give. A forget is not undone
+       when step 4 fails, so a git lock that is no agent add-lock, which step 4 would refuse, stops
+       rm before step 1.
+    4. The registration goes, by `git worktree remove` of the path that is now empty, which then
        removes only the registration; then at once the branch, which git refuses to delete while a
        registration holds it. An agent add-lock goes with the registration: two --force are git's
        way past a lock, and a refusal leaves the lock where it was.
-    4. The files go last. On 2026-12-19 an rm killed at its caller's 300 s limit while `git worktree
+    5. The files go last. On 2026-12-19 an rm killed at its caller's 300 s limit while `git worktree
        remove` deleted a 161 MB tree left the directory without its .git file and the registration,
        add-lock included, in the source. The next rm deleted the directory as a plain one, and `git
        branch -D` refused the branch the registration still held. A kill in this step now leaves
        only files nothing registers, under the trash path, and the next rm deletes them.
 
     DEST may be gone already, or half deleted by an older rm: `finish_removal` and a registered tree
-    without its .git file come here too. When git refuses in step 3, the tree goes back to DEST.
+    without its .git file come here too. When jj refuses in step 3, or git in step 4 for a tree jj
+    has no workspace at, the tree goes back to DEST. Once jj has forgotten the workspace, the tree
+    stays aside, as a run cut short leaves it, for the same rm to finish: back at DEST it would be a
+    folder of a workspace jj no longer has.
     """
-    lock = reg.get("locked")
+    lock = reg.get("locked") if reg is not None else None
     if lock is not None and lock not in ADD_LOCKS:
         die(
             f"{source} holds {dest} locked" + (f": {lock}" if lock else "") + ".\n"
@@ -1029,47 +1192,55 @@ def remove_worktree(
     # upstream or, with none, into the source checkout's HEAD, and the shared checkout sits on a
     # branch of its own, so -d kept every pushed workspace branch (two on 2026-11-21). git still
     # refuses -D for a branch checked out in any other worktree, and says so.
-    branch = "" if args.keep_branch else reg.get("branch", "").removeprefix("refs/heads/")
+    branch = "" if args.keep_branch or reg is None else reg.get("branch", "").removeprefix("refs/heads/")
     if branch and commit_of(source, f"refs/heads/{branch}") is None:
         branch = ""  # unborn, or deleted since: nothing to delete
     why = not_on_a_remote(source, f"refs/heads/{branch}", remotes) if branch else ""
     pending = bool(branch) and not why
 
     moved = set_aside(dest, again) if os.path.lexists(dest) else None
-    remove = ["git", "worktree", "remove", "--force", *(["--force"] if lock is not None else []), str(dest)]
-    res = run(remove, cwd=source, check=False)
-    # At once, so a kill here cannot leave a branch that no registration names for a later rm to find.
-    # git refuses while the registration stands, so a refusal is tried again once it is surely gone.
-    if res.returncode == 0 and pending:
-        why = drop_branch(source, branch)
-        pending = bool(why)
-    left = registration(source, dest)
-    if left is not None and res.returncode == 0:
-        forget_registration(source, dest)
+    if names:
+        forgot = run(["jj", "-R", str(source), "--ignore-working-copy", "workspace", "forget", *names], check=False)
+        kept = names if forgot.returncode != 0 else jj_workspaces_at(source, dest, required=True)
+        if kept:
+            die(
+                f"jj workspace forget {shlex.join(kept)} failed in {source}:\n"
+                f"  {forgot.stderr.strip() or 'jj still has the workspace'}\n"
+                f"  {put_back(moved, dest)} Fix the reason above, then run `{again}` again."
+            )
+        print(f"agent-workspace: forgot the jj workspace {', '.join(names)} in {source}")
+    if reg is not None:
+        remove = ["git", "worktree", "remove", "--force", *(["--force"] if lock is not None else []), str(dest)]
+        res = run(remove, cwd=source, check=False)
+        # At once, so a kill here cannot leave a branch that no registration names for a later rm to
+        # find. git refuses while the registration stands, so a refusal is tried again once it is
+        # surely gone.
+        if res.returncode == 0 and pending:
+            why = drop_branch(source, branch)
+            pending = bool(why)
         left = registration(source, dest)
-    if left is not None:
-        state = "Its registration is still in place."
-        if moved is not None:
-            try:
-                moved.rename(dest)
-                state = f"The tree is back at {dest}, still registered."
-            except OSError as error:
-                state = f"The tree is at {moved}, still registered, and could not go back to {dest}: {error}."
-        die(
-            f"git worktree remove failed in {source}:\n"
-            f"  {res.stderr.strip() or res.stdout.strip() or 'it left the registration in place'}\n"
-            f"  {state} Fix the reason above, then run `{again}` again."
+        if left is not None and res.returncode == 0:
+            forget_registration(source, dest)
+            left = registration(source, dest)
+        if left is not None:
+            state = (f"jj has forgotten its workspace, so the tree stays at {trash_path(dest)}." if names
+                     else put_back(moved, dest))
+            die(
+                f"git worktree remove failed in {source}:\n"
+                f"  {res.stderr.strip() or res.stdout.strip() or 'it left the registration in place'}\n"
+                f"  {state} {source} still registers it. Fix the reason above, then run\n"
+                f"  `{again}` again."
+            )
+        if pending:
+            why = drop_branch(source, branch)
+        print(
+            f"agent-workspace: removed the registration of {dest} in {source};\n"
+            f"  no other worktree of that checkout was touched."
         )
-    if pending:
-        why = drop_branch(source, branch)
-    print(
-        f"agent-workspace: removed the registration of {dest} in {source};\n"
-        f"  no other worktree of that checkout was touched."
-    )
-    if branch and why:
-        print(f"agent-workspace: branch {branch} is kept in {source}: {why}")
-    elif branch:
-        print(f"agent-workspace: deleted branch {branch} in {source} (a remote has all of it)")
+        if branch and why:
+            print(f"agent-workspace: branch {branch} is kept in {source}: {why}")
+        elif branch:
+            print(f"agent-workspace: deleted branch {branch} in {source} (a remote has all of it)")
     delete_files(trash_path(dest), again)
     print(f"agent-workspace: removed {dest}")
     return 0
@@ -1081,20 +1252,45 @@ def source_of(repo_name: str) -> Path | None:
     return checkout.resolve() if (checkout / ".git").is_dir() else None
 
 
-def finish_removal(candidates: list[Path], repo_name: str, args: argparse.Namespace, again: str) -> int:
-    """Nothing is at the workspace's path. Finish what an earlier rm, or a plain deletion, left
-    behind: the source's registration of the tree, the branch it held, and the files an rm moved
-    aside (`set_aside`).
+def left_at(source: Path | None, dest: Path) -> tuple[dict[str, str] | None, list[str]]:
+    """What SOURCE still has at DEST: its git registration (None when none) and its jj workspaces."""
+    if source is None:
+        return None, []
+    return registration(source, dest), jj_workspaces_at(source, dest, required=False)
 
-    `candidates` is every path the workspace could be at, one per workspaces root, since a tree
-    deleted by hand under the legacy root left its registration under that path.
+
+def registered_at(
+    dest: Path, repo_name: str, whole_path: bool
+) -> tuple[Path | None, dict[str, str] | None, list[str]]:
+    """The checkout that still has a workspace at DEST, with what it has there (`left_at`); None for
+    the checkout when none has one.
+
+    It is `<src>/<REPO_NAME>` for a workspace under a workspaces root. A path given whole
+    (WHOLE_PATH: `rm <path>`) names its source so only there; elsewhere the source is the checkout
+    `registering_source` finds.
     """
     source = source_of(repo_name)
+    reg, names = left_at(source, dest)
+    if reg is None and not names and whole_path:
+        source = registering_source(dest)
+        reg, names = left_at(source, dest)
+    return (source if reg is not None or names else None), reg, names
+
+
+def finish_removal(candidates: list[Path], repo_name: str, args: argparse.Namespace, again: str) -> int:
+    """Nothing is at the workspace's path. Finish what an earlier rm, or a plain deletion, left
+    behind: the source's jj workspace and git registration of the tree, the branch it held, and the
+    files an rm moved aside (`set_aside`).
+
+    `candidates` is every path the workspace could be at, one per workspaces root, since a tree
+    deleted by hand under the legacy root left its registration under that path. The source is the
+    checkout `registered_at` finds.
+    """
     for dest in candidates:
-        reg = registration(source, dest) if source is not None else None
-        if source is not None and reg is not None:
+        source, reg, names = registered_at(dest, repo_name, args.name is None)
+        if source is not None:
             print(f"agent-workspace: {dest} was already deleted, and {source} still registered it.")
-            return remove_worktree(source, dest, reg, args, RemoteRefs(), again)
+            return remove_worktree(source, dest, reg, names, args, RemoteRefs(), again)
         if os.path.lexists(trash_path(dest)):
             delete_files(trash_path(dest), again)
             print(f"agent-workspace: finished removing {dest}")
@@ -1144,7 +1340,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
         source = info["source"]
         reg = registration(source, dest)
         if reg is not None:
-            return remove_worktree(source, dest, reg, args, remotes, again)
+            return remove_worktree(source, dest, reg, jj_workspaces_at(source, dest, required=False), args, remotes, again)
         if info["store"] is not None and info["store"].exists():
             die(
                 f"{source} registers no worktree at {dest}: its registration {info['store']} names another\n"
@@ -1161,32 +1357,38 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
     if info["kind"] == "jj-workspace" and info["source"] and info["source"].exists():
         source = info["source"]
-        # Forgetting a workspace jj no longer has changes nothing and exits 0, so a run cut short
-        # after this step is finished by the next one.
-        res = run(["jj", "-R", str(source), "workspace", "forget", dest.name], check=False)
-        if res.returncode != 0:
+        names = jj_workspaces_at(source, dest, required=True)
+        # A folder whose store is gone (`classify` calls it broken) is no workspace jj can still have.
+        held = [] if names or info["broken"] else jj_folder_workspace(dest)
+        if held:
+            name = shlex.quote(held[0]) if len(held) == 1 else f"<whichever of {', '.join(held)} it is>"
+            repair = f" and `git -C {dest} worktree repair`" if (dest / ".git").is_file() else ""
             die(
-                f"jj workspace forget {dest.name} failed in {source}:\n"
-                f"  {res.stderr.strip()}\n"
-                f"  The directory is left in place; a plain deletion would leave the workspace in\n"
-                f"  that store's op log and its git worktree registered."
+                f"{dest} is the jj workspace {' or '.join(held)} of {source}, which jj records at another path\n"
+                f"  or at none: the folder was moved, or copied. rm forgets a jj workspace only at the path jj\n"
+                f"  records, so nothing was removed. If no other folder is that workspace, run\n"
+                f"  `jj -R {source} workspace forget {name}`{repair}, then `{again}`.\n"
+                f"  If another folder is it, this one is a copy: delete it by hand."
             )
-        print(f"agent-workspace: forgot the jj workspace in {source}")
-        delete_files(set_aside(dest, again), again)
-        print(f"agent-workspace: removed {dest}")
-        return 0
+        if not names:
+            print(f"agent-workspace: {source} has no jj workspace at {dest} any more; jj has nothing to forget.")
+        reg = registration(source, dest) if git_dir(source).is_dir() else None
+        return remove_worktree(source, dest, reg, names, args, remotes, again)
 
-    if info["kind"] == "not-a-repository":
-        # A worktree whose .git file is gone while its registration is not: what `git worktree
-        # remove`, which deletes the files before the registration, leaves when it is killed.
-        home = source_of(repo_name)
-        reg = registration(home, dest) if home is not None else None
-        if home is not None and reg is not None:
+    if info["kind"] not in ("clone", "shared-clone"):
+        # What a removal or a deletion cut short leaves, and `classify` names otherwise: a worktree
+        # without its .git file (`git worktree remove`, which deletes the files before the
+        # registration, killed), a jj workspace without its .jj/repo pointer (a "jj-clone" to
+        # `classify`), or one whose pointer no longer reaches its store. In a scratch repository on
+        # 2026-12-19 rm deleted a jj workspace folder whose .jj/repo was gone as a plain directory and
+        # left its jj workspace and its locked git worktree registered.
+        home, reg, names = registered_at(dest, repo_name, args.name is None)
+        if home is not None:
             print(
-                f"agent-workspace: {dest} has no .git file, and {home} still registers it:\n"
+                f"agent-workspace: {dest} is not a whole workspace any more, and {home} still registers it:\n"
                 f"  a removal stopped part way."
             )
-            return remove_worktree(home, dest, reg, args, remotes, again)
+            return remove_worktree(home, dest, reg, names, args, remotes, again)
 
     if info["broken"] and info["kind"] == "worktree":
         print(
