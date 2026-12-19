@@ -369,7 +369,26 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # bin/omp 58ae9a91, `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It changes only
 # packages/ai, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Rollback: 18.18.6-sami.20261218-062443.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261218-162745"
+# v18.18.6-sami.20261219-064046 (commit e0e4177f, sami-build run 50455440196 on release-candidate)
+# is the next full release, on hotfix 4 (a1537cc7, the same runtime bytes as hotfix 3), with members:
+# - INFRA-5923/discovery-restore-on-member1-sami (7cdd7604, with member 1 812fa3fc).
+# - INFRA-3570/aside-trigger-turn-port-sami (3915694e).
+# - no-cyber-policy-hold (61504e95).
+# - INFRA-9241/roster-wait (8a14c06b).
+# - legion/INFRA-7951 (bb4a7522): local SQLite stores answer through a key or an index.
+# - INFRA-204/responses-unfinished-calls-keep-length (957b2ab3).
+# Linux x64 SHA-256: 15d1d8be6aafdcd2af81809f1675f0697c0bdfa033fb76cfb7ce0cbb9029d665 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and
+# unattested bytes were refused; installed under the install lock first: bin/omp a82f4539, equal to
+# the asset's, `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok.
+# packages/mnemopi DOES change from 10ddcaea to e0e4177f (11 files, INFRA-7951): the runtime adds a
+# working_memory.content_hash column (filled in the background), a summary link table and indexes.
+# npm has no package with these changes, so "npm:@oh-my-pi/pi-mnemopi" below stays 18.18.6. The old
+# CLI still reads and writes the store (rows it writes without a hash are hashed by the runtime's
+# backfill), but it does not maintain the summary link table when it deletes or invalidates a memory.
+# No script, timer or plugin on this box runs that CLI.
+# Rollback: 18.18.6-sami.20261218-162745.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261219-064046"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
@@ -473,6 +492,7 @@ gitleaks = "8.30.1"
 opam = { version = "2.5.1", asset_pattern = "opam-*-{gnu_arch}-{os}" }
 pulumi = "3.268.0"
 crane = "0.22.1"
+java = "temurin-25"
 zizmor = "1.33.1"
 # Tools that sessions run outside any project that pins them. One pin each, so this machine and
 # Sami's pod image (theorem-labs/sami devpods/) install the same release.
