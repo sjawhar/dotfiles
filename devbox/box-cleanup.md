@@ -47,15 +47,20 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   gone or has left it (dockerd's threads go back from a container's namespace), a pass over every
   thread on the box looks for one now in it (a child that inherited a bound socket, a joiner by
   `nsenter` or `docker exec`) and reads the table through it the same way; while the threads a pass
-  found are gone or have left before the read, another pass follows, up to 3 in all. A namespace no
-  thread is in now is passed over when every thread the scan saw in it is gone, since nobody is left
-  to hold a socket there (a short-lived container that exits during the scan). The scan is
-  incomplete when a live thread's table cannot be read; when a live thread seen in the namespace
-  left it and no thread is in it now, since a namespace kept alive only by a socket's handle or a
-  bound nsfs can hold a bound path no thread can show; when the table is still unread after the 3
-  passes; or when a pass cannot finish: it cannot list `/proc` or a process's threads, or cannot
-  read a live thread's namespace or state (without root, another user's thread, whose namespace the
-  kernel does not let this user read, is passed over);
+  found are gone or have left before the read, another pass follows, up to 3 in all. As root, the
+  scan also takes a handle on each such namespace when it first sees a thread in it (an fd on
+  `/proc/<tid>/ns/net`, one per namespace, closed when the scan ends, so it keeps the namespace
+  alive only for the scan). When no thread is in the namespace now, or a pass cannot finish, or the
+  table is still unread after the 3 passes, a child of the run joins the namespace through that
+  handle (`setns`) and reads `/proc/self/net/unix`; the scan is incomplete when that read fails.
+  Without root, or with no handle, a namespace no thread is in now is passed over when every thread
+  the scan saw in it is gone, since nobody is left to hold a socket there (a short-lived container
+  that exits during the scan), and the scan is incomplete when a live thread seen in it left it,
+  since a namespace kept alive only by a socket's handle or a bound nsfs can hold a bound path no
+  thread can show; so it is when the table is still unread after the 3 passes, or a pass cannot
+  finish: it cannot list `/proc` or a process's threads, or cannot read a live thread's namespace or
+  state (without root, another user's thread, whose namespace the kernel does not let this user
+  read, is passed over). A live thread whose table cannot be read makes the scan incomplete too;
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount namespace gives it
   (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the
@@ -88,8 +93,13 @@ it was about, and the run exits 1. What processes hold is read for this user's p
 process names its paths as its mount namespace sees them, so each is also held at the host path that
 namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
 process names is looked up through its own root. Every `openat2` lookup the kernel answers with
-`EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link) is tried 5
-times in all, after pauses of 50, 100, 200 and 200 ms, before the read counts as not complete. A
+`EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link or a Bazel
+linux-sandbox, which mounts for each action) is tried again at once, up to 200 tries, then every
+10 ms, until 2 s have passed since its first `EAGAIN` (`OPENAT2_EAGAIN_SECONDS`): measured in a
+live Bazel sandbox, `EAGAIN` comes in bursts that clear within milliseconds (the worst of 2,000
+lookups needed 94 tries in a row over 11.07 ms). A read of `/proc` spends 60 s on `EAGAIN` in all
+(`OPENAT2_EAGAIN_SCAN_SECONDS`); after that a lookup that meets it fails. A lookup still answering
+`EAGAIN` makes the read not complete. A
 network namespace's unix sockets are read as the list above says. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
 memory, files and working directory), holds nothing and is skipped. A process's open files and maps
