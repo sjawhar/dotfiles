@@ -492,6 +492,7 @@ gitleaks = "8.30.1"
 opam = { version = "2.5.1", asset_pattern = "opam-*-{gnu_arch}-{os}" }
 pulumi = "3.268.0"
 crane = "0.22.1"
+java = "temurin-25"
 zizmor = "1.33.1"
 # Tools that sessions run outside any project that pins them. One pin each, so this machine and
 # Sami's pod image (theorem-labs/sami devpods/) install the same release.
