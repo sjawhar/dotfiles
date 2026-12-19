@@ -3018,14 +3018,12 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(set(sends), {self.TO}, sent)
         [post] = published(self.root)
         notification = post["notification"]
-        group = json.loads(job.read_text(encoding="utf-8"))["group"]
         self.assertEqual((notification["program"], notification["key"]),
-                         ("agentbox", f"agentbox/oldbox/move-refused/devbox/{group}"))
+                         ("agentbox", f"agentbox/oldbox/move-refused/devbox/{self.TO}"))
         self.assertIn("did NOT start and these sessions were not hung up", notification["summary"])
 
-    def test_an_ordinary_refusal_and_a_halt_the_same_day_are_two_notices(self) -> None:
-        """The sink posts one line per key and UTC day, so an ordinary refusal that spent a key of
-        the target alone hid that day's halt from the box's owner. A halt has a key of its own."""
+    def refused_job(self) -> Path:
+        """One session's move job whose first copy fails, so its move is refused before the hang-up."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -3033,32 +3031,85 @@ class AgentboxMove(unittest.TestCase):
         write_stub(self.stubs, "rsync", 'printf "%s\\n" "$*" >>"$STUB_RSYNC"; echo "rsync: connection unexpectedly closed" >&2; exit 12')
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
-        group = json.loads(job.read_text(encoding="utf-8"))["group"]
         self.set_pids()
-        refused = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
-        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertIn("refused, nothing was hung up", refused.stdout)
-        self.assertNotIn("are halted", refused.stdout)
+        return job
+
+    def run_refused(self, job: Path, said: str) -> None:
+        run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(said, run.stdout)
+
+    def test_an_ordinary_refusal_and_a_halt_the_same_day_are_two_notices(self) -> None:
+        """The sink posts one line per key and UTC day, so an ordinary refusal that spent a key of
+        the target alone hid that day's halt from the box's owner. A halt has a key of its own."""
+        job = self.refused_job()
+        self.run_refused(job, "refused, nothing was hung up")
         # Later that day the last two moves to the target have failed, so moves there are halted.
         (self.cutover / "move-log.tsv").write_text(
             "2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
             "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n",
             encoding="utf-8",
         )
-        halted = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
-        self.assertEqual(halted.returncode, 2, halted.stdout + halted.stderr)
-        self.assertIn("moves to devbox are halted", halted.stdout)
-        self.assertEqual([post["notification"]["key"] for post in published(self.root)],
-                         [f"agentbox/oldbox/move-refused/devbox/{group}", "agentbox/oldbox/move-halted/devbox"])
+        self.run_refused(job, "moves to devbox are halted")
+        refused, halted = [post["notification"]["key"] for post in published(self.root)]
+        self.assertEqual(refused, f"agentbox/oldbox/move-refused/devbox/{self.TO}")
+        self.assertTrue(halted.startswith("agentbox/oldbox/move-halted/devbox"), halted)
 
-    def test_a_refused_move_is_keyed_by_its_condition(self) -> None:
-        # A halt is one key for the target; a session on both machines and any other refusal also
-        # name the move, since each needs its own answer.
-        for halt, key in (("", "move-refused/devbox/g-1"), ("halted", "move-halted/devbox"),
-                          ("both-machines", "move-both-machines/devbox/g-1")):
-            with self.subTest(halt=halt):
-                r = self.run_bash(f'MOVE_TO_HALT="{halt}"\nmove_refused_key devbox g-1')
-                self.assertEqual((r.returncode, r.stdout.strip()), (0, key), r.stderr)
+    def test_two_sessions_whose_ids_share_their_first_eight_characters_are_two_notices(self) -> None:
+        """A move's group is cut from the first eight characters of a session id, and TO and TO2
+        share them (g-01a19700): a refusal keyed by the group hid the second session's refusal
+        that day behind the first's."""
+        job = self.refused_job()
+        other = self.root / "job-of-to2.json"
+        doc = json.loads(job.read_text(encoding="utf-8"))
+        doc["members"][0]["sid"] = self.TO2
+        other.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(doc["group"], "g-01a19700")
+        self.run_refused(job, "refused, nothing was hung up")
+        self.run_refused(other, "refused, nothing was hung up")
+        self.assertEqual([post["notification"]["key"] for post in published(self.root)],
+                         [f"agentbox/oldbox/move-refused/devbox/{self.TO}",
+                          f"agentbox/oldbox/move-refused/devbox/{self.TO2}"])
+
+    def test_a_halt_after_a_clear_the_same_day_is_a_notice_of_its_own(self) -> None:
+        """`--clear-halt` ends a halt; one that starts later that day needs the box's owner again,
+        so it must not share the first halt's key. While one halt lasts its key stays the same."""
+        job = self.refused_job()
+        log = self.cutover / "move-log.tsv"
+        log.write_text(
+            "2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
+            "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n",
+            encoding="utf-8",
+        )
+        self.run_refused(job, "moves to devbox are halted")
+        self.run_refused(job, "moves to devbox are halted")
+        with log.open("a", encoding="utf-8") as out:
+            out.write("2026-11-02T10:30:00Z\t-\t-\toldbox\tdevbox\thalt-cleared\t-\n"
+                      "2026-11-02T11:10:00Z\ts5\tg-4\toldbox\tdevbox\tfailed: the copy to devbox\t/t5\n"
+                      "2026-11-02T11:20:00Z\ts6\tg-5\toldbox\tdevbox\tfailed: not resumed on devbox\t/t6\n")
+        self.run_refused(job, "moves to devbox are halted")
+        first, same, second = [post["notification"]["key"] for post in published(self.root)]
+        self.assertNotEqual(first, second)
+        self.assertEqual(first, same)
+        for key in (first, second):
+            self.assertTrue(key.startswith("agentbox/oldbox/move-halted/devbox/"), key)
+
+    def test_a_refused_move_is_keyed_by_its_condition_and_its_sessions(self) -> None:
+        def key(halt: str, *sids: str, halted: str = "") -> str:
+            r = self.run_bash(f'MOVE_TO_HALT="{halt}" MOVE_TO_HALTED="{halted}"\n'
+                              f'move_refused_key devbox {" ".join(sids)}')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        self.assertEqual(key("", self.TO), f"move-refused/devbox/{self.TO}")
+        self.assertEqual(key("both-machines", self.TO), f"move-both-machines/devbox/{self.TO}")
+        both = key("", self.TO, self.TO2)
+        self.assertTrue(both.startswith("move-refused/devbox/2-sessions-"), both)
+        self.assertEqual(key("", self.TO2, self.TO), both)
+        first = key("halted", self.TO, halted="the last two moves failed (group g-2, group g-3)")
+        self.assertTrue(first.startswith("move-halted/devbox/"), first)
+        self.assertEqual(key("halted", self.TO2, halted="the last two moves failed (group g-2, group g-3)"), first)
+        self.assertNotEqual(key("halted", self.TO, halted="the last two moves failed (group g-4, group g-5)"), first)
 
     def test_a_moved_session_keeps_the_name_of_the_window_it_came_from(self) -> None:
         """A stream's windows are named for the stream and pilot.py counts a stream's sessions by

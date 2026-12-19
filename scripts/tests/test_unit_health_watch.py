@@ -961,23 +961,34 @@ class SavedState:
 
 class SlowPosts:
     """A stand-in for the watch's post() on a fake clock: each post takes SECONDS, or its whole
-    timeout when that is shorter, and then has not finished. Each call records its key, the timeout
-    it was given, the clock when it began, and the state file as it was on disk then."""
+    timeout when that is shorter, and then has not finished; with TAKEN false each is refused at
+    once. Each call records its key, its text, the timeout it was given, the clock when it began,
+    and the state file as it was on disk then."""
 
     START = 5000.0
 
-    def __init__(self, seconds: float, state: Path) -> None:
+    def __init__(self, seconds: float, state: Path, taken: bool = True) -> None:
         self.now = self.START
         self.seconds = seconds
         self.state = state
+        self.taken = taken
         self.calls: list[dict] = []
 
     def clock(self) -> float:
         return self.now
 
-    def __call__(self, key: str, text: str, timeout: float = 70.0) -> tuple[bool, str]:
+    def wait(self, seconds: float) -> None:
+        self.now += seconds
+
+    def record(self, key: str, text: str, timeout: float) -> None:
         saved = self.state.read_text() if self.state.exists() else ""
-        self.calls.append({"key": key, "timeout": timeout, "at": self.now, "saved": json.loads(saved or "{}")})
+        self.calls.append({"key": key, "text": text, "timeout": timeout, "at": self.now,
+                           "saved": json.loads(saved or "{}")})
+
+    def __call__(self, key: str, text: str, timeout: float = 70.0) -> tuple[bool, str]:
+        self.record(key, text, timeout)
+        if not self.taken:
+            return False, "fleet-alert exited 1: fleet-alert: NOT POSTED: refused"
         if self.seconds > timeout:
             self.now += timeout
             return False, f"fleet-alert did not finish within {timeout:.0f} s"
@@ -985,23 +996,49 @@ class SlowPosts:
         return True, ""
 
 
+def slow_envoy(posts: SlowPosts) -> type:
+    """The stand-in Envoy whose every request takes posts.seconds on posts' fake clock, recorded in
+    posts.calls as a post is: a send to BOX_HEALTH_OWNER's session that cannot be cut short."""
+
+    class SlowEnvoy(FakeEnvoy):
+        def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+            posts.record(str((body or {}).get("target_session", "")), str((body or {}).get("message", "")),
+                         self.timeout)
+            posts.wait(posts.seconds)
+            return super().request(method, path, body)
+
+    return SlowEnvoy
+
+
+# The run's time for its notices: 30 s inside devbox/unit-health-watch.service's 180 s
+# TimeoutStartSec, as scripts/unit-health-watch.md says. Written here, not read from the watch.
+BUDGET = 150.0
+OWNER = "01a19999-0000-7000-8000-000000000001"
+
+
 class DeliveryDeadline(Harness):
     """The unit's TimeoutStartSec is 180 s, and a run systemd kills there writes no state: its next
     pass would post the same gone sessions again, and could be killed the same way before the run's
-    own message. So the run's message goes first, every post ends by DELIVERY_BUDGET seconds into
-    the run, and each gone session is written as said the moment it is posted."""
+    own message. So the run's message goes first, every notice is delivered by 150 s into the run
+    or not tried, each gone session is written as said the moment it is told, and a notice that was
+    not tried waits for the next pass."""
 
     GONE = [f"01a1dead-0000-7000-8000-00000000000{n}" for n in range(1, 6)]
 
     def gone_key(self, session: str) -> str:
         return f"unit-health-watch/sami-devbox/session-gone/{session}"
 
-    def deliver(self, posts: SlowPosts, units: list[dict], records: list[dict], now: float) -> str:
+    def deliver(self, posts: SlowPosts, units: list[dict], records: list[dict], now: float,
+                gone: list[str] | None = None, before: float = 0.0) -> str:
+        """One pass with GONE (by default all five) gone, and BEFORE seconds of work before its
+        delivery begins (prune_reports runs just before it)."""
         items = [{"session": session, "title": "SOMEONE", "note": "", "role": "", "lead": "", "auto_restart": "no",
-                  "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600} for session in self.GONE]
+                  "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600}
+                 for session in (self.GONE if gone is None else gone)]
         with unittest.mock.patch.object(WATCH, "post", posts), \
                 unittest.mock.patch.object(WATCH.time, "monotonic", posts.clock), \
                 unittest.mock.patch.object(WATCH, "dead_sessions", lambda *a: (items, len(items))), \
+                unittest.mock.patch.object(WATCH, "prune_reports", lambda _options: posts.wait(before)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.run_watch(units, records, now)
         return out.getvalue()
@@ -1011,7 +1048,7 @@ class DeliveryDeadline(Harness):
         # the second is cut off at the 150 s deadline, and the last three are not tried.
         slow = SlowPosts(60.0, self.state)
         out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z)
-        deadline = SlowPosts.START + WATCH.DELIVERY_BUDGET
+        deadline = SlowPosts.START + BUDGET
         self.assertEqual([call["key"] for call in slow.calls],
                          [RUN_KEY, self.gone_key(self.GONE[0]), self.gone_key(self.GONE[1])])
         for call in slow.calls:
@@ -1038,6 +1075,66 @@ class DeliveryDeadline(Harness):
         self.assertEqual(sorted(call["key"] for call in quick.calls),
                          sorted([RUN_KEY] + [self.gone_key(session) for session in self.GONE]))
         self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
+
+    def test_slow_sends_to_the_owners_session_end_inside_the_budget(self) -> None:
+        # A send to BOX_HEALTH_OWNER's session cannot be cut short: the Envoy client reads the
+        # machine's broker route, mints a credential and makes the request under its own limits,
+        # 10 s, 20 s and the 8 s --http-timeout. Each send here takes 28 s, inside those: the run's
+        # message ends at 28 s and the gone sessions at 56, 84, 112 and 140 s, and the fifth, with
+        # 10 s left, is not started, since it could end at 178 s.
+        slow = SlowPosts(28.0, self.state)
+        with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": OWNER}), \
+                unittest.mock.patch.object(WATCH, "Envoy", slow_envoy(slow)):
+            out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z)
+        self.assertLessEqual(slow.now, SlowPosts.START + BUDGET)
+        self.assertEqual([call["key"] for call in slow.calls], [OWNER] * 5)
+        self.assertTrue(slow.calls[0]["text"].startswith("UNIT RUNS NOT COMPLETING on sami-devbox"))
+        self.assertIn(f"COULD NOT SEND to session {OWNER}: not tried, 10 s are left", out)
+        # The four told are saved; the fifth waits, and the next pass tells it alone.
+        self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE[:4]))
+        quick = SlowPosts(1.0, self.state)
+        with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": OWNER}), \
+                unittest.mock.patch.object(WATCH, "Envoy", slow_envoy(quick)):
+            self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60)
+        self.assertEqual(len(quick.calls), 1, quick.calls)
+        self.assertIn(self.GONE[4], quick.calls[0]["text"])
+        self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
+
+    def test_a_run_message_not_tried_for_lack_of_time_is_posted_by_the_next_pass(self) -> None:
+        # The work before delivery leaves 5 s of the 150: the run's message is not tried. Its news
+        # is recorded as said all the same, so only the message kept for it can still say it.
+        slow = SlowPosts(1.0, self.state)
+        out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z, gone=[], before=BUDGET - 5)
+        self.assertEqual(slow.calls, [])
+        self.assertIn("COULD NOT POST to #fleet-alerts: not tried, 5 s are left", out)
+        quick = SlowPosts(1.0, self.state)
+        self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60, gone=[])
+        self.assertEqual([call["key"] for call in quick.calls], [RUN_KEY])
+        self.assertTrue(quick.calls[0]["text"].startswith("UNIT RUNS NOT COMPLETING on sami-devbox"))
+        self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
+        # A clear the same way: the run that finds the recovery has no time, and the next pass
+        # posts the clear under that run's key.
+        recovered: list[dict] = []
+        for index in range(119):
+            recovered += run_records(ELEVEN_Z + 10 + index * 30.0, "done", f"rec{index:04d}", seconds=2.0)
+        slow = SlowPosts(1.0, self.state)
+        self.deliver(slow, [timer_unit(last_trigger=ELEVEN_Z + 3590)], recovered, ELEVEN_Z + 3600, gone=[],
+                     before=BUDGET - 5)
+        self.assertEqual(slow.calls, [])
+        quick = SlowPosts(1.0, self.state)
+        self.deliver(quick, [timer_unit(last_trigger=ELEVEN_Z + 3650)], recovered, ELEVEN_Z + 3660, gone=[])
+        self.assertEqual([call["key"] for call in quick.calls], ["unit-health-watch/sami-devbox/20261102T120000Z"])
+        self.assertTrue(quick.calls[0]["text"].startswith("UNIT HEALTH CLEARED on sami-devbox"))
+
+    def test_a_run_message_tried_and_not_taken_is_not_tried_again(self) -> None:
+        # The control: a post that was tried keeps the policy it had, and the next pass, with
+        # nothing new, posts nothing.
+        refused = SlowPosts(1.0, self.state, taken=False)
+        self.deliver(refused, [timer_unit()], incident_hour(), ELEVEN_Z, gone=[])
+        self.assertEqual([call["key"] for call in refused.calls], [RUN_KEY])
+        quick = SlowPosts(1.0, self.state)
+        self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60, gone=[])
+        self.assertEqual(quick.calls, [])
 
 
 class Parsing(unittest.TestCase):

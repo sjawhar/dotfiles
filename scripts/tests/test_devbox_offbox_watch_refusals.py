@@ -269,8 +269,10 @@ def test_every_refusal_prints_one_structured_line_for_a_log_monitor(
     with the pass, so a refusal that is only an Envoy message reaches nobody. Every message is
     therefore also one `OFFBOX-ALERT <json>` line on stdout, which a log monitor matches and posts
     to #fleet-alerts and the box-health role (the INFRA lead's call on agent-infra#2194). That
-    monitor, agent-infra's monitoring/offboxwatch.go, posts today in #fleet-alerts and, through the
-    alert sink's box-health route, to INFRA's Legion controller; this script does not change it.
+    monitor, agent-infra's monitoring/offboxwatch.go, today sends a notification for each kind of
+    line it matches, at most one per 300 s, to #fleet-alerts and, through the alert sink's
+    box-health route, to INFRA's Legion controller, with the whole line in the pod's log; this
+    script does not change it.
 
     Reporter.send is NOT stubbed here: this is the line itself, not what the refusal decided.
     """
