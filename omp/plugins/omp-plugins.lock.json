@@ -15,6 +15,11 @@
       "enabledFeatures": null,
       "enabled": true
     },
+    "@sjawhar/pi-envoy": {
+      "version": "25.15.1",
+      "enabledFeatures": null,
+      "enabled": true
+    },
     "secretsd": {
       "version": "3.6.0",
       "enabledFeatures": null,
