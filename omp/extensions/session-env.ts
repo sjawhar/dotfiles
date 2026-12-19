@@ -147,7 +147,7 @@ const SESSION_DIRECTORY = new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[\\d-]+Z_(${UUID})$`
  *
  * Not the transcript's own header id: `omp --resume <header id>` of a subagent
  * transcript answers `Session "<id>" not found` (omp 18.16.0), and
- * `ls ~/.omp/agent/sessions/*\/*_<id>*.jsonl`, agentbox, omp-dup-watch and
+ * `ls ~/.omp/agent/sessions/*\/*_<id>*.jsonl`, agentbox and
  * agent-spend find only top-level ids. The owning session's id is the one a
  * reader of a commit can follow back, and the one that subagent's commits
  * carried before its parent died. Keep it so.

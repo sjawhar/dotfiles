@@ -10,7 +10,8 @@
 #   - installers/expected-timers.sh. It links and `enable --now`s every timer named here, which
 #     is idempotent: run it as often as you like, and after every reset of the box. A timer
 #     someone disabled and stopped it leaves alone, and names. It also disarms every timer still
-#     linked to a unit file ~/.dotfiles/omp or ~/.dotfiles/devbox no longer has.
+#     linked to a unit file ~/.dotfiles/omp or ~/.dotfiles/devbox no longer has, and removes every
+#     service link left leading to such a file, unless that service still runs.
 #
 # How to add one: one timer name per line, with a comment saying who owns it. A name with no
 # `.timer` suffix gets one. `#` starts a comment anywhere in a line. Blank lines are ignored.
@@ -99,7 +100,7 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # report-only session-tmp-reap) one after another, with one log. Caches, worktrees, build outputs
 # and Docker are an agent's to clean by hand (devbox/box-cleanup.md). max_run is the unit's own
 # TimeoutStartSec: three steps, one after another, each killed at 30 min.
-box-cleanup.timer         max_run=2h     # owner: box-health lead. Daily: the temporary-file sweeps.
+box-cleanup.timer         max_run=2h     # owner: the cloud fan (posts in #fleet-alerts). Daily: the temporary-file sweeps.
 
 # --- model routes ---
 # No timer. Every gateway provider mints this machine's own Google identity token when omp asks

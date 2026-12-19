@@ -111,9 +111,9 @@ any error on a live one, a permission error too, makes the scan incomplete.
 | `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers Go's default `~/.cache/go-build`, each worktree's own and each agent box's. **Never the shared `GOCACHE`**, `gocache` at the top of one of these roots (`/mnt/scratch/<user>/gocache`, or `/mnt/nvme/<user>/gocache` on a machine without the scratch disk), which `.bashrc`, `scripts/agent-session` and `installers/go-env.sh` give every session: at its size (about 1.5 TB) a delete runs for minutes, and every build that starts meanwhile fails (on 2026-12-17 one ran 33 minutes and failed 268 builds, dispatch://INFRA-3905) | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache |
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
-| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then `git worktree prune` in its repository, so its branch can be checked out again | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
-| `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp`, whole; anything else there (a file, a symlink) is left and counted | it is dead, below |
-| `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole | it is dead. A named folder (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`), and the mktemp names whose suffix lacks one of the three (about 4 in 10), `gocache` (the shared `GOCACHE` every session uses, on a deny list whatever its name) and anything not a directory (a swap file) are never touched |
+| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then its record in its repository with `git worktree remove --force --force <path>`, so its branch can be checked out again; never `git worktree prune`, which passes over a locked record, and every worktree an agent session adds is locked (`shims/git`, AGENTC-431). Remove your own worktree with `agent-workspace rm <path>` or `git worktree remove <path>`, never `rm -rf`, which leaves its locked record for good (on 2026-12-19 two clones held 1,122 such records), and make a temporary worktree under `$TMPDIR`, not `/tmp` | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
+| `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp`, whole, with the record of each linked git worktree in it, as for `worktrees`; anything else there (a file, a symlink) is left and counted | it is dead, below |
+| `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole, with the record of each linked git worktree in it, as for `worktrees` | it is dead. A named folder (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`), and the mktemp names whose suffix lacks one of the three (about 4 in 10), `gocache` (the shared `GOCACHE` every session uses, on a deny list whatever its name) and anything not a directory (a swap file) are never touched |
 | `stale-tmp` | as root: each regular file of the box user's under `/tmp`, `/mnt/scratch/<user>/tmp` and `/mnt/nvme/<user>/tmp`, in batches of 5,000 with the count and bytes of each | its mtime and ctime are both over 2 days old, and no process may reach it: it is not a file a process holds, not beside a file a process has open or mapped, and not below a process's working directory, root or tool directory (the parent of its executable's `bin`), or a directory its arguments or environment name. A working directory at a root keeps only the root's own files. It never enters a repository, a folder with an `OWNER` file, another filesystem or a service's private `/tmp` (`systemd-private-*`, `snap-private-tmp`), whose processes name what they hold there as `/tmp/...`. Each directory is opened without following a symlink and checked to be the one listed, and each file is unlinked relative to it, so a directory swapped for a symlink never leads out of the root. Directories stay |
 | `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and the tags of each image no container uses that is over 7 days old and that a registry can give back: the tag's repository names a registry host (`gcr.io/...`, `localhost:5000/...`) and the image holds a digest from that repository | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A local build's tags stay. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
 | `docker-volumes` | as root: each anonymous Docker volume (label `com.docker.volume.anonymous`), one at a time, with `docker volume rm`, never `-f` (below) | no container, running or stopped, uses it (`docker volume ls --filter dangling=true`, asked again right before its removal), and nothing in its mountpoint has changed (mtime and ctime) for 2 days. Never a named volume |
@@ -186,7 +186,7 @@ lock. Before each directory it removes, and every 500 entries `stale-tmp` walks,
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
-run ends: no later step runs, and the run fails and tells the box-health lead. The unit runs at
+run ends: no later step runs, and the run fails and posts in `#fleet-alerts`. The unit runs at
 `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so the
 page cache and slab its walks and removals fill are reclaimed before any other process's memory. The lock,
 the thresholds and the cap are settings (`devbox/agent-clean`'s header).
@@ -215,22 +215,44 @@ limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
-directories `stale-tmp` did not enter and why, and the free and total bytes of `/mnt/scratch` and
-`/mnt/nvme` before and after. `journalctl -u agent-clean` has every line it printed.
+directories `stale-tmp` did not enter and why, the free and total bytes of `/mnt/scratch` and
+`/mnt/nvme` before and after, and what came of the run's notice (`told`). `journalctl -u
+agent-clean` has every line it printed.
 
 A step that raises, or a run systemd stops at its time limit, still writes its line, with the error, and still speaks; the run then exits 1.
 
-It speaks only when the run fails or either disk has under 300 GiB free after it, over Envoy, as the
-removed 15-minute pass did for a disk under its floor: to `notifications.role.lead-box-health`,
-falling back to the SRE's session when nobody holds the role. It sends nothing to the box's
-sessions. It sends through the box user's own Envoy CLI, `~/.dotfiles/scripts/envoy`, with the
-message on its stdin: `envoy notify` to the role, then `envoy send --source envoy` to the SRE's
-session. Root runs the CLI as the box user, through `runuser` in a clean environment of that
-user's, never as root, so each request carries the broker credential `dispatch envoy-credential`
-mints for that user's sessionless send, as the user's own timers' notices do. Before INFRA-7414 the
-service posted to the hub itself, and a root service has no session to trade for a token, so the
-hub logged each of its notices with no credential. A notice that cannot be sent is logged with each
-CLI run's exit status and the last line of its stderr, and never fails the run.
+It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
+15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
+`agent-clean`, under the key `agent-clean/<host>/failed` for a run that failed (a step failed, or
+what an earlier run left staged could not be moved back) or `agent-clean/<host>/disk-low` for a
+disk under 300 GiB. It sends nothing to the box's sessions. It posts through the box user's own copy
+of the helper, `~/.dotfiles/scripts/fleet-alert`, with the message on its stdin. Root runs the
+helper as the box user, through `runuser` in a clean environment of that user's whose `PATH` holds
+`/usr/bin`, where `gcloud` is, never as root, so it takes the default route (below) and publishes
+with that user's Application Default Credentials. What came of a notice is said, as for the daily
+sweeps (below), and the log's `told` is the message, or starts `COULD NOT POST: ` when it was not
+posted. No notice fails the run.
+
+**Where notices go.** Both timers post in Slack's `#fleet-alerts` through `scripts/fleet-alert`,
+each as its own program (`agent-clean`, `box-cleanup`): dispatch://INFRA-7300's approved R2 has
+alerts reach each fan through Slack, and no alert route names a fan's role. The alert sink posts a
+notice as `agent-infra alert from <program>: <message>`, once per key and UTC day, so each key names
+the thing that is wrong. `superfans/alert-areas.yaml` in theorem-labs/agent-infra gives each program
+its fan: the box's owner, the cloud fan, whose area is the infrastructure that agents run on, VMs
+among them, and which holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at
+version 13).
+
+The route is the helper's default: the alert sink's topic, published as the account the sink lets
+publish, the two values theorem-labs/agent-infra's `omp-session-sql/failed.sh` names, so a box
+posts with nothing installed. `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` override them for
+another deployment. The helper counts each notice it could not post in its user's refusal log,
+`~/.local/state/fleet-alert/refusals.log` (one line each: when, the program, the key and why), and
+its `NOT POSTED` line names the count.
+
+Until this change both timers sent over Envoy to `notifications.role.lead-box-health`, the role of a
+standing lead that ended (dispatch://INFRA-2397), which no session held, and then to a fixed
+session that had ended: the hub answered the one 202 and the other 404, so their notices reached
+nobody.
 
 ## The daily sweeps (`box-cleanup.timer`)
 
@@ -264,13 +286,19 @@ next run.
 
 ### When it speaks
 
-Over Envoy, to `notifications.role.lead-box-health`, falling back to the SRE's session when nobody
-holds the role. It sends through the user's Envoy CLI beside it, `scripts/envoy` (`envoy notify`,
-then `envoy send --source envoy`, the message on stdin), which reads where Envoy is from the user's
-`envoy.json` and gives each request the broker credential `dispatch envoy-credential` mints for the
-user's sessionless send. Before INFRA-7414 it posted to the hub itself, with no credential. A notice
-that cannot be sent is said as `COULD NOT SEND`, with each CLI run's exit status and the last line
-of its stderr. It speaks:
+In `#fleet-alerts` (above), as program `box-cleanup`, through `scripts/fleet-alert` beside it with
+the message on its stdin, under the key `box-cleanup/<host>/step-<step>` for a cleaner that has
+stopped working (each such step's, joined with `+`, when several are said at once) or
+`box-cleanup/<host>/freed-nothing` for the cleaning that freed nothing. What came of a notice is
+said, and is one of two:
+
+- **Posted**: Pub/Sub took it (the helper exited 0): `told #fleet-alerts: <message>`.
+- **COULD NOT POST**: it was not posted (no access token, a refused publish, or the helper cut off
+  after 90 s), said as `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last stderr
+  line>: <message>`. When the helper itself refused (no route, no token, a refused publish), that
+  line names the count in its refusal log (above); a helper cut off by the timeout counts nothing.
+
+It speaks:
 
 1. **A cleaner has stopped working**: a step has failed three attempted runs in a row.
 2. **The cleaning freed nothing for three days**: three daily observations in a row in which the
@@ -278,9 +306,10 @@ of its stderr. It speaks:
    reported, does not count. Observations count once per UTC day, so the timer's jitter skips no
    day and a second run by hand the same day does not count again.
 
-Both notices repeat only when their count doubles. `unit-health-watch` reports a run that fails or
-never ends, using the timer's `max_run` in `devbox/expected-timers.txt`, which is the unit's
-`TimeoutStartSec` (2 h).
+Both notices repeat only when their count doubles. A notice that could not be posted does not count
+as said, so the next run that qualifies says it again. `unit-health-watch`
+reports a run that fails or never ends, using the timer's `max_run` in
+`devbox/expected-timers.txt`, which is the unit's `TimeoutStartSec` (2 h).
 
 ### Running it by hand
 
@@ -288,15 +317,15 @@ never ends, using the timer's `max_run` in `devbox/expected-timers.txt`, which i
 box-cleanup --dry-run                      # the steps and the filesystems; runs nothing
 box-cleanup                                # the sweeps now
 box-cleanup --only tmp-stale-reap          # one cleaner, repeatable, still logged
-box-cleanup --no-alert                     # run and log, send nothing
+box-cleanup --no-alert                     # run and log, post nothing
 box-cleanup --report                       # the state and the last five runs
 ```
 
 For a test against a scratch tree: `BOX_CLEANUP_STATE` (the state file), `BOX_CLEANUP_LOG`,
 `BOX_CLEANUP_STEP_TIMEOUT`, `BOX_CLEANUP_STEPS` (stand-in step lines, `<name>|<paths>|<command>`),
 `BOX_CLEANUP_NOW` (the run's clock, in epoch seconds) and `BOX_CLEANUP_DF`, a command printing
-`<mount> <avail> <total>` lines. The Envoy CLI reads its own: `ENVOY_URL` and
-`ENVOY_CREDENTIAL_COMMAND`.
+`<mount> <avail> <total>` lines. `scripts/fleet-alert` reads its own: `FLEET_ALERT_TOPIC`,
+`FLEET_ALERT_PUBLISHER` and `FLEET_ALERT_REFUSALS` (a refusal log in place of its default).
 
 ### Updating a dev box
 

@@ -1,0 +1,101 @@
+"""A stand-in gcloud for the tests of scripts/fleet-alert and of the box tools that post through it.
+
+`gcloud_env(directory)` writes the stand-in into DIRECTORY/bin and returns the settings that put it
+first on PATH, record each call in DIRECTORY/gcloud.calls, name a test topic and publisher, and keep
+the helper's refusal log in DIRECTORY/refusals.log. `published(directory)` reads back each publish:
+its topic, the access token it was given, and its notification. `calls(directory)` reads back the
+kind of each call: `mint <account>`, `adc` or `publish`. `refusals(directory)` reads back the
+refusal log's lines.
+
+The stand-in answers `auth application-default print-access-token` with a token (`minted-token`
+with --impersonate-service-account, `adc-token` without), and `pubsub topics publish TOPIC
+--message=... --access-token-file=...` with a message id. STUB_GCLOUD_MINT_EXIT,
+STUB_GCLOUD_ADC_EXIT and STUB_GCLOUD_PUBLISH_EXIT make each of those exit with that status instead;
+a failed publish prints a PERMISSION_DENIED line on stderr, as gcloud does.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+FLEET_ALERT = Path(__file__).resolve().parents[1] / "fleet-alert"
+TOPIC = "projects/test-project/topics/alerts-to-slack"
+PUBLISHER = "publisher@test-project.example"
+
+STUB = r"""#!/bin/bash
+rec=${STUB_GCLOUD_RECORD:?}
+if [[ ${1-} == auth && ${2-} == application-default && ${3-} == print-access-token ]]; then
+  if [[ ${4-} == --impersonate-service-account=* ]]; then
+    printf 'mint %s\n' "${4#*=}" >> "$rec"
+    [[ ${STUB_GCLOUD_MINT_EXIT:-0} == 0 ]] || { echo "ERROR: (gcloud.auth) stand-in refused the mint" >&2; exit "$STUB_GCLOUD_MINT_EXIT"; }
+    echo minted-token
+    exit 0
+  fi
+  printf 'adc\n' >> "$rec"
+  [[ ${STUB_GCLOUD_ADC_EXIT:-0} == 0 ]] || { echo "ERROR: (gcloud.auth) stand-in has no credentials" >&2; exit "$STUB_GCLOUD_ADC_EXIT"; }
+  echo adc-token
+  exit 0
+fi
+if [[ ${1-} == pubsub && ${2-} == topics && ${3-} == publish ]]; then
+  topic=${4-} message='' token=''
+  for arg in "${@:5}"; do
+    case $arg in
+      --message=*) message=${arg#--message=} ;;
+      --access-token-file=*) token=$(< "${arg#*=}") ;;
+    esac
+  done
+  printf 'publish\t%s\t%s\t%s\n' "$topic" "$token" "$message" >> "$rec"
+  if [[ ${STUB_GCLOUD_PUBLISH_EXIT:-0} != 0 ]]; then
+    echo "ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: the stand-in refused the publish" >&2
+    exit "$STUB_GCLOUD_PUBLISH_EXIT"
+  fi
+  echo "messageIds: ['1']"
+  exit 0
+fi
+echo "stand-in gcloud: unexpected call: $*" >&2
+exit 64
+"""
+
+
+def gcloud_env(directory: Path) -> dict[str, str]:
+    """Write the stand-in gcloud into DIRECTORY/bin and return the settings that use it."""
+    bin_dir = directory / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub = bin_dir / "gcloud"
+    _ = stub.write_text(STUB, encoding="utf-8")
+    stub.chmod(0o755)
+    return {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "STUB_GCLOUD_RECORD": str(directory / "gcloud.calls"),
+        "FLEET_ALERT_TOPIC": TOPIC,
+        "FLEET_ALERT_PUBLISHER": PUBLISHER,
+        "FLEET_ALERT_REFUSALS": str(directory / "refusals.log"),
+    }
+
+
+def _lines(directory: Path) -> list[str]:
+    record = directory / "gcloud.calls"
+    return record.read_text(encoding="utf-8").splitlines() if record.exists() else []
+
+
+def calls(directory: Path) -> list[str]:
+    """The kind of each call the stand-in got, in order: `mint <account>`, `adc` or `publish`."""
+    return [line.split("\t", 1)[0] for line in _lines(directory)]
+
+
+def published(directory: Path) -> list[dict]:
+    """Each publish the stand-in got: {"topic", "token", "notification"}."""
+    out = []
+    for line in _lines(directory):
+        if line.startswith("publish\t"):
+            _, topic, token, message = line.split("\t", 3)
+            out.append({"topic": topic, "token": token, "notification": json.loads(message)})
+    return out
+
+
+def refusals(directory: Path) -> list[str]:
+    """The lines of the helper's refusal log: one per notice it could not post."""
+    log = directory / "refusals.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []

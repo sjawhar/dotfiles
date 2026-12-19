@@ -3,7 +3,7 @@
 
 A claude a script or a session's bash tool starts by name inherits its omp parent's collector,
 OTEL_LOGS_EXPORTER=none and any content switch of omp's (which an earlier launch set); through the shim it gets Claude
-Code's telemetry and span switches (its spans, with tool details, tool content up to 10485760 characters and its
+Code's telemetry and span switches (its spans, with tool details, tool content at Claude Code's own limit and its
 machine's host.name, go to the collector, which sends them to Langfuse, dispatch://INFRA-9284), loses omp's switch,
 and gets the project the parent session's file names, and no header: the collector's tailnet endpoint takes no token
 (dispatch://INFRA-832). It loses a generic, metrics, traces or logs header it inherited, and so does Codex (Codex's
@@ -135,7 +135,9 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["OTEL_LOGS_EXPORTER"], "otlp")
         self.assertEqual(out["OTEL_TRACES_EXPORTER"], "otlp")
         self.assertEqual((out["OTEL_LOG_TOOL_DETAILS"], out["OTEL_LOG_TOOL_CONTENT"]), ("1", "1"))
-        self.assertEqual((out["OTEL_RESOURCE_INCLUDE_HOST"], out["CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH"]), ("1", "10485760"))
+        self.assertEqual(out["OTEL_RESOURCE_INCLUDE_HOST"], "1")
+        # Its own content limit: a raised one made one export request big enough for the collector to refuse.
+        self.assertEqual(out["CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH"], "<unset>")
         self.assertEqual(out["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"], "<unset>")
         self.assertEqual(out["OTEL_METRICS_EXPORTER"], "none")
         self.assertEqual(out["OTEL_EXPORTER_OTLP_ENDPOINT"], ENDPOINT)
@@ -181,8 +183,7 @@ class AgentSpendShimTest(unittest.TestCase):
              "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "Authorization=Bearer x",
              "OTEL_RESOURCE_ATTRIBUTES": "theorem.project=legion,host.name=box-7",
              "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "true", "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
-             "OTEL_LOG_TOOL_DETAILS": "1", "OTEL_LOG_TOOL_CONTENT": "1", "OTEL_RESOURCE_INCLUDE_HOST": "1",
-             "CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH": "10485760"},
+             "OTEL_LOG_TOOL_DETAILS": "1", "OTEL_LOG_TOOL_CONTENT": "1", "OTEL_RESOURCE_INCLUDE_HOST": "1"},
             "exec",
             "hi",
         )
@@ -192,8 +193,7 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["OTEL_LOGS_EXPORTER"], "<unset>")
         self.assertEqual(out["CLAUDE_CODE_ENABLE_TELEMETRY"], "<unset>")
         for k in ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT",
-                  "OTEL_RESOURCE_INCLUDE_HOST", "CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH",
-                  "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"):
+                  "OTEL_RESOURCE_INCLUDE_HOST", "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"):
             self.assertEqual(out[k], "<unset>", k)
         self.assertEqual((out["OTEL_EXPORTER_OTLP_HEADERS"], out["OTEL_EXPORTER_OTLP_METRICS_HEADERS"]), ("<unset>", "<unset>"))
 
@@ -219,9 +219,10 @@ class AgentSpendShimTest(unittest.TestCase):
 class TrackedClaudeSettingsTest(unittest.TestCase):
     """The tracked .claude/settings.json (every machine's CLAUDE_CONFIG_DIR, .bashrc) makes a claude started by its
     path record its spend: telemetry on, logs and spans to the collector's tailnet endpoint (svc:spend's tailnet
-    address, http:// and an IPv4 address in 100.64.0.0/10), its spans with tool details and tool content up to
-    10485760 characters (Claude Code's default cuts at 61440) and its machine's host.name and host.id
-    (OTEL_RESOURCE_INCLUDE_HOST, Claude Code v2.1.326 and later), which the collector sends to Langfuse
+    address, http:// and an IPv4 address in 100.64.0.0/10), its spans with tool details, tool content at Claude Code's
+    own limit (61440 characters: a raised one made one export request big enough for the collector to refuse, and
+    Claude Code exports only the output it kept for the model, which the gateway records) and its machine's host.name
+    and host.id (OTEL_RESOURCE_INCLUDE_HOST, Claude Code v2.1.326 and later), which the collector sends to Langfuse
     (dispatch://INFRA-9284), and no prompt or reply text, which the model gateway records, metrics off, the four header
     variables emptied, and no otelHeadersHelper, so the file holds no token and no machine's path. The tailnet endpoint
     takes no token (dispatch://INFRA-832); a machine off the tailnet cannot reach it. The address is svc:spend's,
@@ -248,7 +249,7 @@ class TrackedClaudeSettingsTest(unittest.TestCase):
             self.assertEqual(env[k], "0", k)
         for k in ("OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT", "OTEL_RESOURCE_INCLUDE_HOST"):
             self.assertEqual(env[k], "1", k)
-        self.assertEqual(env["CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH"], "10485760")
+        self.assertNotIn("CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH", env)
         self.assertNotIn("OTEL_RESOURCE_ATTRIBUTES", env)  # a settings env would override every launcher's tags
         self.assertNotIn("Bearer", text)
         self.assertNotIn("agent-spend", text)

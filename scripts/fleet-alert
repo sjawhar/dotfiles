@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# fleet-alert: post one notice about this box in #fleet-alerts, through the alert sink's Slack route.
+#
+# Usage: fleet-alert --program NAME --key KEY --message-file PATH|- [--instructions-file PATH]
+#
+# The box's own timers and tools post their notices here, and to no Envoy role or session:
+# dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack, and no alert route
+# names a fan's role. The route is the one theorem-labs/agent-infra's omp-session-sql/failed.sh
+# posts through (its `post`): a JSON notification, {origin "agent-infra", program, key, state
+# "firing", summary, instructions}, published to the alert sink's Slack topic. The sink posts it in
+# #fleet-alerts as one line, `agent-infra alert from <program>: <summary>` (envoy-cluster/
+# alertsink.go, programPost), and posts one such line per key and UTC day: KEY names the thing
+# that is wrong, so a repeat on the same day is not posted again. superfans/alert-areas.yaml gives
+# the post its fan by PROGRAM. The summary is the message's first 600 characters; the
+# instructions reach the sink's Envoy record alone, not the post.
+#
+# Where it publishes, and as whom: the alert sink's Slack topic and the account the sink lets
+# publish, the same two values failed.sh names (SLACK_TOPIC and ALERT_PUBLISHER's default). They
+# are defaults here so that every box that runs this repository posts, the dev boxes and the agent
+# boxes alike, with nothing to install: neither is a secret, and this repository already names both
+# the project and the account (devbox/sami-devbox-check's ACCOUNT). FLEET_ALERT_TOPIC
+# (projects/<project>/topics/<topic>) and FLEET_ALERT_PUBLISHER override them for another
+# deployment. Like failed.sh, it mints an access token for the publisher from the Application
+# Default Credentials, and falls back to the Application Default Credentials' own token when that
+# mint fails (a box whose credentials are the publisher's own, as an agent box's metadata relay
+# serves, cannot mint its own token that way) or the publisher is set empty. Each gcloud call has
+# 20 s.
+#
+# Exit 0 when Pub/Sub took the message. Exit 1 when it was not published: one line on stderr that
+# starts `fleet-alert: NOT POSTED: ` and says why, and one line appended to the refusal log
+# (FLEET_ALERT_REFUSALS, default ~/.local/state/fleet-alert/refusals.log: its UTC time, the
+# program, the key and why), whose line count is the number of notices this machine's user could
+# not post. Exit 2 on a usage error. It never prints a token.
+set -uo pipefail
+
+usage() { printf 'usage: fleet-alert --program NAME --key KEY --message-file PATH|- [--instructions-file PATH]\n' >&2; exit 2; }
+program='' key='' message_file='' instructions_file=''
+while (($#)); do
+  (($# >= 2)) || usage
+  case $1 in
+    --program) program=$2 ;;
+    --key) key=$2 ;;
+    --message-file) message_file=$2 ;;
+    --instructions-file) instructions_file=$2 ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[[ -n $program && -n $key && -n $message_file ]] || usage
+
+# not_posted WHY: say WHY on stderr, count it in the refusal log, and exit 1.
+refusals=${FLEET_ALERT_REFUSALS:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/fleet-alert/refusals.log}
+not_posted() {
+  local count='' note
+  if mkdir -p "$(dirname "$refusals")" 2> /dev/null &&
+    printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$program" "$key" "$*" >> "$refusals" 2> /dev/null; then
+    count=$(wc -l < "$refusals" 2> /dev/null | tr -d ' ')
+  fi
+  if [[ -n $count ]]; then
+    note="refusal $count on this machine, counted in $refusals"
+  else
+    note="the refusal log $refusals could not be written"
+  fi
+  printf 'fleet-alert: NOT POSTED: %s (%s)\n' "$*" "$note" >&2
+  exit 1
+}
+
+DEFAULT_TOPIC=projects/theorem-agent-infra/topics/alerts-to-slack
+DEFAULT_PUBLISHER=dev-box@theorem-agent-infra.iam.gserviceaccount.com
+topic=${FLEET_ALERT_TOPIC-$DEFAULT_TOPIC}
+publisher=${FLEET_ALERT_PUBLISHER-$DEFAULT_PUBLISHER}
+[[ -n $topic ]] || not_posted "no route: FLEET_ALERT_TOPIC is set, and empty"
+
+if [[ $message_file == - ]]; then
+  message=$(cat) || not_posted "could not read the message on stdin"
+else
+  message=$(< "$message_file") || not_posted "could not read the message file $message_file"
+fi
+[[ -n $message ]] || not_posted "the message is empty"
+instructions=''
+if [[ -n $instructions_file ]]; then
+  instructions=$(< "$instructions_file") || not_posted "could not read the instructions file $instructions_file"
+fi
+
+for tool in gcloud jq timeout; do
+  command -v "$tool" > /dev/null 2>&1 || not_posted "no $tool on PATH"
+done
+# jq reads the message on stdin and cuts it by characters, whatever the caller's locale: a timer runs
+# in the C locale, where bash's own cut counts bytes and could split a character.
+payload=$(printf '%s' "$message" | jq -cRs --arg program "$program" --arg key "$key" \
+  --arg instructions "$instructions" \
+  '{origin: "agent-infra", program: $program, key: $key, state: "firing", summary: .[0:600], instructions: $instructions}') ||
+  not_posted "jq could not build the notification"
+
+dir=$(mktemp -d) || not_posted "no temporary directory for the access token"
+trap 'rm -rf "$dir"' EXIT
+token=$dir/token
+if [[ -z $publisher ]] || ! timeout -k 2 20 gcloud auth application-default print-access-token \
+  --impersonate-service-account="$publisher" > "$token" 2> /dev/null || [[ ! -s $token ]]; then
+  [[ -z $publisher ]] ||
+    printf 'fleet-alert: could not mint an access token for the publisher; using the Application Default Credentials token\n' >&2
+  if ! timeout -k 2 20 gcloud auth application-default print-access-token > "$token" 2> /dev/null || [[ ! -s $token ]]; then
+    not_posted "gcloud could not make an access token from the Application Default Credentials"
+  fi
+fi
+
+status=0
+timeout -k 2 20 gcloud pubsub topics publish "$topic" --message="$payload" --access-token-file="$token" \
+  > /dev/null 2> "$dir/err" || status=$?
+if ((status != 0)); then
+  last=$(grep -v '^[[:space:]]*$' "$dir/err" | tail -n 1)
+  not_posted "gcloud pubsub topics publish exited $status${last:+: $last}"
+fi

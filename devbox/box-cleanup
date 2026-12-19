@@ -14,9 +14,9 @@
 #      says what each cleaner gave back. It records as skipped, with the reason, a step whose
 #      target is not on this machine;
 #   3. writes one human line to the journal and one JSON object to the log;
-#   4. alerts the box-health lead over Envoy when a cleaner has failed three runs in a row, and when
-#      the run freed nothing at all on three days running, which is what a cleaner that has
-#      quietly stopped working looks like from outside; in no other case.
+#   4. posts in Slack's #fleet-alerts when a cleaner has failed three runs in a row, and when the
+#      run freed nothing at all on three days running, which is what a cleaner that has quietly
+#      stopped working looks like from outside; in no other case.
 #
 # A step that fails is counted, said, and does not stop the rest: a broken tmp-empty-prune must
 # not keep /tmp from being swept. unit-health-watch reports the unit itself if a run never ends.
@@ -28,43 +28,42 @@
 #   box-cleanup                 run the sweeps
 #   box-cleanup --dry-run       print the steps and the filesystems, run nothing
 #   box-cleanup --only NAME     select one cleaner (repeatable)
-#   box-cleanup --no-alert      run and log, send nothing
+#   box-cleanup --no-alert      run and log, post nothing
 #   box-cleanup --report        print the state and the log's last runs, run nothing
 #
 # Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the state file, by default
 # $XDG_STATE_HOME/box-cleanup/state.json), BOX_CLEANUP_LOG, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF
 # (a command printing df's output, so a test can feed it filesystems that are not this machine's),
 # BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can run stand-in
-# cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run days apart). The
-# Envoy CLI reads its own: ENVOY_URL and ENVOY_CREDENTIAL_COMMAND.
+# cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run days apart).
+# scripts/fleet-alert reads its own: FLEET_ALERT_TOPIC, FLEET_ALERT_PUBLISHER and FLEET_ALERT_REFUSALS.
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup"
 log_file="${BOX_CLEANUP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/log.jsonl}"
-# A notice goes through the user's own Envoy CLI beside this script, which reads where Envoy is from
-# the user's envoy.json and gives each request the broker credential `dispatch envoy-credential`
-# mints for the user's sessionless send, as the user's other timers' notices do. A notice that
-# cannot be sent is said as COULD NOT SEND on stderr: a notifier that cannot notify looks healthy
-# until it is made to fire once (scripts/AGENTS.md).
-envoy_cli="$here/../scripts/envoy"
-# How long one run of it may take: its own 30 s request limit, and the mint of that request's
-# credential.
-ENVOY_SECONDS=60
+# Where a notice goes: Slack's #fleet-alerts, through scripts/fleet-alert beside this script, as
+# program box-cleanup (ALERT_PROGRAM), under a key that names what is wrong (tell's callers):
+# box-cleanup/<host>/step-<step> for a cleaner that has stopped working, and
+# box-cleanup/<host>/freed-nothing for the cleaning that freed nothing. The alert sink posts one
+# line per key and UTC day, and superfans/alert-areas.yaml in theorem-labs/agent-infra gives the
+# program its fan: dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack, and
+# no alert route names a fan's role. The helper publishes to its default route, the alert sink's
+# topic as the account the sink lets publish, the two values theorem-labs/agent-infra's
+# omp-session-sql/failed.sh names (FLEET_ALERT_TOPIC and FLEET_ALERT_PUBLISHER override them), and
+# counts each notice it could not post in this user's refusal log. A notice that cannot be posted is
+# said as COULD NOT POST on stderr: a notifier that cannot notify looks healthy until it is made to
+# fire once (scripts/AGENTS.md). Until this change the notices went over Envoy, to the retired
+# box-health lead's role and then to a fixed session, and reached nobody (dispatch://INFRA-2397).
+fleet_alert="$here/../scripts/fleet-alert"
+ALERT_PROGRAM="box-cleanup"
+# How long one run of it may take: its gcloud calls, 20 s each (the publisher's access token, the
+# Application Default Credentials' own when that mint fails, and the publish), and their start.
+ALERT_SECONDS=90
 # Each step is killed at this.
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 
-# Where a box-health notice goes. `lead-box-health` is an Envoy TOPIC NAME, not a standing lead:
-# Sami ended standing leads on 2026-11-09 (dispatch://INFRA-2397). The name stays until the
-# INFRA-2397 tree renames it together with its callers - the agent-session watch (#2824),
-# unit-health-watch, load-swap-watch, disk-fill-watch and agentbox all publish here, so renaming
-# it alone silently drops their reports, which is how they were lost until 20:13Z that day.
-BOX_HEALTH_TOPIC="notifications.role.lead-box-health"
-# Fallback when nobody holds the topic. One specific session, not a role: it is whoever last
-# watched this box, and it may well be gone. A notice that reaches nobody is the expected
-# outcome here, not a fault to work around.
-BOX_HEALTH_FALLBACK_SESSION="01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
-# One Envoy notice, and the detail is in the log this names. The sibling watches use 600.
+# One notice, and the detail is in the log this names: the sink posts the first 600 characters.
 MESSAGE_LIMIT=600
 # Days of freeing nothing before the second rule speaks. Three, not one: a box whose temporary
 # directories are all young frees nothing on a quiet day, and that is not a fault. Three such
@@ -317,46 +316,41 @@ json.dump({
 open(path, "a").write("\n")
 PY
 
-# envoyed MESSAGE ARG...: the Envoy CLI run with ARGs and MESSAGE on its stdin, under `timeout`.
-# Exit 0 only when the CLI did, which it does only when the listener answers 200: a role publish
-# that no live session holds is answered 202, and the listener keeps the copy for the role's next
-# holder for one hour (cybermonklabs/legion#4079), so nobody has the alert now; the CLI exits 1 on
-# it, and the SRE's session must still be told, as on a 404. On a failure, envoy_failure holds the
-# exit status and the last line of the CLI's stderr, never all of it; the CLI's error about an answer
-# quotes the listener's reply, so the line can hold the end of one. The stderr of a run that sent (a
-# note that the request carried no credential, and why) is said. Its stdout, the reply to a request
-# that was taken, never is.
-envoy_failure=""
-envoyed() {
-    local message="$1" name="envoy $2" err line last="" status=0
+# alerted MESSAGE ARG...: scripts/fleet-alert run with ARGs and MESSAGE on its stdin, under
+# `timeout`. Exit 0 only when the helper did, which it does only when Pub/Sub took the notice. On a
+# failure, alert_failure holds `fleet-alert exited <status>` and the last line of the helper's stderr
+# (its `fleet-alert: NOT POSTED: <why>`). The stderr of a run that posted (a note that it fell back to
+# the Application Default Credentials' token) is said. The helper never prints a token.
+alert_failure=""
+alerted() {
+    local message="$1" err line last="" status=0
     shift
-    err=$(printf '%s' "$message" | timeout "$ENVOY_SECONDS" "$envoy_cli" "$@" 2>&1 >/dev/null) || status=$?
+    err=$(printf '%s' "$message" | timeout "$ALERT_SECONDS" "$fleet_alert" "$@" 2>&1 >/dev/null) || status=$?
     while IFS= read -r line; do
         [[ -n "${line//[[:space:]]/}" ]] || continue
         last="$line"
-        ((status == 0)) && say "$name: $line" >&2
+        ((status == 0)) && say "$line" >&2
     done <<<"$err"
     ((status == 0)) && return 0
-    envoy_failure="$name exited $status"
-    ((status == 124)) && envoy_failure+=" (past ${ENVOY_SECONDS} s)"
-    [[ -n "$last" ]] && envoy_failure+=": $last"
+    alert_failure="fleet-alert exited $status"
+    ((status == 124)) && alert_failure+=" (past ${ALERT_SECONDS} s)"
+    [[ -n "$last" ]] && alert_failure+=": $last"
     return 1
 }
 
-# tell MESSAGE: the role topic, and the SRE's session when nothing holds the role. Failing to
-# send is said in the journal and never swallowed: an alert nobody got is the thing this job
-# exists to prevent.
+# tell KEY MESSAGE: MESSAGE posted in #fleet-alerts as ALERT_PROGRAM under KEY, and nowhere else.
+# What came of it is said, and the status says it too: 0 when it was posted; 1 when it was not, said
+# as COULD NOT POST, which does not count as said, so a later run says it again: an alert nobody got
+# is the thing this job exists to prevent.
 tell() {
-    local message="$1" published=""
+    local key="$1" message="$2"
     message="${message:0:$MESSAGE_LIMIT}"
-    if ! envoyed "$message" notify --message-file - "$BOX_HEALTH_TOPIC"; then
-        published="$envoy_failure"
-        if ! envoyed "$message" send --source envoy --message-file - "$BOX_HEALTH_FALLBACK_SESSION"; then
-            say "COULD NOT SEND over Envoy: publish: $published; send: $envoy_failure: $message" >&2
-            return 1
-        fi
+    if alerted "$message" --program "$ALERT_PROGRAM" --key "$key" --message-file -; then
+        say "told #fleet-alerts: $message"
+        return 0
     fi
-    say "told the box-health lead: $message"
+    say "COULD NOT POST to #fleet-alerts: $alert_failure: $message" >&2
+    return 1
 }
 
 if [[ "$report" == yes ]]; then
@@ -623,7 +617,7 @@ fi
 # reset by the first run of that step that succeeds.
 #
 # Both rules below are said ONCE and repeated only when the streak has DOUBLED since it was
-# last said, which is load-swap-watch's rule and for its reason: a longer streak is time
+# last said, which was the retired load-swap-watch's rule, for its reason: a longer streak is time
 # passing, not a new fact, and an alert that repeats daily while nobody acts teaches the reader
 # to skip it. A run that works clears the count and the fact that it was said.
 streak_said=() said_now=()
@@ -674,8 +668,12 @@ json_line="$(
 
 # The cleaning has stopped working. A failing cleaner is named first and on its own: it also
 # makes the run gain nothing, and two messages for one fault is how a channel stops being read.
+# Each key names what is wrong on this host: a cleaner said now (step-<step>, joined with + when
+# several are), or the cleaning that freed nothing.
+short_host="$(hostname -s)"
 if [[ "$no_alert" == no ]] && ((${#said_now[@]})); then
-    if tell "A CLEANER HAS STOPPED WORKING on $(hostname -s): $(join_with '; ' "${streak_said[@]}"). The other steps still run; this one has failed at least three attempted runs. Read $log_file and journalctl --user -t box-cleanup."; then
+    mapfile -t step_keys < <(printf 'step-%s\n' "${said_now[@]}" | sort)
+    if tell "$ALERT_PROGRAM/$short_host/$(join_with '+' "${step_keys[@]}")" "A CLEANER HAS STOPPED WORKING on $short_host: $(join_with '; ' "${streak_said[@]}"). The other steps still run; this one has failed at least three attempted runs. Read $log_file and journalctl --user -t box-cleanup."; then
         for name in "${said_now[@]}"; do STEP_ALERTED["$name"]="${STEP_FAILS[$name]}"; done
     fi
 elif [[ "$no_alert" == no && "$zero_counted" == yes ]] && ((${#streak_said[@]} == 0)) && ((zero_days >= ZERO_DAYS)) &&
@@ -689,7 +687,7 @@ elif [[ "$no_alert" == no && "$zero_counted" == yes ]] && ((${#streak_said[@]} =
         ((TOTAL[$mount] > 0)) && pct="$(((TOTAL[$mount] - AVAIL[$mount]) * 100 / TOTAL[$mount]))%"
         watched+="${watched:+, }$mount $pct used"
     done
-    if tell "THE DAILY CLEANUP HAS FREED NOTHING FOR $zero_days RUNS on $(hostname -s): not one byte came back from any of its ${#run_steps[@]} cleaners, and none of them failed. Its cleaners watch ${watched:-no mount it could read}. A cleaner whose filesystem has room to spare is RIGHT to free nothing, so before reading this as a fault, check whether the disk that is filling is one of those. Read $log_file; run box-cleanup --only <step> by hand to see one."; then
+    if tell "$ALERT_PROGRAM/$short_host/freed-nothing" "THE DAILY CLEANUP HAS FREED NOTHING FOR $zero_days RUNS on $short_host: not one byte came back from any of its ${#run_steps[@]} cleaners, and none of them failed. Its cleaners watch ${watched:-no mount it could read}. A cleaner whose filesystem has room to spare is RIGHT to free nothing, so before reading this as a fault, check whether the disk that is filling is one of those. Read $log_file; run box-cleanup --only <step> by hand to see one."; then
         alerted_at=$zero_days
     fi
 fi

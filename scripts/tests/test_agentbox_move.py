@@ -4406,7 +4406,8 @@ class AgentboxMove(unittest.TestCase):
         # recommends the failing move is worse than no message.
         self.assertIn("Plain `setsid` does NOT save them", refused.stderr)
         self.assertNotIn("which outlives the pane", refused.stderr)
-        self.assertIn("stream-jobs", refused.stderr)
+        self.assertIn("a systemd user unit", refused.stderr)
+        self.assertNotIn("stream-jobs", refused.stderr)
         self.assertNotIn("systemd-run", refused.stderr)
         dry = self.run_bash(env + "cmd_move_self --dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)

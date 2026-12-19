@@ -8,9 +8,8 @@ agent's, by hand (devbox/box-cleanup.md), so there is no other pass, unit or tim
 
 Technique: the real script, with BOX_CLEANUP_STEPS set to stand-in steps named as the real ones, each
 appending its name to a calls file, BOX_CLEANUP_NOW setting a run's clock, and the state, log, df,
-HOME and TMPDIR in a temporary directory. A notice goes through this checkout's scripts/envoy, with a
-stand-in for the credential command it asks (envoy_cli_stub), to a closed local port, so an alert
-shows as COULD NOT SEND on stderr and reaches nobody, or to a local listener that records it.
+HOME and TMPDIR in a temporary directory. A notice goes through this checkout's scripts/fleet-alert,
+which publishes to a stand-in gcloud (gcloud_stub) that records each call.
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import time
@@ -25,7 +25,9 @@ import unittest
 from pathlib import Path
 from typing import cast, final, override
 
-from envoy_cli_stub import MINTED, NO_CREDENTIAL, PROOF, Listener, envoy_cli_env
+from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
+from gcloud_stub import calls as gcloud_calls
+from gcloud_stub import gcloud_env, published, refusals
 
 DOTFILES = Path(__file__).resolve().parents[2]
 DEVBOX = DOTFILES / "devbox"
@@ -34,10 +36,8 @@ SCRIPT = DEVBOX / "box-cleanup"
 STEPS = ["tmp-empty-prune", "tmp-stale-reap", "session-tmp-reap"]
 START = 1797379200  # 2026-12-16T00:00:00Z
 HOUR = 3600
-# Envoy's notice topic for the box-health lead, and the SRE's session it falls back to.
-TOPIC = "notifications.role.lead-box-health"
-FALLBACK = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
-CLOSED = "http://127.0.0.1:9"
+# A key names the host as `hostname -s` does.
+HOST = socket.gethostname().split(".")[0]
 
 
 @final
@@ -46,6 +46,7 @@ class DailySweeps(unittest.TestCase):
     calls: Path = Path()
     log: Path = Path()
     state_file: Path = Path()
+    gcloud: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -55,6 +56,8 @@ class DailySweeps(unittest.TestCase):
         self.calls = self.root / "calls"
         self.log = self.root / "log.jsonl"
         self.state_file = self.root / "xdg-state" / "box-cleanup" / "state.json"
+        # The stand-in gcloud fleet-alert publishes to, and its record of each call.
+        self.gcloud = self.root / "gcloud"
 
     def steps(self, reclaimed: int = 1, body: dict[str, str] | None = None) -> list[str]:
         """Every real step as a stand-in that records its run."""
@@ -63,32 +66,34 @@ class DailySweeps(unittest.TestCase):
                 for name in STEPS]
 
     def run_cleanup(self, *args: str, steps: list[str] | None = None, df: str = "", alert: bool = False,
-                    now: int | None = None, envoy: str = CLOSED, **extra: str) -> subprocess.CompletedProcess[str]:
+                    now: int | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
         flags = [] if alert else ["--no-alert"]
-        stubs = self.root / "credential"
-        stubs.mkdir(exist_ok=True)
         env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "TMPDIR": str(self.root),
                "XDG_STATE_HOME": str(self.root / "xdg-state"), "XDG_CONFIG_HOME": str(self.root / "xdg-config"),
                "BOX_CLEANUP_LOG": str(self.log), "BOX_CLEANUP_DF": df or f"echo {self.root} 500000000000 1000000000000",
                "BOX_CLEANUP_STEPS": "\n".join(steps if steps is not None else self.steps()),
-               **envoy_cli_env(stubs, envoy), **extra}
+               **gcloud_env(self.gcloud), **extra}
         if now is not None:
             env["BOX_CLEANUP_NOW"] = str(now)
         return subprocess.run(["bash", str(SCRIPT), *flags, *args], env=env, capture_output=True, text=True,
                               timeout=120, check=False)
 
-    def freed_nothing_for_three_days(self, envoy: str, **extra: str) -> subprocess.CompletedProcess[str]:
-        """Three daily runs that free nothing, the last of which speaks, to the Envoy at ENVOY."""
+    def freed_nothing_for_three_days(self, **extra: str) -> subprocess.CompletedProcess[str]:
+        """Three daily runs that free nothing, the last of which speaks; EXTRA is each run's settings."""
         results = [self.run_cleanup(steps=self.steps(reclaimed=0), alert=True, now=START + days * 86400 + 60,
-                                    envoy=envoy, **extra) for days in range(3)]
+                                    **extra) for days in range(3)]
         for r in results:
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return results[-1]
 
-    def listener(self, codes: dict[str, int] | None = None) -> Listener:
-        listener = Listener(codes)
-        self.addCleanup(listener.close)
-        return listener
+    def failed_for_three_runs(self, **extra: str) -> subprocess.CompletedProcess[str]:
+        """Three daily runs in which tmp-empty-prune fails, the last of which speaks; EXTRA is each run's
+        settings."""
+        results = [self.run_cleanup(steps=self.steps(body={"tmp-empty-prune": "exit 3;"}), alert=True,
+                                    now=START + days * 86400 + 60, **extra) for days in range(3)]
+        for r in results:
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        return results[-1]
 
     def called(self) -> list[str]:
         return self.calls.read_text(encoding="utf-8").split() if self.calls.exists() else []
@@ -193,10 +198,11 @@ class DailySweeps(unittest.TestCase):
         self.assertIn("box-cleanup: unknown argument '--pass'", r.stderr)
         self.assertEqual(self.called(), [])
 
-    def test_a_full_disk_alone_sends_nothing(self) -> None:
+    def test_a_full_disk_alone_posts_nothing(self) -> None:
         r = self.run_cleanup(df=f"echo {self.root} 1 1000000000000", alert=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("COULD NOT SEND", r.stdout + r.stderr)
+        self.assertEqual(gcloud_calls(self.gcloud), [])
+        self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
 
     def test_freeing_nothing_counts_each_calendar_day_once_whatever_the_timer_jitter(self) -> None:
         # The timer's runs land at 00:09, 00:01, 00:09, 00:01, 00:09 UTC on five days, a manual run
@@ -216,55 +222,97 @@ class DailySweeps(unittest.TestCase):
         [*_, last] = self.logged()
         self.assertEqual(last["at"], "2026-12-21T00:01:00Z")
 
-    def test_three_days_of_freeing_nothing_are_said(self) -> None:
-        r = self.freed_nothing_for_three_days(CLOSED)
-        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: publish: envoy notify exited 1: .*; "
-                                   + r"send: envoy send exited 1: .*: THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS")
+    def test_three_days_of_freeing_nothing_are_posted_once_under_their_key(self) -> None:
+        r = self.freed_nothing_for_three_days()
+        [post] = published(self.gcloud)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("box-cleanup", f"box-cleanup/{HOST}/freed-nothing"))
+        self.assertTrue(notification["summary"].startswith(f"THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS on {HOST}: "),
+                        notification)
+        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
+        self.assertEqual(self.state()["alerted_at_days"], 3)
+        self.assertNotIn("notices_not_taken", self.state())
 
-    def test_a_notice_carries_the_users_broker_credential(self) -> None:
-        # dispatch://INFRA-7414: box-cleanup posted to the hub itself, with no credential. Through the
-        # user's Envoy CLI each request carries the credential `dispatch envoy-credential` mints for it,
-        # as the user's other timers' notices do. Nobody holds the role (202): the SRE's session is
-        # told, with a credential of its own.
-        for case, codes, paths in (("taken", {}, ["/v1/messages/publish"]),
-                                   ("not taken", {"/v1/messages/publish": 202},
-                                    ["/v1/messages/publish", "/v1/messages/send"])):
-            with self.subTest(case=case):
-                envoy = self.listener(codes)
-                r = self.freed_nothing_for_three_days(envoy.url, XDG_STATE_HOME=str(self.root / case))
-                self.assertEqual([path for path, _ in envoy.posts], paths, r.stdout + r.stderr)
-                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"] * len(paths))
-                self.assertEqual(envoy.proofs, [PROOF] * len(paths))
-                for _, body in envoy.posts:
-                    self.assertEqual(body["source"], "envoy")
-                    self.assertNotIn("source_session", body)
-                    self.assertTrue(body["message"].startswith("THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS"), body)
-                self.assertEqual(envoy.posts[0][1]["topic"], TOPIC)
-                if len(paths) == 2:
-                    self.assertEqual(envoy.posts[1][1]["target_session"], FALLBACK)
-                self.assertIn("box-cleanup: told the box-health lead: THE DAILY CLEANUP HAS FREED NOTHING", r.stdout)
-                self.assertNotIn(MINTED, r.stdout + r.stderr)
+    def test_a_cleaner_that_stopped_working_is_posted_once_under_its_steps_key(self) -> None:
+        r = self.failed_for_three_runs()
+        [post] = published(self.gcloud)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("box-cleanup", f"box-cleanup/{HOST}/step-tmp-empty-prune"))
+        self.assertTrue(notification["summary"].startswith(
+            f"A CLEANER HAS STOPPED WORKING on {HOST}: tmp-empty-prune (3 runs, last exit 3)."), notification)
+        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 3)
 
-    def test_a_machine_with_no_credential_sends_bare_and_says_why(self) -> None:
-        # The control of the test above: the credential command finds no credential at all (exit 3),
-        # so the CLI sends as it did before, bare, and its reason reaches box-cleanup's stderr.
-        envoy = self.listener()
-        r = self.freed_nothing_for_three_days(envoy.url, STUB_CREDENTIAL_EXIT="3")
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stdout + r.stderr)
-        self.assertEqual((envoy.auth, envoy.proofs), ([""], [""]))
-        self.assertIn(f"box-cleanup: envoy notify: dispatch envoy-credential: {NO_CREDENTIAL}", r.stderr)
-        self.assertIn(f"box-cleanup: envoy notify: envoy: POST {envoy.url}/v1/messages/publish carries no credential",
-                      r.stderr)
+    def test_a_notice_that_could_not_be_posted_is_said_and_said_again_the_next_day(self) -> None:
+        # gcloud refuses the publish: that is said with fleet-alert's last line, and it does not count
+        # as said, so the next day that frees nothing says it again.
+        r = self.freed_nothing_for_three_days(STUB_GCLOUD_PUBLISH_EXIT="1")
+        self.assertIn("box-cleanup: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+                      "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
+                      f"the stand-in refused the publish (refusal 1 on this machine, counted in {self.gcloud}/refusals.log)"
+                      ": THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS", r.stderr)
+        self.assertNotIn("told #fleet-alerts", r.stdout)
+        self.assertEqual(len(published(self.gcloud)), 1)  # the one publish gcloud refused
+        self.assertEqual(len(refusals(self.gcloud)), 1)
+        self.assertEqual(self.state()["alerted_at_days"], 0)
+        r = self.run_cleanup(steps=self.steps(reclaimed=0), alert=True, now=START + 3 * 86400 + 60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("box-cleanup: told #fleet-alerts: THE DAILY CLEANUP HAS FREED NOTHING FOR 4 RUNS", r.stdout)
+        self.assertEqual([p["notification"]["key"] for p in published(self.gcloud)],
+                         [f"box-cleanup/{HOST}/freed-nothing"] * 2)
+        self.assertEqual(self.state()["alerted_at_days"], 4)
 
-    def test_a_credential_that_cannot_be_minted_sends_nothing_and_is_said(self) -> None:
-        # The other control: a credential exists and cannot be minted (exit 1), so the CLI sends
-        # nothing, and each run's exit status and the last line of its stderr are said.
-        envoy = self.listener()
-        r = self.freed_nothing_for_three_days(envoy.url, STUB_CREDENTIAL_EXIT="1")
-        self.assertEqual(envoy.posts, [])
-        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: publish: envoy notify exited 1: .*the credential for "
-                                   + f"POST {envoy.url}/v1/messages/publish could not be minted.*; send: envoy send "
-                                   + f"exited 1: .*the credential for POST {envoy.url}/v1/messages/send could not be minted")
+    def test_a_cleaner_notice_that_could_not_be_posted_is_not_counted_as_said(self) -> None:
+        r = self.failed_for_three_runs(STUB_GCLOUD_PUBLISH_EXIT="1")
+        self.assertRegex(r.stderr, r"box-cleanup: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: "
+                                   + r"NOT POSTED: [^\n]*PERMISSION_DENIED[^\n]*: A CLEANER HAS STOPPED WORKING")
+        self.assertNotIn("told #fleet-alerts", r.stdout)
+        self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 0)
+        self.assertEqual(len(refusals(self.gcloud)), 1)
+        r = self.run_cleanup(steps=self.steps(body={"tmp-empty-prune": "exit 3;"}), alert=True,
+                             now=START + 3 * 86400 + 60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"box-cleanup: told #fleet-alerts: A CLEANER HAS STOPPED WORKING on {HOST}: tmp-empty-prune "
+                      "(4 runs, last exit 3)", r.stdout)
+        self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 4)
+
+    def test_no_notice_reaches_envoy_whatever_it_answers(self) -> None:
+        # The control for the routes of before: an Envoy listener, which the Envoy CLI beside the
+        # script reached through ENVOY_URL, and an `envoy` on PATH that records its calls. Each is first
+        # shown to see a call made to it. Then, whatever the listener answers, a run that speaks posts
+        # once through fleet-alert, and neither of them gets anything.
+        record = self.root / "envoy.calls"
+        stubs = self.root / "envoy-bin"
+        stubs.mkdir()
+        envoy = stubs / "envoy"
+        _ = envoy.write_text(f'#!/bin/sh\necho "$*" >>"{record}"\n', encoding="utf-8")
+        envoy.chmod(0o755)
+        _ = subprocess.run(["envoy", "probe"], env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"},
+                           check=True, timeout=60)
+        self.assertEqual(record.read_text(encoding="utf-8"), "probe\n")
+        record.unlink()
+        for code in (200, 202, 404, 500):
+            with self.subTest(code=code):
+                listener = Listener({"/v1/messages/publish": code, "/v1/messages/send": code})
+                self.addCleanup(listener.close)
+                credential = self.root / f"credential-{code}"
+                credential.mkdir()
+                route = envoy_cli_env(credential, listener.url)
+                probe = subprocess.run([str(ENVOY_CLI), "notify", "--message-file", "-", "notifications.role.probe"],
+                                       input="probe", env={**os.environ, **route}, capture_output=True, text=True,
+                                       timeout=60, check=False)
+                self.assertEqual([path for path, _ in listener.posts], ["/v1/messages/publish"], probe.stderr)
+                listener.posts.clear()
+                self.gcloud = self.root / f"gcloud-{code}"
+                r = self.freed_nothing_for_three_days(XDG_STATE_HOME=str(self.root / f"state-{code}"),
+                                                      PATH=f"{stubs}:{gcloud_env(self.gcloud)['PATH']}", **route)
+                self.assertEqual(listener.posts, [], r.stdout + r.stderr)
+                self.assertFalse(record.exists(), record.read_text(encoding="utf-8") if record.exists() else "")
+                self.assertEqual([p["notification"]["key"] for p in published(self.gcloud)],
+                                 [f"box-cleanup/{HOST}/freed-nothing"], r.stdout + r.stderr)
 
     def test_a_dry_run_lists_the_steps_and_runs_nothing(self) -> None:
         r = self.run_cleanup("--dry-run")

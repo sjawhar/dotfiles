@@ -17,8 +17,8 @@ Technique: the real script, run with its roots pointed at a scratch tree and HOM
 is a stub driven by STUB_* variables that logs each call; its `exec` can run the script's in-container
 scan for real against this machine's /proc, with a PATH the test chooses. A process that holds a path
 is a real `sleep` or Python process; a process the scan cannot read, a zombie, a Go build or a Bazel
-server is a directory of a scratch /proc (AGENT_CLEAN_PROC). Envoy is a local HTTP server, reached
-through this checkout's scripts/envoy with a stand-in for the credential command it asks.
+server is a directory of a scratch /proc (AGENT_CLEAN_PROC). A notice goes through this checkout's
+scripts/fleet-alert to a stand-in gcloud (gcloud_stub) that records each call.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ import base64
 import contextlib
 import ctypes
 import errno
-import http.server
 import importlib.machinery
 import io
 import json
@@ -49,13 +48,19 @@ from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
 
-from envoy_cli_stub import ENVOY_CLI, MINTED, NO_CREDENTIAL, PROOF, envoy_cli_env
+from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
+from gcloud_stub import FLEET_ALERT, gcloud_env, published, refusals
+from gcloud_stub import calls as gcloud_calls
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
+# A notice's key names the host as agent-clean does: its short name.
+HOST = socket.gethostname().split(".")[0]
 IS_ROOT = os.getuid() == 0
 ME = pwd.getpwuid(os.getuid()).pw_name
 OLD = "2026-01-01T00:00:00.123456789Z"
 NEW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+# The lock shims/git puts on every worktree an agent session adds (AGENTC-431).
+AGENT_LOCK = "agent session: locked on add (AGENTC-431)"
 
 DOCKER_STUB = r"""#!/bin/bash
 echo "$*" >>"$STUB_LOG"
@@ -104,60 +109,13 @@ SUDO = sudo_works()
 NEEDS_SUDO = "needs `sudo -n` to run as root"
 
 
-class Envoy:
-    """A listener that records each POST, with its Authorization and DPoP headers, and answers it with
-    CODES[path], 200 by default."""
-
-    def __init__(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False) -> None:
-        self.codes: dict[str, int] = codes or {}
-        self.stall = stall
-        self.reflect = reflect
-        self.posts: list[tuple[str, dict[str, str]]] = []
-        self.auth: list[str] = []
-        self.proofs: list[str] = []
-        envoy = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                body: dict[str, str] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                envoy.posts.append((self.path, body))
-                envoy.auth.append(self.headers.get("Authorization", ""))
-                envoy.proofs.append(self.headers.get("DPoP", ""))
-                if self.path in envoy.stall:  # an error whose body never comes
-                    self.send_response(500)
-                    self.send_header("Content-Length", "1000")
-                    self.end_headers()
-                    self.wfile.flush()
-                    time.sleep(12)  # past the test's 4 s cut-off of each CLI run
-                    return
-                self.send_response(envoy.codes.get(self.path, 200))
-                if envoy.reflect:  # a reply that echoes the request's header back
-                    echoed = self.headers.get("Authorization", "").encode()
-                    self.send_header("Content-Length", str(len(echoed)))
-                    self.end_headers()
-                    self.wfile.write(echoed)
-                    return
-                self.end_headers()
-
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-
-
 @final
 class AgentClean(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
     log: Path = Path()
     env: dict[str, str] = {}
+    gcloud: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -184,6 +142,8 @@ class AgentClean(unittest.TestCase):
                     "AGENT_CLEAN_LOCK": str(self.root / "run-lock" / "run.lock"),
                     "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")}
         _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
+        # The stand-in gcloud a notice's fleet-alert publishes to, and its record of each call.
+        self.gcloud = self.root / "gcloud"
 
     def clean(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         """The script with ARGS: as this user, or as root through `sudo -n` when it removes (--apply
@@ -873,31 +833,27 @@ class AgentClean(unittest.TestCase):
 
     # --- the run's record and its notice ------------------------------------------------------
 
-    def envoy(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False) -> Envoy:
-        envoy = Envoy(codes, stall, reflect)
-        self.addCleanup(envoy.close)
-        return envoy
+    def alert(self, **extra: str) -> dict[str, str]:
+        """The settings of a run whose notice goes through this checkout's scripts/fleet-alert
+        (AGENT_CLEAN_ALERT) to the stand-in gcloud in self.gcloud (gcloud_stub), which comes first on
+        PATH before the stub docker; EXTRA sets the stand-in's STUB_GCLOUD_* exits."""
+        settings = gcloud_env(self.gcloud)
+        settings["PATH"] = f"{self.gcloud / 'bin'}:{self.env['PATH']}"
+        return {"AGENT_CLEAN_ALERT": str(FLEET_ALERT), **settings, **extra}
 
-    def cli(self, envoy: Envoy, **extra: str) -> dict[str, str]:
-        """The settings of a run whose notice goes through this checkout's Envoy CLI to ENVOY, which asks
-        the stand-in credential command (envoy_cli_stub) for each request's credential; EXTRA
-        sets its STUB_CREDENTIAL_EXIT or STUB_CREDENTIAL_TOKEN."""
-        stubs = self.root / "credential"
-        stubs.mkdir(exist_ok=True)
-        return {"AGENT_CLEAN_ENVOY": str(ENVOY_CLI), **envoy_cli_env(stubs, envoy.url), **extra}
-
-    def test_a_failed_run_tells_the_box_health_lead_and_logs_one_line(self) -> None:
+    def test_a_failed_run_posts_one_notice_and_logs_one_line(self) -> None:
         if IS_ROOT:
             self.skipTest("this run is root")
-        envoy = self.envoy()
         log = self.root / "state" / "log.jsonl"
         r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
+                       AGENT_CLEAN_FREE_GIB="0", **self.alert())
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-        body = envoy.posts[0][1]
-        self.assertEqual(body["topic"], "notifications.role.lead-box-health")
-        self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
+        [post] = published(self.gcloud)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertRegex(notification["summary"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
+        self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
         lines = log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1)
         line = json.loads(lines[0])
@@ -905,133 +861,131 @@ class AgentClean(unittest.TestCase):
         self.assertEqual([(s["step"], s["ok"]) for s in line["steps"]], [("stale-tmp", False)])
         self.assertEqual([d["mount"] for d in line["disks"]], [str(self.root)])
         self.assertGreater(line["disks"][0]["free_before"], 0)
-        self.assertEqual(line["told"], body["message"])
+        self.assertEqual(line["told"], notification["summary"])
+        self.assertNotIn("not_taken", line)
+        # The helper had the publisher's token; no token is said or logged.
+        self.assertEqual(post["token"], "minted-token")
+        self.assertNotIn("minted-token", r.stdout + r.stderr + lines[0])
 
-    def test_a_notice_carries_the_box_users_broker_credential(self) -> None:
-        # dispatch://INFRA-7414: the root service posted to the hub itself, and a root service has no
-        # session to trade for a token, so the hub logged each of its notices, five publish and send
-        # pairs in a day, with no credential. Through the box user's Envoy CLI each request carries the
-        # credential `dispatch envoy-credential` mints for it, as the user's own timers' notices do.
-        if IS_ROOT:
-            self.skipTest("this run is root")
-        # Nobody holds the role (202): the SRE's session is told, with a credential of its own.
-        for codes, paths in (({}, ["/v1/messages/publish"]),
-                             ({"/v1/messages/publish": 202}, ["/v1/messages/publish", "/v1/messages/send"])):
-            with self.subTest(codes=codes):
-                envoy = self.envoy(codes)
-                r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
-                               AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertEqual([path for path, _ in envoy.posts], paths, r.stderr)
-                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"] * len(paths))
-                self.assertEqual(envoy.proofs, [PROOF] * len(paths))
-                for _, body in envoy.posts:
-                    self.assertEqual(body["source"], "envoy")
-                    self.assertNotIn("source_session", body)
-                    self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\.")
-                self.assertEqual(envoy.posts[0][1]["topic"], "notifications.role.lead-box-health")
-                if len(paths) == 2:
-                    self.assertEqual(envoy.posts[1][1]["target_session"], "01a18385-f8c8-74a9-b6ff-694fb5fe87a7")
-                self.assertNotIn(MINTED, r.stdout + r.stderr)
-
-    def test_a_machine_with_no_credential_sends_bare_and_says_why(self) -> None:
-        # The control of the test above: the credential command finds no credential at all (exit 3),
-        # so the CLI sends as it did before, bare, and its reason reaches agent-clean's stderr.
-        envoy = self.envoy()
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="3"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-        self.assertEqual((envoy.auth, envoy.proofs), ([""], [""]))
-        self.assertIn(f"agent-clean: envoy notify: dispatch envoy-credential: {NO_CREDENTIAL}", r.stderr)
-        self.assertIn(f"agent-clean: envoy notify: envoy: POST {envoy.url}/v1/messages/publish carries no credential",
-                      r.stderr)
-        self.assertIn("agent-clean: told the box-health lead: DISK UNDER", r.stdout)
-
-    def test_a_credential_that_cannot_be_minted_sends_nothing_and_is_said(self) -> None:
-        # The other control: a credential exists and cannot be minted (exit 1), so the CLI sends
-        # nothing, and each run's exit status and the last line of its stderr are said.
-        envoy = self.envoy()
-        log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="1"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.posts, [])
-        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: publish: envoy notify exited 1: .*the credential for "
-                                   + f"POST {envoy.url}/v1/messages/publish could not be minted.*; send: envoy send "
-                                   + f"exited 1: .*the credential for POST {envoy.url}/v1/messages/send could not be minted")
-        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
-
-    def test_a_low_disk_after_a_run_is_told_and_room_to_spare_is_not(self) -> None:
+    def test_a_low_disk_after_a_run_is_posted_and_room_to_spare_is_not(self) -> None:
         out = self.buck_outs("old")["old"]
-        envoy = self.envoy({"/v1/messages/publish": 202})
         log = self.root / "log.jsonl"
         notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_DISKS": str(self.root),
-                  **self.cli(envoy)}
+                  **self.alert()}
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB=str(10**9), **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"would remove {out}", r.stdout)
-        # Nobody holds the role (202), so the SRE's session is told.
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish", "/v1/messages/send"], r.stderr)
-        message = envoy.posts[1][1]["message"]
-        self.assertEqual(envoy.posts[1][1]["target_session"], "01a18385-f8c8-74a9-b6ff-694fb5fe87a7")
-        self.assertRegex(message, rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
-        self.assertIn("It removed 1 and kept", message)
-        envoy.posts.clear()
+        [post] = published(self.gcloud)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/disk-low"))
+        self.assertRegex(notification["summary"],
+                         rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
+        self.assertIn("It removed 1 and kept", notification["summary"])
+        self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB="0", **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.posts, [])
+        self.assertEqual(len(published(self.gcloud)), 1)
         self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 2)
 
-    def test_a_notice_nobody_got_is_said_and_logged(self) -> None:
-        envoy = self.envoy({"/v1/messages/publish": 500, "/v1/messages/send": 404})
+    def test_a_publish_that_fails_is_said_and_logged_and_the_run_goes_on(self) -> None:
+        # What the run did is said (Sol's ask after #502's first run, whose report could not be sent):
+        # fleet-alert's exit status, and its last line, which says why and counts the refusal.
         log = self.root / "log.jsonl"
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
+                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.alert(STUB_GCLOUD_PUBLISH_EXIT="1"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # What each run did is said (Sol's ask after #502's first run, whose report could not be sent):
-        # its exit status, and the last line of its stderr, which names the status the listener answered.
-        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: publish: envoy notify exited 1: [^;]*500[^;]*; "
-                                   + r"send: envoy send exited 1: [^\n]*404")
-        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
+        self.assertIn("agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+                      "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
+                      f"the stand-in refused the publish (refusal 1 on this machine, counted in {self.gcloud}/refusals.log)"
+                      ": DISK UNDER", r.stderr)
+        self.assertNotIn("told #fleet-alerts", r.stdout)
+        self.assertEqual(len(published(self.gcloud)), 1)  # the one publish gcloud refused
+        self.assertEqual(len(refusals(self.gcloud)), 1)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertTrue(line["told"].startswith("COULD NOT POST: DISK UNDER"), line["told"])
+        self.assertNotIn("not_taken", line)
 
-    def test_an_error_reply_that_echoes_the_credential_is_not_said(self) -> None:
-        # Sol's review of 4dac9226: a reply body that echoed a 621-character bearer leaked its first
-        # 100-odd characters past the redaction, since the body was cut at 300. Of a failed run only
-        # the last line of the CLI's stderr is said, which for an error status is curl's status line,
-        # not the reply its error quotes above it. (A 2xx answer other than 200 ends the CLI's error
-        # line itself, for this caller as for every other.)
-        token = "t0ken" + "x" * 616
-        envoy = self.envoy({"/v1/messages/publish": 401, "/v1/messages/send": 401}, reflect=True)
-        log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_TOKEN=token))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.auth, [f"DPoP {token}"] * 2)  # what each reply echoed
-        said = r.stdout + r.stderr + log.read_text(encoding="utf-8")
-        self.assertNotIn(token[:8], said)
-        self.assertRegex(r.stderr, r"publish: envoy notify exited 1: [^;]*401")
+    def test_no_token_or_no_helper_is_said_and_the_run_goes_on(self) -> None:
+        helper = self.root / "no-such-helper"
+        for case, extra, said in (
+                ("no token", self.alert(STUB_GCLOUD_MINT_EXIT="1", STUB_GCLOUD_ADC_EXIT="1"),
+                 r"fleet-alert exited 1: fleet-alert: NOT POSTED: gcloud could not make an access token from the "
+                 + r"Application Default Credentials \(refusal 1 on this machine"),
+                ("no helper", {**self.alert(), "AGENT_CLEAN_ALERT": str(helper)},
+                 rf"fleet-alert exited 127: timeout: failed to run command .{helper}.: No such file or directory")):
+            with self.subTest(case=case):
+                log = self.root / f"log-{case.replace(' ', '-')}.jsonl"
+                r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
+                               AGENT_CLEAN_FREE_GIB=str(10**9), **extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertRegex(r.stderr, rf"agent-clean: COULD NOT POST to #fleet-alerts: {said}[^\n]*: DISK UNDER")
+                self.assertEqual(published(self.gcloud), [])
+                self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT POST: DISK UNDER"))
 
-    def test_an_error_body_that_never_comes_still_logs_the_run(self) -> None:
-        # Sol's review of 9822a89c: a timeout reading an HTTP error's body escaped main, and the run
-        # wrote no log line. Each run of the CLI is cut off at AGENT_CLEAN_ENVOY_SECONDS, here after
-        # its request reached the listener, which sends a status and never the body it announced.
-        envoy = self.envoy(stall=("/v1/messages/publish", "/v1/messages/send"))
+    def test_a_helper_cut_off_after_its_time_still_logs_the_run(self) -> None:
+        # Sol's review of 9822a89c: a notice that hung escaped main, and the run wrote no log line. Each
+        # run of the helper is cut off at AGENT_CLEAN_ALERT_SECONDS, here while gcloud never answers.
+        hang = self.root / "hang"
+        hang.mkdir()
+        gcloud = hang / "gcloud"
+        _ = gcloud.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+        gcloud.chmod(0o755)
+        alert = self.alert()
+        alert["PATH"] = f"{hang}:{alert['PATH']}"
         log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_SECONDS="4", AGENT_CLEAN_LOG=str(log),
-                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
+        started = time.monotonic()
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ALERT_SECONDS="4", AGENT_CLEAN_LOG=str(log),
+                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **alert)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish", "/v1/messages/send"], r.stderr)
-        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
-        self.assertIn("publish: envoy notify exited 124 (past 4 s)", r.stderr)
-        self.assertIn("send: envoy send exited 124 (past 4 s)", r.stderr)
+        self.assertIn("agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 124 (past 4 s): DISK UNDER",
+                      r.stderr)
+        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT POST: DISK UNDER"))
+        self.assertLess(time.monotonic() - started, 60, r.stderr)
 
-    def test_a_run_by_hand_tells_nobody_and_logs_nothing(self) -> None:
-        envoy = self.envoy()
-        r = self.clean("buck2", AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
+    def test_no_notice_reaches_envoy_whatever_it_answers(self) -> None:
+        # The control for the route of before: AGENT_CLEAN_ENVOY naming this checkout's Envoy CLI, which
+        # reached a listener through ENVOY_URL, and an `envoy` on PATH that records its calls. Each is
+        # first shown to see a call made to it. Then, whatever the listener answers, a run that speaks
+        # posts once through fleet-alert, and neither of them gets anything.
+        record = self.root / "envoy.calls"
+        stubs = self.root / "envoy-bin"
+        stubs.mkdir()
+        envoy = stubs / "envoy"
+        _ = envoy.write_text(f'#!/bin/sh\necho "$*" >>"{record}"\n', encoding="utf-8")
+        envoy.chmod(0o755)
+        _ = subprocess.run(["envoy", "probe"], env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"},
+                           check=True, timeout=60)
+        self.assertEqual(record.read_text(encoding="utf-8"), "probe\n")
+        record.unlink()
+        for code in (200, 202, 404, 500):
+            with self.subTest(code=code):
+                listener = Listener({"/v1/messages/publish": code, "/v1/messages/send": code})
+                self.addCleanup(listener.close)
+                credential = self.root / f"credential-{code}"
+                credential.mkdir()
+                route = {"AGENT_CLEAN_ENVOY": str(ENVOY_CLI), **envoy_cli_env(credential, listener.url)}
+                probe = subprocess.run([str(ENVOY_CLI), "notify", "--message-file", "-", "notifications.role.probe"],
+                                       input="probe", env={**os.environ, **route}, capture_output=True, text=True,
+                                       timeout=60, check=False)
+                self.assertEqual([path for path, _ in listener.posts], ["/v1/messages/publish"], probe.stderr)
+                listener.posts.clear()
+                self.gcloud = self.root / f"gcloud-{code}"
+                alert = self.alert()
+                alert["PATH"] = f"{stubs}:{alert['PATH']}"
+                r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
+                               AGENT_CLEAN_FREE_GIB=str(10**9), **alert, **route)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(listener.posts, [], r.stdout + r.stderr)
+                self.assertFalse(record.exists(), record.read_text(encoding="utf-8") if record.exists() else "")
+                self.assertEqual([p["notification"]["key"] for p in published(self.gcloud)],
+                                 [f"agent-clean/{HOST}/disk-low"], r.stdout + r.stderr)
+
+    def test_a_run_by_hand_posts_nothing_and_logs_nothing(self) -> None:
+        r = self.clean("buck2", AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.alert())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.posts, [])
+        self.assertEqual(gcloud_calls(self.gcloud), [])
 
     # --- go-caches -----------------------------------------------------------------------------
 
@@ -1326,10 +1280,10 @@ GIT = ("keeps changing", "moves in its last read", "never settles")
 
 
 @final
-class EnvoyCommand(unittest.TestCase):
-    """How a notice runs the box user's Envoy CLI, called in this process with ROOT set as a case needs:
-    as root, as the box user through runuser in a clean environment of that user's, never as root; the
-    message on its stdin, never in an argv."""
+class AlertCommand(unittest.TestCase):
+    """How a notice runs the box user's scripts/fleet-alert, called in this process with ROOT set as a
+    case needs: as root, as the box user through runuser in a clean environment of that user's, never
+    as root; the message on its stdin, never in an argv."""
 
     m: Any = None
     home: str = ""
@@ -1339,53 +1293,62 @@ class EnvoyCommand(unittest.TestCase):
     def setUp(self) -> None:
         self.m = load_agent_clean()
         self.home = pwd.getpwnam(ME).pw_dir
-        # No AGENT_CLEAN_ENVOY: the CLI is the box user's own.
-        self.without = {k: v for k, v in os.environ.items() if k != "AGENT_CLEAN_ENVOY"}
+        # No AGENT_CLEAN_ALERT: the helper is the box user's own.
+        self.without = {k: v for k, v in os.environ.items() if k != "AGENT_CLEAN_ALERT"}
 
-    def test_as_root_the_cli_runs_as_the_box_user_in_a_clean_environment(self) -> None:
-        args = ["notify", "--message-file", "-", "notifications.role.lead-box-health"]
-        cli = f"{self.home}/.dotfiles/scripts/envoy"
+    def test_as_root_the_helper_runs_as_the_box_user_in_a_clean_environment(self) -> None:
+        args = ["--program", "agent-clean", "--key", "agent-clean/box/failed", "--message-file", "-"]
+        helper = f"{self.home}/.dotfiles/scripts/fleet-alert"
         with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "USER", ME):
             with mock.patch.object(self.m, "ROOT", True):
-                as_root = self.m.envoy_command(args)
+                as_root = self.m.alert_command(args)
             with mock.patch.object(self.m, "ROOT", False):
-                as_user = self.m.envoy_command(args)
-        self.assertEqual(as_root, ["runuser", "-u", ME, "--", "timeout", str(self.m.ENVOY_SECONDS), "env", "-i",
+                as_user = self.m.alert_command(args)
+        # Its PATH holds /usr/bin, where gcloud is.
+        self.assertEqual(as_root, ["runuser", "-u", ME, "--", "timeout", str(self.m.ALERT_SECONDS), "env", "-i",
                                    f"HOME={self.home}", f"USER={ME}", f"LOGNAME={ME}",
                                    f"PATH={self.home}/.local/bin:{self.home}/.mise/shims:/usr/local/bin:/usr/bin:/bin",
-                                   "LANG=C.UTF-8", cli, *args])
-        # The control: not root, the same CLI runs as this user, in this process's environment.
-        self.assertEqual(as_user, ["timeout", str(self.m.ENVOY_SECONDS), cli, *args])
+                                   "LANG=C.UTF-8", helper, *args])
+        # The control: not root, the same helper runs as this user, in this process's environment.
+        self.assertEqual(as_user, ["timeout", str(self.m.ALERT_SECONDS), helper, *args])
 
-    def test_as_root_a_box_user_that_is_root_runs_no_cli(self) -> None:
+    def test_as_root_a_box_user_that_is_root_runs_no_helper(self) -> None:
         with mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "USER", "root"):
-            said = self.m.envoy_command(["notify"])
-        self.assertEqual(said, "the box user root is root, and the Envoy CLI never runs as root")
+            said = self.m.alert_command(["--program", "agent-clean"])
+        self.assertEqual(said, "the box user root is root, and fleet-alert never runs as root")
 
     def test_as_root_a_notice_goes_through_runuser_with_the_message_on_stdin(self) -> None:
         message = "AGENT-CLEAN FAILED on box: stale-tmp failed. Read its output and `journalctl -u agent-clean`."
-        calls: list[tuple[list[str], str | None]] = []
+        key = "agent-clean/box/failed"
+        # The helper's answer to a notice Pub/Sub took (exit 0), and to one it could not post (exit 1,
+        # and its NOT POSTED line). Either way the one call is the helper, with the message on its stdin.
+        refused = ("fleet-alert: NOT POSTED: gcloud pubsub topics publish exited 1: ERROR: PERMISSION_DENIED "
+                   "(refusal 1 on this machine, counted in /home/box/.local/state/fleet-alert/refusals.log)\n")
+        for code, stderr, said in ((0, "", message), (1, refused, f"COULD NOT POST: {message}")):
+            with self.subTest(code=code):
+                calls: list[tuple[list[str], str | None]] = []
 
-        def ran(args: list[str], cwd: str | None = None, timeout: int = 600,
-                stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-            calls.append((args, stdin))
-            # The publish is answered 202 (nobody holds the role), so the SRE's session is told.
-            failed = len(calls) == 1
-            return subprocess.CompletedProcess(args, 1 if failed else 0, "", "error: HTTP 202, not 200\n" if failed else "")
+                def ran(args: list[str], cwd: str | None = None, timeout: int = 600, stdin: str | None = None,
+                        code: int = code, stderr: str = stderr) -> subprocess.CompletedProcess[str]:
+                    calls.append((args, stdin))
+                    return subprocess.CompletedProcess(args, code, "", stderr)
 
-        with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "ROOT", True), \
-                mock.patch.object(self.m, "USER", ME), mock.patch.object(self.m, "run", ran), \
-                contextlib.redirect_stdout(io.StringIO()):
-            told = self.m.tell(message)
-        self.assertTrue(told)
-        cli = f"{self.home}/.dotfiles/scripts/envoy"
-        self.assertEqual([args[args.index(cli) + 1:] for args, _ in calls],
-                         [["notify", "--message-file", "-", "notifications.role.lead-box-health"],
-                          ["send", "--source", "envoy", "--message-file", "-", "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"]])
-        for args, stdin in calls:
-            self.assertEqual(args[:4], ["runuser", "-u", ME, "--"])
-            self.assertEqual(stdin, message)
-            self.assertFalse([a for a in args if message in a], args)
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "ROOT", True), \
+                        mock.patch.object(self.m, "USER", ME), mock.patch.object(self.m, "run", ran), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    told = self.m.tell(message, key)
+                self.assertEqual(told, said)
+                if code:
+                    self.assertEqual(err.getvalue(), "agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: "
+                                                     f"{refused.strip()}: {message}\n")
+                helper = f"{self.home}/.dotfiles/scripts/fleet-alert"
+                self.assertEqual([args[args.index(helper) + 1:] for args, _ in calls],
+                                 [["--program", "agent-clean", "--key", key, "--message-file", "-"]])
+                for args, stdin in calls:
+                    self.assertEqual(args[:4], ["runuser", "-u", ME, "--"])
+                    self.assertEqual(stdin, message)
+                    self.assertFalse([a for a in args if message in a], args)
 
 
 DAY = 86400
@@ -4634,11 +4597,11 @@ class InProcess(unittest.TestCase):
         self.live_process(["import time; print('in', flush=True); time.sleep(60)", str(alias / "sessions" / "active")], self.root)
         self.scanned_keeps(active)
 
-    def test_a_staging_directory_of_the_runs_user_at_another_mode_still_stops_the_prune(self) -> None:
+    def test_a_worktree_an_earlier_run_left_staged_keeps_its_record_at_any_staging_mode(self) -> None:
         # The reader of 7e1df33f (fx6): a .agent-clean-staging of the run's user at mode 0755 (root ran
         # chmod on it to look) was skipped as never staged into, so worktree b left staged there was
-        # missed, a's removal pruned it, and b was forgotten. Only one not of the run's user is
-        # skipped; this one is listed, and stops the prune.
+        # missed, a's removal pruned it, and b was forgotten. Records go by name now (INFRA-9309): a's
+        # goes, and b's, which this run did not remove, stays wherever b is staged.
         main, trees = self.worktrees("a", "b")
         y = self.root / "y"
         staging = y / ".agent-clean-staging"
@@ -4657,8 +4620,8 @@ class InProcess(unittest.TestCase):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists(), out.getvalue())
-        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
-        self.assertIn("b", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
+        self.assertTrue(b.is_dir(), out.getvalue())
 
     def test_procfs_self_in_an_argument_is_the_naming_process(self) -> None:
         # Sol's check of 2b91fbc8: a live process in <tmp>/here names
@@ -5541,10 +5504,9 @@ class InProcess(unittest.TestCase):
     def test_no_user_can_make_the_staging_search_fail(self) -> None:
         # The reader of eaefca75 (fx5): a box user's own .agent-clean-staging on a tmpfs failed every
         # recovery, and a FUSE mount refusing root (EACCES), or a dead one (ENOTCONN), made the search
-        # raise, stopping every prune. A staging directory not the run's user's with mode 0700, which
-        # no run staged into, is passed over, and said. A FUSE or network mount whose root cannot be
-        # read is named apart (Sol's check of 7e1df33f: what is staged there is not known, so a prune
-        # does not go on as if it were empty); recovery passes it over, and says so.
+        # raise. A staging directory not the run's user's with mode 0700, which no run staged into, is
+        # passed over, and said. A FUSE or network mount whose root cannot be read is named apart (Sol's
+        # check of 7e1df33f: what is staged there is not known); recovery passes it over, and says so.
         shm, fuse, dead = self.root / "shm", self.root / "fuse", self.root / "dead"
         (shm / "theirs" / "1.abc.L2V0Yy9wYXNzd2Q").mkdir(parents=True)
         (shm / ".agent-clean-staging").symlink_to(shm / "theirs")  # not a directory of the run's user (as one another made is not)
@@ -5568,9 +5530,9 @@ class InProcess(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}), mock.patch.object(self.m, "mountinfo", return_value=mounts), \
                 mock.patch("os.stat", side_effect=lambda p, *a, **k: refused(real_stat, p, *a, **k)), \
                 mock.patch("os.lstat", side_effect=lambda p, *a, **k: refused(real_lstat, p, *a, **k)), contextlib.redirect_stdout(out):
-            entries, unreadable = self.m.staged()
+            found, unreadable = self.m.stagings()
             self.assertTrue(self.m.restore_leftovers())
-        self.assertEqual(entries, [])
+        self.assertEqual(found, [])
         self.assertEqual(len(unreadable), 2, unreadable)
         said = out.getvalue()
         self.assertIn(f"not looking in {shm / '.agent-clean-staging'}", said)
@@ -5578,10 +5540,10 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"on {dead} (fuse), which cannot be read", said)
         self.assertTrue((shm / "theirs" / "1.abc.L2V0Yy9wYXNzd2Q").is_dir())
 
-    def test_an_unreadable_network_mount_stops_the_prune(self) -> None:
-        # Sol's check of 7e1df33f: an NFS mount that cannot be read now may hold a worktree staged
-        # while it could be; skipped as empty, removing sibling a pruned still-staged b. What is
-        # staged there is not known, so the repository is not pruned, and the step fails.
+    def test_an_unreadable_network_mount_keeps_no_removed_trees_record(self) -> None:
+        # Sol's check of 7e1df33f made the prune stop while an NFS mount that could not be read might
+        # hold a staged worktree. A record now goes by name, so what another mount holds staged keeps
+        # no removed tree's record (INFRA-9309).
         main, trees = self.worktrees("a")
         real_stagings = self.m.stagings
 
@@ -5595,9 +5557,8 @@ class InProcess(unittest.TestCase):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
-        self.assertFalse(step.ok)
-        self.assertIn(f"`git worktree prune` not run: cannot tell what is staged on {self.root / 'nfs'} (nfs4)", out.getvalue())
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a"])
+        self.assertTrue(step.ok, out.getvalue())
+        self.assertEqual(self.records(main), [], out.getvalue())
 
     def test_a_stopped_walk_holds_every_alias_and_its_entry(self) -> None:
         # Sol's check of 7e1df33f: a confirmed translation held only the first alias and recorded no
@@ -5729,10 +5690,10 @@ class InProcess(unittest.TestCase):
         self.assertEqual(list(elsewhere.iterdir()), [], "the move back followed the symlink")
         self.assertTrue((self.root / "p1-real" / "p2" / "candidate" / "payload").is_dir())
 
-    def test_a_worktree_whose_rm_failed_keeps_its_repository_unpruned(self) -> None:
-        # Sol's check of 146e2c43: a worktree whose rm failed stayed staged, but only one that could
-        # not be moved back stopped the prune; removing a sibling pruned the repository, which forgot
-        # it, and the next run moved back a broken tree. Now nothing of a repository may be staged.
+    def test_a_worktree_whose_rm_failed_keeps_its_record(self) -> None:
+        # Sol's check of 146e2c43: a worktree whose rm failed stayed staged, and removing a sibling
+        # pruned the repository, which forgot it, so the next run moved back a broken tree. Only the
+        # removed sibling's record goes now (INFRA-9309).
         main, trees = self.worktrees("a", "b")
         real_remove = self.m.remove
 
@@ -5747,7 +5708,7 @@ class InProcess(unittest.TestCase):
             self.assertTrue(self.m.restore_leftovers())
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
         r = subprocess.run(["git", "-C", str(trees / "b"), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -5772,10 +5733,10 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         return step, out.getvalue()
 
-    def test_a_worktree_another_step_left_staged_blocks_the_prune(self) -> None:
+    def test_a_worktree_another_step_left_staged_keeps_its_record(self) -> None:
         # Sol's check of 2c11219f: a linked worktree b under session-tmp whose removal failed stayed
-        # staged as "no worktree", so the worktrees step's prune forgot it. What a staged copy is
-        # comes from the copy now, whatever step staged it.
+        # staged as "no worktree", so the worktrees step's prune forgot it. Only a removed tree's
+        # record goes now, whatever step staged it (INFRA-9309).
         main, trees = self.worktrees("a")
         session = self.root / "session"
         session.mkdir()
@@ -5793,37 +5754,28 @@ class InProcess(unittest.TestCase):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
-        self.assertIn(f"not run while {b} is staged", out.getvalue())
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
 
-    # Sol's check of 4b49f624: whatever the walk of a staged copy does not examine fully counts as a
-    # worktree of any repository, never as "no worktree".
+    # Sol's check of 4b49f624: whatever the walk of a staged copy does not examine fully could hold a
+    # worktree. A record goes only when the walk found it (INFRA-9309); anything else stays, and is said.
 
-    def session_worktree_left_staged(self, make: Callable[[Path, Path], Path], *patches: Any) -> tuple[Path, Path, str]:
-        """A repository with worktree a in its worktree root, and a session-tmp candidate MAKE(session,
-        main) holding another of its worktrees, whose rm fails: session-tmp, then the worktrees step,
-        under PATCHES. The repository, the candidate, and what they said."""
-        main, trees = self.worktrees("a")
+    def session_worktree_removed(self, make: Callable[[Path, Path], Path], *patches: Any) -> tuple[Path, Path, str]:
+        """A repository and a session-tmp candidate MAKE(session, main) holding one of its worktrees,
+        removed by session-tmp under PATCHES. The repository, the candidate, and what was said."""
+        main = self.pushed_clone(self.root / "src" / "repo")
         session = self.root / "session"
         session.mkdir()
         candidate = make(session, main)
-        real_remove = self.m.remove
-
-        def remove(path: str, *args: Any, **kwargs: Any) -> Any:
-            return False if kwargs.get("name") == str(candidate) else real_remove(path, *args, **kwargs)
-
         out = io.StringIO()
         with contextlib.ExitStack() as stack:
-            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}),
-                          mock.patch.object(self.m, "remove", side_effect=remove), contextlib.redirect_stdout(out), *patches):
+            for patch in (contextlib.redirect_stdout(out), *patches):
                 _ = stack.enter_context(patch)
-            _ = self.folders(candidate)
-            step = self.m.Step("worktrees", True)
-            self.m.step_worktrees(step)
-        self.assertFalse((trees / "a").exists())
+            step = self.folders(candidate)
+        self.assertFalse(candidate.exists(), out.getvalue())
+        self.assertEqual(step.removed, 1, out.getvalue())
         return main, candidate, out.getvalue()
 
-    def test_a_symlinked_git_file_counts_as_any_repository(self) -> None:
+    def test_a_symlinked_git_file_keeps_its_record_and_is_said(self) -> None:
         # b's .git a symlink to its gitfile, which git follows: the walk recorded nothing.
         def make(session: Path, main: Path) -> Path:
             b = session / "b"
@@ -5832,9 +5784,9 @@ class InProcess(unittest.TestCase):
             (b / ".git").symlink_to("gitfile")
             return b
 
-        main, b, said = self.session_worktree_left_staged(make)
-        self.assertIn(f"not run while {b} is staged", said)
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        main, b, said = self.session_worktree_removed(make)
+        self.assertIn(f"{b} held what could not be read whole", said)
+        self.assertEqual(self.records(main), ["b"], said)
 
     def test_a_worktree_inside_a_git_directory_is_found(self) -> None:
         # A linked worktree inside a .git directory of the candidate: the walk skipped .git directories.
@@ -5844,11 +5796,10 @@ class InProcess(unittest.TestCase):
             _ = self.git("worktree", "add", "-q", "--detach", str(x / ".git" / "inner"), cwd=main)
             return x
 
-        main, x, said = self.session_worktree_left_staged(make)
-        self.assertIn(f"not run while {x} is staged", said)
-        self.assertIn("inner", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+        main, x, said = self.session_worktree_removed(make)
+        self.assertEqual(self.records(main), [], said)
 
-    def test_a_subtree_on_another_filesystem_counts_as_any_repository(self) -> None:
+    def test_a_subtree_on_another_filesystem_keeps_its_record_and_is_said(self) -> None:
         # A filesystem mounted in the candidate (stood in for: the staged copy's own device reads
         # differently from its children's) is not walked: it may hold any worktree.
         def make(session: Path, main: Path) -> Path:
@@ -5867,9 +5818,9 @@ class InProcess(unittest.TestCase):
                 return os.stat_result(fields)
             return st
 
-        main, x, said = self.session_worktree_left_staged(make, mock.patch("os.lstat", side_effect=lstat))
-        self.assertIn(f"not run while {x} is staged", said)
-        self.assertIn("w", sorted(e.name for e in (main / ".git" / "worktrees").iterdir()))
+        main, x, said = self.session_worktree_removed(make, mock.patch("os.lstat", side_effect=lstat))
+        self.assertIn(f"{x} held what could not be read whole", said)
+        self.assertEqual(self.records(main), ["w"], said)
 
     def test_a_repository_path_that_is_not_utf8_never_strands_a_candidate(self) -> None:
         # A repository at a path with byte 0xff, its worktree under session-tmp: reading the gitfile
@@ -5885,11 +5836,13 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.staged(), [], out.getvalue())
         self.assertFalse(b.exists())
         self.assertEqual(step.removed, 1)
+        self.assertEqual(self.records(main), [], out.getvalue())
 
     def test_a_worktree_swapped_in_before_its_move_is_judged_by_its_staged_copy(self) -> None:
         # Sol's check of 2c11219f: the repository was recorded from the candidate before its move.
         # a-swap, a worktree of A, was replaced by a worktree of B before the move; its rm failed,
-        # another worktree of B went, and B's prune forgot the one staged as a-swap.
+        # another worktree of B went, and B's prune forgot the one staged as a-swap. Only b2's record
+        # goes now (INFRA-9309).
         main_a = self.pushed_clone(self.root / "src" / "A")
         main_b = self.pushed_clone(self.root / "src" / "B")
         trees, aside = self.root / "trees", self.root / "aside"
@@ -5919,13 +5872,12 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertTrue(swapped)
         self.assertFalse((trees / "b2").exists())
-        self.assertIn(f"`git worktree prune` in {main_b / '.git'} not run while {trees / 'a-swap'} is staged", out.getvalue())
-        self.assertIn("b-in", sorted(e.name for e in (main_b / ".git" / "worktrees").iterdir()))
+        self.assertEqual(self.records(main_b), ["b-in"], out.getvalue())
 
-    def test_the_prune_follows_the_repository_the_staged_copy_names(self) -> None:
+    def test_the_record_removed_is_the_one_the_staged_copy_names(self) -> None:
         # Sol's check of 525c6431: the prune was chosen from what the worktree root held before the
         # move; A's candidate replaced by a worktree of B, the removal pruned A only, and B kept its
-        # registration of the removed worktree. The repositories the staged copy names are pruned now.
+        # registration of the removed worktree. The record goes by what the staged copy names.
         main_a = self.pushed_clone(self.root / "src" / "A")
         main_b = self.pushed_clone(self.root / "src" / "B")
         trees, aside = self.root / "trees", self.root / "aside"
@@ -5949,24 +5901,23 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertTrue(swapped)
         self.assertEqual(step.removed, 1)
-        self.assertFalse((main_b / ".git" / "worktrees" / "b-in").exists(), "B kept the removed worktree registered")
+        self.assertEqual(self.records(main_b), [], "B kept the removed worktree registered")
+        self.assertEqual(self.records(main_a), ["tree"], "A's record of the tree moved aside was touched")
 
-    def test_a_staged_worktree_without_its_git_file_blocks_the_prune(self) -> None:
+    def test_a_staged_worktree_without_its_git_file_keeps_its_record(self) -> None:
         # Review of 76c5d6b5: the prune guard read the staged worktree's .git again, so once b's failed
-        # rm had removed it, b counted as of no repository and the prune forgot b. Each staged
-        # worktree's repository is now recorded, by device and inode, when it is staged.
+        # rm had removed it, b counted as of no repository and the prune forgot b. Records are read
+        # when a tree is staged, and only a removed tree's goes (INFRA-9309).
         main, trees = self.worktrees("a", "b")
         step, out = self.worktree_rm_fails(trees, True)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {trees / 'b'} is staged", out)
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out)
 
-    def test_a_staged_worktree_recorded_through_another_path_blocks_the_prune(self) -> None:
+    def test_a_staged_worktree_recorded_through_another_path_keeps_its_record(self) -> None:
         # Review of 76c5d6b5: a relative gitdir (git 2.48 --relative-paths) read from a staged name
         # that records the worktree through another path to the same repository (/home bound from
-        # /mnt/nvme/home) gave another string, and the prune ran. The repositories are compared by
-        # device and inode now.
+        # /mnt/nvme/home) gave another string, and the prune ran. Only a removed tree's record goes.
         main, trees = self.worktrees("a", "b")
         _ = (trees / "b" / ".git").write_text("gitdir: ../../.git/worktrees/b\n", encoding="utf-8")
         top = main.parent  # the test's "src"
@@ -5980,8 +5931,7 @@ class InProcess(unittest.TestCase):
         step, out = self.worktree_rm_fails(trees, False, mock.patch.object(self.m, "quarantine_name", side_effect=name))
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {alias / 'repo' / '.worktrees' / 'b'} is staged", out)
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out)
 
     def test_bazel_judges_an_output_base_by_its_staged_pid_file(self) -> None:
         # Review of 76c5d6b5: after the move, the output base's own check read the pid file at the old
@@ -6495,11 +6445,11 @@ class InProcess(unittest.TestCase):
         self.assertEqual((step.removed, step.kept["held"]), (1, 1))
         _ = self.git("-C", str(trees / "b"), "rev-parse", "--git-dir", cwd=self.root)  # still a worktree
 
-    def test_a_repository_is_pruned_only_once_none_of_its_worktrees_is_staged(self) -> None:
+    def test_a_worktree_held_after_its_move_keeps_its_record_while_its_sibling_goes(self) -> None:
         # Sol's fixture at 18f2df39: worktrees a and b of one repository; a process starts in b just
         # before its move, and the read after it holds b. But removing a ran `git worktree prune`
         # while b was still staged, so absent: the repository forgot b, which came back broken
-        # (`git -C b rev-parse` exited 128). The prune now runs once the batch is decided.
+        # (`git -C b rev-parse` exited 128). Only a removed tree's record goes now (INFRA-9309).
         main, trees = self.worktrees("a", "b")
         started: list[subprocess.Popen[bytes]] = []
         real_stage = self.m.stage
@@ -6529,9 +6479,9 @@ class InProcess(unittest.TestCase):
         admin = main / ".git" / "worktrees"
         self.assertEqual(sorted(e.name for e in admin.iterdir()), ["b"], "a was not forgotten, or b was")
 
-    def test_a_repository_with_a_worktree_left_staged_is_not_pruned(self) -> None:
-        # A worktree that could not be moved back stays staged for the next run: its repository is
-        # not pruned meanwhile, which would forget it, and the step fails.
+    def test_a_worktree_left_staged_keeps_its_record(self) -> None:
+        # A worktree that could not be moved back stays staged for the next run: its record stays,
+        # which would otherwise leave it broken, and the step fails. Its removed sibling's record goes.
         main, trees = self.worktrees("a", "b")
         real_restore = self.m.restore
 
@@ -6555,8 +6505,7 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"not run while {trees / 'b'} is staged", out.getvalue())
-        self.assertEqual(sorted(e.name for e in (main / ".git" / "worktrees").iterdir()), ["a", "b"])
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
 
     def test_every_step_that_removes_reads_with_live_read(self) -> None:
         # Review of 0adabee5: go-caches, bazel, buck2 and worktrees read /proc with neither the root
@@ -6588,26 +6537,113 @@ class InProcess(unittest.TestCase):
                 self.assertTrue(target.exists())
                 self.assertEqual(step.removed, 0)
 
-    def test_a_failed_prune_fails_the_worktree_step(self) -> None:
+    def test_a_failed_record_removal_fails_the_worktree_step(self) -> None:
         # Sol's review of f3b13f75: a failed `git worktree prune` left the worktree registered at its
-        # removed path, and the step still read as fine.
-        _, trees = self.worktrees("a")
+        # removed path, and the step still read as fine. The same holds for the removal of the record.
+        main, trees = self.worktrees("a")
         real_as_owner = self.m.as_owner
 
-        def failing_prune(repo: str, args: list[str], timeout: int = 300) -> Any:
-            if "prune" in args:
-                return subprocess.CompletedProcess(args, 1, "", "fatal: cannot prune\n")
+        def failing_remove(repo: str, args: list[str], timeout: int = 300) -> Any:
+            if args[-4:-1] == ["remove", "--force", "--force"]:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: cannot remove\n")
             return real_as_owner(repo, args, timeout)
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
-                mock.patch.object(self.m, "as_owner", side_effect=failing_prune), contextlib.redirect_stdout(out):
+                mock.patch.object(self.m, "as_owner", side_effect=failing_remove), contextlib.redirect_stdout(out):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn("FAILED: `git worktree prune`", out.getvalue())
-        self.assertIn("fatal: cannot prune", out.getvalue())
+        self.assertIn(f"FAILED: `git worktree remove` of the record of {trees / 'a'}", out.getvalue())
+        self.assertIn("fatal: cannot remove", out.getvalue())
+        self.assertEqual(self.records(main), ["a"], out.getvalue())
+
+    # --- the git records of the worktrees a removed folder held (INFRA-9309) -----------------------
+    # Every worktree an agent session adds is locked (shims/git, AGENTC-431), and `git worktree prune`
+    # passes over a locked record for good: on sami-devbox on 2026-12-19 two clones held 1,122 records of
+    # worktrees whose folders were gone, removed by this step and others. Each record of a worktree a
+    # removed folder held goes now, by its path; no other record of any repository is touched.
+
+    def locked_worktree(self, main: Path, path: Path) -> None:
+        _ = self.git("worktree", "add", "-q", "--detach", "--lock", "--reason", AGENT_LOCK, str(path), cwd=main)
+
+    def records(self, main: Path) -> list[str]:
+        """The worktree records MAIN keeps, by the name of each one's directory under .git/worktrees."""
+        admin = main / ".git" / "worktrees"
+        return sorted(e.name for e in admin.iterdir()) if admin.is_dir() else []
+
+    def fresh_guard(self) -> None:
+        """A guard read of now: making worktrees on a loaded machine can outlast the guard age."""
+        self.guard = self.m.Scan()
+        self.guard.finish()
+
+    def test_a_removed_folders_locked_worktree_record_goes_in_each_step_that_removes_folders(self) -> None:
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees, sessions, scratch = main / ".worktrees", self.root / "session-tmp", self.root / "scratch"
+        cases = (("worktrees", self.m.step_worktrees, trees / "tw", trees / "tw", "tw"),
+                 ("session-tmp", self.m.step_session_tmp, sessions / "s1", sessions / "s1" / "tmp.Xy3abc" / "sw", "sw"),
+                 ("scratch-mktemp", self.m.step_scratch_mktemp, scratch / "rev.aB3dE9", scratch / "rev.aB3dE9" / "mw", "mw"))
+        for _, _, _, tree, _ in cases:
+            self.locked_worktree(main, tree)
+        env = {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees), "AGENT_CLEAN_SESSION_ROOTS": str(sessions),
+               "AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}
+        for name, run, folder, tree, record in cases:
+            with self.subTest(step=name):
+                self.assertIn(record, self.records(main), "the premise: git records the worktree")
+                out = io.StringIO()
+                self.fresh_guard()
+                with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+                    step = self.m.Step(name, True)
+                    run(step)
+                self.assertFalse(folder.exists(), out.getvalue())
+                self.assertTrue(step.ok, out.getvalue())
+                self.assertNotIn(record, self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
+
+    def test_a_folder_kept_from_staging_keeps_its_worktree_record(self) -> None:
+        # a goes; b, which the read after its move holds, goes back, and its record stays with it.
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees = main / ".worktrees"
+        for name in ("a", "b"):
+            self.locked_worktree(main, trees / name)
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:  # the read after the move holds b
+                b = next(e for e in self.staged() if self.m.quarantined_from(str(e)) == str(trees / "b"))
+                scan = self.m.Scan()
+                scan.add(str(b), "tree")
+                scan.finish()
+                return scan
+            return self.guard
+
+        out = io.StringIO()
+        self.fresh_guard()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
+                mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["held"]), (1, 1), out.getvalue())
+        self.assertEqual(self.records(main), ["b"], out.getvalue())
+        _ = self.git("-C", str(trees / "b"), "rev-parse", "--git-dir", cwd=self.root)  # still a worktree
+
+    def test_no_other_worktree_record_of_the_repository_is_touched(self) -> None:
+        # The step's `git worktree prune` forgot every unlocked record whose folder this machine could
+        # not see, wherever it was; seen from inside a box, that is every other box's live worktree.
+        main = self.pushed_clone(self.root / "src" / "repo")
+        trees, elsewhere = main / ".worktrees", self.root / "elsewhere"
+        self.locked_worktree(main, trees / "a")
+        self.locked_worktree(main, elsewhere / "c")
+        _ = self.git("worktree", "add", "-q", "--detach", str(elsewhere / "d"), cwd=main)
+        _ = subprocess.run(["git", "-C", str(main), "worktree", "unlock", str(elsewhere / "d")], capture_output=True, check=False)
+        shutil.rmtree(elsewhere)  # not here: in another box, say, or deleted by hand
+        out = io.StringIO()
+        self.fresh_guard()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), contextlib.redirect_stdout(out):
+            step = self.m.Step("worktrees", True)
+            self.m.step_worktrees(step)
+        self.assertFalse((trees / "a").exists(), out.getvalue())
+        self.assertEqual(self.records(main), ["c", "d"], out.getvalue())
 
     def test_a_root_swapped_for_a_symlink_is_refused(self) -> None:
         # Sol's review of f3b13f75: a root swapped for a symlink after it was read led rm out of it.
@@ -6849,7 +6885,23 @@ class InProcess(unittest.TestCase):
                 self.assertIn("paused out on memory pressure: full avg10 unreadable is over 10 after 30 s", said)
                 self.pressure(0.0)
 
-    def test_a_spent_wait_ends_the_run_and_tells(self) -> None:
+    def posting(self) -> contextlib.ExitStack:
+        """The run's notice goes through this checkout's scripts/fleet-alert to the stand-in gcloud in
+        ROOT/gcloud (gcloud_stub), as this user: a removing run has ROOT set, which would run the helper
+        through runuser, as only root can (AlertCommand pins that command)."""
+        stack = contextlib.ExitStack()
+        _ = stack.enter_context(mock.patch.dict(os.environ, {"AGENT_CLEAN_ALERT": str(FLEET_ALERT),
+                                                             **gcloud_env(self.root / "gcloud")}))
+        real = self.m.alert_command
+
+        def as_this_user(args: list[str]) -> list[str] | str:
+            with mock.patch.object(self.m, "ROOT", False):
+                return real(args)
+
+        _ = stack.enter_context(mock.patch.object(self.m, "alert_command", as_this_user))
+        return stack
+
+    def test_a_spent_wait_ends_the_run_and_posts(self) -> None:
         # Sol's check of 8d297b71: main cleared the pause between steps, so stale-tmp deleted on, two
         # entries after session-tmp's cap ran out, with full avg10 still at 70.7.
         log = self.root / "log.jsonl"
@@ -6863,8 +6915,8 @@ class InProcess(unittest.TestCase):
 
         self.pressure(70.7)
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
-                mock.patch.dict(self.m.STEPS, {"session-tmp": walking, "stale-tmp": walking}), \
-                mock.patch.object(self.m, "tell", return_value=True) as tell, mock.patch.object(self.m, "ROOT", True), \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": walking, "stale-tmp": walking}), self.posting(), \
+                mock.patch.object(self.m, "ROOT", True), \
                 mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 0):
             code = self.m.main(["session-tmp", "stale-tmp", "--apply"])
         self.assertEqual(code, 1)
@@ -6872,8 +6924,11 @@ class InProcess(unittest.TestCase):
         line = json.loads(log.read_text(encoding="utf-8"))
         self.assertEqual([(s["step"], s["paused"], s["error"]) for s in line["steps"]],
                          [("session-tmp", True, "paused out on memory pressure")])
-        tell.assert_called_once()
-        self.assertIn("session-tmp (paused out on memory pressure) failed", tell.call_args.args[0])
+        [post] = published(self.root / "gcloud")
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertIn("session-tmp (paused out on memory pressure) failed", notification["summary"])
+        self.assertEqual(line["told"], notification["summary"])
 
     def test_a_busy_process_that_never_settles_keeps_what_it_holds_and_stops_nothing_else(self) -> None:
         # The owner's decision at 27ad3192: with every fd table checked again after the read, a process
@@ -6935,7 +6990,7 @@ class InProcess(unittest.TestCase):
         self.assertEqual((signal.pthread_sigmask(signal.SIG_BLOCK, []), signal.getsignal(signal.SIGUSR1)),
                          (before_mask, before_handler))
 
-    def test_a_step_that_raises_still_logs_and_tells(self) -> None:
+    def test_a_step_that_raises_still_logs_and_posts(self) -> None:
         # Sol's review of 2b28d28f: a run that raised wrote no log line and sent no notice.
         log = self.root / "log.jsonl"
 
@@ -6943,8 +6998,7 @@ class InProcess(unittest.TestCase):
             raise OSError("a live process's stat failed")
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
-                mock.patch.dict(self.m.STEPS, {"session-tmp": crashing}), \
-                mock.patch.object(self.m, "tell", return_value=True) as tell, \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": crashing}), self.posting(), \
                 mock.patch.object(self.m, "ROOT", True):
             code = self.m.main(["session-tmp", "--apply"])
         self.assertEqual(code, 1)
@@ -6954,8 +7008,30 @@ class InProcess(unittest.TestCase):
         line = json.loads(log.read_text(encoding="utf-8"))
         self.assertFalse(line["ok"])
         self.assertEqual(line["steps"][0]["error"], "OSError: a live process's stat failed")
-        tell.assert_called_once()
-        self.assertIn("session-tmp (OSError: a live process's stat failed) failed", tell.call_args.args[0])
+        [post] = published(self.root / "gcloud")
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertIn("session-tmp (OSError: a live process's stat failed) failed", notification["summary"])
+        self.assertEqual(line["told"], notification["summary"])
+
+    def test_a_run_whose_leftovers_did_not_go_back_posts_as_failed(self) -> None:
+        # Every step worked, and what an earlier run left staged could not be moved back: the run
+        # fails, and its notice says so under the failed key, not as a disk under its floor.
+        log = self.root / "log.jsonl"
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": lambda step: None}), \
+                mock.patch.object(self.m, "restore_leftovers", return_value=False), self.posting(), \
+                mock.patch.object(self.m, "ROOT", True):
+            code = self.m.main(["session-tmp", "--apply"])
+        self.assertEqual(code, 1)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual([(s["step"], s["ok"]) for s in line["steps"]], [("session-tmp", True)])
+        [post] = published(self.root / "gcloud")
+        notification = post["notification"]
+        self.assertEqual(notification["key"], f"agent-clean/{HOST}/failed")
+        self.assertTrue(notification["summary"].startswith(
+            f"AGENT-CLEAN FAILED on {HOST}: moving back what earlier runs left staged failed. It removed 0"),
+            notification["summary"])
 
 
 if __name__ == "__main__":
