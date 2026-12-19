@@ -248,22 +248,34 @@ in all for the run; past that the step stops, "paused out on memory pressure", k
 had not yet decided, and the run ends there: no later step runs, and the run fails.
 
 With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes and
-keeps by reason, and the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme)
-before and after. With AGENT_CLEAN_NOTIFY=1 it tells the box-health lead over Envoy, as the
-15-minute pass did for a disk under its floor, when the run fails or a disk has under
-AGENT_CLEAN_FREE_GIB (300) GiB free after it. It sends through the box user's own Envoy CLI,
-AGENT_CLEAN_ENVOY (~/.dotfiles/scripts/envoy in that user's home), with the message on its stdin:
-`envoy notify` to the role's topic, then, when that exits nonzero (a role nobody holds is answered
-202), `envoy send --source envoy` to the SRE's session. As root the CLI runs as the box user, never
-as root: through runuser, in a clean environment of that user's (HOME, USER, LOGNAME, a PATH of that
-home's tools, LANG), so each request carries the broker credential `dispatch envoy-credential` mints
-for that user's sessionless send, as the user's own timers' notices do. Otherwise it runs as this
-user, in this environment. Each run is cut off after AGENT_CLEAN_ENVOY_SECONDS (60: the CLI's own
-30 s request limit, and the mint of the request's credential). A notice that cannot be sent says
-each run's exit status and the last line of its stderr, never all of it. The CLI prints no credential
-of its own, but its error about an answer quotes the listener's reply, so that line can hold the end
-of a reply, as it does for every caller of the CLI. Such a notice never fails the run or keeps its
-log line from being written.
+keeps by reason, the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme) before
+and after, and what came of its notice (`told`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in
+Slack's #fleet-alerts when the run fails (a step failed, or what an earlier run left staged could not
+be moved back) or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it, as the removed
+15-minute pass spoke for a disk under its floor. It posts through the box user's copy of
+scripts/fleet-alert, AGENT_CLEAN_ALERT (~/.dotfiles/scripts/fleet-alert in that user's home), with
+the message on its stdin, as program agent-clean, under a key that names what is wrong:
+agent-clean/<host>/failed or agent-clean/<host>/disk-low. The alert sink posts one line per key and
+UTC day, and superfans/alert-areas.yaml in theorem-labs/agent-infra gives the program its fan, the
+cloud fan, whose area is the infrastructure agents run on: dispatch://INFRA-7300's approved R2 has
+alerts reach each fan through Slack, and no alert route names a fan's role. The helper publishes to
+its default route, the alert sink's topic as the account the sink lets publish, the two values
+theorem-labs/agent-infra's omp-session-sql/failed.sh names (FLEET_ALERT_TOPIC and
+FLEET_ALERT_PUBLISHER override them), with that user's Application Default Credentials. As root the
+helper runs as the box user, never as root: through runuser, in a clean environment of that user's
+(HOME, USER, LOGNAME, a PATH of that home's tools and /usr/bin, where gcloud is, LANG), so it takes
+the default route. Otherwise it runs as this user, in this environment. Each run is cut off after
+AGENT_CLEAN_ALERT_SECONDS (90: the helper's gcloud calls, 20 s each, and their start). Until this
+change the notices went over Envoy, to the retired box-health lead's role and then to a fixed
+session, and reached nobody (dispatch://INFRA-2397).
+
+What came of a notice is said, and is one of two. Posted (the helper exited 0: Pub/Sub took it):
+`told #fleet-alerts: <message>`, and the log's `told` is the message. Not posted (any other exit, or
+a helper that could not run): `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last
+stderr line>: <message>` on stderr, and the log's `told` starts `COULD NOT POST: `. The helper's
+last line says why, and how many notices the user it runs as could not post: it counts each in that
+user's refusal log (~/.local/state/fleet-alert/refusals.log). The helper never prints a token. No
+notice fails the run or keeps its log line from being written.
 
 Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
@@ -334,10 +346,11 @@ MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z]
 # on missing cache entries meanwhile (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1).
 SHARED_GOCACHE = "gocache"
 
-# Envoy, as devbox/box-cleanup's tell() reaches it: the box-health lead's role topic, and the SRE's
-# session when nothing holds the role.
-BOX_HEALTH_TOPIC = "notifications.role.lead-box-health"
-BOX_HEALTH_FALLBACK_SESSION = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+# The program a notice is posted in #fleet-alerts as (tell); superfans/alert-areas.yaml in
+# theorem-labs/agent-infra gives the program its fan.
+ALERT_PROGRAM = "agent-clean"
+# How the log's `told` starts for a notice that was not posted.
+NOT_POSTED = "COULD NOT POST: "
 MESSAGE_LIMIT = 600
 
 
@@ -3979,74 +3992,68 @@ def free_space() -> dict[str, tuple[int, int]]:
     return found
 
 
-# How long one run of the box user's Envoy CLI may take: its own request limit (ENVOY_MAX_TIME,
-# 30 s), the mint of that request's credential (dispatch envoy-credential's deadline, 20 s), and the
-# start of both.
-ENVOY_SECONDS = setting("AGENT_CLEAN_ENVOY_SECONDS", 60)
+# How long one run of the box user's scripts/fleet-alert may take: its gcloud calls, 20 s each (the
+# publisher's access token, the Application Default Credentials' own when that mint fails, and the
+# publish), and their start.
+ALERT_SECONDS = setting("AGENT_CLEAN_ALERT_SECONDS", 90)
 
 
-def envoy_command(args: list[str]) -> list[str] | str:
-    """How to run the box user's Envoy CLI with ARGS: AGENT_CLEAN_ENVOY, else
-    ~/.dotfiles/scripts/envoy in that user's home, under `timeout`. As root: as the box user, through
-    runuser, in a clean environment of that user's, never as root, so root runs no file of the user's
-    checkout and each request carries the broker credential `dispatch envoy-credential` mints for that
-    user, as the user's own timers' notices do; a string says why it cannot run. Otherwise as this
-    user, in this process's environment."""
+def alert_command(args: list[str]) -> list[str] | str:
+    """How to run the box user's scripts/fleet-alert with ARGS: AGENT_CLEAN_ALERT, else
+    ~/.dotfiles/scripts/fleet-alert in that user's home, under `timeout`. As root: as the box user,
+    through runuser, in a clean environment of that user's, never as root, so root runs no file of the
+    user's checkout and the helper takes its default route, publishes with that user's Application
+    Default Credentials and counts a refusal in that user's refusal log; its PATH holds /usr/bin,
+    where gcloud is. A string says why it cannot run. Otherwise as this user, in this process's
+    environment."""
     try:
         user = pwd.getpwnam(USER)
     except KeyError:
         return f"the box user {USER} has no account"
     home = user.pw_dir
-    envoy = os.environ.get("AGENT_CLEAN_ENVOY") or os.path.join(home, ".dotfiles", "scripts", "envoy")
+    helper = os.environ.get("AGENT_CLEAN_ALERT") or os.path.join(home, ".dotfiles", "scripts", "fleet-alert")
     if not ROOT:
-        return ["timeout", str(ENVOY_SECONDS), envoy, *args]
+        return ["timeout", str(ALERT_SECONDS), helper, *args]
     if user.pw_uid == 0:
-        return f"the box user {USER} is root, and the Envoy CLI never runs as root"
-    return ["runuser", "-u", user.pw_name, "--", "timeout", str(ENVOY_SECONDS), "env", "-i", f"HOME={home}",
+        return f"the box user {USER} is root, and fleet-alert never runs as root"
+    return ["runuser", "-u", user.pw_name, "--", "timeout", str(ALERT_SECONDS), "env", "-i", f"HOME={home}",
             f"USER={user.pw_name}", f"LOGNAME={user.pw_name}",
-            f"PATH={home}/.local/bin:{home}/.mise/shims:/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", envoy, *args]
+            f"PATH={home}/.local/bin:{home}/.mise/shims:/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", helper, *args]
 
 
-def envoyed(args: list[str], message: str) -> str:
-    """Empty when the box user's Envoy CLI (envoy_command), run with ARGS and MESSAGE on its stdin,
-    exits 0, which it does only when the listener answers 200; else its exit status and the last line
-    of its stderr, or why it did not run. Of a failed run only that line is said, never all of its
-    stderr; the CLI's error about an answer quotes the listener's reply, so the line can hold the end
-    of one (for an error status it is curl's own status line). Its stdout, the reply to a request that
-    was taken, is never said; the stderr of a run that sent is (a note that the request carried no
-    credential, and why). It never raises."""
-    name = f"envoy {args[0]}"
-    command = envoy_command(args)
+def alerted(args: list[str], message: str) -> str:
+    """Empty when the box user's fleet-alert (alert_command), run with ARGS and MESSAGE on its stdin,
+    exits 0, which it does only when Pub/Sub took the notice; else its exit status and the last line
+    of its stderr (`fleet-alert: NOT POSTED: <why>`), or why it did not run. The stderr of a run that
+    posted (a note that it fell back to the Application Default Credentials' token) is said. The
+    helper never prints a token. It never raises."""
+    name = "fleet-alert"
+    command = alert_command(args)
     if isinstance(command, str):
         return f"{name} did not run: {command}"
-    r = run(command, timeout=ENVOY_SECONDS + 30, stdin=message)
+    r = run(command, timeout=ALERT_SECONDS + 30, stdin=message)
     if r is None:
         return f"{name} could not be started, or outlived its timeout"
     lines = [line for line in r.stderr.splitlines() if line.strip()]
     if r.returncode == 0:
         for line in lines:
-            print(f"agent-clean: {name}: {line}", file=sys.stderr, flush=True)
+            print(f"agent-clean: {line}", file=sys.stderr, flush=True)
         return ""
-    said = f"{name} exited {r.returncode}" + (f" (past {ENVOY_SECONDS} s)" if r.returncode == 124 else "")
+    said = f"{name} exited {r.returncode}" + (f" (past {ALERT_SECONDS} s)" if r.returncode == 124 else "")
     return said + (f": {lines[-1]}" if lines else "")
 
 
-def tell(message: str) -> bool:
-    """MESSAGE to the box-health lead's role topic, and to the SRE's session when nothing holds the
-    role, each through the box user's Envoy CLI (envoyed). A failure to send is said, never
-    swallowed."""
+def tell(message: str, key: str) -> str:
+    """MESSAGE posted in #fleet-alerts through the box user's fleet-alert (alerted), as ALERT_PROGRAM
+    under KEY, and what the log records of it, which is also said: MESSAGE when it was posted;
+    NOT_POSTED and MESSAGE when it was not."""
     message = message[:MESSAGE_LIMIT]
-    published = envoyed(["notify", "--message-file", "-", BOX_HEALTH_TOPIC], message)
-    # Not taken by the role (the CLI exits 1 on its 202), or not sent at all: the SRE's session is told
-    # instead.
-    sent = published and envoyed(["send", "--source", "envoy", "--message-file", "-", BOX_HEALTH_FALLBACK_SESSION],
-                                 message)
-    if sent:
-        print(f"agent-clean: COULD NOT SEND over Envoy: publish: {published}; send: {sent}: {message}",
-              file=sys.stderr, flush=True)
-        return False
-    say(f"told the box-health lead: {message}")
-    return True
+    failure = alerted(["--program", ALERT_PROGRAM, "--key", key, "--message-file", "-"], message)
+    if not failure:
+        say(f"told #fleet-alerts: {message}")
+        return message
+    print(f"agent-clean: COULD NOT POST to #fleet-alerts: {failure}: {message}", file=sys.stderr, flush=True)
+    return NOT_POSTED + message
 
 
 def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]]) -> None:
@@ -4058,29 +4065,35 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
     log = os.environ.get("AGENT_CLEAN_LOG", "")
     told: str | None = None
     if os.environ.get("AGENT_CLEAN_NOTIFY") == "1" and (not ok or low):
-        told = notice(steps, low, floor, log)
+        told = notice(steps, ok, low, floor, log)
     if not log:
         return
     record_line(steps, ok, started, before, after, told, log)
 
 
-def notice(steps: list[Step], low: list[str], floor: int, log: str) -> str:
-    """The run's notice, sent, and what the log records of it. Sending it never fails the run."""
+def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str) -> str:
+    """The run's notice, posted under a key that names what is wrong (agent-clean/<host>/failed for a
+    run that failed, else agent-clean/<host>/disk-low), and what the log records of it. Posting it
+    never fails the run."""
     try:
         failed = [f"{s.name} ({s.error})" if s.error else s.name for s in steps if not s.ok]
+        if not ok and not failed:  # every step worked: what an earlier run left staged did not go back
+            failed = ["moving back what earlier runs left staged"]
         kept = Counter[str]()
         for s in steps:
             kept.update(s.kept)
         facts = ([f"{', '.join(failed)} failed"] if failed else []) + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
         head = "AGENT-CLEAN FAILED" if failed else f"DISK UNDER {floor} GiB FREE AFTER AGENT-CLEAN"
+        host = socket.gethostname().split(".")[0]
         files = sum(s.bytes for s in steps)  # stale-tmp counts its files' bytes; a directory goes uncounted
-        message = (f"{head} on {socket.gethostname().split('.')[0]}: {'; '.join(facts)}. It removed "
+        message = (f"{head} on {host}: {'; '.join(facts)}. It removed "
                    f"{sum(s.removed for s in steps)}{f' ({gb(files)} GB of files)' if files else ''} and kept "
                    f"{dict(kept.most_common(4))}. Read {log or 'its output'} and `journalctl -u agent-clean`.")
-        return message if tell(message) else f"COULD NOT SEND: {message}"
+        return tell(message, f"{ALERT_PROGRAM}/{host}/{'failed' if failed else 'disk-low'}")
     except Exception as e:  # noqa: BLE001 - the report never fails the run, and the log line is still written
-        print(f"agent-clean: COULD NOT SEND the notice: {type(e).__name__}", file=sys.stderr, flush=True)
-        return f"COULD NOT SEND: {type(e).__name__} while it was sent"
+        print(f"agent-clean: COULD NOT POST to #fleet-alerts: {type(e).__name__} while the notice was made",
+              file=sys.stderr, flush=True)
+        return f"{NOT_POSTED}{type(e).__name__} while the notice was made"
 
 
 def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]],
