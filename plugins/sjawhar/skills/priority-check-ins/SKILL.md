@@ -1,17 +1,19 @@
 ---
 name: priority-check-ins
-description: "Use when you own a priority project that a person checks in on: after a compaction, when asked to step back and replan, at each 2-hour check-in wake, and before you post a status in a check-in thread."
+description: "Use when you own a priority project that a person checks in on: when the person asks you to step back or refresh your plan (often right after compacting you), at each 2-hour check-in, and before you post a status in a check-in thread."
 ---
 
 # Priority check-ins
 
 Keep a priority project moving fast on a current plan, and let the person see where it stands without having to ask.
 
+Your check-in thread is the thread where the person checks in on your project; a refresh request names it.
+
 **Done when:** your check-in thread holds your current prioritized task list, and a check-in from the last 2 hours with its red-team findings.
 
-## Refresh: after a compaction, or when asked to step back
+## Refresh: when asked to step back or refresh your plan
 
-1. **Step back.** Re-read what you and the person agreed are the priorities: the start of today, your check-in thread, and their comments on your issues over the past two days. Find anything important that was dropped.
+1. **Step back.** Re-read what you and the person agreed are the priorities, at the start of today and over the past two days: in your check-in thread and in their comments on your issues. Find anything important that was dropped.
 2. **Write a new prioritized task list.** Give one line per task: the task, the tasks it needs first, its state, and what done means. Put first what moves the goal most.
 3. **Red-team the list.** Dispatch one subagent that did not write it, with the list and the sources from step 1. Have it look for:
    - false blockers: a wait you could remove yourself;
@@ -46,6 +48,6 @@ Set your own in-process timer to wake you every 2 hours for this.
 - **Use `skill://sdd`** to carry out the list.
 - **Keep WIP low.** Finish what is open before you start more.
 - **Stop at 3 rounds.** When a third review or test round still finds problems, make a new plan at the root cause instead of starting a fourth.
-- **Do the work yourself, in your own tree.** Do not defer it to another issue, wait on another agent, or name an issue as the reason it is not done.
+- **Do the work yourself.** Do not hand it to another issue or a peer agent, and do not name an issue as the reason it is not done.
 - **Do the standard thing.** Before you build something, check whether a standard tool or practice already does it.
 - **Decide what you can decide.** Ask the person only for their authority, their taste or their risk appetite.
