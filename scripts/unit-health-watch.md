@@ -206,9 +206,17 @@ posted: it says each fact once by itself. A gone session's has
 
 The route is fleet-alert's own default, so a machine needs nothing installed for it;
 `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the service's environment override it.
-fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`, and each post has 70 s here:
-its at most three `gcloud` calls have 20 s each. A route that hangs makes each post wait that long,
-so a pass with more than two such posts reaches the unit's 180 s limit.
+fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`; its at most three `gcloud`
+calls have 20 s each, so one post has at most 70 s here.
+
+**Every post of a run ends 150 s after the run starts**, 30 s inside the unit's 180 s
+`TimeoutStartSec`: a run that systemd kills there writes no state, so its next pass would post the
+same notices again and could be killed the same way. The run's message goes first, and the state is
+written right after it. The gone sessions follow, each in what is left of the 150 s, and each is
+written to the state file the moment it is posted, so a later kill does not post it again. A post
+is not started with less than 10 s left: the log says `COULD NOT POST to #fleet-alerts: not tried,
+<n> s are left of the run's 150 s for its notices, so the next pass says it: <message>`, and the
+next pass, which posts nothing it already said, tells it.
 
 The log says what came of each notice: `told #fleet-alerts: <message>`, or `COULD NOT POST to
 #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert counts the

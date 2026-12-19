@@ -61,7 +61,11 @@ address every pass — and it is read once with `tailscale ip -4 <the node name>
 `OFFBOX-ALERT <json>` (kind, targets, the watched host, the text) on stdout as well as going to
 its targets. In the cluster there is no Envoy client in the pod at all and its state directory dies
 with the pass, so that line is the only thing that leaves a finished pod; a log monitor on the
-marker posts to `#fleet-alerts`, and the job needs no second credential for it (agent-infra#2194).
+marker posts to `#fleet-alerts` and to the box-health role, and the job needs no second credential
+for it (agent-infra#2194). That monitor is agent-infra's `monitoring/offboxwatch.go`, which today
+posts each line in #fleet-alerts and, through the alert sink's box-health route, to INFRA's Legion
+controller (the Envoy role `legion-infra-controller`); the targets this script names do not change
+it.
 
 ## Why it exists
 
@@ -184,9 +188,13 @@ as program `devbox-offbox-watch`. dispatch://INFRA-7300's approved R2 has alerts
 through Slack, and no alert route names a fan's role; `superfans/alert-areas.yaml` in
 theorem-labs/agent-infra gives the program its fan. The alert sink posts `agent-infra alert from
 devbox-offbox-watch: <the message>`, one line per key and UTC day. The key is
-`devbox-offbox-watch/<watched host>/<kind>`, with `/<session>` after it for a notice about one
-session (its restart, a refusal of it alone, its after message sent), so two sessions' notices of
-one kind are two posts. A box that goes down twice in one UTC day is posted once.
+`devbox-offbox-watch/<watched host>/<kind>`, with `/<about>` after it for a notice about sessions:
+the session's id for a notice about one (its restart, a refusal of it alone, its after message
+sent), and for a notice about several (`refuse-untestable`, `refuse-stall`, `refuse-limit`,
+`refuse-box-restart`) their set, the one id or `<n>-sessions-<digest of the sorted ids>`, so an
+episode for other sessions the same day is a post of its own. `report-only` and `defer-budget`,
+which speak every pass, take the run's UTC stamp instead, `run-<YYYYmmddTHHMMSSZ>`, so every pass
+posts. A box that goes down twice in one UTC day is posted once.
 
 The route is fleet-alert's own default, so the machine the watch runs on needs nothing installed
 for it beyond `gcloud`, `jq` and `timeout`; `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the

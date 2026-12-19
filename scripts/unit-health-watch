@@ -76,6 +76,13 @@ FLEET_ALERT = Path(__file__).resolve().parent / "fleet-alert"
 PROGRAM = "unit-health-watch"
 # fleet-alert gives each of its at most three gcloud calls 20 s, and 2 s more to die.
 POST_TIMEOUT = 70.0
+# Every notice of a run is delivered by DELIVERY_BUDGET seconds after the run starts, or not tried.
+# The unit's TimeoutStartSec is 180 s (devbox/unit-health-watch.service), and a run systemd kills
+# there saves no state: its next pass would post the same notices again and could die the same way.
+# The 30 s left are for the state file and the exit. A post is not started with less than
+# POST_MIN_SECONDS left; its notice waits for the next pass.
+DELIVERY_BUDGET = 150.0
+POST_MIN_SECONDS = 10.0
 # BOX_HEALTH_OWNER names a session that hears the notices over Envoy instead.
 OWNER_RE = re.compile(
     r"01[0-9a-f]{6}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
@@ -247,9 +254,10 @@ def box_health_owner() -> str:
     return owner
 
 
-def post(key: str, text: str) -> tuple[bool, str]:
-    """Post TEXT in #fleet-alerts through scripts/fleet-alert, under KEY: (True, "") when Pub/Sub
-    took it, else (False, why), which names fleet-alert's exit status and its last line on stderr."""
+def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]:
+    """Post TEXT in #fleet-alerts through scripts/fleet-alert, under KEY, in at most TIMEOUT
+    seconds: (True, "") when Pub/Sub took it, else (False, why), which names fleet-alert's exit
+    status and its last line on stderr."""
     try:
         done = subprocess.run(
             [str(FLEET_ALERT), "--program", PROGRAM, "--key", key, "--message-file", "-"],
@@ -257,10 +265,10 @@ def post(key: str, text: str) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=POST_TIMEOUT,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return False, f"fleet-alert did not finish within {POST_TIMEOUT:.0f} s"
+        return False, f"fleet-alert did not finish within {timeout:.0f} s"
     except OSError as error:
         return False, f"fleet-alert could not run: {error}"
     if done.returncode == 0:
@@ -269,18 +277,27 @@ def post(key: str, text: str) -> tuple[bool, str]:
     return False, f"fleet-alert exited {done.returncode}" + (f": {last}" if last else "")
 
 
-def tell_box_owner(envoy: Envoy | None, key: str, text: str) -> bool:
+def tell_box_owner(envoy: Envoy | None, key: str, text: str, deliver_by: float) -> bool:
     """Tell this box's owner TEXT, say in the log what came of it, and return whether it was said:
     in #fleet-alerts under KEY, or to BOX_HEALTH_OWNER's session when that is set, through ENVOY.
-    No notice goes to an Envoy role."""
+    No notice goes to an Envoy role. Nothing is tried once less than POST_MIN_SECONDS are left
+    before DELIVER_BY (time.monotonic()), and a post never runs past it."""
     owner = box_health_owner()
+    left = deliver_by - time.monotonic()
+    if left < POST_MIN_SECONDS:
+        where = f"SEND to session {owner}" if owner else "POST to #fleet-alerts"
+        log(
+            f"COULD NOT {where}: not tried, {max(left, 0.0):.0f} s are left of the run's"
+            f" {DELIVERY_BUDGET:.0f} s for its notices, so the next pass says it: {text}"
+        )
+        return False
     if owner:
         if envoy is not None and envoy.send(owner, text):
             log(f"told session {owner}: {text}")
             return True
         log(f"COULD NOT SEND to session {owner}: {text}")
         return False
-    posted, why = post(key, text)
+    posted, why = post(key, text, min(POST_TIMEOUT, left))
     if posted:
         log(f"told #fleet-alerts: {text}")
     else:
@@ -546,7 +563,9 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
 def report_dead_sessions(
     envoy: Envoy | None, state: "State", options: argparse.Namespace, now: float
 ) -> list[str]:
-    """Say each newly gone session once, in #fleet-alerts. Returns the ids said.
+    """Say each newly gone session once, in #fleet-alerts, by options.deliver_by. Returns the ids
+    said. Each one said is saved in the state file at once, so a pass systemd kills later keeps it
+    as said; one not said, or not tried for lack of time, is said by a later pass.
 
     **It starts nothing.** The restart duty belongs to the off-box watcher's gate list and
     stays off until box-aware liveness is proved there on three ids (the SRE, 2026-11-04
@@ -586,11 +605,13 @@ def report_dead_sessions(
             said.append(item["session"])
             continue
         key = f"{PROGRAM}/{host.split('.')[0]}/session-gone/{item['session']}"
-        if not tell_box_owner(envoy, key, message):
+        if not tell_box_owner(envoy, key, message, options.deliver_by):
             # Not recorded as said, so the next pass tells it again.
             continue
         said.append(item["session"])
         known[item["session"]] = now
+        state.commit(options)
+    state.commit(options)
     log(
         f"restart registry: {judged} registered session(s) judged,"
         f" {len(found)} gone, {len(said)} newly said"
@@ -2067,18 +2088,14 @@ def run_once(options: argparse.Namespace) -> int:
             message = fit(f"UNIT HEALTH CLEARED on {host.split('.')[0]}: ", cleared, tail)
     prune_reports(options)
 
-    # Sessions nobody will restart. Separate from everything above: its own message per id, each
-    # under its own key. It runs on a live pass only, since `--at` replays a past hour of the
-    # journal and the registry and the transcripts on disk are of now.
-    if live:
-        report_dead_sessions(envoy, state, options, now)
-
     # The run's message, under a key of its own: this watch says each fact once by itself, so every
-    # message it decides to send is posted. The state records the news as said either way, so the
-    # log line tell_box_owner writes is the only trace of a message that could not be posted.
+    # message it decides to send is posted. It goes before the gone sessions, so a run whose posts
+    # are slow still says what it found, and the state is written right after it: it records the
+    # news as said either way, so the log line tell_box_owner writes is the only trace of a message
+    # that could not be posted.
     if message and not options.dry_run:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
-        tell_box_owner(envoy, f"{PROGRAM}/{host.split('.')[0]}/{stamp}", message)
+        tell_box_owner(envoy, f"{PROGRAM}/{host.split('.')[0]}/{stamp}", message, options.deliver_by)
 
     state.data["last_run"] = now
     state.data["last_summary"] = {
@@ -2089,6 +2106,13 @@ def run_once(options: argparse.Namespace) -> int:
         for service in counts
     }
     state.commit(options)
+
+    # Sessions nobody will restart. Separate from everything above: its own message per id, each
+    # under its own key, in what is left of the run's time for its notices. It runs on a live pass
+    # only, since `--at` replays a past hour of the journal and the registry and the transcripts on
+    # disk are of now.
+    if live:
+        report_dead_sessions(envoy, state, options, now)
     state.close()
 
     log(
@@ -2233,6 +2257,8 @@ def main() -> int:
     box_health_owner()  # refuse an unusable BOX_HEALTH_OWNER before any work
     if options.at is not None and not options.report:
         parser.error("--at reads the past and only works with --report")
+    # When every notice of this run must be delivered by (DELIVERY_BUDGET).
+    options.deliver_by = time.monotonic() + DELIVERY_BUDGET
     return run_once(options)
 
 

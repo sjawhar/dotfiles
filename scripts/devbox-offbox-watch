@@ -73,10 +73,12 @@ them looks healthy and fails hours later at one path (CURL, 2026-11-04).
 
 The box's owner hears it in Slack's #fleet-alerts (`--owner fleet-alerts`, the default), through
 scripts/fleet-alert beside this file as program devbox-offbox-watch, under the key
-devbox-offbox-watch/<watched host>/<kind>, and /<session> after it for a notice about one session:
-the alert sink posts one line per key and UTC day. dispatch://INFRA-7300's approved R2 has alerts
-reach each fan through Slack, and no alert route names a fan's role. A role topic or a session id
-given with --owner or BOX_HEALTH_OWNER hears it over Envoy instead.
+devbox-offbox-watch/<watched host>/<kind>, with /<about> after it for a notice about sessions: the
+alert sink posts one line per key and UTC day. <about> is the one session, or the set of them
+(session_set), so another episode for other sessions the same day is a post of its own; the two
+that speak every pass, report-only and defer-budget, name the run instead. dispatch://INFRA-7300's
+approved R2 has alerts reach each fan through Slack, and no alert route names a fan's role. A role
+topic or a session id given with --owner or BOX_HEALTH_OWNER hears it over Envoy instead.
 
 Named Envoy recipients default to roles, resolved from Envoy's live session list before a direct
 send. A send succeeds only with a nonempty event_id and that session's notifications.agent topic.
@@ -96,6 +98,7 @@ Exit status: 0 for a run that reached sami-devbox (quiet or not), 1 when it coul
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -364,10 +367,22 @@ def describe_dirs(resume: str) -> str:
 # stdout, whatever becomes of the post or the Envoy message beside it. In the dispatch cluster
 # there is no Envoy client in the pod at all and the pod's state directory dies with the pass, so
 # the log line is the only thing that leaves a finished pod: a log monitor on this marker posts to
-# #fleet-alerts through the notification path the fleet already has, with no second credential for
-# the job (the INFRA lead's call on agent-infra#2194, 2026-11-05). On sami-rocqperf it is one more
-# line in the journal.
+# #fleet-alerts and to the box-health role through the notification path the fleet already has,
+# with no second credential for the job (the INFRA lead's call on agent-infra#2194, 2026-11-05).
+# That monitor is agent-infra's monitoring/offboxwatch.go, which today posts each line in
+# #fleet-alerts and, through the alert sink's box-health route, to INFRA's Legion controller (the
+# Envoy role legion-infra-controller); the targets this script names do not change it. On
+# sami-rocqperf it is one more line in the journal.
 ALERT_MARKER = "OFFBOX-ALERT"
+
+
+def session_set(sessions: list[str]) -> str:
+    """The `about` of a notice about SESSIONS: the one id, or `<n>-sessions-<digest>` of the sorted
+    ids, so one set is one key and another set another, at a length any set fits in."""
+    ids = sorted(set(sessions))
+    if len(ids) == 1:
+        return ids[0]
+    return f"{len(ids)}-sessions-" + hashlib.sha256(",".join(ids).encode()).hexdigest()[:12]
 
 
 class Reporter:
@@ -951,7 +966,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                         f" that cannot be asked is not an empty box. A resumed copy of a session"
                         f" that is actually alive takes its Envoy registration and leaves the"
                         f" original unaddressable, so this run restarts nothing. It tries again"
-                        f" in 5 minutes.")
+                        f" in 5 minutes.", about=session_set([e["session"] for e in dead]))
         log(f"box scan not trusted; {len(dead)} apparently dead session(s) left alone")
         state["restarts"] = [r for r in state["restarts"] if now - r["at"] < 3600]
         save_state(state_path, state)
@@ -964,6 +979,12 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
     left_for_budget: list[str] = []
     left_for_box_restart: list[str] = []
     would_restart: list[str] = []
+    # The sessions behind each notice about several: its key names that set (session_set), so
+    # another episode for other sessions the same day is a post of its own.
+    refused_ids: dict[str, list[str]] = {"stall": [], "limit": [], "box_restart": []}
+    # The two notices meant for every pass, report-only and defer-budget, name the run instead,
+    # since the sink would post a set it already posted that day only once.
+    this_run = f"run-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}"
     for entry in dead:
         session, title = entry["session"], entry["title"]
         record = session_state(state, session)
@@ -982,6 +1003,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
         age = restarting.get(session)
         if age is not None and age < BOX_RESTART_SECONDS:
             left_for_box_restart.append(f"{title} ({session}), {age} s into its relaunch")
+            refused_ids["box_restart"].append(session)
             log(f"{title} ({session}) is mid-relaunch ({age} s): not restarted")
             continue
         if age is not None:
@@ -1043,12 +1065,14 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                                 about=session)
                 continue
             left_for_stall.append(f"{title} ({session})")
+            refused_ids["stall"].append(session)
             continue
 
         ten = len([r for r in state["restarts"] if now - r["at"] < 600])
         hour = len([r for r in state["restarts"] if now - r["at"] < 3600])
         if ten >= RESTARTS_PER_10_MIN or hour >= RESTARTS_PER_HOUR:
             left_for_limit.append(f"{title} ({session})")
+            refused_ids["limit"].append(session)
             continue
 
         tmux, stream, invalid = placement(entry)
@@ -1089,7 +1113,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     + f". It is in report-only mode and restarts nothing until that is turned off"
                       f" (`--report-only`, or DEVBOX_OFFBOX_REPORT_ONLY in"
                       f" ~/.config/systemd/user/devbox-offbox-watch.service.d/report-only.conf on"
-                      f" sami-rocqperf).")
+                      f" sami-rocqperf).", about=this_run)
 
     if once(state, "stall_refusal_reported", bool(left_for_stall)):
         report.send([args.owner], "refuse-stall",
@@ -1098,7 +1122,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     f" ({stall_detail}), where a resume hangs instead of starting -- a restarter"
                     f" without this rule would have made 87 useless resumes on 2026-11-04."
                     f" They are restarted on the first run after the stall clears. Nothing was"
-                    f" killed.")
+                    f" killed.", about=session_set(refused_ids["stall"]))
     if once(state, "limit_reported", bool(left_for_limit)):
         ten = len([r for r in state["restarts"] if now - r["at"] < 600])
         hour = len([r for r in state["restarts"] if now - r["at"] < 3600])
@@ -1108,7 +1132,8 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     f" in the last 10 min (limit {RESTARTS_PER_10_MIN}) and {hour} in the last hour"
                     f" (limit {RESTARTS_PER_HOUR}). devbox-offbox-watch has stopped restarting."
                     f" It starts again by itself once those windows empty, so if this repeats,"
-                    f" something is resuming in a loop or the box is broken: look before it does.")
+                    f" something is resuming in a loop or the box is broken: look before it does.",
+                    about=session_set(refused_ids["limit"]))
     # Deliberately not wrapped in `once`: each run that defers names what it deferred, because a
     # deferral is only harmless if the next run picks it up, and a silent one would hide a session
     # that never gets its turn.
@@ -1120,7 +1145,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     f" {UNIT_TIMEOUT_SECONDS} s (TimeoutStartSec). Nothing is wrong with"
                     f" these sessions; the next run in 5 min restarts them. If the SAME session is"
                     f" deferred run after run, the liveness leg has outgrown the budget -- measure"
-                    f" a run and either make it cheaper or raise both limits together.")
+                    f" a run and either make it cheaper or raise both limits together.", about=this_run)
     if once(state, "box_restart_reported", bool(left_for_box_restart)):
         report.send([args.owner], "refuse-box-restart",
                     f"NOT RESTARTED, {len(left_for_box_restart)} dead session(s) on {args.host}:"
@@ -1131,7 +1156,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     f" session that is coming back on its own; at 10:10Z on 2026-11-05 only"
                     f" `agentbox new`'s own duplicate guard stopped that. The marker expires after"
                     f" {BOX_RESTART_SECONDS} s, so a relaunch that died leaves the session"
-                    f" restartable. Nothing was killed.")
+                    f" restartable. Nothing was killed.", about=session_set(refused_ids["box_restart"]))
 
     shadow["would_restart"] = sorted(e.split("(")[-1].split(")")[0] for e in would_restart)
     shadow["refused"] = {"stall": sorted(left_for_stall), "limit": sorted(left_for_limit),
