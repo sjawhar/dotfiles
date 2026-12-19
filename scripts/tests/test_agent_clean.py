@@ -15,8 +15,8 @@ Technique: the real script, run with its roots pointed at a scratch tree and HOM
 is a stub driven by STUB_* variables that logs each call; its `exec` can run the script's in-container
 scan for real against this machine's /proc, with a PATH the test chooses. A process that holds a path
 is a real `sleep` or Python process; a process the scan cannot read, a zombie, a Go build or a Bazel
-server is a directory of a scratch /proc (AGENT_CLEAN_PROC). Envoy is a local HTTP server, reached
-through this checkout's scripts/envoy with a stand-in for the credential command it asks.
+server is a directory of a scratch /proc (AGENT_CLEAN_PROC). A notice goes through this checkout's
+scripts/fleet-alert to a stand-in gcloud (gcloud_stub) that records each call.
 """
 
 from __future__ import annotations
@@ -24,18 +24,17 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
-import http.server
 import importlib.machinery
 import io
 import json
 import os
 import pwd
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import types
 import unittest
@@ -44,12 +43,13 @@ from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
 
-from envoy_cli_stub import ENVOY_CLI, KEPT, MINTED, NO_CREDENTIAL, PROOF, answer, envoy_cli_env
+from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
+from gcloud_stub import FLEET_ALERT, gcloud_env, published, refusals
+from gcloud_stub import calls as gcloud_calls
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
-# Where a notice goes: the Envoy role of the box's owner, the cloud fan (dispatch://INFRA-7300/spec,
-# approved at version 13), and never a session id.
-OWNER_TOPIC = "notifications.role.superfan-cloud"
+# A notice's key names the host as agent-clean does: its short name.
+HOST = socket.gethostname().split(".")[0]
 IS_ROOT = os.getuid() == 0
 ME = pwd.getpwuid(os.getuid()).pw_name
 OLD = "2026-01-01T00:00:00.123456789Z"
@@ -86,67 +86,13 @@ SUDO = sudo_works()
 NEEDS_SUDO = "needs `sudo -n` to run as root"
 
 
-class Envoy:
-    """A listener that records each POST, with its Authorization and DPoP headers, and answers it as
-    envoy_cli_stub's `answer` says: CODES[path], 200 by default, or with HELD, a hub that holds those
-    roles (200 for a publish to one of them, 202 with KEPT for any other topic)."""
-
-    def __init__(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False,
-                 held: set[str] | None = None) -> None:
-        self.codes: dict[str, int] = codes or {}
-        self.stall = stall
-        self.reflect = reflect
-        self.held = held
-        self.posts: list[tuple[str, dict[str, str]]] = []
-        self.auth: list[str] = []
-        self.proofs: list[str] = []
-        envoy = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                body: dict[str, str] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                envoy.posts.append((self.path, body))
-                envoy.auth.append(self.headers.get("Authorization", ""))
-                envoy.proofs.append(self.headers.get("DPoP", ""))
-                if self.path in envoy.stall:  # an error whose body never comes
-                    self.send_response(500)
-                    self.send_header("Content-Length", "1000")
-                    self.end_headers()
-                    self.wfile.flush()
-                    time.sleep(12)  # past the test's 4 s cut-off of each CLI run
-                    return
-                code = answer(self.path, body, envoy.codes, envoy.held)
-                self.send_response(code)
-                if envoy.reflect:  # a reply that echoes the request's header back
-                    echoed = self.headers.get("Authorization", "").encode()
-                    self.send_header("Content-Length", str(len(echoed)))
-                    self.end_headers()
-                    self.wfile.write(echoed)
-                    return
-                reply = KEPT if code == 202 else b""
-                self.send_header("Content-Length", str(len(reply)))
-                self.end_headers()
-                self.wfile.write(reply)
-
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-
-
 @final
 class AgentClean(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
     log: Path = Path()
     env: dict[str, str] = {}
+    gcloud: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -173,6 +119,8 @@ class AgentClean(unittest.TestCase):
                     "AGENT_CLEAN_LOCK": str(self.root / "run-lock" / "run.lock"),
                     "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")}
         _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
+        # The stand-in gcloud a notice's fleet-alert publishes to, and its record of each call.
+        self.gcloud = self.root / "gcloud"
 
     def clean(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         """The script with ARGS: as this user, or as root through `sudo -n` when it removes (--apply
@@ -862,36 +810,27 @@ class AgentClean(unittest.TestCase):
 
     # --- the run's record and its notice ------------------------------------------------------
 
-    def envoy(self, codes: dict[str, int] | None = None, stall: tuple[str, ...] = (), reflect: bool = False,
-              held: set[str] | None = None) -> Envoy:
-        envoy = Envoy(codes, stall, reflect, held)
-        self.addCleanup(envoy.close)
-        return envoy
+    def alert(self, **extra: str) -> dict[str, str]:
+        """The settings of a run whose notice goes through this checkout's scripts/fleet-alert
+        (AGENT_CLEAN_ALERT) to the stand-in gcloud in self.gcloud (gcloud_stub), which comes first on
+        PATH before the stub docker; EXTRA sets the stand-in's STUB_GCLOUD_* exits."""
+        settings = gcloud_env(self.gcloud)
+        settings["PATH"] = f"{self.gcloud / 'bin'}:{self.env['PATH']}"
+        return {"AGENT_CLEAN_ALERT": str(FLEET_ALERT), **settings, **extra}
 
-    def cli(self, envoy: Envoy, **extra: str) -> dict[str, str]:
-        """The settings of a run whose notice goes through this checkout's Envoy CLI to ENVOY, which asks
-        the stand-in credential command (envoy_cli_stub) for each request's credential; EXTRA
-        sets its STUB_CREDENTIAL_EXIT or STUB_CREDENTIAL_TOKEN."""
-        stubs = self.root / "credential"
-        stubs.mkdir(exist_ok=True)
-        return {"AGENT_CLEAN_ENVOY": str(ENVOY_CLI), **envoy_cli_env(stubs, envoy.url), **extra}
-
-    def test_a_failed_run_tells_the_owners_role_and_logs_one_line(self) -> None:
+    def test_a_failed_run_posts_one_notice_and_logs_one_line(self) -> None:
         if IS_ROOT:
             self.skipTest("this run is root")
-        # A hub where a session holds the owner's role, and no other: a notice to any other topic is
-        # answered 202, so only a publish to the owner's role is taken.
-        envoy = self.envoy(held={OWNER_TOPIC})
         log = self.root / "state" / "log.jsonl"
         r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
+                       AGENT_CLEAN_FREE_GIB="0", **self.alert())
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-        body = envoy.posts[0][1]
-        self.assertEqual(body["topic"], OWNER_TOPIC)
-        self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
-        self.assertIn(f"agent-clean: told the box's owner, Envoy role superfan-cloud: {body['message']}", r.stdout)
-        self.assertNotIn("NOT TAKEN", r.stdout + r.stderr)
+        [post] = published(self.gcloud)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertRegex(notification["summary"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
+        self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
         lines = log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1)
         line = json.loads(lines[0])
@@ -899,179 +838,131 @@ class AgentClean(unittest.TestCase):
         self.assertEqual([(s["step"], s["ok"]) for s in line["steps"]], [("stale-tmp", False)])
         self.assertEqual([d["mount"] for d in line["disks"]], [str(self.root)])
         self.assertGreater(line["disks"][0]["free_before"], 0)
-        self.assertEqual(line["told"], body["message"])
-        self.assertEqual(line["not_taken"], 0)
+        self.assertEqual(line["told"], notification["summary"])
+        self.assertNotIn("not_taken", line)
+        # The helper had the publisher's token; no token is said or logged.
+        self.assertEqual(post["token"], "minted-token")
+        self.assertNotIn("minted-token", r.stdout + r.stderr + lines[0])
 
-    def test_a_notice_carries_the_box_users_broker_credential(self) -> None:
-        # dispatch://INFRA-7414: the root service posted to the hub itself, and a root service has no
-        # session to trade for a token, so the hub logged each of its notices, five publish and send
-        # pairs in a day, with no credential. Through the box user's Envoy CLI each request carries the
-        # credential `dispatch envoy-credential` mints for it, as the user's own timers' notices do.
-        if IS_ROOT:
-            self.skipTest("this run is root")
-        # Nobody holds the role (202): the one publish carries the credential too, and nothing goes on.
-        for held in ({OWNER_TOPIC}, set[str]()):
-            with self.subTest(held=held):
-                envoy = self.envoy(held=held)
-                r = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
-                               AGENT_CLEAN_FREE_GIB="0", **self.cli(envoy))
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-                self.assertEqual(envoy.auth, [f"DPoP {MINTED}"])
-                self.assertEqual(envoy.proofs, [PROOF])
-                body = envoy.posts[0][1]
-                self.assertEqual(body["source"], "envoy")
-                self.assertNotIn("source_session", body)
-                self.assertRegex(body["message"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\.")
-                self.assertEqual(body["topic"], OWNER_TOPIC)
-                self.assertNotIn(MINTED, r.stdout + r.stderr)
-
-    def test_a_machine_with_no_credential_sends_bare_and_says_why(self) -> None:
-        # The control of the test above: the credential command finds no credential at all (exit 3),
-        # so the CLI sends as it did before, bare, and its reason reaches agent-clean's stderr.
-        envoy = self.envoy(held={OWNER_TOPIC})
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="3"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-        self.assertEqual((envoy.auth, envoy.proofs), ([""], [""]))
-        self.assertIn(f"agent-clean: envoy notify: dispatch envoy-credential: {NO_CREDENTIAL}", r.stderr)
-        self.assertIn(f"agent-clean: envoy notify: envoy: POST {envoy.url}/v1/messages/publish carries no credential",
-                      r.stderr)
-        self.assertIn("agent-clean: told the box's owner, Envoy role superfan-cloud: DISK UNDER", r.stdout)
-
-    def test_a_credential_that_cannot_be_minted_sends_nothing_and_is_said(self) -> None:
-        # The other control: a credential exists and cannot be minted (exit 1), so the CLI sends
-        # nothing, and the run's exit status and the last line of its stderr are said.
-        envoy = self.envoy()
-        log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="1"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.posts, [])
-        self.assertRegex(r.stderr, "COULD NOT SEND over Envoy: envoy notify exited 1: .*the credential for "
-                                   + f"POST {envoy.url}/v1/messages/publish could not be minted")
-        self.assertNotIn("envoy send", r.stderr)
-        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
-
-    def test_a_low_disk_after_a_run_is_told_and_room_to_spare_is_not(self) -> None:
+    def test_a_low_disk_after_a_run_is_posted_and_room_to_spare_is_not(self) -> None:
         out = self.buck_outs("old")["old"]
-        envoy = self.envoy(held={OWNER_TOPIC})
         log = self.root / "log.jsonl"
         notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_DISKS": str(self.root),
-                  **self.cli(envoy)}
+                  **self.alert()}
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB=str(10**9), **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"would remove {out}", r.stdout)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-        self.assertEqual(envoy.posts[0][1]["topic"], OWNER_TOPIC)
-        message = envoy.posts[0][1]["message"]
-        self.assertRegex(message, rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
-        self.assertIn("It removed 1 and kept", message)
-        envoy.posts.clear()
+        [post] = published(self.gcloud)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/disk-low"))
+        self.assertRegex(notification["summary"],
+                         rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
+        self.assertIn("It removed 1 and kept", notification["summary"])
+        self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB="0", **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.posts, [])
+        self.assertEqual(len(published(self.gcloud)), 1)
         self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 2)
 
-    def test_a_notice_nobody_got_is_said_and_logged(self) -> None:
-        envoy = self.envoy({"/v1/messages/publish": 500})
-        log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    def test_a_publish_that_fails_is_said_and_logged_and_the_run_goes_on(self) -> None:
         # What the run did is said (Sol's ask after #502's first run, whose report could not be sent):
-        # its exit status, and the last line of its stderr, which names the status the listener answered.
-        self.assertRegex(r.stderr, r"COULD NOT SEND over Envoy: envoy notify exited 1: [^\n]*500")
-        # A failure to send is not a role with no holder.
-        self.assertNotIn("NOT TAKEN", r.stdout + r.stderr)
-        line = json.loads(log.read_text(encoding="utf-8"))
-        self.assertTrue(line["told"].startswith("COULD NOT SEND: DISK UNDER"))
-        self.assertEqual(line["not_taken"], 0)
-
-    def test_a_role_nobody_holds_is_said_and_counted_and_goes_to_no_session(self) -> None:
-        # No live session holds the owner's role: the hub answers 202 and keeps the notice for the
-        # role's next holder for one hour, so nobody has it now. That is said as NOT TAKEN, not as a
-        # failure to send, each one is counted in the log across runs, and it goes on to no session id:
-        # the fixed session the retired lead's notices fell back to was gone (404).
-        envoy = self.envoy(held=set())
-        log = self.root / "log.jsonl"
-        # A log from before the count: a line with no `not_taken`, and one that is not JSON nor UTF-8.
-        _ = log.write_bytes(b'{"ok": true, "told": null}\n\xff\xfe not a line\n')
-        notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_DISKS": str(self.root),
-                  **self.cli(envoy)}
-        for _ in range(2):
-            r = self.clean("buck2", AGENT_CLEAN_FREE_GIB=str(10**9), **notify)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("agent-clean: NOT TAKEN: no live session holds Envoy role superfan-cloud, so nobody has "
-                          "this notice now", r.stderr)
-            self.assertNotIn("COULD NOT SEND", r.stdout + r.stderr)
-            self.assertNotIn("told the box's owner", r.stdout)
-        # A run that sends nothing carries the count on.
-        r = self.clean("buck2", AGENT_CLEAN_FREE_GIB="0", **notify)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("Traceback", r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"] * 2, r.stderr)
-        self.assertEqual([body["topic"] for _, body in envoy.posts], [OWNER_TOPIC] * 2)
-        lines = [json.loads(line) for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[2:]]
-        self.assertEqual([line["not_taken"] for line in lines], [1, 2, 2])
-        for line in lines[:2]:
-            self.assertTrue(line["told"].startswith("NOT TAKEN: DISK UNDER"), line["told"])
-        self.assertIsNone(lines[2]["told"])
-
-    def test_no_answer_sends_a_notice_to_a_session_id(self) -> None:
-        # The control for a fixed fallback: whatever the hub answers, the one request is a publish to
-        # the owner's role. A request to /v1/messages/send, or a body naming a target_session, fails
-        # here.
-        for case, codes, held in (("the role is held", None, {OWNER_TOPIC}), ("nobody holds it", None, set[str]()),
-                                  ("404", {"/v1/messages/publish": 404}, None),
-                                  ("500", {"/v1/messages/publish": 500}, None)):
-            with self.subTest(case=case):
-                envoy = self.envoy(codes, held=held)
-                r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
-                               AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-                self.assertEqual([body.get("topic") for _, body in envoy.posts], [OWNER_TOPIC])
-                self.assertEqual([body for _, body in envoy.posts if "target_session" in body], [])
-
-    def test_an_error_reply_that_echoes_the_credential_is_not_said(self) -> None:
-        # Sol's review of 4dac9226: a reply body that echoed a 621-character bearer leaked its first
-        # 100-odd characters past the redaction, since the body was cut at 300. Of a failed run only
-        # the last line of the CLI's stderr is said, which for an error status is curl's status line,
-        # not the reply its error quotes above it. (A 2xx answer other than 200 ends the CLI's error
-        # line itself, for this caller as for every other.)
-        token = "t0ken" + "x" * 616
-        envoy = self.envoy({"/v1/messages/publish": 401}, reflect=True)
+        # fleet-alert's exit status, and its last line, which says why and counts the refusal.
         log = self.root / "log.jsonl"
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
-                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_TOKEN=token))
+                       AGENT_CLEAN_FREE_GIB=str(10**9), **self.alert(STUB_GCLOUD_PUBLISH_EXIT="1"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.auth, [f"DPoP {token}"])  # what the reply echoed
-        said = r.stdout + r.stderr + log.read_text(encoding="utf-8")
-        self.assertNotIn(token[:8], said)
-        self.assertRegex(r.stderr, r"envoy notify exited 1: [^\n]*401")
+        self.assertIn("agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+                      "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
+                      f"the stand-in refused the publish (refusal 1 on this machine, counted in {self.gcloud}/refusals.log)"
+                      ": DISK UNDER", r.stderr)
+        self.assertNotIn("told #fleet-alerts", r.stdout)
+        self.assertEqual(len(published(self.gcloud)), 1)  # the one publish gcloud refused
+        self.assertEqual(len(refusals(self.gcloud)), 1)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertTrue(line["told"].startswith("COULD NOT POST: DISK UNDER"), line["told"])
+        self.assertNotIn("not_taken", line)
 
-    def test_an_error_body_that_never_comes_still_logs_the_run(self) -> None:
-        # Sol's review of 9822a89c: a timeout reading an HTTP error's body escaped main, and the run
-        # wrote no log line. Each run of the CLI is cut off at AGENT_CLEAN_ENVOY_SECONDS, here after
-        # its request reached the listener, which sends a status and never the body it announced.
-        envoy = self.envoy(stall=("/v1/messages/publish",))
+    def test_no_token_or_no_helper_is_said_and_the_run_goes_on(self) -> None:
+        helper = self.root / "no-such-helper"
+        for case, extra, said in (
+                ("no token", self.alert(STUB_GCLOUD_MINT_EXIT="1", STUB_GCLOUD_ADC_EXIT="1"),
+                 r"fleet-alert exited 1: fleet-alert: NOT POSTED: gcloud could not make an access token from the "
+                 + r"Application Default Credentials \(refusal 1 on this machine"),
+                ("no helper", {**self.alert(), "AGENT_CLEAN_ALERT": str(helper)},
+                 rf"fleet-alert exited 127: timeout: failed to run command .{helper}.: No such file or directory")):
+            with self.subTest(case=case):
+                log = self.root / f"log-{case.replace(' ', '-')}.jsonl"
+                r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
+                               AGENT_CLEAN_FREE_GIB=str(10**9), **extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertRegex(r.stderr, rf"agent-clean: COULD NOT POST to #fleet-alerts: {said}[^\n]*: DISK UNDER")
+                self.assertEqual(published(self.gcloud), [])
+                self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT POST: DISK UNDER"))
+
+    def test_a_helper_cut_off_after_its_time_still_logs_the_run(self) -> None:
+        # Sol's review of 9822a89c: a notice that hung escaped main, and the run wrote no log line. Each
+        # run of the helper is cut off at AGENT_CLEAN_ALERT_SECONDS, here while gcloud never answers.
+        hang = self.root / "hang"
+        hang.mkdir()
+        gcloud = hang / "gcloud"
+        _ = gcloud.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+        gcloud.chmod(0o755)
+        alert = self.alert()
+        alert["PATH"] = f"{hang}:{alert['PATH']}"
         log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_SECONDS="4", AGENT_CLEAN_LOG=str(log),
-                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
+        started = time.monotonic()
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ALERT_SECONDS="4", AGENT_CLEAN_LOG=str(log),
+                       AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **alert)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"], r.stderr)
-        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
-        self.assertIn("envoy notify exited 124 (past 4 s)", r.stderr)
-        self.assertNotIn("envoy send", r.stderr)
+        self.assertIn("agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 124 (past 4 s): DISK UNDER",
+                      r.stderr)
+        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT POST: DISK UNDER"))
+        self.assertLess(time.monotonic() - started, 60, r.stderr)
 
-    def test_a_run_by_hand_tells_nobody_and_logs_nothing(self) -> None:
-        envoy = self.envoy()
-        r = self.clean("buck2", AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
+    def test_no_notice_reaches_envoy_whatever_it_answers(self) -> None:
+        # The control for the route of before: AGENT_CLEAN_ENVOY naming this checkout's Envoy CLI, which
+        # reached a listener through ENVOY_URL, and an `envoy` on PATH that records its calls. Each is
+        # first shown to see a call made to it. Then, whatever the listener answers, a run that speaks
+        # posts once through fleet-alert, and neither of them gets anything.
+        record = self.root / "envoy.calls"
+        stubs = self.root / "envoy-bin"
+        stubs.mkdir()
+        envoy = stubs / "envoy"
+        _ = envoy.write_text(f'#!/bin/sh\necho "$*" >>"{record}"\n', encoding="utf-8")
+        envoy.chmod(0o755)
+        _ = subprocess.run(["envoy", "probe"], env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"},
+                           check=True, timeout=60)
+        self.assertEqual(record.read_text(encoding="utf-8"), "probe\n")
+        record.unlink()
+        for code in (200, 202, 404, 500):
+            with self.subTest(code=code):
+                listener = Listener({"/v1/messages/publish": code, "/v1/messages/send": code})
+                self.addCleanup(listener.close)
+                credential = self.root / f"credential-{code}"
+                credential.mkdir()
+                route = {"AGENT_CLEAN_ENVOY": str(ENVOY_CLI), **envoy_cli_env(credential, listener.url)}
+                probe = subprocess.run([str(ENVOY_CLI), "notify", "--message-file", "-", "notifications.role.probe"],
+                                       input="probe", env={**os.environ, **route}, capture_output=True, text=True,
+                                       timeout=60, check=False)
+                self.assertEqual([path for path, _ in listener.posts], ["/v1/messages/publish"], probe.stderr)
+                listener.posts.clear()
+                self.gcloud = self.root / f"gcloud-{code}"
+                alert = self.alert()
+                alert["PATH"] = f"{stubs}:{alert['PATH']}"
+                r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
+                               AGENT_CLEAN_FREE_GIB=str(10**9), **alert, **route)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(listener.posts, [], r.stdout + r.stderr)
+                self.assertFalse(record.exists(), record.read_text(encoding="utf-8") if record.exists() else "")
+                self.assertEqual([p["notification"]["key"] for p in published(self.gcloud)],
+                                 [f"agent-clean/{HOST}/disk-low"], r.stdout + r.stderr)
+
+    def test_a_run_by_hand_posts_nothing_and_logs_nothing(self) -> None:
+        r = self.clean("buck2", AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.alert())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(envoy.posts, [])
+        self.assertEqual(gcloud_calls(self.gcloud), [])
 
     # --- go-caches -----------------------------------------------------------------------------
 
@@ -1325,10 +1216,10 @@ def load_agent_clean() -> Any:
 
 
 @final
-class EnvoyCommand(unittest.TestCase):
-    """How a notice runs the box user's Envoy CLI, called in this process with ROOT set as a case needs:
-    as root, as the box user through runuser in a clean environment of that user's, never as root; the
-    message on its stdin, never in an argv."""
+class AlertCommand(unittest.TestCase):
+    """How a notice runs the box user's scripts/fleet-alert, called in this process with ROOT set as a
+    case needs: as root, as the box user through runuser in a clean environment of that user's, never
+    as root; the message on its stdin, never in an argv."""
 
     m: Any = None
     home: str = ""
@@ -1338,37 +1229,38 @@ class EnvoyCommand(unittest.TestCase):
     def setUp(self) -> None:
         self.m = load_agent_clean()
         self.home = pwd.getpwnam(ME).pw_dir
-        # No AGENT_CLEAN_ENVOY: the CLI is the box user's own.
-        self.without = {k: v for k, v in os.environ.items() if k != "AGENT_CLEAN_ENVOY"}
+        # No AGENT_CLEAN_ALERT: the helper is the box user's own.
+        self.without = {k: v for k, v in os.environ.items() if k != "AGENT_CLEAN_ALERT"}
 
-    def test_as_root_the_cli_runs_as_the_box_user_in_a_clean_environment(self) -> None:
-        args = ["notify", "--message-file", "-", OWNER_TOPIC]
-        cli = f"{self.home}/.dotfiles/scripts/envoy"
+    def test_as_root_the_helper_runs_as_the_box_user_in_a_clean_environment(self) -> None:
+        args = ["--program", "agent-clean", "--key", "agent-clean/box/failed", "--message-file", "-"]
+        helper = f"{self.home}/.dotfiles/scripts/fleet-alert"
         with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "USER", ME):
             with mock.patch.object(self.m, "ROOT", True):
-                as_root = self.m.envoy_command(args)
+                as_root = self.m.alert_command(args)
             with mock.patch.object(self.m, "ROOT", False):
-                as_user = self.m.envoy_command(args)
-        self.assertEqual(as_root, ["runuser", "-u", ME, "--", "timeout", str(self.m.ENVOY_SECONDS), "env", "-i",
+                as_user = self.m.alert_command(args)
+        # Its PATH holds /usr/bin, where gcloud is.
+        self.assertEqual(as_root, ["runuser", "-u", ME, "--", "timeout", str(self.m.ALERT_SECONDS), "env", "-i",
                                    f"HOME={self.home}", f"USER={ME}", f"LOGNAME={ME}",
                                    f"PATH={self.home}/.local/bin:{self.home}/.mise/shims:/usr/local/bin:/usr/bin:/bin",
-                                   "LANG=C.UTF-8", cli, *args])
-        # The control: not root, the same CLI runs as this user, in this process's environment.
-        self.assertEqual(as_user, ["timeout", str(self.m.ENVOY_SECONDS), cli, *args])
+                                   "LANG=C.UTF-8", helper, *args])
+        # The control: not root, the same helper runs as this user, in this process's environment.
+        self.assertEqual(as_user, ["timeout", str(self.m.ALERT_SECONDS), helper, *args])
 
-    def test_as_root_a_box_user_that_is_root_runs_no_cli(self) -> None:
+    def test_as_root_a_box_user_that_is_root_runs_no_helper(self) -> None:
         with mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "USER", "root"):
-            said = self.m.envoy_command(["notify"])
-        self.assertEqual(said, "the box user root is root, and the Envoy CLI never runs as root")
+            said = self.m.alert_command(["--program", "agent-clean"])
+        self.assertEqual(said, "the box user root is root, and fleet-alert never runs as root")
 
     def test_as_root_a_notice_goes_through_runuser_with_the_message_on_stdin(self) -> None:
         message = "AGENT-CLEAN FAILED on box: stale-tmp failed. Read its output and `journalctl -u agent-clean`."
-        # The CLI's answer to a publish a session took (exit 0), and to one no session holds the role for:
-        # exit 1, and its error naming the listener's 202 (scripts/envoy). Either way the one call is the
-        # publish to the owner's role, and nothing goes on to a session.
-        kept = ("error: Envoy at http://127.0.0.1:1 answered POST /v1/messages/publish with HTTP 202, not 200, so "
-                f"no session took the message: {KEPT.decode()}\n")
-        for code, stderr, said in ((0, "", message), (1, kept, f"NOT TAKEN: {message}")):
+        key = "agent-clean/box/failed"
+        # The helper's answer to a notice Pub/Sub took (exit 0), and to one it could not post (exit 1,
+        # and its NOT POSTED line). Either way the one call is the helper, with the message on its stdin.
+        refused = ("fleet-alert: NOT POSTED: gcloud pubsub topics publish exited 1: ERROR: PERMISSION_DENIED "
+                   "(refusal 1 on this machine, counted in /home/box/.local/state/fleet-alert/refusals.log)\n")
+        for code, stderr, said in ((0, "", message), (1, refused, f"COULD NOT POST: {message}")):
             with self.subTest(code=code):
                 calls: list[tuple[list[str], str | None]] = []
 
@@ -1377,14 +1269,18 @@ class EnvoyCommand(unittest.TestCase):
                     calls.append((args, stdin))
                     return subprocess.CompletedProcess(args, code, "", stderr)
 
+                err = io.StringIO()
                 with mock.patch.dict(os.environ, self.without, clear=True), mock.patch.object(self.m, "ROOT", True), \
                         mock.patch.object(self.m, "USER", ME), mock.patch.object(self.m, "run", ran), \
-                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    told = self.m.tell(message)
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    told = self.m.tell(message, key)
                 self.assertEqual(told, said)
-                cli = f"{self.home}/.dotfiles/scripts/envoy"
-                self.assertEqual([args[args.index(cli) + 1:] for args, _ in calls],
-                                 [["notify", "--message-file", "-", OWNER_TOPIC]])
+                if code:
+                    self.assertEqual(err.getvalue(), "agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: "
+                                                     f"{refused.strip()}: {message}\n")
+                helper = f"{self.home}/.dotfiles/scripts/fleet-alert"
+                self.assertEqual([args[args.index(helper) + 1:] for args, _ in calls],
+                                 [["--program", "agent-clean", "--key", key, "--message-file", "-"]])
                 for args, stdin in calls:
                     self.assertEqual(args[:4], ["runuser", "-u", ME, "--"])
                     self.assertEqual(stdin, message)
@@ -5414,7 +5310,23 @@ class InProcess(unittest.TestCase):
                 self.assertIn("paused out on memory pressure: full avg10 unreadable is over 10 after 30 s", said)
                 self.pressure(0.0)
 
-    def test_a_spent_wait_ends_the_run_and_tells(self) -> None:
+    def posting(self) -> contextlib.ExitStack:
+        """The run's notice goes through this checkout's scripts/fleet-alert to the stand-in gcloud in
+        ROOT/gcloud (gcloud_stub), as this user: a removing run has ROOT set, which would run the helper
+        through runuser, as only root can (AlertCommand pins that command)."""
+        stack = contextlib.ExitStack()
+        _ = stack.enter_context(mock.patch.dict(os.environ, {"AGENT_CLEAN_ALERT": str(FLEET_ALERT),
+                                                             **gcloud_env(self.root / "gcloud")}))
+        real = self.m.alert_command
+
+        def as_this_user(args: list[str]) -> list[str] | str:
+            with mock.patch.object(self.m, "ROOT", False):
+                return real(args)
+
+        _ = stack.enter_context(mock.patch.object(self.m, "alert_command", as_this_user))
+        return stack
+
+    def test_a_spent_wait_ends_the_run_and_posts(self) -> None:
         # Sol's check of 8d297b71: main cleared the pause between steps, so stale-tmp deleted on, two
         # entries after session-tmp's cap ran out, with full avg10 still at 70.7.
         log = self.root / "log.jsonl"
@@ -5428,8 +5340,7 @@ class InProcess(unittest.TestCase):
 
         self.pressure(70.7)
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
-                mock.patch.dict(self.m.STEPS, {"session-tmp": walking, "stale-tmp": walking}), \
-                mock.patch.object(self.m, "tell", side_effect=lambda message: message) as tell, \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": walking, "stale-tmp": walking}), self.posting(), \
                 mock.patch.object(self.m, "ROOT", True), \
                 mock.patch.object(self.m, "PRESSURE_EVERY", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 0):
             code = self.m.main(["session-tmp", "stale-tmp", "--apply"])
@@ -5438,10 +5349,13 @@ class InProcess(unittest.TestCase):
         line = json.loads(log.read_text(encoding="utf-8"))
         self.assertEqual([(s["step"], s["paused"], s["error"]) for s in line["steps"]],
                          [("session-tmp", True, "paused out on memory pressure")])
-        tell.assert_called_once()
-        self.assertIn("session-tmp (paused out on memory pressure) failed", tell.call_args.args[0])
+        [post] = published(self.root / "gcloud")
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertIn("session-tmp (paused out on memory pressure) failed", notification["summary"])
+        self.assertEqual(line["told"], notification["summary"])
 
-    def test_a_step_that_raises_still_logs_and_tells(self) -> None:
+    def test_a_step_that_raises_still_logs_and_posts(self) -> None:
         # Sol's review of 2b28d28f: a run that raised wrote no log line and sent no notice.
         log = self.root / "log.jsonl"
 
@@ -5449,16 +5363,37 @@ class InProcess(unittest.TestCase):
             raise OSError("a live process's stat failed")
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
-                mock.patch.dict(self.m.STEPS, {"session-tmp": crashing}), \
-                mock.patch.object(self.m, "tell", side_effect=lambda message: message) as tell, \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": crashing}), self.posting(), \
                 mock.patch.object(self.m, "ROOT", True):
             code = self.m.main(["session-tmp", "--apply"])
         self.assertEqual(code, 1)
         line = json.loads(log.read_text(encoding="utf-8"))
         self.assertFalse(line["ok"])
         self.assertEqual(line["steps"][0]["error"], "OSError: a live process's stat failed")
-        tell.assert_called_once()
-        self.assertIn("session-tmp (OSError: a live process's stat failed) failed", tell.call_args.args[0])
+        [post] = published(self.root / "gcloud")
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertIn("session-tmp (OSError: a live process's stat failed) failed", notification["summary"])
+        self.assertEqual(line["told"], notification["summary"])
+
+    def test_a_run_whose_leftovers_did_not_go_back_posts_as_failed(self) -> None:
+        # Every step worked, and what an earlier run left staged could not be moved back: the run
+        # fails, and its notice says so under the failed key, not as a disk under its floor.
+        log = self.root / "log.jsonl"
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "1"}), \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": lambda step: None}), \
+                mock.patch.object(self.m, "restore_leftovers", return_value=False), self.posting(), \
+                mock.patch.object(self.m, "ROOT", True):
+            code = self.m.main(["session-tmp", "--apply"])
+        self.assertEqual(code, 1)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual([(s["step"], s["ok"]) for s in line["steps"]], [("session-tmp", True)])
+        [post] = published(self.root / "gcloud")
+        notification = post["notification"]
+        self.assertEqual(notification["key"], f"agent-clean/{HOST}/failed")
+        self.assertTrue(notification["summary"].startswith(
+            f"AGENT-CLEAN FAILED on {HOST}: moving back what earlier runs left staged failed. It removed 0"),
+            notification["summary"])
 
 
 if __name__ == "__main__":
