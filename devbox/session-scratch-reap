@@ -219,7 +219,8 @@ entry_owner() {
 # signal to treat every owner as live. Each run of the CLI may take TMP_REAP_ENVOY_SECONDS (60: its
 # own 30 s request limit, and the mint of the request's credential). What it says on stderr is said
 # too: all of it when the read worked (a note that the request carried no credential, and why), and
-# only its last line when it did not, since its error ends with the listener's reply.
+# only its last line when it did not; its error about an answer quotes the listener's reply, so that
+# line can hold the end of one.
 live_session_ids() {
     local said status=0 line last=""
     said="$(mktemp)"

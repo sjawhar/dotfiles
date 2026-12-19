@@ -974,11 +974,12 @@ class AgentClean(unittest.TestCase):
                                    + r"send: envoy send exited 1: [^\n]*404")
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
 
-    def test_a_reply_that_echoes_the_credential_is_never_said(self) -> None:
+    def test_an_error_reply_that_echoes_the_credential_is_not_said(self) -> None:
         # Sol's review of 4dac9226: a reply body that echoed a 621-character bearer leaked its first
-        # 100-odd characters past the redaction, since the body was cut at 300. The CLI's error ends
-        # with the listener's reply, so of a failed run only the last line of its stderr is said, which
-        # for an error status is curl's.
+        # 100-odd characters past the redaction, since the body was cut at 300. Of a failed run only
+        # the last line of the CLI's stderr is said, which for an error status is curl's status line,
+        # not the reply its error quotes above it. (A 2xx answer other than 200 ends the CLI's error
+        # line itself, for this caller as for every other.)
         token = "t0ken" + "x" * 616
         envoy = self.envoy({"/v1/messages/publish": 401, "/v1/messages/send": 401}, reflect=True)
         log = self.root / "log.jsonl"
@@ -992,16 +993,18 @@ class AgentClean(unittest.TestCase):
 
     def test_an_error_body_that_never_comes_still_logs_the_run(self) -> None:
         # Sol's review of 9822a89c: a timeout reading an HTTP error's body escaped main, and the run
-        # wrote no log line. Each run of the CLI is cut off at AGENT_CLEAN_ENVOY_SECONDS.
+        # wrote no log line. Each run of the CLI is cut off at AGENT_CLEAN_ENVOY_SECONDS, here after
+        # its request reached the listener, which sends a status and never the body it announced.
         envoy = self.envoy(stall=("/v1/messages/publish", "/v1/messages/send"))
         log = self.root / "log.jsonl"
-        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_SECONDS="1", AGENT_CLEAN_LOG=str(log),
+        r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_ENVOY_SECONDS="4", AGENT_CLEAN_LOG=str(log),
                        AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish", "/v1/messages/send"], r.stderr)
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT SEND: DISK UNDER"))
-        self.assertIn("publish: envoy notify exited 124 (past 1 s)", r.stderr)
-        self.assertIn("send: envoy send exited 124 (past 1 s)", r.stderr)
+        self.assertIn("publish: envoy notify exited 124 (past 4 s)", r.stderr)
+        self.assertIn("send: envoy send exited 124 (past 4 s)", r.stderr)
 
     def test_a_run_by_hand_tells_nobody_and_logs_nothing(self) -> None:
         envoy = self.envoy()

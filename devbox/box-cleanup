@@ -322,9 +322,10 @@ PY
 # that no live session holds is answered 202, and the listener keeps the copy for the role's next
 # holder for one hour (cybermonklabs/legion#4079), so nobody has the alert now; the CLI exits 1 on
 # it, and the SRE's session must still be told, as on a 404. On a failure, envoy_failure holds the
-# exit status and the last line of the CLI's stderr, never all of it: its error ends with the
-# listener's reply. The stderr of a run that sent (a note that the request carried no credential,
-# and why) is said. Its stdout, the reply to a request that was taken, never is.
+# exit status and the last line of the CLI's stderr, never all of it; the CLI's error about an answer
+# quotes the listener's reply, so the line can hold the end of one. The stderr of a run that sent (a
+# note that the request carried no credential, and why) is said. Its stdout, the reply to a request
+# that was taken, never is.
 envoy_failure=""
 envoyed() {
     local message="$1" name="envoy $2" err line last="" status=0
