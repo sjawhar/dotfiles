@@ -929,7 +929,7 @@ class AgentClean(unittest.TestCase):
     def test_a_machine_with_no_credential_sends_bare_and_says_why(self) -> None:
         # The control of the test above: the credential command finds no credential at all (exit 3),
         # so the CLI sends as it did before, bare, and its reason reaches agent-clean's stderr.
-        envoy = self.envoy()
+        envoy = self.envoy(held={OWNER_TOPIC})
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
                        AGENT_CLEAN_FREE_GIB=str(10**9), **self.cli(envoy, STUB_CREDENTIAL_EXIT="3"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -996,21 +996,28 @@ class AgentClean(unittest.TestCase):
         # the fixed session the retired lead's notices fell back to was gone (404).
         envoy = self.envoy(held=set())
         log = self.root / "log.jsonl"
+        # A log from before the count: a line with no `not_taken`, and one that is not JSON nor UTF-8.
+        _ = log.write_bytes(b'{"ok": true, "told": null}\n\xff\xfe not a line\n')
         notify = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_DISKS": str(self.root),
-                  "AGENT_CLEAN_FREE_GIB": str(10**9), **self.cli(envoy)}
+                  **self.cli(envoy)}
         for _ in range(2):
-            r = self.clean("buck2", **notify)
+            r = self.clean("buck2", AGENT_CLEAN_FREE_GIB=str(10**9), **notify)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("agent-clean: NOT TAKEN: no live session holds Envoy role superfan-cloud, so nobody has "
                           "this notice now", r.stderr)
             self.assertNotIn("COULD NOT SEND", r.stdout + r.stderr)
             self.assertNotIn("told the box's owner", r.stdout)
+        # A run that sends nothing carries the count on.
+        r = self.clean("buck2", AGENT_CLEAN_FREE_GIB="0", **notify)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
         self.assertEqual([path for path, _ in envoy.posts], ["/v1/messages/publish"] * 2, r.stderr)
         self.assertEqual([body["topic"] for _, body in envoy.posts], [OWNER_TOPIC] * 2)
-        lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([line["not_taken"] for line in lines], [1, 2])
-        for line in lines:
+        lines = [json.loads(line) for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[2:]]
+        self.assertEqual([line["not_taken"] for line in lines], [1, 2, 2])
+        for line in lines[:2]:
             self.assertTrue(line["told"].startswith("NOT TAKEN: DISK UNDER"), line["told"])
+        self.assertIsNone(lines[2]["told"])
 
     def test_no_answer_sends_a_notice_to_a_session_id(self) -> None:
         # The control for a fixed fallback: whatever the hub answers, the one request is a publish to

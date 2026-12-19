@@ -202,9 +202,12 @@ id: a session ends, and a role passes to its next holder. Agent sessions only, n
 
 When no live session holds the role, Envoy answers 202 and keeps the message for the role's next
 holder for one hour, so nobody has it now. That is not a refusal: the log says `NOT TAKEN`, and the
-state counts it (`notices_not_taken`). Before 2026-12-19 the route was the role of the retired
-box-health lead, which no session held, and then that lead's own session, which had ended
-(dispatch://INFRA-2397).
+state counts it (`notices_not_taken`). The watch's messages name no sending session, and the hub
+keeps a role message from no session only while it runs with
+`ENVOY_KEEP_ROLE_WITHOUT_SOURCE_SESSION=1`, as it did on 2026-12-19; without it, nobody holding the
+role is answered 404, which the log says as a message nobody heard. Until this change the route
+was the role of the retired box-health lead, which no session held, and then that lead's own
+session, which had ended (dispatch://INFRA-2397).
 
 ## What it will not catch
 

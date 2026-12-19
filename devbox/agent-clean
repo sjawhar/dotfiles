@@ -220,7 +220,10 @@ credential).
 What came of a notice is said, and is one of three. The role's holder took it (the listener answered
 200): `told the box's owner`. Nobody holds the role (202): the listener keeps the notice for the
 role's next holder for one hour, so nobody has it now, but the send did not fail; that is said as
-NOT TAKEN and counted, and nothing is sent anywhere else. It was not sent (any other answer, no
+NOT TAKEN and counted, and nothing is sent anywhere else. (A notice names no sending session, and
+the hub keeps a role message from no session only while it runs with
+ENVOY_KEEP_ROLE_WITHOUT_SOURCE_SESSION=1, as it did on 2026-12-19; without it, nobody holding the
+role is answered 404 and said as COULD NOT SEND.) It was not sent (any other answer, no
 answer, or a credential that could not be minted): COULD NOT SEND, with the CLI's exit status and
 the last line of its stderr, never all of it. The CLI prints no credential of its own, but its error
 about an answer quotes the listener's reply, so that line can hold the end of a reply, as it does
@@ -3473,7 +3476,8 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
     }
     try:
         os.makedirs(os.path.dirname(log) or ".", exist_ok=True)
-        with open(log, "a+", encoding="utf-8") as f:  # a+ reads the count, and still only appends
+        # a+ reads the count and still only appends; a byte that is not UTF-8 is read, not raised.
+        with open(log, "a+", encoding="utf-8", errors="replace") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             line["not_taken"] = not_taken_so_far(f) + (1 if told is not None and told.startswith(NOT_TAKEN) else 0)
             _ = f.write(json.dumps(line, sort_keys=True) + "\n")

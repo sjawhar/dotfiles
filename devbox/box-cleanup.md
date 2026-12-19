@@ -181,9 +181,9 @@ said, as for the daily sweeps (below), and no notice fails the run.
 them, and it holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at version 13).
 Both timers notify its Envoy role, `superfan-cloud`, whose holder takes a message to it. A notice
 goes to the role and never to a session id: a session ends, and a role passes to its next holder.
-Before 2026-12-19 both sent to `notifications.role.lead-box-health`, the role of a standing lead that
-ended (dispatch://INFRA-2397), which no session held, and then to a fixed session that had ended: the
-hub answered the one 202 and the other 404, so their notices reached nobody.
+Until this change both sent to `notifications.role.lead-box-health`, the role of a standing lead
+that ended (dispatch://INFRA-2397), which no session held, and then to a fixed session that had
+ended: the hub answered the one 202 and the other 404, so their notices reached nobody.
 
 ## The daily sweeps (`box-cleanup.timer`)
 
@@ -226,7 +226,10 @@ posted to the hub itself, with no credential. What came of a notice is said, and
 - **Taken**: the role's holder took it (the listener answered 200): `told the box's owner`.
 - **NOT TAKEN**: no live session holds the role. The listener answers 202 and keeps the notice for
   the role's next holder for one hour, so nobody has it now, but the send did not fail. It is said
-  as `NOT TAKEN`, counted, and sent nowhere else.
+  as `NOT TAKEN`, counted, and sent nowhere else. A notice names no sending session, and the hub
+  keeps a role message from no session only while it runs with
+  `ENVOY_KEEP_ROLE_WITHOUT_SOURCE_SESSION=1`, as it did on 2026-12-19; without it, nobody holding
+  the role is answered 404 and said as COULD NOT SEND.
 - **COULD NOT SEND**: it was not sent (any other answer, no answer, or a credential that could not
   be minted), said with the CLI run's exit status and the last line of its stderr.
 
