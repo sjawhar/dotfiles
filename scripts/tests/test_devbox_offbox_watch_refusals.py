@@ -268,7 +268,9 @@ def test_every_refusal_prints_one_structured_line_for_a_log_monitor(
     """In the dispatch cluster there is no Envoy client in the pod and its state directory dies
     with the pass, so a refusal that is only an Envoy message reaches nobody. Every message is
     therefore also one `OFFBOX-ALERT <json>` line on stdout, which a log monitor matches and posts
-    to #fleet-alerts (the INFRA lead's call on agent-infra#2194).
+    to #fleet-alerts and the box-health role (the INFRA lead's call on agent-infra#2194). That
+    monitor, agent-infra's monitoring/offboxwatch.go, posts today in #fleet-alerts and, through the
+    alert sink's box-health route, to INFRA's Legion controller; this script does not change it.
 
     Reporter.send is NOT stubbed here: this is the line itself, not what the refusal decided.
     """
@@ -292,7 +294,9 @@ def test_every_refusal_prints_one_structured_line_for_a_log_monitor(
 
 # The merge train's alarms: LINUX's Legion controller (dispatch://INFRA-2700/spec, R2).
 TRAIN_TOPIC = "notifications.role.legion-linux-controller"
-STALL_REFUSAL_KEY = "devbox-offbox-watch/sami-devbox/refuse-stall"
+STALL_REFUSAL_KEY = f"devbox-offbox-watch/sami-devbox/refuse-stall/{SESSION}"
+# A second registered session, for a refusal that is about other sessions.
+OTHER = "01a1b0b0-0000-7000-8000-000000000002"
 # An envoy that records each call and answers as the CLI does: no live session for `ps`, and a
 # confirmed receipt for `send`.
 ENVOY_STUB = r"""#!/bin/bash
@@ -326,15 +330,15 @@ def stand_ins(directory: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, P
 
 
 def stalled_pass(directory: Path, monkeypatch: pytest.MonkeyPatch, state: dict | None = None,
-                 probe: str | None = None) -> None:
+                 probe: str | None = None, live: str | None = None, extra: list[str] | None = None) -> None:
     """One pass with no chief, whose one notice is the box owner's: by default the refusal of a
     dead session while the box is in a writeback stall."""
     if state is not None:
         (directory / "state.json").write_text(json.dumps(state))
     box = FakeBox(probe if probe is not None else probe_text(pressure_io_full_avg10="9.4"),
-                  live_text(f"live {SESSION} 0"))
+                  live if live is not None else live_text(f"live {SESSION} 0"))
     monkeypatch.setattr(watch, "Remote", lambda *a, **k: box)
-    assert watch.main(["--state", str(directory / "state.json"), "--chief", ""]) == 0
+    assert watch.main(["--state", str(directory / "state.json"), "--chief", "", *(extra or [])]) == 0
 
 
 def test_the_defaults_post_box_notices_to_fleet_alerts_and_name_no_role_of_a_fan_or_a_lead(
@@ -424,3 +428,50 @@ def test_an_owner_given_as_a_session_id_hears_box_notices_over_envoy(
     assert published(gcloud) == []
     assert record.read_text().splitlines() == [f"send --source envoy --message-file - {owner}"]
     assert not (tmp_path / "undelivered").exists()
+
+
+def test_a_refusal_for_other_sessions_the_same_day_is_a_post_of_its_own(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A notice about several sessions keyed by its kind alone let the sink drop a later episode
+    for other sessions that UTC day. Three episodes of the restart limit: one session, another,
+    then the first again."""
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    for name, session in (("first", SESSION), ("other", OTHER), ("first-again", SESSION)):
+        directory = tmp_path / name
+        directory.mkdir()
+        limited = {"restarts": [{"at": time.time() - 60, "session": f"other-{i}"} for i in range(3)]}
+        stalled_pass(directory, monkeypatch, state=limited, probe=probe_text().replace(SESSION, session),
+                     live=live_text(f"live {session} 0"))
+    limit = "devbox-offbox-watch/sami-devbox/refuse-limit"
+    # Another set is another key; the same set is the same key, which the sink posts once a day.
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"{limit}/{SESSION}", f"{limit}/{OTHER}", f"{limit}/{SESSION}"]
+    assert not record.exists(), record.read_text()
+
+
+def test_a_notice_about_several_sessions_names_their_set_in_any_order() -> None:
+    third = "01a1b0b0-0000-7000-8000-000000000003"
+    both = watch.session_set([SESSION, OTHER])
+    assert both.startswith("2-sessions-"), both
+    assert watch.session_set([OTHER, SESSION, OTHER]) == both
+    assert watch.session_set([SESSION, third]) != both
+    assert watch.session_set([SESSION]) == SESSION
+
+
+@pytest.mark.parametrize("kind", ["report-only", "defer-budget"])
+def test_a_notice_meant_for_every_pass_is_posted_every_pass(
+        kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """report-only and defer-budget name what they hold back on every pass, by design; a key of the
+    kind, or of the same sessions, would let the sink post only the first of the day."""
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    if kind == "defer-budget":
+        monkeypatch.setattr(watch, "budget_left", lambda run_started: 0)
+    passes = (1798000000.0, 1798000300.0)
+    for at in passes:
+        monkeypatch.setattr(watch.time, "time", lambda at=at: at)
+        stalled_pass(tmp_path, monkeypatch, probe=probe_text(),
+                     extra=["--report-only"] if kind == "report-only" else [])
+    stamps = [time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(at)) for at in passes]
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"devbox-offbox-watch/sami-devbox/{kind}/run-{stamp}" for stamp in stamps]
+    assert not record.exists(), record.read_text()

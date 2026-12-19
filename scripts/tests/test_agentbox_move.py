@@ -3018,9 +3018,47 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(set(sends), {self.TO}, sent)
         [post] = published(self.root)
         notification = post["notification"]
+        group = json.loads(job.read_text(encoding="utf-8"))["group"]
         self.assertEqual((notification["program"], notification["key"]),
-                         ("agentbox", "agentbox/oldbox/move-refused/devbox"))
+                         ("agentbox", f"agentbox/oldbox/move-refused/devbox/{group}"))
         self.assertIn("did NOT start and these sessions were not hung up", notification["summary"])
+
+    def test_an_ordinary_refusal_and_a_halt_the_same_day_are_two_notices(self) -> None:
+        """The sink posts one line per key and UTC day, so an ordinary refusal that spent a key of
+        the target alone hid that day's halt from the box's owner. A halt has a key of its own."""
+        self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        write_stub(self.stubs, "rsync", 'printf "%s\\n" "$*" >>"$STUB_RSYNC"; echo "rsync: connection unexpectedly closed" >&2; exit 12')
+        self.assertEqual(self.move_to().returncode, 0)
+        [job] = self.jobs()
+        group = json.loads(job.read_text(encoding="utf-8"))["group"]
+        self.set_pids()
+        refused = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("refused, nothing was hung up", refused.stdout)
+        self.assertNotIn("are halted", refused.stdout)
+        # Later that day the last two moves to the target have failed, so moves there are halted.
+        (self.cutover / "move-log.tsv").write_text(
+            "2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
+            "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n",
+            encoding="utf-8",
+        )
+        halted = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        self.assertEqual(halted.returncode, 2, halted.stdout + halted.stderr)
+        self.assertIn("moves to devbox are halted", halted.stdout)
+        self.assertEqual([post["notification"]["key"] for post in published(self.root)],
+                         [f"agentbox/oldbox/move-refused/devbox/{group}", "agentbox/oldbox/move-halted/devbox"])
+
+    def test_a_refused_move_is_keyed_by_its_condition(self) -> None:
+        # A halt is one key for the target; a session on both machines and any other refusal also
+        # name the move, since each needs its own answer.
+        for halt, key in (("", "move-refused/devbox/g-1"), ("halted", "move-halted/devbox"),
+                          ("both-machines", "move-both-machines/devbox/g-1")):
+            with self.subTest(halt=halt):
+                r = self.run_bash(f'MOVE_TO_HALT="{halt}"\nmove_refused_key devbox g-1')
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, key), r.stderr)
 
     def test_a_moved_session_keeps_the_name_of_the_window_it_came_from(self) -> None:
         """A stream's windows are named for the stream and pilot.py counts a stream's sessions by

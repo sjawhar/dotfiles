@@ -30,7 +30,6 @@ import os
 import sys
 import tempfile
 import time
-import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -888,7 +887,7 @@ class DeadSessions(Harness):
         item = {"session": self.SESSION, "title": "SOMEONE", "note": "a promised rerun", "role": role,
                 "lead": lead, "auto_restart": "no", "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600}
         envoy = FakeEnvoy()
-        state = types.SimpleNamespace(data=dict(data or {}))
+        state = SavedState(data)
         opts = options(self.state, registry=self.input_dirs["registry"], transcripts=self.input_dirs["transcripts"],
                        reboot_window=Path(self.tmp.name) / "reboot-window")
         before = len(published(self.gcloud))
@@ -946,6 +945,99 @@ class DeadSessions(Harness):
         self.assertEqual(told.posts, [])
         self.assertEqual([target for target, _ in told.envoy.sent], [owner])
         self.assertEqual(said, [self.SESSION])
+
+
+class SavedState:
+    """The watch's State as report_dead_sessions meets it: its data, and a copy of that data at
+    each commit."""
+
+    def __init__(self, data: dict | None = None) -> None:
+        self.data = dict(data or {})
+        self.commits: list[dict] = []
+
+    def commit(self, _options: argparse.Namespace) -> None:
+        self.commits.append(json.loads(json.dumps(self.data)))
+
+
+class SlowPosts:
+    """A stand-in for the watch's post() on a fake clock: each post takes SECONDS, or its whole
+    timeout when that is shorter, and then has not finished. Each call records its key, the timeout
+    it was given, the clock when it began, and the state file as it was on disk then."""
+
+    START = 5000.0
+
+    def __init__(self, seconds: float, state: Path) -> None:
+        self.now = self.START
+        self.seconds = seconds
+        self.state = state
+        self.calls: list[dict] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def __call__(self, key: str, text: str, timeout: float = 70.0) -> tuple[bool, str]:
+        saved = self.state.read_text() if self.state.exists() else ""
+        self.calls.append({"key": key, "timeout": timeout, "at": self.now, "saved": json.loads(saved or "{}")})
+        if self.seconds > timeout:
+            self.now += timeout
+            return False, f"fleet-alert did not finish within {timeout:.0f} s"
+        self.now += self.seconds
+        return True, ""
+
+
+class DeliveryDeadline(Harness):
+    """The unit's TimeoutStartSec is 180 s, and a run systemd kills there writes no state: its next
+    pass would post the same gone sessions again, and could be killed the same way before the run's
+    own message. So the run's message goes first, every post ends by DELIVERY_BUDGET seconds into
+    the run, and each gone session is written as said the moment it is posted."""
+
+    GONE = [f"01a1dead-0000-7000-8000-00000000000{n}" for n in range(1, 6)]
+
+    def gone_key(self, session: str) -> str:
+        return f"unit-health-watch/sami-devbox/session-gone/{session}"
+
+    def deliver(self, posts: SlowPosts, units: list[dict], records: list[dict], now: float) -> str:
+        items = [{"session": session, "title": "SOMEONE", "note": "", "role": "", "lead": "", "auto_restart": "no",
+                  "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600} for session in self.GONE]
+        with unittest.mock.patch.object(WATCH, "post", posts), \
+                unittest.mock.patch.object(WATCH.time, "monotonic", posts.clock), \
+                unittest.mock.patch.object(WATCH, "dead_sessions", lambda *a: (items, len(items))), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.run_watch(units, records, now)
+        return out.getvalue()
+
+    def test_slow_posts_stop_at_the_deadline_and_the_next_pass_tells_the_rest(self) -> None:
+        # Each post takes 60 s: the run's message ends at 60 s, the first gone session at 120 s,
+        # the second is cut off at the 150 s deadline, and the last three are not tried.
+        slow = SlowPosts(60.0, self.state)
+        out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z)
+        deadline = SlowPosts.START + WATCH.DELIVERY_BUDGET
+        self.assertEqual([call["key"] for call in slow.calls],
+                         [RUN_KEY, self.gone_key(self.GONE[0]), self.gone_key(self.GONE[1])])
+        for call in slow.calls:
+            self.assertLessEqual(call["timeout"], deadline - call["at"], call)
+        self.assertLessEqual(slow.now, deadline)
+        self.assertEqual(out.count("COULD NOT POST to #fleet-alerts: not tried, 0 s are left"), 3, out)
+        # When the second gone session's post began, the file already held the run's news and the
+        # first gone session as said: a kill there would post neither again.
+        saved = slow.calls[2]["saved"]
+        self.assertTrue(saved["incidents"], saved)
+        self.assertEqual(list(saved["dead_sessions"]), [self.GONE[0]])
+        self.assertEqual(list(json.loads(self.state.read_text())["dead_sessions"]), [self.GONE[0]])
+        # The next pass has nothing new about the units, and quick posts: it tells the four left,
+        # and not the first again.
+        quick = SlowPosts(1.0, self.state)
+        self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60)
+        self.assertEqual([call["key"] for call in quick.calls], [self.gone_key(session) for session in self.GONE[1:]])
+        self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
+
+    def test_quick_posts_deliver_everything_in_one_pass(self) -> None:
+        # The control: with time to spare, the budget holds nothing back.
+        quick = SlowPosts(1.0, self.state)
+        self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z)
+        self.assertEqual(sorted(call["key"] for call in quick.calls),
+                         sorted([RUN_KEY] + [self.gone_key(session) for session in self.GONE]))
+        self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
 
 
 class Parsing(unittest.TestCase):
