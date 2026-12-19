@@ -9,7 +9,8 @@ must get right: the default shares, the flag that does not is the flag, removal 
 registration the source keeps, removal takes off the lock shims/git puts on an agent session's
 tree and no other lock, a tree whose source is gone is named rather than handed over broken,
 and a colocated jj workspace is removed as a jj workspace and not as a git worktree. Beside
-those: an explicit --branch or --base is honored on every path or refused, never ignored.
+those: an explicit --branch or --base is honored on every path or refused, never ignored, and a
+removal cut short leaves nothing registered at the workspace's path and is finished by the next rm.
 """
 
 import importlib.machinery
@@ -1138,6 +1139,147 @@ class AddLockTest(WorkspaceCase):
         code, out = self.aw(self.outside, "rm", str(moved))
         self.assertEqual(code, 1, out)
         self.assertEqual(self.locks()[str(tree)], ADD_LOCK, "a tree still registered was left unlocked")
+
+    def test_a_removal_git_refuses_puts_the_tree_back(self) -> None:
+        # rm moves a tree aside before it removes the registration. When git then refuses, the tree
+        # goes back where it was, still registered and still locked.
+        tree = self.wt / "proj" / "alpha"
+        code, out = self.aw(self.inside, "new", "proj", "alpha")
+        self.assertEqual(code, 0, out)
+        real_run = AW.run
+
+        def refuse(args, cwd=None, check=True, input=None):
+            if args[:3] == ["git", "worktree", "remove"]:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: refused for the test\n")
+            return real_run(args, cwd=cwd, check=check, input=input)
+
+        with mock.patch.object(AW, "run", side_effect=refuse):
+            code, out = self.aw(self.inside, "rm", "proj", "alpha")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refused for the test", out)
+        self.assertTrue((tree / "file.txt").is_file(), f"a tree git refused to deregister was not put back:\n{out}")
+        self.assertTrue((tree / ".git").is_file(), out)
+        self.assertEqual(self.locks()[str(tree)], ADD_LOCK, out)
+        self.assertEqual(list(tree.parent.glob(".agent-workspace-rm.*")), [], out)
+
+    # ------------------------------------------------------------------ a removal cut short
+    # Reported 2026-12-19: `agent-workspace rm legion <name>` deleted the directory and left the
+    # worktree registered with its add-lock, so `git branch -D` refused the branch the registration
+    # still held. One rm had been killed at its caller's 300 s limit while `git worktree remove`
+    # deleted a 161 MB tree, which left the directory without its .git file and the registration,
+    # lock included, in the source; the next rm took that directory for a plain one, deleted it, and
+    # touched nothing else.
+
+    def test_rm_finishes_a_tree_a_killed_removal_left_without_its_git_file(self) -> None:
+        for where, env in (("inside", self.inside), ("outside", self.outside)):
+            with self.subTest(rm_runs=where):
+                tree = self.wt / "proj" / f"cut-short-{where}"
+                code, out = self.aw(self.inside, "new", "proj", tree.name)
+                self.assertEqual(code, 0, out)
+                # What git's delete had reached when it was killed.
+                (tree / ".git").unlink()
+                self.assertEqual(self.locks()[str(tree)], ADD_LOCK, "the premise: the registration and its lock stay")
+                code, out = self.aw(env, "rm", "proj", tree.name)
+                self.assertEqual(code, 0, out)
+                self.assertFalse(tree.exists(), out)
+                self.assertNotIn(str(tree), self.locks(), f"the registration and its lock must go with the tree:\n{out}")
+                self.assertEqual(git("branch", "--list", tree.name, cwd=self.source).stdout.strip(), "", out)
+
+    def test_rm_clears_a_locked_registration_and_its_branch_once_the_tree_is_gone(self) -> None:
+        for where, env in (("inside", self.inside), ("outside", self.outside)):
+            with self.subTest(rm_runs=where):
+                tree = self.wt / "proj" / f"gone-{where}"
+                code, out = self.aw(self.inside, "new", "proj", tree.name)
+                self.assertEqual(code, 0, out)
+                shutil.rmtree(tree)
+                code, out = self.aw(env, "rm", "proj", tree.name)
+                self.assertEqual(code, 0, out)
+                self.assertIn("still registered it", out)
+                self.assertNotIn(str(tree), self.locks(), out)
+                self.assertEqual(
+                    git("branch", "--list", tree.name, cwd=self.source).stdout.strip(), "",
+                    f"the branch a remote holds in full must go once nothing registers it:\n{out}",
+                )
+
+    def test_rm_leaves_a_half_removed_tree_someone_else_locked(self) -> None:
+        tree = self.wt / "proj" / "held"
+        code, out = self.aw(self.outside, "new", "proj", "held")
+        self.assertEqual(code, 0, out)
+        git("worktree", "lock", "--reason", "a person is using this tree", str(tree), cwd=self.source)
+        (tree / ".git").unlink()
+        code, out = self.aw(self.inside, "rm", "proj", "held")
+        self.assertEqual(code, 1, out)
+        self.assertIn("locked", out)
+        self.assertTrue((tree / "file.txt").is_file(), f"a tree someone else locked was removed:\n{out}")
+        self.assertEqual(self.locks()[str(tree)], "a person is using this tree", out)
+
+    def test_a_removal_cut_short_while_deleting_files_is_finished_by_the_next_rm(self) -> None:
+        tree = self.wt / "proj" / "slow"
+        code, out = self.aw(self.inside, "new", "proj", "slow")
+        self.assertEqual(code, 0, out)
+        (tree / "build").mkdir()
+        (tree / "build" / "output").write_text("build output\n")
+        (self.source / ".git" / "info").mkdir(exist_ok=True)
+        (self.source / ".git" / "info" / "exclude").write_text("build/\n")
+
+        class Killed(BaseException):
+            """The caller's time limit, which kills rm wherever it is."""
+
+        real_rmtree = shutil.rmtree
+        deleted: list[Path] = []
+
+        def killed_midway(path, *args, **kwargs):
+            real_rmtree(path, *args, **kwargs)
+            deleted.append(Path(path))
+            raise Killed
+
+        with mock.patch.object(AW.shutil, "rmtree", side_effect=killed_midway), self.assertRaises(Killed):
+            self.aw(self.inside, "rm", "proj", "slow")
+        left = list(tree.parent.glob(".agent-workspace-rm.*"))
+        self.assertEqual(len(deleted), 1, "rm deleted no files of its own, so nothing here was cut short")
+        self.assertEqual(len(left), 1, "the premise: the delete stopped part way")
+        self.assertFalse(tree.exists(), "a removal cut short left a half-deleted tree at the workspace's path")
+        self.assertNotIn(str(tree), self.locks(), "the registration must be gone before the slow delete starts")
+        self.assertEqual(git("branch", "--list", "slow", cwd=self.source).stdout.strip(), "")
+        self.assertFalse((left[0] / "build").exists(), "the premise: some files were deleted")
+        self.assertTrue(
+            (left[0] / ".git").is_file(),
+            "the .git file must go last: without it git in that directory acts on whatever repository holds it",
+        )
+        code, out = self.aw(self.inside, "list", "proj")
+        self.assertIn(left[0].name, out)
+        self.assertIn("agent-workspace rm proj slow", out)
+        code, out = self.aw(self.inside, "rm", "proj", "slow")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(left[0].exists(), f"the next rm did not finish the delete:\n{out}")
+        self.assertEqual(list(tree.parent.iterdir()), [], out)
+
+    def test_rm_of_the_path_an_rm_moved_aside_finishes_it(self) -> None:
+        # The files a cut-short rm left still hold the .git file of a registration that is gone, which
+        # rm otherwise refuses without --force: git cannot read such a tree.
+        trash = self.wt / "proj" / ".agent-workspace-rm.alpha"
+        trash.mkdir(parents=True)
+        (trash / ".git").write_text(f"gitdir: {self.source / '.git' / 'worktrees' / 'alpha'}\n")
+        (trash / "file.txt").write_text("one\n")
+        code, out = self.aw(self.inside, "rm", str(trash))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(trash.exists(), out)
+
+    def test_rm_asks_for_force_before_it_deletes_a_tree_whose_registration_is_gone(self) -> None:
+        # A prune from inside a box deletes the registrations of trees it cannot see. git cannot read
+        # such a tree, so rm cannot tell what work it holds, and deletes it only when told to.
+        tree = self.wt / "proj" / "pruned"
+        code, out = self.aw(self.inside, "new", "proj", "pruned")
+        self.assertEqual(code, 0, out)
+        (tree / "notes.txt").write_text("uncommitted\n")
+        shutil.rmtree(self.source / ".git" / "worktrees" / "pruned")
+        code, out = self.aw(self.inside, "rm", "proj", "pruned")
+        self.assertEqual(code, 1, out)
+        self.assertIn("--force", out)
+        self.assertTrue((tree / "notes.txt").is_file(), out)
+        code, out = self.aw(self.inside, "rm", "--force", "proj", "pruned")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists(), out)
 
 
 if __name__ == "__main__":
