@@ -138,19 +138,10 @@ the same list, and is safe to run again at any time. A link is not an armed time
 the whole of what went wrong on 2026-11-04. `installers/expected-timers.sh --check` says what
 is unarmed and changes nothing.
 
-## The streams' standing jobs
-
-`scripts/stream-job` runs each stream's own standing job from a job file the stream owns
-(`scripts/stream-job.md`). This watch reads the same state, `~/.local/state/stream-jobs/<name>/`,
-and says **STREAM JOB NOT FINISHING** when a job has not finished within three times its own
-`every`, naming the owner its job file gives, when it last started and finished, its last exit
-and the last line it printed. It clears on the first run that finishes. The runner itself
-alerts nobody: one voice for a quiet job, and it is this one.
-
 ## Units with their own failure handler
 
-A unit whose `OnFailure=` names a handler (omp-session-sql-sweep, omp-login-watch,
-transcript-mirror here) says its own failed runs, so NO RUN COMPLETED and RUNS KILLED are not
+A unit whose `OnFailure=` names a handler (omp-session-sql-sweep and transcript-mirror here)
+says its own failed runs, so NO RUN COMPLETED and RUNS KILLED are not
 judged for it: each failure gets one message, from the handler. Its timer stopping and a run
 that never ends fail nothing and start no handler, so those two are still said. The list comes
 from each service's `OnFailure=` property, not from a list in this script; `--report` marks these
@@ -167,8 +158,8 @@ All of one run's news is one message of at most 600 characters:
   `<service> <CONDITION> - <why>`; items that do not fit are counted (`N more in the report.`);
   conditions that cleared in the same run follow as `also <service> <CONDITION> cleared after
   <time>`;
-- when the run found nothing about a unit's runs and only something about the expected list or
-  a stream job, the first words are that condition instead, so the reader is not sent to the
+- when the run found nothing about a unit's runs and only something about the expected list,
+  the first words are that condition instead, so the reader is not sent to the
   journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box-health
   lead: <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
   manager has no such timer (not-found); nothing starts its service, and nothing will say so.

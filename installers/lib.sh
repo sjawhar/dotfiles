@@ -414,11 +414,15 @@ links_to() {
 # repository's unit is touched (links_to): a unit of the same name from anywhere else is not this
 # one. A timer whose unit file this repository has since removed is taken back too: `disable` needs
 # the file's [Install] section, so the timer is stopped and the links `enable` made in the .wants
-# directories, those that lead to this unit, are removed by hand. A machine that never armed the
+# directories, those that lead to this unit, are removed by hand. The service's .wants links go
+# before its own link, since one made through that link leads to this unit only while it stands. A
+# service whose unit file this repository has removed keeps its links while it still runs, and this
+# returns 1 naming it: stopping it is a person's call. A machine that never armed the
 # timer changes nothing and prints nothing. Same refusal as arm_user_timer inside an agentbox, for
 # the same reason. Returns 1 on any failure.
 disarm_user_timer() {
-    local dir="$1" name="$2" suffix link wants state removed=0 hit
+    local dir="$1" name="$2" link wants state removed=0 hit
+    local -a service_links=()
     local links="$HOME/.config/systemd/user" unit="$HOME/.dotfiles/$1/$2"
     if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
         echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
@@ -455,16 +459,35 @@ disarm_user_timer() {
             done
         fi
     fi
-    for suffix in timer service; do
-        link="$links/$name.$suffix"
+    link="$links/$name.timer"
+    hit=0
+    links_to "$link" "$unit.timer" || hit=$?
+    ((hit != 2)) || return 1
+    if ((hit == 0)); then
+        rm -- "$link" || return 1
+        echo "$name: removed $link"
+        removed=1
+    fi
+    for link in "$links"/*.wants/"$name.service" "$links/$name.service"; do
         hit=0
-        links_to "$link" "$unit.$suffix" || hit=$?
+        links_to "$link" "$unit.service" || hit=$?
         ((hit != 2)) || return 1
-        if ((hit == 0)); then
-            rm -- "$link" || return 1
-            echo "$name: removed $link"
-            removed=1
+        if ((hit == 0)); then service_links+=("$link"); fi
+    done
+    if ((${#service_links[@]})) && [[ ! -e "$unit.service" ]]; then
+        # An answer that is none of systemd's states (the manager unreachable, say) keeps the
+        # links too, so a later run still finds them and tries again.
+        state="$(systemctl --user is-active "$name.service" 2>/dev/null)" || true
+        if [[ "$state" != inactive && "$state" != failed ]]; then
+            echo "$name.service: is ${state:-unknown}, but ~/.dotfiles/$dir no longer has its unit; its links stay until it is stopped" >&2
+            if ((removed)); then systemctl --user daemon-reload || true; fi
+            return 1
         fi
+    fi
+    for link in "${service_links[@]}"; do
+        rm -- "$link" || return 1
+        echo "$name: removed $link"
+        removed=1
     done
     if ((removed)); then
         systemctl --user daemon-reload || return 1

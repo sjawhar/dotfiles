@@ -22,7 +22,7 @@
 
 ## Scheduled scripts
 
-- Do not add a timer or service that monitors a dev box: the standard Datadog or Cloud agent does that. The scripts and units of the retired watches are still here, and `devbox/expected-timers.txt` names them: do not arm them again.
+- Do not add a timer or service that monitors a dev box: the standard Datadog or Cloud agent does that. `devbox/expected-timers.txt` records the watches that were retired, and their scripts and units are deleted: do not bring them back.
 - A unit has no login shell: name each tool by its full path, or set `PATH` in the unit.
 - `sudo` resets the environment: pass a variable as `sudo -n env VAR=value cmd`.
 - A watch says each new fact once over Envoy, in at most 600 characters that name a report file.

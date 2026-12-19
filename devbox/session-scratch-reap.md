@@ -48,8 +48,6 @@ There is no per-session end hook on this box to hang the removal on:
   `/mnt/nvme/<user>/agentbox/boxes` here, `~/boxes` on a machine without that disk), and a box
   mounts an allow-list of `$HOME` plus that tree and nothing else of `/mnt`, so a box session
   has no scratch directory under `/mnt/nvme/<user>/tmp` at all.
-- **`envoy-role-holder-watch` sees role holders and tmux panes**, not every session, and it
-  alerts rather than deleting.
 
 So the reaper is the mechanism. No timer runs it: an agent runs it when it cleans the box
 (`devbox/box-cleanup.md`). A run with little to remove takes seconds; one that meets many dead

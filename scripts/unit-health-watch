@@ -37,10 +37,7 @@ What one run does:
      that is present but not enabled, or that has not fired for more than three of its own
      periods. Steps 1 to 3 are judged from a unit, so a timer that is simply gone is invisible
      to them.
-  5. Read the streams' standing jobs (~/.config/stream-jobs/*.job and what scripts/stream-job
-     records for each) and say a job that has not finished within three of its own intervals,
-     naming the owner its job file gives.
-  6. Say each new condition once, all of one run's news in one message of at most 600
+  5. Say each new condition once, all of one run's news in one message of at most 600
      characters that ends with the report file holding the counts, the last error systemd
      logged, the last line the unit printed, and what to read. A condition that still holds is
      not said again; its clear is one line.
@@ -129,7 +126,6 @@ HEADLINE = {
     "timer-missing": "EXPECTED TIMER MISSING",
     "timer-disabled": "EXPECTED TIMER NOT ENABLED",
     "timer-stale": "EXPECTED TIMER HAS NOT RUN",
-    "job-stale": "STREAM JOB NOT FINISHING",
 }
 # The conditions judged from a timer this user manager has, one set per loaded unit.
 KINDS = ("no-completion", "killed", "dead-timer", "stuck")
@@ -138,8 +134,6 @@ KINDS = ("no-completion", "killed", "dead-timer", "stuck")
 # are judged from a unit, and what this list is for is the unit that is not there. Keyed by
 # timer name, not by service.
 EXPECTED_KINDS = ("timer-missing", "timer-disabled", "timer-stale")
-# The condition judged from a stream job's state files, keyed by `job:<name>`.
-JOB_KINDS = ("job-stale",)
 # What a unit's OnFailure= handler already says: a run that failed. A stopped timer and a run
 # that never ends fail nothing, so no handler hears of them.
 FAILURE_KINDS = ("no-completion", "killed")
@@ -154,17 +148,6 @@ DEFAULT_EXPECTED = (
 # Three, not two: TIMER STOPPED FIRING already says a timer that stops while the box has it,
 # and this is the coarse net for a timer that came back wrong after a reset.
 EXPECTED_PERIODS = 3.0
-
-# The streams' standing jobs (scripts/stream-job): the job files, and the state the runner
-# writes under one directory per job. A job that has not finished within EXPECTED_PERIODS of
-# its own interval is said, with the owner its job file names.
-DEFAULT_STREAM_JOBS = (
-    Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "stream-jobs"
-)
-DEFAULT_STREAM_JOB_STATE = (
-    Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
-    / "stream-jobs"
-)
 
 # RUN NEVER ENDS opened 13 times in a replay of this box's user journal (2026-11-01 10:50Z to
 # 11-03 03:34Z) at the old two-period floor, and every one of those runs ended by itself:
@@ -1209,7 +1192,7 @@ def stuck_limit(
 
 def judged(unit: dict, kind: str) -> bool:
     """Whether this watch says `kind` for this unit: not a failed run of a unit whose OnFailure=
-    handler says its failures itself (omp-session-sql-sweep, omp-login-watch), so each failure
+    handler says its failures itself (omp-session-sql-sweep, for one), so each failure
     has one message."""
     return not (unit.get("on_failure") and kind in FAILURE_KINDS)
 
@@ -1295,7 +1278,7 @@ def clears(
     return True
 
 
-# ------------------------------------------- the expected timers, and the streams' own jobs
+# ------------------------------------------------------------------------- the expected timers
 
 
 # A line of the expected list: a timer name, then optional `key=value` fields. A value runs to
@@ -1318,7 +1301,7 @@ def expected_timers(path: Path) -> tuple[dict[str, dict], str]:
                       nothing about what the unit does.
 
     A list that cannot be read is said in this run's log and in the report, and alerts nobody:
-    a watch that wakes the lead about its own configuration file is a watch people turn off.
+    a watch that wakes its reader about its own configuration file is a watch people turn off.
 
     The result is memoised on the file's path, mtime and size, because one pass reads the list
     twice (once for max_run, once for the expected conditions) and the file never changes
@@ -1413,7 +1396,7 @@ def judge_expected(
 ) -> dict[str, dict[str, str]]:
     """{timer: {kind: why}} for every expected timer that is missing, unarmed or late.
 
-    The owner its line names, when it has one, goes in the text: the lead who reads the alert
+    The owner its line names, when it has one, goes in the text: whoever reads the alert
     should not have to open the list to learn whose timer it is.
     """
     found: dict[str, dict[str, str]] = {}
@@ -1461,7 +1444,7 @@ def judge_expected(
 
 
 def parse_every(text: str) -> float | None:
-    """Seconds in a job file's `every`: `15m`, `1h`, `90s`, or a bare number of seconds.
+    """Seconds in a span a person writes by hand: `15m`, `1h`, `90s`, or a bare number of seconds.
 
     A bare number in a systemd property is microseconds (parse_timespan); in a file a person
     writes by hand it is seconds, which is the one difference.
@@ -1474,109 +1457,12 @@ def parse_every(text: str) -> float | None:
     return parse_timespan(text)
 
 
-def state_value(directory: Path, name: str) -> str:
-    try:
-        return (directory / name).read_text().strip()
-    except OSError:
-        return ""
-
-
-def state_when(directory: Path, name: str) -> float | None:
-    """The epoch seconds a stream-job state file opens with (`<epoch> <ISO stamp>`)."""
-    head = state_value(directory, name).split()
-    try:
-        return float(head[0]) if head else None
-    except ValueError:
-        return None
-
-
-def stream_jobs(options: argparse.Namespace) -> list[dict]:
-    """Every stream job this box has, with its owner, its interval and what the runner recorded.
-
-    The job files and the state are plain text that scripts/stream-job writes; this watch only
-    reads them, and a job directory it cannot read is a job with no last finish, which is
-    exactly the thing it says.
-    """
-    jobs: list[dict] = []
-    try:
-        files = sorted(Path(options.stream_jobs).glob("*.job"))
-    except OSError:
-        return jobs
-    for path in files:
-        try:
-            text = path.read_text()
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        fields: dict[str, str] = {}
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            key, sep, value = line.partition("=")
-            if sep:
-                fields[key.strip().lower()] = value.strip()
-        directory = Path(options.stream_job_state) / path.stem
-        jobs.append(
-            {
-                "name": path.stem,
-                "file": str(path),
-                "owner": fields.get("owner", "nobody named"),
-                "command": fields.get("command", ""),
-                "every": parse_every(fields.get("every", "")),
-                "file_mtime": mtime,
-                "last_start": state_when(directory, "last-start"),
-                "last_finish": state_when(directory, "last-finish"),
-                "last_exit": state_value(directory, "last-exit"),
-                "last_line": state_value(directory, "last-line"),
-                "state_dir": str(directory),
-            }
-        )
-    return jobs
-
-
-def judge_jobs(
-    jobs: list[dict], now: float, options: argparse.Namespace
-) -> dict[str, dict[str, str]]:
-    """{job name: {kind: why}} for every stream job that has not finished in three intervals."""
-    found: dict[str, dict[str, str]] = {}
-    for job in jobs:
-        if not job.get("every"):
-            continue
-        limit = EXPECTED_PERIODS * job["every"]
-        last, started = job.get("last_finish"), job.get("last_start")
-        if last is not None and now - last <= limit:
-            continue
-        if last is not None:
-            why = (
-                f"{job['name']} (owner {job['owner']}) last finished {human_time(now - last)}"
-                f" ago ({iso(last)}) and runs every {human_time(job['every'])}"
-            )
-            if started and started > last:
-                why += f"; a run started {human_time(now - started)} ago has not ended"
-            if job.get("last_exit") not in ("", "0"):
-                why += f"; its last exit was {job['last_exit']}"
-        else:
-            since = started or job.get("file_mtime")
-            if since and now - since <= limit:
-                continue
-            why = (
-                f"{job['name']} (owner {job['owner']}) has never finished since its job file"
-                f" was written {human_time(now - (since or now))} ago, and runs every"
-                f" {human_time(job['every'])}"
-            )
-        found[job["name"]] = {"job-stale": why}
-    return found
-
-
 def expected_text(
     states: dict[str, dict],
-    jobs: list[dict],
     timer_found: dict[str, dict[str, str]],
-    job_found: dict[str, dict[str, str]],
     missing_list: str,
 ) -> str:
-    """The expected list and the stream jobs as the report shows them."""
+    """The expected list as the report shows it."""
     lines = [
         f"{'expected timer':<36} {'state':<22} {'last fired':<20} {'owner':<20}  verdict"
     ]
@@ -1600,22 +1486,6 @@ def expected_text(
         lines.append(
             f"{name:<36} {state:<22} {iso(unit.get('last_trigger')):<20}"
             f" {(unit.get('owner') or '-')[:20]:<20}  {verdict}"
-        )
-    lines.append("")
-    lines.append(f"{'stream job':<28} {'owner':<28} {'every':>6} {'last finish':<20}  verdict")
-    if not jobs:
-        lines.append("  no job files; the streams have written none yet")
-    for job in sorted(jobs, key=lambda item: item["name"]):
-        kinds = job_found.get(job["name"]) or {}
-        verdict = (
-            "; ".join(HEADLINE[kind] for kind in JOB_KINDS if kind in kinds)
-            or ("ok" if job.get("every") else "no `every`, not judged")
-        )
-        if job.get("last_exit") not in ("", "0", None):
-            verdict += f" (last exit {job['last_exit']})"
-        lines.append(
-            f"{job['name']:<28} {job['owner'][:28]:<28} {human_time(job.get('every')) if job.get('every') else '-':>6}"
-            f" {iso(job.get('last_finish')):<20}  {verdict}"
         )
     return "\n".join(lines)
 
@@ -1718,9 +1588,6 @@ ADVICE = {
     "timer-stale": "The timer is enabled and has not fired for three of its own periods. Either"
     " its service never ends (see RUN NEVER ENDS for that unit) or the timer was stopped;"
     " `systemctl --user list-timers <timer>` says which.",
-    "job-stale": "A stream's standing job stopped finishing. The owner named in the line owns"
-    " the job; the runner is scripts/stream-job and the job's own output is in its state"
-    " directory.",
 }
 
 
@@ -1740,29 +1607,6 @@ def expected_block(name: str, unit: dict, kinds: dict[str, str], path: Path) -> 
     lines.append(
         f"  Read: systemctl --user status {name}; systemctl --user list-timers --all {name};"
         f" the list is {path}."
-    )
-    for kind in kinds:
-        lines.append(f"  {ADVICE[kind]}")
-    return "\n".join(lines)
-
-
-def job_block(job: dict, kinds: dict[str, str]) -> str:
-    """One stream job's news: who owns it, what it runs, and what the runner last recorded."""
-    lines = [
-        f"stream job {job['name']}: "
-        + "; ".join(f"{HEADLINE[kind]} - {why}" for kind, why in kinds.items())
-        + "."
-    ]
-    lines.append(
-        f"  Owner {job['owner']}; every {human_time(job.get('every'))}; last start"
-        f" {iso(job.get('last_start'))}, last finish {iso(job.get('last_finish'))}, last exit"
-        f" {job.get('last_exit') or '-'}."
-    )
-    if job.get("last_line"):
-        lines.append(f"  Last line it printed: {job['last_line'][:200]}")
-    lines.append(f"  Command: {job.get('command') or '-'}")
-    lines.append(
-        f"  Read: {job['file']}; {job['state_dir']}; journalctl --user -u stream-job.service."
     )
     for kind in kinds:
         lines.append(f"  {ADVICE[kind]}")
@@ -1998,19 +1842,16 @@ def assess(
 
 def assess_expected(
     options: argparse.Namespace, now: float, units: list[dict], live: bool
-) -> tuple[dict, dict, list[dict], dict, str]:
-    """(expected timer states, their findings, the stream jobs, their findings, list error).
+) -> tuple[dict, dict, str]:
+    """(expected timer states, their findings, list error).
 
-    Cheap: the list is one small file, the stream jobs are a handful of small files, and the
-    only systemd call is the one `expected_state` makes for a name this box does not have
-    enabled.
+    Cheap: the list is one small file, and the only systemd call is the one `expected_state`
+    makes for a name this box does not have enabled.
     """
     entries, error = expected_timers(Path(options.expected))
     states = expected_state(entries, units)
     timer_found = judge_expected(states, now, options, live=live)
-    jobs = stream_jobs(options)
-    job_found = judge_jobs(jobs, now, options) if live else {}
-    return states, timer_found, jobs, job_found, error
+    return states, timer_found, error
 
 
 def run_once(options: argparse.Namespace) -> int:
@@ -2019,7 +1860,7 @@ def run_once(options: argparse.Namespace) -> int:
 
     if options.report:
         units, counts, findings, starts = assess(options, now, live)
-        states, timer_found, jobs, job_found, list_error = assess_expected(
+        states, timer_found, list_error = assess_expected(
             options, now, units, live
         )
         rows = [
@@ -2038,7 +1879,6 @@ def run_once(options: argparse.Namespace) -> int:
                             "timers": states,
                             "findings": timer_found,
                         },
-                        "stream_jobs": {"jobs": jobs, "findings": job_found},
                     },
                     indent=1,
                     sort_keys=True,
@@ -2047,7 +1887,7 @@ def run_once(options: argparse.Namespace) -> int:
         else:
             print(report_text(rows, findings, now, live))
             print()
-            print(expected_text(states, jobs, timer_found, job_found, list_error))
+            print(expected_text(states, timer_found, list_error))
         return 0
 
     envoy = Envoy(timeout=options.http_timeout)
@@ -2057,19 +1897,17 @@ def run_once(options: argparse.Namespace) -> int:
         return 0
     run_times: dict = state.data.setdefault("run_times", {})
     units, counts, findings, starts = assess(options, now, live, run_times)
-    states, timer_found, jobs, job_found, list_error = assess_expected(
+    states, timer_found, list_error = assess_expected(
         options, now, units, live
     )
     if list_error:
         log(f"the expected timer list {options.expected} could not be read: {list_error}")
     incidents: dict = state.data.setdefault("incidents", {})
     by_service = {unit["service"]: unit for unit in units if unit.get("period")}
-    by_job = {job["name"]: job for job in jobs}
     for service in [name for name in run_times if name not in by_service]:
         run_times.pop(service)
     opened: dict[str, dict[str, str]] = {}
     opened_expected: dict[str, dict[str, str]] = {}
-    opened_jobs: dict[str, dict[str, str]] = {}
     cleared: list[str] = []
 
     for service, unit in sorted(by_service.items()):
@@ -2098,8 +1936,8 @@ def run_once(options: argparse.Namespace) -> int:
                     f"{service} {HEADLINE[kind]} cleared after {human_time(now - incident['opened_at'])}"
                 )
                 incidents.pop(key)
-    # An expected timer, and a stream job, keep their own conditions. Their keys are the timer
-    # name and `job:<name>`, never a service, so the two sets cannot collide.
+    # An expected timer keeps its own conditions. Its key is the timer name, never a service, so
+    # the two sets cannot collide.
     for name in sorted(states):
         for kind in EXPECTED_KINDS:
             key = f"{name}|{kind}"
@@ -2116,39 +1954,15 @@ def run_once(options: argparse.Namespace) -> int:
                     f"{name} {HEADLINE[kind]} cleared after {human_time(now - incident['opened_at'])}"
                 )
                 incidents.pop(key)
-    for name in sorted(by_job):
-        for kind in JOB_KINDS:
-            key = f"job:{name}|{kind}"
-            incident = incidents.get(key)
-            why = (job_found.get(name) or {}).get(kind)
-            if why:
-                if not incident:
-                    incidents[key] = {"opened_at": now, "why": why}
-                    opened_jobs.setdefault(name, {})[kind] = why
-                else:
-                    incident["why"] = why
-            elif incident:
-                cleared.append(
-                    f"stream job {name} {HEADLINE[kind]} cleared after"
-                    f" {human_time(now - incident['opened_at'])}"
-                )
-                incidents.pop(key)
     # A unit whose timer is gone cannot be judged; its conditions close with that said. A name
-    # taken out of the expected list, or a job file deleted, closes the same way: the lead who
-    # removed it decided it, and this watch says so once and forgets it.
+    # taken out of the expected list closes the same way: whoever removed it decided it, and this
+    # watch says so once and forgets it.
     for key in sorted(incidents):
         name, _, kind = key.partition("|")
         if kind in EXPECTED_KINDS:
             if name not in states:
                 cleared.append(
                     f"{name} {HEADLINE.get(kind, kind)} closed: it is no longer in {options.expected}"
-                )
-                incidents.pop(key)
-            continue
-        if kind in JOB_KINDS:
-            if name.removeprefix("job:") not in by_job:
-                cleared.append(
-                    f"{name} {HEADLINE.get(kind, kind)} closed: its job file is gone"
                 )
                 incidents.pop(key)
             continue
@@ -2161,7 +1975,7 @@ def run_once(options: argparse.Namespace) -> int:
     host = socket.gethostname()
     message = ""
     report = ""
-    any_opened = bool(opened or opened_expected or opened_jobs)
+    any_opened = bool(opened or opened_expected)
     if any_opened or cleared:
         sections = [
             f"unit-health-watch on {host} at {iso(now)}. It only reports; it changed no unit."
@@ -2181,9 +1995,6 @@ def run_once(options: argparse.Namespace) -> int:
             expected_block(name, states[name], kinds, Path(options.expected))
             for name, kinds in sorted(opened_expected.items())
         ]
-        blocks += [
-            job_block(by_job[name], kinds) for name, kinds in sorted(opened_jobs.items())
-        ]
         if blocks:
             sections.append("Opened:\n\n" + "\n\n".join(blocks))
         if cleared:
@@ -2191,8 +2002,8 @@ def run_once(options: argparse.Namespace) -> int:
         rows = [reading(unit, counts.get(unit["service"]), now, options) for unit in units]
         sections.append("Every timer now:\n" + report_text(rows, findings, now, live))
         sections.append(
-            f"The expected list ({options.expected}) and the stream jobs now:\n"
-            + expected_text(states, jobs, timer_found, job_found, list_error)
+            f"The expected list ({options.expected}) now:\n"
+            + expected_text(states, timer_found, list_error)
         )
         sections.append(f"How it judges: {Path(os.path.realpath(__file__))}.md")
         report = "\n\n".join(sections)
@@ -2213,13 +2024,8 @@ def run_once(options: argparse.Namespace) -> int:
                 for name, kinds in sorted(opened_expected.items())
                 for kind, why in kinds.items()
             ]
-            items += [
-                f"stream job {name} {HEADLINE[kind]} - {why}"
-                for name, kinds in sorted(opened_jobs.items())
-                for kind, why in kinds.items()
-            ]
             # The headline names what this run found. A run that found only a missing timer
-            # must not open with UNIT RUNS NOT COMPLETING: the lead reads the first words and
+            # must not open with UNIT RUNS NOT COMPLETING: the reader reads the first words and
             # goes to the journal of a unit that is not there.
             first_kind = next(
                 (
@@ -2227,7 +2033,6 @@ def run_once(options: argparse.Namespace) -> int:
                     for kinds in (
                         *opened.values(),
                         *opened_expected.values(),
-                        *opened_jobs.values(),
                     )
                     for kind in kinds
                 ),
@@ -2267,9 +2072,9 @@ def run_once(options: argparse.Namespace) -> int:
 
     log(
         f"checked {len(by_service)} periodic timer(s) of {len(units)},"
-        f" {len(states)} expected timer(s) and {len(jobs)} stream job(s);"
+        f" and {len(states)} expected timer(s);"
         f" open: {len(incidents)}; new:"
-        f" {sum(len(kinds) for kinds in (*opened.values(), *opened_expected.values(), *opened_jobs.values()))};"
+        f" {sum(len(kinds) for kinds in (*opened.values(), *opened_expected.values()))};"
         f" cleared: {len(cleared)}"
     )
     if not message:
@@ -2347,18 +2152,6 @@ def main() -> int:
         type=Path,
         default=DEFAULT_EXPECTED,
         help=f"the list of timers that must be enabled on this box (default {DEFAULT_EXPECTED})",
-    )
-    parser.add_argument(
-        "--stream-jobs",
-        type=Path,
-        default=DEFAULT_STREAM_JOBS,
-        help=f"the streams' job files, *.job (default {DEFAULT_STREAM_JOBS})",
-    )
-    parser.add_argument(
-        "--stream-job-state",
-        type=Path,
-        default=DEFAULT_STREAM_JOB_STATE,
-        help=f"what scripts/stream-job records per job (default {DEFAULT_STREAM_JOB_STATE})",
     )
     parser.add_argument(
         "--registry",

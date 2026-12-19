@@ -18,8 +18,9 @@
 #   3b. MemoryHigh/MemoryMax on each session-<N>.scope (big machines only), so no single
 #      unbounded login can reach that slice ceiling on its own -- one did on sami-devbox on
 #      2026-11-06, at 684 GiB, and earlyoom answered with ~500 SIGTERMs across the fleet.
-# Below them earlyoom (agent-infra's guard, `-s 100,100`) is the last-resort net, and
-# scripts/earlyoom-kill-watch tells each session what it killed. A further part once planned, a
+# Below them earlyoom (agent-infra's guard, `-s 100,100`) is the last-resort net, and the Datadog
+# monitors "Process killed (earlyoom)" and "Process killed (kernel OOM)" report its kills
+# (devbox/expected-timers.txt). A further part once planned, a
 # daemon that shed the largest session (scripts/omp-box-memory-guard), never ran past a halted
 # dry-run bake: four open defects from 2026-10-27, a false shed on a box with 135 GiB free among
 # them (git show 2d52488). It was removed on 2026-11-03, and step 4 below takes its unit off a
