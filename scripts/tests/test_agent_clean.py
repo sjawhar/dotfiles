@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import ctypes
 import errno
 import http.server
 import importlib.machinery
@@ -1760,7 +1761,8 @@ class HostScan(unittest.TestCase):
         return scan, FAKE_NS
 
     def sleeps(self) -> list[subprocess.Popen[bytes]]:
-        return [subprocess.Popen(["sleep", "120"]) for _ in range(2)]
+        # They live until the test's cleanup kills them: a scan as this user takes minutes on a busy box.
+        return [subprocess.Popen(["sleep", "infinity"]) for _ in range(2)]
 
     def test_a_namespace_is_read_through_another_process_when_its_first_has_exited(self) -> None:
         # Sol's re-review of 4b7b3815: a namespace was dropped when the process chosen to read it exited,
@@ -1817,65 +1819,178 @@ class HostScan(unittest.TestCase):
                     self.assertEqual(len(problems), 1, scan.problems)
                     self.assertIn("left it", problems[0])
 
-    def scan_with_a_reader_gone(self, reused: bool) -> Any:
+    def scan_with_a_reader_gone(self, how: str) -> tuple[Any, list[str]]:
         """The scan, with a `sleep` in a network namespace of its own (FAKE_NS) whose thread is gone by
-        the time that namespace's socket table is read, right after the host's table: killed and
-        reaped, its id then showing another namespace as a later process's would (REUSED False); or
-        its id taken by a later thread, in another namespace and with another start time (REUSED
-        True). No table is read through it."""
+        the time that namespace's socket table is read, right after the host's table, in one of these
+        ways (HOW): "exited", killed and reaped, its id then showing another namespace, as a later
+        process's would; "reused", still running, but its id showing another namespace and another
+        start time, as a later thread with that id would (it must be alive then); "joined", killed and
+        reaped while a later `sleep`, started after the scan listed /proc, is in FAKE_NS, as a child
+        that inherited a bound socket or a joiner by nsenter is, with /run/residual/agent.sock in its
+        table; "unlisted", as "joined", but /proc cannot be listed again. The scan, and whether the
+        first `sleep` was alive at the host's table. No table may be read through the first `sleep`."""
         m = load_agent_clean()
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
-        kid = subprocess.Popen(["sleep", "120"])
+        kid = subprocess.Popen(["sleep", "infinity"])
         self.addCleanup(kid.wait)
         self.addCleanup(kid.kill)
-        later = [False]
-        real_ns, real_add, real_stat = m.net_namespace, m.add_unix_sockets, m.stat_fields
+        later: list[subprocess.Popen[bytes]] = []
+        alive: list[str] = []
+        real_ns, real_add, real_stat, real_listdir = m.net_namespace, m.add_unix_sockets, m.stat_fields, os.listdir
 
-        def of_kid(src: str) -> bool:
-            return os.path.relpath(src, m.PROC).split(os.sep)[0] == str(kid.pid)
+        def of(proc: subprocess.Popen[bytes], src: str) -> bool:
+            return os.path.relpath(src, m.PROC).split(os.sep)[0] == str(proc.pid)
 
         def ns(src: str) -> str:
-            return ("net:[4026500002]" if later[0] else FAKE_NS) if of_kid(src) else real_ns(src)
+            if of(kid, src):
+                return "net:[4026500002]" if alive else FAKE_NS
+            if later and of(later[0], src):
+                return FAKE_NS
+            return real_ns(src)
 
         def add(scan: Any, table: str) -> None:
+            src = os.path.dirname(os.path.dirname(table))
             if table == os.path.join(m.PROC, "net", "unix"):  # the host's, read right before the namespaces'
-                later[0] = True
-                if not reused:
+                alive.append("alive" if kid.poll() is None else "gone")
+                if how != "reused":
                     kid.kill()
                     _ = kid.wait()
-            elif of_kid(os.path.dirname(os.path.dirname(table))):
+                if how in ("joined", "unlisted"):
+                    later.append(subprocess.Popen(["sleep", "infinity"]))
+                    self.addCleanup(later[0].wait)
+                    self.addCleanup(later[0].kill)
+            elif of(kid, src):
                 raise AssertionError(f"a table read through a thread that is gone: {table}")
+            elif later and of(later[0], src):
+                scan.add("/run/residual/agent.sock", "file")
+                return
             real_add(scan, table)
 
         def stat(pid_dir: str) -> list[str] | None:
             fields: list[str] | None = real_stat(pid_dir)
-            if reused and later[0] and fields is not None and of_kid(pid_dir):
+            if how == "reused" and alive and fields is not None and of(kid, pid_dir):
                 fields = [*fields[:19], str(int(fields[19]) + 1), *fields[20:]]
             return fields
 
+        def listdir(path: Any = ".") -> list[str]:
+            if how == "unlisted" and alive and path == m.PROC:
+                raise PermissionError(13, "Permission denied", path)
+            return real_listdir(path)
+
         scan = m.Scan()
         with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "add_unix_sockets", add), \
-                mock.patch.object(m, "stat_fields", stat):
+                mock.patch.object(m, "stat_fields", stat), mock.patch.object(m.os, "listdir", listdir):
             m.scan_host(scan)
         scan.finish()
-        return scan
+        return scan, alive
 
     def test_a_reader_gone_before_its_namespace_is_read_holds_nothing(self) -> None:
         # The first removing run on sami-devbox (2026-12-19, at 736fb007): stale-tmp stopped on "the
         # read of /proc is not complete (cannot read the unix sockets of net:[4026577591]:
         # /proc/578114/task/578114 left it)". The scan takes minutes; a thread recorded early is gone
-        # by the time its namespace's table is read, and its id can name a later process elsewhere.
-        # A gone thread holds nothing, so the read is complete.
-        for reused in (False, True):
-            with self.subTest(reused=reused):
-                scan = self.scan_with_a_reader_gone(reused)
+        # by the time its namespace's table is read, and its id can name a later thread elsewhere. A
+        # gone thread holds nothing, and with no thread in the namespace now, the read is complete.
+        for how in ("exited", "reused"):
+            with self.subTest(how=how):
+                scan, alive = self.scan_with_a_reader_gone(how)
+                self.assertEqual(alive, ["alive"])  # the scan did not outlive it
                 self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
+
+    def test_a_thread_that_came_into_a_namespace_after_the_listing_has_its_sockets_held(self) -> None:
+        # The owner proxy's review of 44edea53: when every thread seen in a namespace was gone, its
+        # table was passed over, and a later thread in it (here a `sleep` started after the scan listed
+        # /proc) had its bound socket unheld. One more pass over every thread finds it.
+        scan, _ = self.scan_with_a_reader_gone("joined")
+        self.assertIsNotNone(scan.user_of("/run/residual/agent.sock"), scan.problems)
+        self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
+
+    def test_a_look_for_a_later_thread_that_cannot_finish_makes_the_scan_incomplete(self) -> None:
+        scan, _ = self.scan_with_a_reader_gone("unlisted")
+        problems = [p for p in scan.problems if FAKE_NS in p]
+        self.assertEqual(len(problems), 1, scan.problems)
+        self.assertIn("the look for a thread now in them is not complete: cannot list /proc", problems[0])
+        self.assertIsNone(scan.user_of("/run/residual/agent.sock"))
+
+    def test_an_id_reused_between_the_namespace_and_start_time_reads_fails_closed(self) -> None:
+        # The owner proxy's review of 44edea53: the thread's start time was read before its namespace.
+        # An id reused between the two reads then recorded the later thread's namespace with the
+        # earlier thread's start time, and the earlier thread's namespace not at all. Read after the
+        # namespace, the start time is the later thread's: in the earlier namespace it is a live
+        # thread that left, and the scan is incomplete.
+        m = load_agent_clean()
+        if not m.REAL_PROC:
+            self.skipTest("needs the real /proc")
+        kid = subprocess.Popen(["sleep", "infinity"])
+        self.addCleanup(kid.wait)
+        self.addCleanup(kid.kill)
+        task = os.path.join(m.PROC, str(kid.pid), "task", str(kid.pid))
+        reused: list[bool] = []  # the id names the later thread from the first read of the two on
+        real_ns, real_start, real_add = m.net_namespace, m.start_time, m.add_unix_sockets
+
+        def ns(src: str) -> str:
+            if src != task:
+                return real_ns(src)
+            later = bool(reused)
+            reused.append(True)
+            return "net:[4026500003]" if later else FAKE_NS
+
+        def start(src: str) -> str:
+            if src != task:
+                return real_start(src)
+            later = bool(reused)
+            reused.append(True)
+            return str(int(real_start(src)) + (1 if later else 0))
+
+        def add(scan: Any, table: str) -> None:
+            if not table.startswith(task + "/"):
+                real_add(scan, table)
+
+        scan = m.Scan()
+        with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "start_time", start), \
+                mock.patch.object(m, "add_unix_sockets", add):
+            m.scan_host(scan)
+        scan.finish()
+        problems = [p for p in scan.problems if FAKE_NS in p]
+        self.assertEqual(len(problems), 1, scan.problems)
+        self.assertIn("left it", problems[0])
+
+    def test_openat2_tries_again_while_the_kernel_answers_eagain(self) -> None:
+        # A root run at 44edea53 stopped on "/usr/local/bin/azurite-blob ... [Errno 11] Resource
+        # temporarily unavailable": openat2(2) answers EAGAIN under RESOLVE_IN_ROOT when a rename or
+        # mount races a `..` in the lookup, and says to try again. It is tried OPENAT2_TRIES times.
+        m = load_agent_clean()
+        real = m.LIBC
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve() / "f"
+            _ = target.write_text("x", encoding="utf-8")
+            for fails, answers in ((3, "stat"), (m.OPENAT2_TRIES, "EAGAIN")):
+                with self.subTest(fails=fails):
+                    calls = [0]
+
+                    class Flaky:
+                        def syscall(self, *args: Any, fails: int = fails) -> int:
+                            calls[0] += 1
+                            if calls[0] <= fails:
+                                _ = ctypes.set_errno(errno.EAGAIN)
+                                return -1
+                            return int(real.syscall(*args))
+
+                    with mock.patch.object(m, "LIBC", Flaky()):
+                        if answers == "stat":
+                            st = m.stat_in_root("/proc/self/root", str(target))
+                            self.assertEqual((st.st_dev, st.st_ino), (target.stat().st_dev, target.stat().st_ino))
+                            self.assertEqual(calls[0], fails + 1)
+                        else:
+                            with self.assertRaises(OSError) as raised:
+                                _ = m.stat_in_root("/proc/self/root", str(target))
+                            self.assertEqual(raised.exception.errno, errno.EAGAIN)
+                            self.assertEqual(calls[0], m.OPENAT2_TRIES)
 
     def test_a_thread_in_a_namespace_of_its_own_has_its_table_read(self) -> None:
         # Sol's re-review of 586869e6: only the main thread's network namespace was read.
-        code = ("import threading, time\n"
-                "threading.Thread(target=time.sleep, args=(120,)).start(); print('ok', flush=True); time.sleep(120)\n")
+        code = ("import threading\n"
+                "threading.Thread(target=threading.Event().wait).start(); print('ok', flush=True); threading.Event().wait()\n")
         kid = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
         assert kid.stdout is not None
         self.assertEqual(kid.stdout.readline().strip(), b"ok")
@@ -1930,7 +2045,7 @@ class HostScan(unittest.TestCase):
         m = load_agent_clean()
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
-        kid = subprocess.Popen(["sleep", "120"])
+        kid = subprocess.Popen(["sleep", "infinity"])
         self.addCleanup(kid.wait)
         self.addCleanup(kid.kill)
         real_readlink, real_mountinfo = os.readlink, m.mountinfo
@@ -1961,7 +2076,7 @@ class HostScan(unittest.TestCase):
                 self.skipTest("needs the real /proc")
             code = ("import ctypes, sys, threading, time\n"
                     "path = sys.stdin.readline().strip()\n"
-                    "def work():\n    f = open(path); time.sleep(120)\n"
+                    "def work():\n    f = open(path); threading.Event().wait()\n"
                     "threading.Thread(target=work).start(); time.sleep(0.5)\n"
                     "ctypes.CDLL(None).pthread_exit(None)\n")
             kid = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, text=True)
@@ -3909,7 +4024,7 @@ class HostScan(unittest.TestCase):
             point = max((pt for pt in host if str(boxed) == pt or str(boxed).startswith(pt.rstrip("/") + "/")), key=len)
             dev, root = host[point].dev, host[point].root
             within = root.rstrip("/") + str(boxed)[len(point.rstrip("/")):]
-            kid = subprocess.Popen(["sleep", "120"])
+            kid = subprocess.Popen(["sleep", "infinity"])
             self.addCleanup(kid.wait)
             self.addCleanup(kid.kill)
             real_readlink, real_mountinfo = os.readlink, m.mountinfo
@@ -3947,7 +4062,7 @@ class HostScan(unittest.TestCase):
         for error in (FileNotFoundError(2, "No such file or directory"), ProcessLookupError(3, "No such process")):
             for exits in (True, False):
                 with self.subTest(error=type(error).__name__, exits=exits):
-                    kid = subprocess.Popen(["sleep", "120"])
+                    kid = subprocess.Popen(["sleep", "infinity"])
                     self.addCleanup(kid.wait)
                     self.addCleanup(kid.kill)
                     real_readlink = os.readlink
