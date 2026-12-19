@@ -40,8 +40,22 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   exiting during the read, and a live thread that cannot be read makes the scan incomplete;
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
   ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. The
-  table of every network namespace any thread is in is read through a live thread in it, the next
-  one if that one exits or is no longer in the namespace after the read;
+  table of every network namespace any thread is in is read through a thread the scan saw in it,
+  checked to be in the namespace before and after the read. A thread that left gives way to the next
+  one; so does a thread gone by then (exited, exiting, or its id taken by a later thread, which may
+  be in another namespace), which holds nothing. When every thread the scan saw in a namespace is
+  gone or has left it (dockerd's threads go back from a container's namespace), a pass over every
+  thread on the box looks for one now in it (a child that inherited a bound socket, a joiner by
+  `nsenter` or `docker exec`) and reads the table through it the same way; while the threads a pass
+  found are gone or have left before the read, another pass follows, up to 3 in all. A namespace no
+  thread is in now is passed over when every thread the scan saw in it is gone, since nobody is left
+  to hold a socket there (a short-lived container that exits during the scan). The scan is
+  incomplete when a live thread's table cannot be read; when a live thread seen in the namespace
+  left it and no thread is in it now, since a namespace kept alive only by a socket's handle or a
+  bound nsfs can hold a bound path no thread can show; when the table is still unread after the 3
+  passes; or when a pass cannot finish: it cannot list `/proc` or a process's threads, or cannot
+  read a live thread's namespace or state (without root, another user's thread, whose namespace the
+  kernel does not let this user read, is passed over);
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount namespace gives it
   (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the
@@ -73,11 +87,10 @@ it was about, and the run exits 1. What processes hold is read for this user's p
 `/proc`; run as root, that one read covers every process in every container too. A container's
 process names its paths as its mount namespace sees them, so each is also held at the host path that
 namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
-process names is looked up through its own root; a lookup the kernel answers with `EAGAIN` (a rename
-or mount raced a `..` on the way, as in an npm bin's relative link) is tried 5 times before the read
-counts as not complete. A network namespace's unix sockets are read through a thread in it; when every
-thread seen in it has left it (dockerd's threads go back from a container's namespace), it is read
-through a thread in it now, and with none left the read is not complete. A process
+process names is looked up through its own root. Every `openat2` lookup the kernel answers with
+`EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link) is tried 5
+times in all, after pauses of 50, 100, 200 and 200 ms, before the read counts as not complete. A
+network namespace's unix sockets are read as the list above says. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
 memory, files and working directory), holds nothing and is skipped. A process's open files and maps
 are read one at a time, so a handle can move while they are read: after its fd tables and maps are

@@ -22,9 +22,15 @@ whole, and in its pieces split at `=`, `:` and `,`; a piece of PATH_MAX bytes or
 kernel refuses whole by its length alone, is only walked part by part, as `mkdir -p` or `rm -r`
 follows it),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
-table of every network namespace any thread is in is read through a live thread in it, one that is
-still in it after the read). Run as root, that one read of the host's /proc covers every
-container's processes too (every agent box is one). A process in another root or pid namespace
+table of every network namespace any thread is in is read through a thread seen in it, one that is
+in it before and after the read; a thread gone by then, or whose id a later thread has, holds
+nothing; when every thread seen in a namespace is gone or has left it, up to 3 passes over every
+thread look for one now in it, and with none in it the namespace is passed over when every thread
+seen in it is gone, and the read is not complete when a live one left it: namespace_tables).
+Every openat2 lookup (stat_in_root's in a process's root, walk_from's) the kernel answers with
+EAGAIN, a rename or mount racing a `..`, is tried 5 times, after pauses of EAGAIN_PAUSES.
+Run as root, that one read of the host's /proc covers every container's processes too (every agent
+box is one). A process in another root or pid namespace
 than this one's (a container's, a chrooted sandbox such as Chrome's) is read as any other, and a
 name of it that cannot be placed on the host is no reason the read is incomplete: a name the kernel
 gives outside its root has its object held by the device and inode a stat through its link gives (a
@@ -312,7 +318,7 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable
 from typing import NamedTuple
 
 ROOT = os.geteuid() == 0
@@ -720,6 +726,23 @@ def exited(pid_dir: str) -> bool:
     state cannot be read counts as alive."""
     try:
         return live_dir(pid_dir) is None
+    except OSError:
+        return False
+
+
+def start_time(task_dir: str) -> str:
+    """The start time (stat field 22) of the thread at TASK_DIR, which tells it from a later thread
+    the kernel gives the same id; empty when it is gone. OSError when its state cannot be read."""
+    fields = stat_fields(task_dir)
+    return fields[19] if fields is not None and len(fields) > 19 else ""
+
+
+def task_gone(task_dir: str, start: str) -> bool:
+    """True when the thread at TASK_DIR is no longer the one that started at START (start_time): it
+    is gone or leaving (`leaving`), or its id names a later thread now, as the kernel reuses ids. Such
+    a thread holds nothing. One whose state cannot be read counts as live and the same."""
+    try:
+        return leaving(task_dir) or (bool(start) and start_time(task_dir) not in ("", start))
     except OSError:
         return False
 
@@ -1239,6 +1262,131 @@ def add_unix_sockets(scan: Scan, table: str) -> None:
 def net_namespace(src: str) -> str:
     """The network namespace the process or thread at SRC is in."""
     return os.readlink(os.path.join(src, "ns", "net"))
+
+
+class TableRead(NamedTuple):
+    """What came of reading a namespace's unix socket table (namespace_table): READ when it was read;
+    else ERROR, why a live thread's table cannot be read, which makes the scan incomplete; else LEFT,
+    the live thread that left the namespace, which may still hold sockets bound in it, or "" when every
+    thread tried is gone."""
+    read: bool
+    error: str
+    left: str
+
+
+def namespace_table(scan: Scan, namespace: str, members: list[tuple[str, str]]) -> TableRead:
+    """The unix socket table of NAMESPACE, read into SCAN through the first of MEMBERS (thread
+    directory, start time) that is in it before and after the read, since a thread's table is its
+    namespace's only while it stays there. One that left gives way to the next; so does one that is
+    gone by then (exited, leaving, or its id taken by a later thread: task_gone), which holds nothing."""
+    left = ""
+    for src, start in members:
+        table = os.path.join(src, "net", "unix")
+        try:
+            if net_namespace(src) == namespace:
+                add_unix_sockets(scan, table)
+                if net_namespace(src) == namespace:
+                    return TableRead(True, "", "")
+            if task_gone(src, start):
+                continue
+            left = f"{src} left it"
+        except OSError as e:
+            if not task_gone(src, start):
+                return TableRead(False, f"{table}: {e}", "")
+    return TableRead(False, "", left)
+
+
+def threads_in(namespaces: set[str]) -> tuple[dict[str, list[tuple[str, str]]], str]:
+    """Each live thread now in one of NAMESPACES, with its start time, by namespace, from one pass
+    over PROC/*/task/*/ns/net; and why the pass is not complete, or "". A process or thread that exits
+    meanwhile is passed over; not root, so is one whose namespace the kernel does not let this user
+    read (another user's), as the scan passes over what it holds. Any other error makes the pass not
+    complete: listing PROC or a process's threads, reading a thread's namespace, or its state."""
+    found: dict[str, list[tuple[str, str]]] = {}
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError as e:
+        return found, f"cannot list {PROC}: {e}"
+    for pid in pids:
+        try:
+            tids = os.listdir(os.path.join(PROC, pid, "task"))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as e:
+            return found, f"cannot list the threads of process {pid}: {e}"
+        for tid in tids:
+            task = os.path.join(PROC, pid, "task", tid)
+            try:
+                namespace = net_namespace(task)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError as e:
+                if ROOT:
+                    return found, f"cannot read the network namespace of {task}: {e}"
+                continue
+            except OSError as e:
+                return found, f"cannot read the network namespace of {task}: {e}"
+            if namespace not in namespaces:
+                continue
+            try:
+                if not leaving(task):
+                    found.setdefault(namespace, []).append((task, start_time(task)))
+            except OSError as e:
+                return found, f"cannot read the state of {task}: {e}"
+    return found, ""
+
+
+# How many passes over every thread (threads_in) look for a thread to read a namespace's table through,
+# when every thread tried in it is gone or has left before its table could be read.
+NAMESPACE_PASSES = 3
+
+
+def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -> None:
+    """The unix socket table of each of NAMESPACES, read through the threads the scan saw in it
+    (namespace_table). One whose threads are all gone or have left by then (dockerd's threads enter a
+    container's namespace and go back: on sami-devbox on 2026-12-19 that stopped scratch-mktemp,
+    INFRA-9309) may have another thread in it now, one that came after the scan listed PROC (a child
+    that inherited a bound socket, a joiner by nsenter or docker exec): a pass over every
+    thread (threads_in) looks for one and reads the table through it, and another pass follows while
+    the threads a pass found are gone or have left before the read, up to NAMESPACE_PASSES passes in
+    all. A namespace no thread is in now is passed over when every thread seen in it is gone (exited,
+    leaving, or its id taken by a later thread), since nobody is left to hold a socket there; it
+    makes the scan incomplete when a live thread seen in it left it, since a namespace kept alive only
+    by a socket's handle (that thread may hold one) or a bound nsfs can hold a bound path no thread
+    can show. A table a live thread cannot give, a pass that cannot finish, or a table still unread
+    after the last pass, makes the scan incomplete too; each is said in SCAN's problems."""
+    unread: dict[str, str] = {}  # namespace: the live thread that left it, or "" when all are gone
+    for namespace, members in namespaces.items():
+        got = namespace_table(scan, namespace, members)
+        if got.error:
+            scan.problems.append(f"cannot read the unix sockets of {namespace}: {got.error}")
+        elif not got.read:
+            unread[namespace] = got.left
+    for _ in range(NAMESPACE_PASSES):
+        if not unread:
+            return
+        found, why = threads_in(set(unread))
+        if why:
+            scan.problems.append(f"cannot read the unix sockets of {', '.join(unread)}: no thread seen in them is "
+                                 f"there now, and the look for a thread now in them is not complete: {why}")
+            return
+        for namespace, left in list(unread.items()):
+            if namespace not in found:
+                if left:
+                    scan.problems.append(f"cannot read the unix sockets of {namespace}: {left}, "
+                                         "and no thread is in it now")
+                del unread[namespace]
+                continue
+            got = namespace_table(scan, namespace, found[namespace])
+            if got.error:
+                scan.problems.append(f"cannot read the unix sockets of {namespace}: {got.error}")
+            if got.read or got.error:
+                del unread[namespace]
+            elif got.left:
+                unread[namespace] = got.left
+    for namespace in unread:
+        scan.problems.append(f"cannot read the unix sockets of {namespace}: the threads in it were gone, or left it, "
+                             f"before its table could be read, in {NAMESPACE_PASSES} passes over every thread")
 
 
 def unescape(field: str) -> str:
@@ -1824,9 +1972,11 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
 
 def scan_host(scan: Scan) -> None:
     """This user's processes, read whole; of the rest, only their arguments; and every bound unix
-    socket of the network namespaces its threads are in: each namespace's table is read through one
-    of the threads read in it, the next one when that one has exited or left the namespace, and a
-    table that cannot be read while its thread lives makes the scan incomplete.
+    socket of the network namespaces its threads are in (namespace_tables): each namespace's table
+    is read through one of the threads read in it, the next one when that one is gone (exited,
+    leaving, or its id names a later thread: start_time) or has left the namespace; when all are,
+    passes over every thread look for one now in it; with none in it, the namespace is passed over
+    when every thread seen in it is gone, and the read is not complete when a live one left it.
 
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
@@ -1845,8 +1995,9 @@ def scan_host(scan: Scan) -> None:
     me = os.getuid()
     whose = "" if ROOT else ", this user's"
     seen_self = False
-    # Each network namespace other than this process's, and the processes read in it, in order.
-    namespaces: dict[str, list[str]] = {}
+    # Each network namespace other than this process's, and the threads read in it, in order, each
+    # with its start time (start_time), so a thread gone by the time the table is read is told apart.
+    namespaces: dict[str, list[tuple[str, str]]] = {}
     own = ""
     if REAL_PROC:
         try:
@@ -2114,8 +2265,11 @@ def scan_host(scan: Scan) -> None:
     def thread_namespace(task: str) -> None:
         if REAL_PROC:  # a thread may have joined a network namespace of its own (setns)
             namespace = net_namespace(task)
+            # Read after the namespace: an id reused between the two reads gives the later thread's
+            # start time, so that thread counts as the same and, in another namespace, as one that left.
+            start = start_time(task)
             if namespace != own:
-                namespaces.setdefault(namespace, []).append(task)
+                namespaces.setdefault(namespace, []).append((task, start))
 
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
@@ -2249,65 +2403,9 @@ def scan_host(scan: Scan) -> None:
         add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
     except OSError as e:
         scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
-    for namespace, members in namespaces.items():
-        # A thread's table is its namespace's only while it stays in it, so its namespace is read
-        # before and after; one that left gives way to the next thread. When every thread read in it
-        # has exited, nobody is left to hold a socket there.
-        done, why, left = read_namespace_table(scan, namespace, members)
-        if not done and left:
-            # Every thread read in it has left it, as a Go program's (dockerd's) enter a container's
-            # namespace and go back: on sami-devbox on 2026-12-19 that stopped scratch-mktemp
-            # (INFRA-9309). The threads in it now are looked up, and its table read through one. With
-            # none in it, the read is not complete, as before: a namespace kept alive only by a
-            # socket's handle or a bound nsfs can hold a bound path no thread can show.
-            done, again, left_again = read_namespace_table(scan, namespace, threads_in(namespace))
-            if not done:
-                why = again if again and not left_again else f"{why}, and no thread is in it now"
-        if not done and why:
-            scan.problems.append(f"cannot read the unix sockets of {namespace}: {why}")
+    namespace_tables(scan, namespaces)
     if REAL_PROC and not seen_self:
         scan.problems.append("the scan of /proc did not list this process")
-
-
-def read_namespace_table(scan: Scan, namespace: str, threads: Iterable[str]) -> tuple[bool, str, bool]:
-    """NAMESPACE's unix sockets added to SCAN, read through the first of THREADS that stays in it
-    while its table is read: whether one did; why not, the last thread that left it or the error a
-    live one gave; and whether that is a thread that left. A thread that has exited is passed over."""
-    why, left = "", False
-    for src in threads:
-        table = os.path.join(src, "net", "unix")
-        try:
-            if net_namespace(src) == namespace:
-                add_unix_sockets(scan, table)
-                if net_namespace(src) == namespace:
-                    return True, "", False
-            why, left = f"{src} left it", True
-        except OSError as e:
-            if not exited(src):
-                return False, f"{table}: {e}", False
-    return False, why, left
-
-
-def threads_in(namespace: str) -> Iterator[str]:
-    """Each thread in the network namespace NAMESPACE now (/proc/<pid>/task/<tid>), from a fresh walk
-    of /proc; a process or thread gone meanwhile is passed over."""
-    try:
-        pids = [p for p in os.listdir(PROC) if p.isdigit()]
-    except OSError:
-        return
-    for pid in pids:
-        tasks = os.path.join(PROC, pid, "task")
-        try:
-            tids = os.listdir(tasks)
-        except OSError:
-            continue
-        for tid in tids:
-            task = os.path.join(tasks, tid)
-            try:
-                if net_namespace(task) == namespace:
-                    yield task
-            except OSError:
-                continue
 
 
 def scan_processes() -> Scan:
@@ -2529,55 +2627,37 @@ class OpenHow(ctypes.Structure):
 
 # One open_how for each set of RESOLVE flags openat2 is called with, made once (the call only reads it).
 HOWS: dict[int, OpenHow] = {}
+# The pauses before each further try of a lookup openat2 answers with EAGAIN: 5 tries in all. Under
+# RESOLVE_IN_ROOT or RESOLVE_BENEATH the kernel answers EAGAIN when it cannot be sure a `..` on the way
+# stayed in the root (a rename or mount anywhere raced it), and openat2(2) says the caller may retry.
+# A container's npm bin links are relative, with `..`: on sami-devbox on 2026-12-19, 103 of 2,000
+# lookups of one's /usr/local/bin/azurite-blob answered EAGAIN and every retry passed, while the read
+# that met it first stopped session-tmp and scratch-mktemp (INFRA-9309).
+EAGAIN_PAUSES = (0.05, 0.1, 0.2, 0.2)
 
 
-def openat2(dirfd: int, path: str, resolve: int) -> int:
-    """An O_PATH fd on PATH, looked up from the directory handle DIRFD by openat2(2) with the RESOLVE
-    flags (an absolute PATH, under RESOLVE_IN_ROOT, from DIRFD as the root). OSError; ENOSYS when the
-    kernel has no openat2 (Linux before 5.6)."""
+def openat2_call(dirfd: int, path: str, resolve: int) -> int:
+    """One openat2(2) call: an O_PATH fd on PATH, looked up from the directory handle DIRFD with the
+    RESOLVE flags. OSError with the kernel's errno."""
     how = HOWS.get(resolve)
     if how is None:
         how = HOWS[resolve] = OpenHow(os.O_PATH | os.O_CLOEXEC, 0, resolve)
-    fd = LIBC.syscall(ctypes.c_long(OPENAT2), ctypes.c_int(dirfd), ctypes.c_char_p(os.fsencode(path)), ctypes.byref(how),
-                      ctypes.c_size_t(ctypes.sizeof(how)))
+    fd = LIBC.syscall(ctypes.c_long(OPENAT2), ctypes.c_int(dirfd), ctypes.c_char_p(os.fsencode(path)),
+                      ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
     if fd < 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), path)
     return fd
 
 
-# The pauses before each further try of a lookup openat2 answers with EAGAIN (stat_in_root): 5 tries.
-EAGAIN_PAUSES = (0.05, 0.1, 0.2, 0.2)
-
-
-def stat_in_root(root_link: str, path: str) -> os.stat_result:
-    """PATH as the process whose root ROOT_LINK (/proc/<tid>/root) leads to sees it: openat2(2)
-    with RESOLVE_IN_ROOT from that root, so an absolute symlink on the way resolves against its root,
-    not this process's (as a plain /proc/<tid>/root/PATH would). OSError; ENOSYS when the kernel has
-    no openat2 (Linux before 5.6).
-
-    EAGAIN, which openat2 answers when it cannot be sure a `..` on the way stayed in the root (a rename
-    or mount anywhere raced it) and says the caller may retry, is tried again after each pause of
-    EAGAIN_PAUSES; after the last, it is raised, naming the tries. A container's npm bin links are
-    relative, with `..`: on sami-devbox on 2026-12-19, 103 of 2,000 lookups of one's
-    /usr/local/bin/azurite-blob answered EAGAIN and every retry passed, while the read that met it
-    first stopped session-tmp and scratch-mktemp (INFRA-9309)."""
-    rootfd = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        fd = openat2_in_root(rootfd, path.lstrip("/") or ".")
-        try:
-            return os.fstat(fd)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(rootfd)
-
-
-def openat2_in_root(rootfd: int, path: str) -> int:
-    """openat2(ROOTFD, PATH, RESOLVE_IN_ROOT), tried again on EAGAIN (stat_in_root)."""
+def openat2(dirfd: int, path: str, resolve: int) -> int:
+    """An O_PATH fd on PATH, looked up from the directory handle DIRFD by openat2(2) with the RESOLVE
+    flags (an absolute PATH, under RESOLVE_IN_ROOT, from DIRFD as the root): openat2_call, tried again
+    after each pause of EAGAIN_PAUSES while it answers EAGAIN; after the last, EAGAIN is raised, naming
+    the tries. OSError; ENOSYS when the kernel has no openat2 (Linux before 5.6)."""
     for tries, pause in enumerate((*EAGAIN_PAUSES, None), 1):
         try:
-            return openat2(rootfd, path, RESOLVE_IN_ROOT)
+            return openat2_call(dirfd, path, resolve)
         except OSError as e:
             if e.errno != errno.EAGAIN:
                 raise
@@ -2585,6 +2665,22 @@ def openat2_in_root(rootfd: int, path: str) -> int:
                 raise OSError(errno.EAGAIN, f"{os.strerror(errno.EAGAIN)} ({tries} tries)", path) from e
             time.sleep(pause)
     raise AssertionError("unreachable: the last try raises")
+
+
+def stat_in_root(root_link: str, path: str) -> os.stat_result:
+    """PATH as the process whose root ROOT_LINK (/proc/<tid>/root) leads to sees it: openat2(2)
+    with RESOLVE_IN_ROOT from that root, so an absolute symlink on the way resolves against its root,
+    not this process's (as a plain /proc/<tid>/root/PATH would), tried again on EAGAIN (openat2).
+    OSError; ENOSYS when the kernel has no openat2 (Linux before 5.6)."""
+    rootfd = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fd = openat2(rootfd, path.lstrip("/") or ".", RESOLVE_IN_ROOT)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(rootfd)
 
 
 def rename_noreplace(src: str, dst: str, dst_dir: int = AT_FDCWD, src_dir: int = AT_FDCWD) -> None:
