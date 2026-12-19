@@ -1780,6 +1780,51 @@ class HostScan(unittest.TestCase):
                     self.assertEqual(len(problems), 1, scan.problems)
                     self.assertIn("left it", problems[0])
 
+    def leaving_readers(self, joins: bool) -> tuple[Any, str, list[str]]:
+        """Two `sleep`s in the fake namespace each leave it as its table is read (as dockerd's threads go
+        back from a container's namespace). A third, outside it during the scan, joins it then when
+        JOINS. The scan, its fake namespace, and the tables read."""
+        kids = [subprocess.Popen(["sleep", "900"]) for _ in range(3)]  # alive through a slow machine's scan
+        members, late = {kids[0].pid, kids[1].pid}, kids[2].pid
+        moved: set[int] = set()
+        read: list[str] = []
+
+        def add(scan: Any, table: str, kid: subprocess.Popen[bytes]) -> None:
+            read.append(table)
+            if kid.pid in members:
+                moved.add(kid.pid)  # back to its own namespace while its table is read
+                scan.add("/run/wrong-namespace/agent.1", "file")
+                return
+            scan.add("/run/elsewhere/agent.1", "file")
+
+        def fake_for(kid: subprocess.Popen[bytes], src: str) -> str | None:
+            if kid.pid in moved:
+                return "net:[4026500001]"
+            if kid.pid == late:
+                return FAKE_NS if joins and moved == members else None
+            return FAKE_NS
+
+        scan, fake = self.run_scan(add, kids, fake_for)
+        return scan, fake, read
+
+    def test_a_namespace_every_member_left_is_read_through_a_thread_in_it_now(self) -> None:
+        # On sami-devbox on 2026-12-19 a dockerd thread seen in a container's namespace had gone back
+        # by the time its table was read, and scratch-mktemp stopped (INFRA-9309). The threads in the
+        # namespace now are looked up, and its table read through one of them.
+        scan, fake, read = self.leaving_readers(joins=True)
+        self.assertEqual(len(read), 3, read)
+        self.assertEqual([p for p in scan.problems if fake in p], [])
+        self.assertIsNotNone(scan.user_of("/run/elsewhere/agent.1"), scan.problems)
+
+    def test_a_namespace_every_member_left_and_no_thread_is_in_stops_the_scan(self) -> None:
+        # A namespace kept alive only by a socket's handle or a bound nsfs can hold a bound path no
+        # thread shows: with no thread in it, the scan is not complete, as before.
+        scan, fake, read = self.leaving_readers(joins=False)
+        self.assertEqual(len(read), 2, read)
+        problems = [p for p in scan.problems if fake in p]
+        self.assertEqual(len(problems), 1, scan.problems)
+        self.assertIn("left it, and no thread is in it now", problems[0])
+
     def test_a_thread_in_a_namespace_of_its_own_has_its_table_read(self) -> None:
         # Sol's re-review of 586869e6: only the main thread's network namespace was read.
         code = ("import threading, time\n"
@@ -6582,6 +6627,83 @@ class InProcess(unittest.TestCase):
             step = self.folders(folder)
         self.assertTrue(folder.exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    # --- a lookup openat2 answers with EAGAIN (INFRA-9309) -------------------------------------------
+    # openat2(RESOLVE_IN_ROOT) answers EAGAIN when it cannot be sure a `..` on the way stayed in the
+    # root (a rename or mount raced it), and says the caller may retry (openat2(2)). A container's npm
+    # bin links are relative, with `..`: on sami-devbox on 2026-12-19, 103 of 2,000 lookups of one's
+    # /usr/local/bin/azurite-blob answered EAGAIN, every retry passed, and session-tmp and
+    # scratch-mktemp had stopped on the first.
+
+    def removal_through_flaky_lookups(self, fails: int) -> tuple[Any, Path, list[str], str]:
+        """session-tmp on one dead folder, its reads of a scratch /proc whose process 4242, in another
+        mount namespace, names /workspace/bin/tool, a relative link with `..`; the first FAILS lookups
+        in its root answer EAGAIN. The step, the folder, the paths looked up, and what was said."""
+        view = self.root / "viewroot"
+        (view / "workspace" / "lib").mkdir(parents=True)
+        _ = (view / "workspace" / "lib" / "tool.js").write_text("x", encoding="utf-8")
+        (view / "workspace" / "bin").mkdir()
+        (view / "workspace" / "bin" / "tool").symlink_to("../lib/tool.js")
+        st = os.stat(self.root)
+        dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+        proc = HostScan.real_mount_proc(self.root / "proc", self.root, Path("/dev/null"), "0")
+        d = proc / "4242"
+        for at in (d, d / "task" / "4242"):
+            (at / "ns").mkdir()
+            (at / "ns" / "mnt").symlink_to("mnt:[7]")
+            (at / "root").unlink()
+            (at / "root").symlink_to(view)
+        _ = (d / "cmdline").write_bytes(b"node\0/workspace/bin/tool\0")
+        _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                         encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": str(self.root),
+                                          "AGENT_CLEAN_PROC_LINKS": "1"}):
+            loaded = load_agent_clean()
+        real_openat2 = loaded.openat2
+        asked: list[str] = []
+
+        def openat2(dirfd: int, path: str, resolve: int) -> int:
+            if resolve == loaded.RESOLVE_IN_ROOT:  # stat_in_root's lookup in a process's root
+                asked.append(path)
+                if len(asked) <= fails:
+                    raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN), path)
+            return real_openat2(dirfd, path, resolve)
+
+        real_scan_host = loaded.scan_host
+
+        def scan_host(scan: Any) -> None:
+            # As this user: ROOT=True below only lets live_read run. Read as root, the machine's own
+            # mounts (a container's overlay) would fail this user's stat and stop every step.
+            with mock.patch.object(loaded, "ROOT", False), mock.patch.object(loaded, "openat2", side_effect=openat2):
+                real_scan_host(scan)
+
+        def reads(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 0), \
+                    mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "box_uid", return_value=os.getuid()), \
+                    mock.patch.object(loaded, "scan_host", side_effect=scan_host):
+                return loaded.live_read(step, quiet=quiet)
+
+        folder = self.root / "sessions" / "dead"
+        (folder / "x").mkdir(parents=True)
+        out = io.StringIO()
+        with mock.patch.object(self.m, "live_read", side_effect=reads), contextlib.redirect_stdout(out):
+            step = self.folders(folder)
+        return step, folder, asked, out.getvalue()
+
+    def test_a_lookup_that_answers_eagain_twice_is_tried_again_and_the_folder_goes(self) -> None:
+        step, folder, asked, said = self.removal_through_flaky_lookups(fails=2)
+        self.assertEqual(asked[:3], ["workspace/bin/tool"] * 3, said)
+        self.assertNotIn("cannot be looked up in its view", said)
+        self.assertFalse(folder.exists(), said)
+        self.assertEqual(step.removed, 1, said)
+
+    def test_a_lookup_that_always_answers_eagain_stops_the_step_after_5_tries(self) -> None:
+        step, folder, asked, said = self.removal_through_flaky_lookups(fails=1_000_000)
+        self.assertEqual(asked, ["workspace/bin/tool"] * 5, said)
+        self.assertIn("/workspace/bin/tool, which the process at", said)
+        self.assertIn("cannot be looked up in its view: [Errno 11] Resource temporarily unavailable (5 tries)", said)
+        self.assertTrue((folder / "x").is_dir(), said)
+        self.assertEqual((step.removed, step.stopped), (0, True), said)
 
     def pressure(self, full: float) -> None:
         _ = (self.root / "pressure").write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"

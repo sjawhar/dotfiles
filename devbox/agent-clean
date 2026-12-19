@@ -312,7 +312,7 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import NamedTuple
 
 ROOT = os.geteuid() == 0
@@ -2253,24 +2253,61 @@ def scan_host(scan: Scan) -> None:
         # A thread's table is its namespace's only while it stays in it, so its namespace is read
         # before and after; one that left gives way to the next thread. When every thread read in it
         # has exited, nobody is left to hold a socket there.
-        done, why = False, ""
-        for src in members:
-            table = os.path.join(src, "net", "unix")
-            try:
-                if net_namespace(src) == namespace:
-                    add_unix_sockets(scan, table)
-                    if net_namespace(src) == namespace:
-                        done = True
-                        break
-                why = f"{src} left it"
-            except OSError as e:
-                if not exited(src):
-                    why = f"{table}: {e}"
-                    break
+        done, why, left = read_namespace_table(scan, namespace, members)
+        if not done and left:
+            # Every thread read in it has left it, as a Go program's (dockerd's) enter a container's
+            # namespace and go back: on sami-devbox on 2026-12-19 that stopped scratch-mktemp
+            # (INFRA-9309). The threads in it now are looked up, and its table read through one. With
+            # none in it, the read is not complete, as before: a namespace kept alive only by a
+            # socket's handle or a bound nsfs can hold a bound path no thread can show.
+            done, again, left_again = read_namespace_table(scan, namespace, threads_in(namespace))
+            if not done:
+                why = again if again and not left_again else f"{why}, and no thread is in it now"
         if not done and why:
             scan.problems.append(f"cannot read the unix sockets of {namespace}: {why}")
     if REAL_PROC and not seen_self:
         scan.problems.append("the scan of /proc did not list this process")
+
+
+def read_namespace_table(scan: Scan, namespace: str, threads: Iterable[str]) -> tuple[bool, str, bool]:
+    """NAMESPACE's unix sockets added to SCAN, read through the first of THREADS that stays in it
+    while its table is read: whether one did; why not, the last thread that left it or the error a
+    live one gave; and whether that is a thread that left. A thread that has exited is passed over."""
+    why, left = "", False
+    for src in threads:
+        table = os.path.join(src, "net", "unix")
+        try:
+            if net_namespace(src) == namespace:
+                add_unix_sockets(scan, table)
+                if net_namespace(src) == namespace:
+                    return True, "", False
+            why, left = f"{src} left it", True
+        except OSError as e:
+            if not exited(src):
+                return False, f"{table}: {e}", False
+    return False, why, left
+
+
+def threads_in(namespace: str) -> Iterator[str]:
+    """Each thread in the network namespace NAMESPACE now (/proc/<pid>/task/<tid>), from a fresh walk
+    of /proc; a process or thread gone meanwhile is passed over."""
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError:
+        return
+    for pid in pids:
+        tasks = os.path.join(PROC, pid, "task")
+        try:
+            tids = os.listdir(tasks)
+        except OSError:
+            continue
+        for tid in tids:
+            task = os.path.join(tasks, tid)
+            try:
+                if net_namespace(task) == namespace:
+                    yield task
+            except OSError:
+                continue
 
 
 def scan_processes() -> Scan:
@@ -2509,20 +2546,45 @@ def openat2(dirfd: int, path: str, resolve: int) -> int:
     return fd
 
 
+# The pauses before each further try of a lookup openat2 answers with EAGAIN (stat_in_root): 5 tries.
+EAGAIN_PAUSES = (0.05, 0.1, 0.2, 0.2)
+
+
 def stat_in_root(root_link: str, path: str) -> os.stat_result:
     """PATH as the process whose root ROOT_LINK (/proc/<tid>/root) leads to sees it: openat2(2)
     with RESOLVE_IN_ROOT from that root, so an absolute symlink on the way resolves against its root,
     not this process's (as a plain /proc/<tid>/root/PATH would). OSError; ENOSYS when the kernel has
-    no openat2 (Linux before 5.6)."""
+    no openat2 (Linux before 5.6).
+
+    EAGAIN, which openat2 answers when it cannot be sure a `..` on the way stayed in the root (a rename
+    or mount anywhere raced it) and says the caller may retry, is tried again after each pause of
+    EAGAIN_PAUSES; after the last, it is raised, naming the tries. A container's npm bin links are
+    relative, with `..`: on sami-devbox on 2026-12-19, 103 of 2,000 lookups of one's
+    /usr/local/bin/azurite-blob answered EAGAIN and every retry passed, while the read that met it
+    first stopped session-tmp and scratch-mktemp (INFRA-9309)."""
     rootfd = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        fd = openat2(rootfd, path.lstrip("/") or ".", RESOLVE_IN_ROOT)
+        fd = openat2_in_root(rootfd, path.lstrip("/") or ".")
         try:
             return os.fstat(fd)
         finally:
             os.close(fd)
     finally:
         os.close(rootfd)
+
+
+def openat2_in_root(rootfd: int, path: str) -> int:
+    """openat2(ROOTFD, PATH, RESOLVE_IN_ROOT), tried again on EAGAIN (stat_in_root)."""
+    for tries, pause in enumerate((*EAGAIN_PAUSES, None), 1):
+        try:
+            return openat2(rootfd, path, RESOLVE_IN_ROOT)
+        except OSError as e:
+            if e.errno != errno.EAGAIN:
+                raise
+            if pause is None:
+                raise OSError(errno.EAGAIN, f"{os.strerror(errno.EAGAIN)} ({tries} tries)", path) from e
+            time.sleep(pause)
+    raise AssertionError("unreachable: the last try raises")
 
 
 def rename_noreplace(src: str, dst: str, dst_dir: int = AT_FDCWD, src_dir: int = AT_FDCWD) -> None:
