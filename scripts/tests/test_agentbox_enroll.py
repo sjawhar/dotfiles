@@ -1891,6 +1891,9 @@ class EnrollWhenUp(EnrollFixture):
         self.assertIn(f"--session-id {self.SID}", enroll)
         self.assertIn(f"--runtime-id session-{self.SID}", enroll)
         self.assertEqual(self.calls_matching("sleep "), [], "the launcher waited for a session file")
+        # The host's record of the session the box enrolled under, which unenroll_box and the
+        # collector read.
+        self.assertEqual((self.hostdir / "enrollment-session").read_text(), f"{self.SID}\n")
 
     def test_a_resume_naming_no_full_session_id_waits_for_the_session_file(self) -> None:
         """A short prefix or anything else that is no full UUID is no session to enroll under: the
@@ -2448,6 +2451,7 @@ class CmdNew(EnrollFixture):
         keydir = self.new_box(f"omp --resume {self.SID}", STUB_LOGIN_STATUS="0")
         (enroll,) = self.calls_matching("enroll ")
         self.assertIn(f"--session-id {self.SID}", enroll)
+        self.assertEqual((keydir.parent / "enrollment-session").read_text(), f"{self.SID}\n")
 
     def test_the_suite_writes_no_box_outside_its_temp_dir(self) -> None:
         """Each place the script writes a box to is this fixture's temp dir, and a launch's exit row
