@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """installers/expected-timers.sh: arm every timer devbox/expected-timers.txt names, except one someone
-stopped on purpose, which it names, leaves alone and counts; and disarm every timer still linked to a
-unit file ~/.dotfiles no longer has, so an update that deletes a timer turns it off.
+stopped on purpose, which it names, leaves alone and counts; disarm every timer still linked to a
+unit file ~/.dotfiles no longer has, so an update that deletes a timer turns it off; and remove every
+service link left leading to such a file, so an update that deletes a service leaves no link to it.
 
 Technique: the stubs of test_arm_user_timer (`systemctl` logs each call and answers the unit's state
 from $STUB_ENABLED and $STUB_ACTIVE until an `enable --now` succeeds); HOME is a scratch directory
@@ -143,6 +144,62 @@ class ExpectedTimers(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(link.is_symlink())
         self.assertIn(", 0 retired timers disarmed", result.stdout)
+
+    def link_retired_service(self) -> list[Path]:
+        """A service an installer linked with no timer (a box watch's .service, say), whose unit file
+        this repository has since deleted: its link, and the one `enable` made in a .wants directory."""
+        self.user_units.mkdir(parents=True, exist_ok=True)
+        target = self.home / ".dotfiles" / "devbox" / "gone-svc.service"
+        link = self.user_units / "gone-svc.service"
+        link.symlink_to(target)
+        wants = self.user_units / "default.target.wants"
+        wants.mkdir()
+        (wants / "gone-svc.service").symlink_to(target)
+        return [link, wants / "gone-svc.service"]
+
+    def link_kept_services(self) -> list[Path]:
+        """The controls: a link to a service unit ~/.dotfiles still has, and a dangling link to a unit
+        outside ~/.dotfiles, which is not this repository's to take back."""
+        self.user_units.mkdir(parents=True, exist_ok=True)
+        (self.units / "kept.service").write_text("[Unit]\nDescription=kept\n")
+        live = self.user_units / "kept.service"
+        live.symlink_to(self.units / "kept.service")
+        elsewhere = self.user_units / "lane.service"
+        elsewhere.symlink_to(self.home / "elsewhere" / "lane.service")
+        return [live, elsewhere]
+
+    def test_a_service_link_whose_unit_was_deleted_is_removed(self) -> None:
+        links = self.link_retired_service()
+        kept = self.link_kept_services()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for link in links:
+            self.assertFalse(link.is_symlink(), link)
+            self.assertIn(f"gone-svc.service: removed {link}", result.stdout)
+        for link in kept:
+            self.assertTrue(link.is_symlink(), link)
+        self.assertIn(", 2 retired service links removed", result.stdout)
+
+    def test_check_names_a_retired_service_link_and_changes_nothing(self) -> None:
+        links = self.link_retired_service()
+        kept = self.link_kept_services()
+        result = self.install("--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("gone-svc.service: LINKED, BUT ~/.dotfiles/devbox NO LONGER HAS ITS UNIT", result.stdout)
+        for link in links + kept:
+            self.assertTrue(link.is_symlink(), link)
+        self.assertIn(", 0 retired service links removed", result.stdout)
+
+    def test_a_running_service_whose_unit_was_deleted_keeps_its_links_and_is_named(self) -> None:
+        # Stopping a running service is a person's call: the links stay and the run fails, saying so.
+        links = self.link_retired_service()
+        result = self.install(STUB_ACTIVE="active")
+        self.assertNotEqual(result.returncode, 0)
+        for link in links:
+            self.assertTrue(link.is_symlink(), link)
+        self.assertIn("gone-svc.service: is active, but ~/.dotfiles/devbox no longer has its unit", result.stderr)
+        self.assertNotIn("--user stop gone-svc.service", self.calls())
+        self.assertIn(", 0 retired service links removed", result.stdout)
 
 
 if __name__ == "__main__":
