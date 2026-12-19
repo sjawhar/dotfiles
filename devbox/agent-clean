@@ -204,11 +204,19 @@ With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's 
 keeps by reason, and the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme)
 before and after. With AGENT_CLEAN_NOTIFY=1 it tells the box-health lead over Envoy, as the
 15-minute pass did for a disk under its floor, when the run fails or a disk has under
-AGENT_CLEAN_FREE_GIB (300) GiB free after it. AGENT_CLEAN_ENVOY_URL and AGENT_CLEAN_ENVOY_TOKEN override
-the url and token in the box user's ~/.config/legion/envoy.json; a root service has no session to
-trade for a token, so the hub sees it only with one named there. A notice that cannot be sent says
-what each call answered (its status, never a reply's body, which may echo the token), and never fails
-the run or keeps its log line from being written.
+AGENT_CLEAN_FREE_GIB (300) GiB free after it. It sends through the box user's own Envoy CLI,
+AGENT_CLEAN_ENVOY (~/.dotfiles/scripts/envoy in that user's home), with the message on its stdin:
+`envoy notify` to the role's topic, then, when that exits nonzero (a role nobody holds is answered
+202), `envoy send --source envoy` to the SRE's session. As root the CLI runs as the box user, never
+as root: through runuser, in a clean environment of that user's (HOME, USER, LOGNAME, a PATH of that
+home's tools, LANG), so each request carries the broker credential `dispatch envoy-credential` mints
+for that user's sessionless send, as the user's own timers' notices do. Otherwise it runs as this
+user, in this environment. Each run is cut off after AGENT_CLEAN_ENVOY_SECONDS (60: the CLI's own
+30 s request limit, and the mint of the request's credential). A notice that cannot be sent says
+each run's exit status and the last line of its stderr, never all of it. The CLI prints no credential
+of its own, but its error about an answer quotes the listener's reply, so that line can hold the end
+of a reply, as it does for every caller of the CLI. Such a notice never fails the run or keeps its
+log line from being written.
 
 Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
@@ -241,8 +249,6 @@ import subprocess
 import sys
 import time
 import traceback
-import urllib.error
-import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from typing import NamedTuple
@@ -3316,63 +3322,71 @@ def free_space() -> dict[str, tuple[int, int]]:
     return found
 
 
-def envoy_settings() -> tuple[str, str]:
-    """The Envoy URL and bearer token: AGENT_CLEAN_ENVOY_URL and AGENT_CLEAN_ENVOY_TOKEN, else what the
-    box user's ~/.config/legion/envoy.json names (envoy.url, envoy.token), the file the `envoy` CLI
-    reads. A root service has no session, so it has no broker token to trade: the hub sees it only with
-    a token named here. Each is empty when nothing names it."""
-    url, token = os.environ.get("AGENT_CLEAN_ENVOY_URL", ""), os.environ.get("AGENT_CLEAN_ENVOY_TOKEN", "")
-    if not url or not token:
-        try:
-            with open(os.path.join(pwd.getpwnam(USER).pw_dir, ".config", "legion", "envoy.json"), encoding="utf-8") as f:
-                section = json.load(f).get("envoy", {})
-            url = url or str(section.get("url", ""))
-            token = token or str(section.get("token", ""))
-        except (OSError, KeyError, ValueError, AttributeError):
-            pass
-    return url.rstrip("/"), token
+# How long one run of the box user's Envoy CLI may take: its own request limit (ENVOY_MAX_TIME,
+# 30 s), the mint of that request's credential (dispatch envoy-credential's deadline, 20 s), and the
+# start of both.
+ENVOY_SECONDS = setting("AGENT_CLEAN_ENVOY_SECONDS", 60)
 
 
-ENVOY_SECONDS = setting("AGENT_CLEAN_ENVOY_SECONDS", 10)
-
-
-def posted(url: str, token: str, body: dict[str, str]) -> str:
-    """Empty when the listener answers 200; else what it answered, or why it could not be reached. A
-    role publish no live session holds is answered 202, and nobody has the message now. It never
-    raises, and nothing it says holds the token or the header that carries it."""
-    if token and not re.fullmatch(r"[\x21-\x7e]+", token):
-        return f"{url}: the Envoy token is not a valid header value, so it was not sent"
-    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+def envoy_command(args: list[str]) -> list[str] | str:
+    """How to run the box user's Envoy CLI with ARGS: AGENT_CLEAN_ENVOY, else
+    ~/.dotfiles/scripts/envoy in that user's home, under `timeout`. As root: as the box user, through
+    runuser, in a clean environment of that user's, never as root, so root runs no file of the user's
+    checkout and each request carries the broker credential `dispatch envoy-credential` mints for that
+    user, as the user's own timers' notices do; a string says why it cannot run. Otherwise as this
+    user, in this process's environment."""
     try:
-        request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers=headers)
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=ENVOY_SECONDS) as response:
-            said = "" if response.status == 200 else f"{url} answered {response.status}"
-    except urllib.error.HTTPError as e:
-        # Only the status: a reply's body may echo the request, the token's header included.
-        said = f"{url} answered {e.code}"
-    except ValueError:
-        said = f"{url}: the request could not be made (a bad URL or header)"
-    except Exception as e:  # noqa: BLE001 - the report never fails the run
-        said = f"{url}: {type(e).__name__}{f' ({e.strerror})' if isinstance(e, OSError) and e.strerror else ''}"
-    return said
+        user = pwd.getpwnam(USER)
+    except KeyError:
+        return f"the box user {USER} has no account"
+    home = user.pw_dir
+    envoy = os.environ.get("AGENT_CLEAN_ENVOY") or os.path.join(home, ".dotfiles", "scripts", "envoy")
+    if not ROOT:
+        return ["timeout", str(ENVOY_SECONDS), envoy, *args]
+    if user.pw_uid == 0:
+        return f"the box user {USER} is root, and the Envoy CLI never runs as root"
+    return ["runuser", "-u", user.pw_name, "--", "timeout", str(ENVOY_SECONDS), "env", "-i", f"HOME={home}",
+            f"USER={user.pw_name}", f"LOGNAME={user.pw_name}",
+            f"PATH={home}/.local/bin:{home}/.mise/shims:/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", envoy, *args]
+
+
+def envoyed(args: list[str], message: str) -> str:
+    """Empty when the box user's Envoy CLI (envoy_command), run with ARGS and MESSAGE on its stdin,
+    exits 0, which it does only when the listener answers 200; else its exit status and the last line
+    of its stderr, or why it did not run. Of a failed run only that line is said, never all of its
+    stderr; the CLI's error about an answer quotes the listener's reply, so the line can hold the end
+    of one (for an error status it is curl's own status line). Its stdout, the reply to a request that
+    was taken, is never said; the stderr of a run that sent is (a note that the request carried no
+    credential, and why). It never raises."""
+    name = f"envoy {args[0]}"
+    command = envoy_command(args)
+    if isinstance(command, str):
+        return f"{name} did not run: {command}"
+    r = run(command, timeout=ENVOY_SECONDS + 30, stdin=message)
+    if r is None:
+        return f"{name} could not be started, or outlived its timeout"
+    lines = [line for line in r.stderr.splitlines() if line.strip()]
+    if r.returncode == 0:
+        for line in lines:
+            print(f"agent-clean: {name}: {line}", file=sys.stderr, flush=True)
+        return ""
+    said = f"{name} exited {r.returncode}" + (f" (past {ENVOY_SECONDS} s)" if r.returncode == 124 else "")
+    return said + (f": {lines[-1]}" if lines else "")
 
 
 def tell(message: str) -> bool:
     """MESSAGE to the box-health lead's role topic, and to the SRE's session when nothing holds the
-    role. A failure to send is said, never swallowed."""
+    role, each through the box user's Envoy CLI (envoyed). A failure to send is said, never
+    swallowed."""
     message = message[:MESSAGE_LIMIT]
-    url, token = envoy_settings()
-    if not url:
-        print(f"agent-clean: COULD NOT SEND: no Envoy URL (AGENT_CLEAN_ENVOY_URL, or the box user's "
-              f"~/.config/legion/envoy.json): {message}", file=sys.stderr, flush=True)
-        return False
-    published = posted(f"{url}/v1/messages/publish", token, {"topic": BOX_HEALTH_TOPIC, "message": message, "source": "envoy"})
-    # Not taken by the role (202), or not sent at all: the SRE's session is told instead.
-    sent = published and posted(f"{url}/v1/messages/send", token, {"target_session": BOX_HEALTH_FALLBACK_SESSION,
-                                                                   "message": message, "source": "envoy"})
+    published = envoyed(["notify", "--message-file", "-", BOX_HEALTH_TOPIC], message)
+    # Not taken by the role (the CLI exits 1 on its 202), or not sent at all: the SRE's session is told
+    # instead.
+    sent = published and envoyed(["send", "--source", "envoy", "--message-file", "-", BOX_HEALTH_FALLBACK_SESSION],
+                                 message)
     if sent:
-        print(f"agent-clean: COULD NOT SEND over Envoy ({'with' if token else 'without'} a token): publish: "
-              f"{published}; send: {sent}: {message}", file=sys.stderr, flush=True)
+        print(f"agent-clean: COULD NOT SEND over Envoy: publish: {published}; send: {sent}: {message}",
+              file=sys.stderr, flush=True)
         return False
     say(f"told the box-health lead: {message}")
     return True

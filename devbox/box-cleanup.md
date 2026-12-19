@@ -168,14 +168,14 @@ A step that raises, or a run systemd stops at its time limit, still writes its l
 It speaks only when the run fails or either disk has under 300 GiB free after it, over Envoy, as the
 removed 15-minute pass did for a disk under its floor: to `notifications.role.lead-box-health`,
 falling back to the SRE's session when nobody holds the role. It sends nothing to the box's
-sessions. The hub URL and a bearer token come from the box user's `~/.config/legion/envoy.json`
-(`envoy.url`, `envoy.token`), or `AGENT_CLEAN_ENVOY_URL` and `AGENT_CLEAN_ENVOY_TOKEN`: a root service
-has no session to trade for a token, and on sami-devbox the box user's `envoy.json` holds none (the
-`envoy` CLI uses its session's credential), so the first run's notice went with no token: the role
-publish was answered 202 (nobody held the role) and the send to the SRE was refused. The unit reads
-`/etc/agent-clean/envoy.env` if it exists (`AGENT_CLEAN_ENVOY_TOKEN=...`, root's, mode 0600), which
-no installer writes, so a token put there survives updates. A notice that cannot be sent is logged
-with what each call answered, and never fails the run.
+sessions. It sends through the box user's own Envoy CLI, `~/.dotfiles/scripts/envoy`, with the
+message on its stdin: `envoy notify` to the role, then `envoy send --source envoy` to the SRE's
+session. Root runs the CLI as the box user, through `runuser` in a clean environment of that
+user's, never as root, so each request carries the broker credential `dispatch envoy-credential`
+mints for that user's sessionless send, as the user's own timers' notices do. Before INFRA-7414 the
+service posted to the hub itself, and a root service has no session to trade for a token, so the
+hub logged each of its notices with no credential. A notice that cannot be sent is logged with each
+CLI run's exit status and the last line of its stderr, and never fails the run.
 
 ## The daily sweeps (`box-cleanup.timer`)
 
@@ -210,7 +210,12 @@ next run.
 ### When it speaks
 
 Over Envoy, to `notifications.role.lead-box-health`, falling back to the SRE's session when nobody
-holds the role:
+holds the role. It sends through the user's Envoy CLI beside it, `scripts/envoy` (`envoy notify`,
+then `envoy send --source envoy`, the message on stdin), which reads where Envoy is from the user's
+`envoy.json` and gives each request the broker credential `dispatch envoy-credential` mints for the
+user's sessionless send. Before INFRA-7414 it posted to the hub itself, with no credential. A notice
+that cannot be sent is said as `COULD NOT SEND`, with each CLI run's exit status and the last line
+of its stderr. It speaks:
 
 1. **A cleaner has stopped working**: a step has failed three attempted runs in a row.
 2. **The cleaning freed nothing for three days**: three daily observations in a row in which the
@@ -233,9 +238,10 @@ box-cleanup --report                       # the state and the last five runs
 ```
 
 For a test against a scratch tree: `BOX_CLEANUP_STATE` (the state file), `BOX_CLEANUP_LOG`,
-`BOX_CLEANUP_ENVOY_URL`, `BOX_CLEANUP_STEP_TIMEOUT`, `BOX_CLEANUP_STEPS` (stand-in step lines,
-`<name>|<paths>|<command>`), `BOX_CLEANUP_NOW` (the run's clock, in epoch seconds) and
-`BOX_CLEANUP_DF`, a command printing `<mount> <avail> <total>` lines.
+`BOX_CLEANUP_STEP_TIMEOUT`, `BOX_CLEANUP_STEPS` (stand-in step lines, `<name>|<paths>|<command>`),
+`BOX_CLEANUP_NOW` (the run's clock, in epoch seconds) and `BOX_CLEANUP_DF`, a command printing
+`<mount> <avail> <total>` lines. The Envoy CLI reads its own: `ENVOY_URL` and
+`ENVOY_CREDENTIAL_COMMAND`.
 
 ### Updating a dev box
 

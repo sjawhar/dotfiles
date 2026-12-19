@@ -77,10 +77,11 @@
 #     consent.
 #   - An entry with a valid OWNER is removed only when ALL THREE hold:
 #       (a) no process of this user holds it (the same /proc pass the session-tmp root uses);
-#       (b) its owner session is not live on this box (GET $ENVOY_URL/v1/sessions, kept to the
-#           rows whose host is this box). A request that fails makes EVERY owner live: a reaper
-#           that cannot ask must not conclude the asker is gone, and a paused agent Envoy still
-#           lists keeps its work;
+#       (b) its owner session is not live on this box (GET /v1/sessions, read through the user's
+#           Envoy CLI beside this script, `envoy ps --json --sub-agents`, so the request carries
+#           the broker credential `dispatch envoy-credential` mints for it; kept to the rows whose
+#           host is this box). A read that fails makes EVERY owner live: a reaper that cannot ask
+#           must not conclude the asker is gone, and a paused agent Envoy still lists keeps its work;
 #       (c) nothing inside it was written for TMP_REAP_IDLE_DAYS (7) - the newest mtime of any
 #           file or directory inside. A walk that cannot finish keeps the entry.
 #   - Symlinks are never followed, a mount is never crossed or acted on, and the root itself is
@@ -91,12 +92,16 @@
 # it live after the review of a week of its decisions passes.
 #
 # TMP_REAP_ROOT (default /mnt/nvme/<user>/tmp), TMP_REAP_IDLE_DAYS, TMP_REAP_WALK_SECONDS,
-# TMP_REAP_ENVOY_SECONDS, TMP_REAP_REPORT_MIN_BYTES, ENVOY_URL and TMP_REAP_LIVE override the
-# defaults, so a test can run it against a scratch root and a fake Envoy.
+# TMP_REAP_ENVOY_SECONDS, TMP_REAP_REPORT_MIN_BYTES and TMP_REAP_LIVE override the defaults, and the
+# Envoy CLI reads its own (ENVOY_URL, ENVOY_CREDENTIAL_COMMAND), so a test can run it against a
+# scratch root and a fake Envoy.
 set -euo pipefail
+here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 # mount_below comes from devbox/mounts-below.sh.
 # shellcheck source=devbox/mounts-below.sh
-source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/mounts-below.sh"
+source "$here/mounts-below.sh"
+# The user's Envoy CLI, which reads where Envoy is from the user's envoy.json.
+envoy_cli="$here/../scripts/envoy"
 
 mode=session
 dry=""
@@ -209,11 +214,17 @@ entry_owner() {
     printf '%s' "$text"
 }
 
-# live_session_ids HOST: the ids Envoy lists live on this box, one per line. A non-zero exit is
-# the caller's signal to treat every owner as live.
+# live_session_ids HOST: the ids Envoy lists live on this box, one per line, read through the Envoy
+# CLI: `envoy ps --json --sub-agents` is GET /v1/sessions, every row. A non-zero exit is the caller's
+# signal to treat every owner as live. Each run of the CLI may take TMP_REAP_ENVOY_SECONDS (60: its
+# own 30 s request limit, and the mint of the request's credential). What it says on stderr is said
+# too: all of it when the read worked (a note that the request carried no credential, and why), and
+# only its last line when it did not; its error about an answer quotes the listener's reply, so that
+# line can hold the end of one.
 live_session_ids() {
-    local url="${ENVOY_URL:-http://envoy-hub.tail12ec1c.ts.net:9020}"
-    curl -sS --fail --max-time "${TMP_REAP_ENVOY_SECONDS:-20}" "${url%/}/v1/sessions" 2>/dev/null |
+    local said status=0 line last=""
+    said="$(mktemp)"
+    timeout "${TMP_REAP_ENVOY_SECONDS:-60}" "$envoy_cli" ps --json --sub-agents 2>"$said" |
         python3 -c '
 import json, sys
 
@@ -227,7 +238,17 @@ for row in rows:
     session = str(row.get("session_id") or "")
     if session and str(row.get("host") or "").split(".")[0] == host:
         print(session)
-' "$1"
+' "$1" || status=$?
+    while IFS= read -r line; do
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        last="$line"
+        ((status != 0)) || echo "session-scratch-reap: envoy ps: $line" >&2
+    done <"$said"
+    rm -f -- "$said"
+    if ((status != 0)) && [[ -n "$last" ]]; then
+        echo "session-scratch-reap: envoy ps: $last" >&2
+    fi
+    return "$status"
 }
 
 # weekly_report_due: Mondays, once. A daily timer prints the list once a week on its own; the

@@ -45,7 +45,6 @@ class StateOfSteps(unittest.TestCase):
                "XDG_STATE_HOME": str(root / "xdg-state"), "XDG_CONFIG_HOME": str(root / "xdg-config"),
                "BOX_CLEANUP_STATE": str(state), "BOX_CLEANUP_LOG": str(root / "log.jsonl"),
                "BOX_CLEANUP_DF": f"echo {root} 500000000000 1000000000000",
-               "BOX_CLEANUP_ENVOY_URL": "http://127.0.0.1:9",
                "BOX_CLEANUP_STEPS": f"{STEP}|{root / needs}|touch {ran}; echo reclaimed-bytes: 1"}
         result = subprocess.run(["bash", str(SCRIPT), "--no-alert"], env=env, capture_output=True, text=True,
                                 timeout=120, check=False)
