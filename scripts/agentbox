@@ -6484,6 +6484,20 @@ move_wake() {
     # The notice is the move's unless the caller names its own (agentbox-run.ts: a restart's).
     local sid="$1" notice="${2:-$MOVE_WAKE_NOTICE}" since waited=0 step=5 slow_said=false
     notice="${notice//%HOST%/${AGENTBOX_HOST:-$(hostname -s)}}"
+    # In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
+    # OMP_SESSION_ID, and its notice goes --source envoy, so neither box_registered's `envoy ps`
+    # nor the notice names a session, and a box's broker trade that names none is refused: the
+    # credential command exits 1, `envoy ps` fails and the session is never woken (INFRA-7414).
+    # For a request that names no session, the Dispatch CLI trades the machine under
+    # AGENT_SECRETS_SESSION (tradeSession, packages/cipher-client/src/environment.ts in
+    # sjawhar/legion), so both calls trade under the session this wakes, the name the box's own
+    # session holds at the broker. The name is the credential's alone: the notice still carries
+    # no source_session. Set here and not in the runner, which a box keeps from its start, while
+    # this file is read again at each wake. A host's waker, and a value already set, are left.
+    if [[ -n "${AGENTBOX_BOX:-}" || -e "$AGENTBOX_IDENTITY_FILE" ]]; then
+        local AGENT_SECRETS_SESSION="${AGENT_SECRETS_SESSION:-$sid}"
+        export AGENT_SECRETS_SESSION
+    fi
     since="$(date +%s%3N)"
     while (( waited < MOVE_WAKE_TOTAL )); do
         if box_registered "$sid" "$since" \
