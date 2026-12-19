@@ -139,16 +139,21 @@ Follow restores the managed marketplace lock before it calls the sync.
    workspaces path it wrote (`/mnt/nvme/<home name>/omp-worktrees/branches` where the big local
    disk's directory `/mnt/nvme/<home name>` exists and the deepest existing directory of that path
    is writable, else `~/.worktrees/oh-my-pi`; an agent box mounts that directory owned by root),
-   and the sha256 of `scripts/knives-registry-render` itself, whose sed is the render's rule. It
-   writes nothing while the copy is a plain file and the record holds all three as this run has
-   them. So a merged change to the registry reaches the machine with no person's command; a copy
-   rendered while that directory was absent or not writable is rendered again once it can be used;
-   and a merged change to the render script renders again although `knives/repos.toml` did not
-   change. A copy
-   that a person edited by hand is replaced when the file changes, as an install replaces it, and
-   a symlink at the
-   copy's path is replaced by a plain file. A directory there is never replaced: the render
-   fails. The first run of this version renders once, since no record of this form exists yet.
+   the sha256 of `scripts/knives-registry-render` itself, whose sed is the render's rule, and the
+   sha256 of the bytes it wrote to the copy. It writes nothing while the copy is a plain file and
+   the record holds all four as this run has them. So a merged change to the registry reaches the
+   machine with no person's command; a copy rendered while that directory was absent or not
+   writable is rendered again once it can be used; and a merged change to the render script
+   renders again although `knives/repos.toml` did not change. A copy that a person edited by hand
+   since the render last wrote it (its sha256 differs from the record's) is never replaced, by
+   this step or by an install: the render prints the edit as a diff, says the entry belongs in
+   `knives/repos.toml`, and exits 3 with the copy and the record as they were, which opens
+   `KNIVES REGISTRY NOT WRITTEN` until the entry is committed there and the copy is removed. (On
+   2026-12-17 a `[repos.pulumi]` entry was pasted into the copy, and a render for an unrelated
+   registry change deleted it at 2026-12-19T12:28:41Z.) A record an older render wrote has no
+   copy line; where it names this source and this workspaces path, the copy that render wrote was
+   this render, so a hand edit is protected there too. A symlink at the copy's path is replaced
+   by a plain file. A directory there is never replaced: the render fails.
    A failed render is a condition and stops nothing: the tools step still runs. A `~/.dotfiles`
    with no `scripts/knives-registry-render` (a main older than the step) or no `knives/repos.toml`
    skips it, and an open condition clears. The render runs only for `~/.dotfiles` (rule A, above):
@@ -392,7 +397,10 @@ The registry cases (`KnivesRegistry`, and `JjKnivesRegistry` in the jj module) r
 `scripts/knives-registry-render` and work out the copy it must leave without running it
 (`RegistryCopy`, which `test_dotfiles_tools` and `test_knives_installer` use too). A pull that
 changes `knives/repos.toml` writes the copy in the run that fast-forwards, and the next run writes
-nothing. A hand-edited copy stays until the file changes. A copy rendered while the big disk's
+nothing. A hand-edited copy stays when another file changes, and when the registry changes the
+render refuses to replace it (exit 3, the edit shown as `+` lines in the run's message);
+`test_knives_registry_render` runs the script itself on that refusal, its control (an unedited
+copy is replaced), an older three-line record and the way out. A copy rendered while the big disk's
 directory was absent is rendered again once it is there, and the next run writes nothing; that
 case points `KNIVES_REGISTRY_NVME_ROOT`, which replaces `/mnt/nvme` in the render, at a scratch
 tree. A pull that changes only the render script (one comment line) renders again, writing the

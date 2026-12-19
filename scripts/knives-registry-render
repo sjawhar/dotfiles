@@ -2,14 +2,19 @@
 # Render the committed knives registry, knives/repos.toml, into this machine's copy,
 # ~/.config/knives/repos.toml, and record what the render depends on in
 # ~/.config/knives/repos.toml.source-sha256: the source's sha256, the oh-my-pi workspaces path
-# the render wrote, and the sha256 of this script, whose sed is the render's rule. A merge that
-# changed knives/repos.toml used to reach a machine's copy only when someone re-ran install.sh.
-# Three callers run this step: installers/knives.sh with no flag, so an install always replaces
-# a hand-edited copy, and scripts/dotfiles-follow and scripts/dotfiles-sync's tools step with
-# --if-changed, which writes nothing while the copy is a plain file and the record holds all
-# three as this run has them. So a copy rendered while the big local disk's directory was absent
-# is rendered again once it is there, and the other way round, and a pull that changes this
-# script renders again although knives/repos.toml did not change.
+# the render wrote, the sha256 of this script, whose sed is the render's rule, and the sha256 of
+# the bytes it wrote to the copy. A merge that changed knives/repos.toml used to reach a machine's
+# copy only when someone re-ran install.sh.
+# Three callers run this step: installers/knives.sh with no flag, and scripts/dotfiles-follow and
+# scripts/dotfiles-sync's tools step with --if-changed, which writes nothing while the copy is a
+# plain file and the record holds all four as this run has them. So a copy rendered while the big
+# local disk's directory was absent is rendered again once it is there, and the other way round,
+# and a pull that changes this script renders again although knives/repos.toml did not change.
+# A copy edited by hand since this script last wrote it is never replaced: the run prints the edit
+# as a diff, says the entry belongs in knives/repos.toml, and exits 3 with both files as they were.
+# On 2026-12-17 a [repos.pulumi] entry was pasted into the copy, where `knives register` says to
+# paste it, and a render for an unrelated registry change at 2026-12-19T12:28:41Z deleted it
+# without a word, so knives stopped reading that fork's ledger.
 # The two automatic callers, dotfiles-follow and dotfiles-sync, run it only for ~/.dotfiles: the
 # copy is what every knives on the machine reads, so a timer's or a sync's run in another checkout
 # must not put that checkout's registry there. installers/knives.sh renders from the checkout a
@@ -57,9 +62,16 @@ rule="$(sha256sum <"${BASH_SOURCE[0]}")"
 rule="${rule%% *}"
 
 plain_copy() { [[ -f "$registry" && ! -L "$registry" ]]; }
-# The record holds exactly these three lines. A record in an older form (the sha256 alone, or
-# without the render line) differs, so the copy is rendered again once.
-record_text() { printf 'sha256 %s\nworkspaces %s\nrender %s\n' "$sha" "$worktrees" "$rule"; }
+render() {
+    sed "s#^workspaces = \"~/.worktrees/oh-my-pi\"\$#workspaces = \"${worktrees}\"#" "$source_file"
+}
+# The bytes this run would write, hashed with no temporary file, so a run that writes nothing
+# needs no write access to ~/.config/knives.
+written="$(render | sha256sum)"
+written="${written%% *}"
+# The record holds exactly these four lines. A record in an older form differs, so the copy is
+# rendered again once.
+record_text() { printf 'sha256 %s\nworkspaces %s\nrender %s\ncopy %s\n' "$sha" "$worktrees" "$rule" "$written"; }
 record_current() { [[ -f "$record" ]] && record_text | cmp -s - "$record"; }
 
 if $if_changed && plain_copy && record_current; then
@@ -67,11 +79,42 @@ if $if_changed && plain_copy && record_current; then
     exit 0
 fi
 
+# What this script last wrote to the copy: the record's copy line. A record an older script wrote
+# has no copy line; where it names this source and this workspaces path, the copy it wrote was the
+# render this run makes (the sed is unchanged), so a copy holding other bytes was edited by hand
+# there too. With no record, or an older one that names another source, nothing says what the
+# render last wrote, and the copy is rendered as before.
+last_written=""
+if [[ -f "$record" ]]; then
+    last_written="$(sed -n 's/^copy //p' "$record")"
+    if [[ -z "$last_written" ]] \
+        && printf 'sha256 %s\nworkspaces %s\n' "$sha" "$worktrees" | cmp -s - <(head -n 2 "$record"); then
+        last_written="$written"
+    fi
+fi
+if plain_copy && [[ -n "$last_written" ]]; then
+    held="$(sha256sum <"$registry")"
+    held="${held%% *}"
+    # A copy that already holds this run's render has nothing a write would delete.
+    if [[ "$held" != "$last_written" && "$held" != "$written" ]]; then
+        {
+            echo "knives-registry-render: refused: $shown was edited by hand since this script last wrote it (sha256 ${last_written:0:12}; it now has sha256 ${held:0:12}), and writing the render of knives/repos.toml (sha256 $short) would delete that edit."
+            echo "Lines marked + are in $shown and not in the render; lines marked - are in the render and not in the copy:"
+            diff -u --label "render of knives/repos.toml" --label "$shown" <(render) "$registry" || true
+            echo "A registry entry belongs in ${DOTFILES_DIR}/knives/repos.toml, which every machine renders: move each + line there and commit it (scripts/dotfiles-publish), then remove $shown and run scripts/knives-registry-render to write it again. Until then the copy keeps what it holds, and knives reads it."
+        } >&2
+        exit 3
+    fi
+fi
+
 rendered="" record_tmp=""
 trap 'rm -f -- ${rendered:+"$rendered"} ${record_tmp:+"$record_tmp"}' EXIT
 rendered="$(mktemp "${registry}.XXXXXX")"
-sed "s#^workspaces = \"~/.worktrees/oh-my-pi\"\$#workspaces = \"${worktrees}\"#" \
-    "$source_file" > "$rendered"
+render > "$rendered"
+# The record names the bytes written, read back: a source that changes during the run must not
+# leave a copy line that a later run reads as a hand edit.
+written="$(sha256sum <"$rendered")"
+written="${written%% *}"
 if plain_copy && cmp -s "$rendered" "$registry"; then
     did="$shown already held the render of knives/repos.toml (sha256 $short); wrote nothing to it"
 else
