@@ -229,13 +229,10 @@ counts the refusal in its own log. A run's message that was tried and not posted
 again: the state records its news either way, and that log line is its only trace. A gone
 session's is not counted as said, so the next pass tells it again.
 
-`BOX_HEALTH_OWNER`, when the service's environment names a session id, hears every notice over
-Envoy instead, and nothing is posted; the log says `told session <id>` or `COULD NOT SEND to
-session <id>`. Such a send cannot be cut short, so it is started only when what is left holds the
-Envoy client's own limits: 10 s to read this machine's broker route, 20 s to mint a credential, and
-the request's `--http-timeout` (8 s by default), 38 s in all; otherwise it waits for a later pass
-like a post. A `--http-timeout` that could never fit the 150 s is refused at start. Without
-`BOX_HEALTH_OWNER` the watch makes no Envoy request at all.
+There is no other route. `BOX_HEALTH_OWNER` is no longer read by this watch: a session it named got
+every notice over Envoy, whose send could not be bounded by the run's 150 s, and a box notice goes
+to no Envoy role and no session (dispatch://INFRA-7300's R2). A drop-in that still sets it changes
+nothing, and the watch makes no Envoy request at all.
 
 Until this change the notices went to the Envoy role of the retired box-health lead, which no
 session held, and then to that lead's own session, which had ended (dispatch://INFRA-2397).

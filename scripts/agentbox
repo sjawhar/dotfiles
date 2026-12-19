@@ -7531,13 +7531,15 @@ move_to_log() {
 
 # Why moves to TARGET are halted, from its move log, or nothing. One attempt is the lines that
 # share a time and a group; it failed when any of its lines is not `moved`. Halted: the last two
-# attempts failed, or any `both-machines` line - each since the last `halt-cleared` line.
+# attempts failed, or any `both-machines` line - each since the last `halt-cleared` line. Prints
+# one line, `<n>\t<why>`: n is the number of `halt-cleared` lines in the log, which names the halt
+# episode a refusal now belongs to (move_refused_key), and <why> is empty when nothing halts moves.
 move_to_halted() {
     local target="$1" log
     log="$(move_remote "$target" "cat $(printf '%q' "$MOVE_TO_LOG") 2>/dev/null || true" </dev/null)" || return 2
     awk -F'\t' '
         NF < 6 { next }
-        $6 == "halt-cleared" { n = 0; both = ""; split("", seen); split("", bad); next }
+        $6 == "halt-cleared" { clears++; n = 0; both = ""; split("", seen); split("", bad); next }
         $6 == "both-machines" { both = $2 " (" $1 ")" }
         {
             k = $1 SUBSEP $3
@@ -7545,9 +7547,11 @@ move_to_halted() {
             if ($6 != "moved") bad[k] = 1
         }
         END {
-            if (both != "") { print "session " both " was found running on both machines"; exit }
-            if (n >= 2 && (order[n] in bad) && (order[n - 1] in bad))
-                print "the last two moves failed (" label[order[n - 1]] ", " label[order[n]] ")"
+            why = ""
+            if (both != "") why = "session " both " was found running on both machines"
+            else if (n >= 2 && (order[n] in bad) && (order[n - 1] in bad))
+                why = "the last two moves failed (" label[order[n - 1]] ", " label[order[n]] ")"
+            printf "%d\t%s\n", clears, why
         }' <<<"$log"
 }
 
@@ -7558,11 +7562,12 @@ MOVE_TO_WHY=""
 # MOVE_TO_HALT: what kind of refusal move_to_preflight's last one was, when it is about every move
 # to the target: `halted` (the move log halts them until the box's owner runs --clear-halt) or
 # `both-machines` (a session was found running on both machines, which halts them from now on).
-# Empty for any other refusal, and when the preflight passed. MOVE_TO_HALTED is a halt's own account
-# (move_to_halted): it names the move-log records after the last --clear-halt that started it, so
-# it stays the same while one halt lasts and is new for the next.
+# Empty for any other refusal, and when the preflight passed. MOVE_TO_HALT_EPISODE names the halt
+# either one belongs to: the number of `halt-cleared` lines in the target's move log when the
+# preflight read it (move_to_halted). It stays the same while one halt lasts, through every retry,
+# and each --clear-halt makes the next halt a new one.
 MOVE_TO_HALT=""
-MOVE_TO_HALTED=""
+MOVE_TO_HALT_EPISODE=""
 # move_sessions_key SID…: the sessions a notice is about, for its key: the one full id, or
 # `<n>-sessions-<digest of the sorted ids>`. Never a move's group, which is cut from the first
 # eight characters of one id and so is the same for distinct sessions.
@@ -7577,19 +7582,19 @@ move_sessions_key() {
     fi
 }
 # move_refused_key TARGET SID…: the key of a refused move's notice in #fleet-alerts, whose sink
-# posts one line per key and UTC day. A halt is keyed by the target and that halt (a digest of
-# MOVE_TO_HALTED), since one --clear-halt answers it and a halt after that clear needs its own
-# answer. A session on both machines and any other refusal are keyed by the move's sessions (SID…):
-# each needs its own answer, and an ordinary refusal earlier the same day must not hide a halt or a
-# hazard.
+# posts one line per key and UTC day. A halt, whether a session found on both machines started it
+# or two failed moves did, is keyed by the target and its episode (MOVE_TO_HALT_EPISODE): its first
+# notice is posted at once, a retry while it lasts is the same notice, and one --clear-halt answers
+# it, so a halt after that clear is posted again. Any other refusal is keyed by the move's sessions
+# (SID…): each needs its own answer, and one earlier the same day must not hide a halt.
 move_refused_key() {
     local target="$1"
     shift
-    case "$MOVE_TO_HALT" in
-        halted) printf 'move-halted/%s/%s\n' "$target" "$(printf '%s' "$MOVE_TO_HALTED" | sha256sum | cut -c1-12)" ;;
-        both-machines) printf 'move-both-machines/%s/%s\n' "$target" "$(move_sessions_key "$@")" ;;
-        *) printf 'move-refused/%s/%s\n' "$target" "$(move_sessions_key "$@")" ;;
-    esac
+    if [[ -n "$MOVE_TO_HALT" ]]; then
+        printf 'move-halted/%s/halt-%s\n' "$target" "$MOVE_TO_HALT_EPISODE"
+    else
+        printf 'move-refused/%s/%s\n' "$target" "$(move_sessions_key "$@")"
+    fi
 }
 # The state of the target's health check (devbox/sami-devbox-check), from its newest log
 # $MOVE_TO_CUTOVER/a2-<UTC stamp>.log there: it deletes target-ready when it starts and writes it
@@ -7616,7 +7621,7 @@ move_to_check_state() {
 move_to_preflight() {
     local target="$1" halted running me
     shift
-    MOVE_TO_WHY="" MOVE_TO_HALT="" MOVE_TO_HALTED=""
+    MOVE_TO_WHY="" MOVE_TO_HALT="" MOVE_TO_HALT_EPISODE=""
     if ! move_remote "$target" true </dev/null >/dev/null 2>&1; then
         MOVE_TO_WHY="$target does not answer \`${MOVE_TO_SSH[*]} $MOVE_TO_USER@$target\`"
         return 1
@@ -7643,8 +7648,10 @@ move_to_preflight() {
         fi
     fi
     halted="$(move_to_halted "$target")" || { MOVE_TO_WHY="the move log on $target cannot be read"; return 1; }
+    # The halt episode this preflight is in, for a halt found now or one it starts below.
+    IFS=$'\t' read -r MOVE_TO_HALT_EPISODE halted <<<"$halted"
     if [[ -n "$halted" ]]; then
-        MOVE_TO_WHY="moves to $target are halted: $halted. The box's owner decides, then runs \`agentbox move --to $target --clear-halt\`" MOVE_TO_HALT=halted MOVE_TO_HALTED="$halted"
+        MOVE_TO_WHY="moves to $target are halted: $halted. The box's owner decides, then runs \`agentbox move --to $target --clear-halt\`" MOVE_TO_HALT=halted
         return 1
     fi
     running="$(move_to_running "$target" "$@")" || { MOVE_TO_WHY="the omp processes on $target cannot be listed"; return 1; }

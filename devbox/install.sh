@@ -74,8 +74,7 @@ done
 
 # Every 5 min, post in #fleet-alerts when a timer-driven user unit stops completing
 # its runs, has them killed at its time limit, or its timer stops firing; the units come from the
-# timers themselves (scripts/unit-health-watch.md). BOX_HEALTH_OWNER, when set, goes in its drop-in.
-ensure_box_health_owner unit-health-watch
+# timers themselves (scripts/unit-health-watch.md).
 arm_user_timer devbox unit-health-watch
 
 # dotfiles-follow is NOT armed on this box. Sami's test for a timer on his dev box
