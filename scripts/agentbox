@@ -261,8 +261,6 @@ if [[ -n "$BOX_SCRATCH" ]]; then
 else
     BOX_DISKS="${AGENTBOX_DISKS:-$(dirname "$BOXES")/disks}"
 fi
-# scripts/disk-fill-watch (agentbox_storage_paths) resolves BOXES, BOX_DISKS and BOX_CACHE_ROOT
-# the same way, to measure them: change a default here and there together.
 # EVERY BOX LEAVES A RECORD OF ITS OWN, so a sweep over what a crash left behind can say whose
 # an image is without asking anybody. At 20:05Z on 2026-11-04 this host held 103 box images from
 # before the 18:06Z reboot, 416.2 GiB, each belonging to a session that was alive in a NEW box
@@ -4566,7 +4564,7 @@ PROC="${AGENTBOX_PROC:-/proc}"
 SEP=$'\x1f'
 
 # What free space a move must leave on the disk the box IMAGES go on: a hard reserve, 20 GiB on
-# /mnt/nvme or the local SSD and 10 GiB on the root disk. Not disk-fill-watch's alert floors (84 GB, 18 GiB): those
+# /mnt/nvme or the local SSD and 10 GiB on the root disk. Not the retired disk-fill-watch's alert floors (84 GB, 18 GiB): those
 # tell a person early, and a move refused at them stopped all 70 ready sessions at 17:32Z on
 # 2026-11-01 while a box claims about 0.3 GiB at launch (its sparse image). This bounds what the
 # moves claim at launch, not what the sessions can later grow into.
@@ -5992,7 +5990,7 @@ move_census_read() {
     # has a second source): 10 of this host's 83 host sessions were, at 16:30Z on 2026-11-01.
     # The argument is the id itself, or the session file, whose name carries the id in full. It
     # is this process's OWN argument, never inherited, unlike an OMP_SESSION_ID read from a
-    # descendant (scripts/disk-fill-watch's SOURCE_PHRASE: the environment is the weakest
+    # descendant (the retired disk-fill-watch's SOURCE_PHRASE: the environment is the weakest
     # source, and it named 39 unrelated processes as one session on 2026-10-30). Where both a
     # held transcript and a --resume argument existed, all 83 agreed.
     #
@@ -6805,7 +6803,7 @@ move_orphans_gate() {
     # publish; omp adopting the child as a subreaper) were each disproved, the second by the
     # omp lead reading the code and then by this experiment, in which no probe's ppid ever
     # became an omp's pid.
-    MOVE_ORPHANS_WHY="these processes of this session die with the hang-up of the move: $list. Plain \`setsid\` does NOT save them: omp's teardown signals what is reachable from it by parent link, and setsid changes session and process group but not the parent, so such a child is killed within about 2 s of the hang-up (measured 2026-11-05, 19 of 26). \`setsid --fork\` does save it, by making its parent init before it runs. What is safest is not a descendant of the session at all: a host service (a \`~/.config/stream-jobs/<name>.job\` file, \`scripts/stream-job.md\`) or a systemd user unit. Otherwise stop it, or move anyway with --accept-orphans, which ends exactly those pids"
+    MOVE_ORPHANS_WHY="these processes of this session die with the hang-up of the move: $list. Plain \`setsid\` does NOT save them: omp's teardown signals what is reachable from it by parent link, and setsid changes session and process group but not the parent, so such a child is killed within about 2 s of the hang-up (measured 2026-11-05, 19 of 26). \`setsid --fork\` does save it, by making its parent init before it runs. What is safest is not a descendant of the session at all: a systemd user unit. Otherwise stop it, or move anyway with --accept-orphans, which ends exactly those pids"
     if $MOVE_ACCEPT_ORPHANS; then
         echo "agentbox: --accept-orphans: the hang-up of the move ends $list" >&2
         return 0

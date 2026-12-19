@@ -10,8 +10,9 @@
 #
 # A timer this repository retired by deleting its unit files is still armed on a box that linked
 # it: its link in ~/.config/systemd/user points at ~/.dotfiles/omp/<name>.timer or
-# ~/.dotfiles/devbox/<name>.timer, which is gone. Each such timer is stopped, and its links are
-# removed (disarm_user_timer), so an update that deletes a timer turns it off on the box.
+# ~/.dotfiles/devbox/<name>.timer, which is gone. Each such timer is stopped, and its links and its
+# service's are removed (disarm_user_timer), so an update that deletes a timer turns it off on the
+# box. Its service follows the rule below: .wants links first, and none while the service runs.
 #
 # A service linked with no timer (a box watch's installer linked its .service, and `enable` a link
 # in a .wants directory) is left the same way when its unit file goes. Each such link, top-level or

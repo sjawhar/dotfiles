@@ -258,7 +258,7 @@ class Harness(unittest.TestCase):
         self.expected.write_text("", encoding="utf-8")
         self.input_dirs = {
             name: Path(self.tmp.name) / name
-            for name in ("stream_jobs", "stream_job_state", "registry", "transcripts")
+            for name in ("registry", "transcripts")
         }
         for directory in self.input_dirs.values():
             directory.mkdir()
@@ -860,7 +860,7 @@ class TheCompletionWindow(unittest.TestCase):
 
 class ALeftoverStreamJobFile(Harness):
     """scripts/stream-job is deleted (INFRA-2397), and nothing runs a job file any more. A job file
-    left behind on a box, as sami-devbox kept session-cpu-record.job, made this watch say
+    left behind (a session-cpu-record.job, in Sol's probe of 723f0675) made this watch say
     "job-stale ... has never finished" of a job nobody runs. A leftover job file is no finding;
     the control in the same run is an expected timer this box lacks, which is still one."""
 
