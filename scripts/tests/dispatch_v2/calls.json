@@ -1,0 +1,11 @@
+{
+  "route_map": "dispatch://INFRA-4077/artifact/plan-md@v53, section Route map",
+  "calls": [
+    {"id": "SS1", "program": "sami-said", "method": "GET", "path": "/api/v2/issues", "query": ["limit", "offset", "updated_from"], "at_cut": ["as_of"], "uses": ["key", "updated_at"]},
+    {"id": "SS2", "program": "sami-said", "method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["limit", "sort"]},
+    {"id": "SS3", "program": "sami-said", "method": "GET", "path": "/api/v2/messages/{id}", "query": ["session"]},
+    {"id": "E2", "program": "extract-dispatch-human", "method": "GET", "path": "/api/v2/projects", "query": ["limit", "offset"], "at_cut": ["as_of"], "uses": ["key"]},
+    {"id": "E3", "program": "extract-dispatch-human", "method": "GET", "path": "/api/v2/issues", "query": ["limit", "offset", "project"], "at_cut": ["as_of"], "uses": ["key", "updated_at"]},
+    {"id": "E4", "program": "extract-dispatch-human", "method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["after", "limit"]}
+  ]
+}

@@ -34,12 +34,25 @@ import signal
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
 KEEP = {"comment.created", "ask.answered", "message.created", "comment.edited", "ask.created"}
+# The largest `limit` of each list the script reads, as production's GET /api/v2 names it (2026-11-30).
+PROJECTS_LIMIT = 200
+ISSUES_LIMIT = 250
+EVENTS_LIMIT = 200
+LIST_READS = 3  # the reads of a whole list, at most, when it changes during each (list_rows)
+# The codes of Dispatch's HTTP 400 answer to an `as_of` that a list cannot answer (dispatch://INFRA-6278's R7).
+CUT_REFUSED = ("AS_OF_NOT_SERVED", "INVALID_AS_OF")
+# The members projects() and issues() use from their lists' rows (E2, E3; scripts/tests/dispatch_v2/calls.json's
+# `uses`): list_rows keeps a page at a cut that leaves out only other members.
+PROJECT_USES = ("key",)
+ISSUE_USES = ("key", "updated_at")
 # The API root and bearer token, resolved once by main() through dispatch_settings().
 BASE_URL = ""
 TOKEN = ""
@@ -302,41 +315,121 @@ def dispatch_settings(env: dict[str, str]) -> tuple[str, str]:
             raise ValueError(f"{path}: dispatch.token must be a non-empty bearer token")
     else:
         raise ValueError(f"no Dispatch token: set DISPATCH_TOKEN or DISPATCH_TOKEN_FILE, or dispatch.token in {path}")
-    return url.rstrip("/") + "/api/v1", token
+    return url.rstrip("/") + "/api/v2", token
 
 
 def get(path: str):
+    return answer(path)[0]
+
+
+def answer(path: str):
+    """The JSON answer to GET PATH, and its headers."""
     req = urllib.request.Request(f"{BASE_URL}{path}", headers={"Authorization": f"Bearer {TOKEN}"})
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read())
+        return json.loads(resp.read()), resp.headers
+
+
+def leaves_out_used(absent: str | None, uses: tuple[str, ...] | None) -> bool:
+    """Whether a page's `Dispatch-As-Of-Absent` header ABSENT names a member the caller uses. It holds JSON pointers
+    into the answer, comma-separated, in which a segment `*` stands for every member of an array
+    (dispatch://INFRA-6278's R7): one under /items/<row>/, where <row> is `*` or a row's index, names the row member of
+    its next segment (unescaped), which counts where USES holds it; any other value (/total, a pointer with no member
+    after the row), and every pointer where USES is None, counts as used."""
+    if not absent:
+        return False
+    for pointer in absent.split(","):
+        parts = pointer.strip().split("/")
+        row = len(parts) >= 4 and parts[:2] == ["", "items"] and (parts[2] == "*" or parts[2].isdigit()) and parts[3]
+        if uses is None or not row or parts[3].replace("~1", "/").replace("~0", "~") in uses:
+            return True
+    return False
+
+
+def refused_cut(e: urllib.error.HTTPError) -> bool:
+    """Whether E is Dispatch's HTTP 400 for an `as_of` that the list cannot answer: a code of CUT_REFUSED, or
+    QUERY_KEY_UNKNOWN naming `as_of` in its `key`, which a pod of the release before answers during a rolling
+    release."""
+    if e.code != 400:
+        return False
+    try:
+        body = json.loads(e.read())
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    return body.get("code") in CUT_REFUSED or (body.get("code") == "QUERY_KEY_UNKNOWN" and body.get("key") == "as_of")
+
+
+def list_rows(path: str, query: dict[str, str], limit: int, uses: tuple[str, ...] | None = None) -> list[dict]:
+    """Every row of the Dispatch list at PATH, read at one cut, of which the caller uses USES (None: every member). A
+    read of the list reads its first page at the present; where that answer names an instant in its `Dispatch-As-Of`
+    header, every later page of the read sends it as `as_of`, and where it names none, no page sends `as_of`. Pages of
+    LIMIT rows are read from offset 0 until a page is shorter than LIMIT or the offset reaches the newest page's
+    `total`. A row is kept once, by its `key`. The list can change while it is read: when a key repeats, the rows kept
+    differ in number from the last page's `total`, or a later page's `total` differs from the first page's, the whole
+    list is read again. When a later page names a member of USES that its cut leaves out (`Dispatch-As-Of-Absent`,
+    leaves_out_used) or its `as_of` is refused (HTTP 400, CUT_REFUSED, or QUERY_KEY_UNKNOWN naming `as_of`;
+    refused_cut), the whole list is read again at the present, with no `as_of` on any page of that read or a later
+    one; a page that leaves out only other members is kept. After LIST_READS reads in all, a RuntimeError names PATH,
+    `total` and the count of distinct keys."""
+    at_cut = True
+    for _ in range(LIST_READS):
+        rows: dict[str, dict] = {}
+        changed, cut, offset = False, None, 0
+        while True:
+            page_query = {**query, "limit": limit, "offset": offset}
+            if cut:
+                page_query["as_of"] = cut
+            try:
+                page, headers = answer(f"{path}?{urllib.parse.urlencode(page_query)}")
+            except urllib.error.HTTPError as e:
+                if not (cut and refused_cut(e)):
+                    raise
+                at_cut, changed = False, True
+                break
+            if offset == 0:
+                first = page["total"]
+                cut = headers.get("Dispatch-As-Of") if at_cut else None
+            elif cut and leaves_out_used(headers.get("Dispatch-As-Of-Absent"), uses):
+                at_cut, changed = False, True
+                break
+            total = page["total"]
+            changed = changed or total != first
+            for row in page["items"]:
+                if row["key"] in rows:
+                    changed = True
+                else:
+                    rows[row["key"]] = row
+            offset += len(page["items"])
+            if len(page["items"]) < limit or offset >= total:
+                break
+        if not changed and len(rows) == total:
+            return list(rows.values())
+    raise RuntimeError(f"GET {path}: none of {LIST_READS} reads held each row once: total {total}, "
+                       f"{len(rows)} distinct keys")
 
 
 def projects() -> list[str]:
-    data = get("/projects")
-    items = data.get("projects", data) if isinstance(data, dict) else data
-    return [p["key"] for p in items]
+    return [p["key"] for p in list_rows("/projects", {}, PROJECTS_LIMIT, PROJECT_USES)]
 
 
 def issues(project: str, since: str) -> list[str]:
-    keys, offset = [], 0
-    while True:
-        page = get(f"/issues?project={project}&limit=250&offset={offset}")
-        rows = page["issues"]
-        keys += [r["key"] for r in rows if (r.get("updated_at") or "") >= since]
-        offset += len(rows)
-        if not rows or offset >= page.get("total", 0):
-            return keys
+    rows = list_rows("/issues", {"project": project}, ISSUES_LIMIT, ISSUE_USES)
+    return [r["key"] for r in rows if (r.get("updated_at") or "") >= since]
 
 
 def events(key: str) -> list[dict]:
-    out, cursor = [], None
+    """Every event of the issue, oldest first: pages of EVENTS_LIMIT events after a seq, from 0 and then the last
+    event's, read until a page is short or holds all of its own `total`, which counts the events after its `after`."""
+    out, cursor = [], 0
     while True:
-        q = "limit=200" + ("" if cursor is None else f"&after={cursor}")
+        q = f"limit={EVENTS_LIMIT}&after={cursor}"
         page = get(f"/issues/{key}/events?{q}")
-        out += page
-        if len(page) < 200:
+        items = page["items"]
+        out += items
+        if len(items) < EVENTS_LIMIT or len(items) >= page["total"]:
             return out
-        cursor = page[-1]["seq"]
+        cursor = items[-1]["seq"]
 
 
 def render(e: dict) -> str:
