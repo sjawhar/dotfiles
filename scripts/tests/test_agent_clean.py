@@ -173,7 +173,7 @@ class AgentClean(unittest.TestCase):
         """A process of ARGS, killed at the end of the test, once its /proc entry shows READY (a path
         its cwd, exe or an fd points at, or text in its environment)."""
         p = subprocess.Popen(args, cwd=cwd, env=env)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         pid = p.pid
         for _ in range(100):
@@ -378,8 +378,10 @@ class AgentClean(unittest.TestCase):
                               f"exec '{sys.executable}' -c 'import threading; threading.Event().wait()' '{inside}'"],
                              stdout=subprocess.PIPE, text=True)
         assert p.stdout is not None
-        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", f"{inside}$"], check=False)
-        self.addCleanup(p.wait)
+        # Cleanups run last first: the pkill ends the child, then the wait, bounded, reaps sudo.
+        self.addCleanup(p.wait, CHILD_SECONDS)
+        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", f"{inside}$"], check=False,
+                        timeout=CHILD_SECONDS)
         if p.stdout.readline().strip() != "in":
             self.skipTest("cannot make a mount namespace here")
         r = self.as_root("buck2")
@@ -406,8 +408,9 @@ class AgentClean(unittest.TestCase):
                               f"exec '{sys.executable}' -c \"{code}\" inside/named/buck-out ln"],
                              stdout=subprocess.PIPE, text=True)
         assert p.stdout is not None
-        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", "inside/named/buck-out"], check=False)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
+        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", "inside/named/buck-out"], check=False,
+                        timeout=CHILD_SECONDS)
         if p.stdout.readline().strip() != "in":
             self.skipTest("cannot make a mount namespace here")
         r = self.as_root("buck2")
@@ -469,7 +472,7 @@ class AgentClean(unittest.TestCase):
         code = ("import socket, sys, threading; s = socket.socket(socket.AF_UNIX); s.bind(sys.stdin.readline().strip());"
                 " s.listen(); threading.Event().wait()")
         p = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, text=True)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdin is not None
         _ = p.stdin.write(f"{out}/agent.1\n")
@@ -489,7 +492,7 @@ class AgentClean(unittest.TestCase):
                 "threading.Thread(target=work).start(); time.sleep(0.5)\n"
                 "ctypes.CDLL(None).pthread_exit(None)\n")
         p = subprocess.Popen([sys.executable, "-c", code, str(out)], cwd="/")
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         state = ""
         for _ in range(100):
@@ -520,7 +523,7 @@ class AgentClean(unittest.TestCase):
         outs = self.buck_outs("with space", "active,session", "free")
         p = subprocess.Popen([sys.executable, "-c", "import threading; threading.Event().wait()", str(outs["with space"])],
                              cwd="/", env={**os.environ, "SESSION_DIRS": f"/elsewhere:{outs['active,session']}"})
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         for _ in range(100):
             if b"active,session" in Path(f"/proc/{p.pid}/environ").read_bytes():
@@ -558,7 +561,7 @@ class AgentClean(unittest.TestCase):
                 "threading.Thread(target=work).start(); threading.Event().wait()\n")
         p = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              text=True)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdin is not None and p.stdout is not None
         _ = p.stdin.write(f"{held}\n")
@@ -596,7 +599,7 @@ class AgentClean(unittest.TestCase):
         p = subprocess.Popen(["sudo", "-n", sys.executable, "-c", code, self.env["AGENT_CLEAN_LOCK"]],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert p.stdin is not None and p.stdout is not None
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.stdin.close)
         self.assertEqual(p.stdout.readline().strip(), "held")
         return p
@@ -612,7 +615,7 @@ class AgentClean(unittest.TestCase):
         self.assertTrue(out.exists(), r.stdout)
         assert holder.stdin is not None
         holder.stdin.close()
-        _ = holder.wait()
+        _ = holder.wait(CHILD_SECONDS)
         r = self.clean("--apply", "buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(out.exists(), r.stdout)
@@ -1206,6 +1209,9 @@ CALM = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.
 # A Python child's code that says it is ready and then waits until the test's cleanup kills it: a
 # scan of this machine's processes can take minutes on a loaded box, longer than any fixed sleep.
 WAITS = "import threading; print('in', flush=True); threading.Event().wait()"
+# How long a test waits for a child it has ended to be reaped: a wait that outlasts it fails the test
+# (TimeoutExpired) instead of hanging the run, as one on a child still alive would.
+CHILD_SECONDS = 60
 
 
 def bind_alias(path: Path) -> tuple[Path, str] | None:
@@ -1702,7 +1708,7 @@ class HostScan(unittest.TestCase):
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
         for k in kids:
-            self.addCleanup(k.wait)
+            self.addCleanup(k.wait, CHILD_SECONDS)
             self.addCleanup(k.kill)
         pids = {str(k.pid): k for k in kids}
         real_ns, real_add = m.net_namespace, m.add_unix_sockets
@@ -1742,7 +1748,7 @@ class HostScan(unittest.TestCase):
             read.append(table)
             if len(read) == 1:  # the first process read in the namespace exits as its table is read
                 kid.kill()
-                _ = kid.wait()
+                _ = kid.wait(CHILD_SECONDS)
                 raise FileNotFoundError(2, "No such file or directory", table)
             scan.add("/run/elsewhere/agent.1", "file")
 
@@ -1812,7 +1818,7 @@ class HostScan(unittest.TestCase):
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
         kid = subprocess.Popen(["sleep", "infinity"])
-        self.addCleanup(kid.wait)
+        self.addCleanup(kid.wait, CHILD_SECONDS)
         self.addCleanup(kid.kill)
         joiners: list[subprocess.Popen[bytes]] = []
         alive: list[str] = []
@@ -1823,7 +1829,7 @@ class HostScan(unittest.TestCase):
 
         def join() -> None:
             joiners.append(subprocess.Popen(["sleep", "infinity"]))
-            self.addCleanup(joiners[-1].wait)
+            self.addCleanup(joiners[-1].wait, CHILD_SECONDS)
             self.addCleanup(joiners[-1].kill)
 
         def ns(src: str) -> str:
@@ -1840,7 +1846,7 @@ class HostScan(unittest.TestCase):
                 alive.append("alive" if kid.poll() is None else "gone")
                 if how not in ("reused", "left"):
                     kid.kill()
-                    _ = kid.wait()
+                    _ = kid.wait(CHILD_SECONDS)
                 if how not in ("exited", "reused"):
                     join()
             elif of(kid, src):
@@ -1848,7 +1854,7 @@ class HostScan(unittest.TestCase):
             elif joiner is not None:
                 if how == "churn" or (how == "window" and joiner is joiners[0]):
                     joiner.kill()
-                    _ = joiner.wait()
+                    _ = joiner.wait(CHILD_SECONDS)
                     join()
                     raise FileNotFoundError(2, "No such file or directory", table)
                 scan.add("/run/residual/agent.sock", "file")
@@ -1950,7 +1956,7 @@ class HostScan(unittest.TestCase):
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
         kid = subprocess.Popen(["sleep", "infinity"])
-        self.addCleanup(kid.wait)
+        self.addCleanup(kid.wait, CHILD_SECONDS)
         self.addCleanup(kid.kill)
         task = os.path.join(m.PROC, str(kid.pid), "task", str(kid.pid))
         reused: list[bool] = []  # the id names the later thread from the first read of the two on
@@ -2074,7 +2080,7 @@ class HostScan(unittest.TestCase):
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
         kid = subprocess.Popen(["sleep", "infinity"])
-        self.addCleanup(kid.wait)
+        self.addCleanup(kid.wait, CHILD_SECONDS)
         self.addCleanup(kid.kill)
         real_readlink, real_mountinfo = os.readlink, m.mountinfo
 
@@ -2108,7 +2114,7 @@ class HostScan(unittest.TestCase):
                     "threading.Thread(target=work).start(); time.sleep(0.5)\n"
                     "ctypes.CDLL(None).pthread_exit(None)\n")
             kid = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, text=True)
-            self.addCleanup(kid.wait)
+            self.addCleanup(kid.wait, CHILD_SECONDS)
             self.addCleanup(kid.kill)
             assert kid.stdin is not None
             _ = kid.stdin.write(f"{held / 'f'}\n")
@@ -3220,7 +3226,7 @@ class HostScan(unittest.TestCase):
                     "    down = os.open(sys.argv[2], os.O_DIRECTORY, dir_fd=fd)\n    os.close(fd)\n    fd = down\n"
                     "print('in', flush=True)\nthreading.Event().wait()")
             p = subprocess.Popen([sys.executable, "-c", code, tmp, part], stdout=subprocess.PIPE, text=True)
-            self.addCleanup(p.wait)
+            self.addCleanup(p.wait, CHILD_SECONDS)
             self.addCleanup(p.kill)
             assert p.stdout is not None
             self.assertEqual(p.stdout.readline().strip(), "in")
@@ -4053,7 +4059,7 @@ class HostScan(unittest.TestCase):
             dev, root = host[point].dev, host[point].root
             within = root.rstrip("/") + str(boxed)[len(point.rstrip("/")):]
             kid = subprocess.Popen(["sleep", "infinity"])
-            self.addCleanup(kid.wait)
+            self.addCleanup(kid.wait, CHILD_SECONDS)
             self.addCleanup(kid.kill)
             real_readlink, real_mountinfo = os.readlink, m.mountinfo
 
@@ -4091,7 +4097,7 @@ class HostScan(unittest.TestCase):
             for exits in (True, False):
                 with self.subTest(error=type(error).__name__, exits=exits):
                     kid = subprocess.Popen(["sleep", "infinity"])
-                    self.addCleanup(kid.wait)
+                    self.addCleanup(kid.wait, CHILD_SECONDS)
                     self.addCleanup(kid.kill)
                     real_readlink = os.readlink
                     hit: list[str] = []
@@ -4102,7 +4108,7 @@ class HostScan(unittest.TestCase):
                             hit.append(str(path))
                             if exits:
                                 kid.kill()
-                                _ = kid.wait()
+                                _ = kid.wait(CHILD_SECONDS)
                             raise error
                         return real_readlink(path, *args, **kwargs)
 
@@ -4568,7 +4574,7 @@ class InProcess(unittest.TestCase):
         (sibling / "work").mkdir(parents=True)
         p = subprocess.Popen([sys.executable, "-c", WAITS, "../sibling"],
                              cwd=here, stdout=subprocess.PIPE, text=True)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdout is not None
         self.assertEqual(p.stdout.readline().strip(), "in")
@@ -4583,7 +4589,7 @@ class InProcess(unittest.TestCase):
         environment, once it says it is ready."""
         p = subprocess.Popen([sys.executable, "-c", *args], cwd=cwd, stdout=subprocess.PIPE, text=True,
                              env={**os.environ, **(env or {})})
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdout is not None
         said = p.stdout.readline().strip()
@@ -4627,7 +4633,7 @@ class InProcess(unittest.TestCase):
                 "sys.stdin.readline(); go.set(); threading.Event().wait()\n")
         p = subprocess.Popen([sys.executable, "-c", code, "../active", str(sessions / "w")], cwd=elsewhere,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdin is not None and p.stdout is not None
         worker = p.stdout.readline().strip()
@@ -4827,7 +4833,7 @@ class InProcess(unittest.TestCase):
                 "for line in sys.stdin:\n    os.chdir(line.strip())\n    print('moved', flush=True)\n")
         mover = subprocess.Popen([sys.executable, "-c", code, "../active"], cwd=a / "here", stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, text=True)
-        self.addCleanup(mover.wait)
+        self.addCleanup(mover.wait, CHILD_SECONDS)
         self.addCleanup(mover.kill)
         assert mover.stdin is not None and mover.stdout is not None
         self.assertEqual(mover.stdout.readline().strip(), "in")
@@ -4897,7 +4903,7 @@ class InProcess(unittest.TestCase):
         p = subprocess.Popen([sys.executable, "-c", "import sys, threading; f = open(sys.argv[1]); print('in', flush=True); "
                               "threading.Event().wait()",
                               str(path)], stdout=subprocess.PIPE, text=True)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdout is not None
         self.assertEqual(p.stdout.readline().strip(), "in")
@@ -5126,7 +5132,7 @@ class InProcess(unittest.TestCase):
                 "os.fchdir(fd)\nprint('in', flush=True)\nthreading.Event().wait()")
         p = subprocess.Popen([sys.executable, "-c", code, str(active), part, "relative-piece"], stdout=subprocess.PIPE,
                              text=True, env={**os.environ, "OUT": out_path})
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdout is not None
         self.assertEqual(p.stdout.readline().strip(), "in")
@@ -5193,7 +5199,7 @@ class InProcess(unittest.TestCase):
         for d in (held, free):
             (d / "sub").mkdir(parents=True)
         p = subprocess.Popen(["sleep", "infinity"], cwd=held / "sub")
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         for _ in range(100):
             if os.readlink(f"/proc/{p.pid}/cwd") == str(held / "sub"):
@@ -5231,7 +5237,7 @@ class InProcess(unittest.TestCase):
                 for e in parent.iterdir():
                     if (e / "sub").is_dir():
                         p = subprocess.Popen(["sleep", "infinity"], cwd=e / "sub")
-                        self.addCleanup(p.wait)
+                        self.addCleanup(p.wait, CHILD_SECONDS)
                         self.addCleanup(p.kill)
                         started.append(p)
                         for _ in range(100):
@@ -5331,7 +5337,7 @@ class InProcess(unittest.TestCase):
         q.mkdir()
         name.mkdir()  # made meanwhile, a live process's working directory
         p = subprocess.Popen(["sleep", "infinity"], cwd=name)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         for _ in range(100):
             if os.readlink(f"/proc/{p.pid}/cwd") == str(name):
@@ -5440,7 +5446,7 @@ class InProcess(unittest.TestCase):
             real_stage(source, root, staging, name)
             if not started:
                 started.append(subprocess.Popen(["sleep", "infinity"], cwd=Path(name) / "sub"))  # a handle inside
-                self.addCleanup(started[-1].wait)
+                self.addCleanup(started[-1].wait, CHILD_SECONDS)
                 self.addCleanup(started[-1].kill)
                 for _ in range(100):
                     if os.path.exists(f"/proc/{started[0].pid}/cwd") and os.readlink(f"/proc/{started[0].pid}/cwd").endswith("/sub"):
@@ -5452,7 +5458,7 @@ class InProcess(unittest.TestCase):
             step = self.folders(candidate)
         for p in started:
             p.kill()
-            _ = p.wait()
+            _ = p.wait(CHILD_SECONDS)
         self.assertTrue(started)
         self.assertTrue((candidate / "sub").exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
@@ -5478,7 +5484,7 @@ class InProcess(unittest.TestCase):
         def slow_walk(path: str, scan: Any) -> Any:
             if not started:
                 started.append(subprocess.Popen(["sleep", "infinity"], cwd=Path(path) / "sub"))
-                self.addCleanup(started[-1].wait)
+                self.addCleanup(started[-1].wait, CHILD_SECONDS)
                 self.addCleanup(started[-1].kill)
                 time.sleep(1.1)
             return real_inode_held(path, scan)
@@ -5488,7 +5494,7 @@ class InProcess(unittest.TestCase):
             step = self.folders(candidate)
         for p in started:
             p.kill()
-            _ = p.wait()
+            _ = p.wait(CHILD_SECONDS)
         self.assertTrue(started)
         self.assertTrue((candidate / "sub").exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
@@ -6290,7 +6296,7 @@ class InProcess(unittest.TestCase):
         q = self.quarantined(candidate, "fixed")
         q.mkdir()
         p = subprocess.Popen(["sleep", "infinity"], cwd=q)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         for _ in range(100):
             if os.readlink(f"/proc/{p.pid}/cwd") == str(q):
@@ -6335,7 +6341,7 @@ class InProcess(unittest.TestCase):
         candidate = self.root / "candidate"
         (candidate / "sub").mkdir(parents=True)
         p = subprocess.Popen(["sleep", "infinity"], cwd=candidate / "sub")
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         for _ in range(100):
             if os.readlink(f"/proc/{p.pid}/cwd") == str(candidate / "sub"):
@@ -6387,7 +6393,7 @@ class InProcess(unittest.TestCase):
                 return
             real_sleep(1.2)  # the pause outlasts the limit of 1 s
             started.append(subprocess.Popen(["sleep", "infinity"], cwd=candidate / "sub"))
-            self.addCleanup(started[-1].wait)
+            self.addCleanup(started[-1].wait, CHILD_SECONDS)
             self.addCleanup(started[-1].kill)
             for _ in range(100):
                 if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate / "sub"):
@@ -6400,7 +6406,7 @@ class InProcess(unittest.TestCase):
             step = self.folders(candidate)
         for p in started:
             p.kill()
-            _ = p.wait()
+            _ = p.wait(CHILD_SECONDS)
         self.assertTrue(started)
         self.assertTrue(candidate.exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
@@ -6429,7 +6435,7 @@ class InProcess(unittest.TestCase):
                         return
                     real_sleep(1.0)  # well under the guard age
                     started.append(subprocess.Popen(["sleep", "infinity"], cwd=candidate / "sub"))
-                    self.addCleanup(started[-1].wait)
+                    self.addCleanup(started[-1].wait, CHILD_SECONDS)
                     self.addCleanup(started[-1].kill)
                     for _ in range(100):
                         if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate / "sub"):
@@ -6456,7 +6462,7 @@ class InProcess(unittest.TestCase):
                         self.m.step_stale_tmp(step)
                 for p in started:
                     p.kill()
-                    _ = p.wait()
+                    _ = p.wait(CHILD_SECONDS)
                 self.assertTrue(started)
                 self.assertGreater(len(reads), 1, "no read after the wait")
                 self.assertTrue((candidate / "sub" / "f").exists())
@@ -6497,7 +6503,7 @@ class InProcess(unittest.TestCase):
             if not started:  # while a was being removed, work started in b, quarantined with it
                 b = next(e for e in self.staged() if self.m.quarantined_from(str(e)) == str(trees / "b"))
                 started.append(subprocess.Popen(["sleep", "infinity"], cwd=b))
-                self.addCleanup(started[-1].wait)
+                self.addCleanup(started[-1].wait, CHILD_SECONDS)
                 self.addCleanup(started[-1].kill)
                 for _ in range(100):
                     if os.readlink(f"/proc/{started[0].pid}/cwd") == str(b):
@@ -6515,7 +6521,7 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         for p in started:
             p.kill()
-            _ = p.wait()
+            _ = p.wait(CHILD_SECONDS)
         self.assertFalse((trees / "a").exists())
         self.assertTrue((trees / "b").exists())
         self.assertEqual((step.removed, step.kept["held"]), (1, 1))
@@ -6533,7 +6539,7 @@ class InProcess(unittest.TestCase):
         def stage(source: str, *args: Any) -> None:
             if source == str(trees / "b") and not started:  # just before b's move, a process starts in it
                 p = subprocess.Popen(["sleep", "infinity"], cwd=trees / "b")
-                self.addCleanup(p.wait)
+                self.addCleanup(p.wait, CHILD_SECONDS)
                 self.addCleanup(p.kill)
                 started.append(p)
                 for _ in range(100):
@@ -7018,7 +7024,7 @@ class InProcess(unittest.TestCase):
         _ = (held / "work" / "open").write_text("x", encoding="utf-8")
         p = subprocess.Popen([sys.executable, "-c", CHURN, str(churn), "16", str(held / "work" / "open")],
                              stdout=subprocess.PIPE, text=True)
-        self.addCleanup(p.wait)
+        self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdout is not None
         self.assertEqual(p.stdout.readline().strip(), "in")
