@@ -42,9 +42,10 @@ What one run does:
      logged, the last line the unit printed, and what to read. A condition that still holds is
      not said again; its clear is one line.
 
-Alerts go over Envoy to the box-health owner the same way every box watch here sends them:
-BOX_HEALTH_OWNER when it is set, else the `lead-box-health` role, else the SRE session. This
-watch only reports. It restarts nothing and changes no unit.
+Notices go to Slack's #fleet-alerts through scripts/fleet-alert beside this file, as program
+unit-health-watch, whose fan superfans/alert-areas.yaml in theorem-labs/agent-infra names; they go
+to no Envoy role and no session, and BOX_HEALTH_OWNER is not read. This watch only reports. It
+restarts nothing and changes no unit.
 """
 
 from __future__ import annotations
@@ -60,21 +61,29 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import time
 from pathlib import Path
 
-# scripts/ is this file's own directory; the shared Envoy client lives beside it.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import envoy_client  # noqa: E402
-
-# Box health on this machine belongs to the SRE session (dispatch://INFRA-6), as for
-# load-swap-watch and disk-fill-watch: it hears an alert when nobody holds the role.
-SRE = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
-BOX_HEALTH_ROLE_TOPIC = "notifications.role.lead-box-health"
-OWNER_RE = re.compile(
-    r"01[0-9a-f]{6}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
-)
+# Where a notice goes: Slack's #fleet-alerts, through scripts/fleet-alert, as program
+# unit-health-watch (dispatch://INFRA-7300's approved R2: alerts reach each fan through Slack, and no
+# alert route names a fan's role). The alert sink posts one line per key and UTC day.
+FLEET_ALERT = Path(__file__).resolve().parent / "fleet-alert"
+PROGRAM = "unit-health-watch"
+# fleet-alert gives each of its at most three gcloud calls 20 s, and 2 s more to die.
+POST_TIMEOUT = 70.0
+# Every notice of a run is delivered by DELIVERY_BUDGET seconds after the run starts, or not tried.
+# The unit's TimeoutStartSec is 180 s (devbox/unit-health-watch.service), and a run systemd kills
+# there saves no state: its next pass would post the same notices again and could die the same way.
+# The 30 s left are for the state file and the exit. A post is not started with less than
+# POST_MIN_SECONDS left; its notice waits for the next pass.
+DELIVERY_BUDGET = 150.0
+POST_MIN_SECONDS = 10.0
+# What came of one notice (tell_box_owner): said; tried and not taken; or not tried, because what
+# was left of the run's time could not hold it.
+TOLD, FAILED, NOT_TRIED = "told", "failed", "not tried"
+# How many times a run's message is tried before it is dropped: the pass that found it and up to
+# three more (run_once's `pending_alerts`).
+RUN_ALERT_TRIES = 4
 
 # Where the state file goes, as the sibling watches place theirs: the big disk on an agent box,
 # ~/.local/state on a machine without one.
@@ -161,7 +170,7 @@ EXPECTED_PERIODS = 3.0
 # the history, so most passes read nothing more.
 RUN_TIME_LOOKBACK = 2 * 86400.0
 RUN_TIME_REFRESH = 3600.0
-# Every message fits one Envoy notice; the detail goes to a report file kept a week.
+# Every message fits one #fleet-alerts summary; the detail goes to a report file kept a week.
 MESSAGE_LIMIT = 600
 REPORT_KEEP = 7 * 86400.0
 
@@ -191,10 +200,6 @@ DEFAULT_REBOOT_WINDOW = Path("/mnt/durable/sami/restart-registry/reboot-window")
 # 78 registry entries name a `.jsonl` in their resume line, so the id in a transcript's file
 # name is what finds the other 66.
 DEFAULT_TRANSCRIPTS = Path.home() / ".omp/agent/sessions"
-# Who hears a notice no entry routes: the SRE session, by id and not by role. The box-health
-# role may itself be held by one of the dead, and this is the one message that must not go to
-# a dead reader.
-DEAD_SESSION_TARGET = SRE
 
 
 def log(message: str) -> None:
@@ -221,41 +226,50 @@ def human_time(seconds: float | None) -> str:
     return f"{seconds / 86400:.1f}d"
 
 
-# ------------------------------------------------------------------------------- Envoy
+# ------------------------------------------------------------------------------- where notices go
 
 
-class Envoy(envoy_client.Envoy):
-    """scripts/envoy_client's client, logging through this watch's log()."""
-
-    def __init__(self, timeout: float = 8.0) -> None:
-        super().__init__(timeout=timeout, log=log)
-
-
-def box_health_owner() -> str:
-    """The session id BOX_HEALTH_OWNER names, or "" for the role-then-SRE default.
-
-    An unusable value is refused at start, not at the first alert: a watch that drops its
-    alerts quietly is the failure this watch exists to catch.
-    """
-    owner = (os.environ.get("BOX_HEALTH_OWNER") or "").strip()
-    if owner and not OWNER_RE.fullmatch(owner):
-        raise SystemExit(
-            f"BOX_HEALTH_OWNER={owner!r} is not an omp session id"
-            " (01xxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx); unset it for the box-health role"
+def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]:
+    """Post TEXT in #fleet-alerts through scripts/fleet-alert, under KEY, in at most TIMEOUT
+    seconds: (True, "") when Pub/Sub took it, else (False, why), which names fleet-alert's exit
+    status and its last line on stderr."""
+    try:
+        done = subprocess.run(
+            [str(FLEET_ALERT), "--program", PROGRAM, "--key", key, "--message-file", "-"],
+            input=text,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
         )
-    return owner
+    except subprocess.TimeoutExpired:
+        return False, f"fleet-alert did not finish within {timeout:.0f} s"
+    except OSError as error:
+        return False, f"fleet-alert could not run: {error}"
+    if done.returncode == 0:
+        return True, ""
+    last = next((line for line in reversed(done.stderr.splitlines()) if line.strip()), "")
+    return False, f"fleet-alert exited {done.returncode}" + (f": {last}" if last else "")
 
 
-def tell_box_health(envoy: Envoy, text: str) -> str:
-    """Tell this box's health owner, and say who heard it ("" when every route refused)."""
-    owner = box_health_owner()
-    if owner:
-        return owner if envoy.send(owner, text) else ""
-    if envoy.publish(BOX_HEALTH_ROLE_TOPIC, text):
-        return BOX_HEALTH_ROLE_TOPIC
-    if envoy.send(SRE, text):
-        return SRE
-    return ""
+def tell_box_owner(key: str, text: str, deliver_by: float) -> str:
+    """Tell this box's owner TEXT in #fleet-alerts under KEY, say in the log what came of it, and
+    return that: TOLD, FAILED or NOT_TRIED. The post gets what is left before DELIVER_BY
+    (time.monotonic()), and is not started with less than POST_MIN_SECONDS left."""
+    left = deliver_by - time.monotonic()
+    if left < POST_MIN_SECONDS:
+        log(
+            f"COULD NOT POST to #fleet-alerts: not tried, {max(left, 0.0):.0f} s are left of the"
+            f" run's {DELIVERY_BUDGET:.0f} s for its notices, under the {POST_MIN_SECONDS:.0f} s it"
+            f" needs, so the next pass says it: {text}"
+        )
+        return NOT_TRIED
+    posted, why = post(key, text, min(POST_TIMEOUT, left))
+    if posted:
+        log(f"told #fleet-alerts: {text}")
+        return TOLD
+    log(f"COULD NOT POST to #fleet-alerts: {why}: {text}")
+    return FAILED
 
 
 # ------------------------------------------------------------- sessions nobody will restart
@@ -427,9 +441,9 @@ def dead_sessions(
     one of Sami's measured reruns due at 18:00. `auto_restart` decides only whether anything
     would restart it, and the message says which it was.
 
-    One dict per gone session: its id, title, owner_note, the lead to tell, its transcript and
-    its last write. The cheap test (the file's mtime) runs before the `sudo fuser` call, so a
-    box with 78 registered sessions makes a handful of fuser calls, not 78.
+    One dict per gone session: its id, title, owner_note, its own role, the `lead=` its entry
+    names, its transcript and its last write. The cheap test (the file's mtime) runs before the
+    `sudo fuser` call, so a box with 78 registered sessions makes a handful of fuser calls, not 78.
     """
     found: list[dict] = []
     judged = 0
@@ -472,6 +486,11 @@ def dead_sessions(
 def dead_session_message(item: dict, registry: str, host: str) -> str:
     """One notice: who is gone, what they had promised, and that nothing will bring them back.
 
+    It names the session's own role and the `lead=` its entry names, when the entry has them, so
+    whoever reads it in #fleet-alerts can hand it on. Neither is where it goes: `role` reaches the
+    session that just died, and a `lead=` names a standing lead's role, and those leads are retired
+    (dispatch://INFRA-2397).
+
     The owner_note is the point of the message -- it is the promise that is about to be
     inherited by nobody -- so it gets whatever room is left after the facts, and the entry file
     is named for the rest of it and for the resume command.
@@ -489,9 +508,13 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
         else f"The registry says auto_restart={item['auto_restart']}, so nothing would have"
         " brought it back in any case"
     )
+    who = item["title"]
+    if item["role"]:
+        who += f", role {item['role']}"
+    if item["lead"]:
+        who += f", lead={item['lead']}"
     head = (
-        f"SESSION GONE AND NOT RESTARTED on {host}: {item['session']}"
-        f" ({item['title']}{', ' + item['role'] if item['role'] else ''})."
+        f"SESSION GONE AND NOT RESTARTED on {host}: {item['session']} ({who})."
         f" Last transcript write {iso(item['written'])}; no process holds it open."
         f" {restart} (dispatch://INFRA-993). It stays down until a person resumes it:"
         f" {registry}/{item['session']}.entry has the resume command. What it had promised: "
@@ -504,25 +527,12 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     return head + (note if len(note) <= room else note[: room - len(tail)] + tail)
 
 
-def dead_session_target(item: dict) -> tuple[str, str]:
-    """(kind, where) the notice goes: ("topic", <role topic>) or ("session", <id>).
-
-    The stream lead when the entry names one in `lead=`, and the SRE otherwise. Nothing else in
-    an entry says who a session's lead is: `role` is the dead session's OWN role, so sending
-    there reaches the session that just died. Rather than guess a lead from a role's prefix,
-    an entry with no `lead=` goes to the SRE, who is always live and always reads -- and the
-    message names the dead session's role, so the SRE can hand it on. Whoever owns the registry
-    adds `lead=<role>` to an entry to route it straight.
-    """
-    if item["lead"]:
-        return "topic", f"notifications.role.{item['lead']}"
-    return "session", DEAD_SESSION_TARGET
-
-
 def report_dead_sessions(
-    envoy: Envoy, state: "State", options: argparse.Namespace, now: float
+    state: "State", options: argparse.Namespace, now: float
 ) -> list[str]:
-    """Say each newly gone session once, to its stream lead. Returns the ids said.
+    """Say each newly gone session once, in #fleet-alerts, by options.deliver_by. Returns the ids
+    said. Each one said is saved in the state file at once, so a pass systemd kills later keeps it
+    as said; one not said, or not tried for lack of time, is said by a later pass.
 
     **It starts nothing.** The restart duty belongs to the off-box watcher's gate list and
     stays off until box-aware liveness is proved there on three ids (the SRE, 2026-11-04
@@ -554,30 +564,19 @@ def report_dead_sessions(
             log(f"session {item['session']} gone, not said: {options.reboot_window} exists")
             continue
         message = dead_session_message(item, str(options.registry), host)
-        kind, where = dead_session_target(item)
         if options.print_alert or options.dry_run:
-            print(f"to {where}:\n{message}\n")
+            print(f"to #fleet-alerts:\n{message}\n")
         if options.dry_run:
             said.append(item["session"])
             continue
-        sent = (
-            envoy.publish(where, message)
-            if kind == "topic"
-            else envoy.send(where, message)
-        )
-        # A lead's topic with no holder reaches nobody, and this notice must not be the one
-        # that is lost: the SRE hears it instead, and the log says so.
-        if not sent and kind == "topic":
-            log(f"{where} refused it; telling {DEAD_SESSION_TARGET} instead")
-            sent = envoy.send(DEAD_SESSION_TARGET, message)
-            where = DEAD_SESSION_TARGET
-        if not sent:
-            # Not recorded as said, so the next pass tries again.
-            log(f"NOBODY HEARD IT: session {item['session']} is gone and Envoy refused")
+        key = f"{PROGRAM}/{host.split('.')[0]}/session-gone/{item['session']}"
+        if tell_box_owner(key, message, options.deliver_by) != TOLD:
+            # Not recorded as said, so the next pass tells it again.
             continue
-        log(f"told {where}: session {item['session']} ({item['title']}) is gone")
         said.append(item["session"])
         known[item["session"]] = now
+        state.commit(options)
+    state.commit(options)
     log(
         f"restart registry: {judged} registered session(s) judged,"
         f" {len(found)} gone, {len(said)} newly said"
@@ -1890,7 +1889,6 @@ def run_once(options: argparse.Namespace) -> int:
             print(expected_text(states, timer_found, list_error))
         return 0
 
-    envoy = Envoy(timeout=options.http_timeout)
     state = State(options.state)
     if not state.locked:
         log(f"another run holds {options.state}; skipping this period")
@@ -2043,21 +2041,48 @@ def run_once(options: argparse.Namespace) -> int:
             # above names the full one.
             short = host.split(".")[0]
             head = (
-                f"UNIT RUNS NOT COMPLETING on {short}, for the lead-box-health role: "
+                f"UNIT RUNS NOT COMPLETING on {short}, for the box's owner: "
                 if opened
-                else f"{HEADLINE[first_kind]} on {short}, for the lead-box-health role: "
+                else f"{HEADLINE[first_kind]} on {short}, for the box's owner: "
             )
             message = fit(head, items + [f"also {line}" for line in cleared], tail)
         else:
             message = fit(f"UNIT HEALTH CLEARED on {host.split('.')[0]}: ", cleared, tail)
     prune_reports(options)
 
-    # Sessions nobody will restart. Separate from everything above: its own reader, its own
-    # message per id, and its own reader -- one person, not the box-health role. It runs on a
-    # live pass only, since `--at` replays a past hour of the journal and the registry and the
-    # transcripts on disk are of now.
-    if live:
-        report_dead_sessions(envoy, state, options, now)
+    # The run's message, under a key of its own: this watch says each fact once by itself, so every
+    # message it decides to send is posted. It goes before the gone sessions, so a run whose posts
+    # are slow still says what it found, and the state is written right after it, with the news
+    # recorded as said. So a message not yet posted is kept in the state with its key
+    # (`pending_alerts`), and the next pass tries it before its own, oldest first, inside the same
+    # 150 s: nothing else would say it. One this run had no time to try waits as long as it takes.
+    # One that was tried and not taken (a failed gcloud or Pub/Sub call) counts the try (`failed`),
+    # and is tried on up to three more passes, then dropped with a log line that names its key. A
+    # retry under the same key is normally not posted twice: the alert sink claims each post as
+    # `agent-infra/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done
+    # (agent-infra's envoy-cluster/alertsink.go, programPost and own). It can post twice when a try
+    # fleet-alert called failed had reached Pub/Sub and the retry is published on another UTC day,
+    # or when the sink could not save a claim as done or lost Slack's answer.
+    if not options.dry_run:
+        pending = list(state.data.get("pending_alerts", []))
+        if message:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+            pending.append({"key": f"{PROGRAM}/{host.split('.')[0]}/{stamp}", "text": message})
+        kept = []
+        for alert in pending:
+            told = tell_box_owner(alert["key"], alert["text"], options.deliver_by)
+            if told == FAILED:
+                alert = {**alert, "failed": int(alert.get("failed", 0)) + 1}
+                if alert["failed"] >= RUN_ALERT_TRIES:
+                    log(f"dropped the run's message {alert['key']} after {alert['failed']} failed tries:"
+                        f" {alert['text']}")
+                    continue
+            if told != TOLD:
+                kept.append(alert)
+        if kept:
+            state.data["pending_alerts"] = kept
+        else:
+            state.data.pop("pending_alerts", None)
 
     state.data["last_run"] = now
     state.data["last_summary"] = {
@@ -2068,6 +2093,13 @@ def run_once(options: argparse.Namespace) -> int:
         for service in counts
     }
     state.commit(options)
+
+    # Sessions nobody will restart. Separate from everything above: its own message per id, each
+    # under its own key, in what is left of the run's time for its notices. It runs on a live pass
+    # only, since `--at` replays a past hour of the journal and the registry and the transcripts on
+    # disk are of now.
+    if live:
+        report_dead_sessions(state, options, now)
     state.close()
 
     log(
@@ -2083,14 +2115,6 @@ def run_once(options: argparse.Namespace) -> int:
         print(message + "\n")
     if options.dry_run:
         print(report + "\n")
-        return 0
-    target = tell_box_health(envoy, message)
-    if target:
-        log(f"told {target}")
-    else:
-        # The state already records the news as said, so this line is the only trace that it
-        # reached nobody.
-        log("NOBODY HEARD IT: the message was refused by every Envoy route; see above")
     return 0
 
 
@@ -2182,12 +2206,6 @@ def main() -> int:
         f" own file by its id (default {DEFAULT_TRANSCRIPTS})",
     )
     parser.add_argument(
-        "--http-timeout",
-        type=float,
-        default=8.0,
-        help="Envoy request timeout (default 8 s)",
-    )
-    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="decide and print, send nothing, write no state",
@@ -2217,9 +2235,10 @@ def main() -> int:
         help="with --report, count the window ending at this UTC time (2026-11-02T11:00Z); timer state is not judged",
     )
     options = parser.parse_args()
-    box_health_owner()  # refuse an unusable BOX_HEALTH_OWNER before any work
     if options.at is not None and not options.report:
         parser.error("--at reads the past and only works with --report")
+    # When every notice of this run must be delivered by (DELIVERY_BUDGET).
+    options.deliver_by = time.monotonic() + DELIVERY_BUDGET
     return run_once(options)
 
 

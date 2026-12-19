@@ -218,12 +218,12 @@ drill_silence() {
     # The downtime mutes the production monitor for the drill only: its state still moves, which
     # is what A6 reads, but it makes no event and posts nothing to #fleet-alerts.
     body="$(jq -nc --argjson id "$id" --arg end "$(date -u -d '+75 minutes' +%FT%TZ)" \
-        '{data: {type: "downtime", attributes: {scope: "*", monitor_identifier: {monitor_id: $id}, schedule: {end: $end}, message: "INFRA-993 step 2 drill: box-monitor suspended on purpose; the box owner (Envoy role superfan-cloud) reads the result from the drill log."}}}')"
+        '{data: {type: "downtime", attributes: {scope: "*", monitor_identifier: {monitor_id: $id}, schedule: {end: $end}, message: "INFRA-993 step 2 drill: box-monitor suspended on purpose; the box owner (the cloud fan, in #fleet-alerts) reads the result from the drill log."}}}')"
     # stdout only: pup's warnings on stderr are not JSON.
     if dt="$(ddpup downtime create --file <(printf %s "$body") 2>/dev/null | jq -r '.data.id // empty')" && [[ -n "$dt" ]]; then
         ok "Datadog downtime $dt on monitor $id for 75 minutes"
     else
-        fail "could not create a downtime on monitor $id: the alert will post to #fleet-alerts; stop and tell the box's owner (Envoy role superfan-cloud) first"
+        fail "could not create a downtime on monitor $id: the alert will post to #fleet-alerts; stop and say so in #fleet-alerts for the box's owner (the cloud fan) first"
         ddpup monitors delete "$twin" -y >/dev/null 2>&1
         return
     fi

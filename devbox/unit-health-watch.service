@@ -1,5 +1,5 @@
 [Unit]
-Description=Alert over Envoy when a timer-driven user unit on this box stops completing its runs
+Description=Post in #fleet-alerts when a timer-driven user unit on this box stops completing its runs
 Documentation=file:%h/.dotfiles/scripts/unit-health-watch.md
 
 [Service]

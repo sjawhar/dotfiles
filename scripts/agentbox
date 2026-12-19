@@ -542,6 +542,26 @@ envoy_send_text() {
     envoy send ${opts[@]+"${opts[@]}"} --message-file - "$sid" <<<"$text"
 }
 
+# tell_box_owner KEY TEXT: TEXT to the box's owner in Slack's #fleet-alerts, through scripts/fleet-alert
+# of the checkout DOTFILES_DIR names (this file's own, found from BASH_SOURCE above, which a private
+# copy of this file inherits), as program agentbox under the key agentbox/<this machine>/KEY: the
+# alert sink posts one line per key and UTC day, and superfans/alert-areas.yaml in
+# theorem-labs/agent-infra gives the program its fan. dispatch://INFRA-7300's approved R2 has alerts
+# reach each fan through Slack, so nothing goes to an Envoy role or session. What came of it is said
+# on stderr: told, or COULD NOT POST with fleet-alert's last line. It never fails its caller.
+tell_box_owner() {
+    local key="$1" text="$2" err status=0 last host="${AGENTBOX_HOST:-$(hostname -s)}"
+    err="$("$DOTFILES_DIR/scripts/fleet-alert" --program agentbox --key "agentbox/${host%%.*}/$key" \
+        --message-file - <<<"$text" 2>&1 >/dev/null)" || status=$?
+    if (( status == 0 )); then
+        echo "agentbox: told #fleet-alerts: $text" >&2
+    else
+        last="${err##*$'\n'}"
+        echo "agentbox: COULD NOT POST to #fleet-alerts: fleet-alert exited $status${last:+: $last}: $text" >&2
+    fi
+    return 0
+}
+
 # A docker size (b/k/m/g, 1024-based; no suffix means bytes) in bytes; non-zero on anything else.
 size_bytes() {
     local value="${1,,}"
@@ -6344,7 +6364,7 @@ move_hand_off() {
         waited=$((waited + 1))
     done
     wait "$child" 2>/dev/null || true
-    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box-health lead"
+    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box's owner in #fleet-alerts (scripts/fleet-alert)"
 }
 # How long move_hand_off waits for its relauncher's first line.
 MOVE_HAND_OFF_WAIT="${AGENTBOX_HAND_OFF_WAIT:-30}"
@@ -7297,7 +7317,7 @@ cmd_move_notify() {
 # every marker is removed, and each session resumes here in a box (`agentbox new … -- omp
 # --resume <path>`, as `move --self` would), whose files the move never changed. Nothing is
 # moved while the target's provisioning has not written $MOVE_TO_READY, after two failed moves
-# in a row, or once a session id was found running on both machines, until the box-health lead
+# in a row, or once a session id was found running on both machines, until the box's owner
 # runs `agentbox move --to <machine> --clear-halt`.
 #
 # A session of a group of several only says it is at its safe point (a ready file); the last one
@@ -7461,8 +7481,8 @@ move_to_session_scopes() {
         | awk -v s="run-c$1" '$1 ~ "^" s { print $1 }'
 }
 # move_to_stop_services SID: stop what SID left running here, AFTER it is confirmed on the target.
-# Everything it finds is logged, stopped or not; what will not stop is said to the session and to
-# the box-health role, since a service that runs twice writes twice.
+# Everything it finds is logged, stopped or not; what will not stop is said to the session and in
+# #fleet-alerts, since a service that runs twice writes twice.
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
     local sid="$1" dir name scope left=() found=0
@@ -7491,7 +7511,7 @@ move_to_stop_services() {
     if (( ${#left[@]} )); then
         local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "services-left/$sid" "$text"
     fi
     return 0
 }
@@ -7511,13 +7531,15 @@ move_to_log() {
 
 # Why moves to TARGET are halted, from its move log, or nothing. One attempt is the lines that
 # share a time and a group; it failed when any of its lines is not `moved`. Halted: the last two
-# attempts failed, or any `both-machines` line - each since the last `halt-cleared` line.
+# attempts failed, or any `both-machines` line - each since the last `halt-cleared` line. Prints
+# one line, `<n>\t<why>`: n is the number of `halt-cleared` lines in the log, which names the halt
+# episode a refusal now belongs to (move_refused_key), and <why> is empty when nothing halts moves.
 move_to_halted() {
     local target="$1" log
     log="$(move_remote "$target" "cat $(printf '%q' "$MOVE_TO_LOG") 2>/dev/null || true" </dev/null)" || return 2
     awk -F'\t' '
         NF < 6 { next }
-        $6 == "halt-cleared" { n = 0; both = ""; split("", seen); split("", bad); next }
+        $6 == "halt-cleared" { clears++; n = 0; both = ""; split("", seen); split("", bad); next }
         $6 == "both-machines" { both = $2 " (" $1 ")" }
         {
             k = $1 SUBSEP $3
@@ -7525,9 +7547,11 @@ move_to_halted() {
             if ($6 != "moved") bad[k] = 1
         }
         END {
-            if (both != "") { print "session " both " was found running on both machines"; exit }
-            if (n >= 2 && (order[n] in bad) && (order[n - 1] in bad))
-                print "the last two moves failed (" label[order[n - 1]] ", " label[order[n]] ")"
+            why = ""
+            if (both != "") why = "session " both " was found running on both machines"
+            else if (n >= 2 && (order[n] in bad) && (order[n - 1] in bad))
+                why = "the last two moves failed (" label[order[n - 1]] ", " label[order[n]] ")"
+            printf "%d\t%s\n", clears, why
         }' <<<"$log"
 }
 
@@ -7535,6 +7559,43 @@ move_to_halted() {
 # MOVE_TO_WHY and returns 1 when it does not. A session the target already runs is running on
 # both machines, which halts every later move too.
 MOVE_TO_WHY=""
+# MOVE_TO_HALT: what kind of refusal move_to_preflight's last one was, when it is about every move
+# to the target: `halted` (the move log halts them until the box's owner runs --clear-halt) or
+# `both-machines` (a session was found running on both machines, which halts them from now on).
+# Empty for any other refusal, and when the preflight passed. MOVE_TO_HALT_EPISODE names the halt
+# either one belongs to: the number of `halt-cleared` lines in the target's move log when the
+# preflight read it (move_to_halted). It stays the same while one halt lasts, through every retry,
+# and each --clear-halt makes the next halt a new one.
+MOVE_TO_HALT=""
+MOVE_TO_HALT_EPISODE=""
+# move_sessions_key SID…: the sessions a notice is about, for its key: the one full id, or
+# `<n>-sessions-<digest of the sorted ids>`. Never a move's group, which is cut from the first
+# eight characters of one id and so is the same for distinct sessions.
+move_sessions_key() {
+    local ids n
+    ids="$(printf '%s\n' "$@" | sort -u)"
+    n="$(wc -l <<<"$ids")"
+    if (( n == 1 )); then
+        printf '%s\n' "$ids"
+    else
+        printf '%s-sessions-%s\n' "$n" "$(sha256sum <<<"$ids" | cut -c1-12)"
+    fi
+}
+# move_refused_key TARGET SID…: the key of a refused move's notice in #fleet-alerts, whose sink
+# posts one line per key and UTC day. A halt, whether a session found on both machines started it
+# or two failed moves did, is keyed by the target and its episode (MOVE_TO_HALT_EPISODE): its first
+# notice is posted at once, a retry while it lasts is the same notice, and one --clear-halt answers
+# it, so a halt after that clear is posted again. Any other refusal is keyed by the move's sessions
+# (SID…): each needs its own answer, and one earlier the same day must not hide a halt.
+move_refused_key() {
+    local target="$1"
+    shift
+    if [[ -n "$MOVE_TO_HALT" ]]; then
+        printf 'move-halted/%s/halt-%s\n' "$target" "$MOVE_TO_HALT_EPISODE"
+    else
+        printf 'move-refused/%s/%s\n' "$target" "$(move_sessions_key "$@")"
+    fi
+}
 # The state of the target's health check (devbox/sami-devbox-check), from its newest log
 # $MOVE_TO_CUTOVER/a2-<UTC stamp>.log there: it deletes target-ready when it starts and writes it
 # again only after a run with no failure, usually 8-13 minutes later.
@@ -7544,14 +7605,14 @@ move_to_check_state() {
     name="$(sed -n 1p <<<"$out")"
     rest="$(sed -n 2p <<<"$out")"
     if [[ -z "$name" ]]; then
-        echo "Its health check (devbox/sami-devbox-check) has written no log there; the box-health lead decides"
+        echo "Its health check (devbox/sami-devbox-check) has written no log there; the box's owner decides"
         return 0
     fi
     name="${name##*/a2-}"
     name="${name%.log}"
     local when="${name:0:4}-${name:4:2}-${name:6:2} ${name:9:2}:${name:11:2}:${name:13:2}Z"
     if [[ "${rest:-0}" != 0 ]]; then
-        echo "The last health check (devbox/sami-devbox-check, started $when) FAILED, so it is not written again until a check passes; the box-health lead decides"
+        echo "The last health check (devbox/sami-devbox-check, started $when) FAILED, so it is not written again until a check passes; the box's owner decides"
     else
         echo "A health check (devbox/sami-devbox-check) started at $when deletes it while it runs and writes it again when it passes, usually 8-13 min after its start. Run the move again then"
     fi
@@ -7560,7 +7621,7 @@ move_to_check_state() {
 move_to_preflight() {
     local target="$1" halted running me
     shift
-    MOVE_TO_WHY=""
+    MOVE_TO_WHY="" MOVE_TO_HALT="" MOVE_TO_HALT_EPISODE=""
     if ! move_remote "$target" true </dev/null >/dev/null 2>&1; then
         MOVE_TO_WHY="$target does not answer \`${MOVE_TO_SSH[*]} $MOVE_TO_USER@$target\`"
         return 1
@@ -7587,8 +7648,10 @@ move_to_preflight() {
         fi
     fi
     halted="$(move_to_halted "$target")" || { MOVE_TO_WHY="the move log on $target cannot be read"; return 1; }
+    # The halt episode this preflight is in, for a halt found now or one it starts below.
+    IFS=$'\t' read -r MOVE_TO_HALT_EPISODE halted <<<"$halted"
     if [[ -n "$halted" ]]; then
-        MOVE_TO_WHY="moves to $target are halted: $halted. The box-health lead decides, then runs \`agentbox move --to $target --clear-halt\`"
+        MOVE_TO_WHY="moves to $target are halted: $halted. The box's owner decides, then runs \`agentbox move --to $target --clear-halt\`" MOVE_TO_HALT=halted
         return 1
     fi
     running="$(move_to_running "$target" "$@")" || { MOVE_TO_WHY="the omp processes on $target cannot be listed"; return 1; }
@@ -7598,7 +7661,7 @@ move_to_preflight() {
         # A session that runs on the target and NOT here has already moved: this job is stale (a
         # relaunch job named LANE-E after it had landed on sami-devbox at 01:40Z, 2026-11-04).
         # That refuses this job alone. One that runs on BOTH machines is the dangerous one, and
-        # it halts every move to the target for the box-health lead.
+        # it halts every move to the target for the box's owner.
         while IFS=$'\t' read -r sid pid; do
             [[ -n "$sid" ]] || continue
             if [[ -n "$(move_to_running "" "$sid")" ]]; then
@@ -7610,7 +7673,7 @@ move_to_preflight() {
         done <<<"$running"
         if (( ${#both[@]} )); then
             move_to_log "$target" "${lines[@]}" || true
-            MOVE_TO_WHY="${both[*]} already runs on $target while it runs here: one session is running on both machines, so moves to $target are halted for the box-health lead"
+            MOVE_TO_WHY="${both[*]} already runs on $target while it runs here: one session is running on both machines, so moves to $target are halted for the box's owner" MOVE_TO_HALT=both-machines
             return 1
         fi
         MOVE_TO_WHY="${landed[*]} is on $target already and not here: this session has moved, and this job is stale. Nothing was hung up and no move is halted"
@@ -10003,27 +10066,27 @@ move_to_run() {
         [[ -n "$MOVE_TMUX_BIN" ]] || MOVE_TMUX_BIN=tmux
     }
     # A member that is DOWN: said in the log, and told at once to the session, to the lead that
-    # asked for the move (MOVE_LEAD_SESSION in the job) and to the box-health role. R3A was down
+    # asked for the move (MOVE_LEAD_SESSION in the job) and in #fleet-alerts. R3A was down
     # 15 min with no alert on 2026-11-03, and its line read "rolled back … resume here".
     move_down() {
         local sid="$1" why="$2" text lead
         text="agentbox: the move of session $sid to $target FAILED and the session is DOWN on $me: $why (An automated notice from agentbox.)"
         say "$sid: DOWN: $why"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "move-down/$sid" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }
 
     # A move that stops BEFORE the hang-up: every session goes on here, so none is DOWN, but the
     # move did not happen and nobody watches its log. The sessions, the lead that asked for the
-    # move and the box-health role are told; before this only the sessions were (2026-11-03).
+    # move and #fleet-alerts are told; before this only the sessions were (2026-11-03).
     move_refused() {
         local why="$1" text lead sid
         shift
         text="agentbox: the move to $target did NOT start and these sessions were not hung up ($*): $why (An automated notice from agentbox.)"
         for sid in "$@"; do envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true; done
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "$(move_refused_key "$target" "$@")" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }
@@ -10606,7 +10669,7 @@ MOVE_USAGE='usage:
   agentbox move --run-queue                        start the moves a box queued for this host
   agentbox move --go                               run by a session whose move to another machine is
                                                     holding before the hang-up: hang up now
-  agentbox move --to <machine> --clear-halt        the box-health lead lets moves to <machine> go
+  agentbox move --to <machine> --clear-halt        the box owner lets moves to <machine> go
                                                     on after a halt (two failed moves in a row, or
                                                     a session found running on both machines)
 Every move refuses before the hang-up while the session has a process still under its omp by
