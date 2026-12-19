@@ -1282,5 +1282,75 @@ class AddLockTest(WorkspaceCase):
         self.assertFalse(tree.exists(), out)
 
 
+class ObjectBytesTest(WorkspaceCase):
+    """A file that vanishes while `du` walks an object store is left out of its size, not fatal.
+
+    Other sessions' git writes each loose object as `objects/<xx>/tmp_obj_*` and renames it, and GNU
+    `du` exits 1 for each one it listed and then could not find, after it prints the total. In the
+    shared legion clone on 2026-12-19, 2 of 12 runs exited so, and `new` died on it in two sessions.
+    A `du` first on the script's PATH plays each case.
+    """
+
+    TOTAL_KIB = 62199640
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.bin.mkdir()
+        du = self.bin / "du"
+        du.write_text('#!/bin/sh\nd=$(dirname "$0")\ncat "$d/stdout"\ncat "$d/stderr" >&2\nexit "$(cat "$d/code")"\n')
+        du.chmod(0o755)
+        env = {**AW.GIT_ENV, "PATH": f"{self.bin}{os.pathsep}{AW.GIT_ENV['PATH']}"}
+        patcher = mock.patch.object(AW, "GIT_ENV", env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @property
+    def bin(self) -> Path:
+        return self.base / "fake-bin"
+
+    @property
+    def objects(self) -> Path:
+        return self.source / ".git" / "objects"
+
+    @property
+    def gone(self) -> str:
+        """What GNU `du` says of a loose object and a fan-out directory removed while it walked."""
+        return (
+            f"du: cannot access '{self.objects}/84/tmp_obj_EdYmeo': No such file or directory\n"
+            f"du: cannot read directory '{self.objects}/20': No such file or directory\n"
+        )
+
+    def fake_du(self, stdout: str, stderr: str, code: int) -> None:
+        (self.bin / "stdout").write_text(stdout)
+        (self.bin / "stderr").write_text(stderr)
+        (self.bin / "code").write_text(f"{code}\n")
+
+    def test_files_gone_during_the_walk_leave_du_total_as_the_size(self) -> None:
+        self.fake_du(f"{self.TOTAL_KIB}\t{self.objects}/\n", self.gone, 1)
+        self.assertEqual(AW.object_bytes(self.source / ".git"), self.TOTAL_KIB * 1024)
+
+    def test_new_makes_its_tree_while_files_vanish_from_the_source_objects(self) -> None:
+        self.fake_du(f"{self.TOTAL_KIB}\t{self.objects}/\n", self.gone, 1)
+        code, output = self.run_aw("new", "proj", "alpha")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"({AW.human(self.TOTAL_KIB * 1024)} of objects)", output)
+        self.assertTrue((self.wt / "proj" / "alpha" / "file.txt").is_file(), output)
+
+    def test_any_other_du_failure_still_raises_with_its_stderr(self) -> None:
+        total = f"{self.TOTAL_KIB}\t{self.objects}/\n"
+        denied = f"du: cannot read directory '{self.objects}/pack': Permission denied\n"
+        cases = {
+            "another error": (total, denied, 1, "Permission denied"),
+            "a vanished file beside another error": (total, self.gone + denied, 1, "Permission denied"),
+            "no total": ("", self.gone, 1, "tmp_obj_EdYmeo"),
+            "exit 1 with no error named": (total, "", 1, f"exited 1 and printed '{self.TOTAL_KIB}"),
+        }
+        for name, (stdout, stderr, code, said) in cases.items():
+            with self.subTest(name):
+                self.fake_du(stdout, stderr, code)
+                with self.assertRaisesRegex(subprocess.SubprocessError, re.escape(said)):
+                    AW.object_bytes(self.source / ".git")
+
+
 if __name__ == "__main__":
     unittest.main()

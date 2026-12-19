@@ -35,6 +35,8 @@ change in the source's objects directory, not changes to refs or worktree regist
 reports that directory's disk use for a full clone. Alternates are pointers, not followed stores.
 The sizes include object-store metadata such as pack indexes, but not other repository metadata.
 Other processes can change the source while `new` runs, so the growth is not attributed to it.
+A file another process removes while `du` walks an objects directory is left out of the size
+rather than failing the command (`object_bytes`).
 
 BRANCH AND BASE. Every shape honors --branch and --base or refuses them; none drops one. A
 worktree and --separate-repo resolve --base in the source, --independent in the new clone (a full
@@ -121,6 +123,9 @@ FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # files go last and under this name, after the registration and the branch: a kill then leaves
 # only files nothing registers, and the next `rm` of the same workspace finds them and finishes.
 TRASH = ".agent-workspace-rm."
+# How GNU `du` ends each line about a path it listed and then found gone: `cannot access '…'` for
+# a file, `cannot read directory '…'` for a directory (`object_bytes`).
+VANISHED = ": No such file or directory"
 
 
 def run(
@@ -151,9 +156,25 @@ def human(n: int) -> str:
 
 
 def object_bytes(gitdir: Path) -> int:
-    """Disk usage of this repository's object directory, not its alternates."""
+    """Disk usage of this repository's object directory, not its alternates.
+
+    A size report, approximate by nature, so a file that vanishes while `du` walks is left out of
+    it rather than failing the caller. Other sessions' git writes each loose object as
+    `objects/<xx>/tmp_obj_*` and renames it, and GNU `du` exits 1 for each one it listed and then
+    could not find, after printing the total. In the shared legion clone on 2026-12-19, 2 of 12
+    runs of this `du` exited so, and `new` died on it in two sessions, once after it had made the
+    worktree. So exit 1 counts when `du` printed a total and every line of its stderr names a
+    vanished path; any other failure raises with `du`'s stderr.
+    """
     objects = (gitdir / "objects").absolute()
-    return int(out(["du", "-sk", str(objects) + "/"]).split()[0]) * 1024
+    du = run(["du", "-sk", str(objects) + "/"], check=False)
+    total = du.stdout.split()[:1]
+    errors = du.stderr.splitlines()
+    vanished = bool(errors) and all(line.endswith(VANISHED) for line in errors)
+    if total and total[0].isdigit() and (du.returncode == 0 or (du.returncode == 1 and vanished)):
+        return int(total[0]) * 1024
+    said = f":\n{du.stderr.strip()}" if du.stderr.strip() else f" and printed {du.stdout.strip()!r}"
+    raise subprocess.SubprocessError(f"du -sk {objects}/ exited {du.returncode}{said}")
 
 
 
