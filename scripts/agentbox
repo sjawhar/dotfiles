@@ -547,6 +547,30 @@ envoy_send_text() {
 # fixed session id, since a session ends and a role passes to its next holder.
 BOX_OWNER_TOPIC="notifications.role.superfan-cloud"
 
+# tell_box_owner TEXT: TEXT to the box owner's role, and what came of it said on stderr: taken;
+# NOT TAKEN when no live session holds the role (the listener answers 202 and keeps it for the
+# role's next holder for one hour, so nobody has it now, though the send did not fail), counted in
+# AGENTBOX_NOTICES_NOT_TAKEN; or COULD NOT SEND, with the last line of the CLI's stderr. It never
+# fails its caller, and nothing goes on to a session id.
+tell_box_owner() {
+    local text="$1" err count role="${BOX_OWNER_TOPIC#notifications.role.}"
+    local file="${AGENTBOX_NOTICES_NOT_TAKEN:-${XDG_STATE_HOME:-$HOME/.local/state}/agentbox/notices-not-taken}"
+    if err="$(envoy notify --message-file - "$BOX_OWNER_TOPIC" <<<"$text" 2>&1 >/dev/null)"; then
+        echo "agentbox: told the box's owner, Envoy role $role" >&2
+        return 0
+    fi
+    if [[ "$err" == *"with HTTP 202, not 200"* ]]; then
+        count="$(cat "$file" 2>/dev/null || true)"
+        [[ "$count" =~ ^[0-9]+$ ]] || count=0
+        count=$((count + 1))
+        { mkdir -p "$(dirname "$file")" && printf '%s\n' "$count" >"$file"; } 2>/dev/null || true
+        echo "agentbox: NOT TAKEN: no live session holds Envoy role $role, so nobody has this notice now ($count so far); the send itself did not fail" >&2
+        return 0
+    fi
+    echo "agentbox: COULD NOT SEND to the box's owner over Envoy: ${err##*$'\n'}" >&2
+    return 0
+}
+
 # A docker size (b/k/m/g, 1024-based; no suffix means bytes) in bytes; non-zero on anything else.
 size_bytes() {
     local value="${1,,}"
@@ -7496,7 +7520,7 @@ move_to_stop_services() {
     if (( ${#left[@]} )); then
         local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - "$BOX_OWNER_TOPIC" <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "$text"
     fi
     return 0
 }
@@ -10015,7 +10039,7 @@ move_to_run() {
         text="agentbox: the move of session $sid to $target FAILED and the session is DOWN on $me: $why (An automated notice from agentbox.)"
         say "$sid: DOWN: $why"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - "$BOX_OWNER_TOPIC" <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }
@@ -10028,7 +10052,7 @@ move_to_run() {
         shift
         text="agentbox: the move to $target did NOT start and these sessions were not hung up ($*): $why (An automated notice from agentbox.)"
         for sid in "$@"; do envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true; done
-        envoy notify --message-file - "$BOX_OWNER_TOPIC" <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }

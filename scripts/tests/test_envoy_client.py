@@ -271,9 +271,15 @@ class Transport(EnvoyClientCase):
         self.heard.body = {"event_id": "e1", "kept": True, "kept_reason": "unclaimed"}
         self.assertEqual(self.client().publish_status("notifications.role.superfan-cloud", "a notice"), 202)
         self.assertFalse(self.client().publish("notifications.role.superfan-cloud", "a notice"))
+        # Said as a role nobody holds, never as a failed publish.
+        self.assertEqual(len(self.said), 2)
+        for line in self.said:
+            self.assertIn("no live session holds the role (202)", line)
+            self.assertNotIn("failed", line)
         self.heard.status = 200
         self.heard.body = {"event_id": "e2"}
         self.assertEqual(self.client().publish_status("notifications.role.superfan-cloud", "a notice"), 200)
+        self.assertEqual(len(self.said), 2)  # a publish a session took says nothing
         self.assertEqual([row["path"] for row in self.heard.seen], ["/v1/messages/publish"] * 3)
 
     def test_a_get_carries_no_body_and_no_content_type(self) -> None:

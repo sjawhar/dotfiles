@@ -699,10 +699,11 @@ class ALongRunAgainstItsOwnHistory(Harness):
 
 
 class AUnitWithItsOwnOnFailureHandler(Harness):
-    """omp-session-sql-sweep and omp-login-watch each have an OnFailure= handler that says a
-    failed run; this watch said the same failures again (5 + 3 messages for one unit)."""
+    """omp-session-sql-sweep and omp-login-watch (deleted since, under INFRA-2397) each had an
+    OnFailure= handler that said a failed run; this watch said the same failures again (5 + 3
+    messages for one unit)."""
 
-    HANDLER = {"on_failure": ["envoy-role-holder-watch-failed.service"]}
+    HANDLER = {"on_failure": ["a-unit-failed.service"]}
 
     def test_its_failed_runs_are_left_to_its_handler(self) -> None:
         envoy = self.run_watch([timer_unit(**self.HANDLER)], incident_hour(), ELEVEN_Z)
@@ -838,11 +839,11 @@ class DeadSessions(Harness):
 
     SESSION = "01a1dead-0000-7000-8000-000000000001"
 
-    def report(self, lead: str = "") -> tuple[FakeEnvoy, list[str], dict, str]:
+    def report(self, lead: str = "", data: dict | None = None) -> tuple[FakeEnvoy, list[str], dict, str]:
         item = {"session": self.SESSION, "title": "SOMEONE", "note": "a promised rerun", "role": "",
                 "lead": lead, "auto_restart": "no", "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600}
         envoy = FakeEnvoy()
-        state = types.SimpleNamespace(data={})
+        state = types.SimpleNamespace(data=dict(data or {}))
         opts = options(self.state, registry=self.input_dirs["registry"], transcripts=self.input_dirs["transcripts"],
                        reboot_window=Path(self.tmp.name) / "reboot-window")
         with unittest.mock.patch.object(WATCH, "dead_sessions", lambda *a: ([item], 1)), \
@@ -859,19 +860,21 @@ class DeadSessions(Harness):
 
     def test_a_lead_nobody_holds_falls_back_to_the_owners_role(self) -> None:
         FakeEnvoy.codes = {"notifications.role.some-lead": 202}
-        envoy, said, _, _ = self.report(lead="some-lead")
+        envoy, said, data, _ = self.report(lead="some-lead", data={"notices_not_taken": 3})
         self.assertEqual([topic for topic, _ in envoy.published], ["notifications.role.some-lead", OWNER_TOPIC])
         self.assertEqual(envoy.sent, [])
         self.assertEqual(said, [self.SESSION])
+        # The owner took it, so nothing went untaken: the count is carried, not raised.
+        self.assertEqual(data["notices_not_taken"], 3)
 
     def test_nobody_holding_the_owners_role_is_said_counted_and_tried_again(self) -> None:
         FakeEnvoy.publish_code = 202
-        envoy, said, data, out = self.report()
+        envoy, said, data, out = self.report(data={"notices_not_taken": 3})
         self.assertEqual([topic for topic, _ in envoy.published], [OWNER_TOPIC])
         self.assertEqual(envoy.sent, [])
         # Not recorded as said, so the next pass tells it again.
         self.assertEqual(said, [])
-        self.assertEqual(data["notices_not_taken"], 1)
+        self.assertEqual(data["notices_not_taken"], 4)  # carried on and raised, not reset
         self.assertIn("NOT TAKEN: no live session holds Envoy role superfan-cloud", out)
 
 

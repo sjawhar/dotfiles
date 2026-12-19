@@ -1098,7 +1098,7 @@ def write_shadow(args: argparse.Namespace, facts: dict) -> None:
     """One JSON line per pass, so this watch can be compared with another one running beside it.
 
     The cluster watcher runs for a day in report-only mode next to the sami-rocqperf one, and the
-    INFRA lead arms it only after a day in which the two agreed on every pass
+    Legion controller of INFRA arms it only after a day in which the two agreed on every pass
     (dispatch://INFRA-993). `devbox-offbox-shadow-compare` reads two of these files and says, pass
     by pass, whether they called the same sessions dead and would have restarted the same ones.
     EVERY pass writes a line, the quiet ones included: a day in which the two watchers saw nothing

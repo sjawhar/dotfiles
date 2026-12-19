@@ -303,6 +303,37 @@ class AgentboxMove(unittest.TestCase):
     # idle host fails tests for the load alone (AGENTBOX_TEST_TIMEOUT to change it).
     TIMEOUT = float(os.environ.get("AGENTBOX_TEST_TIMEOUT", "900"))
 
+    def test_a_notice_to_the_box_owner_is_said_and_one_nobody_takes_is_counted(self) -> None:
+        # The owner's role has no live holder: the CLI exits 1 and its error names the listener's 202.
+        # That is said as NOT TAKEN and counted, never as a failure to send, and goes to no session.
+        count = self.root / "not-taken"
+        kept = ("error: Envoy at http://127.0.0.1:1 answered POST /v1/messages/publish with HTTP 202, not 200, "
+                "so no session took the message: {}")
+        env = {"AGENTBOX_NOTICES_NOT_TAKEN": str(count)}
+        write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; echo '{kept}' >&2; exit 1")
+        for n in (1, 2):
+            r = self.run_bash('tell_box_owner "a notice"', env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("agentbox: NOT TAKEN: no live session holds Envoy role superfan-cloud, so nobody has this "
+                          f"notice now ({n} so far)", r.stderr)
+            self.assertNotIn("COULD NOT SEND", r.stderr)
+        self.assertEqual(count.read_text(encoding="utf-8").strip(), "2")
+        # A refusal is said as one, with the CLI's last line, and not counted.
+        write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; echo 'a first line' >&2; echo 'error: HTTP 500' >&2; exit 1")
+        r = self.run_bash('tell_box_owner "a notice"', env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agentbox: COULD NOT SEND to the box's owner over Envoy: error: HTTP 500", r.stderr)
+        self.assertNotIn("NOT TAKEN", r.stderr)
+        self.assertEqual(count.read_text(encoding="utf-8").strip(), "2")
+        # Taken.
+        write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; exit 0")
+        r = self.run_bash('tell_box_owner "a notice"', env)
+        self.assertIn("agentbox: told the box's owner, Envoy role superfan-cloud", r.stderr)
+        self.assertEqual(count.read_text(encoding="utf-8").strip(), "2")
+        sends, topics = envoy_targets((self.root / "STUB_ENVOY").read_text(encoding="utf-8"))
+        self.assertEqual(topics, [OWNER_TOPIC] * 4)
+        self.assertEqual(sends, [])
+
     def run_bash(self, script: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         with subprocess.Popen(
             ["bash", "-c", f'source "{AGENTBOX}"\n{script}'],
@@ -1497,8 +1528,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("under its 20.0 GiB reserve", refused.stderr)
         self.assertEqual(refused.stdout, "")
-        # 74.5 GiB free is under disk-fill-watch's 84 GB alert floor, but an alert floor is not a
-        # reason to refuse: the same box is allowed through to its dry run.
+        # 74.5 GiB free is under the retired disk-fill-watch's 84 GB alert floor, but an alert floor is
+        # not a reason to refuse: the same box is allowed through to its dry run.
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /mnt/nvme; else echo avail; echo 80000000000; fi')
         allowed = self.run_bash(
             'move_own_omp() { echo 801; }\nmove_image_bytes() { echo 280000000; }\ncmd_move_self --dry-run'

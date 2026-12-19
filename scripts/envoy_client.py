@@ -234,7 +234,10 @@ class Envoy:
             "/v1/messages/publish",
             {"topic": topic, "message": message, "source": "envoy"},
         )
-        if status != 200:
+        if status == 202:
+            self.log(f"  publish to {topic}: no live session holds the role (202), so nobody has it now;"
+                     " the listener keeps it for the role's next holder, and nothing refused it")
+        elif status != 200:
             self.log(f"  publish to {topic} failed: {status} {body}")
         return status
 
