@@ -1,6 +1,6 @@
 #!/bin/bash
-# Install and arm agent-clean.timer: the root timer that runs devbox/agent-clean's session-tmp,
-# scratch-mktemp and stale-tmp steps every 6 hours (devbox/box-cleanup.md).
+# Install and arm agent-clean.timer: the root timer that runs devbox/agent-clean's docker-volumes,
+# session-tmp, scratch-mktemp and stale-tmp steps every 6 hours (devbox/box-cleanup.md).
 #
 # Root runs a root-owned copy, never a file in a user's checkout: the script goes to
 # /usr/local/sbin/agent-clean, the two units to /etc/systemd/system, and a drop-in,
