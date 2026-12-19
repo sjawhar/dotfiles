@@ -72,7 +72,12 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
 it was about, and the run exits 1. What processes hold is read for this user's processes from
 `/proc`; run as root, that one read covers every process in every container too. A container's
 process names its paths as its mount namespace sees them, so each is also held at the host path that
-namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A process
+namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
+process names is looked up through its own root; a lookup the kernel answers with `EAGAIN` (a rename
+or mount raced a `..` on the way, as in an npm bin's relative link) is tried 5 times before the read
+counts as not complete. A network namespace's unix sockets are read through a thread in it; when every
+thread seen in it has left it (dockerd's threads go back from a container's namespace), it is read
+through a thread in it now, and with none left the read is not complete. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
 memory, files and working directory), holds nothing and is skipped. A process's open files and maps
 are read one at a time, so a handle can move while they are read: after its fd tables and maps are
