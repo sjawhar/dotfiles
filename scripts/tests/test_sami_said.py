@@ -489,6 +489,25 @@ class LargeFile(unittest.TestCase):
             self.assertEqual([r["text"] for r in rows(root)], [TYPED])
 
 
+class LinesThatAreNotObjects(unittest.TestCase):
+    def test_a_json_list_line_is_skipped_not_fatal(self):
+        # A file under sessions/ that is not omp's (here, one whose lines are JSON lists), and a list
+        # line inside a session, crashed the run with AttributeError on 2026-12-20.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "agent"
+            stray = root / "sessions" / "-src" / f"2026-10-21T00-00-00-000Z_{OLD}.jsonl"
+            stray.parent.mkdir(parents=True)
+            stray.write_text('["not", "a", "session"]\n[{"role":"user"}]\n')
+            write_session(root / "sessions" / "-src" / f"2026-10-21T00-00-01-000Z_{LEAD}.jsonl", LEAD, "/src", "list",
+                          [user(at(1), TYPED)])
+            session = next((root / "sessions" / "-src").glob(f"*_{LEAD}.jsonl"))
+            with session.open("a") as fh:
+                fh.write(json.dumps([{"type": "message", "role": "user", "timestamp": stamp(at(2))}],
+                                    separators=(",", ":")) + "\n")
+            write_history(root, [(TYPED, at(1), LEAD)])
+            self.assertEqual([r["text"] for r in rows(root)], [TYPED])
+
+
 class KeptBetweenRuns(unittest.TestCase):
     def test_a_kept_listing_still_finds_a_subagent_added_after_it(self):
         with tempfile.TemporaryDirectory() as tmp:
