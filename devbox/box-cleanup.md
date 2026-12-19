@@ -44,16 +44,16 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   checked to be in the namespace before and after the read. A thread that left gives way to the next
   one; so does a thread gone by then (exited, exiting, or its id taken by a later thread, which may
   be in another namespace), which holds nothing. When every thread the scan saw in a namespace is
-  gone or has left it, a pass over every thread on the box looks for one now in it (a child that
-  inherited a bound socket, a joiner by `nsenter` or `docker exec`) and reads the table through it
-  the same way; while the threads a pass found are gone or have left before the read, another pass
-  follows, up to 3 in all. A namespace no thread is in is passed over when every thread seen in it
-  is gone. The scan is incomplete when a live thread's table cannot be read; when a live thread left
-  the namespace and no thread is in it now, since the one that left may still hold sockets bound
-  there; when the table is still unread after the 3 passes; or when a pass cannot finish: it cannot
-  list `/proc` or a process's threads, or cannot read a live thread's namespace or state (without
-  root, another user's thread, whose namespace the kernel does not let this user read, is passed
-  over);
+  gone or has left it (dockerd's threads go back from a container's namespace), a pass over every
+  thread on the box looks for one now in it (a child that inherited a bound socket, a joiner by
+  `nsenter` or `docker exec`) and reads the table through it the same way; while the threads a pass
+  found are gone or have left before the read, another pass follows, up to 3 in all. The scan is
+  incomplete when a live thread's table cannot be read; when no thread is in the namespace now,
+  whether the threads seen in it are gone or left it, since a namespace kept alive only by a
+  socket's handle or a bound nsfs can hold a bound path no thread can show; when the table is still
+  unread after the 3 passes; or when a pass cannot finish: it cannot list `/proc` or a process's
+  threads, or cannot read a live thread's namespace or state (without root, another user's thread,
+  whose namespace the kernel does not let this user read, is passed over);
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount namespace gives it
   (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the
@@ -84,7 +84,11 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
 it was about, and the run exits 1. What processes hold is read for this user's processes from
 `/proc`; run as root, that one read covers every process in every container too. A container's
 process names its paths as its mount namespace sees them, so each is also held at the host path that
-namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A process
+namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
+process names is looked up through its own root. Every `openat2` lookup the kernel answers with
+`EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link) is tried 5
+times in all, after pauses of 50, 100, 200 and 200 ms, before the read counts as not complete. A
+network namespace's unix sockets are read as the list above says. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
 memory, files and working directory), holds nothing and is skipped. A process's open files and maps
 are read one at a time, so a handle can move while they are read: after its fd tables and maps are

@@ -24,8 +24,10 @@ follows it),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a thread seen in it, one that is
 in it before and after the read; a thread gone by then, or whose id a later thread has, holds
-nothing, and when every thread seen in a namespace is gone or has left it, up to 3 passes over every
-thread look for one now in it: namespace_tables).
+nothing; when every thread seen in a namespace is gone or has left it, up to 3 passes over every
+thread look for one now in it, and with none in it the read is not complete: namespace_tables).
+Every openat2 lookup (stat_in_root's in a process's root, walk_from's) the kernel answers with
+EAGAIN, a rename or mount racing a `..`, is tried 5 times, after pauses of EAGAIN_PAUSES.
 Run as root, that one read of the host's /proc covers every container's processes too (every agent
 box is one). A process in another root or pid namespace
 than this one's (a container's, a chrooted sandbox such as Chrome's) is read as any other, and a
@@ -1340,15 +1342,16 @@ NAMESPACE_PASSES = 3
 
 def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -> None:
     """The unix socket table of each of NAMESPACES, read through the threads the scan saw in it
-    (namespace_table). One whose threads are all gone or have left by then may have another thread in
-    it now, which came after the scan listed PROC (a child that inherited a bound socket, a joiner by
-    nsenter or docker exec): a pass over every thread (threads_in) looks for one and reads the table
-    through it, and another pass follows while the threads a pass found are gone before the read, up
-    to NAMESPACE_PASSES passes in all. A namespace no thread is in is passed over when every thread seen
-    in it is gone, since nobody is left to hold a socket there, and makes the scan incomplete when one
-    left it alive, since that thread may still hold sockets bound in it. A table a live thread cannot
-    give, a pass that cannot finish, or a table still unread after the last pass, makes the scan
-    incomplete too; each is said in SCAN's problems."""
+    (namespace_table). One whose threads are all gone or have left by then (dockerd's threads enter a
+    container's namespace and go back: on sami-devbox on 2026-12-19 that stopped scratch-mktemp,
+    INFRA-9309) may have another thread in it now, one that came after the scan listed PROC (a child
+    that inherited a bound socket, a joiner by nsenter or docker exec): a pass over every
+    thread (threads_in) looks for one and reads the table through it, and another pass follows while
+    the threads a pass found are gone or have left before the read, up to NAMESPACE_PASSES passes in
+    all. A namespace no thread is in now makes the scan incomplete, whether the threads seen in it are
+    gone or left it: one kept alive only by a socket's handle or a bound nsfs can hold a bound path no
+    thread can show. A table a live thread cannot give, a pass that cannot finish, or a table still
+    unread after the last pass, makes the scan incomplete too; each is said in SCAN's problems."""
     unread: dict[str, str] = {}  # namespace: the live thread that left it, or "" when all are gone
     for namespace, members in namespaces.items():
         got = namespace_table(scan, namespace, members)
@@ -1366,9 +1369,8 @@ def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -
             return
         for namespace, left in list(unread.items()):
             if namespace not in found:
-                if left:
-                    scan.problems.append(f"cannot read the unix sockets of {namespace}: {left}, "
-                                         "and no thread is in it now")
+                scan.problems.append(f"cannot read the unix sockets of {namespace}: "
+                                     f"{left or 'every thread seen in it is gone'}, and no thread is in it now")
                 del unread[namespace]
                 continue
             got = namespace_table(scan, namespace, found[namespace])
@@ -1969,7 +1971,7 @@ def scan_host(scan: Scan) -> None:
     socket of the network namespaces its threads are in (namespace_tables): each namespace's table
     is read through one of the threads read in it, the next one when that one is gone (exited,
     leaving, or its id names a later thread: start_time) or has left the namespace; when all are,
-    passes over every thread look for one now in it.
+    passes over every thread look for one now in it, and with none in it the read is not complete.
 
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
@@ -2620,39 +2622,51 @@ class OpenHow(ctypes.Structure):
 
 # One open_how for each set of RESOLVE flags openat2 is called with, made once (the call only reads it).
 HOWS: dict[int, OpenHow] = {}
-# How many times openat2 is tried while it answers EAGAIN. Under RESOLVE_IN_ROOT or RESOLVE_BENEATH
-# the kernel answers EAGAIN when the lookup passes a `..` and a rename or mount on the box meanwhile
-# keeps it from making sure the `..` did not escape; openat2(2) says the caller may try again. A root
-# run on sami-devbox stopped on one: "/usr/local/bin/azurite-blob ... [Errno 11] Resource temporarily
-# unavailable".
-OPENAT2_TRIES = 16
+# The pauses before each further try of a lookup openat2 answers with EAGAIN: 5 tries in all. Under
+# RESOLVE_IN_ROOT or RESOLVE_BENEATH the kernel answers EAGAIN when it cannot be sure a `..` on the way
+# stayed in the root (a rename or mount anywhere raced it), and openat2(2) says the caller may retry.
+# A container's npm bin links are relative, with `..`: on sami-devbox on 2026-12-19, 103 of 2,000
+# lookups of one's /usr/local/bin/azurite-blob answered EAGAIN and every retry passed, while the read
+# that met it first stopped session-tmp and scratch-mktemp (INFRA-9309).
+EAGAIN_PAUSES = (0.05, 0.1, 0.2, 0.2)
+
+
+def openat2_call(dirfd: int, path: str, resolve: int) -> int:
+    """One openat2(2) call: an O_PATH fd on PATH, looked up from the directory handle DIRFD with the
+    RESOLVE flags. OSError with the kernel's errno."""
+    how = HOWS.get(resolve)
+    if how is None:
+        how = HOWS[resolve] = OpenHow(os.O_PATH | os.O_CLOEXEC, 0, resolve)
+    fd = LIBC.syscall(ctypes.c_long(OPENAT2), ctypes.c_int(dirfd), ctypes.c_char_p(os.fsencode(path)),
+                      ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path)
+    return fd
 
 
 def openat2(dirfd: int, path: str, resolve: int) -> int:
     """An O_PATH fd on PATH, looked up from the directory handle DIRFD by openat2(2) with the RESOLVE
-    flags (an absolute PATH, under RESOLVE_IN_ROOT, from DIRFD as the root), tried again up to
-    OPENAT2_TRIES times in all while the kernel answers EAGAIN. OSError (EAGAIN once the tries are
-    spent); ENOSYS when the kernel has no openat2 (Linux before 5.6)."""
-    how = HOWS.get(resolve)
-    if how is None:
-        how = HOWS[resolve] = OpenHow(os.O_PATH | os.O_CLOEXEC, 0, resolve)
-    err = 0
-    for _ in range(OPENAT2_TRIES):
-        fd = LIBC.syscall(ctypes.c_long(OPENAT2), ctypes.c_int(dirfd), ctypes.c_char_p(os.fsencode(path)),
-                          ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
-        if fd >= 0:
-            return fd
-        err = ctypes.get_errno()
-        if err != errno.EAGAIN:
-            break
-    raise OSError(err, os.strerror(err), path)
+    flags (an absolute PATH, under RESOLVE_IN_ROOT, from DIRFD as the root): openat2_call, tried again
+    after each pause of EAGAIN_PAUSES while it answers EAGAIN; after the last, EAGAIN is raised, naming
+    the tries. OSError; ENOSYS when the kernel has no openat2 (Linux before 5.6)."""
+    for tries, pause in enumerate((*EAGAIN_PAUSES, None), 1):
+        try:
+            return openat2_call(dirfd, path, resolve)
+        except OSError as e:
+            if e.errno != errno.EAGAIN:
+                raise
+            if pause is None:
+                raise OSError(errno.EAGAIN, f"{os.strerror(errno.EAGAIN)} ({tries} tries)", path) from e
+            time.sleep(pause)
+    raise AssertionError("unreachable: the last try raises")
 
 
 def stat_in_root(root_link: str, path: str) -> os.stat_result:
     """PATH as the process whose root ROOT_LINK (/proc/<tid>/root) leads to sees it: openat2(2)
     with RESOLVE_IN_ROOT from that root, so an absolute symlink on the way resolves against its root,
-    not this process's (as a plain /proc/<tid>/root/PATH would). OSError; ENOSYS when the kernel has
-    no openat2 (Linux before 5.6)."""
+    not this process's (as a plain /proc/<tid>/root/PATH would), tried again on EAGAIN (openat2).
+    OSError; ENOSYS when the kernel has no openat2 (Linux before 5.6)."""
     rootfd = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         fd = openat2(rootfd, path.lstrip("/") or ".", RESOLVE_IN_ROOT)

@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import ctypes
 import errno
 import importlib.machinery
 import io
@@ -1803,10 +1802,9 @@ class HostScan(unittest.TestCase):
           would;
         - "reused": still running, but its id showing another namespace and another start time, as a
           later thread with that id would (it must be alive then);
-        - "left": still running, the same thread, in another namespace;
         - "joined": killed and reaped while a later `sleep` (a joiner), started after the scan listed
           /proc, is in FAKE_NS, as a child that inherited a bound socket or a joiner by nsenter is,
-          with /run/residual/agent.sock in its table; "left" has such a joiner too;
+          with /run/residual/agent.sock in its table;
         - "unlisted": as "joined", but /proc cannot be listed again;
         - "window": as "joined", but the first joiner exits as its table is read, and starts another
           joiner as it goes, as a child forked after the pass over every thread would be;
@@ -1844,7 +1842,7 @@ class HostScan(unittest.TestCase):
             joiner = next((j for j in joiners if of(j, src)), None)
             if table == os.path.join(m.PROC, "net", "unix"):  # the host's, read right before the namespaces'
                 alive.append("alive" if kid.poll() is None else "gone")
-                if how not in ("reused", "left"):
+                if how != "reused":
                     kid.kill()
                     _ = kid.wait(CHILD_SECONDS)
                 if how not in ("exited", "reused"):
@@ -1879,28 +1877,30 @@ class HostScan(unittest.TestCase):
         scan.finish()
         return scan, alive, joiners
 
-    def test_a_reader_gone_before_its_namespace_is_read_holds_nothing(self) -> None:
+    def test_a_gone_reader_holds_nothing_and_a_namespace_with_no_thread_left_stops_the_scan(self) -> None:
         # The first removing run on sami-devbox (2026-12-19, at 736fb007): stale-tmp stopped on "the
         # read of /proc is not complete (cannot read the unix sockets of net:[4026577591]:
         # /proc/578114/task/578114 left it)". The scan takes minutes; a thread recorded early is gone
         # by the time its namespace's table is read, and its id can name a later thread elsewhere. A
-        # gone thread holds nothing, and with no thread in the namespace now, the read is complete.
+        # gone thread holds nothing, and no table is read through it. With no thread in the namespace
+        # now the read is still not complete: a namespace kept alive only by a socket's handle or a
+        # bound nsfs can hold a bound path no thread can show.
         for how in ("exited", "reused"):
             with self.subTest(how=how):
                 scan, alive, _ = self.scan_with_a_reader_gone(how)
                 self.assertEqual(alive, ["alive"])  # the scan did not outlive it
-                self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
+                problems = [p for p in scan.problems if FAKE_NS in p]
+                self.assertEqual(len(problems), 1, scan.problems)
+                self.assertIn("every thread seen in it is gone, and no thread is in it now", problems[0])
 
     def test_a_thread_that_came_into_a_namespace_after_the_listing_has_its_sockets_held(self) -> None:
         # The owner proxy's review of 44edea53: when every thread seen in a namespace was gone, its
         # table was passed over, and a later thread in it (here a `sleep` started after the scan listed
-        # /proc) had its bound socket unheld. One more pass over every thread finds it. A namespace a
-        # live thread left is looked at the same way before the scan counts it as not read.
-        for how in ("joined", "left"):
-            with self.subTest(how=how):
-                scan, _, _ = self.scan_with_a_reader_gone(how)
-                self.assertIsNotNone(scan.user_of("/run/residual/agent.sock"), scan.problems)
-                self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
+        # /proc) had its bound socket unheld. A pass over every thread finds it. (A namespace every
+        # thread seen in left: test_a_namespace_every_member_left_is_read_through_a_thread_in_it_now.)
+        scan, _, _ = self.scan_with_a_reader_gone("joined")
+        self.assertIsNotNone(scan.user_of("/run/residual/agent.sock"), scan.problems)
+        self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
 
     def test_a_thread_forked_after_a_pass_whose_finds_are_gone_has_its_sockets_held(self) -> None:
         # The owner proxy's review of 98b10038 (its residual_window.py): the threads the pass over every
@@ -1989,37 +1989,87 @@ class HostScan(unittest.TestCase):
         self.assertEqual(len(problems), 1, scan.problems)
         self.assertIn("left it", problems[0])
 
-    def test_openat2_tries_again_while_the_kernel_answers_eagain(self) -> None:
-        # A root run at 44edea53 stopped on "/usr/local/bin/azurite-blob ... [Errno 11] Resource
-        # temporarily unavailable": openat2(2) answers EAGAIN under RESOLVE_IN_ROOT when a rename or
-        # mount races a `..` in the lookup, and says to try again. It is tried OPENAT2_TRIES times.
+    def test_every_openat2_lookup_is_tried_again_after_paced_pauses_while_it_answers_eagain(self) -> None:
+        # openat2(2) answers EAGAIN under RESOLVE_IN_ROOT or RESOLVE_BENEATH when a rename or mount races
+        # a `..` in the lookup, and says the caller may try again. The tries are in openat2 itself, so
+        # every caller has them, walk_from's RESOLVE_BENEATH lookup as well as stat_in_root's (the
+        # InProcess tests of a lookup that answers EAGAIN): 5 in all, after pauses of 50, 100, 200 and
+        # 200 ms.
         m = load_agent_clean()
-        real = m.LIBC
+        real_call = m.openat2_call
         with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp).resolve() / "f"
-            _ = target.write_text("x", encoding="utf-8")
-            for fails, answers in ((3, "stat"), (m.OPENAT2_TRIES, "EAGAIN")):
+            here = Path(tmp).resolve()
+            _ = (here / "f").write_text("x", encoding="utf-8")
+            dirfd = os.open(here, os.O_PATH | os.O_DIRECTORY)
+            self.addCleanup(os.close, dirfd)
+            for fails in (2, 1_000_000):
                 with self.subTest(fails=fails):
-                    calls = [0]
+                    calls: list[str] = []
+                    paused: list[float] = []
 
-                    class Flaky:
-                        def syscall(self, *args: Any, fails: int = fails) -> int:
-                            calls[0] += 1
-                            if calls[0] <= fails:
-                                _ = ctypes.set_errno(errno.EAGAIN)
-                                return -1
-                            return int(real.syscall(*args))
+                    def call(dirfd: int, path: str, resolve: int, fails: int = fails,
+                             calls: list[str] = calls) -> int:
+                        calls.append(path)
+                        if len(calls) <= fails:
+                            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN), path)
+                        return int(real_call(dirfd, path, resolve))
 
-                    with mock.patch.object(m, "LIBC", Flaky()):
-                        if answers == "stat":
-                            st = m.stat_in_root("/proc/self/root", str(target))
-                            self.assertEqual((st.st_dev, st.st_ino), (target.stat().st_dev, target.stat().st_ino))
-                            self.assertEqual(calls[0], fails + 1)
+                    with mock.patch.object(m, "openat2_call", call), mock.patch.object(m.time, "sleep", paused.append):
+                        if fails == 2:
+                            fd = m.openat2(dirfd, "f", m.RESOLVE_BENEATH | m.RESOLVE_NO_SYMLINKS)
+                            os.close(fd)
+                            self.assertEqual((calls, paused), (["f"] * 3, [0.05, 0.1]))
                         else:
                             with self.assertRaises(OSError) as raised:
-                                _ = m.stat_in_root("/proc/self/root", str(target))
+                                _ = m.openat2(dirfd, "f", m.RESOLVE_BENEATH | m.RESOLVE_NO_SYMLINKS)
                             self.assertEqual(raised.exception.errno, errno.EAGAIN)
-                            self.assertEqual(calls[0], m.OPENAT2_TRIES)
+                            self.assertIn("(5 tries)", str(raised.exception))
+                            self.assertEqual((calls, paused), (["f"] * 5, [0.05, 0.1, 0.2, 0.2]))
+
+    def leaving_readers(self, joins: bool) -> tuple[Any, str, list[str]]:
+        """Two `sleep`s in the fake namespace each leave it as its table is read (as dockerd's threads go
+        back from a container's namespace). A third, outside it during the scan, joins it then when
+        JOINS. The scan, its fake namespace, and the tables read."""
+        kids = [subprocess.Popen(["sleep", "infinity"]) for _ in range(3)]  # run_scan's cleanup kills them
+        members, late = {kids[0].pid, kids[1].pid}, kids[2].pid
+        moved: set[int] = set()
+        read: list[str] = []
+
+        def add(scan: Any, table: str, kid: subprocess.Popen[bytes]) -> None:
+            read.append(table)
+            if kid.pid in members:
+                moved.add(kid.pid)  # back to its own namespace while its table is read
+                scan.add("/run/wrong-namespace/agent.1", "file")
+                return
+            scan.add("/run/elsewhere/agent.1", "file")
+
+        def fake_for(kid: subprocess.Popen[bytes], src: str) -> str | None:
+            if kid.pid in moved:
+                return "net:[4026500001]"
+            if kid.pid == late:
+                return FAKE_NS if joins and moved == members else None
+            return FAKE_NS
+
+        scan, fake = self.run_scan(add, kids, fake_for)
+        return scan, fake, read
+
+    def test_a_namespace_every_member_left_is_read_through_a_thread_in_it_now(self) -> None:
+        # On sami-devbox on 2026-12-19 a dockerd thread seen in a container's namespace had gone back
+        # by the time its table was read, and scratch-mktemp stopped (INFRA-9309). The threads in the
+        # namespace now are looked up, and its table read through one of them.
+        scan, fake, read = self.leaving_readers(joins=True)
+        self.assertEqual(len(read), 3, read)
+        self.assertEqual([p for p in scan.problems if fake in p], [])
+        self.assertIsNotNone(scan.user_of("/run/elsewhere/agent.1"), scan.problems)
+
+    def test_a_namespace_every_member_left_and_no_thread_is_in_stops_the_scan(self) -> None:
+        # A namespace kept alive only by a socket's handle or a bound nsfs can hold a bound path no
+        # thread shows: with no thread in it, the scan is not complete, as before.
+        scan, fake, read = self.leaving_readers(joins=False)
+        self.assertEqual(len(read), 2, read)
+        problems = [p for p in scan.problems if fake in p]
+        self.assertEqual(len(problems), 1, scan.problems)
+        self.assertIn("left it, and no thread is in it now", problems[0])
 
     def test_a_thread_in_a_namespace_of_its_own_has_its_table_read(self) -> None:
         # Sol's re-review of 586869e6: only the main thread's network namespace was read.
@@ -6834,6 +6884,84 @@ class InProcess(unittest.TestCase):
             step = self.folders(folder)
         self.assertTrue(folder.exists())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
+
+    # --- a lookup openat2 answers with EAGAIN (INFRA-9309) -------------------------------------------
+    # openat2(RESOLVE_IN_ROOT) answers EAGAIN when it cannot be sure a `..` on the way stayed in the
+    # root (a rename or mount raced it), and says the caller may retry (openat2(2)). A container's npm
+    # bin links are relative, with `..`: on sami-devbox on 2026-12-19, 103 of 2,000 lookups of one's
+    # /usr/local/bin/azurite-blob answered EAGAIN, every retry passed, and session-tmp and
+    # scratch-mktemp had stopped on the first.
+
+    def removal_through_flaky_lookups(self, fails: int) -> tuple[Any, Path, list[str], str]:
+        """session-tmp on one dead folder, its reads of a scratch /proc whose process 4242, in another
+        mount namespace, names /workspace/bin/tool, a relative link with `..`; the first FAILS lookups
+        in its root answer EAGAIN. The step, the folder, the paths looked up, and what was said."""
+        view = self.root / "viewroot"
+        (view / "workspace" / "lib").mkdir(parents=True)
+        _ = (view / "workspace" / "lib" / "tool.js").write_text("x", encoding="utf-8")
+        (view / "workspace" / "bin").mkdir()
+        (view / "workspace" / "bin" / "tool").symlink_to("../lib/tool.js")
+        st = os.stat(self.root)
+        dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+        proc = HostScan.real_mount_proc(self.root / "proc", self.root, Path("/dev/null"), "0")
+        d = proc / "4242"
+        for at in (d, d / "task" / "4242"):
+            (at / "ns").mkdir()
+            (at / "ns" / "mnt").symlink_to("mnt:[7]")
+            (at / "root").unlink()
+            (at / "root").symlink_to(view)
+        _ = (d / "cmdline").write_bytes(b"node\0/workspace/bin/tool\0")
+        _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                         encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": str(self.root),
+                                          "AGENT_CLEAN_PROC_LINKS": "1"}):
+            loaded = load_agent_clean()
+        real_call = loaded.openat2_call
+        asked: list[str] = []
+
+        def openat2_call(dirfd: int, path: str, resolve: int) -> int:  # one openat2(2) call; openat2 tries again
+            if resolve == loaded.RESOLVE_IN_ROOT:  # stat_in_root's lookup in a process's root
+                asked.append(path)
+                if len(asked) <= fails:
+                    raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN), path)
+            return real_call(dirfd, path, resolve)
+
+        real_scan_host = loaded.scan_host
+
+        def scan_host(scan: Any) -> None:
+            # As this user: ROOT=True below only lets live_read run. Read as root, the machine's own
+            # mounts (a container's overlay) would fail this user's stat and stop every step.
+            with mock.patch.object(loaded, "ROOT", False), \
+                    mock.patch.object(loaded, "openat2_call", side_effect=openat2_call):
+                real_scan_host(scan)
+
+        def reads(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 0), \
+                    mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "box_uid", return_value=os.getuid()), \
+                    mock.patch.object(loaded, "scan_host", side_effect=scan_host):
+                return loaded.live_read(step, quiet=quiet)
+
+        folder = self.root / "sessions" / "dead"
+        (folder / "x").mkdir(parents=True)
+        out = io.StringIO()
+        with mock.patch.object(self.m, "live_read", side_effect=reads), contextlib.redirect_stdout(out):
+            step = self.folders(folder)
+        return step, folder, asked, out.getvalue()
+
+    def test_a_lookup_that_answers_eagain_twice_is_tried_again_and_the_folder_goes(self) -> None:
+        step, folder, asked, said = self.removal_through_flaky_lookups(fails=2)
+        self.assertEqual(asked[:3], ["workspace/bin/tool"] * 3, said)
+        self.assertNotIn("cannot be looked up in its view", said)
+        self.assertFalse(folder.exists(), said)
+        self.assertEqual(step.removed, 1, said)
+
+    def test_a_lookup_that_always_answers_eagain_stops_the_step_after_5_tries(self) -> None:
+        step, folder, asked, said = self.removal_through_flaky_lookups(fails=1_000_000)
+        self.assertEqual(asked, ["workspace/bin/tool"] * 5, said)
+        self.assertIn("/workspace/bin/tool, which the process at", said)
+        self.assertIn("cannot be looked up in its view: [Errno 11] Resource temporarily unavailable (5 tries)", said)
+        self.assertTrue((folder / "x").is_dir(), said)
+        self.assertEqual((step.removed, step.stopped), (0, True), said)
 
     def pressure(self, full: float) -> None:
         _ = (self.root / "pressure").write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"

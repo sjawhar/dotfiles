@@ -7,7 +7,7 @@
       "dependencies": {
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#228954889c3fafdce1c1abeb317538ac8499e1d6",
         "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.3.5",
-        "@sjawhar/pi-envoy": "25.2.0",
+        "@sjawhar/pi-envoy": "25.15.1",
         "@sjawhar/pi-legion": "27.0.0",
         "ctx-memory": "github:sjawhar/ctx-memory#v0.4.14",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",
@@ -154,7 +154,7 @@
 
     "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#e44f003", {}, "sjawhar-knives-e44f003", "sha512-cyJFXr3XjWoj774nHv9FHptc1nbAKLDq0QNGZE5IFEOKUCHcoQ+rB2wi2v1s4B6gq+p1p1s9mH39lP8IzB1Z3g=="],
 
-    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@25.2.0", "", {}, "sha512-fFE6kNsWYqwGtcwUIcnAI2aqkVVxO7OA41lzoDwWT5yHk0rQd7C7o4e2dFqOEkjcNdnRAwnBKkpMMU2T2uBOPg=="],
+    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@25.15.1", "", {}, "sha512-nJsdtCF5/UDshSJAteGV8I1ZPsfX24aPC8QZT4tK8t8oLhP2Cqdis3IIuP6uLNnAbFQsT+S4aHlM3aomWEZd4g=="],
 
     "@sjawhar/pi-legion": ["@sjawhar/pi-legion@27.0.0", "", { "dependencies": { "compound-engineering": "github:EveryInc/compound-engineering-plugin#compound-engineering-v3.39.0", "superpowers": "github:obra/superpowers#v7.0.2" } }, "sha512-ZXBCctlI184r8ZsWPXKcLdafZA4O4lUH0tzGf25WsWaqrHZSEMGerrPVQL3MxlOx2/kFqylAh0yFX2RWE0AlwA=="],
 
