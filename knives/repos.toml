@@ -328,6 +328,21 @@ upstream = "https://github.com/FreeMixer/plugin-hostd"
 origin = "https://github.com/sjawhar/plugin-hostd"
 ledger = "sjawhar/.knives-ledger"
 
+[repos.pulumi]
+upstream = "https://github.com/pulumi/pulumi.git"
+# Work branches and upstream PR heads live on Sami's personal fork, so maintainers can push to them; releases are cut and consumed on theorem-labs/pulumi (Sami, dispatch://INFRA-5373/comment/f8ea60cf-e41e-46c9-893f-3c479c9ee2d2).
+origin = "https://github.com/sjawhar/pulumi.git"
+release = "https://github.com/theorem-labs/pulumi.git"
+base = "master"
+ledger = "sjawhar/.knives-ledger"
+# The consumer is theorem-labs/agent-infra: the replace lines of its go.mod files pin a release of this fork. It is no `consumers` entry, because knives reads no go.mod.
+forbidden = ["INFRA-"]
+
+# The v3.268.0 line, agent-infra's pin. Cuts are release/v3.268/YYYY-MM-DD[.N], selected with --series v3.268. The base is a branch at the v3.268.0 tag's commit 128d3f2e.
+[repos.pulumi.series."v3.268"]
+base = "base/v3.268.0"
+base_remote = "origin"
+
 [repos.pulumi-docker-build]
 upstream = "https://github.com/pulumi/pulumi-docker-build"
 origin = "https://github.com/sjawhar/pulumi-docker-build"
