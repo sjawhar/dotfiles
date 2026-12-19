@@ -44,13 +44,16 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   checked to be in the namespace before and after the read. A thread that left gives way to the next
   one; so does a thread gone by then (exited, exiting, or its id taken by a later thread, which may
   be in another namespace), which holds nothing. When every thread the scan saw in a namespace is
-  gone, one more pass over every thread on the box looks for one now in it (a child that inherited a
-  bound socket, a joiner by `nsenter` or `docker exec`) and reads the table through it the same way;
-  the namespace is passed over only when no thread is in it. The scan is incomplete when a live
-  thread's table cannot be read, when a live thread left the namespace and no later thread on the
-  list could read the table, or when that extra pass cannot finish: it cannot list `/proc` or a
-  process's threads, or cannot read a live thread's namespace (without root, another user's thread,
-  which the kernel does not let this user read, is passed over);
+  gone or has left it, a pass over every thread on the box looks for one now in it (a child that
+  inherited a bound socket, a joiner by `nsenter` or `docker exec`) and reads the table through it
+  the same way; while the threads a pass found are gone or have left before the read, another pass
+  follows, up to 3 in all. A namespace no thread is in is passed over when every thread seen in it
+  is gone. The scan is incomplete when a live thread's table cannot be read; when a live thread left
+  the namespace and no thread is in it now, since the one that left may still hold sockets bound
+  there; when the table is still unread after the 3 passes; or when a pass cannot finish: it cannot
+  list `/proc` or a process's threads, or cannot read a live thread's namespace or state (without
+  root, another user's thread, whose namespace the kernel does not let this user read, is passed
+  over);
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount namespace gives it
   (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the

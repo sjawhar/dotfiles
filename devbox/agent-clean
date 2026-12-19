@@ -24,8 +24,8 @@ follows it),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a thread seen in it, one that is
 in it before and after the read; a thread gone by then, or whose id a later thread has, holds
-nothing, and when every thread seen in a namespace is gone, one more pass over every thread looks
-for one now in it: namespace_table, threads_in).
+nothing, and when every thread seen in a namespace is gone or has left it, up to 3 passes over every
+thread look for one now in it: namespace_tables).
 Run as root, that one read of the host's /proc covers every container's processes too (every agent
 box is one). A process in another root or pid namespace
 than this one's (a container's, a chrooted sandbox such as Chrome's) is read as any other, and a
@@ -1261,35 +1261,44 @@ def net_namespace(src: str) -> str:
     return os.readlink(os.path.join(src, "ns", "net"))
 
 
-def namespace_table(scan: Scan, namespace: str, members: list[tuple[str, str]]) -> tuple[bool, str]:
+class TableRead(NamedTuple):
+    """What came of reading a namespace's unix socket table (namespace_table): READ when it was read;
+    else ERROR, why a live thread's table cannot be read, which makes the scan incomplete; else LEFT,
+    the live thread that left the namespace, which may still hold sockets bound in it, or "" when every
+    thread tried is gone."""
+    read: bool
+    error: str
+    left: str
+
+
+def namespace_table(scan: Scan, namespace: str, members: list[tuple[str, str]]) -> TableRead:
     """The unix socket table of NAMESPACE, read into SCAN through the first of MEMBERS (thread
     directory, start time) that is in it before and after the read, since a thread's table is its
     namespace's only while it stays there. One that left gives way to the next; so does one that is
-    gone by then (exited, leaving, or its id taken by a later thread: task_gone), which holds nothing.
-    True when the table was read; else why the read is not complete (a live thread whose table cannot
-    be read, or that left with no later member in the namespace), or "" when every member is gone."""
-    why = ""
+    gone by then (exited, leaving, or its id taken by a later thread: task_gone), which holds nothing."""
+    left = ""
     for src, start in members:
         table = os.path.join(src, "net", "unix")
         try:
             if net_namespace(src) == namespace:
                 add_unix_sockets(scan, table)
                 if net_namespace(src) == namespace:
-                    return True, ""
+                    return TableRead(True, "", "")
             if task_gone(src, start):
                 continue
-            why = f"{src} left it"
+            left = f"{src} left it"
         except OSError as e:
             if not task_gone(src, start):
-                return False, f"{table}: {e}"
-    return False, why
+                return TableRead(False, f"{table}: {e}", "")
+    return TableRead(False, "", left)
 
 
 def threads_in(namespaces: set[str]) -> tuple[dict[str, list[tuple[str, str]]], str]:
     """Each live thread now in one of NAMESPACES, with its start time, by namespace, from one pass
     over PROC/*/task/*/ns/net; and why the pass is not complete, or "". A process or thread that exits
-    meanwhile is passed over; not root, so is one the kernel does not let this user inspect (another
-    user's), as the scan passes over what it holds. Any other error makes the pass not complete."""
+    meanwhile is passed over; not root, so is one whose namespace the kernel does not let this user
+    read (another user's), as the scan passes over what it holds. Any other error makes the pass not
+    complete: listing PROC or a process's threads, reading a thread's namespace, or its state."""
     found: dict[str, list[tuple[str, str]]] = {}
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
@@ -1306,16 +1315,72 @@ def threads_in(namespaces: set[str]) -> tuple[dict[str, list[tuple[str, str]]], 
             task = os.path.join(PROC, pid, "task", tid)
             try:
                 namespace = net_namespace(task)
-                if namespace in namespaces and not leaving(task):
-                    found.setdefault(namespace, []).append((task, start_time(task)))
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except PermissionError as e:
                 if ROOT:
                     return found, f"cannot read the network namespace of {task}: {e}"
+                continue
             except OSError as e:
                 return found, f"cannot read the network namespace of {task}: {e}"
+            if namespace not in namespaces:
+                continue
+            try:
+                if not leaving(task):
+                    found.setdefault(namespace, []).append((task, start_time(task)))
+            except OSError as e:
+                return found, f"cannot read the state of {task}: {e}"
     return found, ""
+
+
+# How many passes over every thread (threads_in) look for a thread to read a namespace's table through,
+# when every thread tried in it is gone or has left before its table could be read.
+NAMESPACE_PASSES = 3
+
+
+def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -> None:
+    """The unix socket table of each of NAMESPACES, read through the threads the scan saw in it
+    (namespace_table). One whose threads are all gone or have left by then may have another thread in
+    it now, which came after the scan listed PROC (a child that inherited a bound socket, a joiner by
+    nsenter or docker exec): a pass over every thread (threads_in) looks for one and reads the table
+    through it, and another pass follows while the threads a pass found are gone before the read, up
+    to NAMESPACE_PASSES passes in all. A namespace no thread is in is passed over when every thread seen
+    in it is gone, since nobody is left to hold a socket there, and makes the scan incomplete when one
+    left it alive, since that thread may still hold sockets bound in it. A table a live thread cannot
+    give, a pass that cannot finish, or a table still unread after the last pass, makes the scan
+    incomplete too; each is said in SCAN's problems."""
+    unread: dict[str, str] = {}  # namespace: the live thread that left it, or "" when all are gone
+    for namespace, members in namespaces.items():
+        got = namespace_table(scan, namespace, members)
+        if got.error:
+            scan.problems.append(f"cannot read the unix sockets of {namespace}: {got.error}")
+        elif not got.read:
+            unread[namespace] = got.left
+    for _ in range(NAMESPACE_PASSES):
+        if not unread:
+            return
+        found, why = threads_in(set(unread))
+        if why:
+            scan.problems.append(f"cannot read the unix sockets of {', '.join(unread)}: no thread seen in them is "
+                                 f"there now, and the look for a thread now in them is not complete: {why}")
+            return
+        for namespace, left in list(unread.items()):
+            if namespace not in found:
+                if left:
+                    scan.problems.append(f"cannot read the unix sockets of {namespace}: {left}, "
+                                         "and no thread is in it now")
+                del unread[namespace]
+                continue
+            got = namespace_table(scan, namespace, found[namespace])
+            if got.error:
+                scan.problems.append(f"cannot read the unix sockets of {namespace}: {got.error}")
+            if got.read or got.error:
+                del unread[namespace]
+            elif got.left:
+                unread[namespace] = got.left
+    for namespace in unread:
+        scan.problems.append(f"cannot read the unix sockets of {namespace}: the threads in it were gone, or left it, "
+                             f"before its table could be read, in {NAMESPACE_PASSES} passes over every thread")
 
 
 def unescape(field: str) -> str:
@@ -1901,13 +1966,10 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
 
 def scan_host(scan: Scan) -> None:
     """This user's processes, read whole; of the rest, only their arguments; and every bound unix
-    socket of the network namespaces its threads are in (namespace_table): each namespace's table is
-    read through one of the threads read in it, the next one when that one is gone (exited, leaving,
-    or its id names a later thread: start_time) or has left the namespace. When every thread read in
-    a namespace is gone, one more pass over every thread (threads_in) looks for one now in it, and
-    the namespace is passed over only when there is none. A table that cannot be read while its
-    thread lives, a live thread that left the namespace when no later one could read it, or that
-    pass not finishing makes the scan incomplete.
+    socket of the network namespaces its threads are in (namespace_tables): each namespace's table
+    is read through one of the threads read in it, the next one when that one is gone (exited,
+    leaving, or its id names a later thread: start_time) or has left the namespace; when all are,
+    passes over every thread look for one now in it.
 
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
@@ -2334,26 +2396,7 @@ def scan_host(scan: Scan) -> None:
         add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
     except OSError as e:
         scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
-    # A namespace every thread seen in which is gone by now: another thread may be in it that came
-    # after the one listing of /proc above (a child that inherited a bound socket, a joiner by nsenter
-    # or docker exec), so one more pass over every thread looks for one to read its table through.
-    orphaned: list[str] = []
-    for namespace, members in namespaces.items():
-        done, why = namespace_table(scan, namespace, members)
-        if why:
-            scan.problems.append(f"cannot read the unix sockets of {namespace}: {why}")
-        elif not done:
-            orphaned.append(namespace)
-    if orphaned:
-        found, why = threads_in(set(orphaned))
-        if why:
-            scan.problems.append(f"cannot read the unix sockets of {', '.join(orphaned)}: every thread seen in them is "
-                                 f"gone, and the look for a thread now in them is not complete: {why}")
-        else:
-            for namespace in orphaned:
-                _, why = namespace_table(scan, namespace, found.get(namespace, []))
-                if why:
-                    scan.problems.append(f"cannot read the unix sockets of {namespace}: {why}")
+    namespace_tables(scan, namespaces)
     if REAL_PROC and not seen_self:
         scan.problems.append("the scan of /proc did not list this process")
 

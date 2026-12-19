@@ -189,12 +189,13 @@ class AgentClean(unittest.TestCase):
         self.fail(f"the process never showed {ready}")
 
     def hold(self, path: Path, how: str) -> None:
-        """A real process that holds PATH: as its working directory, or with a file in it open."""
+        """A real process that holds PATH: as its working directory, or with a file in it open. It
+        lives until the test's cleanup kills it."""
         if how == "cwd":
-            self.started(["sleep", "120"], str(path), cwd=path)
+            self.started(["sleep", "infinity"], str(path), cwd=path)
         else:
-            self.started([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); time.sleep(120)", str(path)],
-                         str(path))
+            self.started([sys.executable, "-c", "import sys, threading; f = open(sys.argv[1]); threading.Event().wait()",
+                          str(path)], str(path))
 
     def fake_proc(self, pid: int, state: str = "S", comm: str = "x", cmdline: bytes = b"x\0",
                   fd: str = "dir", *, name: str = "proc", cwd: Path = Path("/"), exe: Path = Path("/"),
@@ -371,11 +372,13 @@ class AgentClean(unittest.TestCase):
         outs = self.buck_outs("boxed", "free")
         inside = self.root / "inside"
         inside.mkdir()
+        # The process in the namespace names `inside` in its arguments, so the cleanup's pkill finds it.
         p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
-                              f"mount --bind '{outs['boxed']}' '{inside}' && cd '{inside}' && echo in && exec sleep 120"],
+                              f"mount --bind '{outs['boxed']}' '{inside}' && cd '{inside}' && echo in && "
+                              f"exec '{sys.executable}' -c 'import threading; threading.Event().wait()' '{inside}'"],
                              stdout=subprocess.PIPE, text=True)
         assert p.stdout is not None
-        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", f"cd '{inside}'"], check=False)
+        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", f"{inside}$"], check=False)
         self.addCleanup(p.wait)
         if p.stdout.readline().strip() != "in":
             self.skipTest("cannot make a mount namespace here")
@@ -397,7 +400,7 @@ class AgentClean(unittest.TestCase):
         inside = self.root / "inside"
         inside.mkdir()
         (self.root / "ln").symlink_to(f"{inside}/linked/buck-out")
-        code = "import time; print('in', flush=True); time.sleep(120)"
+        code = "import threading; print('in', flush=True); threading.Event().wait()"
         p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
                               f"mount --bind '{self.root / 'src'}' '{inside}' && cd '{self.root}' && "
                               f"exec '{sys.executable}' -c \"{code}\" inside/named/buck-out ln"],
@@ -463,8 +466,8 @@ class AgentClean(unittest.TestCase):
     def test_a_live_unix_socket_keeps_its_directory(self) -> None:
         # A socket shows in a process's fds only as socket:[inode]; ssh-agent's ssh-XXXX/agent.N was removed.
         out = self.buck_outs("ssh-AbCdEf")["ssh-AbCdEf"]
-        code = ("import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.stdin.readline().strip());"
-                " s.listen(); time.sleep(120)")
+        code = ("import socket, sys, threading; s = socket.socket(socket.AF_UNIX); s.bind(sys.stdin.readline().strip());"
+                " s.listen(); threading.Event().wait()")
         p = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, text=True)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
@@ -482,7 +485,7 @@ class AgentClean(unittest.TestCase):
     def test_a_thread_keeps_what_it_holds_after_its_main_thread_exits(self) -> None:
         out = self.buck_outs("held-by-thread")["held-by-thread"]
         code = ("import ctypes, os, sys, threading, time\n"
-                "def work():\n    os.chdir(sys.argv[1]); f = open('v2/db'); time.sleep(120)\n"
+                "def work():\n    os.chdir(sys.argv[1]); f = open('v2/db'); threading.Event().wait()\n"
                 "threading.Thread(target=work).start(); time.sleep(0.5)\n"
                 "ctypes.CDLL(None).pthread_exit(None)\n")
         p = subprocess.Popen([sys.executable, "-c", code, str(out)], cwd="/")
@@ -515,8 +518,8 @@ class AgentClean(unittest.TestCase):
         # Sol's review of 2461c423: an argument naming `with space`, and an environment value naming
         # `active,session`, were cut at the space and the comma.
         outs = self.buck_outs("with space", "active,session", "free")
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(outs["with space"])], cwd="/",
-                             env={**os.environ, "SESSION_DIRS": f"/elsewhere:{outs['active,session']}"})
+        p = subprocess.Popen([sys.executable, "-c", "import threading; threading.Event().wait()", str(outs["with space"])],
+                             cwd="/", env={**os.environ, "SESSION_DIRS": f"/elsewhere:{outs['active,session']}"})
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(100):
@@ -546,13 +549,13 @@ class AgentClean(unittest.TestCase):
         # test did not need the worker's fds. It now comes on stdin.
         out = self.buck_outs("held-by-a-thread")["held-by-a-thread"]
         held = out / "v2" / "db"
-        code = ("import ctypes, sys, threading, time\n"
+        code = ("import ctypes, sys, threading\n"
                 "path = sys.stdin.readline().strip()\n"
                 "def work():\n"
                 "    if ctypes.CDLL(None, use_errno=True).unshare(0x400) != 0:  # CLONE_FILES\n"
                 "        print('no unshare', flush=True); return\n"
-                "    f = open(path); print('ok', flush=True); time.sleep(120)\n"
-                "threading.Thread(target=work).start(); time.sleep(120)\n")
+                "    f = open(path); print('ok', flush=True); threading.Event().wait()\n"
+                "threading.Thread(target=work).start(); threading.Event().wait()\n")
         p = subprocess.Popen([sys.executable, "-c", code], cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              text=True)
         self.addCleanup(p.wait)
@@ -706,7 +709,7 @@ class AgentClean(unittest.TestCase):
             (folder / "sub").mkdir(parents=True)
         age = self.aged()
         self.hold(held / "sub", "cwd")
-        self.started(["sleep", "120"], f"{named}/x", env={**os.environ, "SOME_DIR": f"{named}/x"})
+        self.started(["sleep", "infinity"], f"{named}/x", env={**os.environ, "SOME_DIR": f"{named}/x"})
         r = self.as_root("--apply", "session-tmp", **age)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertRegex(r.stdout, f"keep {held}: a process holds {held}/sub")
@@ -1200,6 +1203,9 @@ class AgentClean(unittest.TestCase):
 
 
 CALM = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+# A Python child's code that says it is ready and then waits until the test's cleanup kills it: a
+# scan of this machine's processes can take minutes on a loaded box, longer than any fixed sleep.
+WAITS = "import threading; print('in', flush=True); threading.Event().wait()"
 
 
 def bind_alias(path: Path) -> tuple[Path, str] | None:
@@ -1272,7 +1278,7 @@ def churn(t):
 for t in range(threads):
     threading.Thread(target=churn, args=(t,), daemon=True).start()
 print("in", flush=True)
-time.sleep(600)
+threading.Event().wait()
 """
 
 # The cases of test_a_process_that_changes_while_it_is_read_is_read_again_whole that remap like git.
@@ -1782,50 +1788,69 @@ class HostScan(unittest.TestCase):
                     self.assertEqual(len(problems), 1, scan.problems)
                     self.assertIn("left it", problems[0])
 
-    def scan_with_a_reader_gone(self, how: str) -> tuple[Any, list[str]]:
-        """The scan, with a `sleep` in a network namespace of its own (FAKE_NS) whose thread is gone by
-        the time that namespace's socket table is read, right after the host's table, in one of these
-        ways (HOW): "exited", killed and reaped, its id then showing another namespace, as a later
-        process's would; "reused", still running, but its id showing another namespace and another
-        start time, as a later thread with that id would (it must be alive then); "joined", killed and
-        reaped while a later `sleep`, started after the scan listed /proc, is in FAKE_NS, as a child
-        that inherited a bound socket or a joiner by nsenter is, with /run/residual/agent.sock in its
-        table; "unlisted", as "joined", but /proc cannot be listed again. The scan, and whether the
-        first `sleep` was alive at the host's table. No table may be read through the first `sleep`."""
+    def scan_with_a_reader_gone(self, how: str) -> tuple[Any, list[str], list[subprocess.Popen[bytes]]]:
+        """The scan, with a `sleep` in a network namespace of its own (FAKE_NS) that is no reader of
+        that namespace's socket table by the time it is read, right after the host's table, in one of
+        these ways (HOW):
+
+        - "exited": killed and reaped, its id then showing another namespace, as a later process's
+          would;
+        - "reused": still running, but its id showing another namespace and another start time, as a
+          later thread with that id would (it must be alive then);
+        - "left": still running, the same thread, in another namespace;
+        - "joined": killed and reaped while a later `sleep` (a joiner), started after the scan listed
+          /proc, is in FAKE_NS, as a child that inherited a bound socket or a joiner by nsenter is,
+          with /run/residual/agent.sock in its table; "left" has such a joiner too;
+        - "unlisted": as "joined", but /proc cannot be listed again;
+        - "window": as "joined", but the first joiner exits as its table is read, and starts another
+          joiner as it goes, as a child forked after the pass over every thread would be;
+        - "churn": as "window", but every joiner does.
+
+        The scan, whether the first `sleep` was alive at the host's table, and the joiners. No table
+        may be read through the first `sleep`."""
         m = load_agent_clean()
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
         kid = subprocess.Popen(["sleep", "infinity"])
         self.addCleanup(kid.wait)
         self.addCleanup(kid.kill)
-        later: list[subprocess.Popen[bytes]] = []
+        joiners: list[subprocess.Popen[bytes]] = []
         alive: list[str] = []
         real_ns, real_add, real_stat, real_listdir = m.net_namespace, m.add_unix_sockets, m.stat_fields, os.listdir
 
         def of(proc: subprocess.Popen[bytes], src: str) -> bool:
             return os.path.relpath(src, m.PROC).split(os.sep)[0] == str(proc.pid)
 
+        def join() -> None:
+            joiners.append(subprocess.Popen(["sleep", "infinity"]))
+            self.addCleanup(joiners[-1].wait)
+            self.addCleanup(joiners[-1].kill)
+
         def ns(src: str) -> str:
             if of(kid, src):
                 return "net:[4026500002]" if alive else FAKE_NS
-            if later and of(later[0], src):
+            if any(of(j, src) for j in joiners):
                 return FAKE_NS
             return real_ns(src)
 
         def add(scan: Any, table: str) -> None:
             src = os.path.dirname(os.path.dirname(table))
+            joiner = next((j for j in joiners if of(j, src)), None)
             if table == os.path.join(m.PROC, "net", "unix"):  # the host's, read right before the namespaces'
                 alive.append("alive" if kid.poll() is None else "gone")
-                if how != "reused":
+                if how not in ("reused", "left"):
                     kid.kill()
                     _ = kid.wait()
-                if how in ("joined", "unlisted"):
-                    later.append(subprocess.Popen(["sleep", "infinity"]))
-                    self.addCleanup(later[0].wait)
-                    self.addCleanup(later[0].kill)
+                if how not in ("exited", "reused"):
+                    join()
             elif of(kid, src):
-                raise AssertionError(f"a table read through a thread that is gone: {table}")
-            elif later and of(later[0], src):
+                raise AssertionError(f"a table read through a thread that is gone or left: {table}")
+            elif joiner is not None:
+                if how == "churn" or (how == "window" and joiner is joiners[0]):
+                    joiner.kill()
+                    _ = joiner.wait()
+                    join()
+                    raise FileNotFoundError(2, "No such file or directory", table)
                 scan.add("/run/residual/agent.sock", "file")
                 return
             real_add(scan, table)
@@ -1846,7 +1871,7 @@ class HostScan(unittest.TestCase):
                 mock.patch.object(m, "stat_fields", stat), mock.patch.object(m.os, "listdir", listdir):
             m.scan_host(scan)
         scan.finish()
-        return scan, alive
+        return scan, alive, joiners
 
     def test_a_reader_gone_before_its_namespace_is_read_holds_nothing(self) -> None:
         # The first removing run on sami-devbox (2026-12-19, at 736fb007): stale-tmp stopped on "the
@@ -1856,24 +1881,64 @@ class HostScan(unittest.TestCase):
         # gone thread holds nothing, and with no thread in the namespace now, the read is complete.
         for how in ("exited", "reused"):
             with self.subTest(how=how):
-                scan, alive = self.scan_with_a_reader_gone(how)
+                scan, alive, _ = self.scan_with_a_reader_gone(how)
                 self.assertEqual(alive, ["alive"])  # the scan did not outlive it
                 self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
 
     def test_a_thread_that_came_into_a_namespace_after_the_listing_has_its_sockets_held(self) -> None:
         # The owner proxy's review of 44edea53: when every thread seen in a namespace was gone, its
         # table was passed over, and a later thread in it (here a `sleep` started after the scan listed
-        # /proc) had its bound socket unheld. One more pass over every thread finds it.
-        scan, _ = self.scan_with_a_reader_gone("joined")
+        # /proc) had its bound socket unheld. One more pass over every thread finds it. A namespace a
+        # live thread left is looked at the same way before the scan counts it as not read.
+        for how in ("joined", "left"):
+            with self.subTest(how=how):
+                scan, _, _ = self.scan_with_a_reader_gone(how)
+                self.assertIsNotNone(scan.user_of("/run/residual/agent.sock"), scan.problems)
+                self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
+
+    def test_a_thread_forked_after_a_pass_whose_finds_are_gone_has_its_sockets_held(self) -> None:
+        # The owner proxy's review of 98b10038 (its residual_window.py): the threads the pass over every
+        # thread found were gone before the table was read, and the namespace was passed over though a
+        # child forked after that pass held an inherited bound socket in it (a window of about 9 s at
+        # load 1400). Another pass follows, up to NAMESPACE_PASSES in all.
+        scan, _, joiners = self.scan_with_a_reader_gone("window")
+        self.assertEqual(len(joiners), 2)
         self.assertIsNotNone(scan.user_of("/run/residual/agent.sock"), scan.problems)
         self.assertEqual([p for p in scan.problems if FAKE_NS in p], [], scan.problems)
 
+    def test_a_namespace_whose_threads_keep_going_before_its_read_makes_the_scan_incomplete(self) -> None:
+        scan, _, joiners = self.scan_with_a_reader_gone("churn")
+        self.assertEqual(len(joiners), 4)  # one before each of the 3 passes, and the one the last one started
+        problems = [p for p in scan.problems if FAKE_NS in p]
+        self.assertEqual(len(problems), 1, scan.problems)
+        self.assertIn("before its table could be read, in 3 passes over every thread", problems[0])
+        self.assertIsNone(scan.user_of("/run/residual/agent.sock"))
+
     def test_a_look_for_a_later_thread_that_cannot_finish_makes_the_scan_incomplete(self) -> None:
-        scan, _ = self.scan_with_a_reader_gone("unlisted")
+        scan, _, _ = self.scan_with_a_reader_gone("unlisted")
         problems = [p for p in scan.problems if FAKE_NS in p]
         self.assertEqual(len(problems), 1, scan.problems)
         self.assertIn("the look for a thread now in them is not complete: cannot list /proc", problems[0])
         self.assertIsNone(scan.user_of("/run/residual/agent.sock"))
+
+    def test_a_thread_state_that_cannot_be_read_in_the_look_for_a_thread_is_said_as_such(self) -> None:
+        # The owner proxy's review of 98b10038: a failed read of a thread's state was said as a failed
+        # read of its network namespace.
+        m = load_agent_clean()
+        if not m.REAL_PROC:
+            self.skipTest("needs the real /proc")
+        me = os.path.join(m.PROC, str(os.getpid()), "task", str(os.getpid()))
+        real_ns = m.net_namespace
+
+        def ns(src: str) -> str:
+            return FAKE_NS if src == me else real_ns(src)
+
+        def leaving(task: str) -> bool:
+            raise OSError(errno.EIO, "Input/output error", task)
+
+        with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "leaving", leaving):
+            _, why = m.threads_in({FAKE_NS})
+        self.assertEqual(why, f"cannot read the state of {me}: [Errno 5] Input/output error: '{me}'")
 
     def test_an_id_reused_between_the_namespace_and_start_time_reads_fails_closed(self) -> None:
         # The owner proxy's review of 44edea53: the thread's start time was read before its namespace.
@@ -3151,9 +3216,9 @@ class HostScan(unittest.TestCase):
                 deep = os.fstat(fd)
             finally:
                 os.close(fd)
-            code = ("import os, sys, time\nfd = os.open(sys.argv[1], os.O_DIRECTORY)\nfor _ in range(25):\n"
+            code = ("import os, sys, threading\nfd = os.open(sys.argv[1], os.O_DIRECTORY)\nfor _ in range(25):\n"
                     "    down = os.open(sys.argv[2], os.O_DIRECTORY, dir_fd=fd)\n    os.close(fd)\n    fd = down\n"
-                    "print('in', flush=True)\ntime.sleep(60)")
+                    "print('in', flush=True)\nthreading.Event().wait()")
             p = subprocess.Popen([sys.executable, "-c", code, tmp, part], stdout=subprocess.PIPE, text=True)
             self.addCleanup(p.wait)
             self.addCleanup(p.kill)
@@ -4501,7 +4566,7 @@ class InProcess(unittest.TestCase):
         here, sibling = self.root / "here", self.root / "sibling"
         here.mkdir()
         (sibling / "work").mkdir(parents=True)
-        p = subprocess.Popen([sys.executable, "-c", "import sys, time; print('in', flush=True); time.sleep(60)", "../sibling"],
+        p = subprocess.Popen([sys.executable, "-c", WAITS, "../sibling"],
                              cwd=here, stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
@@ -4548,7 +4613,7 @@ class InProcess(unittest.TestCase):
         (sessions / "w").mkdir(parents=True)
         active = sessions / "active"
         (active / "work").mkdir(parents=True)
-        code = ("import ctypes, os, sys, threading, time\n"
+        code = ("import ctypes, os, sys, threading\n"
                 "libc = ctypes.CDLL(None, use_errno=True)\n"
                 "go = threading.Event()\n"
                 "def work():\n"
@@ -4557,9 +4622,9 @@ class InProcess(unittest.TestCase):
                 "    libc.unshare(0x200)\n"  # CLONE_FS, once asked
                 "    os.chdir(sys.argv[2])\n"
                 "    print('moved', flush=True)\n"
-                "    time.sleep(60)\n"
+                "    threading.Event().wait()\n"
                 "threading.Thread(target=work, daemon=True).start()\n"
-                "sys.stdin.readline(); go.set(); time.sleep(60)\n")
+                "sys.stdin.readline(); go.set(); threading.Event().wait()\n")
         p = subprocess.Popen([sys.executable, "-c", code, "../active", str(sessions / "w")], cwd=elsewhere,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.wait)
@@ -4594,7 +4659,7 @@ class InProcess(unittest.TestCase):
         alias, _ = alias_for(self, self.root / "real")
         active = self.root / "real" / "sessions" / "active"
         (active / "work").mkdir(parents=True)
-        self.live_process(["import time; print('in', flush=True); time.sleep(60)", str(alias / "sessions" / "active")], self.root)
+        self.live_process([WAITS, str(alias / "sessions" / "active")], self.root)
         self.scanned_keeps(active)
 
     def test_a_worktree_an_earlier_run_left_staged_keeps_its_record_at_any_staging_mode(self) -> None:
@@ -4632,7 +4697,7 @@ class InProcess(unittest.TestCase):
         here.mkdir()
         (active / "work").mkdir(parents=True)
         up = "/".join([".."] * len(here.parts[1:]))
-        self.live_process(["import time; print('in', flush=True); time.sleep(60)", f"{up}/proc/self/cwd/../active"], here)
+        self.live_process([WAITS, f"{up}/proc/self/cwd/../active"], here)
         self.scanned_keeps(active)
 
     def test_a_walk_through_procfs_self_is_never_shared(self) -> None:
@@ -4646,7 +4711,7 @@ class InProcess(unittest.TestCase):
             active = self.root / name / "active"
             (active / "work").mkdir(parents=True)
             actives.append(active)
-            self.live_process(["import time; print('in', flush=True); time.sleep(60)", "/proc/self/cwd/../active"],
+            self.live_process([WAITS, "/proc/self/cwd/../active"],
                               self.root / name / "here")
         with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -4667,7 +4732,7 @@ class InProcess(unittest.TestCase):
         reference = here / "reference"
         reference.symlink_to(actives[0])
         for _ in range(2):
-            self.live_process(["import time; print('in', flush=True); time.sleep(60)", "reference"], here)
+            self.live_process([WAITS, "reference"], here)
         retargeted: list[bool] = []
         real_walk = self.m.walk_from
 
@@ -4704,7 +4769,7 @@ class InProcess(unittest.TestCase):
         reference = here / "reference"
         reference.symlink_to(actives[0])
         for _ in range(2):
-            self.live_process(["import time; print('in', flush=True); time.sleep(60)"], self.root,
+            self.live_process([WAITS], self.root,
                               {"LOOKUP": str(reference)})
         retargeted: list[bool] = []
         real_names_of = self.m.Scan.names_of
@@ -4766,7 +4831,7 @@ class InProcess(unittest.TestCase):
         self.addCleanup(mover.kill)
         assert mover.stdin is not None and mover.stdout is not None
         self.assertEqual(mover.stdout.readline().strip(), "in")
-        self.live_process(["import time; print('in', flush=True); time.sleep(60)", "../active"], a / "here")
+        self.live_process([WAITS, "../active"], a / "here")
 
         def move(to: Path) -> None:
             assert mover.stdin is not None and mover.stdout is not None
@@ -4802,7 +4867,7 @@ class InProcess(unittest.TestCase):
         inner.mkdir()
         (active / "work").mkdir(parents=True)
         (here / "-ref").symlink_to(inner)
-        self.live_process(["import time; print('in', flush=True); time.sleep(60)", "--", "-ref/../active"], here)
+        self.live_process([WAITS, "--", "-ref/../active"], here)
         self.scanned_keeps(active)
 
     def test_a_relative_argument_is_resolved_from_every_live_threads_working_directory(self) -> None:
@@ -4813,7 +4878,7 @@ class InProcess(unittest.TestCase):
         (sessions / "w").mkdir(parents=True)
         active = sessions / "active"
         (active / "work").mkdir(parents=True)
-        code = ("import ctypes, os, sys, threading, time\n"
+        code = ("import ctypes, os, sys, threading\n"
                 "libc = ctypes.CDLL(None, use_errno=True)\n"
                 "def work():\n"
                 "    if libc.unshare(0x200) != 0:\n"  # CLONE_FS
@@ -4821,15 +4886,16 @@ class InProcess(unittest.TestCase):
                 "        return\n"
                 "    os.chdir(sys.argv[2])\n"
                 "    print('in', flush=True)\n"
-                "    time.sleep(60)\n"
+                "    threading.Event().wait()\n"
                 "threading.Thread(target=work, daemon=True).start()\n"
-                "time.sleep(60)\n")
+                "threading.Event().wait()\n")
         self.live_process([code, "../active", str(sessions / "w")], elsewhere)
         self.scanned_keeps(active)
 
     def held_open(self, path: Path) -> subprocess.Popen[str]:
         """A process that holds PATH open, whatever it is renamed to."""
-        p = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); print('in', flush=True); time.sleep(60)",
+        p = subprocess.Popen([sys.executable, "-c", "import sys, threading; f = open(sys.argv[1]); print('in', flush=True); "
+                              "threading.Event().wait()",
                               str(path)], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
@@ -5055,9 +5121,9 @@ class InProcess(unittest.TestCase):
             os.close(fd)
         out_path = str(active) + f"/{part}" * 25
         self.assertGreater(len(out_path.encode()), 4096)  # PATH_MAX
-        code = ("import os, sys, time\nfd = os.open(sys.argv[1], os.O_DIRECTORY)\nfor _ in range(25):\n"
+        code = ("import os, sys, threading\nfd = os.open(sys.argv[1], os.O_DIRECTORY)\nfor _ in range(25):\n"
                 "    down = os.open(sys.argv[2], os.O_DIRECTORY, dir_fd=fd)\n    os.close(fd)\n    fd = down\n"
-                "os.fchdir(fd)\nprint('in', flush=True)\ntime.sleep(60)")
+                "os.fchdir(fd)\nprint('in', flush=True)\nthreading.Event().wait()")
         p = subprocess.Popen([sys.executable, "-c", code, str(active), part, "relative-piece"], stdout=subprocess.PIPE,
                              text=True, env={**os.environ, "OUT": out_path})
         self.addCleanup(p.wait)
@@ -5085,7 +5151,7 @@ class InProcess(unittest.TestCase):
             (d / "work").mkdir(parents=True)
         out_path = str(active / "work") + "".join(f"/{'p' * 200}" for _ in range(21))
         self.assertGreater(len(out_path.encode()), 4096)  # PATH_MAX
-        self.live_process(["import time; print('in', flush=True); time.sleep(60)"], self.root, {"OUT": out_path})
+        self.live_process([WAITS], self.root, {"OUT": out_path})
         self.assertEqual(self.host_scan().problems, [])
         with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
@@ -5108,7 +5174,7 @@ class InProcess(unittest.TestCase):
             (d / "work").mkdir(parents=True)
         value = ":".join([str(deep)] * 40 + [str(active / "work"), "/usr/bin", "/bin"])
         self.assertGreater(len(value.encode()), 4096)  # PATH_MAX
-        self.live_process(["import time; print('in', flush=True); time.sleep(60)"], self.root, {"PATH": value})
+        self.live_process([WAITS], self.root, {"PATH": value})
         self.assertEqual([p for p in self.host_scan().problems if str(deep) in p], [])
         with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
@@ -5126,7 +5192,7 @@ class InProcess(unittest.TestCase):
         held, free = self.root / "held", self.root / "free"
         for d in (held, free):
             (d / "sub").mkdir(parents=True)
-        p = subprocess.Popen(["sleep", "60"], cwd=held / "sub")
+        p = subprocess.Popen(["sleep", "infinity"], cwd=held / "sub")
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(100):
@@ -5164,7 +5230,7 @@ class InProcess(unittest.TestCase):
             if not candidate.exists() and not started:  # moved: start in whatever the parent lists
                 for e in parent.iterdir():
                     if (e / "sub").is_dir():
-                        p = subprocess.Popen(["sleep", "60"], cwd=e / "sub")
+                        p = subprocess.Popen(["sleep", "infinity"], cwd=e / "sub")
                         self.addCleanup(p.wait)
                         self.addCleanup(p.kill)
                         started.append(p)
@@ -5264,7 +5330,7 @@ class InProcess(unittest.TestCase):
         q = self.quarantined(name)
         q.mkdir()
         name.mkdir()  # made meanwhile, a live process's working directory
-        p = subprocess.Popen(["sleep", "60"], cwd=name)
+        p = subprocess.Popen(["sleep", "infinity"], cwd=name)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(100):
@@ -5373,7 +5439,9 @@ class InProcess(unittest.TestCase):
         def stage(source: str, root: str, staging: str, name: str) -> None:
             real_stage(source, root, staging, name)
             if not started:
-                started.append(subprocess.Popen(["sleep", "60"], cwd=Path(name) / "sub"))  # a handle inside
+                started.append(subprocess.Popen(["sleep", "infinity"], cwd=Path(name) / "sub"))  # a handle inside
+                self.addCleanup(started[-1].wait)
+                self.addCleanup(started[-1].kill)
                 for _ in range(100):
                     if os.path.exists(f"/proc/{started[0].pid}/cwd") and os.readlink(f"/proc/{started[0].pid}/cwd").endswith("/sub"):
                         break
@@ -5409,7 +5477,9 @@ class InProcess(unittest.TestCase):
 
         def slow_walk(path: str, scan: Any) -> Any:
             if not started:
-                started.append(subprocess.Popen(["sleep", "60"], cwd=Path(path) / "sub"))
+                started.append(subprocess.Popen(["sleep", "infinity"], cwd=Path(path) / "sub"))
+                self.addCleanup(started[-1].wait)
+                self.addCleanup(started[-1].kill)
                 time.sleep(1.1)
             return real_inode_held(path, scan)
 
@@ -6219,7 +6289,7 @@ class InProcess(unittest.TestCase):
         candidate.mkdir()
         q = self.quarantined(candidate, "fixed")
         q.mkdir()
-        p = subprocess.Popen(["sleep", "60"], cwd=q)
+        p = subprocess.Popen(["sleep", "infinity"], cwd=q)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(100):
@@ -6264,7 +6334,7 @@ class InProcess(unittest.TestCase):
         # before each rm, so one that started after the first read is seen.
         candidate = self.root / "candidate"
         (candidate / "sub").mkdir(parents=True)
-        p = subprocess.Popen(["sleep", "60"], cwd=candidate / "sub")
+        p = subprocess.Popen(["sleep", "infinity"], cwd=candidate / "sub")
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(100):
@@ -6316,7 +6386,9 @@ class InProcess(unittest.TestCase):
             if seconds != self.m.PRESSURE_SLEEP or started:
                 return
             real_sleep(1.2)  # the pause outlasts the limit of 1 s
-            started.append(subprocess.Popen(["sleep", "60"], cwd=candidate / "sub"))
+            started.append(subprocess.Popen(["sleep", "infinity"], cwd=candidate / "sub"))
+            self.addCleanup(started[-1].wait)
+            self.addCleanup(started[-1].kill)
             for _ in range(100):
                 if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate / "sub"):
                     break
@@ -6356,7 +6428,9 @@ class InProcess(unittest.TestCase):
                     if seconds != self.m.PRESSURE_SLEEP or started:
                         return
                     real_sleep(1.0)  # well under the guard age
-                    started.append(subprocess.Popen(["sleep", "60"], cwd=candidate / "sub"))
+                    started.append(subprocess.Popen(["sleep", "infinity"], cwd=candidate / "sub"))
+                    self.addCleanup(started[-1].wait)
+                    self.addCleanup(started[-1].kill)
                     for _ in range(100):
                         if os.readlink(f"/proc/{started[0].pid}/cwd") == str(candidate / "sub"):
                             break
@@ -6422,7 +6496,9 @@ class InProcess(unittest.TestCase):
             done = real_remove(path, *args, **kwargs)
             if not started:  # while a was being removed, work started in b, quarantined with it
                 b = next(e for e in self.staged() if self.m.quarantined_from(str(e)) == str(trees / "b"))
-                started.append(subprocess.Popen(["sleep", "60"], cwd=b))
+                started.append(subprocess.Popen(["sleep", "infinity"], cwd=b))
+                self.addCleanup(started[-1].wait)
+                self.addCleanup(started[-1].kill)
                 for _ in range(100):
                     if os.readlink(f"/proc/{started[0].pid}/cwd") == str(b):
                         break
@@ -6456,7 +6532,7 @@ class InProcess(unittest.TestCase):
 
         def stage(source: str, *args: Any) -> None:
             if source == str(trees / "b") and not started:  # just before b's move, a process starts in it
-                p = subprocess.Popen(["sleep", "60"], cwd=trees / "b")
+                p = subprocess.Popen(["sleep", "infinity"], cwd=trees / "b")
                 self.addCleanup(p.wait)
                 self.addCleanup(p.kill)
                 started.append(p)
