@@ -4,7 +4,7 @@ Documentation=file:%h/.dotfiles/scripts/unit-health-watch.md
 
 [Service]
 Type=oneshot
-# Above the lanes, like load-swap-watch: the silence this watch looks for comes from a loaded box,
+# Above the lanes: the silence this watch looks for comes from a loaded box,
 # where envoy-role-holder-watch's runs outgrew their 25 s limit at load 450. A watch scheduled
 # behind that load would go quiet with the units it watches. Its pass is two systemctl calls and
 # one journalctl read of systemd's own records, ~7 s of wall time at load 100; a pass with a unit

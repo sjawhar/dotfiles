@@ -95,10 +95,9 @@ SECRET_FILES=(
 
 # The standalone installers sami-rocqperf runs that install.sh and devbox/install.sh do not
 # (spec "Software"; the inventory's user units). Left out on purpose: forward's laptop roles,
-# chathub, voxtype, ghostty (laptop programs); and omp-login-watch, which reads omp's credential
-# store (~/.omp/agent/agent.db) and so arms at step 5, when the global omp state copies.
+# chathub, voxtype, ghostty (laptop programs). The box watches this list once armed were retired
+# on 2026-11-08 and 2026-11-09 and are deleted (devbox/expected-timers.txt).
 EXTRA_INSTALLERS=(
-    disk-fill-watch load-swap-watch envoy-role-holder-watch session-cpu-record
     # No gateway credential installer: every gateway provider mints this box's own identity token
     # per call (scripts/gateway-token), so there is nothing to arm
     # (dispatch://INFRA-993/comment/be112388). The one exception is the BET-59 verified-grader
@@ -108,9 +107,6 @@ EXTRA_INSTALLERS=(
     # What the librarian's test harnesses need on the host beyond mise.toml: the exact omp build
     # their runs are compared at, and Playwright's Chromium (installers/librarian-harness-host.sh).
     librarian-harness-host
-    # Not here:
-    # - omp-root-hang-watch watches the root session holding the Envoy role lead-rocq-speed
-    #   (SPEEDCOACH), whose transcript is on sami-rocqperf. Arm it here when that session moves.
 )
 
 # The agent-azure user-assigned identity of theorem-labs/agent-infra#1146 (box-identity output

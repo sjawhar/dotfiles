@@ -4,8 +4,9 @@
 # Two classes of copy units (Main, 2026-11-02 ~21:10Z, decision b):
 #   DUR_UNITS (the capped /mnt/durable copy and its listing): frozen only by a sami-devbox floor or
 #     io some avg60 above $DUR_IO_LIMIT (95) for 5 samples. Local floors do not stop it.
-#   every other devbox-copy-up-* unit (/mnt/nvme/sami, /home/sami, leanperf): frozen by any floor,
-#     a disk-fill-watch incident (DFW_INCIDENTS=1), or io above $IO_LIMIT (50) for 5 samples.
+#   every other devbox-copy-up-* unit (/mnt/nvme/sami, /home/sami, leanperf): frozen by any floor
+#     or io above $IO_LIMIT (50) for 5 samples. Decision b also froze them on a disk-fill-watch
+#     incident (DFW_INCIDENTS=1) until INFRA-2397 deleted that watch.
 # gate.state (read by upload.sh workers before each shard) follows the DUR rule; the log line's
 # lfloor=1 marks a local floor breach, which the /mnt/nvme driver also refuses to start under.
 # Usage: monitor.sh DEVICE...   (data disks to sample, e.g. nvme0n2 md127)
@@ -70,10 +71,6 @@ while :; do
     free=$(df -B1 --output=avail "$m" | tail -1); fl=${LOCAL_FLOORS[$m]}
     (( free < fl )) && lwhy+="floor:$HOST:$m=$free "
   done
-  if [[ ${DFW_INCIDENTS:-1} == 1 && $HOST == sami-rocqperf ]] && [[ -f /mnt/nvme/sami/tmp/disk-fill-watch/state.json ]]; then
-    inc=$(jq -r '.incidents | keys | join(",")' /mnt/nvme/sami/tmp/disk-fill-watch/state.json 2>/dev/null)
-    [[ -n $inc ]] && lwhy+="disk-fill-watch:$inc "
-  fi
   # Which local alerts stop the /mnt/nvme/sami-and-home unit (Main, 2026-11-04 04:2xZ): for the
   # /mnt/nvme/sami trees only alerts on /mnt/nvme; for home (nv_devs holds nvme0n1, the root disk)
   # every local alert, `/` included. lfloor in the log is this answer.
