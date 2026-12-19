@@ -13,8 +13,9 @@
 # checkout every session runs; a failure is reported and the installs still run), then
 # `scripts/knives-registry-render --if-changed` in the checkout, which renders its
 # knives/repos.toml into ~/.config/knives/repos.toml and records beside it the source's sha256,
-# the oh-my-pi workspaces path it wrote, its own sha256 and the sha256 of the bytes it wrote; it
-# writes nothing while the copy is a plain file and the record holds all four as this run has
+# the oh-my-pi workspaces path it wrote, its own sha256, the sha256 of the bytes it wrote and the
+# real path of the file it rendered; it writes nothing while the copy is a plain file and the
+# record holds all five as this run has
 # them, refuses (exit 3) to replace a copy edited by hand since it last wrote it, and a checkout
 # without the script skips it. The render too runs only for ~/.dotfiles, since the copy is what
 # every knives on the machine reads: for another checkout the step says it wrote no copy, and goes

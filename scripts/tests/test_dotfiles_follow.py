@@ -1010,8 +1010,9 @@ class RegistryCopy:
 
     def assert_copy_renders(self, source: str, home: Path | None = None) -> None:
         """HOME's copy holds the render of SOURCE, and the record beside it what that render
-        depends on (SOURCE's sha256, the workspaces path and the sha256 of the render script) and
-        the sha256 of the bytes it wrote, which a later render checks the copy against."""
+        depends on (SOURCE's sha256, the workspaces path and the sha256 of the render script), the
+        sha256 of the bytes it wrote, which a later render checks the copy against, and the real
+        path of the file it rendered, where `knives register` tells a person to paste an entry."""
         home = home or self.home
         # SOURCE holds the line the render rewrites, and the oracle rewrote it.
         self.assertIn(OMP_WORKSPACES + "\n", source)
@@ -1020,9 +1021,11 @@ class RegistryCopy:
         sha = hashlib.sha256(source.encode()).hexdigest()
         rule = hashlib.sha256(self.render_script(home).read_bytes()).hexdigest()
         copy = hashlib.sha256(self.rendered(source, home).encode()).hexdigest()
+        source_path = (self.render_script(home).parent.parent / "knives/repos.toml").resolve()
         self.assertEqual(
             (home / REGISTRY_RECORD).read_text(),
-            f"sha256 {sha}\nworkspaces {self.workspaces(home)}\nrender {rule}\ncopy {copy}\n",
+            f"sha256 {sha}\nworkspaces {self.workspaces(home)}\nrender {rule}\ncopy {copy}\n"
+            f"source {source_path}\n",
         )
 
 

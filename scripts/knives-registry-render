@@ -2,18 +2,19 @@
 # Render the committed knives registry, knives/repos.toml, into this machine's copy,
 # ~/.config/knives/repos.toml, and record what the render depends on in
 # ~/.config/knives/repos.toml.source-sha256: the source's sha256, the oh-my-pi workspaces path
-# the render wrote, the sha256 of this script, whose sed is the render's rule, and the sha256 of
-# the bytes it wrote to the copy. A merge that changed knives/repos.toml used to reach a machine's
-# copy only when someone re-ran install.sh.
+# the render wrote, the sha256 of this script, whose sed is the render's rule, the sha256 of the
+# bytes it wrote to the copy, and the real path of knives/repos.toml, which `knives register`
+# names as the file to paste an entry into. A merge that changed knives/repos.toml used to reach
+# a machine's copy only when someone re-ran install.sh.
 # Three callers run this step: installers/knives.sh with no flag, and scripts/dotfiles-follow and
 # scripts/dotfiles-sync's tools step with --if-changed, which writes nothing while the copy is a
-# plain file and the record holds all four as this run has them. So a copy rendered while the big
+# plain file and the record holds all five as this run has them. So a copy rendered while the big
 # local disk's directory was absent is rendered again once it is there, and the other way round,
 # and a pull that changes this script renders again although knives/repos.toml did not change.
 # A copy edited by hand since this script last wrote it is never replaced: the run prints the edit
 # as a diff, says the entry belongs in knives/repos.toml, and exits 3 with both files as they were.
-# On 2026-12-17 a [repos.pulumi] entry was pasted into the copy, where `knives register` says to
-# paste it, and a render for an unrelated registry change at 2026-12-19T12:28:41Z deleted it
+# On 2026-12-17 a [repos.pulumi] entry was pasted into the copy, where `knives register` then said
+# to paste it, and a render for an unrelated registry change at 2026-12-19T12:28:41Z deleted it
 # without a word, so knives stopped reading that fork's ledger.
 # The two automatic callers, dotfiles-follow and dotfiles-sync, run it only for ~/.dotfiles: the
 # copy is what every knives on the machine reads, so a timer's or a sync's run in another checkout
@@ -69,9 +70,20 @@ render() {
 # needs no write access to ~/.config/knives.
 written="$(render | sha256sum)"
 written="${written%% *}"
-# The record holds exactly these four lines. A record in an older form differs, so the copy is
+# The real path, so a checkout named through a symlink or another spelling records one line.
+# Read NUL-terminated, so a name ending in a line break keeps it; a name with a line break
+# cannot be one record line (it would add lines, even a second `copy` line), so the record then
+# names no source and `knives register` says the source is unknown.
+IFS= read -r -d '' source_real < <(realpath -z -- "$source_file") || true
+if [[ $source_real == *$'\n'* || $source_real == *$'\r'* ]]; then
+    source_real=""
+fi
+# The record holds exactly these five lines. A record in an older form differs, so the copy is
 # rendered again once.
-record_text() { printf 'sha256 %s\nworkspaces %s\nrender %s\ncopy %s\n' "$sha" "$worktrees" "$rule" "$written"; }
+record_text() {
+    printf 'sha256 %s\nworkspaces %s\nrender %s\ncopy %s\nsource %s\n' \
+        "$sha" "$worktrees" "$rule" "$written" "$source_real"
+}
 record_current() { [[ -f "$record" ]] && record_text | cmp -s - "$record"; }
 
 if $if_changed && plain_copy && record_current; then
