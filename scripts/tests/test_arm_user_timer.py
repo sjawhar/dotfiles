@@ -32,7 +32,11 @@ case "$*" in
         [[ "${STUB_ENABLE_EXIT:-0}" != 0 ]] || : >"$STUB_LOG.armed"
         exit "${STUB_ENABLE_EXIT:-0}" ;;
     "--user is-enabled "*) [[ "$*" == *--quiet* ]] || echo "$enabled"; [[ "$enabled" == enabled ]] ;;
-    "--user is-active "*) [[ "$*" == *--quiet* ]] || echo "$active"; [[ "$active" == active ]] ;;
+    "--user is-active "*)
+        # STUB_INACTIVE_UNITS: units that answer inactive whatever STUB_ACTIVE says (a timer active
+        # while its oneshot service is between runs).
+        [[ " ${STUB_INACTIVE_UNITS:-} " != *" ${*: -1} "* ]] || active=inactive
+        [[ "$*" == *--quiet* ]] || echo "$active"; [[ "$active" == active ]] ;;
     "--user list-timers --all "*) printf '%s' "$STUB_LISTED" ;;
     "--user show -p NextElapseUSecRealtime --value "*) echo "Thu 2026-10-01 00:00:00 UTC" ;;
     "--user show -p MainPID --value "*) echo 4242 ;;

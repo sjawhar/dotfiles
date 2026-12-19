@@ -128,7 +128,8 @@ class DisarmUserTimer(unittest.TestCase):
         (wants / "demo.timer").symlink_to(timer)
         for suffix in ("service", "timer"):
             (self.units / f"demo.{suffix}").unlink()
-        result = self.disarm(STUB_ACTIVE="active")
+        # The timer runs and its oneshot service is between runs, as a live timer's usually is.
+        result = self.disarm(STUB_ACTIVE="active", STUB_INACTIVE_UNITS="demo.service")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--user stop demo.timer", self.calls())
         self.assertNotIn("--user disable --now demo.timer", self.calls())

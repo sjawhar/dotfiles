@@ -858,5 +858,42 @@ class TheCompletionWindow(unittest.TestCase):
         self.assertEqual(WATCH.window_for(hourly, options), 2 * 3600.0 + 60)
 
 
+class ALeftoverStreamJobFile(Harness):
+    """scripts/stream-job is deleted (INFRA-2397), and nothing runs a job file any more. A job file
+    left behind on a box, as sami-devbox kept session-cpu-record.job, made this watch say
+    "job-stale ... has never finished" of a job nobody runs. A leftover job file is no finding;
+    the control in the same run is an expected timer this box lacks, which is still one."""
+
+    def test_a_leftover_job_file_raises_nothing_and_a_missing_timer_still_does(self) -> None:
+        jobs = Path(self.tmp.name) / "stream_jobs"
+        jobs.mkdir(exist_ok=True)
+        job = jobs / "session-cpu-record.job"
+        job.write_text(
+            "owner=01a10000-0000-0000-0000-000000000000\n"
+            "command=$HOME/.dotfiles/scripts/session-cpu-record sample\n"
+            "every=5m\n",
+            encoding="utf-8",
+        )
+        os.utime(job, (ELEVEN_Z - 3600, ELEVEN_Z - 3600))
+        self.expected.write_text("fixture-gone.timer  owner=the test\n", encoding="utf-8")
+        with unittest.mock.patch.object(WATCH, "show", lambda names, props: {}):
+            envoy = self.run_watch(
+                [],
+                [],
+                ELEVEN_Z,
+                stream_jobs=jobs,
+                stream_job_state=Path(self.tmp.name) / "stream_job_state",
+            )
+        texts = [text for _, text in envoy.published + envoy.sent]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertIn("EXPECTED TIMER MISSING", texts[0])
+        self.assertIn("fixture-gone.timer", texts[0])
+        self.assertNotIn("session-cpu-record", texts[0])
+        self.assertNotIn("STREAM JOB", texts[0])
+        incidents = json.loads(self.state.read_text(encoding="utf-8"))["incidents"]
+        self.assertIn("fixture-gone.timer|timer-missing", incidents)
+        self.assertEqual([key for key in incidents if "session-cpu-record" in key], [])
+
+
 if __name__ == "__main__":
     unittest.main()

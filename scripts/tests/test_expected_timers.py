@@ -110,7 +110,7 @@ class ExpectedTimers(unittest.TestCase):
 
     def assert_retired_timer_disarmed(self, how: str) -> None:
         links = self.link_retired(how)
-        result = self.install(STUB_ACTIVE="active")
+        result = self.install(STUB_ACTIVE="active", STUB_INACTIVE_UNITS="gone.service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("--user stop gone.timer", self.calls())
         for link in links:
@@ -204,6 +204,40 @@ class ExpectedTimers(unittest.TestCase):
         self.assertIn("gone-svc.service: is active, but ~/.dotfiles/devbox no longer has its unit", result.stderr)
         self.assertNotIn("--user stop gone-svc.service", self.calls())
         self.assertIn(", 0 retired service links removed", result.stdout)
+
+    def link_retired_pair(self) -> tuple[list[Path], list[Path]]:
+        """A retired timer and its service, each with its link and a .wants link made through that
+        link, as `systemctl enable` leaves them: (the timer's links, the service's links)."""
+        timer_links = self.link_retired()
+        service = self.user_units / "gone.service"
+        wants = self.user_units / "default.target.wants"
+        wants.mkdir()
+        (wants / "gone.service").symlink_to(service)
+        return [timer_links[1], timer_links[2]], [service, wants / "gone.service"]
+
+    def test_a_retired_timer_and_its_service_lose_every_link_the_wants_chain_too(self) -> None:
+        # Sol's review of 723f0675: disarming the timer took the service's top-level link first, so
+        # the .wants link made through it no longer led to the repository and stayed, dangling.
+        timer_links, service_links = self.link_retired_pair()
+        result = self.install(STUB_ACTIVE="active", STUB_INACTIVE_UNITS="gone.service")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--user stop gone.timer", self.calls())
+        for link in timer_links + service_links:
+            self.assertFalse(link.is_symlink(), link)
+
+    def test_a_retired_timer_whose_service_still_runs_keeps_the_service_links(self) -> None:
+        # The control: the same pair with its service running. The timer is still stopped and
+        # unlinked; the service's links stay and the run fails, naming it.
+        timer_links, service_links = self.link_retired_pair()
+        result = self.install(STUB_ACTIVE="active")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--user stop gone.timer", self.calls())
+        for link in timer_links:
+            self.assertFalse(link.is_symlink(), link)
+        for link in service_links:
+            self.assertTrue(link.is_symlink(), link)
+        self.assertIn("gone.service: is active, but ~/.dotfiles/devbox no longer has its unit", result.stderr)
+        self.assertNotIn("--user stop gone.service", self.calls())
 
 
 if __name__ == "__main__":
