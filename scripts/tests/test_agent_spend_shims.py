@@ -7,8 +7,9 @@ OTEL_LOGS_EXPORTER=none and omp's content switch; through the shim it gets Claud
 collector, which sends them to Langfuse, dispatch://INFRA-9284), loses omp's switch, and gets the project the parent
 session's file names, and no header: the collector's tailnet endpoint takes no token (dispatch://INFRA-832). It loses
 a generic, metrics, traces or logs header it inherited, and so does Codex (Codex's built-in metrics exporter would
-send a generic or metrics header to OpenAI), which loses every harness's switches. A host.name either inherited stays
-in its tags, and the shim adds none there (Claude Code names its machine itself). A caller on a different collector
+send a generic or metrics header to OpenAI), which loses every harness's switches. Claude Code gets host.name, the
+machine's host name, among its tags (Claude Code before v2.1.326 cannot name it itself) unless it inherited one, under
+the setup's rule; Codex keeps a host.name it inherited and gets none of its own. A caller on a different collector
 keeps everything. The shim takes the first real binary past its own PATH entry, never mise's shims dir (which hands
 the call back to PATH) or another shims/ copy, and hands it its arguments and PATH unchanged.
 
@@ -142,7 +143,15 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["OTEL_EXPORTER_OTLP_LOGS_HEADERS"], "<unset>")
         self.assertEqual(out["OTEL_EXPORTER_OTLP_PROTOCOL"], "http/protobuf")
         self.assertEqual(out["THEOREM_PROJECT"], "oss-verify")
-        self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=oss-verify,theorem.person=sami@theorem.dev")
+        self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=oss-verify,theorem.person=sami@theorem.dev,host.name=box-7")
+
+    def test_claude_names_its_machine_once_by_a_name_that_survives_as_a_tag(self) -> None:
+        # The setup's shell line gives every shell host.name: Claude Code keeps that one and gets no second.
+        out = self.run_shim("claude", {"OTEL_RESOURCE_ATTRIBUTES": "host.name=box-7"})
+        self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "host.name=box-7,theorem.project=shared,theorem.person=sami@theorem.dev")
+        # A name that is not 1 to 255 of A-Z a-z 0-9 . _ @ + - is left out, never cut or escaped.
+        out = self.run_shim("claude", {"HOSTNAME": "bôx", "LC_ALL": "C.UTF-8"})
+        self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=shared,theorem.person=sami@theorem.dev")
 
     def test_claude_with_no_collector_set_gets_this_machines(self) -> None:
         out = self.run_shim("claude", {})
