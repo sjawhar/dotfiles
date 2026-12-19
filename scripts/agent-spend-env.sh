@@ -34,15 +34,17 @@
 # OTEL_RESOURCE_ATTRIBUTES from the environment). No harness gets a header from here, and each loses a generic,
 # metrics, traces or logs header it inherited (an earlier version of this function gave omp the public endpoint's
 # token in its traces header). The exporter switches are set for every harness. Beside its record, omp's spans and
-# Claude Code's go to the collector, which sends them to Langfuse (dispatch://INFRA-9284) with each tool call's input
-# and output, the machine's host.name and no model call's messages. omp and Claude Code get
+# Claude Code's go to the collector, which sends them to Langfuse (dispatch://INFRA-9284) with the machine's host.name
+# and no model call's messages; Claude Code's carry each tool call's input and output. omp and Claude Code get
 # host.name=<this machine's host name> among their tags unless they inherited one (the setup's shell line gives every
-# shell one); a name that is not 1 to 255 of A-Z a-z 0-9 . _ @ + - is left out, as the setup leaves it out. omp gets
-# OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true, which puts tool arguments and output on its spans. Claude
-# Code gets its traces exporter, its span beta, its tool details and content switches, a content limit of 10485760
-# characters (61440 by default, which cuts a long tool output) and OTEL_RESOURCE_INCLUDE_HOST, which adds host.id from
-# v2.1.326 on (the host.name tag names the machine on any version); its settings keep prompts and replies off. Each
-# harness loses the other's switches, and Codex both; Codex keeps a host.name it inherited and gets none of its own.
+# shell one); a name that is not 1 to 255 of A-Z a-z 0-9 . _ @ + - is left out, as the setup leaves it out. No harness
+# gets OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, and each loses one it inherited: with it, omp put each call's
+# whole conversation on its chat span (it has no switch for tool content alone), a span grew with the session (9.86 MB
+# after six 1.5 MB tool outputs), and the collector refuses a request over 20 MiB with HTTP 400, losing the spend
+# records in it. Claude Code gets its traces exporter, its span beta, its tool details and content switches, a content
+# limit of 10485760 characters (61440 by default, which cuts a long tool output) and OTEL_RESOURCE_INCLUDE_HOST, which
+# adds host.id from v2.1.326 on (the host.name tag names the machine on any version); its settings keep prompts and
+# replies off. omp and Codex lose Claude Code's switches; Codex keeps a host.name it inherited and gets none of its own.
 agent_spend_env() {
     local agent="${1##*/}"
     shift
@@ -159,9 +161,10 @@ agent_spend_env() {
                 OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
             ;;
         *)
-            export OTEL_LOGS_EXPORTER=none OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
+            export OTEL_LOGS_EXPORTER=none
             unset OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY CLAUDE_CODE_ENHANCED_TELEMETRY_BETA \
-                OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT OTEL_RESOURCE_INCLUDE_HOST CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH
+                OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT OTEL_RESOURCE_INCLUDE_HOST CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH \
+                OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
             ;;
     esac
 }
