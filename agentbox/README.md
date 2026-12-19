@@ -188,8 +188,11 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   key in the box's key dir, which the Envoy plugin's client proves (cybermonklabs/legion#10711). So such a
   box's Envoy connection depends on that enrollment being live and on Dispatch not holding the person: if
   the enrollment lapses, the box drops out of Envoy at its next token renewal until it is enrolled again,
-  which the box's launcher does while it runs. The plugin's client waits while the launcher's
-  `enrollment.pending` is fresh for the key and the enrollment, so `agentbox` writes that marker before it
+  which the box's launcher does while it runs. A launcher that adopts a box enrolled through the
+  `ALREADY_ENROLLED` fallback finds no host `enrollment-session` record and does not enroll it again, so
+  that box stays out of Envoy after its lease lapses until it is moved into a new box. The plugin's client
+  waits up to 20 s (`AGENT_SECRETS_ENROLL_WAIT`) while the launcher's `enrollment.pending` is fresh for the
+  key and the enrollment, then tries again at its next call, so `agentbox` writes that marker before it
   starts the box.
 - **Envoy.** The host API is relayed into the box. `ENVOY_MACHINE_ID` is the physical host's short name,
   not the container name. Profile connection settings still come from `envoy.json` without launcher overrides.
