@@ -762,6 +762,12 @@ class Scan:
         # Resolved at every occurrence: the same spelling may name another object for the next
         # process (a symlink retargeted between them); only what it resolves to is shared.
         path = path.removesuffix(" (deleted)")
+        # A host spelling (spaces.to_host) can be longer than the text a process in another mount
+        # namespace holds, so a text that passed nameable() may still be too long here: such a name is
+        # held as named, as a lookup of it whole would name nothing (nameable), and the read goes on.
+        if not nameable(path):
+            self.held.add(path)
+            return
         for p, st in self.names_of(path).items():
             self.hold(p, kind, st)
 

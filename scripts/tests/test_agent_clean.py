@@ -3254,7 +3254,11 @@ class HostScan(unittest.TestCase):
                 (at / "ns").mkdir()
                 (at / "ns" / "mnt").symlink_to("mnt:[7]")
                 (at / "ns" / "pid").symlink_to("pid:[4026532999]")
-            _ = shutil.copyfile("/proc/self/mountinfo", d / "mountinfo")  # the host's mounts, its root /
+            # The host's root mount alone, its root /: a copy of every host mount, read with ROOT
+            # patched on as this user, gave thousands of permission errors on a busy box.
+            with open("/proc/self/mountinfo", encoding="utf-8") as f:
+                root_line = next(line for line in f if line.split()[4] == "/")
+            _ = (d / "mountinfo").write_text(root_line, encoding="utf-8")
             _ = (d / "cmdline").write_bytes(b"tool\0--log\0/dev/stderr\0")
             with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
                                               "AGENT_CLEAN_PROC_LINKS": "1"}):
@@ -3265,6 +3269,28 @@ class HostScan(unittest.TestCase):
             scan.finish()
             self.assertEqual(scan.problems, [])
             self.assertIsNotNone(scan.user_of("/dev/stderr"))
+
+    def test_a_host_spelling_longer_than_the_kernel_takes_is_held_and_the_read_goes_on(self) -> None:
+        # The review of 4d354378: a process in another mount namespace held a text under PATH_MAX
+        # (4,031 bytes) whose host spelling (spaces.to_host) was 4,100 bytes. Scan.add looked the host
+        # spelling up whole, the lookup gave ENAMETOOLONG, and the read was incomplete. Such a name is
+        # held as named now; one just under PATH_MAX (the control, 4,085 bytes) is looked up as before.
+        m = load_agent_clean()
+        with tempfile.TemporaryDirectory() as tmp:
+            def spelled(length: int) -> str:
+                base = os.path.join(tmp, "box")
+                path = base + "".join("/" + "p" * 200 for _ in range((length - len(base) - 2) // 201))
+                return path + "/" + "q" * (length - len(path.encode()) - 1)
+
+            long, control = spelled(4100), spelled(4085)
+            self.assertEqual((len(long.encode()), len(control.encode())), (4100, 4085))
+            scan = m.Scan()
+            scan.add(long, "named")
+            scan.add(control, "named")
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertIn(long, scan.held)
+            self.assertIsNotNone(scan.user_of(control))
 
     def test_a_process_in_another_pid_namespace_names_its_own_fds_in_dev_stderr(self) -> None:
         # The dry run of a05083af: "/dev/stderr, which /proc/76228 names, cannot be resolved as it
