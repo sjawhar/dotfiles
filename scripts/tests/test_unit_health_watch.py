@@ -829,6 +829,47 @@ class Routing(Harness):
         self.assertNotIn("told #fleet-alerts", out.getvalue())
         self.assertEqual(told.envoy, [])
 
+    def test_a_run_message_whose_post_failed_is_posted_by_the_next_pass_under_its_key(self) -> None:
+        # One failed gcloud or Pub/Sub call used to lose the message for good: its news was
+        # recorded as said, and nothing kept the message.
+        with unittest.mock.patch.dict(os.environ, {"STUB_GCLOUD_PUBLISH_EXIT": "1"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            failed = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
+        self.assertEqual([key for key, _ in failed.posts], [RUN_KEY])  # the publish gcloud refused
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            told = self.run_watch([timer_unit(last_trigger=ELEVEN_Z + 50)], incident_hour(), ELEVEN_Z + 60)
+        # The same message under the same key: the sink claims a key once per UTC day.
+        self.assertEqual(told.posts, failed.posts)
+        self.assertIn(f"told #fleet-alerts: {told.texts[0]}\n", out.getvalue())
+        self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
+        self.assertEqual(told.envoy, [])
+
+    def test_a_run_message_that_keeps_failing_is_tried_on_three_more_passes_then_dropped(self) -> None:
+        keys: list[list[str]] = []
+        logs: list[str] = []
+        with unittest.mock.patch.dict(os.environ, {"STUB_GCLOUD_PUBLISH_EXIT": "1"}):
+            for index in range(5):
+                at = ELEVEN_Z + 60 * index
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    told = self.run_watch([timer_unit(last_trigger=at - 10)], incident_hour(), at)
+                keys.append([key for key, _ in told.posts])
+                logs.append(out.getvalue())
+        # Tried by the pass that found it and on exactly three more, and not on a fifth.
+        self.assertEqual(keys, [[RUN_KEY]] * 4 + [[]])
+        dropped = f"dropped the run's message {RUN_KEY} after 4 failed tries: UNIT RUNS NOT COMPLETING on sami-devbox"
+        self.assertEqual([dropped in log for log in logs], [False, False, False, True, False], logs[3])
+        self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
+
+    def test_a_run_message_that_was_posted_is_not_posted_again(self) -> None:
+        # The control: a post that was taken leaves nothing to retry, so the next pass, with
+        # nothing new, posts nothing.
+        with contextlib.redirect_stdout(io.StringIO()):
+            first = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
+            again = self.run_watch([timer_unit(last_trigger=ELEVEN_Z + 50)], incident_hour(), ELEVEN_Z + 60)
+        self.assertEqual([key for key, _ in first.posts], [RUN_KEY])
+        self.assertEqual(again.said, [])
+        self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
+
     def test_whatever_envoy_would_answer_no_notice_goes_to_envoy(self) -> None:
         # The control for the old routes, a publish to the box owner's role and a send to a fixed
         # session: whatever a listener would answer, the run makes no Envoy request at all, and
@@ -1090,15 +1131,17 @@ class DeliveryDeadline(Harness):
         self.assertEqual([call["key"] for call in quick.calls], ["unit-health-watch/sami-devbox/20261102T120000Z"])
         self.assertTrue(quick.calls[0]["text"].startswith("UNIT HEALTH CLEARED on sami-devbox"))
 
-    def test_a_run_message_tried_and_not_taken_is_not_tried_again(self) -> None:
-        # The control: a post that was tried keeps the policy it had, and the next pass, with
-        # nothing new, posts nothing.
-        refused = SlowPosts(1.0, self.state, taken=False)
-        self.deliver(refused, [timer_unit()], incident_hour(), ELEVEN_Z, gone=[])
-        self.assertEqual([call["key"] for call in refused.calls], [RUN_KEY])
-        quick = SlowPosts(1.0, self.state)
-        self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60, gone=[])
-        self.assertEqual(quick.calls, [])
+    def test_a_pass_with_no_time_to_try_a_failed_message_counts_no_failed_try(self) -> None:
+        # A refused try counts; a pass that had no time to try counts nothing, so the message is
+        # still tried four times in all before it is dropped.
+        calls: list[int] = []
+        for index, before in enumerate((0.0, BUDGET - 5, 0.0, 0.0, 0.0, 0.0)):
+            at = ELEVEN_Z + 60 * index
+            refused = SlowPosts(1.0, self.state, taken=False)
+            self.deliver(refused, [timer_unit(last_trigger=at - 10)], incident_hour(), at, gone=[], before=before)
+            self.assertEqual({call["key"] for call in refused.calls} - {RUN_KEY}, set())
+            calls.append(len(refused.calls))
+        self.assertEqual(calls, [1, 0, 1, 1, 1, 0])
 
 
 class Parsing(unittest.TestCase):
