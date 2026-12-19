@@ -31,4 +31,4 @@ Before an upstream PR opens and after every body edit:
 - Why the change is worth making goes in the body's own sections, never as an incident story in Sami's first person.
 - Ask before you build when the project does: if its guide or its maintainers' past comments prefer an issue or forum post first, open that, and open the PR only once a maintainer says the feature is wanted.
 - The documentation, changelog entry and test comments the PR adds follow the same rules, because a maintainer reads them with the description: each matches its neighbours' length and form, and rationale and advice to downstream programs stay out.
-- Open it from `sjawhar/<repo>` (for Rocq, `sjawhar/rocq`), not an organization's fork: GitHub's "Allow edits from maintainers" works only on a user-owned fork.
+- Resolve `sjawhar/<repo>` with `gh api repos/sjawhar/<repo> --jq '{full_name, owner: .owner.type}'`. Push to the returned `full_name` and use that fork as the upstream PR's head. On a user-owned fork, enable "Allow edits from maintainers". Organization-owned forks do not offer that option, so a maintainer needs separate write access to push.
