@@ -580,6 +580,14 @@ codexResets:
 # mailbox.toml load "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh":
 # from an eval cell with no DOTFILES_DIR, where there is no ~/.dotfiles, they
 # would stop at that line before they ask the broker.
+# GCE_METADATA_HOST, GCE_METADATA_ROOT and GCE_METADATA_IP (same issue) name
+# Google's metadata server through the host's relay: an agent box on a Google
+# VM gets them (scripts/agentbox), and so does the host once
+# installers/agent-identity.sh switches it. The broker client's metadata
+# identity reads GCE_METADATA_HOST (outside its BROKER_VARIABLES list), gcloud
+# GCE_METADATA_ROOT and google-auth all three; without them a client in an eval
+# cell asks metadata.google.internal directly, for the VM's attached account,
+# where the bash tool gets the relay's.
 eval:
   envPassthrough:
     names:
@@ -622,6 +630,9 @@ eval:
       - AGENT_SECRETS_PERSON
       - AGENT_SECRETS_SIGNIN_ISSUER
       - PERSON_SIGNIN_TRADE
+      - GCE_METADATA_HOST
+      - GCE_METADATA_ROOT
+      - GCE_METADATA_IP
     prefixes:
       - DISPATCH_
       - ENVOY_
