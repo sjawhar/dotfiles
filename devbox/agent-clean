@@ -270,10 +270,11 @@ read or an rm under way stops (what an rm left of a staged directory stays, its 
 began); what a step staged and has not decided goes back. Each step says what it left
 ("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0 unless
 something else failed. A Docker call docker-volumes began runs to its own 10 min limit. Each read
-of /proc, its namespace fallbacks too, has one deadline, AGENT_CLEAN_GUARD_SECONDS (600) after it
-began or the budget if sooner, and an alarm then (ITIMER_REAL) stops it wherever it is: a read that
-passes it is not complete, and its step removes nothing more, moves back what it staged and fails,
-and the run ends there.
+of /proc runs in a child process of this script, in a process group of its own (scan_processes),
+and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or the budget if sooner: then the whole
+group is killed, the namespace readers it started too, and the kernel closes what they held. A read
+not started for the budget, killed, or past its end is not complete: its step removes nothing more
+and moves back what it staged; past AGENT_CLEAN_GUARD_SECONDS the step fails and the run ends there.
 While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS (60), a line says what it is doing and
 how far it has got ("still ...: 600 s, 81234 entries"), so a walk, a read of /proc or an rm that
 stalls shows while it lasts.
@@ -347,7 +348,7 @@ import time
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterator
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 ROOT = os.geteuid() == 0
 USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
@@ -500,7 +501,7 @@ def heartbeat() -> Callable[[], None]:
             say(f"still {what}: {time.monotonic() - since:.0f} s" + (f", {count} {unit}" if unit else ""))
 
     thread = threading.Thread(target=beat, name="heartbeat", daemon=True)
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGALRM})  # scan_processes's alarm too
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
         thread.start()
     finally:
@@ -595,6 +596,8 @@ class Pacer:
             if why and why != self.unread:  # an unreadable pressure counts as over the line
                 self.unread = why
                 say(f"memory pressure: {why}; taking it as over {PRESSURE_FULL}")
+            if BUDGET.spent():  # the budget ends the wait: the step stops for it, not paused out
+                return False
             if self.waited >= PRESSURE_WAIT:
                 self.paused = True
                 say(f"paused out on memory pressure: full avg10 {'unreadable' if full is None else full} is over "
@@ -953,6 +956,8 @@ class Scan:
         # stops, is not complete, and its step removes nothing more (live_read). OVERRAN: it did.
         self.ends = math.inf
         self.overran = False
+        # The pid of the child that ran the read (scan_processes), 0 when none ran.
+        self.reader = 0
 
     def release_netns(self) -> None:
         """Close every handle on a network namespace the scan holds."""
@@ -2675,39 +2680,77 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append("the scan of /proc did not list this process")
 
 
-class ReadOverran(BaseException):
-    """The alarm at a read's end (scan_processes): raised wherever the read is, past every handler
-    of its own, as a BaseException."""
+# How a read of /proc is run: in a child process of this script, its own process group (scan_processes).
+READER = [sys.executable, "-I", os.path.abspath(__file__), "--read-proc"]
+# The parts of a Scan a read hands back: its sets of paths, then the rest as they are (scan_state).
+SCAN_SETS = ("held", "trees", "named", "files", "backing")
 
 
-def read_overran(_signum: int, _frame: object) -> None:
-    raise ReadOverran()
+def scan_state(scan: Scan) -> dict[str, object]:
+    """What SCAN found, as JSON can carry it (load_state)."""
+    return {**{name: sorted(getattr(scan, name)) for name in SCAN_SETS},
+            "inodes": [[d, i, why] for (d, i), why in scan.inodes.items()],
+            "reached": [[d, i, why] for (d, i), why in scan.reached.items()],
+            "entries": [[d, i, name, why] for (d, i, name), why in scan.entries.items()],
+            "scoped": [[problem, reach] for problem, reach in scan.scoped],
+            "problems": scan.problems, "changing": scan.changing, "unread": scan.unread, "unsettled": scan.unsettled,
+            "union": scan.union, "processes": scan.processes, "fds": scan.fds, "overran": scan.overran}
+
+
+def load_state(scan: Scan, state: dict[str, Any]) -> None:
+    """What a read in a child found (scan_state), into SCAN. KeyError, TypeError or ValueError when it
+    is not such a state."""
+    for name in SCAN_SETS:
+        setattr(scan, name, set(state[name]))
+    scan.inodes = {(int(d), int(i)): str(why) for d, i, why in state["inodes"]}
+    scan.reached = {(int(d), int(i)): str(why) for d, i, why in state["reached"]}
+    scan.entries = {(int(d), int(i), str(name)): str(why) for d, i, name, why in state["entries"]}
+    scan.scoped = [(str(problem), [str(r) for r in reach]) for problem, reach in state["scoped"]]
+    scan.problems += [str(p) for p in state["problems"]]
+    scan.changing, scan.unread = list(state["changing"]), list(state["unread"])
+    scan.unsettled = list(state["unsettled"])
+    scan.union, scan.processes, scan.fds = int(state["union"]), int(state["processes"]), int(state["fds"])
+    scan.overran = scan.overran or bool(state["overran"])
+
+
+def read_proc_child(ends: float) -> int:
+    """The child's side of a read (scan_processes, `agent-clean --read-proc ENDS`): every process read
+    (scan_host) until the monotonic clock reaches ENDS, and what it found written to stdout as JSON.
+    Nothing else goes to stdout."""
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    sys.stdout = sys.stderr
+    scan = Scan()
+    scan.ends = ends
+    try:
+        scan_host(scan)
+    finally:
+        scan.release_netns()
+    _ = scan.late()
+    json.dump(scan_state(scan), out)
+    out.close()
+    return 0
 
 
 def scan_processes() -> Scan:
-    """A read of every process (scan_host), stopped wherever it is at its end (Scan.ends) by an alarm
-    (ITIMER_REAL, SIGALRM, which only the main thread takes): a read stopped so, or one that ended
-    past its end, is not complete (Scan.late)."""
+    """A read of every process (scan_host), run in a child process of this script (READER) in a process
+    group of its own, which hands back what it found (scan_state). The read has until its end:
+    GUARD_SECONDS from now, or the run's time budget if sooner. At its end the parent kills the whole
+    group (SIGKILL), the child's own children (a namespace's reader) too, and the kernel closes every
+    fd they held; nothing of the read runs in this process, so nothing here is cut part way. A read not
+    started (the budget already spent), killed, or that ran past its end, is not complete (Scan.late);
+    so is one whose child fails or answers what cannot be read."""
     scan = Scan()
     scan.ends = min(time.monotonic() + GUARD_SECONDS, BUDGET.ends)
-    left = scan.ends - time.monotonic()
-    timed = math.isfinite(left)
-    previous = signal.signal(signal.SIGALRM, read_overran) if timed else None
-    try:
-        try:
-            if timed:
-                _ = signal.setitimer(signal.ITIMER_REAL, max(left, 0.001))
-            scan_host(scan)
-        finally:
-            if timed:  # one shot: an alarm that comes before this is caught below, none comes after
-                _ = signal.setitimer(signal.ITIMER_REAL, 0)
-    except ReadOverran:
-        pass  # Scan.late, below, says so
-    finally:
-        if timed:
-            _ = signal.signal(signal.SIGALRM, previous)
-        scan.release_netns()  # a scan that raised before its tables were read holds none after it
+    if BUDGET.spent() or time.monotonic() >= scan.ends:
+        _ = scan.late()  # not started
+    else:
+        read_in_child(scan)
     _ = scan.late()  # a read that ended past its end is not complete, wherever it got to
+    return report_read(scan)
+
+
+def report_read(scan: Scan) -> Scan:
+    """SCAN, a read done, finished (Scan.finish), and what it found said."""
     scan.finish()
     if scan.changing:
         say(f"these processes kept changing while they were read, and what they held is kept by its inode: {', '.join(scan.changing)}")
@@ -2724,6 +2767,47 @@ def scan_processes() -> Scan:
     for problem, reach in scan.scoped:
         say(f"cannot tell what holds what under {', '.join(reach) or 'none of the host'}: {problem}")
     return scan
+
+
+def read_in_child(scan: Scan) -> None:
+    """Run the read of SCAN in a child (scan_processes), and take in what it found."""
+    DOING.now("reading /proc in a child process")
+    try:
+        child = subprocess.Popen([*READER, repr(scan.ends)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, start_new_session=True,
+                                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
+    except OSError as e:
+        scan.problems.append(f"the read of /proc could not start: {e}")
+        return
+    scan.reader = child.pid
+
+    def kill() -> None:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _ = child.communicate()
+
+    try:
+        out, err = child.communicate(timeout=max(0.0, scan.ends - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        kill()
+        return  # past its end: Scan.late says so
+    except BaseException:  # a SIGTERM (Terminated): the read goes with the run
+        kill()
+        raise
+    try:
+        os.killpg(child.pid, signal.SIGKILL)  # whatever the child left behind it in its group
+    except ProcessLookupError:
+        pass
+    if child.returncode != 0:
+        said = err.decode(errors="replace").strip().splitlines()
+        scan.problems.append(f"the read of /proc failed: it exited {child.returncode}: {said[-1] if said else 'saying nothing'}")
+        return
+    try:
+        load_state(scan, json.loads(out))
+    except (KeyError, TypeError, ValueError) as e:
+        scan.problems.append(f"the read of /proc gave an answer that cannot be read: {e}")
 
 
 def containers_running() -> str | None:
@@ -3669,7 +3753,7 @@ class Step:
             return False
         waited = PACER.waited
         if not PACER.check():
-            self.keep(path, ("unknown", "paused out on memory pressure"))
+            self.keep(path, BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
             return False
         late = 0.0
         if PACER.waited > waited or self.scan is None or time.monotonic() - self.scan.taken > self.recheck:
@@ -3877,7 +3961,7 @@ class Step:
                     break  # its walk stopped at WALK_SECONDS or at the budget: below
                 waited = PACER.waited
                 if not why and not PACER.check():
-                    why = ("unknown", "paused out on memory pressure")
+                    why = BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure")
                 # Removed only after a read begun after its rename and still within the guard age as
                 # its rm starts; else read again and judge again, and past READS reads, keep it.
                 if why or (PACER.waited == waited and time.monotonic() - fresh.taken <= self.recheck):
@@ -4206,15 +4290,30 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
         f"kept {dict(sorted(step.kept.items()))}{stopped}")
 
 
+def listed(step: Step, root: str) -> list[os.DirEntry[str]] | None:
+    """ROOT's entries, read one at a time and sorted by name; None, said, when the run's time budget ran
+    out while they were read (the step then decides nothing). OSError when ROOT cannot be read."""
+    found: list[os.DirEntry[str]] = []
+    with os.scandir(root) as it:
+        for e in it:
+            if BUDGET.spent():
+                say(f"{step.name}: time budget reached while {root} was listed; it is left for the next run")
+                return None
+            found.append(e)
+    return sorted(found, key=lambda e: e.name)
+
+
 def step_session_tmp(step: Step) -> None:
     entries: list[tuple[str, str]] = []
     for root in roots("AGENT_CLEAN_SESSION_ROOTS"):
         try:
-            found = sorted(os.scandir(root), key=lambda e: e.name)
+            found = listed(step, root)
         except OSError as e:
             say(f"session-tmp: cannot read {root}: {e}")
             step.ok = False
             continue
+        if found is None:
+            return
         for e in found:
             if e.is_dir(follow_symlinks=False):
                 entries.append((root, e.path))
@@ -4227,11 +4326,13 @@ def step_scratch_mktemp(step: Step) -> None:
     entries: list[tuple[str, str]] = []
     for root in roots("AGENT_CLEAN_SCRATCH_ROOTS"):
         try:
-            found = sorted(os.scandir(root), key=lambda e: e.name)
+            found = listed(step, root)
         except OSError as e:
             say(f"scratch-mktemp: cannot read {root}: {e}")
             step.ok = False
             continue
+        if found is None:
+            return
         for e in found:
             if e.name == SHARED_GOCACHE:
                 step.keep(e.path, SHARED_GOCACHE_KEEP)
@@ -4310,7 +4411,7 @@ def step_stale_tmp(step: Step) -> None:
         # relative to the directory it was listed in, never through a path.
         for here, dirs, files, dir_fd in os.fwalk(root, onerror=unreadable, follow_symlinks=False):
             if not PACER.tick():
-                summary("; paused out on memory pressure")
+                summary("; time budget reached; the rest is left for the next run" if BUDGET.reached else "; paused out on memory pressure")
                 return
             if BUDGET.spent():
                 summary("; time budget reached; the rest is left for the next run")
@@ -4363,7 +4464,7 @@ def step_stale_tmp(step: Step) -> None:
             dirs[:] = entered
             for name in files:
                 if not PACER.tick():
-                    summary("; paused out on memory pressure")
+                    summary("; time budget reached; the rest is left for the next run" if BUDGET.reached else "; paused out on memory pressure")
                     return
                 if BUDGET.spent():
                     summary("; time budget reached; the rest is left for the next run")
@@ -4477,15 +4578,28 @@ def old_images(days: int) -> list[str]:
 
 
 def step_docker(step: Step) -> None:
+    """The docker step; each command starts only within the run's time budget, its timeout no longer
+    than what is left of it, and one the budget stops fails nothing."""
     days = int(os.environ.get("AGENT_CLEAN_IMAGE_DAYS", "7"))
+
+    def spent() -> bool:
+        if BUDGET.spent():
+            say("docker: time budget reached; the rest is left for the next run")
+            return True
+        return False
+
     for args in (["builder", "prune", "--force", "--filter", f"until={days * 24}h"],
                  ["image", "prune", "--force", "--filter", f"until={days * 24}h"]):
         if not step.apply:
             say(f"would run docker {' '.join(args)}")
             continue
-        r = run(["docker", *args], timeout=7200)
+        if spent():
+            return
+        r = run(["docker", *args], timeout=min(7200.0, max(1.0, BUDGET.left())))
         say(f"docker {' '.join(args)}: {r.stdout.strip().splitlines()[-1] if r and r.stdout.strip() else ''}")
-        step.ok = step.ok and r is not None and r.returncode == 0
+        step.ok = step.ok and ((r is not None and r.returncode == 0) or BUDGET.spent())
+    if spent():
+        return
     try:
         refs = old_images(days)
     except (RuntimeError, ValueError) as e:
@@ -4497,11 +4611,14 @@ def step_docker(step: Step) -> None:
         if not step.apply:
             say(f"would remove image {' '.join(group)}")
             continue
+        if spent():
+            return
         # Without --force Docker refuses an image a container started since the list was made uses.
-        r = run(["docker", "image", "rm", *group], timeout=3600)
-        say(f"docker image rm {' '.join(group)}: {'done' if r and r.returncode == 0 else 'FAILED'}")
-        step.ok = step.ok and r is not None and r.returncode == 0
-        step.removed += len(group) if r is not None and r.returncode == 0 else 0
+        r = run(["docker", "image", "rm", *group], timeout=min(3600.0, max(1.0, BUDGET.left())))
+        done = r is not None and r.returncode == 0
+        say(f"docker image rm {' '.join(group)}: {'done' if done else 'FAILED'}")
+        step.ok = step.ok and (done or BUDGET.spent())
+        step.removed += len(group) if done else 0
 
 
 # --- docker-volumes ----------------------------------------------------------------------------
@@ -4563,7 +4680,7 @@ def volume_walk(top: str, now: float, days: int) -> tuple[Keep | None, float, in
     while todo:
         path, st = todo.pop()
         if not PACER.tick():
-            return ("paused", "paused out on memory pressure while its files were read"), newest, size
+            return BUDGET_KEEP if BUDGET.reached else ("paused", "paused out on memory pressure while its files were read"), newest, size
         if BUDGET.spent():
             return BUDGET_KEEP, newest, size
         DOING.count += 1
@@ -4582,7 +4699,10 @@ def volume_walk(top: str, now: float, days: int) -> tuple[Keep | None, float, in
         if stat.S_ISDIR(st.st_mode):
             try:
                 with os.scandir(path) as entries:
-                    todo += [(e.path, e.stat(follow_symlinks=False)) for e in entries]
+                    for e in entries:
+                        if BUDGET.spent():
+                            return BUDGET_KEEP, newest, size
+                        todo.append((e.path, e.stat(follow_symlinks=False)))
             except FileNotFoundError:
                 went = ("recent", f"an entry of {path} went while it was read: something is changing it")
                 return went, newest, size
@@ -4863,6 +4983,8 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
 
 
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["--read-proc"] and len(argv) == 2:  # a read of /proc for its parent (scan_processes)
+        return read_proc_child(float(argv[1]))
     apply = "--apply" in argv
     names = [a for a in argv if a != "--apply"]
     if names == ["all"]:
@@ -4982,7 +5104,6 @@ def take_sigterm() -> Callable[[], None]:
     done = threading.Event()
 
     def wait() -> None:
-        _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})  # scan_processes's alarm is the main thread's
         while not done.is_set():
             info = signal.sigtimedwait({signal.SIGTERM}, 1)
             if info is not None:

@@ -205,9 +205,11 @@ its budget it starts nothing new (no step, folder, volume, file, walk, read of `
 or git call), a walk, read of `/proc` or `rm` under way stops, what a step staged and has not decided
 goes back, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
 next run"), and the run exits 0. What can still run past the budget is a Docker call (10 minutes at
-most), moving back what was staged, and the run's record and notice. A read of `/proc`, its
-namespace fallbacks too, stops at 10 minutes (`AGENT_CLEAN_GUARD_SECONDS`): it is then not complete,
-its step removes nothing more and moves back what it staged, and the run ends, failed.
+most), moving back what was staged, and the run's record and notice. A read of `/proc` runs in a
+child process, in a process group of its own, which is killed at 10 minutes
+(`AGENT_CLEAN_GUARD_SECONDS`) or at the budget, the namespace readers it started too: the read is
+then not complete, its step removes nothing more and moves back what it staged, and past the 10
+minutes the run ends, failed.
 On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,000 directories for
 3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
 (`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:

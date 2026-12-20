@@ -1344,6 +1344,14 @@ def walk_held(m: Any, path: Path, scan: Any) -> Any:
     return m.TreeWalk(str(path), str(path)).go(scan.inodes, float("inf"))
 
 
+def read_here(m: Any) -> Any:
+    """A read of /proc in this process, as the child scan_processes starts reads it, so that a test's
+    patches of the module's reading apply."""
+    scan = m.Scan()
+    m.scan_host(scan)
+    return m.report_read(scan)
+
+
 # A busy process: THREADS threads opening and closing files in DIR as fast as they can (a build server,
 # a database), and HOLD, a file it keeps open throughout. It says "in" once it runs.
 CHURN = r"""
@@ -3462,7 +3470,9 @@ class HostScan(unittest.TestCase):
 
                 with mock.patch.object(m.os, "listdir", side_effect=listdir), mock.patch.object(m, "ROOT", True), \
                         contextlib.redirect_stdout(io.StringIO()) as out:
-                    scan = m.scan_processes()
+                    scan = m.Scan()  # read here, not in a child, so the patched listdir applies (scan_processes)
+                    m.scan_host(scan)
+                    scan = m.report_read(scan)
                 self.assertEqual(scan.problems, [])
                 self.assertTrue(any(u.startswith("4242 (") and f"found changed at {m.CHECKS} checks" in u for u in scan.unsettled),
                                 scan.unsettled)
@@ -6326,30 +6336,93 @@ class InProcess(unittest.TestCase):
         self.assertEqual(step.removed, 1, said)
         self.assertEqual(self.staged(), [])
 
-    def test_an_alarm_stops_a_read_wherever_it_is_at_its_end(self) -> None:
-        # Sol's sweep at cfecb42b: argument and environment paths, liveness checks, lookups and mount
-        # translation each ran on past the read's end, a check in each loop being one more to miss. An
-        # alarm at the read's end stops it wherever it is now; it is not complete.
-        def slow_args(pid_dir: str) -> Any:
-            time.sleep(1.0)  # one call far past the read's end
+    def stuck_reader(self) -> tuple[list[str], Path]:
+        """A stand-in for the child that reads /proc (READER): it notes its pid, starts a child of its own
+        (a namespace's reader, say), opens five fds, and hangs. The command, and where it notes the pids."""
+        marks = self.root / "marks"
+        marks.mkdir(exist_ok=True)
+        script = self.root / "reader.py"
+        _ = script.write_text("import os, subprocess, sys, time\n"
+                              f"open({str(marks / 'reader')!r}, 'w').write(str(os.getpid()))\n"
+                              "kid = subprocess.Popen(['sleep', '60'])\n"
+                              f"open({str(marks / 'kid')!r}, 'w').write(str(kid.pid))\n"
+                              "held = [os.open('/', os.O_RDONLY) for _ in range(5)]\n"
+                              "time.sleep(60)\n", encoding="utf-8")
+        return [sys.executable, str(script)], marks
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        """Whether process PID runs (a zombie does not)."""
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                return f.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+        except OSError:
+            return False
+
+    def test_a_read_that_overruns_is_killed_with_what_it_started_and_leaves_nothing_here(self) -> None:
+        # Sol's check of 451f7ee8: an alarm cut the read wherever it was in this process, leaking the fds
+        # it held and leaving a namespace reader it was starting. The read runs in a child, in a process
+        # group of its own, killed whole at its end: nothing of it is left here, nor running.
+        reader, marks = self.stuck_reader()
+
+        def holding_args(pid_dir: str) -> Any:  # read here, a read holding an fd when its end comes
+            _ = os.open("/", os.O_RDONLY)
+            time.sleep(3)
             return []
 
+        fds = len(os.listdir("/proc/self/fd"))
         began = time.monotonic()
-        with mock.patch.object(self.m, "GUARD_SECONDS", 0.2), mock.patch.object(self.m, "walked_args", side_effect=slow_args), \
-                contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(self.m, "READER", reader, create=True), mock.patch.object(self.m, "GUARD_SECONDS", 1), \
+                mock.patch.object(self.m, "walked_args", side_effect=holding_args), contextlib.redirect_stdout(io.StringIO()):
             scan = self.m.scan_processes()
-        self.assertLess(time.monotonic() - began, 0.6)
+        self.assertLess(time.monotonic() - began, 3)
         self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
-        self.assertEqual(signal.getsignal(signal.SIGALRM), signal.SIG_DFL)
-        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertEqual(len(os.listdir("/proc/self/fd")), fds, "the read left fds in this process")
+        self.assertTrue((marks / "reader").exists() and (marks / "kid").exists(), "the read did not run in a child")
+        for name in ("reader", "kid"):
+            self.assertFalse(self.alive(int((marks / name).read_text(encoding="utf-8"))), f"its {name} still runs")
 
-    def test_a_read_that_runs_past_its_end_anywhere_is_not_complete(self) -> None:
-        # Sol's check of eabccd45: the clock was read only between processes and not at the end, so a
-        # read whose last process ran past its end was only stale, and a table read on past it too.
-        with mock.patch.object(self.m, "GUARD_SECONDS", 0.2), mock.patch.object(self.m, "scan_host", side_effect=lambda scan: time.sleep(0.4)), \
+    def test_a_read_that_overruns_removes_nothing(self) -> None:
+        # The step's read is killed at its end: not complete, so the step removes nothing and fails.
+        root, (x,) = self.session_folders("x")
+        reader, _ = self.stuck_reader()
+        self.m = load_agent_clean()  # its own live_read, not this class's stand-in
+        code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                   mock.patch.object(self.m, "disks"), mock.patch.object(self.m, "box_uid", return_value=os.getuid() or 1000),
+                                   READER=reader, GUARD_SECONDS=1, MIN_PROCESSES=0, MIN_FDS=0)
+        self.assertEqual(code, 1, said)
+        self.assertIn("session-tmp: the read of /proc is not complete (the read ran past", said)
+        self.assertTrue((x / "sub" / "f").exists(), said)
+        self.assertEqual(self.staged(), [])
+
+    def test_no_read_starts_once_the_budget_is_spent(self) -> None:
+        reader, marks = self.stuck_reader()
+        reads: list[Any] = []
+        with mock.patch.object(self.m, "READER", reader, create=True), \
+                mock.patch.object(self.m, "scan_host", side_effect=lambda scan: reads.append(scan)), \
                 contextlib.redirect_stdout(io.StringIO()):
+            self.m.BUDGET.ends = time.monotonic() - 1  # spent
             scan = self.m.scan_processes()
+        self.assertEqual(reads, [])
+        self.assertFalse((marks / "reader").exists(), "a read started")
         self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
+
+    def test_the_memory_pressure_wait_ends_at_the_budget(self) -> None:
+        # Sol's check of 451f7ee8: a wait on memory pressure went on past the budget, up to
+        # PRESSURE_WAIT, and then failed the run as paused out. It ends at the budget now: the folder
+        # stays for the next run, and the run exits 0.
+        root, (x,) = self.session_folders("x")
+        self.pressure(70.7)
+        code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                   mock.patch.object(self.m, "PRESSURE_SLEEP", 1), mock.patch.object(self.m, "PRESSURE_WAIT", 6),
+                                   BUDGET_SECONDS=2)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("paused out", said)
+        self.assertIn("time budget reached", said)
+        self.assertTrue((x / "sub" / "f").exists(), said)
+
+    def test_a_table_read_stops_at_the_read_end(self) -> None:
+        # Sol's check of eabccd45: a process's fd table was read on past the read's end.
         scan = self.m.Scan()
         scan.ends = time.monotonic() - 1  # its end has passed
         added: list[Any] = []
@@ -7702,7 +7775,8 @@ class InProcess(unittest.TestCase):
             # The host scan is stubbed as complete and empty: ROOT=True does not make this test root, so
             # a real one would fail on other users' processes (the CI runner's /proc/1/cwd).
             with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 0), \
-                    mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "scan_host", box_holds):
+                    mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "scan_host", box_holds), \
+                    mock.patch.object(loaded, "scan_processes", side_effect=lambda: read_here(loaded)):
                 return loaded.live_read(step, quiet=True)
 
         with mock.patch.object(self.m, "live_read", side_effect=reads), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
@@ -7763,7 +7837,8 @@ class InProcess(unittest.TestCase):
         def reads(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 0), \
                     mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "box_uid", return_value=os.getuid()), \
-                    mock.patch.object(loaded, "scan_host", side_effect=scan_host):
+                    mock.patch.object(loaded, "scan_host", side_effect=scan_host), \
+                    mock.patch.object(loaded, "scan_processes", side_effect=lambda: read_here(loaded)):
                 return loaded.live_read(step, quiet=quiet)
 
         folder = self.root / "sessions" / "dead"
