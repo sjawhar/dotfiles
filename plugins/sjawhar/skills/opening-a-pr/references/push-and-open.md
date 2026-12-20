@@ -20,7 +20,7 @@
 
 ## Which checks
 
-For a change that edits only comments or prose, push at once and let CI check it. This excludes directive comments such as `//go:build`, `//go:embed`, `//go:generate`, `# type: ignore`, and shebangs, and any change to code, config, or test data. In a merge, the change is what you resolved by hand: code that git merged on its own does not count. Run no test, vet, lint or build first, even though a check looks cheap: CI runs it on the push, and a local run only delays the push.
+For a change that edits only comments or prose, push at once and let CI check it. This excludes directive comments such as `//go:build`, `//go:embed`, `//go:generate`, `# type: ignore`, and shebangs; doc comments that tests run, such as Go `// Output:` lines, Rust doc examples and Python doctests; any edit to a generated file; and any change to code, config, or test data. In a merge, the change is what you resolved by hand: code that git merged on its own does not count. Run none of the checks CI runs on the push (test, vet, lint, build) first, even though one looks cheap: CI runs them, and for such an edit a local run only delays the push. Run a check CI does not run before the push, such as `check_skill.py` on an edited skill. Cite the PR's CI run at the head as its `## Verification` evidence.
 
 For other changes, run the CI workflow's own commands for what the change reaches, outside the agent shell (below), within your machine's limits. Skip the full matrix, deploys and image builds. Name in `## Verification` each reached test this machine cannot run; the PR's CI run at the head is its result.
 
