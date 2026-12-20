@@ -241,16 +241,18 @@ describe("the Python eval kernel's environment", () => {
 	});
 
 	test("admits every variable the pinned broker client reads, or says why one stays out", async () => {
-		// The route test above names the broker variables by hand. This one reads the list the broker
-		// client itself keys on, BROKER_VARIABLES, from the @sjawhar/pi-envoy release omp/plugins pins
-		// (its bundled dist/envoy.js; the package exports nothing else), so a release that reads a new
-		// variable fails here until eval.envPassthrough names it or the exclusions below say why not.
+		// The route test above names the broker variables by hand. This one reads them from the
+		// @sjawhar/pi-envoy release omp/plugins pins (its bundled dist/envoy.js; the package exports
+		// nothing else): the list the client keys on, BROKER_VARIABLES, and every constant that holds an
+		// AGENT_SECRETS_, GCE_METADATA_ or PERSON_ name. A release that reads a new such variable fails
+		// here until eval.envPassthrough names it or the exclusions below say why not.
 		// CI fetches that release into omp/plugins/node_modules (.github/workflows/omp-extensions-test.yml);
-		// on a dev box `bun install` in omp/plugins puts it there.
+		// elsewhere `bun install --frozen-lockfile` in omp/plugins puts it there.
 		const plugins = path.join(import.meta.dir, "..", "..", "plugins");
 		const pinned = (await Bun.file(path.join(plugins, "package.json")).json()).dependencies["@sjawhar/pi-envoy"];
 		const client = path.join(plugins, "node_modules", "@sjawhar", "pi-envoy");
-		expect(existsSync(path.join(client, "package.json"))).toBe(true);
+		if (!existsSync(path.join(client, "package.json")))
+			throw new Error(`${client} is missing: run \`bun install --frozen-lockfile\` in ${plugins}`);
 		expect((await Bun.file(path.join(client, "package.json")).json()).version).toBe(pinned);
 		const bundle = await Bun.file(path.join(client, "dist", "envoy.js")).text();
 		const list = bundle.match(/^var BROKER_VARIABLES = \[\n([\s\S]*?)\n\];$/m);
@@ -261,24 +263,46 @@ describe("the Python eval kernel's environment", () => {
 			.map(entry => entry.trim())
 			.filter(entry => entry !== "")
 			.map(entry => {
-				if (entry.startsWith('"')) return JSON.parse(entry) as string;
-				const constant = bundle.match(new RegExp(`^var ${entry} = ("[A-Z][A-Z0-9_]*");$`, "m"));
+				if (/^"[A-Z][A-Z0-9_]*"$/.test(entry)) return JSON.parse(entry) as string;
+				const constant = /^[A-Za-z_$][\w$]*$/.test(entry)
+					? bundle.match(new RegExp(`^var ${entry.replaceAll("$", "\\$")} = ("[A-Z][A-Z0-9_]*");$`, "m"))
+					: null;
 				if (constant === null) unresolved.push(entry);
 				return constant === null ? entry : (JSON.parse(constant[1]) as string);
 			});
 		expect(unresolved).toEqual([]);
 		// A list that parsed to nothing has checked nothing: 20 at pi-envoy 25.15.1.
 		expect(read.length).toBeGreaterThanOrEqual(20);
+		// The client also reads names the list leaves out: GCE_METADATA_HOST, the metadata identity's
+		// server (cipher-client's metadata-identity.ts), and AGENT_SECRETS_TRADE_ATTEMPT_MS. So every
+		// constant in the bundle that holds such a name counts too.
+		const constants = Array.from(
+			bundle.matchAll(/^var [A-Za-z_$][\w$]* = "((?:AGENT_SECRETS_|GCE_METADATA_|PERSON_)[A-Z0-9_]*)";$/gm),
+			m => m[1],
+		);
+		expect(constants).toEqual(expect.arrayContaining(["GCE_METADATA_HOST", "AGENT_SECRETS_TRADE_ATTEMPT_MS"]));
+		const names = [...new Set([...read, ...constants])];
 		const staysOut: Record<string, string> = {
 			ACTIONS_ID_TOKEN_REQUEST_URL: "half of the github-actions identity; useless without the token",
 			ACTIONS_ID_TOKEN_REQUEST_TOKEN: "a GitHub Actions bearer credential",
 			HOME: "omp's own fixed allowlist passes it, which droppedByKernel does not model",
+			AGENT_SECRETS_TRADE_ATTEMPT_MS: "for tests only (legion cipher-client token-client.ts); no launcher sets it",
 		};
 		expect(await droppedByKernel(["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"])).toEqual([
 			"ACTIONS_ID_TOKEN_REQUEST_URL",
 			"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 		]);
-		expect((await droppedByKernel(read)).filter(name => !(name in staysOut))).toEqual([]);
+		expect((await droppedByKernel(names)).filter(name => !Object.hasOwn(staysOut, name))).toEqual([]);
+	});
+
+	test("admits the metadata relay the bash tool has", async () => {
+		// On a Google VM an agent box gets GCE_METADATA_HOST, GCE_METADATA_ROOT and GCE_METADATA_IP
+		// naming the host's metadata relay (scripts/agentbox), and so does the host once
+		// installers/agent-identity.sh switches it. The broker client's metadata identity reads
+		// GCE_METADATA_HOST, gcloud GCE_METADATA_ROOT and google-auth all three. Without them a client
+		// in an eval cell asks metadata.google.internal directly, for the VM's attached account, while
+		// the bash tool gets the relay's account.
+		expect(await droppedByKernel(["GCE_METADATA_HOST", "GCE_METADATA_ROOT", "GCE_METADATA_IP"])).toEqual([]);
 	});
 });
 

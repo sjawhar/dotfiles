@@ -60,6 +60,7 @@ jobs:
         # Only the one release session-env.test.ts reads, at the path `bun install` in omp/plugins
         # would put it; the job installs no other plugin.
         run: |
+          set -o pipefail
           version="$(jq -er '.dependencies["@sjawhar/pi-envoy"]' omp/plugins/package.json)"
           mkdir -p omp/plugins/node_modules/@sjawhar/pi-envoy
           curl -fsSL "https://registry.npmjs.org/@sjawhar/pi-envoy/-/pi-envoy-${version}.tgz" |
