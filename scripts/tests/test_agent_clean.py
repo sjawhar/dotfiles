@@ -6562,6 +6562,34 @@ class InProcess(unittest.TestCase):
         self.assertLess(len(read), 20, said)
         self.assertTrue(cache.exists(), said)
 
+    def test_a_staged_folder_whose_lookup_fails_is_still_moved_back(self) -> None:
+        # Sol's check of 30fcc229: put_back took a staged name it could not look up (os.path.lexists is
+        # False on any error) for one already gone, so the folder stayed staged and the step reported
+        # success. It is moved back all the same, and the step fails.
+        root, (x,) = self.session_folders("x")
+        step = self.m.Step("session-tmp", True)
+        out = io.StringIO()
+        failed: list[str] = []
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(step.first_read())
+            self.assertTrue(step.take(str(x), str(root)))
+            q = step.pending[0].q
+            real_lstat = os.lstat
+
+            def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if not failed and os.fsdecode(path) == q:
+                    failed.append(q)
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch("os.lstat", side_effect=lstat):
+                step.put_back_all(self.m.BUDGET_KEEP)
+        said = out.getvalue()
+        self.assertEqual(failed, [q], said)
+        self.assertTrue((x / "sub" / "f").exists(), said)
+        self.assertEqual(self.staged(), [], said)
+        self.assertFalse(step.ok, said)
+
     def test_a_glob_listing_stops_at_the_budget(self) -> None:
         # Sol's check of cc12d3d2: glob.iglob read a wildcard's whole directory before roots() looked at
         # the budget. The expansion (expand) reads each listing an entry at a time, the budget checked
