@@ -442,3 +442,8 @@ ledger = "sjawhar/.knives-ledger"
 [repos.nats-server]
 upstream = "https://github.com/nats-io/nats-server"
 origin = "https://github.com/sjawhar/nats-server"
+
+# The v2.15.4 line, the Envoy hub's server (envoy-cluster natsImage). Cuts are release/v2.15/YYYY-MM-DD[.N], selected with --series v2.15. The base is a branch at the v2.15.4 tag's commit 0045630c.
+[repos.nats-server.series."v2.15"]
+base = "base/v2.15.4"
+base_remote = "origin"
