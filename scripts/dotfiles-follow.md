@@ -140,8 +140,8 @@ Follow restores the managed marketplace lock before it calls the sync.
    disk's directory `/mnt/nvme/<home name>` exists and the deepest existing directory of that path
    is writable, else `~/.worktrees/oh-my-pi`; an agent box mounts that directory owned by root),
    the sha256 of `scripts/knives-registry-render` itself, whose sed is the render's rule, the
-   sha256 of the bytes it wrote to the copy, and the real path of `knives/repos.toml`, which
-   `knives register` names as the file to paste an entry into. It writes nothing while the copy
+   sha256 of the bytes it wrote to the copy, and the real path of `knives/repos.toml`, the file
+   `knives register` writes a new entry into. It writes nothing while the copy
    is a plain file and the record holds all five as this run has them. So a merged change to the
    registry reaches the machine with no person's command; a copy rendered while that directory was
    absent or not writable is rendered again once it can be used; and a merged change to the
