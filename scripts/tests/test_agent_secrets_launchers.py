@@ -5,11 +5,12 @@ On a host with the agent-secrets helper's unit installed, the session execs the 
 `agent-secrets register --exec --`, keeping the pid, and adds `--wait 10` only while `agent-secrets
 machine login-status` prints `issued`. It registers nothing when `login-status` prints no state
 (the helper does not answer, or the client cannot run), when agent-secrets is missing, in a box
-(AGENT_SECRETS_KEY_DIR) or on a machine without the helper; the agent starts either way. In a pod of
-Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR) whose projected token names a person's account
-(person-<name>), it enrolls the pod with `agent-secrets enroll --pod` and keeps the pod's key dir; in
-any other pod it starts the pod's own helper first, files no machine login (it prints the command
-that starts one), and registers with the pod's key dir unset.
+(AGENT_SECRETS_KEY_DIR) or on a machine without the helper; the agent starts either way. In a role
+pod of Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR), whose projected token names the account
+agent-session of the role namespace engineering or research, it enrolls the pod with `agent-secrets
+enroll --pod` and keeps the pod's key dir; in any other pod, a pod of the legacy namespace
+agent-sessions among them, it starts the pod's own helper first, files no machine login (it prints
+the command that starts one), and registers with the pod's key dir unset.
 
 scripts/agent-secrets-login names the operator by the email they sign in to Dispatch with: a GitHub
 login is refused (exit 2) before the operator file is written.
@@ -401,7 +402,7 @@ case "$1 ${2:-}" in
         { printf 'ENROLL'; printf ' [%s]' "$@"; echo " KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset}"; } >>"$STUB_ROOT/enrolls"
         if [[ -n "${STUB_ENROLL_REFUSED:-}" ]]; then
             echo "mise agent-secrets@legion-envoy-v9.9.9 [1/3] download agent-secrets-amd64.tar.gz" >&2
-            echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:person-sami, pod uid 5a1d) could not log in: HTTP 403 SERVICE_UNKNOWN: no login for this account; asked https://broker.example" >&2
+            echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) could not log in: HTTP 403 PERSON_NOT_ENTITLED: the pod's owner is not a member of its namespace's roster group now: the roster group engineering@theorem.dev of the namespace \"engineering\" does not list nobody-x@theorem.dev (the owner of the pod engineering/agent-session-x); asked https://broker.example" >&2
             exit 1
         fi
         echo "agent-secrets enroll --pod: enrolled; keep this lease alive with: AGENT_SECRETS_KEY_DIR=dir agent-secrets renew --pod-token-file file" >&2
@@ -428,16 +429,16 @@ def encode_part(value: object) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def pod_token(subject: str) -> str:
-    """A projected token's shape (header.claims.signature) whose claims name subject and a pod. Its
-    signature is no signature: the session verifies nothing, and the broker verifies the token. Nine
-    of ~ and nine of ? hold a run of three at each offset, which base64url writes as - and _, the two
-    letters it does not share with base64, so the claims carry both."""
+def pod_token(subject: str, pod: str = "agent-session-x") -> str:
+    """A projected token's shape (header.claims.signature) whose claims name subject and the pod
+    named pod. Its signature is no signature: the session verifies nothing, and the broker verifies
+    the token. Nine of ~ and nine of ? hold a run of three at each offset, which base64url writes as
+    - and _, the two letters it does not share with base64, so the claims carry both."""
     claims = {
         "aud": ["agent-secrets"],
         "iss": "https://container.googleapis.com/v1/projects/theorem-agent-infra/locations/us-central1/clusters/theorem-us-central1",
         "sub": subject,
-        "kubernetes.io": {"namespace": subject.split(":")[2], "pod": {"name": "agent-session-x", "uid": "5a1d"}},
+        "kubernetes.io": {"namespace": subject.split(":")[2], "pod": {"name": pod, "uid": "5a1d"}},
         "jti": "~~~~~~~~~?????????",
     }
     return f"{encode_part({'alg': 'RS256', 'kid': 'test'})}.{encode_part(claims)}.c2lnbmF0dXJl"
@@ -445,12 +446,12 @@ def pod_token(subject: str) -> str:
 
 class PodHelper(unittest.TestCase):
     """A pod of Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR, with a broker in AGENT_SECRETS_URL).
-    When its projected token names a person's account, the session enrolls the pod with `enroll
-    --pod` and the agent keeps the pod's key dir. Otherwise, with one line on stderr that says why,
-    it starts the pod's own helper unless it answers and registers with the pod's key dir unset. It
-    files no machine login: while the helper holds none and none is pending, one more line names the
-    command that starts one on purpose. A helper that never answers leaves the agent the pod's
-    identity."""
+    When its projected token names a role pod's account, agent-session of the role namespace
+    engineering or research, the session enrolls the pod with `enroll --pod` and the agent keeps the
+    pod's key dir. Otherwise, with one line on stderr that says why, it starts the pod's own helper
+    unless it answers and registers with the pod's key dir unset. It files no machine login: while
+    the helper holds none and none is pending, one more line names the command that starts one on
+    purpose. A helper that never answers leaves the agent the pod's identity."""
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -524,7 +525,7 @@ class PodHelper(unittest.TestCase):
         self.assertFalse((self.pod_dir / "machine-login.txt").exists())
         self.assertEqual(
             result.stderr.splitlines(),
-            [self.no_person(f"this pod has no readable projected token at {self.token}"), self.no_login()],
+            [self.not_enrolled(f"this pod has no readable projected token at {self.token}"), self.no_login()],
         )
         self.assertEqual(
             result.stdout.splitlines(),
@@ -537,7 +538,7 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lines("serves"), [])
         self.assertEqual(self.lines("logins"), [])
-        self.assertEqual(result.stderr.splitlines(), [self.no_person(f"this pod has no readable projected token at {self.token}")])
+        self.assertEqual(result.stderr.splitlines(), [self.not_enrolled(f"this pod has no readable projected token at {self.token}")])
         self.assertEqual(
             result.stdout.splitlines(),
             [f"REGISTER --wait 10 --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
@@ -550,12 +551,13 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(self.lines("serves"), [])
         self.assertEqual(self.lines("logins"), [])
         self.assertEqual(result.stdout.splitlines()[0], f"REGISTER --exec KEYDIR=unset SOCK={self.sock}")
-        self.assertEqual(result.stderr.splitlines(), [self.no_person(f"this pod has no readable projected token at {self.token}")])
+        self.assertEqual(result.stderr.splitlines(), [self.not_enrolled(f"this pod has no readable projected token at {self.token}")])
 
-    def test_a_pod_that_is_no_persons_says_only_what_is_true_of_its_login(self) -> None:
-        """The line that says why the pod is no person's names the helper and claims nothing of a
-        machine login: the start learns the login's state only once the helper answers. The command
-        that starts a login is on stderr exactly when the helper holds none and none is pending."""
+    def test_a_pod_that_does_not_enroll_says_only_what_is_true_of_its_login(self) -> None:
+        """The line that says why the pod does not enroll as its owner names the helper and claims
+        nothing of a machine login: the start learns the login's state only once the helper
+        answers. The command that starts a login is on stderr exactly when the helper holds none and
+        none is pending."""
         why = f"this pod has no readable projected token at {self.token}"
         for state in ("none", "denied", "expired", "issued", "pending"):
             with self.subTest(state=state):
@@ -580,7 +582,7 @@ class PodHelper(unittest.TestCase):
                 self.assertEqual(self.lines("logins"), [])
                 self.assertEqual(
                     result.stderr.splitlines(),
-                    [self.no_person(f"this pod has no readable projected token at {self.token}"), self.no_login()],
+                    [self.not_enrolled(f"this pod has no readable projected token at {self.token}"), self.no_login()],
                 )
                 self.assertEqual(result.stdout.splitlines()[0], f"REGISTER --exec KEYDIR=unset SOCK={self.sock}")
 
@@ -626,7 +628,7 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(
             result.stderr.splitlines(),
             [
-                self.no_person(f"this pod has no readable projected token at {self.token}"),
+                self.not_enrolled(f"this pod has no readable projected token at {self.token}"),
                 f"agent-secrets-session: this pod's agent-secrets helper is not running: it did not answer ({self.pod_dir}/helper.log); this session acts as the pod",
             ],
         )
@@ -641,7 +643,7 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(
             result.stderr.splitlines(),
             [
-                self.no_person(f"this pod has no readable projected token at {self.token}"),
+                self.not_enrolled(f"this pod has no readable projected token at {self.token}"),
                 f"agent-secrets-session: this pod's agent-secrets helper is not running: {self.pod_dir} or {self.run_dir} cannot be made; this session acts as the pod",
             ],
         )
@@ -650,9 +652,14 @@ class PodHelper(unittest.TestCase):
         self.token.write_text(f"{token}\n")
 
     @staticmethod
-    def no_person(why: str) -> str:
-        """The one line a pod that is no person's prints before its helper starts."""
-        return f"agent-secrets-session: {why}, so this pod uses its own agent-secrets helper"
+    def not_enrolled(why: str) -> str:
+        """The one line a pod that does not enroll as its owner prints before its helper starts."""
+        return f"agent-secrets-session: this pod does not enroll as its owner: {why}; it uses its own agent-secrets helper"
+
+    @staticmethod
+    def not_a_role_pod(subject: str) -> str:
+        """Why a pod whose token names subject, no role pod's account, does not enroll."""
+        return f"this pod's projected token names {subject}, not a role pod's account, agent-session of the role namespace engineering or research"
 
     def no_login(self, approve: str | None = "https://dispatch.example") -> str:
         """The line a pod start prints while its helper holds no machine login and none is pending:
@@ -663,20 +670,21 @@ class PodHelper(unittest.TestCase):
             f"XDG_RUNTIME_DIR={self.run_dir}{url} agent-secrets machine login"
         )
 
-    def test_a_persons_pod_enrolls_itself_and_starts_no_machine_login(self) -> None:
-        """The token names a person's account in a role namespace: the session enrolls the pod into
-        its key dir with no --service (the broker reads the person from the account) and with
-        AGENT_SECRETS_PROJECTS as --projects where it is set, and the agent keeps that key dir. No
-        helper starts, login-status is never asked, and no machine login waits for Sami."""
+    def test_a_role_pod_enrolls_itself_and_starts_no_machine_login(self) -> None:
+        """The token names the account agent-session of a role namespace, engineering or research
+        (INFRA-9191 S30): the session enrolls the pod into its key dir with no --service (the broker
+        reads the person from the pod's owner label) and with AGENT_SECRETS_PROJECTS as --projects
+        where it is set, and the agent keeps that key dir. No helper starts, login-status is never
+        asked, and no machine login waits for Sami."""
         cases = {
-            "system:serviceaccount:engineering:person-sami": "INFRA SAMI",
-            "system:serviceaccount:research:person-lauria": None,
+            "system:serviceaccount:engineering:agent-session": ("agent-session-x", "INFRA SAMI"),
+            "system:serviceaccount:research:agent-session": ("agent-session-xy", None),
         }
         residues: set[int] = set()
-        for subject, projects in cases.items():
+        for subject, (pod, projects) in cases.items():
             with self.subTest(subject=subject):
                 (self.root / "enrolls").unlink(missing_ok=True)
-                token = pod_token(subject)
+                token = pod_token(subject, pod)
                 claims = token.split(".")[1]
                 self.assertLessEqual({"-", "_"}, set(claims))
                 residues.add(len(claims) % 4)
@@ -692,47 +700,71 @@ class PodHelper(unittest.TestCase):
                 self.assertEqual(self.lines("logins"), [])
                 self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={self.key_dir}"])
                 self.assertEqual(result.stderr, "")
-        # The two claims need two and one = of padding, so the session's padding is exercised both ways.
+        # The two claims need two and one = of padding (the pods' names differ in length for it), so
+        # the session's padding is exercised both ways.
         self.assertEqual(residues, {2, 3})
 
-    def test_another_account_keeps_the_helper_and_says_why(self) -> None:
-        """A box account's pod, which mounts its token where a person's pod does: no enrollment,
-        and the helper, with no machine login filed, after one line naming the account."""
-        subject = "system:serviceaccount:agent-sessions:dev-box"
+    def test_a_pod_of_the_legacy_namespace_keeps_the_helper_and_says_why(self) -> None:
+        """agent-sessions, the namespace of today's template, runs its pods as agent-session too, and
+        is no role namespace: the broker's roster setting (BROKER_PERSON_ROSTER_GROUPS) names no
+        group for it, so the broker takes no person from a pod there. The pod keeps today's path: no
+        enrollment, and the helper, with no machine login filed, after one line naming the account."""
+        subject = "system:serviceaccount:agent-sessions:agent-session"
         self.write_token(pod_token(subject))
         result, pid = self.session()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lines("enrolls"), [])
         self.assertEqual(len(self.lines("serves")), 1)
         self.assertEqual(self.lines("logins"), [])
-        self.assertEqual(
-            result.stderr.splitlines()[0],
-            self.no_person(
-                f"this pod's projected token names {subject}, not a person's account system:serviceaccount:<namespace>:person-<name>"
-            ),
-        )
+        self.assertEqual(result.stderr.splitlines(), [self.not_enrolled(self.not_a_role_pod(subject)), self.no_login()])
         self.assertEqual(
             result.stdout.splitlines(),
             [f"REGISTER --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
         )
 
-    def test_accounts_that_only_look_like_a_persons_are_no_persons(self) -> None:
-        """person- in the namespace's place, an empty name, and a name with person- inside it."""
+    def test_another_account_keeps_the_helper_and_says_why(self) -> None:
+        """A box account's pod, which mounts its token where a role pod does, and a person's own
+        account of the previous design (person-<name>, which INFRA-4518's design version 8 removed):
+        no enrollment, and the helper, with no machine login filed, after one line naming the
+        account."""
         self.helper_answers("issued")
         for subject in (
-            "system:serviceaccount:person-sami:dev-box",
-            "system:serviceaccount:engineering:person-",
-            "system:serviceaccount:engineering:not-person-sami",
+            "system:serviceaccount:agent-sessions:dev-box",
+            "system:serviceaccount:engineering:person-sami",
+        ):
+            with self.subTest(subject=subject):
+                self.write_token(pod_token(subject))
+                result, pid = self.session()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.lines("enrolls"), [])
+                self.assertEqual(self.lines("logins"), [])
+                self.assertEqual(result.stderr.splitlines(), [self.not_enrolled(self.not_a_role_pod(subject))])
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    [f"REGISTER --wait 10 --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
+                )
+
+    def test_accounts_that_only_look_like_a_role_pods_do_not_enroll(self) -> None:
+        """A suffix or a prefix on the account or on the namespace, the two swapped, the plural
+        group form, a subject with one part more, and trial, which has no role pods yet (the broker
+        refuses a roster for it)."""
+        self.helper_answers("issued")
+        for subject in (
+            "system:serviceaccount:engineering:agent-session-x",
+            "system:serviceaccount:engineering:not-agent-session",
+            "system:serviceaccount:engineering-x:agent-session",
+            "system:serviceaccount:xresearch:agent-session",
+            "system:serviceaccount:agent-session:engineering",
+            "system:serviceaccounts:engineering:agent-session",
+            "system:serviceaccount:engineering:agent-session:x",
+            "system:serviceaccount:trial:agent-session",
         ):
             with self.subTest(subject=subject):
                 self.write_token(pod_token(subject))
                 result, _ = self.session()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.lines("enrolls"), [])
-                self.assertEqual(
-                    result.stderr.splitlines(),
-                    [self.no_person(f"this pod's projected token names {subject}, not a person's account system:serviceaccount:<namespace>:person-<name>")],
-                )
+                self.assertEqual(result.stderr.splitlines(), [self.not_enrolled(self.not_a_role_pod(subject))])
                 self.assertEqual(result.stdout.splitlines()[0], f"REGISTER --wait 10 --exec KEYDIR=unset SOCK={self.sock}")
 
     def test_a_malformed_token_keeps_the_helper_and_says_why(self) -> None:
@@ -743,7 +775,7 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(self.lines("logins"), [])
         self.assertEqual(
             result.stderr.splitlines()[0],
-            self.no_person(f"this pod's projected token at {self.token} is not a JWT"),
+            self.not_enrolled(f"this pod's projected token at {self.token} is not a JWT"),
         )
         self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
 
@@ -770,14 +802,14 @@ class PodHelper(unittest.TestCase):
                 result, _ = self.session()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.lines("enrolls"), [])
-                self.assertEqual(result.stderr.splitlines(), [self.no_person(why)])
+                self.assertEqual(result.stderr.splitlines(), [self.not_enrolled(why)])
                 self.assertNotIn(token, result.stderr)
 
     def test_a_refused_enrollment_keeps_the_helper_and_says_why(self) -> None:
-        """The broker refuses the person's pod (as every broker before INFRA-4518's B1 does): the
-        line ends with the refusal, enroll's last line, and the helper starts, with no machine login
-        filed."""
-        subject = "system:serviceaccount:engineering:person-sami"
+        """The broker refuses the role pod (its owner is no member of its namespace's roster group):
+        the line ends with the refusal, enroll's last line, and the helper starts, with no machine
+        login filed."""
+        subject = "system:serviceaccount:engineering:agent-session"
         self.write_token(pod_token(subject))
         result, pid = self.session(STUB_ENROLL_REFUSED="1")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -785,8 +817,8 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(self.lines("logins"), [])
         self.assertEqual(
             result.stderr.splitlines()[0],
-            self.no_person(
-                f"agent-secrets enroll --pod as {subject} exited 1: agent-secrets enroll --pod: this pod (account {subject}, pod uid 5a1d) could not log in: HTTP 403 SERVICE_UNKNOWN: no login for this account; asked https://broker.example"
+            self.not_enrolled(
+                f'agent-secrets enroll --pod as {subject} exited 1: agent-secrets enroll --pod: this pod (account {subject}, pod uid 5a1d) could not log in: HTTP 403 PERSON_NOT_ENTITLED: the pod\'s owner is not a member of its namespace\'s roster group now: the roster group engineering@theorem.dev of the namespace "engineering" does not list nobody-x@theorem.dev (the owner of the pod engineering/agent-session-x); asked https://broker.example'
             ),
         )
         self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
