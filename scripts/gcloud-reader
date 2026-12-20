@@ -2,7 +2,7 @@
 # gcloud-reader: run one Google read as an agent reader account, through the secrets broker as
 # Sami's session, with no person's login and nobody to approve it (dispatch://INFRA-4748).
 #
-#   GCLOUD_READER_REASON='<key>: <each object read>' gcloud-reader [--as metadata|legion] [--] <command...>
+#   GCLOUD_READER_REASON='<key>: <each object read>' gcloud-reader [--as metadata|legion] [--id-token AUDIENCE | --aws-role ARN] [--] <command...>
 #
 #   --as metadata  (the default) the broker secret METADATA_READ, a token of
 #                  metadata-reader@theorem-agent-infra: Google metadata, IAM policies, a bucket's
@@ -12,8 +12,30 @@
 #   --as legion    the broker secret LEGION_READ, a token of legion-reader@theorem-agent-infra: the
 #                  organization's IAM policy and policies, Admin Activity logs, agent_spend rows,
 #                  insights, Policy Troubleshooter, Support cases.
+#   --id-token AUDIENCE
+#                  with --as legion only: also an ID token of legion-reader@ for AUDIENCE, with its
+#                  email. The LEGION_READ token asks iamcredentials generateIdToken for it, which
+#                  answers only while legion-reader@ holds roles/iam.serviceAccountOpenIdTokenCreator
+#                  on itself (agent-infra bootstrap/, dispatch://INFRA-4518); curl reads the header
+#                  from stdin, with -q so that a caller's ~/.curlrc cannot trace it to a file. The ID
+#                  token goes to a 0600 file of the same directory, never to an argument list or
+#                  the output, and the command gets GCLOUD_READER_ID_TOKEN_FILE naming it. Azure:
+#                  --id-token api://AzureADTokenExchange -- sh -c '... az login --service-principal
+#                  -u <client id> -t <tenant> --federated-token "@$GCLOUD_READER_ID_TOKEN_FILE" ...',
+#                  with a mktemp -d AZURE_CONFIG_DIR that the sh -c removes.
+#   --aws-role ARN with --as legion only, not with --id-token: the same mint for the audience
+#                  sts.amazonaws.com, and the AWS CLI assumes the role ARN from that token alone:
+#                  `--as legion --aws-role arn:aws:iam::390625802916:role/legion-reader -- aws sts
+#                  get-caller-identity`. The command gets GCLOUD_READER_ID_TOKEN_FILE as above, and
+#                  AWS_ROLE_ARN=ARN, AWS_WEB_IDENTITY_TOKEN_FILE naming the ID token's file,
+#                  AWS_ROLE_SESSION_NAME (the reason up to its first ':', kept to the characters
+#                  [A-Za-z0-9+=,.@_-] AWS takes and cut to 64; gcloud-reader when that leaves fewer
+#                  than 2 or the reason has no ':'), AWS_REGION (the caller's, else us-west-2), HOME of
+#                  the directory (the AWS CLI's ~/.aws/cli/cache goes with it), empty AWS_CONFIG_FILE
+#                  and AWS_SHARED_CREDENTIALS_FILE of the directory, and none of AWS_ACCESS_KEY_ID,
+#                  AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_PROFILE and AWS_DEFAULT_PROFILE.
 #
-# The broker serves both to Sami's sessions alone, at once, for an hour at most, and refuses a
+# The broker serves both secrets to Sami's sessions alone, at once, for an hour at most, and refuses a
 # request that names no lifetime, so the request asks for --ttl 1h. A process outside a registered
 # session still gets its identity from the client (sign-in, then the machine). The broker releases a bare access
 # token (agent-infra bootstrap/metadataread.go). It goes to a 0600 file of a mktemp -d directory,
@@ -34,25 +56,35 @@
 #   sh -c 'printf "header = \"Authorization: Bearer %s\"\n" "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")" | curl -sS -f -K - URL'
 #
 # Exit 2 for a usage error, before anything reaches the broker; the agent-secrets client's own status
-# when the broker gives no token (75 pending, 77 denied, 1 refused); the command's status otherwise.
+# when the broker gives no token (75 pending, 77 denied, 1 refused); 1 when generateIdToken refuses or
+# answers with no ID token, before the command runs; the command's status otherwise.
 set -euo pipefail
 
-usage="usage: GCLOUD_READER_REASON='<key>: <read>' gcloud-reader [--as metadata|legion] [--] <command...>"
+usage="usage: GCLOUD_READER_REASON='<key>: <read>' gcloud-reader [--as metadata|legion] [--id-token AUDIENCE | --aws-role ARN] [--] <command...>"
 case "${1:-}" in
   -h|--help) echo "$usage"; exit 0 ;;
 esac
 
-as=metadata
-if [ "${1:-}" = --as ]; then
-  [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
-  as=$2
+as=metadata id_audience='' role=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --as) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; as=$2 ;;
+    --id-token|--aws-role)
+      [ -n "${2:-}" ] || { echo "gcloud-reader: $1 takes a value" >&2; echo "$usage" >&2; exit 2; }
+      if [ "$1" = --id-token ]; then id_audience=$2; else role=$2; fi ;;
+    *) break ;;
+  esac
   shift 2
-fi
+done
 case $as in
   metadata) secret=METADATA_READ ;;
   legion) secret=LEGION_READ ;;
   *) echo "gcloud-reader: --as takes metadata or legion, not '$as'" >&2; echo "$usage" >&2; exit 2 ;;
 esac
+if [ -n "$id_audience$role" ]; then
+  [ "$as" = legion ] || { echo "gcloud-reader: --id-token and --aws-role mint an ID token of legion-reader@, so they need --as legion" >&2; echo "$usage" >&2; exit 2; }
+  [ -z "$id_audience" ] || [ -z "$role" ] || { echo "gcloud-reader: give --id-token or --aws-role, not both" >&2; echo "$usage" >&2; exit 2; }
+fi
 [ "${1:-}" != -- ] || shift
 [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
 
@@ -71,7 +103,10 @@ if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
   fi
   # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
   . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
-  GCLOUD_READER_INNER=1 exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" --as "$as" -- "$@"
+  flags=(--as "$as")
+  [ -z "$id_audience" ] || flags+=(--id-token "$id_audience")
+  [ -z "$role" ] || flags+=(--aws-role "$role")
+  GCLOUD_READER_INNER=1 exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" "${flags[@]}" -- "$@"
 fi
 
 token=${!secret:-}
@@ -81,6 +116,41 @@ trap 'rm -rf "$dir"' EXIT
 umask 077
 printf '%s' "$token" >"$dir/token"
 printf 'oauth_access_token = %s\n' "$token" >"$dir/bigqueryrc"
+audience=$id_audience
+[ -z "$role" ] || audience=sts.amazonaws.com
+if [ -n "$audience" ]; then
+  quoted=${audience//\\/\\\\}
+  quoted=${quoted//\"/\\\"}
+  answer=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -q -sS -f -K - -H 'Content-Type: application/json' --data-raw "{\"audience\": \"$quoted\", \"includeEmail\": true}" \
+      https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/legion-reader@theorem-agent-infra.iam.gserviceaccount.com:generateIdToken) || {
+    echo "gcloud-reader: generateIdToken gave no ID token for '$audience' (curl's error above): legion-reader@ needs roles/iam.serviceAccountOpenIdTokenCreator on itself (dispatch://INFRA-4518)" >&2
+    exit 1
+  }
+  [[ $answer =~ \"token\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9_.-]+)\" ]] || {
+    echo "gcloud-reader: generateIdToken answered with no ID token for '$audience'" >&2
+    exit 1
+  }
+  printf '%s' "${BASH_REMATCH[1]}" >"$dir/id-token"
+  unset answer
+  export GCLOUD_READER_ID_TOKEN_FILE="$dir/id-token"
+fi
+if [ -n "$role" ]; then
+  session=gcloud-reader
+  if [[ ${GCLOUD_READER_REASON:-} == *:* ]]; then
+    key=${GCLOUD_READER_REASON%%:*}
+    key=${key//[!A-Za-z0-9+=,.@_-]/}
+    key=${key:0:64}
+    [ ${#key} -lt 2 ] || session=$key
+  fi
+  mkdir "$dir/home"
+  : >"$dir/aws-config"
+  : >"$dir/aws-credentials"
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+  export AWS_ROLE_ARN="$role" AWS_WEB_IDENTITY_TOKEN_FILE="$dir/id-token" AWS_ROLE_SESSION_NAME="$session" \
+    AWS_REGION="${AWS_REGION:-us-west-2}" AWS_CONFIG_FILE="$dir/aws-config" AWS_SHARED_CREDENTIALS_FILE="$dir/aws-credentials" \
+    HOME="$dir/home"
+fi
 unset "$secret" token GCLOUD_READER_INNER GCLOUD_READER_REASON GCLOUD_ACCOUNT CLOUDSDK_ACTIVE_CONFIG_NAME \
   CLOUDSDK_CORE_ACCOUNT CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT GOOGLE_APPLICATION_CREDENTIALS
 mkdir "$dir/config"
