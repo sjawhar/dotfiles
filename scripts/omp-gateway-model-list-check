@@ -245,7 +245,9 @@ def listed_ids(
     def run_listing(child_env: dict[str, str]) -> set[str]:
         command = [
             "systemd-run", "--user", "--scope", "--quiet",
-            "-p", "TasksMax=4096", "-p", "MemoryMax=8G",
+            # MemorySwapMax=0: a transient user scope gets memory.swap.max=max on this box (511 GiB of swap), so
+            # MemoryMax alone does not bound it: 256 MiB fit under a 64 MiB cap on 2026-12-20.
+            "-p", "TasksMax=4096", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0",
             "env", "-i", *[f"{key}={value}" for key, value in child_env.items()],
             omp, "models", provider, "--json", "--no-extensions",
         ]
