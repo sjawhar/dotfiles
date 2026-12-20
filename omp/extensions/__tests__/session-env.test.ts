@@ -187,10 +187,11 @@ describe("the Python eval kernel's environment", () => {
 	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
 		// An Envoy or Dispatch call from an eval cell through `dispatch envoy-credential`, or any client
 		// that takes the broker route from its environment, carries a broker token only when it reaches
-		// the secrets broker, and these variables are the route: every variable the broker client reads
-		// (BROKER_VARIABLES in legion packages/cipher-client/src/environment.ts, and the helper socket the
-		// agent-secrets CLI reads) except the GitHub Actions pair below and HOME and XDG_STATE_HOME, which
-		// omp passes on already. Each is a URL, a kind, an audience, a path, a client id, a name, an email,
+		// the secrets broker, and these variables are the route: every variable BROKER_VARIABLES lists
+		// (legion packages/cipher-client/src/environment.ts), and the helper socket the agent-secrets CLI
+		// reads, except the GitHub Actions pair below and HOME and XDG_STATE_HOME, which omp passes on
+		// already. The client also reads GCE_METADATA_HOST, which the metadata relay test below covers.
+		// Each is a URL, a kind, an audience, a path, a client id, a name, an email,
 		// project keys or "off", not a secret. PERSON_SIGNIN_TRADE=off, which Legion sets on each pane and
 		// its controller, keeps a process from trading the sign-in of the person whose HOME it shares:
 		// without it an eval cell there would act in Dispatch as that person while the bash tool would not.
