@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -282,6 +283,78 @@ class OmpScopes(unittest.TestCase):
         skills = self.ignored(self.generated(None, fields))
         self.assertIn("here-skill", skills)
         self.assertNotIn("elsewhere-skill", skills)
+
+    def test_a_launch_in_a_box_leaves_the_machines_files_naming_its_checkout(self) -> None:
+        """A box shares its machine's ~/.omp, and the box image's omp launcher sets DOTFILES_DIR to the
+        image's own copy of the dotfiles, /opt/sami/dotfiles, which only boxes have, for the box's omp
+        and every process it starts. At 22:00:57Z on 2026-12-20 an omp started there pointed
+        SAMI-RULES.md and config.scopes.theorem.yml at that copy, and every session on sami-devbox lost
+        Sami's rules and its skills. In a box (AGENTBOX_BOX, from session_env) a launch takes the
+        checkout of the shim it runs, which scripts/agentbox binds at the machine's path and puts first
+        on PATH: the box's session gets the rules, skills and servers a host launch gives, and the
+        machine's files stay as that launch wrote them. The control is the same launch outside a box,
+        which takes the caller's DOTFILES_DIR as before: the same checks then see the image's paths."""
+        # The machine's checkout holds a copy of the shim, so the checkout the shim is in is this one.
+        host = self.scratch.dotfiles.resolve()
+        (host / "shims").unlink()
+        (host / "shims").mkdir()
+        for entry in (DOTFILES / "shims").iterdir():
+            if entry.name != "omp":
+                (host / "shims" / entry.name).symlink_to(entry)
+        _ = shutil.copy2(DOTFILES / "shims" / "omp", host / "shims" / "omp")
+        image = links.dotfiles_tree(self.root.resolve() / "opt" / "sami")
+        agent = self.agent(None)
+        rules = str(host / ".claude" / "CLAUDE.md")
+
+        def launch(**extra: str) -> dict[str, str]:
+            env = {**self.scratch.env, "DOTFILES_DIR": str(host), "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
+                   **extra}
+            result = subprocess.run([str(host / "shims" / "omp")], capture_output=True, text=True, env=env,
+                                    check=False, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return fields_of(result.stdout)
+
+        def built() -> dict[str, bytes]:
+            return {name: (agent / name).read_bytes() for name in ("config.scopes.theorem.yml", "mcp.json")}
+
+        def naming_the_image() -> list[str]:
+            """The machine's files that name a path of the image's copy, a link by its target."""
+            found: list[str] = []
+            for path in agent.rglob("*"):
+                if path.is_symlink():
+                    text = os.readlink(path)
+                elif path.is_file():
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                else:
+                    continue
+                if str(image) in text:
+                    found.append(str(path.relative_to(agent)))
+            return sorted(found)
+
+        on_host = launch(OMP_CONTEXT="theorem")
+        self.assertEqual(links.link_target(agent / "SAMI-RULES.md"), rules)
+        before = built()
+        overlay = yaml_json(agent / "config.scopes.theorem.yml")
+        assert isinstance(overlay, dict)
+        self.assertIn(str(host / "plugins" / "a" / "skills"), overlay["skills"]["customDirectories"])
+        self.assertEqual(naming_the_image(), [])
+
+        box = self.box_session_env()
+        # An omp a session in the box starts: the image launcher's DOTFILES_DIR, and the overlays the
+        # session's own launch named.
+        nested = {**{name: box[name] for name in ("AGENTBOX_BOX", "AGENTBOX_HOST", "OMP_CONTEXT")},
+                  "DOTFILES_DIR": str(image), "PI_CONFIG_FILES": on_host["CONFIG"]}
+        in_box = launch(**nested)
+        self.assertEqual(links.link_target(agent / "SAMI-RULES.md"), rules)
+        self.assertEqual(built(), before)
+        self.assertEqual(naming_the_image(), [])
+        self.assertEqual(in_box["CONFIG"], on_host["CONFIG"])
+        self.assertEqual(in_box["CLAUDE"], "unset")
+
+        del nested["AGENTBOX_BOX"]
+        _ = launch(**nested)
+        self.assertEqual(links.link_target(agent / "SAMI-RULES.md"), str(image / ".claude" / "CLAUDE.md"))
+        self.assertIn("config.scopes.theorem.yml", naming_the_image())
 
     def test_the_defaults_link_becomes_a_built_mcp_json_that_writes_do_not_cross(self) -> None:
         """installers/omp.sh linked ~/.omp/agent/mcp.json to omp/mcp.json; a write through that
