@@ -187,12 +187,14 @@ describe("the Python eval kernel's environment", () => {
 	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
 		// An Envoy or Dispatch call from an eval cell through `dispatch envoy-credential`, or any client
 		// that takes the broker route from its environment, carries a broker token only when it reaches
-		// the secrets broker, and these variables are the route: each one a launcher puts in a session's
-		// environment (agent-secrets/machine-route.sh, .bashrc, scripts/agent-secrets-session,
-		// scripts/agentbox, a person's session for AGENT_SECRETS_PROJECTS) and the broker client reads
-		// (legion packages/cipher-client/src/environment.ts, the agent-secrets CLI for the helper socket).
-		// Each is a URL, a kind, an audience, a path, a client id or project keys, not a secret. On
-		// 2026-12-20 eight Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables
+		// the secrets broker, and these variables are the route: every variable the broker client reads
+		// (BROKER_VARIABLES in legion packages/cipher-client/src/environment.ts, and the helper socket the
+		// agent-secrets CLI reads) except the GitHub Actions pair below and HOME and XDG_STATE_HOME, which
+		// omp passes on already. Each is a URL, a kind, an audience, a path, a client id, a name, an email,
+		// project keys or "off", not a secret. PERSON_SIGNIN_TRADE=off, which Legion sets on each pane and
+		// its controller, keeps a process from trading the sign-in of the person whose HOME it shares:
+		// without it an eval cell there would act in Dispatch as that person while the bash tool would not.
+		// On 2026-12-20 eight Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables
 		// their omp parent had, so those calls carried no credential.
 		const brokerRoute = [
 			"AGENT_SECRETS_URL",
@@ -208,6 +210,11 @@ describe("the Python eval kernel's environment", () => {
 			"AGENT_SECRETS_HELPER_SOCK",
 			"AGENT_SECRETS_KEY_DIR",
 			"AGENT_SECRETS_PROJECTS",
+			"AGENT_SECRETS_SESSION",
+			"AGENT_SECRETS_SIGNIN_DIR",
+			"AGENT_SECRETS_PERSON",
+			"AGENT_SECRETS_SIGNIN_ISSUER",
+			"PERSON_SIGNIN_TRADE",
 		];
 		// The control: this setting admits none of these credentials. It checks the setting, not omp's
 		// own denylist, which also refuses the provider keys but neither of the other two: for
