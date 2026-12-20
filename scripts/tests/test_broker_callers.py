@@ -5,10 +5,10 @@ agent-secrets/broker-url.sh.
 
 The client exits 2 ("AGENT_SECRETS_URL is required") when the process has no broker URL. On a
 machine without the helper scripts/agent-secrets-session starts omp before it loads broker-url.sh, so
-an MCP server omp starts gets none, and neither does omp's eval kernel, which passes on only the URL
-omp has (omp/config.yml's eval.envPassthrough). So each command runs here with no AGENT_SECRETS_*
-variable, a fresh HOME and a recording client first on PATH, and the client must get broker.env's
-URL, the secret name first, and the command's own reason, never the placeholder "no reason given"
+an omp started with no URL gives none to an MCP server it starts or to its eval kernel, which passes
+on only the URL omp has (omp/config.yml's eval.envPassthrough). So each command runs here with no
+AGENT_SECRETS_* variable, a fresh HOME and a recording client first on PATH, and the client must get
+broker.env's URL, the secret name first, and the command's own reason, never the placeholder "no reason given"
 that a deleted wrapper wrote in a caller's place. Two planted commands, one without the loader and
 one with the placeholder, show that each check fails on the defect it is for.
 """

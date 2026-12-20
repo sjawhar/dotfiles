@@ -61,7 +61,7 @@ if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
     echo "gcloud-reader: set GCLOUD_READER_REASON to the issue key and each object the command reads ('INFRA-1234: the IAM policy of gs://theorem-build-io')" >&2
     exit 2
   }
-  # The client needs AGENT_SECRETS_URL, which a unit, and the eval kernel of an omp that has none, do not have.
+  # The client needs AGENT_SECRETS_URL, which a unit may lack, and an eval kernel has only if its omp had it.
   # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
   . "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
   GCLOUD_READER_INNER=1 exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" --as "$as" -- "$@"

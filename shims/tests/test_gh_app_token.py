@@ -278,8 +278,8 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(client[3]), DOTFILES / "agent-secrets" / "broker-url.sh")
 
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self):
-        # A unit, and the eval kernel of an omp that has none, have no AGENT_SECRETS_URL, and the client refuses without
-        # one. HOME is a fresh directory, so a machine's own ~/.config/agent-secrets/env.local cannot stand in for broker.env.
+        # A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one.
+        # HOME is a fresh directory, so a machine's own ~/.config/agent-secrets/env.local cannot stand in for broker.env.
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         without = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS"))}
         without["HOME"] = self.temp_dir.name
@@ -295,10 +295,10 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), "https://broker.example.test")
 
     def test_the_client_gets_broker_env_s_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self):
-        # A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, and omp's eval
-        # kernel drops DOTFILES_DIR and every AGENT_SECRETS_ variable: broker-url.sh then read
-        # $HOME/.dotfiles/agent-secrets/broker.env, failed, and the client never ran. The broker.env beside this
-        # checkout's broker-url.sh is the one read.
+        # A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, omp's eval kernel
+        # drops DOTFILES_DIR, and it dropped every AGENT_SECRETS_ variable before omp/config.yml passed them on:
+        # broker-url.sh then read $HOME/.dotfiles/agent-secrets/broker.env, failed, and the client never ran. The
+        # broker.env beside this checkout's broker-url.sh is the one read.
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         without = {name: value for name, value in os.environ.items()
                    if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS")) and name != "DOTFILES_DIR"}
