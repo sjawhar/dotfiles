@@ -862,6 +862,31 @@ class AgentClean(unittest.TestCase):
         settings["PATH"] = f"{self.gcloud / 'bin'}:{self.env['PATH']}"
         return {"AGENT_CLEAN_ALERT": str(FLEET_ALERT), **settings, **extra}
 
+    def test_two_failed_invocations_have_distinct_keys(self) -> None:
+        if IS_ROOT:
+            self.skipTest("this run is root")
+        alert = self.alert()
+        for invocation in ("11111111111111111111111111111111", "22222222222222222222222222222222"):
+            run = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
+                             AGENT_CLEAN_FREE_GIB="0", INVOCATION_ID=invocation, **alert)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        first, second = [p["notification"] for p in published(self.gcloud)]
+        self.assertEqual(first["key"], f"agent-clean/{HOST}/failed/11111111111111111111111111111111")
+        self.assertEqual(second["key"], f"agent-clean/{HOST}/failed/22222222222222222222222222222222")
+
+    def test_failed_manual_runs_get_distinct_start_time_keys(self) -> None:
+        if IS_ROOT:
+            self.skipTest("this run is root")
+        alert = self.alert()
+        for _ in range(2):
+            run = self.clean("stale-tmp", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_DISKS=str(self.root),
+                             AGENT_CLEAN_FREE_GIB="0", **alert)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        first, second = [p["notification"]["key"] for p in published(self.gcloud)]
+        self.assertRegex(first, rf"^agent-clean/{re.escape(HOST)}/failed/\d+\.\d+$")
+        self.assertRegex(second, rf"^agent-clean/{re.escape(HOST)}/failed/\d+\.\d+$")
+        self.assertNotEqual(first, second)
+
     def test_a_failed_run_posts_one_notice_and_logs_one_line(self) -> None:
         if IS_ROOT:
             self.skipTest("this run is root")
@@ -871,7 +896,8 @@ class AgentClean(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         [post] = published(self.gcloud)
         notification = post["notification"]
-        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertEqual(notification["program"], "agent-clean")
+        self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/failed/[0-9a-f.]+$")
         self.assertRegex(notification["summary"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
         self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
         self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
@@ -7305,6 +7331,14 @@ class InProcess(unittest.TestCase):
         _ = stack.enter_context(mock.patch.object(self.m, "alert_command", as_this_user))
         return stack
 
+    def test_low_disk_from_two_invocations_uses_one_condition_key(self) -> None:
+        with self.posting():
+            for invocation in ("11111111111111111111111111111111", "22222222222222222222222222222222"):
+                with mock.patch.dict(os.environ, {"INVOCATION_ID": invocation}):
+                    self.m.notice([], True, ["disk 1 GiB free"], 300, "", 1.0)
+        keys = [p["notification"]["key"] for p in published(self.root / "gcloud")]
+        self.assertEqual(keys, [f"agent-clean/{HOST}/disk-low"] * 2)
+
     def test_a_spent_wait_ends_the_run_and_posts(self) -> None:
         # Sol's check of 8d297b71: main cleared the pause between steps, so stale-tmp deleted on, two
         # entries after session-tmp's cap ran out, with full avg10 still at 70.7.
@@ -7330,7 +7364,8 @@ class InProcess(unittest.TestCase):
                          [("session-tmp", True, "paused out on memory pressure")])
         [post] = published(self.root / "gcloud")
         notification = post["notification"]
-        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertEqual(notification["program"], "agent-clean")
+        self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/failed/[0-9a-f.]+$")
         self.assertIn("session-tmp (paused out on memory pressure) failed", notification["summary"])
         self.assertEqual(line["told"], notification["summary"])
 
@@ -7414,7 +7449,8 @@ class InProcess(unittest.TestCase):
         self.assertEqual(line["steps"][0]["error"], "OSError: a live process's stat failed")
         [post] = published(self.root / "gcloud")
         notification = post["notification"]
-        self.assertEqual((notification["program"], notification["key"]), ("agent-clean", f"agent-clean/{HOST}/failed"))
+        self.assertEqual(notification["program"], "agent-clean")
+        self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/failed/[0-9a-f.]+$")
         self.assertIn("session-tmp (OSError: a live process's stat failed) failed", notification["summary"])
         self.assertEqual(line["told"], notification["summary"])
 
@@ -7432,7 +7468,7 @@ class InProcess(unittest.TestCase):
         self.assertEqual([(s["step"], s["ok"]) for s in line["steps"]], [("session-tmp", True)])
         [post] = published(self.root / "gcloud")
         notification = post["notification"]
-        self.assertEqual(notification["key"], f"agent-clean/{HOST}/failed")
+        self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/failed/[0-9a-f.]+$")
         self.assertTrue(notification["summary"].startswith(
             f"AGENT-CLEAN FAILED on {HOST}: moving back what earlier runs left staged failed. It removed 0"),
             notification["summary"])

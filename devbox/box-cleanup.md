@@ -247,9 +247,11 @@ A step that raises, or a run systemd stops at its time limit, still writes its l
 
 It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
 15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
-`agent-clean`, under the key `agent-clean/<host>/failed` for a run that failed (a step failed, or
-what an earlier run left staged could not be moved back) or `agent-clean/<host>/disk-low` for a
-disk under 300 GiB. It sends nothing to the box's sessions. It posts through the box user's own copy
+`agent-clean`, under `agent-clean/<host>/failed/<run>` for a failed run and
+`agent-clean/<host>/disk-low` for low disk. The run is systemd's `INVOCATION_ID`, or the run's start
+time when systemd did not provide one. The sink posts separate failed runs separately, and
+deduplicates repeated low-disk notices and retries published on the same UTC day. It sends nothing
+to the box's sessions. It posts through the box user's own copy
 of the helper, `~/.dotfiles/scripts/fleet-alert`, with the message on its stdin. Root runs the
 helper as the box user, through `runuser` in a clean environment of that user's whose `PATH` holds
 `/usr/bin`, where `gcloud` is, never as root, so it takes the default route (below) and publishes
@@ -260,8 +262,8 @@ posted. No notice fails the run.
 **Where notices go.** Both timers post in Slack's `#fleet-alerts` through `scripts/fleet-alert`,
 each as its own program (`agent-clean`, `box-cleanup`): dispatch://INFRA-7300's approved R2 has
 alerts reach each fan through Slack, and no alert route names a fan's role. The alert sink posts a
-notice as `agent-infra alert from <program>: <message>`, once per key and UTC day, so each key names
-the thing that is wrong. `superfans/alert-areas.yaml` in theorem-labs/agent-infra gives each program
+notice as `agent-infra alert from <program>: <message>`, once per key and UTC day.
+`superfans/alert-areas.yaml` in theorem-labs/agent-infra gives each program
 its fan: the box's owner, the cloud fan, whose area is the infrastructure that agents run on, VMs
 among them, and which holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at
 version 13).
