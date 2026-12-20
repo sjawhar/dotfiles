@@ -447,3 +447,8 @@ origin = "https://github.com/sjawhar/nats-server"
 [repos.nats-server.series."v2.15"]
 base = "base/v2.15.4"
 base_remote = "origin"
+
+# Docker in Agent Substrate actors: an operator-set, cluster-wide list of extra allowed capabilities (INFRA-9380). Pull requests are off on the fork; upstream discussion is agent-substrate/substrate#4033.
+[repos.substrate]
+upstream = "https://github.com/agent-substrate/substrate.git"
+origin = "https://github.com/sjawhar/substrate.git"
