@@ -42,15 +42,20 @@ SCOPE_NUMBERS = itertools.count()
 LAUNCH_TIMEOUT = 120
 
 
+# Where shims/gh appends an agent call's record (gh_shim_record): a test's shim must never write to the durable host
+# disk or the state home of the session that runs the suite, where the records of real calls are counted.
+CALL_RECORD_PLACES = ("AGENTBOX_DURABLE", "KNIVES_GH_CALL_LOG_DIR", "XDG_STATE_HOME")
+
+
 def base_environment(*dropped: str) -> dict[str, str]:
     """os.environ without the agent markers, the PI_/LEGION_/GIT_CONFIG_ variables, shims/git's DOTFILES_GIT_SHIM (a
-    suite run under a git, from a hook or `git rebase -x`, would start each case with that git's hop count), and
-    DROPPED."""
+    suite run under a git, from a hook or `git rebase -x`, would start each case with that git's hop count), the
+    places of gh's call records (CALL_RECORD_PLACES), and DROPPED."""
     return {
         name: value
         for name, value in os.environ.items()
         if name not in AGENT_MARKERS and name not in dropped and name != "DOTFILES_GIT_SHIM"
-        and not name.startswith(("PI_", "LEGION_", "GIT_CONFIG_"))
+        and name not in CALL_RECORD_PLACES and not name.startswith(("PI_", "LEGION_", "GIT_CONFIG_"))
     }
 
 
