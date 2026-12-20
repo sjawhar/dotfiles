@@ -1,5 +1,12 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
-import extension from "../refusal-cooldown";
+import { afterEach, describe, expect, mock, setSystemTime, test } from "bun:test";
+
+// `bun test` resolves no @oh-my-pi package (omp-interceptor.ts says why), so omp's setting handle reads
+// the stand-in settings object below. The extension is imported after the mock, not statically: a
+// static import resolves before mock.module runs, as in bash-gate-bind.test.ts.
+mock.module("@oh-my-pi/pi-coding-agent/session/settings", () => ({
+	cfgRetryUsageReservePct: { get: (settings: { usageReservePct: number }) => settings.usageReservePct },
+}));
+const { default: extension } = await import("../refusal-cooldown");
 
 type Pi = Parameters<typeof extension>[0];
 type Model = { provider: string; id: string };
@@ -14,7 +21,7 @@ const key = (m: Model) => `${m.provider}/${m.id}`;
 type Health = { state: "healthy" | "reserve" | "depleted" | "unknown"; accounts: Array<{ resetsAt?: number }> };
 
 /** One process's binding of the extension, with a model per agent and the models it was set to. */
-function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48]) {
+function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48], usageReservePct = 10) {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
 	const current = new Map<string, Model>();
 	const set: Array<[string, string]> = [];
@@ -23,6 +30,8 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48]) {
 	/** Usage health the auth store reports per `provider/id`; absent means healthy. */
 	const health = new Map<string, Health | Error>();
 	const healthQueries: string[] = [];
+	/** The reserve margin each usage read asked the store to judge by. */
+	const reserveFractions: number[] = [];
 	let acting = "";
 	/** Each agent's branch: the `model_change` entries omp appends on every model switch. */
 	const branch = new Map<string, Array<{ type: string; id: string; model?: string; role?: string; resolvedModelIsFallback?: boolean; configured?: string }>>();
@@ -35,6 +44,7 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48]) {
 		current.set(agent, model);
 	};
 	const pi = {
+		pi: { settings: { usageReservePct } },
 		on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(event, handler),
 		setModel: async (model: Model) => {
 			set.push([acting, key(model)]);
@@ -54,9 +64,10 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48]) {
 		modelRegistry: {
 			authStorage: {
 				health: {
-					model: async (provider: string, options: { modelId?: string }) => {
+					model: async (provider: string, options: { modelId?: string; reserveFraction: number }) => {
 						const selector = `${provider}/${options.modelId}`;
 						healthQueries.push(selector);
+						reserveFractions.push(options.reserveFraction);
 						const reported = health.get(selector) ?? { state: "healthy", accounts: [] };
 						if (reported instanceof Error) throw reported;
 						return reported;
@@ -75,6 +86,7 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48]) {
 		levels,
 		health,
 		healthQueries,
+		reserveFractions,
 		model: (agent: string) => key(current.get(agent) as Model),
 		on: (agent: string, model: Model) => switchTo(agent, model),
 		/** A person's /effort. */
@@ -449,6 +461,19 @@ describe("refusal-cooldown", () => {
 		s.health.set(key(OPUS_55), { state: "healthy", accounts: [] });
 		setSystemTime(new Date(T0.getTime() + 2 * HOUR));
 		await s.request("sub");
+		expect(s.model("sub")).toBe(key(OPUS_55));
+	});
+
+	test("the usage read judges the reserve by the session's retry.usageReservePct", async () => {
+		setSystemTime(T0);
+		const s = bind(undefined, 0);
+		s.on("sub", OPUS_55);
+		await s.fallback("sub", OPUS_55, OPUS_5);
+
+		setSystemTime(new Date(T0.getTime() + HOUR));
+		await s.request("sub");
+
+		expect(s.reserveFractions).toEqual([0]);
 		expect(s.model("sub")).toBe(key(OPUS_55));
 	});
 

@@ -13,7 +13,9 @@ modelRoles:
   default: anthropic/claude-opus-5-5:xhigh
   plan: anthropic/claude-fable-5-1:max
   smol: anthropic/claude-sonnet-5-5
-  slow: openai-codex/gpt-6.1-terra:xhigh
+  slow:
+    - openai-codex/gpt-6.1-terra:xhigh
+    - openai/gpt-6.1-terra:xhigh
   task: anthropic/claude-opus-5-5:xhigh
   vision: google/gemini-3.7-flash:medium
   # The review gates and the oracle advisors run cross-family on GPT-6.1 Sol: on Sami's Codex
@@ -27,9 +29,23 @@ modelRoles:
   # the card that night. Until 2026-11-03 they ran per-token openai/gpt-5.6-terra
   # (dispatch://INFRA-165, Sami's Sol preference dispatch://BET-545); from 2026-11-04 to 2026-12-18 a
   # gateway machine's omp/config.local.yml sent them to the gateway's Sol, Flex tier first, before
-  # the subscription. A role may list models; the first one the machine declares is used.
+  # the subscription.
+  #
+  # Each OpenAI role below, and each agent in omp/agents/ that names an `openai-codex/` model, lists
+  # the same model on `openai/` (API credits) as its second entry. A top-level session uses a
+  # role's first entry. A subagent takes the later entries as its own fallbacks, and omp puts them
+  # BEFORE its model's chain key below: it pins each subagent to a `subagent:<id>` role, and a
+  # subagent of one model inherits the `default` chain there, which is Claude (omp's
+  # task/executor.ts installSubagentRetryFallbackChain; session/turn-recovery.ts routeCandidates).
+  # With one entry, every subagent on the Codex subscription in its usage reserve went to Claude,
+  # GPT-6.1 Sol and the review gates included: on 2026-12-20 a `sol` subagent asking for
+  # openai-codex/gpt-6.1-sol was served by anthropic/claude-opus-5-5 (14:36Z, omp
+  # 18.18.6-sami.20261219-064046), while a top-level session went to openai/gpt-6.1-terra. With
+  # the second entry, a `sol` subagent was served by openai/gpt-6.1-sol and a `deep` subagent by
+  # openai/gpt-6.1-terra (14:42Z, same release).
   review:
     - openai-codex/gpt-6.1-sol:xhigh
+    - openai/gpt-6.1-sol:xhigh
   # The Legion plugin's agents name these two roles: oracle for oracle and
   # plan-gap-analyst, deep for deep-worker. Unmapped, those agents fail with
   # "No model selected". Same models as omp/agents/oracle.md and deep.md (@slow).
@@ -42,7 +58,10 @@ modelRoles:
   # by name.
   oracle:
     - openai-codex/gpt-6.1-sol:high
-  deep: openai-codex/gpt-6.1-terra:xhigh
+    - openai/gpt-6.1-sol:high
+  deep:
+    - openai-codex/gpt-6.1-terra:xhigh
+    - openai/gpt-6.1-terra:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
   proactiveMemory: anthropic/claude-sonnet-5-5
   judgeLog: anthropic/claude-sonnet-5-5
@@ -67,7 +86,8 @@ modelRoles:
 # The boundary that comes with it. `openai/*: []` below stops every OpenAI API model from inheriting
 # the Anthropic `default` chain, and a plain `task` subagent serves Claude. Since 2026-12-18 each
 # `openai-codex/` chain's first link is `openai/*`, the same model on API credits
-# (dispatch://SAMI-12), and no role or agent names an `openai/` model as its own. On a machine whose
+# (dispatch://SAMI-12), and an `openai/` model appears in a role or an agent only as the second entry
+# after the same `openai-codex/` model (the note above `review`). On a machine whose
 # built-in `openai` provider points at Theorem's model gateway (sami-devbox, Sami's pods) that link
 # is the gateway, billed to team `box`; elsewhere it is the provider's own key, and a machine with
 # none skips it. A stream that must stay off OpenAI entirely avoids every cross-family agent and
@@ -78,6 +98,15 @@ modelRoles:
 retry:
   modelFallback: true
   usageAwareFallback: true
+  # The usage preflight sends a call off the Codex subscription only once the subscription's window
+  # is spent, not at omp's default 10% reserve: Sami, 2026-12-18 20:16Z
+  # (dispatch://SAMI-11/ask/823180dc-eb24-40ff-9b9b-af7d9a91fc6b): "use my codex subscription first
+  # and fallback on openai credits afterward (for openai models)". With the 10% reserve, on
+  # 2026-12-20 the 7-day window stood at 95.0% used (`omp usage`, 14:28Z) and every OpenAI call went
+  # to per-token credits while 5% of the subscription stayed unused; with 0 a call for
+  # openai-codex/gpt-6.1-terra was served by openai-codex (14:45Z). A spent window still moves the
+  # call: the preflight reads it as depleted, and a usage-limit answer walks the chain.
+  usageReservePct: 0
   fallbackChains:
     # 2026-11-12: every Opus 4.x entry names :high. Roles now run Opus 5.5 at :xhigh, and a fallback keeps the
     # effort it walked from; Opus 4.6 refuses xhigh with a 400 and no further fallback (S2 on pbc/claude-opus-4-6,
@@ -115,8 +144,8 @@ retry:
     # `openai/*` keeps the failing id and swaps the provider; an id the
     # provider does not serve is skipped. Sami, 2026-12-18 (dispatch://SAMI-12),
     # the order he first set on 2026-09-09 (d35eb7227). The usage preflight
-    # (`usageAwareFallback`, default 10% reserve) moves a call off the
-    # subscription once its window is at or below the reserve, and a session
+    # (`usageAwareFallback`, with `usageReservePct` above) moves a call off the
+    # subscription once its window is spent, and a session
     # with no Codex login starts on the chain's first link that has a
     # credential. A walk keeps the chain it started on, so Claude answers only
     # after the `openai/` link fails too. Measured 2026-12-18 20:27-20:34Z in
@@ -125,9 +154,10 @@ retry:
     # after it by openai/gpt-6.1-terra through the gateway; with the reserve at
     # 0 the subscription served it; with no Codex login a `deep` subagent
     # started on openai/gpt-6.1-terra (anthropic/claude-opus-5-5 before).
-    # Exact keys beat the wildcard. Model keys beat every role chain, a
-    # subagent's own included, and an effort-suffixed key matches only that
-    # effort.
+    # Exact keys beat the wildcard, model keys beat a top-level session's role
+    # chains, and an effort-suffixed key matches only that effort. A subagent's
+    # own `subagent:<id>` chain leads its model's key: the note above `review`
+    # says why each OpenAI role and agent lists the `openai/` model second.
     #
     # The cross-family keys below (Codex Sol and Astra, and the `openai/` ones)
     # are the exception, and none of them names an Anthropic model: a
