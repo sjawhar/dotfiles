@@ -551,18 +551,20 @@ codexResets:
 # dispatch://INFRA-7414: an Envoy or Dispatch call from an eval cell through
 # `dispatch envoy-credential`, or any client that takes the broker route from
 # its environment, carries a broker token only when that client reaches the
-# secrets broker. The route to it is the
-# AGENT_SECRETS_ variables the bash tool has (the broker URL, the machine's
-# identity kind and audience, the helper socket, the sign-in client's id and
-# secret file, a box's key directory) and DOTFILES_AGENT_SECRETS_URL,
+# secrets broker. The route to it is named here variable by variable, each one
+# a launcher puts in a session's environment and the broker client reads (legion
+# packages/cipher-client/src/environment.ts; the agent-secrets CLI for the helper
+# socket): the broker URL, the machine's identity kind and audience, the token
+# file, pool audience and account and device-login file other identity kinds
+# need, the sign-in client's id and secret file, the helper socket, a box's or
+# pod's key directory, a person's projects, and DOTFILES_AGENT_SECRETS_URL,
 # broker-url.sh's record that lets a changed broker.env replace an inherited
-# URL. None of them holds a secret: a secret stays in the file a path names.
-# The one AGENT_SECRETS_ name that holds one, AGENT_SECRETS_SIGNIN_CLIENT_SECRET,
-# is set only in the broker server's own container, which unsets it before the
-# broker starts. The github-actions identity kind's ACTIONS_ID_TOKEN_REQUEST_
-# pair stays out: its token is a bearer credential. On 2026-12-20 eight Python
-# runners on sami-devbox had none of the six AGENT_SECRETS_ variables their omp
-# parent had, so those calls went with no credential.
+# URL. None of them holds a secret: a secret stays in the file a path names. No
+# AGENT_SECRETS_ prefix, so AGENT_SECRETS_SIGNIN_CLIENT_SECRET, the one name that
+# does hold a secret (set only in the broker server's own container), stays out,
+# as does the github-actions kind's ACTIONS_ID_TOKEN_REQUEST_TOKEN. On 2026-12-20
+# eight Python runners on sami-devbox had none of the six AGENT_SECRETS_
+# variables their omp parent had, so those calls went with no credential.
 # DOTFILES_DIR (same issue) names the dotfiles checkout where it is not
 # ~/.dotfiles: a pod of Sami's image keeps it at /opt/sami/dotfiles, and its omp
 # gets DOTFILES_DIR from the image's launcher (devpods/omp-real in
@@ -595,7 +597,18 @@ eval:
       - NPM_CONFIG_PREFIX
       - DOTFILES_AGENT_SECRETS_URL
       - DOTFILES_DIR
+      - AGENT_SECRETS_URL
+      - AGENT_SECRETS_MACHINE_IDENTITY
+      - AGENT_SECRETS_MACHINE_AUDIENCE
+      - AGENT_SECRETS_MACHINE_TOKEN_FILE
+      - AGENT_SECRETS_POOL_AUDIENCE
+      - AGENT_SECRETS_POOL_ACCOUNT
+      - AGENT_SECRETS_DEVICE_LOGIN_FILE
+      - AGENT_SECRETS_SIGNIN_CLIENT_ID
+      - AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE
+      - AGENT_SECRETS_HELPER_SOCK
+      - AGENT_SECRETS_KEY_DIR
+      - AGENT_SECRETS_PROJECTS
     prefixes:
       - DISPATCH_
       - ENVOY_
-      - AGENT_SECRETS_
