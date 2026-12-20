@@ -3,8 +3,8 @@
 # ~/.config/knives/repos.toml, and record what the render depends on in
 # ~/.config/knives/repos.toml.source-sha256: the source's sha256, the oh-my-pi workspaces path
 # the render wrote, the sha256 of this script, whose sed is the render's rule, the sha256 of the
-# bytes it wrote to the copy, and the real path of knives/repos.toml, which `knives register`
-# names as the file to paste an entry into. A merge that changed knives/repos.toml used to reach
+# bytes it wrote to the copy, and the real path of knives/repos.toml, the file `knives register`
+# writes a new entry into. A merge that changed knives/repos.toml used to reach
 # a machine's copy only when someone re-ran install.sh.
 # Three callers run this step: installers/knives.sh with no flag, and scripts/dotfiles-follow and
 # scripts/dotfiles-sync's tools step with --if-changed, which writes nothing while the copy is a
