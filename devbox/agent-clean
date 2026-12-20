@@ -656,6 +656,50 @@ def root_words(name: str) -> list[str]:
             for word in os.environ.get(name, ROOT_SETTINGS[name]).split()]
 
 
+def expand(word: str) -> list[str] | None:
+    """The paths glob.glob(WORD) gives, for an absolute WORD: a wildcard part matched by root_part
+    against each name of the directories before it, through a symlink to a directory on the way as
+    glob goes, a directory that cannot be listed passed over, and only paths that are there (lexists).
+    But each listing is read one entry at a time, and None is the answer once the run's time budget is
+    spent before the expansion is done."""
+    parts = [p for p in word.split("/") if p]
+    level = ["/"]
+    for k, part in enumerate(parts):
+        found: list[str] = []
+        for d in level:
+            if BUDGET.spent():
+                return None
+            if not glob.has_magic(part):
+                found.append(os.path.join(d, part))
+                continue
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if BUDGET.spent():
+                            return None
+                        if not root_part(e.name, part):
+                            continue
+                        if k < len(parts) - 1:  # a part with one after it is a directory's, as glob takes it
+                            try:
+                                if not e.is_dir():
+                                    continue
+                            except OSError:
+                                continue
+                        found.append(os.path.join(d, e.name))
+            except OSError:
+                continue
+        level = found
+    if parts and glob.has_magic(parts[-1]):
+        return level  # names its listing gave, as glob gives them: roots() then reads each (lstat)
+    there: list[str] = []
+    for path in level:
+        if BUDGET.spent():
+            return None
+        if os.path.lexists(path):
+            there.append(path)
+    return there
+
+
 def roots(name: str) -> list[str]:
     """The directories setting NAME names, globs expanded, that exist, each resolved (realpath), and
     none a symlink. ValueError, which fails the step, for one that is not an absolute path: a
@@ -674,11 +718,10 @@ def roots(name: str) -> list[str]:
     for word in root_words(name):
         if not os.path.isabs(word):
             raise ValueError(f"{name}: {word} is not an absolute path, so no root of it is used")
-        paths: list[str] = []
-        for path in glob.iglob(word):
-            if stop():
-                return found
-            paths.append(path)
+        paths = expand(word)
+        if paths is None:
+            _ = stop()
+            return found
         for path in sorted(paths):
             if stop():
                 return found
@@ -834,7 +877,8 @@ def live_dir(pid_dir: str) -> str | None:
     """Where to read a live process: PID_DIR itself; when its main thread has exited or is exiting
     (`leaving`) while its other threads still run, and hold their working directory and files, the
     directory of one of those threads; None when every thread is leaving. OSError when a state
-    cannot be read."""
+    cannot be read. Once the run's time budget is spent it reads no further thread and counts the
+    process as live (PID_DIR), which keeps what the process could hold (running, bazel_running)."""
     if not leaving(pid_dir):
         return pid_dir
     try:
@@ -842,6 +886,8 @@ def live_dir(pid_dir: str) -> str | None:
     except (FileNotFoundError, ProcessLookupError):
         return None
     for tid in tasks:
+        if BUDGET.spent():  # past the run's budget (the parent's only: a reader has none) it counts as live
+            return pid_dir
         task = os.path.join(pid_dir, "task", tid)
         if not leaving(task):
             return task
@@ -2929,6 +2975,8 @@ def running(predicate: str) -> tuple[list[str], list[str]]:
                     hit = BAZEL_SERVER in f.read()
         except OSError as e:
             if not exited(d):
+                if BUDGET.spent():  # exited() may have stopped at the budget: not a read that failed
+                    return found, [*problems, BUDGET_KEEP[1]]
                 problems.append(f"process {pid} could not be read: {e}")
             continue
         if hit and not exited(d):
@@ -3396,8 +3444,8 @@ def there(path: str) -> bool:
 
 
 def root_part(name: str, pattern: str) -> bool:
-    """NAME matches the path part PATTERN as glob.glob matches it in roots(): a name with a leading
-    dot only a pattern that has one, when the pattern is a wildcard."""
+    """NAME matches the path part PATTERN as glob.glob matches it, and roots() (expand) with it: a name
+    with a leading dot only a pattern that has one, when the pattern is a wildcard."""
     if name.startswith(".") and not pattern.startswith(".") and glob.has_magic(pattern):
         return False
     return fnmatch.fnmatchcase(name, pattern)

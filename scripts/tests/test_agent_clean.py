@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import glob
 import importlib.machinery
 import io
 import json
@@ -6552,6 +6553,68 @@ class InProcess(unittest.TestCase):
             if os.fsdecode(path).startswith(f"{proc}/"):
                 read.append(os.fsdecode(path))
                 time.sleep(0.1)  # 30 processes take 3 s to read
+            return real_open(path, *args, **kwargs)
+
+        code, said = self.run_main(["go-caches", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_GO_ROOTS": str(caches)}),
+                                   mock.patch.object(self.m, "open", side_effect=slow_open, create=True),
+                                   mock.patch.object(self.m, "PROC", str(proc)), BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(len(read), 20, said)
+        self.assertTrue(cache.exists(), said)
+
+    def test_a_glob_listing_stops_at_the_budget(self) -> None:
+        # Sol's check of cc12d3d2: glob.iglob read a wildcard's whole directory before roots() looked at
+        # the budget. The expansion (expand) reads each listing an entry at a time, the budget checked
+        # before each.
+        base = self.root / "sessions"
+        for n in range(30):
+            (base / f"s{n:02}" / "session-tmp").mkdir(parents=True)
+        began = time.monotonic()
+        with self.listings(slow=base, entry_delay=0.1):  # its 30 entries take 3 s to list
+            code, said = self.run_main(["session-tmp"],
+                                       mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": f"{base}/*/session-tmp"}),
+                                       BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(time.monotonic() - began, 2.5, said)
+        self.assertIn("AGENT_CLEAN_SESSION_ROOTS: time budget reached; the rest of its roots are left for the next run", said)
+
+    def test_the_expansion_of_a_root_matches_glob(self) -> None:
+        # expand, which roots() uses in place of glob.glob, gives what glob.glob gives: no hidden name
+        # for a wildcard without a leading dot, a symlink to a directory followed on the way, a file
+        # only as the last part, and nothing for a part that is not there.
+        base = self.root / "tree"
+        for d in ("a/x", "b/x", ".h/x", "c"):
+            (base / d).mkdir(parents=True)
+        _ = (base / "f").write_text("x", encoding="utf-8")
+        (base / "link").symlink_to(base / "a")
+        for word in ("*/x", ".*/x", "*", "?/x", "[ab]/x", "*/nothing", "f/x", "link", "a/x"):
+            pattern = f"{base}/{word}"
+            self.assertEqual(sorted(self.m.expand(pattern) or []), sorted(glob.glob(pattern)), word)
+
+    def test_a_liveness_check_stops_at_the_budget(self) -> None:
+        # Sol's check of cc12d3d2: whether a Go process whose main thread is exiting still runs
+        # (live_dir) read every thread's state whatever the budget. It reads no further thread once
+        # the budget is spent, and counts the process as live, which keeps the cache.
+        proc = self.root / "proc"
+        exiting = "R 1 1000 1000 0 -1 4 0 0\n"  # flags 4: PF_EXITING
+        (proc / "1000" / "task").mkdir(parents=True)
+        _ = (proc / "1000" / "comm").write_text("go\n", encoding="utf-8")
+        _ = (proc / "1000" / "stat").write_text(f"1000 (go) {exiting}", encoding="utf-8")
+        for tid in range(2000, 2030):
+            (proc / "1000" / "task" / str(tid)).mkdir()
+            _ = (proc / "1000" / "task" / str(tid) / "stat").write_text(f"{tid} (go) {exiting}", encoding="utf-8")
+        caches = self.root / "caches"
+        cache = caches / "cache1"
+        cache.mkdir(parents=True)
+        _ = (cache / "README").write_text(self.m.GO_README + "\n", encoding="utf-8")
+        _ = (cache / "trim.txt").write_text("1\n", encoding="utf-8")
+        real_open = open
+        read: list[str] = []
+
+        def slow_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).startswith(f"{proc}/1000/task/"):
+                read.append(os.fsdecode(path))
+                time.sleep(0.1)  # 30 threads take 3 s to read
             return real_open(path, *args, **kwargs)
 
         code, said = self.run_main(["go-caches", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_GO_ROOTS": str(caches)}),
