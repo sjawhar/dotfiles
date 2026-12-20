@@ -399,6 +399,8 @@ def temp_cutoff() -> float:
     return time.time() - setting("AGENT_CLEAN_TEMP_AGE", 172800)
 
 
+# The problem a read of /proc that ran past its end has (Scan.late), told apart from any other (live_read).
+SCAN_LATE = "the read ran past AGENT_CLEAN_GUARD_SECONDS or the run's time budget, and stopped there"
 MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
 MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
 GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
@@ -960,8 +962,7 @@ class Scan:
         """Whether the read has run past its end (ENDS); the first time, the read is made not complete."""
         if not self.overran and time.monotonic() >= self.ends:
             self.overran = True
-            self.problems.append(f"the read ran past {GUARD_SECONDS} s (AGENT_CLEAN_GUARD_SECONDS) or the run's time "
-                                 "budget, and stopped there")
+            self.problems.append(SCAN_LATE)
         return self.overran
 
     def add(self, path: str, kind: str = "named") -> None:
@@ -1015,6 +1016,8 @@ class Scan:
             except OSError:
                 ns = OWN_NS
             for text in texts:
+                if self.late():  # not complete: its step removes nothing on it
+                    return
                 self.hold_walked(cwd, root, text, thread, hosts_of if ns != OWN_NS else None, foreign)
         finally:
             os.close(cwd)
@@ -1493,6 +1496,8 @@ def namespace_table(scan: Scan, namespace: str, members: list[tuple[str, str]]) 
     gone by then (exited, leaving, or its id taken by a later thread: task_gone), which holds nothing."""
     left = ""
     for src, start in members:
+        if scan.late():
+            return TableRead(False, "", "")
         table = os.path.join(src, "net", "unix")
         try:
             if net_namespace(src) == namespace:
@@ -1529,6 +1534,8 @@ def threads_in(namespaces: set[str], ends: float = math.inf) -> tuple[dict[str, 
         except OSError as e:
             return found, f"cannot list the threads of process {pid}: {e}"
         for tid in tids:
+            if time.monotonic() >= ends:
+                return found, "the read of /proc ran past its end"
             task = os.path.join(PROC, pid, "task", tid)
             try:
                 namespace = net_namespace(task)
@@ -2029,6 +2036,8 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
     scan.fds += len(numbers)
     read: dict[str, tuple[int, int] | None] = {}
     for n in numbers:
+        if scan.late():  # not complete: its step removes nothing on it
+            return
         read[n] = read_fd(scan, add, os.path.join(fd_dir, n), os.path.join(info_dir, n), settling)
     if not CHECK_LINKS or own_fd(os.path.join(fd_dir, "0")):
         return
@@ -2154,6 +2163,8 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     live = [src]
     shared: list[str] = []  # the threads that shared src's fs when asked
     for tid in os.listdir(os.path.join(d, "task")):
+        if scan.late():  # not complete: its step removes nothing on it
+            return
         task = os.path.join(d, "task", tid)
         try:
             # The state is read keeping its error: a live thread whose state cannot be read is a
@@ -2653,6 +2664,7 @@ def scan_processes() -> Scan:
     scan.ends = min(time.monotonic() + GUARD_SECONDS, BUDGET.ends)
     try:
         scan_host(scan)
+        _ = scan.late()  # a read that ended past its end is not complete, wherever it got to
     finally:
         scan.release_netns()  # a scan that raised before its tables were read holds none after it
     scan.finish()
@@ -2724,7 +2736,11 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
         say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s; "
             f"this process's peak memory so far {peak} MB")
         step.timed(took)
-    if BUDGET.spent():  # the read ended, or was cut, at the run's time budget: nothing more, and no failure
+    # The budget stops the step without a failure only when the read has nothing else wrong with it:
+    # cut at the budget, or whole. Any other problem, or a whole read that is blind, fails it as ever.
+    independent = [p for p in scan.problems if p != SCAN_LATE]
+    blind = ROOT and (scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS)
+    if BUDGET.spent() and not independent and (scan.overran or not blind):
         say(f"{step.name}: the run's time budget is spent; removing nothing more")
         step.stopped = True
         return None
@@ -3407,9 +3423,10 @@ class TreeWalk:
         self.done = False
         # The directories still to list (None before the first go()), and the one being listed with its
         # listing, read an entry at a time, and how to close it: a walk that stops goes on where it
-        # stopped, inside a listing of 217,000 entries too.
+        # stopped, inside a listing of 217,000 entries too. FAILED: why it stays, found as it stopped.
         self.todo: list[str] | None = None
         self.listing: tuple[str, Iterator[os.DirEntry[str]], Callable[[], None]] | None = None
+        self.failed: Keep | None = None
 
     def close(self) -> None:
         """Close the listing a stopped walk holds open; its directory is decided, or goes back."""
@@ -3417,11 +3434,28 @@ class TreeWalk:
             self.listing[2]()
             self.listing = None
 
+    def park(self) -> None:
+        """A walk that stops holds no fd inside Q while it waits, since a read of /proc would find this
+        process holding Q through it: the rest of the listing under way is read into memory, and its
+        fd closed."""
+        if self.listing is None:
+            return
+        d, it, close = self.listing
+        try:
+            rest = list(it)
+        except OSError as e:
+            self.failed = ("unknown", f"cannot walk it for the inodes processes hold: {e}")
+            rest = []
+        close()
+        self.listing = (d, iter(rest), lambda: None)
+
     def go(self, held: dict[tuple[int, int], str], until: float) -> Keep | None:
         """Walk on until the walk is done (DONE) or the monotonic clock reaches UNTIL, which is checked
         before each listing is begun and before each entry, each entry checked against HELD, the
         objects a read of /proc holds by their inode, and counted in DOING. Why Q stays: it or an
         entry is held, or Q, a directory in it, or an entry's type cannot be read; else None."""
+        if self.failed:
+            return self.failed
         if self.todo is None:
             try:
                 top = os.lstat(self.q)
@@ -3434,6 +3468,7 @@ class TreeWalk:
         dev = self.dev
         while True:
             if time.monotonic() >= until:
+                self.park()
                 return None
             if self.listing is None:
                 if not self.todo:
@@ -3536,6 +3571,8 @@ class Step:
         # What every read since the batch began held by inode: a later read only adds to it (a rename
         # may break the alias a process reached an object by), until the batch is decided.
         self.batch_inodes: dict[tuple[int, int], str] = {}
+        # The read saw() last took in, so a read is taken in once (take, judge).
+        self.merged: Scan | None = None
         self.recheck: float = RECHECK_SECONDS
 
     def timed(self, took: float) -> None:
@@ -3600,6 +3637,8 @@ class Step:
                 return False
             late = time.monotonic() - fresh.taken  # its age as it is handed over
             self.scan = fresh
+        if self.scan is not None:
+            self.saw(self.scan)  # before anything decides, so every read since a staging counts (judge)
         why = self.guarded(path, self.scan) or (also(path) if also else None) or held_itself(path, self.scan)
         if why:  # held already: not quarantined at all
             self.keep(path, why)
@@ -3607,8 +3646,6 @@ class Step:
         if late > self.recheck:  # a read too slow for the guard, which kept nothing: none could pass it
             self.keep(path, self.too_slow(late))
             return False
-        if self.scan is not None:
-            self.saw(self.scan)
         wrong = outside(path, root)
         if wrong:
             self.ok = False
@@ -3637,13 +3674,17 @@ class Step:
                 self.ok = False
                 why = ("unknown", "its path is too long to carry in a staged name")
                 break
+            # Listed before its move, so a stop during the move still finds it (put_back).
+            self.pending.append(Staged(name, path, source, staging, writable, also, TreeWalk(name, path), {}))
             try:
                 stage(source, root, staging, name)
                 q = name
                 break
             except FileExistsError:
+                _ = self.pending.pop()
                 continue  # that name is taken: never rename over it, take another
             except OSError as e:  # EXDEV (another mount), ENOSYS, EINVAL, a root or parent swapped: kept
+                _ = self.pending.pop()
                 self.ok = False
                 why = ("unknown", f"cannot stage it: {e}")
                 break
@@ -3651,14 +3692,17 @@ class Step:
             self.ok = False  # no free name after 5 tries, or one of the reasons above
             self.keep(path, why)
             return False
-        self.pending.append(Staged(q, path, source, staging, writable, also, TreeWalk(q, path), {}))  # decided whatever follows
         if len(self.pending) >= QUARANTINE_BATCH:
             self.flush()
         return True
 
     def saw(self, scan: Scan) -> None:
         """Add what SCAN holds by inode to what the batch's reads held (batch_inodes), and to what each
-        directory waiting in slow has been held by since it was staged: a later read only adds to them."""
+        directory waiting in slow has been held by since it was staged: a later read only adds to them.
+        A read is taken in once a batch (merged)."""
+        if scan is self.merged:
+            return
+        self.merged = scan
         for key, held in scan.inodes.items():
             self.batch_inodes.setdefault(key, held)
             for item in self.slow:
@@ -3668,12 +3712,12 @@ class Step:
         """Decide the directories take() staged (decide; CAP is its), then remove the worktree records
         of those it removed (forget_records), once the whole batch is decided and moved back."""
         if not self.pending:
-            self.batch_inodes = {}
+            self.batch_inodes, self.merged = {}, None
             return
         try:
             self.decide(self.pending, cap)
         finally:
-            self.batch_inodes = {}
+            self.batch_inodes, self.merged = {}, None
         self.forget_records()
 
     def finish_slow(self) -> None:
@@ -3720,6 +3764,9 @@ class Step:
             if walk.unknown:
                 say(f"{self.name}: {walk.path} held what could not be read whole; the record of any worktree there stays")
             for admin in walk.records:
+                if BUDGET.spent():  # each git call takes up to GIT_SECONDS: none starts past the budget
+                    say(f"{self.name}: the run's time budget is spent; the git record {admin} stays")
+                    break
                 tree = recorded_tree(admin)
                 if tree is None:
                     continue  # no such record any more, or it names no worktree
@@ -3792,6 +3839,8 @@ class Step:
                 # its rm starts; else read again and judge again, and past READS reads, keep it.
                 if why or (PACER.waited == waited and time.monotonic() - fresh.taken <= self.recheck):
                     break
+                if BUDGET.spent():  # the budget, not the reads, is why it is not removed: no failure
+                    break
                 if late > self.recheck:  # too slow for the guard: no read like it could let a candidate go
                     why = self.too_slow(late)
                     break
@@ -3799,8 +3848,6 @@ class Step:
                     self.ok = False
                     why = ("unknown", f"no read of /proc stayed within the guard age ({self.recheck:g} s) until its rm, "
                            f"in {READS} reads")
-                    break
-                if BUDGET.spent():
                     break
                 fresh = self.read()
                 late = time.monotonic() - fresh.taken if fresh is not None else 0.0
@@ -4434,9 +4481,11 @@ NO_SUCH_VOLUME = re.compile(r"no such volume", re.IGNORECASE)
 def inspect_volumes(names: list[str]) -> list[dict[str, object]]:
     """`docker volume inspect` of NAMES, 100 at a time. A volume removed since it was listed is left
     out of the answer: Docker says "no such volume" for it, exits 1, and still answers the rest.
-    RuntimeError on any other failure."""
+    RuntimeError on any other failure; None when the run's time budget ran out between two calls."""
     found: list[dict[str, object]] = []
     for i in range(0, len(names), 100):
+        if i and BUDGET.spent():
+            return None
         r = run(["docker", "volume", "inspect", *names[i:i + 100]], timeout=600)
         if r is None:
             raise RuntimeError("docker volume inspect failed: could not run it")
@@ -4526,6 +4575,9 @@ def step_docker_volumes(step: Step) -> None:
         say(f"docker-volumes: remove no volume: {e}")
         step.ok = False
         return
+    if volumes is None:
+        say(f"docker-volumes: time budget reached; {len(names)} volumes left for the next run")
+        return
     for name in sorted(set(names) - {str(v.get("Name")) for v in volumes}):
         step.keep(f"volume {name}", ("gone", "removed since it was listed: Docker has no such volume now"))
     anonymous = 0
@@ -4592,6 +4644,10 @@ def step_docker_volumes(step: Step) -> None:
             step.removed += 1
             step.bytes += size
             continue
+        if BUDGET.spent():  # the checks above may have used it up: no new rm
+            step.keep(f"volume {name}", BUDGET_KEEP)
+            stopped = "; time budget reached"
+            break
         r = run(["docker", "volume", "rm", name], timeout=600)
         if r is not None and r.returncode == 0:
             say(f"removed {what}")

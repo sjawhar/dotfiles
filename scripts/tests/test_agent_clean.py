@@ -1543,6 +1543,29 @@ class DockerVolumes(unittest.TestCase):
         self.assertEqual(self.calls("volume rm"), ["volume rm idle3a"], said)
         self.assertIn("keep volume idle3b: the run's time budget is spent; left for the next run", said)
 
+    def test_no_volume_rm_starts_after_the_budget_runs_out_in_its_last_check(self) -> None:
+        # Sol's check of eabccd45: the check right before a volume's rm (the dangling list, asked
+        # again) could use up the budget, and a new `docker volume rm` still started.
+        _ = self.volume("idle3", 3)
+        real_dangling = self.m.dangling_volumes
+        asked: list[int] = []
+
+        def dangling() -> Any:
+            asked.append(1)
+            if len(asked) == 2:
+                time.sleep(3)  # the check right before the rm uses up the 2 s budget
+            return real_dangling()
+
+        env = {"STUB_DOCKER_DANGLING": "idle3", "STUB_DOCKER_VOLUMES_JSON": json.dumps(self.volumes),
+               "AGENT_CLEAN_STAGING": str(self.root / "staging"), "AGENT_CLEAN_DISKS": "", **{name: "" for name in ROOT_SETTINGS}}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "LOCK", str(self.root / "lock" / "run.lock")), \
+                mock.patch.object(self.m, "disks"), mock.patch.object(self.m, "dangling_volumes", side_effect=dangling), \
+                mock.patch.object(self.m, "BUDGET_SECONDS", 2, create=True), contextlib.redirect_stdout(out):
+            code = self.m.main(["docker-volumes", "--apply"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(self.calls("volume rm"), [], out.getvalue())
+
     def test_an_anonymous_volume_whose_newest_file_changed_1_day_ago_is_kept(self) -> None:
         # The file two levels down decides: every other entry is 11 days old.
         _ = self.volume("idle1", 1)
@@ -6155,6 +6178,104 @@ class InProcess(unittest.TestCase):
         self.assertEqual(code, 1, said)
         self.assertTrue((x / "sub" / "f").exists(), said)
         self.assertEqual(self.staged(), [])
+
+    def test_a_read_a_rejected_candidate_brought_counts_for_the_staged_ones(self) -> None:
+        # Sol's check of eabccd45: take() read /proc again for y, found y held, and returned before that
+        # read's holds by inode joined its batch's; x, staged before, went on a later read that no
+        # longer showed the process holding x/sub/f.
+        root, (x, y) = self.session_folders("x", "y")
+        st = os.stat(x / "sub" / "f")
+        reads: list[Any] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.m.Scan()
+            if len(reads) == 1:  # the read take() makes for y: x/sub/f by its inode, and y by its name
+                scan.inodes[(st.st_dev, st.st_ino)] = "a process holds x/sub/f by its inode"
+                scan.held.add(str(y))
+            scan.finish()
+            reads.append(scan)
+            return scan
+
+        out = io.StringIO()
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 3), \
+                mock.patch.object(self.m, "RECHECK_SET", True), contextlib.redirect_stdout(out):
+            step = self.m.Step("session-tmp", True)
+            self.assertTrue(step.first_read())
+            self.assertTrue(step.take(str(x), str(root)))
+            step.scan.taken = time.monotonic() - 10  # older than the guard age: y's take reads again
+            self.assertFalse(step.take(str(y), str(root)))
+            step.flush()
+        said = out.getvalue()
+        self.assertEqual(len(reads), 3, said)  # the first read, y's, and the batch's
+        self.assertTrue((x / "sub" / "f").exists() and (y / "sub" / "f").exists(), said)
+        self.assertEqual((step.removed, step.kept["held"]), (0, 2), said)
+        self.assertEqual(self.staged(), [])
+
+    def test_a_walk_that_waits_holds_no_handle_in_its_folder(self) -> None:
+        # Sol's check of eabccd45: a walk that stopped kept its listing open, and the next read of this
+        # machine's processes found this process holding the staged folder through it, so a slow folder
+        # was always moved back. A stopped walk keeps the rest of its listing in memory, no fd.
+        root, (x,) = self.session_folders("x")
+        out = io.StringIO()
+        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), self.listings(slow=x, delay=1.5), \
+                mock.patch.object(self.m, "WALK_SECONDS", 1, create=True), contextlib.redirect_stdout(out):
+            step = self.folders(x)
+        said = out.getvalue()
+        self.assertFalse(x.exists(), said)
+        self.assertEqual(step.removed, 1, said)
+        self.assertEqual(self.staged(), [])
+
+    def test_a_read_that_runs_past_its_end_anywhere_is_not_complete(self) -> None:
+        # Sol's check of eabccd45: the clock was read only between processes and not at the end, so a
+        # read whose last process ran past its end was only stale, and a table read on past it too.
+        with mock.patch.object(self.m, "GUARD_SECONDS", 0.2), mock.patch.object(self.m, "scan_host", side_effect=lambda scan: time.sleep(0.4)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            scan = self.m.scan_processes()
+        self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
+        scan = self.m.Scan()
+        scan.ends = time.monotonic() - 1  # its end has passed
+        added: list[Any] = []
+        self.m.read_fds(scan, lambda *args, **kwargs: added.append(args), f"/proc/{os.getpid()}/fd", f"/proc/{os.getpid()}/fdinfo", False)
+        self.assertEqual(added, [])
+
+    def test_a_stop_during_its_move_still_moves_a_folder_back(self) -> None:
+        # Sol's check of eabccd45: the folder was listed only after its move, so a SIGTERM right after
+        # the move left it staged and on no list.
+        root, (x,) = self.session_folders("x")
+        real_stage = self.m.stage
+
+        def stage(*args: Any) -> None:
+            real_stage(*args)
+            raise self.m.Terminated("SIGTERM from a test")  # the stop comes right after the move
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), \
+                mock.patch.object(self.m, "stage", side_effect=stage), contextlib.redirect_stdout(out):
+            code = self.m.run_steps(["session-tmp"], True, [], True, time.time(), {})
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertTrue((x / "sub" / "f").exists(), out.getvalue())
+        self.assertEqual(self.staged(), [])
+
+    def test_a_read_with_another_problem_fails_its_step_at_the_budget_too(self) -> None:
+        # Sol's check of eabccd45: a read that ended past the budget stopped its step without a failure
+        # whatever else was wrong with it, so a process it could not read was never said.
+        root, (x,) = self.session_folders("x")
+        self.m = load_agent_clean()  # its own live_read, not this class's stand-in
+
+        def processes() -> Any:
+            time.sleep(1.5)  # the 1 s budget runs out during the read
+            scan = self.m.Scan()
+            scan.problems.append("process 4242 could not be read whole: Permission denied")
+            scan.finish()
+            return scan
+
+        code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                   mock.patch.object(self.m, "disks"), mock.patch.object(self.m, "box_uid", return_value=os.getuid() or 1000),
+                                   mock.patch.object(self.m, "scan_processes", side_effect=processes), MIN_PROCESSES=0, MIN_FDS=0,
+                                   BUDGET_SECONDS=1)
+        self.assertEqual(code, 1, said)
+        self.assertIn("not complete (process 4242 could not be read whole", said)
+        self.assertTrue((x / "sub" / "f").exists(), said)
 
     def test_a_leftover_goes_back_even_when_its_root_has_gone(self) -> None:
         # Sol's fixture at 18f2df39: root/candidate was staged, then the emptied root went, and the
