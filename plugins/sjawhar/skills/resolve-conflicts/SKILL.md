@@ -24,10 +24,10 @@ The commands are git's. In a jj checkout, jj records conflicts in the commits an
    - Each path that `git diff --name-status $B <target-branch-tip>` marks `D` stays deleted, unless the change means to restore it and its description says so. `<target-branch-tip>` is the tip of the branch the change lands on, such as `origin/main`.
    - In files both sides changed, find hunks git merged without a conflict that your resolution dropped, docs included: taking one whole side discards the other's work.
    - Trace renamed or changed interfaces to consumers no compiler sees: string-keyed registries, import loaders, monkeypatch targets.
-   - Run focused tests while you fix. Before you publish, run the affected packages' syntax, type, lint and test commands as CI runs them, with the same test layout.
+   - If every hand resolution edits or deletes only comments or prose, publish at once and let CI check the merged tree; code that git merged without a conflict does not count. This excludes directive comments such as `//go:build`, `//go:embed`, `//go:generate`, `# type: ignore`, and shebangs, and any resolution that changes code, config, or test data. Run no test, vet, lint or build first, even though a check looks cheap: CI runs it on the push, and a local run only delays the push. Otherwise, run focused tests while you fix. Before you publish, run the affected packages' syntax, type, lint and test commands as CI runs them, with the same test layout.
    - Before you name a failure's cause, run the same commands in the same environment on `<target-branch-tip>`, the base your result goes on: the base's own failure is not yours.
    - Fix every failure before you publish, the base's own included, or state the fix it needs and get the user's explicit approval to leave it out. "Pre-existing" is not a resolution.
-5. Done when no conflict is left, every check in step 4 passes, the result is pushed, and `git log <target-branch-tip>..HEAD` has no commit that only undoes or repeats another.
+5. Done when no conflict is left, every applicable check in step 4 passes, the result is pushed, and `git log <target-branch-tip>..HEAD` has no commit that only undoes or repeats another.
 
 ## Stop and rethink before you
 

@@ -20,7 +20,13 @@
 
 ## Which checks
 
-Run the CI workflow's own commands for what the change reaches, outside the agent shell (below), within your machine's limits. Skip the full matrix, deploys and image builds. Name in `## Verification` each reached test this machine cannot run; the PR's CI run at the head is its result.
+For a change that edits only comments or prose, push at once and let CI check it. This excludes directive comments such as `//go:build`, `//go:embed`, `//go:generate`, `# type: ignore`, and shebangs, and any change to code, config, or test data. In a merge, the change is what you resolved by hand: code that git merged on its own does not count. Run no test, vet, lint or build first, even though a check looks cheap: CI runs it on the push, and a local run only delays the push.
+
+For other changes, run the CI workflow's own commands for what the change reaches, outside the agent shell (below), within your machine's limits. Skip the full matrix, deploys and image builds. Name in `## Verification` each reached test this machine cannot run; the PR's CI run at the head is its result.
+
+For other changes, until the PR is approved, run the tests the change reaches before each push. Push only on a pass; cite it.
+
+Push once per round (the whole change, or one review's or red run's fixes), never per fix or only to see CI.
 
 - **The tests the change reaches:** the lint, format and typecheck commands the workflow runs on the changed paths, the tests of each changed file, its callers' tests, and tests that list or count members (registries, inventories) that an addition, deletion, move or shared-factory argument touches. Search for a sibling entry and the old module name to find them. Where the build tool selects tests (Bazel), run its test of the targets the change reaches. When every render or import reads the changed config or helper, run the whole package once. Add browser or e2e suites for a frontend.
 
@@ -40,7 +46,7 @@ env -i HOME="$HOME" USER="$USER" PATH="$PATH" \
 
 - omp exports variables a CI runner does not have. `env -u <VARIABLE> <command>` reproduces a failure that one of them hides.
 - Anything that touches AWS or Bedrock: add `AWS_EC2_METADATA_DISABLED=true`, or the devbox instance role signs the calls.
-- After red CI, run the whole suite this way with `--no-fail-fast` before you push a fix.
+- After red CI, run the whole suite this way with `--no-fail-fast` before you push a fix, unless it is a comment-or-prose-only change as defined above.
 
 ## Labels
 

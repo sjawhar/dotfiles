@@ -17,7 +17,7 @@ Use the version control the repository's own `AGENTS.md` names. Commit only if t
 ## How you work
 
 - Read the surrounding code before writing any. Follow the conventions already there.
-- Make the change, then run whatever the project uses to check it: tests, typecheck, lint.
+- If the change edits only comments or prose, push it at once and let CI check it. This excludes directive comments such as `//go:build`, `//go:embed`, `//go:generate`, `# type: ignore`, and shebangs, and any change to code, config, or test data. In a merge, the change is what you resolved by hand: code that git merged on its own does not count. Run no test, vet, lint or build first, even though a check looks cheap: CI runs it on the push, and a local run only delays the push. Otherwise, run whatever the project uses to check the change: tests, typecheck, lint.
 - Green checks are evidence, not the goal. If the change has something runnable — a command,
   an app, an endpoint — run it and exercise the changed behavior end-to-end before reporting;
   tests only cover what their authors anticipated.
