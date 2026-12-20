@@ -226,9 +226,10 @@ kernel's record of what it holds (working directories, roots, open files, maps),
 those, and the age rules (a candidate unchanged for days) protect what it has not opened yet. A move back opens the old
 path's parent part by part from / without following a symlink, making a missing part again with mode 0700 (said, so a person can widen it); one it cannot move back
 (its old name taken) it reports, and it stays for the next. Once a batch is decided, the git record of
-each linked worktree a directory it removed held goes too, by name: `git worktree remove --force
---force` of the path the record names, as the repository's owner, read from the .git files the
-walk of the staged copy found. Never `git worktree prune`, which passes over a locked record for
+each linked worktree a directory it removed held goes too, by name: the record's own directory
+(<git dir>/worktrees/<name>, read from the .git files the walk of the staged copy found) removed
+as the repository's owner, never the path it names, which `git worktree remove` would delete with
+whatever is there when git runs. Never `git worktree prune`, which passes over a locked record for
 good and, from inside a box, takes every other box's live worktree for one whose folder is gone. A
 record whose path is there again stays, and so does every record of a worktree this run did not
 remove, one an earlier run or another step left staged included; one whose path cannot be looked up
@@ -3957,25 +3958,28 @@ class Step:
         self.put_back(self.slow, why)
 
     def forget_records(self) -> None:
-        """The git record of each linked worktree a directory this step removed held goes too: `git
-        worktree remove --force --force` of the path the record names, run as the repository's owner
-        (as_owner), which removes that record and no other. Every worktree an agent session adds is
-        locked (shims/git, AGENTC-431), and `git worktree prune` passes over a locked record for good:
-        on sami-devbox on 2026-12-19 two clones held 1,122 records of worktrees whose folders were
-        gone, this tool's and others'. A record whose path is there again stays: the folder came back,
-        or the one removed was a copy of it. One whose path cannot be looked up stays too, and fails the
-        step: only its absence (there) lets git remove it, with what is at that path. No record of a
-        worktree this run did not remove is touched, so one another step or run left staged, or one in a
-        box this host cannot see, keeps its record."""
+        """The git record of each linked worktree a directory this step removed held goes too: the
+        record's own directory (<git dir>/worktrees/<name>, checked by not_a_record) removed with `rm -rf
+        --one-file-system`, run as the repository's owner (as_owner). That removes the record and no
+        other, and never the path it names: `git worktree remove --force --force <path>` deletes
+        whatever is at that path when git runs, which a worktree that came back after the check below
+        would be. Every worktree an agent session adds is locked (shims/git, AGENTC-431), and `git
+        worktree prune` passes over a locked record for good: on sami-devbox on 2026-12-19 two clones
+        held 1,122 records of worktrees whose folders were gone, this tool's and others'. A record whose
+        path is there again stays: the folder came back, or the one removed was a copy of it. One whose
+        path cannot be looked up stays too, and fails the step. A worktree that comes back between that
+        check and the rm loses its record and keeps its files. No record of a worktree this run did not
+        remove is touched, so one another step or run left staged, or one in a box this host cannot see,
+        keeps its record."""
         removed, self.removed_staged = self.removed_staged, []
         for walk in removed:
-            if walk.records and BUDGET.spent():  # each git call takes up to GIT_SECONDS: none starts past the budget
+            if walk.records and BUDGET.spent():  # each rm of a record runs as the owner: none starts past the budget
                 say(f"{self.name}: the run's time budget is spent; the git records of the worktrees in {walk.path} stay")
                 continue
             if walk.unknown:
                 say(f"{self.name}: {walk.path} held what could not be read whole; the record of any worktree there stays")
             for admin in walk.records:
-                if BUDGET.spent():  # each git call takes up to GIT_SECONDS: none starts past the budget
+                if BUDGET.spent():  # each rm of a record runs as the owner: none starts past the budget
                     say(f"{self.name}: the run's time budget is spent; the git record {admin} stays")
                     break
                 tree = recorded_tree(admin)
@@ -3991,14 +3995,19 @@ class Step:
                     say(f"keep the git record of {tree}: it is there")
                     continue
                 common = os.path.dirname(os.path.dirname(admin))
-                r = as_owner(common, ["git", "--git-dir", common, "worktree", "remove", "--force", "--force", tree])
+                why = not_a_record(common, admin)
+                if why:
+                    say(f"FAILED: keep the git record {admin} of {tree}: {why}")
+                    self.ok = False
+                    continue
+                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin])
                 try:
                     left = there(admin)
                 except OSError:
                     left = True  # whether the record went cannot be told
                 if r is None or r.returncode != 0 or left:
                     said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run, or left the record"
-                    say(f"FAILED: `git worktree remove` of the record of {tree} in {common}: {said}")
+                    say(f"FAILED: removing the git record {admin} of {tree} in {common}: {said}")
                     self.ok = False
                 else:
                     say(f"forgot the git record of {tree} in {common}")
@@ -4372,6 +4381,28 @@ def recorded_tree(record: str) -> str | None:
     except OSError:
         return None
     return os.path.dirname(os.path.normpath(os.path.join(record, named))) if named else None
+
+
+def not_a_record(common: str, admin: str) -> str | None:
+    """Why ADMIN is not the record of a linked worktree in the git directory COMMON, or None when it
+    is: <COMMON>/worktrees/<name>, a directory and not a symlink, with a gitdir file and a commondir
+    file that leads back to COMMON, as `git worktree add` makes it. Only such a directory is removed
+    as a record (Step.forget_records)."""
+    if os.path.basename(os.path.dirname(admin)) != "worktrees" or os.path.dirname(os.path.dirname(admin)) != common:
+        return "it is not a directory of the repository's worktrees directory"
+    try:
+        st = os.lstat(admin)
+        if not stat.S_ISDIR(st.st_mode):
+            return "it is not a directory"
+        if not os.path.isfile(os.path.join(admin, "gitdir")):
+            return "it has no gitdir file"
+        with open(os.path.join(admin, "commondir"), "rb") as f:
+            back = os.fsdecode(f.readline().strip())
+        if not back or not os.path.samefile(os.path.join(admin, back), common):
+            return "its commondir file does not lead back to the repository"
+    except OSError as e:
+        return f"it cannot be read: {e}"
+    return None
 
 
 # --- dead directories (session-tmp, scratch-mktemp) ---------------------------------------------

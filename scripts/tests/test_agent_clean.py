@@ -7853,8 +7853,8 @@ class InProcess(unittest.TestCase):
         real_as_owner = self.m.as_owner
 
         def failing_remove(repo: str, args: list[str], timeout: int = 300) -> Any:
-            if args[-4:-1] == ["remove", "--force", "--force"]:
-                return subprocess.CompletedProcess(args, 128, "", "fatal: cannot remove\n")
+            if args[:2] == ["rm", "-rf"]:
+                return subprocess.CompletedProcess(args, 1, "", "rm: cannot remove\n")
             return real_as_owner(repo, args, timeout)
 
         out = io.StringIO()
@@ -7864,9 +7864,48 @@ class InProcess(unittest.TestCase):
             self.m.step_worktrees(step)
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
-        self.assertIn(f"FAILED: `git worktree remove` of the record of {trees / 'a'}", out.getvalue())
-        self.assertIn("fatal: cannot remove", out.getvalue())
+        self.assertIn(f"FAILED: removing the git record {main / '.git' / 'worktrees' / 'a'} of {trees / 'a'}", out.getvalue())
+        self.assertIn("rm: cannot remove", out.getvalue())
         self.assertEqual(self.records(main), ["a"], out.getvalue())
+
+    def test_a_worktree_that_comes_back_before_its_record_goes_keeps_its_files(self) -> None:
+        # Sol's review of 19092139: `git worktree remove --force --force <path>` deletes whatever is at
+        # the path when git runs. A live worktree that came back after the check that its path was
+        # gone (here: moved aside while its copy was removed, and back, with a process in it, right
+        # before the record's removal) was deleted with its uncommitted work. Only the record's own
+        # directory goes now; the worktree keeps its files.
+        repo = self.pushed_clone(self.root / "repo")
+        live = self.root / "live-wt"
+        aside = self.root / "aside"
+        _ = self.git("worktree", "add", "-q", str(live), cwd=repo)
+        _ = (live / "work.txt").write_text("uncommitted\n", encoding="utf-8")
+        root = self.root / "session-tmp"
+        root.mkdir()
+        copy = root / "copy"
+        _ = subprocess.run(["cp", "-a", str(live), str(copy)], check=True)
+        live.rename(aside)
+        real_as_owner = self.m.as_owner
+        holders: list[subprocess.Popen[bytes]] = []
+
+        def comes_back(repo_dir: str, args: list[str], timeout: int = 300) -> Any:
+            if not holders:
+                aside.rename(live)
+                holders.append(subprocess.Popen(["sleep", "infinity"], cwd=live))
+                self.addCleanup(holders[0].wait, CHILD_SECONDS)
+                self.addCleanup(holders[0].kill)
+            return real_as_owner(repo_dir, args, timeout)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            step = self.m.Step("session-tmp", True)
+            self.assertTrue(step.first_read())
+            self.assertTrue(step.take(str(copy), str(root)))
+            with mock.patch.object(self.m, "as_owner", side_effect=comes_back):
+                step.flush()
+        said = out.getvalue()
+        self.assertFalse(copy.exists(), said)
+        self.assertEqual(len(holders), 1, said)
+        self.assertTrue((live / "work.txt").exists(), said)
 
     # --- the git records of the worktrees a removed folder held (INFRA-9309) -----------------------
     # Every worktree an agent session adds is locked (shims/git, AGENTC-431), and `git worktree prune`
