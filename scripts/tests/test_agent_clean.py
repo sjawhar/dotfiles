@@ -6510,6 +6510,57 @@ class InProcess(unittest.TestCase):
         self.assertEqual(looked, [str(root / "a")], said)
         self.assertIn("worktrees: time budget reached; 2 folders left for the next run", said)
 
+    def test_root_expansion_stops_at_the_budget(self) -> None:
+        # Sol's check of 24d4048a: roots() expanded a step's glob and resolved every match whatever the
+        # budget. It looks at no further match once the budget is spent, and says so.
+        base = self.root / "sessions"
+        for n in range(30):
+            (base / f"s{n:02}" / "session-tmp").mkdir(parents=True)
+        real = os.path.realpath
+        resolved: list[str] = []
+
+        def realpath(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).startswith(f"{base}/"):
+                resolved.append(os.fsdecode(path))
+                time.sleep(0.1)  # 30 matches take 3 s to resolve
+            return real(path, *args, **kwargs)
+
+        code, said = self.run_main(["session-tmp"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": f"{base}/*/session-tmp"}),
+                                   mock.patch.object(self.m.os.path, "realpath", side_effect=realpath), BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(len(resolved), 20, said)
+        self.assertIn("AGENT_CLEAN_SESSION_ROOTS: time budget reached; the rest of its roots are left for the next run", said)
+
+    def test_a_search_for_running_builds_stops_at_the_budget(self) -> None:
+        # Sol's check of 24d4048a: whether a Go build runs (running) was read from every process
+        # whatever the budget. It reads no further process once the budget is spent, and the cache
+        # stays for the next run without failing the step.
+        proc = self.root / "proc"
+        for pid in range(1000, 1030):
+            (proc / str(pid)).mkdir(parents=True)
+            _ = (proc / str(pid) / "comm").write_text("bash\n", encoding="utf-8")
+        caches = self.root / "caches"
+        cache = caches / "cache1"
+        cache.mkdir(parents=True)
+        _ = (cache / "README").write_text(self.m.GO_README + "\n", encoding="utf-8")
+        _ = (cache / "trim.txt").write_text("1\n", encoding="utf-8")
+        real_open = open
+        read: list[str] = []
+
+        def slow_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).startswith(f"{proc}/"):
+                read.append(os.fsdecode(path))
+                time.sleep(0.1)  # 30 processes take 3 s to read
+            return real_open(path, *args, **kwargs)
+
+        code, said = self.run_main(["go-caches", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_GO_ROOTS": str(caches)}),
+                                   mock.patch.object(self.m, "open", side_effect=slow_open, create=True),
+                                   mock.patch.object(self.m, "PROC", str(proc)), BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(len(read), 20, said)
+        self.assertTrue(cache.exists(), said)
+
     def test_the_memory_pressure_wait_ends_at_the_budget(self) -> None:
         # Sol's check of 451f7ee8: a wait on memory pressure went on past the budget, up to
         # PRESSURE_WAIT, and then failed the run as paused out. It ends at the budget now: the folder

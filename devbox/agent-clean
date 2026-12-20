@@ -661,12 +661,27 @@ def roots(name: str) -> list[str]:
     none a symlink. ValueError, which fails the step, for one that is not an absolute path: a
     relative root would reach rm as given, against whatever the working directory is. OSError,
     which fails it too, for one that cannot be read or resolved (only a gone one is passed over): an
-    error is never taken for "not a symlink"."""
+    error is never taken for "not a symlink". Once the run's time budget is spent it looks at no
+    further path and gives the roots found so far, said."""
     found: list[str] = []
+
+    def stop() -> bool:
+        if not BUDGET.spent():
+            return False
+        say(f"{name}: time budget reached; the rest of its roots are left for the next run")
+        return True
+
     for word in root_words(name):
         if not os.path.isabs(word):
             raise ValueError(f"{name}: {word} is not an absolute path, so no root of it is used")
-        for path in sorted(glob.glob(word)):
+        paths: list[str] = []
+        for path in glob.iglob(word):
+            if stop():
+                return found
+            paths.append(path)
+        for path in sorted(paths):
+            if stop():
+                return found
             try:
                 st = os.lstat(path)
                 if stat.S_ISDIR(st.st_mode):
@@ -2893,7 +2908,7 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
 
 def running(predicate: str) -> tuple[list[str], list[str]]:
     """The processes of any user that PREDICATE ("go" or "bazel") matches, as "pid name", and why the
-    answer is not complete."""
+    answer is not complete: one reason is that the run's time budget ran out first (BUDGET_KEEP's)."""
     found: list[str] = []
     problems: list[str] = []
     try:
@@ -2901,6 +2916,8 @@ def running(predicate: str) -> tuple[list[str], list[str]]:
     except OSError as e:
         return found, [f"cannot list {PROC}: {e}"]
     for pid in pids:
+        if BUDGET.spent():
+            return found, [*problems, BUDGET_KEEP[1]]
         d = os.path.join(PROC, pid)
         try:
             with open(os.path.join(d, "comm"), "rb") as f:
@@ -4139,6 +4156,8 @@ def step_go_caches(step: Step) -> None:
 
     def no_build() -> Keep | None:
         builds, problems = running("go")
+        if problems == [BUDGET_KEEP[1]]:  # the budget ran out first: kept for the next run, nothing failed
+            return BUDGET_KEEP
         if problems:
             step.ok = False
             return ("unknown", f"cannot tell whether a Go build runs ({problems[0]})")
@@ -4161,6 +4180,8 @@ def bazel_running(base: str, at: str | None = None) -> Keep | None:
     it), read at AT, where BASE is staged, when given."""
     if os.path.basename(base) in ("cache", "install"):
         servers, problems = running("bazel")
+        if problems == [BUDGET_KEEP[1]]:  # the budget ran out first: kept for the next run, nothing failed
+            return BUDGET_KEEP
         if problems:
             return ("unknown", f"cannot tell whether a Bazel server runs ({problems[0]})")
         return ("running", f"a Bazel server runs ({', '.join(servers)})") if servers else None
