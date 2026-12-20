@@ -187,25 +187,39 @@ describe("the Python eval kernel's environment", () => {
 	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
 		// An Envoy or Dispatch call from an eval cell through `dispatch envoy-credential`, or any client
 		// that takes the broker route from its environment, carries a broker token only when it reaches
-		// the secrets broker, and these variables are the route (config.yml's eval comment says what each
-		// is: a URL, a kind, an audience, a path or a client id, not a secret). On 2026-12-20 eight
-		// Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables their omp parent
-		// had, so those calls carried no credential.
+		// the secrets broker, and these variables are the route: each one a launcher puts in a session's
+		// environment (agent-secrets/machine-route.sh, .bashrc, scripts/agent-secrets-session,
+		// scripts/agentbox, a person's session for AGENT_SECRETS_PROJECTS) and the broker client reads
+		// (legion packages/cipher-client/src/environment.ts, the agent-secrets CLI for the helper socket).
+		// Each is a URL, a kind, an audience, a path, a client id or project keys, not a secret. On
+		// 2026-12-20 eight Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables
+		// their omp parent had, so those calls carried no credential.
 		const brokerRoute = [
 			"AGENT_SECRETS_URL",
 			"DOTFILES_AGENT_SECRETS_URL",
 			"AGENT_SECRETS_MACHINE_IDENTITY",
 			"AGENT_SECRETS_MACHINE_AUDIENCE",
-			"AGENT_SECRETS_HELPER_SOCK",
+			"AGENT_SECRETS_MACHINE_TOKEN_FILE",
+			"AGENT_SECRETS_POOL_AUDIENCE",
+			"AGENT_SECRETS_POOL_ACCOUNT",
+			"AGENT_SECRETS_DEVICE_LOGIN_FILE",
 			"AGENT_SECRETS_SIGNIN_CLIENT_ID",
 			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
+			"AGENT_SECRETS_HELPER_SOCK",
 			"AGENT_SECRETS_KEY_DIR",
+			"AGENT_SECRETS_PROJECTS",
 		];
-		// The control: this setting admits none of these three credentials. It checks the setting, not
-		// omp's own denylist, which also refuses the provider keys but not ACTIONS_ID_TOKEN_REQUEST_TOKEN,
-		// the GitHub Actions bearer token agent-secrets/machine-route.sh reads beside the route: for it
-		// this setting is the only gate.
-		const credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+		// The control: this setting admits none of these credentials. It checks the setting, not omp's
+		// own denylist, which also refuses the provider keys but neither of the other two: for
+		// ACTIONS_ID_TOKEN_REQUEST_TOKEN, the GitHub Actions bearer token agent-secrets/machine-route.sh
+		// reads beside the route, and AGENT_SECRETS_SIGNIN_CLIENT_SECRET, the sign-in client's secret
+		// itself (legion packages/envoy/infra/aws/secretsbroker_service.go), this setting is the only gate.
+		const credentials = [
+			"ANTHROPIC_API_KEY",
+			"OPENAI_API_KEY",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET",
+		];
 		expect(await droppedByKernel(credentials)).toEqual(credentials);
 		expect(await droppedByKernel(brokerRoute)).toEqual([]);
 	});
