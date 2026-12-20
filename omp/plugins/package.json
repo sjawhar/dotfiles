@@ -7,8 +7,8 @@
     "@sjawhar/pi-envoy": "25.15.1",
     "@sjawhar/pi-legion": "27.0.0",
     "ctx-memory": "github:sjawhar/ctx-memory#v0.4.14",
-    "gws-accounts": "github:sjawhar/gws-accounts#v0.1.10",
-    "secretsd": "github:sjawhar/forward#v3.8.5",
+    "gws-accounts": "github:sjawhar/gws-accounts#v0.1.12",
+    "secretsd": "github:sjawhar/forward#v3.8.6",
     "superpowers": "github:obra/superpowers#v7.0.1"
   },
   "patchedDependencies": {
