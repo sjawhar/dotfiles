@@ -177,8 +177,8 @@ class BoundedLaunch(BoundedTestCase):
             def kill_and_name() -> None:
                 try:
                     self.launch(["/bin/sh", "-c", "kill -KILL $$"], timeout=60)
-                except AssertionError as error:
-                    named.append(str(error))
+                except Exception as error:  # an error other than the failure is named in the assertion below
+                    named.append(f"{type(error).__name__}: {error}")
 
             # In a thread, so a wait that never ends fails this case by name instead of holding the suite.
             runner = threading.Thread(target=kill_and_name, daemon=True)

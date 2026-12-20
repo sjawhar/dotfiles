@@ -47,10 +47,12 @@ LAUNCH_TIMEOUT = 120
 # count on either (systemd 255, src/core/cgroup.c, on_cgroup_oom_event and on_cgroup_empty_event), and either notice can
 # reach it after the command ended. Until then a read shows the scope active with Result=success. A single read named
 # an OOM kill a plain SIGKILL in 5 of 320 shims-tests runs from 2026-11-23 to 2026-11-30 (INFRA-6922). The first read
-# that shows the scope ended (inactive or failed) ends the wait, so only a scope that never ends waits this long; each
-# read keeps its own 60 s timeout. On ubuntu-24.04 runners the read that showed the end came at most 0.093 s after the
-# first read for 800 scopes under 8 parallel runs of the OOM test, and at most 0.32 s after it for 1,600 scopes under 32
-# (INFRA-2397). 30 s, as long as launch gives a killed command to close its pipes, leaves room for a much busier box.
+# that shows the scope ended (inactive or failed) ends the wait, so only a scope that does not end, or reads that keep
+# failing, wait this long; each read keeps its own 60 s timeout. On ubuntu-24.04 runners, with the timeout test before
+# the OOM test as the suite runs them, the first read showed an OOM-killed scope still active in 35 of 640 runs, and the
+# read that showed its end returned at most 0.103 s after the first read began; with 32 runs of the OOM test alone at a
+# time, at most 0.32 s (INFRA-2397). 30 s, as long as launch gives a killed command to close its pipes, leaves room for
+# a much busier box.
 SCOPE_RESULT_DEADLINE = 30
 
 
