@@ -2717,6 +2717,7 @@ def read_proc_child(ends: float) -> int:
     """The child's side of a read (scan_processes, `agent-clean --read-proc ENDS`): every process read
     (scan_host) until the monotonic clock reaches ENDS, and what it found written to stdout as JSON.
     Nothing else goes to stdout."""
+    _ = signal.pthread_sigmask(signal.SIG_SETMASK, set())  # the parent's blocked SIGTERM is not this one's
     out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     sys.stdout = sys.stderr
     scan = Scan()
@@ -2772,11 +2773,15 @@ def report_read(scan: Scan) -> Scan:
 def read_in_child(scan: Scan) -> None:
     """Run the read of SCAN in a child (scan_processes), and take in what it found."""
     DOING.now("reading /proc in a child process")
+    # Started with no code of its own before exec (no preexec_fn), and with the parent's SIGTERM (the
+    # SIGUSR1 that raises Terminated, take_sigterm) held back until the child is known, so a stop while
+    # it starts still kills it below.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     try:
         child = subprocess.Popen([*READER, repr(scan.ends)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, start_new_session=True,
-                                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
+                                 stderr=subprocess.PIPE, start_new_session=True)
     except OSError as e:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         scan.problems.append(f"the read of /proc could not start: {e}")
         return
     scan.reader = child.pid
@@ -2789,6 +2794,7 @@ def read_in_child(scan: Scan) -> None:
         _ = child.communicate()
 
     try:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         out, err = child.communicate(timeout=max(0.0, scan.ends - time.monotonic()))
     except subprocess.TimeoutExpired:
         kill()
@@ -4078,16 +4084,24 @@ def held_itself(path: str, scan: Scan | None) -> Keep | None:
 
 def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = ()) -> list[str]:
     """The directories under TOP, at most DEPTH below it, that MATCH, not descending into a match or
-    into a name in PRUNE; symlinks are not followed."""
+    into a name in PRUNE; symlinks are not followed. Each listing is read an entry at a time, and the
+    search stops, with what it found so far, once the run's time budget is spent."""
     found: list[str] = []
     stack = [(top, 0)]
     while stack:
         here, level = stack.pop()
         try:
-            entries = list(os.scandir(here))
+            with os.scandir(here) as it:
+                entries = []
+                for e in it:
+                    if BUDGET.spent():
+                        return sorted(found)
+                    entries.append(e)
         except OSError:
             continue
         for e in entries:
+            if BUDGET.spent():
+                return sorted(found)
             try:
                 if not e.is_dir(follow_symlinks=False):
                     continue
@@ -4130,7 +4144,9 @@ def step_go_caches(step: Step) -> None:
             return ("unknown", f"cannot tell whether a Go build runs ({problems[0]})")
         return ("running", f"a Go build runs ({', '.join(builds)})") if builds else None
 
-    for root, cache in caches:
+    for n, (root, cache) in enumerate(caches):
+        if budget_stops(step, len(caches) - n):
+            break
         why = no_build() or step.guarded(cache, step.scan)
         if why:
             step.keep(cache, why)
@@ -4170,12 +4186,17 @@ def step_bazel(step: Step) -> None:
         return
     for root in roots("AGENT_CLEAN_BAZEL_ROOTS"):
         try:
-            entries = sorted(e.path for e in os.scandir(root) if e.is_dir(follow_symlinks=False))
+            found = listed(step, root)
         except OSError as e:
             say(f"bazel: cannot read {root}: {e}")
             step.ok = False
             continue
-        for base in entries:
+        if found is None:
+            break
+        entries = [e.path for e in found if not BUDGET.spent() and e.is_dir(follow_symlinks=False)]
+        for n, base in enumerate(entries):
+            if budget_stops(step, len(entries) - n):
+                break
             shared = os.path.basename(base) in ("cache", "install")
             if not shared and not (os.path.isdir(os.path.join(base, "server")) or os.path.isdir(os.path.join(base, "execroot"))):
                 continue
@@ -4197,7 +4218,9 @@ def step_buck2(step: Step) -> None:
         return
     if not step.first_read(dry_as_user=True):
         return
-    for root, out in outs:
+    for n, (root, out) in enumerate(outs):
+        if budget_stops(step, len(outs) - n):
+            break
         why = step.guarded(out, step.scan)
         if why:
             step.keep(out, why)
@@ -4210,17 +4233,23 @@ def step_worktrees(step: Step) -> None:
     trees: list[tuple[str, str]] = []
     for root in roots("AGENT_CLEAN_WORKTREE_ROOTS"):
         try:
-            trees += sorted((root, e.path) for e in os.scandir(root)
-                            if e.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(e.path, ".git")))
+            found = listed(step, root)
         except OSError as e:
             say(f"worktrees: cannot read {root}: {e}")
             step.ok = False
+            continue
+        if found is None:
+            break
+        trees += [(root, e.path) for e in found
+                  if not BUDGET.spent() and e.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(e.path, ".git"))]
     if not trees:
         say("worktrees: no linked worktree found")
         return
     if not step.first_read(dry_as_user=True):
         return
-    for root, tree in trees:
+    for n, (root, tree) in enumerate(trees):
+        if budget_stops(step, len(trees) - n):
+            break
         why = step.guarded(tree, step.scan)
         if why:
             step.keep(tree, why)
@@ -4256,6 +4285,14 @@ def recorded_tree(record: str) -> str | None:
 # --- dead directories (session-tmp, scratch-mktemp) ---------------------------------------------
 
 
+def budget_stops(step: Step, left: int) -> bool:
+    """True, said, when the run's time budget is spent with LEFT folders of STEP's still to look at."""
+    if not BUDGET.spent():
+        return False
+    say(f"{step.name}: time budget reached; {left} folders left for the next run")
+    return True
+
+
 def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
     """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root. Once the run's
     time budget is spent it looks at no further entry, and says how many it left for the next run."""
@@ -4264,9 +4301,8 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
     cutoff = temp_cutoff()
     stopped = ""
     for n, (root, entry) in enumerate(entries):
-        if BUDGET.spent():
+        if budget_stops(step, len(entries) - n):
             stopped = f"; time budget reached; {len(entries) - n} folders left for the next run"
-            say(f"{step.name}: time budget reached; {len(entries) - n} folders left for the next run")
             break
         DOING.now(f"{step.name}: at folder {n + 1} of {len(entries)}, {entry}")
         why = step.guarded(entry, step.scan) or dir_age(entry, cutoff)
@@ -4315,6 +4351,8 @@ def step_session_tmp(step: Step) -> None:
         if found is None:
             return
         for e in found:
+            if BUDGET.spent():  # clean_folders then looks at nothing either
+                break
             if e.is_dir(follow_symlinks=False):
                 entries.append((root, e.path))
             else:
@@ -4334,6 +4372,8 @@ def step_scratch_mktemp(step: Step) -> None:
         if found is None:
             return
         for e in found:
+            if BUDGET.spent():  # clean_folders then looks at nothing either
+                break
             if e.name == SHARED_GOCACHE:
                 step.keep(e.path, SHARED_GOCACHE_KEEP)
             elif not e.is_dir(follow_symlinks=False):
@@ -4347,6 +4387,60 @@ def step_scratch_mktemp(step: Step) -> None:
 
 
 # --- stale-tmp ---------------------------------------------------------------------------------
+
+
+def walk_dirs(top: str, onerror: Callable[[OSError], None]) -> Iterator[tuple[str, list[str], list[str], int]]:
+    """os.fwalk(TOP, onerror=ONERROR, follow_symlinks=False), top down, as stale-tmp walks, with its
+    rules: a name is a directory's when it is one or a symlink to one; a directory is opened relative to
+    its parent's fd and entered only when it is the one its parent listed (device and inode), so a
+    symlink is never followed; an error opening TOP raises. Each yield is (path, directory names, other
+    names, fd), the directory names a caller may prune. But each listing is read one entry at a time,
+    the run's time budget checked before each, and nothing more is listed or yielded once it is spent;
+    a listing that fails goes to ONERROR."""
+    flags = os.O_RDONLY | os.O_NONBLOCK
+
+    def walk(fd: int, path: str) -> Iterator[tuple[str, list[str], list[str], int]]:
+        dirs: list[str] = []
+        files: list[str] = []
+        try:
+            with os.scandir(fd) as it:
+                for e in it:
+                    if BUDGET.spent():
+                        return
+                    try:
+                        (dirs if e.is_dir() else files).append(e.name)
+                    except OSError:
+                        try:
+                            if e.is_symlink():  # a dangling symlink
+                                files.append(e.name)
+                        except OSError:
+                            pass
+        except OSError as err:
+            onerror(err)
+            return
+        yield path, dirs, files, fd
+        for name in dirs:
+            if BUDGET.spent():
+                return
+            try:
+                listed_st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                child = os.open(name, flags, dir_fd=fd)
+            except OSError as err:
+                onerror(err)
+                continue
+            try:
+                if os.path.samestat(listed_st, os.stat(child)):
+                    yield from walk(child, os.path.join(path, name))
+            finally:
+                os.close(child)
+
+    top_st = os.stat(top, follow_symlinks=False)
+    top_fd = os.open(top, flags)
+    try:
+        if stat.S_ISDIR(top_st.st_mode) and os.path.samestat(top_st, os.stat(top_fd)):
+            yield from walk(top_fd, top)
+    finally:
+        os.close(top_fd)
 
 
 def still_at(dir_fd: int, path: str) -> bool:
@@ -4406,10 +4500,10 @@ def step_stale_tmp(step: Step) -> None:
                     found.append(c)
             return found
 
-        # os.fwalk opens each directory it enters and checks it is the one it listed, so a directory
+        # walk_dirs opens each directory it enters and checks it is the one it listed, so a directory
         # swapped for a symlink is not followed out of the root; each file is read and unlinked
         # relative to the directory it was listed in, never through a path.
-        for here, dirs, files, dir_fd in os.fwalk(root, onerror=unreadable, follow_symlinks=False):
+        for here, dirs, files, dir_fd in walk_dirs(root, unreadable):
             if not PACER.tick():
                 summary("; time budget reached; the rest is left for the next run" if BUDGET.reached else "; paused out on memory pressure")
                 return
@@ -4442,6 +4536,8 @@ def step_stale_tmp(step: Step) -> None:
                     continue
             entered: list[str] = []
             for name in dirs:
+                if BUDGET.spent():  # the walk lists nothing more (walk_dirs)
+                    break
                 path = os.path.join(here, name)
                 try:
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -4523,11 +4619,11 @@ def step_stale_tmp(step: Step) -> None:
                     say(f"stale-tmp: batch {batches}: {verb} {batch} files, {gb(batch_bytes)} GB; "
                         f"{step.removed} files, {gb(step.bytes)} GB in all; {scanned} files looked at")
                     batch_bytes = 0
-    summary()
+    summary("; time budget reached; the rest is left for the next run" if BUDGET.reached else "")
 
 
 def docker_json(args: list[str]) -> list[dict[str, object]]:
-    r = run(["docker", *args], timeout=600)
+    r = run(["docker", *args], timeout=min(600.0, max(1.0, BUDGET.left())))
     if r is None or r.returncode != 0:
         raise RuntimeError(f"docker {' '.join(args[:2])} failed: {r.stderr.strip() if r else 'could not run it'}")
     data = json.loads(r.stdout)
@@ -4548,13 +4644,20 @@ def registry_tag(tag: str, digests: list[str]) -> bool:
 def old_images(days: int) -> list[str]:
     """The references to remove: of each image no container, running or stopped, uses, built over
     DAYS days ago, with no :pin or :keep tag, its tags that a registry can give back (registry_tag),
-    or its id when it has no tag. RuntimeError when a Docker query fails."""
-    r = run(["docker", "ps", "-aq", "--no-trunc"], timeout=600)
+    or its id when it has no tag. RuntimeError when a Docker query fails. Once the run's time budget is
+    spent no query starts: none is removed then."""
+    if BUDGET.spent():
+        return []
+    r = run(["docker", "ps", "-aq", "--no-trunc"], timeout=min(600.0, max(1.0, BUDGET.left())))
     if r is None or r.returncode != 0:
         raise RuntimeError(f"docker ps -a failed: {r.stderr.strip() if r else 'could not run it'}")
     containers = r.stdout.split()
+    if BUDGET.spent():
+        return []
     used = {str(c.get("Image")) for c in docker_json(["inspect", *containers])} if containers else set()
-    r = run(["docker", "image", "ls", "-q", "--no-trunc"], timeout=600)
+    if BUDGET.spent():
+        return []
+    r = run(["docker", "image", "ls", "-q", "--no-trunc"], timeout=min(600.0, max(1.0, BUDGET.left())))
     if r is None or r.returncode != 0:
         raise RuntimeError(f"docker image ls failed: {r.stderr.strip() if r else 'could not run it'}")
     ids = sorted(set(r.stdout.split()))
@@ -4562,6 +4665,8 @@ def old_images(days: int) -> list[str]:
         return []
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     refs: list[str] = []
+    if BUDGET.spent():
+        return []
     for image in docker_json(["image", "inspect", *ids]):
         image_id = str(image.get("Id"))
         raw_tags, raw_digests = image.get("RepoTags"), image.get("RepoDigests")
@@ -4603,8 +4708,12 @@ def step_docker(step: Step) -> None:
     try:
         refs = old_images(days)
     except (RuntimeError, ValueError) as e:
+        if spent():  # a query the budget stopped fails nothing
+            return
         say(f"docker: remove no image: {e}")
         step.ok = False
+        return
+    if spent():
         return
     for i in range(0, len(refs), 20):
         group = refs[i:i + 20]
@@ -4638,7 +4747,7 @@ def dangling_volumes() -> set[str]:
 NO_SUCH_VOLUME = re.compile(r"no such volume", re.IGNORECASE)
 
 
-def inspect_volumes(names: list[str]) -> list[dict[str, object]]:
+def inspect_volumes(names: list[str]) -> list[dict[str, object]] | None:
     """`docker volume inspect` of NAMES, 100 at a time. A volume removed since it was listed is left
     out of the answer: Docker says "no such volume" for it, exits 1, and still answers the rest.
     RuntimeError on any other failure; None when the run's time budget ran out between two calls."""

@@ -1552,6 +1552,28 @@ class DockerVolumes(unittest.TestCase):
         self.assertEqual(self.calls("volume rm"), ["volume rm idle3a"], said)
         self.assertIn("keep volume idle3b: the run's time budget is spent; left for the next run", said)
 
+    def test_no_docker_image_query_starts_after_the_budget(self) -> None:
+        # Sol's check of 212fcbe0: the docker step's image queries (old_images) went on after the budget.
+        real_run = self.m.run
+        started: list[list[str]] = []
+
+        def run(args: list[str], *rest: Any, **kwargs: Any) -> Any:
+            started.append(args)
+            if args[:3] == ["docker", "ps", "-aq"]:
+                time.sleep(3)  # the list of containers uses up the 2 s budget
+            return real_run(args, *rest, **kwargs)
+
+        env = {"STUB_DOCKER_PSA": "c1", "STUB_DOCKER_IMAGES": "sha256:aa", "AGENT_CLEAN_STAGING": str(self.root / "staging"),
+               "AGENT_CLEAN_DISKS": "", **{name: "" for name in ROOT_SETTINGS}}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "LOCK", str(self.root / "lock" / "run.lock")), \
+                mock.patch.object(self.m, "disks"), mock.patch.object(self.m, "run", side_effect=run), \
+                mock.patch.object(self.m, "BUDGET_SECONDS", 2, create=True), contextlib.redirect_stdout(out):
+            code = self.m.main(["docker", "--apply"])
+        after = [a[:3] for a in started[[a[:3] for a in started].index(["docker", "ps", "-aq"]) + 1:]]
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual([a for a in after if a[:2] in (["docker", "inspect"], ["docker", "image"])], [], out.getvalue())
+
     def test_no_volume_inspect_starts_after_the_budget_runs_out_in_the_first_list(self) -> None:
         # Sol's check of 30fbefe6: the first `docker volume inspect` started whatever the budget, so a
         # slow first dangling list could be followed by a new call of up to 10 minutes.
@@ -5912,10 +5934,10 @@ class InProcess(unittest.TestCase):
 
     @contextlib.contextmanager
     def listings(self, slow: Path | None = None, delay: float = 0.0, fail: Path | None = None,
-                 entry_delay: float = 0.0) -> Iterator[Counter[str]]:
+                 entry_delay: float = 0.0, slow_fds: bool = False) -> Iterator[Counter[str]]:
         """os.scandir counted, each listing by the path its directory had before any staging; a listing
-        under SLOW takes DELAY seconds longer to begin and ENTRY_DELAY longer for each entry, and one of
-        FAIL's staged copy raises Terminated, as a SIGTERM does (take_sigterm)."""
+        under SLOW, or of an fd with SLOW_FDS, takes DELAY seconds longer to begin and ENTRY_DELAY longer
+        for each entry, and one of FAIL's staged copy raises Terminated, as a SIGTERM does (take_sigterm)."""
         counts: Counter[str] = Counter()
         real = os.scandir
 
@@ -5944,7 +5966,7 @@ class InProcess(unittest.TestCase):
             counts[where] += 1
             if fail is not None and where == str(fail) and Path(os.fsdecode(path)) != fail:
                 raise self.m.Terminated("SIGTERM from a test")
-            if slow is not None and (where == str(slow) or where.startswith(f"{slow}/")):
+            if (slow is not None and (where == str(slow) or where.startswith(f"{slow}/"))) or (slow_fds and isinstance(path, int)):
                 time.sleep(delay)
                 return Slow(real(path)) if entry_delay else real(path)
             return real(path)
@@ -6406,6 +6428,87 @@ class InProcess(unittest.TestCase):
         self.assertEqual(reads, [])
         self.assertFalse((marks / "reader").exists(), "a read started")
         self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
+
+    def test_a_stop_while_the_reader_starts_still_kills_it(self) -> None:
+        # Sol's check of 212fcbe0: a SIGTERM (Terminated) that came while the reader was being started
+        # left the parent before it knew the child, which then ran on. It is held back until the child
+        # is known, and then kills it.
+        reader, marks = self.stuck_reader()
+        real_popen = subprocess.Popen
+        main = threading.main_thread().ident
+        assert main is not None
+
+        def popen(*args: Any, **kwargs: Any) -> Any:
+            child = real_popen(*args, **kwargs)
+            for _ in range(100):  # the reader notes its pid and starts its own child
+                if (marks / "kid").exists():
+                    break
+                time.sleep(0.05)
+            signal.pthread_kill(main, signal.SIGUSR1)  # as take_sigterm's thread does on a SIGTERM
+            return child
+
+        put_back = self.m.take_sigterm()
+        try:
+            with mock.patch.object(self.m, "READER", reader, create=True), mock.patch.object(self.m, "GUARD_SECONDS", 30), \
+                    mock.patch.object(self.m.subprocess, "Popen", side_effect=popen), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(self.m.Terminated):
+                    _ = self.m.scan_processes()
+        finally:
+            put_back()
+        for name in ("reader", "kid"):
+            self.assertFalse(self.alive(int((marks / name).read_text(encoding="utf-8"))), f"its {name} still runs")
+
+    def test_stale_tmp_stops_listing_at_the_budget(self) -> None:
+        # Sol's check of 212fcbe0: os.fwalk read a directory's whole listing before the walk looked at
+        # the budget. Each listing is read an entry at a time now, the budget checked before each.
+        base = self.root / "stale"
+        base.mkdir()
+        for n in range(80):
+            _ = (base / f"f{n}").write_text("x", encoding="utf-8")
+        began = time.monotonic()
+        with self.listings(entry_delay=0.05, slow_fds=True):
+            code, said = self.run_main(["stale-tmp", "--apply"],
+                                       mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base),
+                                                                    "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}),
+                                       BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(time.monotonic() - began, 2.5, said)  # its 80 entries take 4 s to list
+        self.assertTrue(any(base.iterdir()), said)
+
+    def test_a_search_for_folders_stops_at_the_budget(self) -> None:
+        # Sol's check of 212fcbe0: the search for buck-out folders (find_dirs) read every listing whole
+        # whatever the budget. It reads an entry at a time now, the budget checked before each.
+        root = self.root / "src"
+        for n in range(80):
+            (root / f"repo{n}").mkdir(parents=True)
+        began = time.monotonic()
+        with self.listings(slow=root, entry_delay=0.05):
+            code, said = self.run_main(["buck2"], mock.patch.dict(os.environ, {"AGENT_CLEAN_BUCK_ROOTS": str(root)}),
+                                       BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(time.monotonic() - began, 2.5, said)  # its 80 entries take 4 s to list
+
+    def test_a_step_looks_at_no_further_folder_once_the_budget_is_spent(self) -> None:
+        # Sol's check of 212fcbe0: the worktrees, buck2, bazel and go-caches steps checked each folder
+        # (Step.guarded, a running build) after the budget ran out, until take() kept it. They stop at
+        # the budget now, as session-tmp does, and say how many folders they left.
+        root = self.root / "trees"
+        for name in ("a", "b", "c"):
+            (root / name).mkdir(parents=True)
+            _ = (root / name / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        looked: list[str] = []
+
+        def guarded(step: Any, path: str, scan: Any) -> Any:
+            looked.append(path)
+            time.sleep(3)  # the 2 s budget runs out while a is looked at
+            return ("held", "a test's process")
+
+        code, said = self.run_main(["worktrees"], mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(root)}),
+                                   mock.patch.object(self.m.Step, "guarded", autospec=True, side_effect=guarded),
+                                   BUDGET_SECONDS=2)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(looked, [str(root / "a")], said)
+        self.assertIn("worktrees: time budget reached; 2 folders left for the next run", said)
 
     def test_the_memory_pressure_wait_ends_at_the_budget(self) -> None:
         # Sol's check of 451f7ee8: a wait on memory pressure went on past the budget, up to
