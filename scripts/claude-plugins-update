@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Bring this machine's Claude Code plugins to what $DOTFILES_DIR/.claude/settings.json declares.
+
+Claude Code (CLAUDE_CONFIG_DIR=$DOTFILES_DIR/.claude, from .bashrc and scripts/cld) runs a copy of
+each plugin from .claude/plugins/cache, and moves the copy only on `claude plugin update` or its own
+background auto-update. That pass runs only in an interactive session, up to ten minutes after its
+first message. On sami-devbox it kept no marketplace current, not even claude-plugins-official,
+whose auto-update is on by default: on 2026-12-20 every catalog there was the one of 2026-11-17,
+and sessions read skills that named the deleted `secret-run`.
+
+A marketplace Claude Code has registered (plugins/known_marketplaces.json, its record) needs work
+when one of these holds:
+  - settings.json declares it under extraKnownMarketplaces with another source: a pin moved to a new
+    tag. Claude Code 2.1.316 then leaves it out of `claude plugin marketplace list` and answers
+    `claude plugin marketplace update` with "Marketplace '<name>' not found" until
+    `claude plugin marketplace add <repo>#<ref>` registers it again and fetches that tag, which this
+    script runs in the place of the update. It registers again only a github source of a repo and
+    an optional ref.
+  - its record says it was last fetched more than STALE_AFTER ago, or does not say when: a catalog
+    on a branch (claude-plugins-official, this repository's sjawhar) moves without a commit here,
+    and a plugin update that failed after its catalog was fetched is tried again then.
+  - it is this repository's own marketplace (.claude-plugin/marketplace.json), and an installed
+    plugin of it predates the last commit at HEAD under that plugin's directory or .claude-plugin/,
+    so a skill change reaches Claude Code at the first move that brings it.
+Work is `claude plugin marketplace update <name>`, which fetches its catalog (the declared tag of a
+pinned one), then `claude plugin update <id>` for each user-scope plugin of it. Each fetch and
+update costs a Claude Code process: at a load of 1,500 on sami-devbox, one run over all five
+marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with nothing to do runs
+none. A marketplace that settings.json declares and Claude Code has not registered is left to
+Claude Code, which registers it at a session's start and installs its enabled plugins: this script
+installs nothing.
+
+Every command runs even when another fails; the run prints each failure and exits 1. A machine with
+no `claude` on PATH gets one line and exit 0. scripts/dotfiles-sync's tools step runs it for
+~/.dotfiles alone, so `dotfiles-sync local` and dotfiles-publish run it after each move. The run
+leaves .claude/settings.json, which this repository tracks, as it found it (Claude.put_back).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import cast
+
+NAME = "claude-plugins-update"
+STALE_AFTER = timedelta(hours=24)
+# The keys of a declared source that a `claude plugin marketplace add` argument can carry.
+GITHUB_KEYS = {"source", "repo", "ref"}
+JsonObject = dict[str, object]
+
+
+def as_object(value: object) -> JsonObject:
+    """VALUE when it is a JSON object, else an empty one."""
+    return cast(JsonObject, value) if isinstance(value, dict) else {}
+
+
+def read_object(path: Path) -> JsonObject:
+    """The JSON object in PATH; an empty one when there is no file."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    found = cast(object, json.loads(text))
+    if not isinstance(found, dict):
+        raise ValueError(f"{path} holds no JSON object")
+    return cast(JsonObject, found)
+
+
+def installed(config: Path) -> dict[str, JsonObject]:
+    """The user-scope record of each installed plugin, by id (plugins/installed_plugins.json)."""
+    records = as_object(read_object(config / "plugins" / "installed_plugins.json").get("plugins"))
+    found: dict[str, JsonObject] = {}
+    for plugin, entries in records.items():
+        for entry in map(as_object, cast(list[object], entries) if isinstance(entries, list) else []):
+            if entry.get("scope") == "user":
+                found[plugin] = entry
+    return found
+
+
+def log(text: str) -> None:
+    print(f"{NAME}: {text}", flush=True)
+
+
+class Claude:
+    """Runs `claude` on one configuration directory and keeps its settings.json as it found it."""
+
+    def __init__(self, config: Path) -> None:
+        self.env: dict[str, str] = {**os.environ, "CLAUDE_CONFIG_DIR": str(config)}
+        self.settings: Path = config / "settings.json"
+        self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
+        self.failures: list[str] = []
+
+    def run(self, args: list[str]) -> bool:
+        """Run `claude ARGS`; on failure record it, its status and the last lines of its output."""
+        result = subprocess.run(
+            ["claude", *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+        )
+        self.put_back()
+        shown = "`claude " + " ".join(args) + "`"
+        if result.returncode == 0:
+            log(f"{shown} passed")
+            return True
+        tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-5:])
+        self.failures.append(f"{shown} exited {result.returncode}: {tail}")
+        log(f"{shown} exited {result.returncode}:\n{tail}")
+        return False
+
+    def put_back(self) -> None:
+        """Undo Claude Code's rewrite of settings.json, which here is the tracked .claude/settings.json.
+
+        `claude plugin marketplace add` writes the marketplace it adds into the user settings, and
+        Claude Code 2.1.316 writes the whole file again in its own key order and indentation: on
+        2026-12-20 a run left the permissions block of .claude/settings.json reordered, an edit nobody
+        made. Bytes that hold the same JSON as before the call go back to how they were; any other
+        change stays as it is, and is a failure.
+        """
+        if self.held is None:
+            return
+        try:
+            now = self.settings.read_bytes()
+        except OSError as error:
+            self.failures.append(f"{self.settings}: {error}")
+            return
+        if now == self.held:
+            return
+        try:
+            same = cast(object, json.loads(now)) == cast(object, json.loads(self.held))
+        except ValueError:
+            same = False
+        if not same:
+            self.failures.append(f"{self.settings} changed during the run; left as it is")
+            log(f"{self.settings} changed during the run; left as it is")
+            self.held = now
+            return
+        target = self.settings.resolve()
+        temporary = target.with_name(f".{target.name}.{os.getpid()}")
+        _ = temporary.write_bytes(self.held)
+        shutil.copymode(target, temporary)
+        _ = temporary.replace(target)
+        log(f"put {self.settings} back as it was: Claude Code wrote the same settings in its own form")
+
+
+def same_source(declared: JsonObject, registered: JsonObject) -> bool:
+    """True when the registration has every field of the declaration, and the same ref or none."""
+    return all(registered.get(key) == declared.get(key) for key in {*declared, "ref"})
+
+
+def fetched_long_ago(record: JsonObject, now: datetime) -> str | None:
+    """Why RECORD's catalog is stale, or None when it was fetched within STALE_AFTER."""
+    try:
+        when = datetime.fromisoformat(str(record.get("lastUpdated")))
+    except ValueError:
+        return "its record says no time it was fetched"
+    if when.tzinfo is None or now - when > STALE_AFTER:
+        return f"it was last fetched at {record.get('lastUpdated')}"
+    return None
+
+
+def behind_checkout(dotfiles: Path, paths: list[str], plugins: dict[str, JsonObject]) -> str | None:
+    """Why an installed plugin of this repository's marketplace predates HEAD under PATHS, or None."""
+    last = subprocess.run(
+        ["git", "-C", str(dotfiles), "log", "-1", "--format=%H", "HEAD", "--", *paths],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+    )
+    if last.returncode != 0:
+        return f"`git log` in {dotfiles} exited {last.returncode}"
+    change = last.stdout.strip()
+    if not change:
+        return None
+    for plugin, record in plugins.items():
+        sha = str(record.get("gitCommitSha") or "")
+        if not sha:
+            return f"{plugin} records no commit"
+        held = subprocess.run(
+            ["git", "-C", str(dotfiles), "merge-base", "--is-ancestor", change, sha],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        if held.returncode != 0:
+            return f"{plugin} is at {sha[:12]}, which lacks {change[:12]}, the last change under {' '.join(paths)}"
+    return None
+
+
+def main() -> int:
+    dotfiles = Path(os.environ.get("DOTFILES_DIR") or Path(__file__).resolve().parents[1])
+    config = dotfiles / ".claude"
+    if shutil.which("claude") is None:
+        log("no claude on PATH; Claude Code plugins not updated")
+        return 0
+    try:
+        claude = Claude(config)
+        declared = as_object(read_object(config / "settings.json").get("extraKnownMarketplaces"))
+        registered = read_object(config / "plugins" / "known_marketplaces.json")
+        own = read_object(dotfiles / ".claude-plugin" / "marketplace.json")
+        before = installed(config)
+    except (OSError, ValueError) as error:
+        log(f"Claude Code plugins not updated: {error}")
+        return 1
+    own_plugins = cast(list[object], own.get("plugins")) if isinstance(own.get("plugins"), list) else []
+    own_paths = [".claude-plugin"] + [
+        source.removeprefix("./") for source in (as_object(p).get("source") for p in own_plugins)
+        if isinstance(source, str) and source.removeprefix("./") not in ("", ".")
+    ]
+
+    now = datetime.now(timezone.utc)
+    done: set[str] = set()
+    for name, record in registered.items():
+        record = as_object(record)
+        have = as_object(record.get("source"))
+        want = as_object(as_object(declared.get(name)).get("source"))
+        plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
+        moved = bool(want) and not same_source(want, have)
+        why = (
+            f"declared as {want}, registered as {have}" if moved
+            else fetched_long_ago(record, now)
+            or (behind_checkout(dotfiles, own_paths, plugins) if name == own.get("name") else None)
+        )
+        if why is None:
+            continue
+        log(f"{name}: {why}")
+        if moved:
+            if want.get("source") != "github" or not set(want) <= GITHUB_KEYS or not want.get("repo"):
+                claude.failures.append(f"{name}: registered as {have}, declared as {want}")
+                log(f"{name}: only a github source of a repo and a ref is registered again")
+                continue
+            target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
+            fetch = ["plugin", "marketplace", "add", target]
+        else:
+            fetch = ["plugin", "marketplace", "update", name]
+        if not claude.run(fetch):
+            continue
+        done.add(name)
+        for plugin in plugins:
+            _ = claude.run(["plugin", "update", plugin])
+
+    try:
+        after = installed(config)
+    except (OSError, ValueError) as error:
+        claude.failures.append(str(error))
+        after = {}
+    for plugin in sorted(before.keys() | after.keys()):
+        old, new = before.get(plugin, {}).get("version"), after.get(plugin, {}).get("version")
+        if old != new:
+            log(f"{plugin}: {old} -> {new}")
+    if claude.failures:
+        log(f"{len(claude.failures)} failed")
+        return 1
+    log(f"{len(done)} of {len(registered)} marketplaces fetched; the others needed nothing")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

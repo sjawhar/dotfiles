@@ -83,13 +83,15 @@
     "knives": {
       "source": {
         "source": "github",
-        "repo": "sjawhar/knives"
+        "repo": "sjawhar/knives",
+        "ref": "v7.4.0"
       }
     },
     "gws-accounts": {
       "source": {
         "source": "github",
-        "repo": "sjawhar/gws-accounts"
+        "repo": "sjawhar/gws-accounts",
+        "ref": "v0.1.12"
       }
     },
     "legion-plugins": {
