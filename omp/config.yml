@@ -561,8 +561,10 @@ codexResets:
 # helper socket; a box's or pod's key directory; the session's name and
 # projects; PERSON_SIGNIN_TRADE; and DOTFILES_AGENT_SECRETS_URL, broker-url.sh's
 # record that lets a changed broker.env replace an inherited URL. Legion sets
-# PERSON_SIGNIN_TRADE=off on each pane and its controller, which share the
-# operator's HOME, so they trade this machine's identity and not the operator's
+# PERSON_SIGNIN_TRADE=off on each pane and its controller. The controller and a
+# pane that runs as the operator share the operator's HOME, where the sign-in
+# record lives (a pane that runs as its own user has that user's HOME), and the
+# setting makes them trade this machine's identity and not the operator's
 # sign-in; without it an eval cell there would act in Dispatch as the operator
 # while the bash tool would not. None of them holds a secret: a secret stays in
 # the file a path names. No AGENT_SECRETS_ prefix, so
