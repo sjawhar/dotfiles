@@ -165,7 +165,7 @@ class Fixture:
     def __exit__(self, *exc: object) -> None:
         self.tmp.cleanup()
 
-    def run(self, *args: str, env_extra: dict[str, str] | None = None, reason: str | None = "INFRA-4748: the IAM policy of gs://theorem-build-io") -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, env_extra: dict[str, str] | None = None, reason: str | None = "INFRA-4748: the IAM policy of gs://theorem-build-io", drop: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "HOME": str(self.tmpdir),
@@ -177,6 +177,8 @@ class Fixture:
         if reason is not None:
             env["GCLOUD_READER_REASON"] = reason
         env.update(env_extra or {})
+        for name in drop:
+            env.pop(name, None)
         return subprocess.run([str(self.script), *args], env=env, capture_output=True, text=True, timeout=30)
 
     def client_argv(self) -> list[str]:
@@ -210,7 +212,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertNotIn("METADATA_READ", argv)
 
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self) -> None:
-        """omp's eval kernel and a unit pass no AGENT_SECRETS_URL on, and the client refuses without one."""
+        """A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one."""
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         with Fixture(SCRIPT) as f:
             result = f.run("storage", "buckets", "list")
@@ -220,6 +222,16 @@ class GcloudReaderTest(unittest.TestCase):
             result = f.run("storage", "buckets", "list", env_extra={"AGENT_SECRETS_URL": "https://broker.example.test"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), "https://broker.example.test")
+
+    def test_the_client_gets_broker_env_s_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self) -> None:
+        """A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, and an eval kernel has
+        DOTFILES_DIR only if its omp has it: the script still loads broker-url.sh and the broker.env of its own checkout."""
+        committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
+        with Fixture(SCRIPT) as f:
+            self.assertFalse((f.tmpdir / ".dotfiles").exists())
+            result = f.run("storage", "buckets", "list", drop=("DOTFILES_DIR",))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), committed)
 
     def test_a_copy_without_the_ttl_fails_the_ttl_check(self) -> None:
         """The negative control of the --ttl case: the broker refuses a request with no lifetime."""

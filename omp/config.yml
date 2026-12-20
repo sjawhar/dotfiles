@@ -548,6 +548,38 @@ codexResets:
 # PLAYWRIGHT_SKIP_BROWSER_GC a `playwright install` from an eval cell deletes
 # every browser whose links it cannot read in the browsers directory agent boxes
 # share (.bashrc says why); on 2026-11-21 a fresh kernel had none of the eight.
+# dispatch://INFRA-7414: an Envoy or Dispatch call from an eval cell through
+# `dispatch envoy-credential`, or any client that takes the broker route from
+# its environment, carries a broker token only when that client reaches the
+# secrets broker. The route to it is named here variable by variable: every
+# variable the broker client reads (BROKER_VARIABLES in legion
+# packages/cipher-client/src/environment.ts; the agent-secrets CLI for the helper
+# socket) except the github-actions pair below and HOME and XDG_STATE_HOME, which
+# the kernel has already. They are the broker URL; the machine's identity kind,
+# audience, token file, pool audience and account and device-login file; the
+# sign-in client's id and secret file, sign-in directory, issuer and person; the
+# helper socket; a box's or pod's key directory; the session's name and
+# projects; PERSON_SIGNIN_TRADE; and DOTFILES_AGENT_SECRETS_URL, broker-url.sh's
+# record that lets a changed broker.env replace an inherited URL. Legion sets
+# PERSON_SIGNIN_TRADE=off on each pane and its controller. The controller and a
+# pane that runs as the operator share the operator's HOME, where the sign-in
+# record lives (a pane that runs as its own user has that user's HOME), and the
+# setting makes them trade this machine's identity and not the operator's
+# sign-in; without it an eval cell there would act in Dispatch as the operator
+# while the bash tool would not. None of them holds a secret: a secret stays in
+# the file a path names. No AGENT_SECRETS_ prefix, so
+# AGENT_SECRETS_SIGNIN_CLIENT_SECRET, the one name that does hold a secret (set
+# only in the broker server's own container), stays out, as does the
+# github-actions kind's ACTIONS_ID_TOKEN_REQUEST_TOKEN. On 2026-12-20 eight
+# Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables
+# their omp parent had, so those calls went with no credential.
+# DOTFILES_DIR (same issue) names the dotfiles checkout where it is not
+# ~/.dotfiles: a pod of Sami's image keeps it at /opt/sami/dotfiles, and its omp
+# gets DOTFILES_DIR from the image's launcher (devpods/omp-real in
+# theorem-labs/sami). The broker credential commands of gws/accounts.json and
+# mailbox.toml load "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh":
+# from an eval cell with no DOTFILES_DIR, where there is no ~/.dotfiles, they
+# would stop at that line before they ask the broker.
 eval:
   envPassthrough:
     names:
@@ -571,6 +603,25 @@ eval:
       - PLAYWRIGHT_SKIP_BROWSER_GC
       - PUPPETEER_CACHE_DIR
       - NPM_CONFIG_PREFIX
+      - DOTFILES_AGENT_SECRETS_URL
+      - DOTFILES_DIR
+      - AGENT_SECRETS_URL
+      - AGENT_SECRETS_MACHINE_IDENTITY
+      - AGENT_SECRETS_MACHINE_AUDIENCE
+      - AGENT_SECRETS_MACHINE_TOKEN_FILE
+      - AGENT_SECRETS_POOL_AUDIENCE
+      - AGENT_SECRETS_POOL_ACCOUNT
+      - AGENT_SECRETS_DEVICE_LOGIN_FILE
+      - AGENT_SECRETS_SIGNIN_CLIENT_ID
+      - AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE
+      - AGENT_SECRETS_HELPER_SOCK
+      - AGENT_SECRETS_KEY_DIR
+      - AGENT_SECRETS_PROJECTS
+      - AGENT_SECRETS_SESSION
+      - AGENT_SECRETS_SIGNIN_DIR
+      - AGENT_SECRETS_PERSON
+      - AGENT_SECRETS_SIGNIN_ISSUER
+      - PERSON_SIGNIN_TRADE
     prefixes:
       - DISPATCH_
       - ENVOY_

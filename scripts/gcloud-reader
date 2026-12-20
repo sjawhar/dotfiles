@@ -61,9 +61,16 @@ if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
     echo "gcloud-reader: set GCLOUD_READER_REASON to the issue key and each object the command reads ('INFRA-1234: the IAM policy of gs://theorem-build-io')" >&2
     exit 2
   }
-  # The client needs AGENT_SECRETS_URL, which omp's eval kernel and a unit do not pass on.
+  # The client needs AGENT_SECRETS_URL, which a unit may lack, and an eval kernel has only if its omp had it.
+  # broker-url.sh and its broker.env come from DOTFILES_DIR, else from this script's own checkout, not
+  # ~/.dotfiles: a pod of Sami's image keeps its dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles,
+  # and an eval kernel has DOTFILES_DIR only if its omp has it. Not exported: only broker-url.sh reads it.
+  if [ -z "${DOTFILES_DIR:-}" ]; then
+    DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
+    DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
+  fi
   # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
-  . "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
+  . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
   GCLOUD_READER_INNER=1 exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" --as "$as" -- "$@"
 fi
 

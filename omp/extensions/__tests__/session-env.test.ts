@@ -183,6 +183,62 @@ describe("the Python eval kernel's environment", () => {
 		const unset = sessionVariables.filter(name => !new RegExp(`\\bexport\\b[^\\n]*\\b${name}=`).test(launchers));
 		expect(unset).toEqual([]);
 	});
+
+	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
+		// An Envoy or Dispatch call from an eval cell through `dispatch envoy-credential`, or any client
+		// that takes the broker route from its environment, carries a broker token only when it reaches
+		// the secrets broker, and these variables are the route: every variable the broker client reads
+		// (BROKER_VARIABLES in legion packages/cipher-client/src/environment.ts, and the helper socket the
+		// agent-secrets CLI reads) except the GitHub Actions pair below and HOME and XDG_STATE_HOME, which
+		// omp passes on already. Each is a URL, a kind, an audience, a path, a client id, a name, an email,
+		// project keys or "off", not a secret. PERSON_SIGNIN_TRADE=off, which Legion sets on each pane and
+		// its controller, keeps a process from trading the sign-in of the person whose HOME it shares:
+		// without it an eval cell there would act in Dispatch as that person while the bash tool would not.
+		// On 2026-12-20 eight Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables
+		// their omp parent had, so those calls carried no credential.
+		const brokerRoute = [
+			"AGENT_SECRETS_URL",
+			"DOTFILES_AGENT_SECRETS_URL",
+			"AGENT_SECRETS_MACHINE_IDENTITY",
+			"AGENT_SECRETS_MACHINE_AUDIENCE",
+			"AGENT_SECRETS_MACHINE_TOKEN_FILE",
+			"AGENT_SECRETS_POOL_AUDIENCE",
+			"AGENT_SECRETS_POOL_ACCOUNT",
+			"AGENT_SECRETS_DEVICE_LOGIN_FILE",
+			"AGENT_SECRETS_SIGNIN_CLIENT_ID",
+			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
+			"AGENT_SECRETS_HELPER_SOCK",
+			"AGENT_SECRETS_KEY_DIR",
+			"AGENT_SECRETS_PROJECTS",
+			"AGENT_SECRETS_SESSION",
+			"AGENT_SECRETS_SIGNIN_DIR",
+			"AGENT_SECRETS_PERSON",
+			"AGENT_SECRETS_SIGNIN_ISSUER",
+			"PERSON_SIGNIN_TRADE",
+		];
+		// The control: this setting admits none of these credentials. It checks the setting, not omp's
+		// own denylist, which also refuses the provider keys but neither of the other two: for
+		// ACTIONS_ID_TOKEN_REQUEST_TOKEN, the GitHub Actions bearer token agent-secrets/machine-route.sh
+		// reads beside the route, and AGENT_SECRETS_SIGNIN_CLIENT_SECRET, the sign-in client's secret
+		// itself (legion packages/envoy/infra/aws/secretsbroker_service.go), this setting is the only gate.
+		const credentials = [
+			"ANTHROPIC_API_KEY",
+			"OPENAI_API_KEY",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET",
+		];
+		expect(await droppedByKernel(credentials)).toEqual(credentials);
+		expect(await droppedByKernel(brokerRoute)).toEqual([]);
+	});
+
+	test("admits DOTFILES_DIR, so a command run from an eval cell finds the dotfiles of its omp", async () => {
+		// A pod of Sami's image keeps its dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles; its omp
+		// gets DOTFILES_DIR from the image's launcher (devpods/omp-real in theorem-labs/sami). The broker
+		// credential commands of gws/accounts.json and mailbox.toml load
+		// "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh": from an eval cell with no
+		// DOTFILES_DIR, where there is no ~/.dotfiles, they would stop at that line and never ask the broker.
+		expect(await droppedByKernel(["DOTFILES_DIR"])).toEqual([]);
+	});
 });
 
 describe("the identity a session exports", () => {
