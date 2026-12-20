@@ -7,6 +7,7 @@ description: |
   Full tool access; finishes the task it is handed and reports with evidence.
 model:
   - "openai-codex/gpt-6.1-sol:xhigh"
+  - "openai/gpt-6.1-sol:xhigh"
 color: green
 ---
 

@@ -7,6 +7,8 @@ description: |
   reports with evidence.
 model:
   - "openai-codex/gpt-6-astra:xhigh"
+  - "openai-codex/gpt-6.1-sol:xhigh"
+  - "openai/gpt-6.1-sol:xhigh"
 color: green
 ---
 
