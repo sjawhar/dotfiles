@@ -2765,6 +2765,10 @@ session_env() {
     # this variable, and only a box made after the change, so a host shell and a box started
     # before it behave exactly as before.
     e+=(-e "AGENTBOX_TMUX_GUARD_SOCK=/run/user/$UID_/tmux/tmux-$BOX_UID/default")
+    # DOTFILES_DIR is this checkout, bound at its own path (mount_args). The image's omp launcher
+    # sets it to the image's copy, /opt/sami/dotfiles, for the box's omp and what that omp starts, so
+    # shims/omp in a box takes the checkout it is in instead: the box shares the machine's ~/.omp,
+    # and the paths a launch writes there must be ones the machine has.
     e+=(-e "HOME=$HOME" -e USER=ubuntu -e "TERM=${TERM:-xterm-256color}" -e "DOTFILES_DIR=$DOTFILES_DIR")
     local cache="$BOX_CACHE_ROOT/$box"
     e+=(-e "AGENTBOX_CACHE=$cache" -e "XDG_CACHE_HOME=$cache")
