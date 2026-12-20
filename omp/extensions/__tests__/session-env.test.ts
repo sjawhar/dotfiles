@@ -288,11 +288,13 @@ describe("the Python eval kernel's environment", () => {
 			ACTIONS_ID_TOKEN_REQUEST_TOKEN: "a GitHub Actions bearer credential",
 			HOME: "omp's own fixed allowlist passes it, which droppedByKernel does not model",
 			AGENT_SECRETS_TRADE_ATTEMPT_MS: "for tests only (legion cipher-client token-client.ts); no launcher sets it",
+			AGENT_SECRETS_RENEW_TEST_SECOND: "for tests only (legion cipher-client settings-file.ts); not a client route",
 		};
 		expect(await droppedByKernel(["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"])).toEqual([
 			"ACTIONS_ID_TOKEN_REQUEST_URL",
 			"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 		]);
+		expect(await droppedByKernel(["AGENT_SECRETS_RENEW_TEST_SECOND"])).toEqual(["AGENT_SECRETS_RENEW_TEST_SECOND"]);
 		expect((await droppedByKernel(names)).filter(name => !Object.hasOwn(staysOut, name))).toEqual([]);
 	});
 
