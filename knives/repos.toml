@@ -438,3 +438,7 @@ upstream = "https://github.com/CoqHott/univalent_parametricity"
 origin = "https://github.com/theorem-labs/univalent_parametricity"
 base = "master"
 ledger = "sjawhar/.knives-ledger"
+
+[repos.nats-server]
+upstream = "https://github.com/nats-io/nats-server"
+origin = "https://github.com/sjawhar/nats-server"
