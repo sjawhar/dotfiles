@@ -200,8 +200,16 @@ at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header 
 `agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp scratch-mktemp
 stale-tmp --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
-(`TimeoutStartSec`). `docker-volumes` runs first: a later step that pauses out on memory pressure,
-or runs into that limit, would otherwise keep it from running at all.
+(`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
+its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc` or `rm`), a
+walk or `rm` under way stops, what a step staged and has not decided goes back, each step says what it
+left ("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0.
+On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,000 directories for
+3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
+(`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:
+walking ..., staged, for the inodes processes hold: 600 s, 81234 entries"). `docker-volumes` runs
+first: a later step that pauses out on memory pressure, or runs out of the budget, would otherwise
+keep it from running at all.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
@@ -231,19 +239,27 @@ host root process (systemd services, dockerd, a command run with sudo) could sti
 the judging read and the `rm` and lose its working directory; the owner accepts that, since agents
 run as the box user and a Sysbox box's root is not the host's. A step stages its
 candidates in batches of up to 20, under names that carry their whole old paths, and one read of
-`/proc` begun after the batch's last move decides each: removed, or moved back. A directory goes only
-after a read begun after its move and still within the guard age when its `rm` starts: 60 s, or the
-first read's time and half again plus 10 s when that is longer. A run that ends in between leaves it
-staged, and the next removing run moves it back; the step says the age it uses. The floors and the
-limits are settings (`devbox/agent-clean`'s header).
+`/proc` begun after the batch's last move decides each: removed, or moved back. Each staged directory
+is walked once in a run, after that read, for an object a process holds by its inode; every later
+read is checked against the inodes that walk kept, with no new walk. A walk that passes 10 minutes
+(`AGENT_CLEAN_WALK_SECONDS`) leaves its directory staged, its walk where it stopped, and the step
+decides the rest of the batch and goes on; at the step's end that walk goes on from where it
+stopped, with what is left of the budget. A directory goes only after a read begun after its move
+and still within the guard age when its `rm` starts: 60 s, or the first read's time and half again
+plus 10 s when that is longer. A run stopped in between (systemd's SIGTERM, an error) moves back
+each directory it has not decided before it ends. Right before its `rm` a staged directory takes a
+name that says its `rm` began (`<pid>.removing-<random>.<path>`): a run that ends during the `rm`
+leaves it so, and the next removing run finishes removing it, with no walk and no read of `/proc`,
+never moving part of a tree back; it moves back anything else left staged. The step says the age it
+uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
 directories `stale-tmp` did not enter and why, the free and total bytes of `/mnt/scratch` and
-`/mnt/nvme` before and after, and what came of the run's notice (`told`). `journalctl -u
-agent-clean` has every line it printed.
+`/mnt/nvme` before and after, what came of the run's notice (`told`), and whether the run reached its
+time budget (`budget_reached`). `journalctl -u agent-clean` has every line it printed.
 
-A step that raises, or a run systemd stops at its time limit, still writes its line, with the error, and still speaks; the run then exits 1.
+A step that raises, or a run systemd stops at its time limit, moves back what it staged and had not decided, still writes its line, with the error, and still speaks; the run then exits 1.
 
 It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
 15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
