@@ -239,6 +239,47 @@ describe("the Python eval kernel's environment", () => {
 		// DOTFILES_DIR, where there is no ~/.dotfiles, they would stop at that line and never ask the broker.
 		expect(await droppedByKernel(["DOTFILES_DIR"])).toEqual([]);
 	});
+
+	test("admits every variable the pinned broker client reads, or says why one stays out", async () => {
+		// The route test above names the broker variables by hand. This one reads the list the broker
+		// client itself keys on, BROKER_VARIABLES, from the @sjawhar/pi-envoy release omp/plugins pins
+		// (its bundled dist/envoy.js; the package exports nothing else), so a release that reads a new
+		// variable fails here until eval.envPassthrough names it or the exclusions below say why not.
+		// CI fetches that release into omp/plugins/node_modules (.github/workflows/omp-extensions-test.yml);
+		// on a dev box `bun install` in omp/plugins puts it there.
+		const plugins = path.join(import.meta.dir, "..", "..", "plugins");
+		const pinned = (await Bun.file(path.join(plugins, "package.json")).json()).dependencies["@sjawhar/pi-envoy"];
+		const client = path.join(plugins, "node_modules", "@sjawhar", "pi-envoy");
+		expect(existsSync(path.join(client, "package.json"))).toBe(true);
+		expect((await Bun.file(path.join(client, "package.json")).json()).version).toBe(pinned);
+		const bundle = await Bun.file(path.join(client, "dist", "envoy.js")).text();
+		const list = bundle.match(/^var BROKER_VARIABLES = \[\n([\s\S]*?)\n\];$/m);
+		expect(list).not.toBeNull();
+		const unresolved: string[] = [];
+		const read = (list?.[1] ?? "")
+			.split(",")
+			.map(entry => entry.trim())
+			.filter(entry => entry !== "")
+			.map(entry => {
+				if (entry.startsWith('"')) return JSON.parse(entry) as string;
+				const constant = bundle.match(new RegExp(`^var ${entry} = ("[A-Z][A-Z0-9_]*");$`, "m"));
+				if (constant === null) unresolved.push(entry);
+				return constant === null ? entry : (JSON.parse(constant[1]) as string);
+			});
+		expect(unresolved).toEqual([]);
+		// A list that parsed to nothing has checked nothing: 20 at pi-envoy 25.15.1.
+		expect(read.length).toBeGreaterThanOrEqual(20);
+		const staysOut: Record<string, string> = {
+			ACTIONS_ID_TOKEN_REQUEST_URL: "half of the github-actions identity; useless without the token",
+			ACTIONS_ID_TOKEN_REQUEST_TOKEN: "a GitHub Actions bearer credential",
+			HOME: "omp's own fixed allowlist passes it, which droppedByKernel does not model",
+		};
+		expect(await droppedByKernel(["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"])).toEqual([
+			"ACTIONS_ID_TOKEN_REQUEST_URL",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		]);
+		expect((await droppedByKernel(read)).filter(name => !(name in staysOut))).toEqual([]);
+	});
 });
 
 describe("the identity a session exports", () => {
