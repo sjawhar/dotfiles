@@ -1543,6 +1543,26 @@ class DockerVolumes(unittest.TestCase):
         self.assertEqual(self.calls("volume rm"), ["volume rm idle3a"], said)
         self.assertIn("keep volume idle3b: the run's time budget is spent; left for the next run", said)
 
+    def test_no_volume_inspect_starts_after_the_budget_runs_out_in_the_first_list(self) -> None:
+        # Sol's check of 30fbefe6: the first `docker volume inspect` started whatever the budget, so a
+        # slow first dangling list could be followed by a new call of up to 10 minutes.
+        _ = self.volume("idle3", 3)
+        real_dangling = self.m.dangling_volumes
+
+        def dangling() -> Any:
+            time.sleep(3)  # the first list uses up the 2 s budget
+            return real_dangling()
+
+        env = {"STUB_DOCKER_DANGLING": "idle3", "STUB_DOCKER_VOLUMES_JSON": json.dumps(self.volumes),
+               "AGENT_CLEAN_STAGING": str(self.root / "staging"), "AGENT_CLEAN_DISKS": "", **{name: "" for name in ROOT_SETTINGS}}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "LOCK", str(self.root / "lock" / "run.lock")), \
+                mock.patch.object(self.m, "disks"), mock.patch.object(self.m, "dangling_volumes", side_effect=dangling), \
+                mock.patch.object(self.m, "BUDGET_SECONDS", 2, create=True), contextlib.redirect_stdout(out):
+            code = self.m.main(["docker-volumes", "--apply"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(self.calls("volume inspect"), [], out.getvalue())
+
     def test_no_volume_rm_starts_after_the_budget_runs_out_in_its_last_check(self) -> None:
         # Sol's check of eabccd45: the check right before a volume's rm (the dangling list, asked
         # again) could use up the budget, and a new `docker volume rm` still started.
@@ -5880,12 +5900,33 @@ class InProcess(unittest.TestCase):
         return os.path.join(self.m.quarantined_from(str(self.staging / rel[0])) or rel[0], *rel[1:])
 
     @contextlib.contextmanager
-    def listings(self, slow: Path | None = None, delay: float = 0.0, fail: Path | None = None) -> Iterator[Counter[str]]:
+    def listings(self, slow: Path | None = None, delay: float = 0.0, fail: Path | None = None,
+                 entry_delay: float = 0.0) -> Iterator[Counter[str]]:
         """os.scandir counted, each listing by the path its directory had before any staging; a listing
-        under SLOW takes DELAY seconds longer, and one of FAIL's staged copy raises Terminated, as a
-        SIGTERM does (take_sigterm)."""
+        under SLOW takes DELAY seconds longer to begin and ENTRY_DELAY longer for each entry, and one of
+        FAIL's staged copy raises Terminated, as a SIGTERM does (take_sigterm)."""
         counts: Counter[str] = Counter()
         real = os.scandir
+
+        class Slow:
+            def __init__(self, it: Any) -> None:
+                self.it = it
+
+            def __iter__(self) -> Any:
+                return self
+
+            def __next__(self) -> Any:
+                time.sleep(entry_delay)
+                return next(self.it)
+
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *_: Any) -> None:
+                self.it.close()
+
+            def close(self) -> None:
+                self.it.close()
 
         def scandir(path: Any = ".") -> Any:
             where = self.origin(path) if not isinstance(path, int) else ""
@@ -5894,6 +5935,7 @@ class InProcess(unittest.TestCase):
                 raise self.m.Terminated("SIGTERM from a test")
             if slow is not None and (where == str(slow) or where.startswith(f"{slow}/")):
                 time.sleep(delay)
+                return Slow(real(path)) if entry_delay else real(path)
             return real(path)
 
         with mock.patch("os.scandir", side_effect=scandir):
@@ -5974,7 +6016,9 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.staged(), [])
         removed = [line.split()[-1] for line in said.splitlines() if line.startswith("agent-clean: removed ")]
         self.assertEqual(removed, [str(a), str(y), str(x)], said)
-        self.assertEqual({d: counts[d] for d in directories}, dict.fromkeys(directories, 1))
+        listed = {d: counts[d] for d in directories}
+        self.assertTrue(all(listed.values()), listed)
+        self.assertLessEqual(sum(listed.values()), len(directories) + 1, listed)  # the one it stopped in, once more
         self.assertEqual((counts[str(a)], counts[str(a / "sub")]), (1, 1))
 
     def test_a_walk_that_waits_keeps_what_its_batch_reads_held(self) -> None:
@@ -6109,6 +6153,51 @@ class InProcess(unittest.TestCase):
                 scan.release_netns()
         self.assertEqual(fallback.call_count, 0)
         self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
+
+    def test_a_read_cut_at_its_end_in_a_namespace_pass_has_that_problem_only(self) -> None:
+        # Sol's check of 30fbefe6: a pass over every thread that ran into the read's end left its own
+        # sentence beside SCAN_LATE, so a read cut only by the budget looked like one with another
+        # problem, and failed its step.
+        scan = self.m.Scan()
+        scan.ends = time.monotonic() + 0.3
+        r, w = os.pipe()
+        os.close(w)
+        scan.netns_handles["net:[4026539999]"] = r  # release_netns closes it
+
+        def threads_in(namespaces: Any, ends: float = 0.0) -> Any:
+            time.sleep(0.5)  # the read's end passes during the pass
+            return {}, "the read of /proc ran past its end"
+
+        with mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "threads_in", side_effect=threads_in):
+            try:
+                self.m.namespace_tables(scan, {"net:[4026539999]": [(str(self.root / "gone" / "task" / "1"), "0")]})
+            finally:
+                scan.release_netns()
+        self.assertEqual(len(scan.problems), 1, scan.problems)
+        self.assertIn("ran past", scan.problems[0])
+
+    def test_a_map_read_stops_at_the_read_end(self) -> None:
+        # Sol's check of 30fbefe6: the read's end was checked in a process's fd table but not in its maps.
+        scan = self.m.Scan()
+        scan.ends = time.monotonic() - 1  # its end has passed
+        added: list[Any] = []
+        me = f"/proc/{os.getpid()}"
+        self.m.read_maps(scan, lambda *args, **kwargs: added.append(args), me, me, False)
+        self.assertEqual(added, [])
+
+    def test_a_walk_stopped_at_the_budget_does_not_read_its_listing_on(self) -> None:
+        # Sol's check of 30fbefe6: a walk that stopped read the rest of the listing under way into memory
+        # before it returned, with no look at the clock, so a slow listing ran on past the budget.
+        root, (x,) = self.session_folders("x")
+        for n in range(80):
+            _ = (x / f"f{n}").write_text("x", encoding="utf-8")
+        began = time.monotonic()
+        with self.listings(slow=x, entry_delay=0.05):
+            code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                       BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertTrue((x / "f79").exists(), said)
+        self.assertLess(time.monotonic() - began, 2.5, said)  # its 80 entries take 4 s to list
 
     def test_the_budget_is_checked_before_each_listing_of_empty_directories(self) -> None:
         # Sol's check of a2f3fb6a: the walk looked at the clock only between entries, so a folder of

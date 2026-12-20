@@ -248,7 +248,8 @@ is walked once in a run, after that read, for an object a process holds by its i
 read is checked against the inodes that walk kept, with no new walk. A walk that passes 10 minutes
 (`AGENT_CLEAN_WALK_SECONDS`) leaves its directory staged, its walk where it stopped, and the step
 decides the rest of the batch and goes on; at the step's end that walk goes on from where it
-stopped, with what is left of the budget. A directory goes only after a read begun after its move
+stopped, with what is left of the budget (it holds no handle in the folder while it waits: the
+directory it stopped in is listed again, the names it had looked at passed over). A directory goes only after a read begun after its move
 and still within the guard age when its `rm` starts: 60 s, or the first read's time and half again
 plus 10 s when that is longer. A run stopped in between (systemd's SIGTERM, an error) moves back
 each directory it has not decided before it ends. Right before its `rm` a staged directory takes a
