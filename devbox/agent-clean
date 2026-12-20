@@ -1409,6 +1409,8 @@ def add_unix_sockets(scan: Scan, table: str) -> None:
 def add_unix_table(scan: Scan, data: bytes) -> None:
     """The path each socket in DATA, a unix socket table as /proc/<pid>/net/unix gives it, is bound to."""
     for line in data.decode(errors="replace").splitlines()[1:]:
+        if scan.late():  # not complete: its step removes nothing on it
+            return
         parts = line.split(None, 7)
         if len(parts) == 8:
             scan.add(parts[7], "file")
@@ -2061,6 +2063,8 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
             raise Changed(f"{fd_dir} changed while it was read: {why}")
         scan.fds += len(to_read)
         for n in to_read:  # read before the bound below: a handle may have moved to any of them
+            if scan.late():  # not complete: its step removes nothing on it
+                return
             read[n] = read_fd(scan, add, os.path.join(fd_dir, n), os.path.join(info_dir, n), settling)
         distinct.update(to_read)
         if len(distinct) > most:

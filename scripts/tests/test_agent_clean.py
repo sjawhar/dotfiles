@@ -6185,6 +6185,17 @@ class InProcess(unittest.TestCase):
         self.m.read_maps(scan, lambda *args, **kwargs: added.append(args), me, me, False)
         self.assertEqual(added, [])
 
+    def test_a_socket_table_read_stops_at_the_read_end(self) -> None:
+        # Sol's check of 17279b7e: each row of a unix socket table had its path resolved past the read's
+        # end, the host's table and each namespace's.
+        scan = self.m.Scan()
+        scan.ends = time.monotonic() - 1  # its end has passed
+        table = b"Num       RefCount Protocol Flags    Type St Inode Path\n" + b"".join(
+            b"0000000000000000: 00000002 00000000 00010000 0001 01 %d /run/held/agent%d.sock\n" % (4242 + n, n) for n in range(3))
+        with mock.patch.object(scan, "add") as add:
+            self.m.add_unix_table(scan, table)
+        self.assertEqual(add.call_count, 0)
+
     def test_a_walk_stopped_at_the_budget_does_not_read_its_listing_on(self) -> None:
         # Sol's check of 30fbefe6: a walk that stopped read the rest of the listing under way into memory
         # before it returned, with no look at the clock, so a slow listing ran on past the budget.
