@@ -563,6 +563,12 @@ codexResets:
 # pair stays out: its token is a bearer credential. On 2026-12-20 eight Python
 # runners on sami-devbox had none of the six AGENT_SECRETS_ variables their omp
 # parent had, so those calls went with no credential.
+# DOTFILES_DIR (same issue) names the dotfiles checkout where it is not
+# ~/.dotfiles: a pod of Sami's image keeps it at /opt/sami/dotfiles, and its omp
+# gets DOTFILES_DIR from the image's launcher (devpods/omp-real in
+# theorem-labs/sami). The broker credential commands of gws/accounts.json and
+# mailbox.toml load "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh",
+# which stopped a call from an eval cell there before it asked the broker.
 eval:
   envPassthrough:
     names:
@@ -587,6 +593,7 @@ eval:
       - PUPPETEER_CACHE_DIR
       - NPM_CONFIG_PREFIX
       - DOTFILES_AGENT_SECRETS_URL
+      - DOTFILES_DIR
     prefixes:
       - DISPATCH_
       - ENVOY_

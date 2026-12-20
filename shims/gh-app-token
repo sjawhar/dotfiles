@@ -651,8 +651,8 @@ def client_command() -> tuple[list[str], dict[str, str]]:
     shims (mise_environment). DOTFILES_DIR is this checkout where the caller names none, so
     BROKER_URL_SH loads the broker.env beside it: without it the file reads $HOME/.dotfiles, which a
     pod of Sami's image does not have (its dotfiles are at /opt/sami/dotfiles), and omp's eval kernel
-    passes no DOTFILES_DIR on (and, before omp/config.yml admitted it, no AGENT_SECRETS_URL), so a
-    git push from an eval cell there got no token."""
+    passed neither DOTFILES_DIR nor AGENT_SECRETS_URL on before omp/config.yml admitted them, so a git
+    push from an eval cell there got no token."""
     environment = {**os.environ, **mise_environment()}
     environment["PATH"] = os.pathsep.join(part for part in (environment.get("PATH", ""), str(mise_shims())) if part)
     if not environment.get("DOTFILES_DIR"):

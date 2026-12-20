@@ -224,8 +224,8 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), "https://broker.example.test")
 
     def test_the_client_gets_broker_env_s_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self) -> None:
-        """A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, and omp's eval
-        kernel passes no DOTFILES_DIR: the script still loads broker-url.sh and the broker.env of its own checkout."""
+        """A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, and an eval kernel has
+        DOTFILES_DIR only if its omp has it: the script still loads broker-url.sh and the broker.env of its own checkout."""
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         with Fixture(SCRIPT) as f:
             self.assertFalse((f.tmpdir / ".dotfiles").exists())
