@@ -186,11 +186,11 @@ describe("the Python eval kernel's environment", () => {
 
 	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
 		// An Envoy or Dispatch call from an eval cell through `dispatch envoy-credential`, or any client
-		// that takes the broker route from its environment, carries a broker token only when it reaches the secrets broker,
-		// and these variables are the route (config.yml's eval comment says what each is: a URL, a kind,
-		// an audience, a path or a client id, not a secret). On 2026-12-20 eight Python runners on
-		// sami-devbox had none of the six AGENT_SECRETS_ variables their omp parent had, so those calls
-		// carried no credential.
+		// that takes the broker route from its environment, carries a broker token only when it reaches
+		// the secrets broker, and these variables are the route (config.yml's eval comment says what each
+		// is: a URL, a kind, an audience, a path or a client id, not a secret). On 2026-12-20 eight
+		// Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables their omp parent
+		// had, so those calls carried no credential.
 		const brokerRoute = [
 			"AGENT_SECRETS_URL",
 			"DOTFILES_AGENT_SECRETS_URL",
@@ -208,6 +208,15 @@ describe("the Python eval kernel's environment", () => {
 		const credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
 		expect(await droppedByKernel(credentials)).toEqual(credentials);
 		expect(await droppedByKernel(brokerRoute)).toEqual([]);
+	});
+
+	test("admits DOTFILES_DIR, so a command run from an eval cell finds the dotfiles of its omp", async () => {
+		// A pod of Sami's image keeps its dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles; its omp
+		// gets DOTFILES_DIR from the image's launcher (devpods/omp-real in theorem-labs/sami). The broker
+		// credential commands of gws/accounts.json and mailbox.toml load
+		// "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh": run from an eval cell with no
+		// DOTFILES_DIR there, they stop at that line and never ask the broker.
+		expect(await droppedByKernel(["DOTFILES_DIR"])).toEqual([]);
 	});
 });
 
