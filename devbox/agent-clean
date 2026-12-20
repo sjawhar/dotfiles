@@ -231,7 +231,8 @@ each linked worktree a directory it removed held goes too, by name: `git worktre
 walk of the staged copy found. Never `git worktree prune`, which passes over a locked record for
 good and, from inside a box, takes every other box's live worktree for one whose folder is gone. A
 record whose path is there again stays, and so does every record of a worktree this run did not
-remove, one an earlier run or another step left staged included. stale-tmp unlinks single files
+remove, one an earlier run or another step left staged included; one whose path cannot be looked up
+stays too, and fails the step. stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -3962,9 +3963,10 @@ class Step:
         locked (shims/git, AGENTC-431), and `git worktree prune` passes over a locked record for good:
         on sami-devbox on 2026-12-19 two clones held 1,122 records of worktrees whose folders were
         gone, this tool's and others'. A record whose path is there again stays: the folder came back,
-        or the one removed was a copy of it. No record of a worktree this run did not remove is
-        touched, so one another step or run left staged, or one in a box this host cannot see, keeps
-        its record."""
+        or the one removed was a copy of it. One whose path cannot be looked up stays too, and fails the
+        step: only its absence (there) lets git remove it, with what is at that path. No record of a
+        worktree this run did not remove is touched, so one another step or run left staged, or one in a
+        box this host cannot see, keeps its record."""
         removed, self.removed_staged = self.removed_staged, []
         for walk in removed:
             if walk.records and BUDGET.spent():  # each git call takes up to GIT_SECONDS: none starts past the budget
@@ -3979,12 +3981,22 @@ class Step:
                 tree = recorded_tree(admin)
                 if tree is None:
                     continue  # no such record any more, or it names no worktree
-                if os.path.lexists(tree):
+                try:
+                    present = there(tree)
+                except OSError as e:
+                    say(f"FAILED: keep the git record of {tree}: whether it is there cannot be told: {e}")
+                    self.ok = False
+                    continue
+                if present:
                     say(f"keep the git record of {tree}: it is there")
                     continue
                 common = os.path.dirname(os.path.dirname(admin))
                 r = as_owner(common, ["git", "--git-dir", common, "worktree", "remove", "--force", "--force", tree])
-                if r is None or r.returncode != 0 or os.path.lexists(admin):
+                try:
+                    left = there(admin)
+                except OSError:
+                    left = True  # whether the record went cannot be told
+                if r is None or r.returncode != 0 or left:
                     said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run, or left the record"
                     say(f"FAILED: `git worktree remove` of the record of {tree} in {common}: {said}")
                     self.ok = False

@@ -6981,6 +6981,40 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.records(main), ["b"], out.getvalue())
         self.assertIn(f"removed {trees / 'b'} (its rm began in an earlier run)", out.getvalue())
 
+    def test_a_worktree_whose_path_cannot_be_looked_up_keeps_its_record(self) -> None:
+        # A review of 93823900: forget_records took a worktree path it could not look up
+        # (os.path.lexists is False on any error) for one gone. The folder removed was a copy of a live
+        # worktree, its .git naming that worktree's record, so an EACCES on the live one's lstat let
+        # `git worktree remove --force --force` delete it with its uncommitted work. The record stays
+        # now, the worktree with it, and the step fails.
+        repo = self.pushed_clone(self.root / "repo")
+        live = self.root / "live-wt"
+        _ = self.git("worktree", "add", "-q", str(live), cwd=repo)
+        _ = (live / "work.txt").write_text("uncommitted\n", encoding="utf-8")
+        root = self.root / "session-tmp"
+        root.mkdir()
+        copy = root / "copy"
+        _ = subprocess.run(["cp", "-a", str(live), str(copy)], check=True)
+        real_lstat = os.lstat
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.fsdecode(path).rstrip("/") == str(live):
+                raise OSError(errno.EACCES, "Permission denied")
+            return real_lstat(path, *args, **kwargs)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            step = self.m.Step("session-tmp", True)
+            self.assertTrue(step.first_read())
+            self.assertTrue(step.take(str(copy), str(root)))
+            with mock.patch("os.lstat", side_effect=lstat):
+                step.flush()
+        said = out.getvalue()
+        self.assertFalse(copy.exists(), said)
+        self.assertTrue((live / "work.txt").exists(), said)
+        self.assertFalse(step.ok, said)
+        self.assertIn(f"FAILED: keep the git record of {live}: whether it is there cannot be told", said)
+
     def worktree_rm_fails(self, trees: Path, drop_git: bool, *patches: Any) -> tuple[Any, str]:
         """Run the worktree step on a and b of TREES with b's rm failing (after removing b's .git, with
         DROP_GIT), under PATCHES; the step and what it said."""
