@@ -17,7 +17,7 @@
   2. `pr-preflight` for a new PR; the rest of `maintaining-fork-pr` for an open one.
   3. The project's conventions: its contributing guide, and the size and form of its recently merged PRs.
   4. The feedback its maintainers would predictably give: read every maintainer comment on our PRs to that project, and make the change answer it before they ask.
-- A reply to maintainer review, and the code change or push that answers it (a force-push that replaces the commits as they asked included), goes out once it passes the gate, with no ask. A new PR's description, or a rewrite of an open PR's description, goes to Sami first, as an ask in `outside-message`'s form and as the `upstream-batch` rule says.
+- A reply to maintainer review, and the code change or push that answers it (a force-push that replaces the commits as they asked included), goes out once it passes the gate, with no ask. A new PR's description, or a rewrite of an open PR's description, goes to Sami first, as an ask in `outside-message`'s form and as the `upstream-batch` rule says, only when `outside-message` says the message needs his approval: Oh My Pi, and a repository where we already have pull requests of our own, need none.
 - Upstream commits keep their `Omp-Session` trailer. Do not ask Sami whether to keep it.
 
 ## The upstream PR description
