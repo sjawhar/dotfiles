@@ -25,8 +25,13 @@
 # repository removed, so an update that adds, changes or deletes a timer takes effect without
 # devbox/install.sh: the devbox runs no dotfiles-follow. Only for ~/.dotfiles, whose list it
 # reads; elsewhere the step says it armed nothing, and a failure stops nothing below. Then
-# `mise install` in the checkout, then `bun install --frozen-lockfile` in omp/plugins when its
-# package.json is there, with the mise
+# `scripts/claude-plugins-update`, which brings Claude Code's plugins (CLAUDE_CONFIG_DIR is
+# ~/.dotfiles/.claude) to what .claude/settings.json declares: it registers a marketplace again
+# where its pin moved, fetches each catalog and updates each installed plugin (its header says
+# why Claude Code's own auto-update does not keep them current). Only for ~/.dotfiles, whose
+# Claude Code configuration it is; elsewhere the step says it updated nothing, and a failure stops
+# nothing below. Then `mise install` in the checkout, then `bun install --frozen-lockfile` in
+# omp/plugins when its package.json is there, with the mise
 # binary and MISE_DATA_DIR (and MISE_CACHE_DIR where it sets one) that the checkout's .bashrc gives
 # a shell. Last, the team catalog step, `scripts/dotfiles-follow --team-catalog --repo <checkout>`,
 # only for ~/.dotfiles (for another checkout the step says it fetched nothing, and goes on); a
@@ -57,7 +62,7 @@
 # then kills every process it left so its lock is free. A failure or a command past its limit
 # prints the command, its status and the last lines of its output, keeps the move, and the run
 # exits non-zero after the other hosts. A remote host's ssh limit is its parts: 180 s for the
-# move, the 300 s default sync-lock wait, and for each of the six commands its limit plus that
+# move, the 300 s default sync-lock wait, and for each of the seven commands its limit plus that
 # 10 s kill grace. The sync lock is released before the tools step, so an install does not hold
 # off another move.
 #
@@ -261,7 +266,7 @@ devbox_units_armed() {
 }
 
 tools_step() (
-  local dir limit lock mise bun rules_status=0 render_status=0 timers_status=0 python_status=0
+  local dir limit lock mise bun rules_status=0 render_status=0 timers_status=0 claude_status=0 python_status=0
   # The checkout as an absolute path: mise reads the pins of the directory it runs in, so the
   # install runs there whatever the caller's directory, and DIR/bin/mise must still name it.
   # shellcheck disable=SC1007
@@ -285,17 +290,19 @@ tools_step() (
   mkdir -p "$MISE_DATA_DIR" 2>/dev/null || true
   limit="$(tools_limit)"
   # The rules first, so a rule a move brought goes live even when an install below fails or hangs,
-  # then the knives registry copy, then the dev box's timers. All three only from ~/.dotfiles, the
-  # checkout every session runs: a link made from another checkout would point every session's
-  # rules at it, a copy rendered from another checkout would put that checkout's registry into
-  # ~/.config/knives/repos.toml, which every knives on the machine reads, and expected-timers.sh
-  # reads ~/.dotfiles's list and links units from it. A failed render or timer stops nothing: mise,
-  # Bun and the team catalog step still run. DOTFILES_DIR names this checkout, never an inherited
-  # value: it is exported above only when the checkout has a .bashrc.
+  # then the knives registry copy, then the dev box's timers, then Claude Code's plugins. All four
+  # only from ~/.dotfiles, the checkout every session runs: a link made from another checkout would
+  # point every session's rules at it, a copy rendered from another checkout would put that
+  # checkout's registry into ~/.config/knives/repos.toml, which every knives on the machine reads,
+  # expected-timers.sh reads ~/.dotfiles's list and links units from it, and the plugins are those
+  # of ~/.dotfiles/.claude. A failed render, timer or plugin update stops nothing: mise, Bun and the
+  # team catalog step still run. DOTFILES_DIR names this checkout, never an inherited value: it is
+  # exported above only when the checkout has a .bashrc.
   if [[ ! "$dir" -ef "$HOME/.dotfiles" ]]; then
     printf 'tools: %s is not ~/.dotfiles; omp rules not linked\n' "$dir"
     printf 'tools: %s is not ~/.dotfiles; knives registry copy not written\n' "$dir"
     printf 'tools: %s is not ~/.dotfiles; timers not armed\n' "$dir"
+    printf 'tools: %s is not ~/.dotfiles; Claude Code plugins not updated\n' "$dir"
   else
     if [[ ! -x "$dir/scripts/omp-link-rules" ]]; then
       printf 'tools: %s has no scripts/omp-link-rules; omp rules not linked\n' "$dir"
@@ -312,6 +319,12 @@ tools_step() (
       printf 'tools: no systemd user unit here links into %s/devbox; timers not armed\n' "$dir"
     else
       tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?
+    fi
+    if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
+      printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
+    else
+      tools_run "claude-plugins-update" "$dir" "$limit" \
+        env DOTFILES_DIR="$dir" "$dir/scripts/claude-plugins-update" || claude_status=$?
     fi
   fi
   lock="$MISE_DATA_DIR/.dotfiles-install.lock"
@@ -349,6 +362,7 @@ tools_step() (
   ((python_status)) && return "$python_status"
   ((rules_status)) && return "$rules_status"
   ((timers_status)) && return "$timers_status"
+  ((claude_status)) && return "$claude_status"
   return "$render_status"
 )
 
@@ -555,9 +569,9 @@ tools_timeout="$(tools_limit)"
 remote_move_timeout=180
 remote_sync_lock_wait=300
 remote_tools_grace="$tools_grace"
-# omp-link-rules, the knives registry render, expected-timers.sh, mise install, bun install and
-# dotfiles-follow --team-catalog, each with the same limit.
-remote_tools_commands=6
+# omp-link-rules, the knives registry render, expected-timers.sh, claude-plugins-update, mise
+# install, bun install and dotfiles-follow --team-catalog, each with the same limit.
+remote_tools_commands=7
 remote_limit=$((remote_move_timeout + remote_sync_lock_wait + remote_tools_commands * (tools_timeout + remote_tools_grace)))
 
 status=0

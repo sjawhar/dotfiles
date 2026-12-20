@@ -8,7 +8,11 @@ ensure_command claude "curl -fsSL https://claude.ai/install.sh | bash"
 # - `.claude-plugin/marketplace.json` at dotfiles root declares this repo as the `sjawhar` marketplace.
 # - `plugins/sjawhar/.claude-plugin/plugin.json` declares the `sjawhar` plugin.
 # - Install once interactively with `/plugin install sjawhar@sjawhar` in Claude Code.
-# - Claude watches skill/command/agent dirs live; no symlinking needed.
+# - Claude Code runs a copy of each plugin from .claude/plugins/cache, not the files of this checkout.
+# - dotfiles-sync's tools step (and so dotfiles-publish) runs scripts/claude-plugins-update, which
+#   keeps each registered marketplace and installed plugin at what .claude/settings.json declares.
+#   Its extraKnownMarketplaces pin Sami's own repositories (knives, gws-accounts, ctx-memory) to the
+#   tags omp/plugins/package.json pins: move the two together.
 #
 # We no longer symlink individual skills / agents into `.claude/{skills,agents}/` —
 # Claude discovers them through the marketplace plugin instead.
