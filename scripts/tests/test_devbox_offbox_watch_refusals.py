@@ -299,12 +299,26 @@ TRAIN_TOPIC = "notifications.role.legion-linux-controller"
 STALL_REFUSAL_KEY = f"devbox-offbox-watch/sami-devbox/refuse-stall/{SESSION}"
 # A second registered session, for a refusal that is about other sessions.
 OTHER = "01a1b0b0-0000-7000-8000-000000000002"
-# An envoy that records each call and answers as the CLI does: no live session for `ps`, and a
-# confirmed receipt for `send`.
+# An envoy that records each call and answers as the CLI does. `role --json <role>` reads Envoy's
+# role record: STUB_ENVOY_ROLES holds one `<role> <holder> <holder_state>` line for each role that
+# has a holder, and every other role is refused as the listener refuses it, 404 unclaimed, or with
+# STUB_ENVOY_ROLE_REFUSAL's status. `send` answers with a confirmed receipt.
 ENVOY_STUB = r"""#!/bin/bash
 printf '%s\n' "$*" >>"$STUB_ENVOY_RECORD"
 case "$1" in
-  ps) echo '[]' ;;
+  role)
+    read -r _ holder state < <(grep -- "^$3 " <<<"${STUB_ENVOY_ROLES:-}")
+    if [ -n "$holder" ]; then
+      printf '{\n  "role": "%s",\n  "holder": "%s",\n  "state": "%s",\n  "holder_state": "%s"\n}\n' \
+        "$3" "$holder" "$state" "$state"
+      exit 0
+    fi
+    status="${STUB_ENVOY_ROLE_REFUSAL:-404}"
+    body='{"error":"upstream unavailable"}'
+    [ "$status" = 404 ] && body='{"error":"no holder","reason":"unclaimed"}'
+    printf 'envoy: Envoy at http://127.0.0.1:9020 failed GET /v1/roles/%s: %s\ncurl: (22) The requested URL returned error: %s\n' \
+      "$3" "$body" "$status" >&2
+    exit 1 ;;
   send) cat >/dev/null; printf '{"event_id": "e1", "topic": "notifications.agent.%s"}\n' "${!#}" ;;
 esac
 """
@@ -477,3 +491,109 @@ def test_a_notice_meant_for_every_pass_is_posted_every_pass(
     assert [post["notification"]["key"] for post in published(gcloud)] == [
         f"devbox-offbox-watch/sami-devbox/{kind}/run-{stamp}" for stamp in stamps]
     assert not record.exists(), record.read_text()
+
+
+# --- a role that nobody holds --------------------------------------------------------------------
+
+# The cloud fan, which owns this watch and sami-devbox's health (dispatch://INFRA-2397), and a
+# session that holds another role.
+FAN = "01a263d1-aa38-73ee-b58a-08e23149d24b"
+HOLDER = "01a23eca-35ba-70ea-88ae-91658b449b9e"
+UNHELD = "role lead-infra has no live holder (unclaimed); its notice goes to superfan-cloud instead"
+
+
+def roles(monkeypatch: pytest.MonkeyPatch, *records: str) -> None:
+    """Envoy's role records, one `<role> <holder> <holder_state>` each; every other role is unclaimed."""
+    monkeypatch.setenv("STUB_ENVOY_ROLES", "\n".join(records))
+
+
+def flap_pass(directory: Path, monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+    """One pass that will not restart SESSION, whose entry names ROLE, because it died again within
+    30 minutes of its restart: a refusal that goes to the box's owner and to the entry's role."""
+    entry = probe_text().replace("title=UTIL\n", f"title=UTIL\nrole={role}\n")
+    stalled_pass(directory, monkeypatch, probe=entry,
+                 state={"restarts": [], "sessions": {SESSION: {"last_restart": time.time() - 300}}})
+
+
+def test_a_role_with_a_live_holder_hears_the_notice_itself(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"linux-baseline {HOLDER} live", f"superfan-cloud {FAN} live")
+    flap_pass(tmp_path, monkeypatch, "linux-baseline")
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
+    assert record.read_text().splitlines() == [
+        "role --json linux-baseline", f"send --source envoy --message-file - {HOLDER}"]
+    out = capsys.readouterr().out
+    assert f"send to notifications.role.linux-baseline confirmed: e1 to notifications.agent.{HOLDER}" in out
+    assert "has no live holder" not in out
+    assert not (tmp_path / "undelivered").exists()
+
+
+def test_a_role_nobody_holds_sends_the_notice_to_superfan_cloud_and_says_so_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """On 2026-12-20 the registry's entries named 24 roles and no session held any of them, so the
+    hub kept nothing of each notice for them. Now the cloud fan hears it, and the log names the
+    unheld role, in one line, so its entry can be corrected."""
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"superfan-cloud {FAN} live")
+    flap_pass(tmp_path, monkeypatch, "lead-infra")
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
+    assert record.read_text().splitlines() == [
+        "role --json lead-infra", "role --json superfan-cloud", f"send --source envoy --message-file - {FAN}"]
+    out = capsys.readouterr().out
+    assert [line.strip() for line in out.splitlines() if "has no live holder" in line] == [UNHELD]
+    assert f"send to notifications.role.lead-infra confirmed: e1 to notifications.agent.{FAN}" in out
+    assert not (tmp_path / "undelivered").exists()
+
+
+def test_a_holder_that_is_not_live_is_no_holder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """The fan watch's rule: a 200 names a live holder only when its holder_state is live."""
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"lead-infra {OTHER} unresponsive", f"superfan-cloud {FAN} live")
+    assert watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
+    assert record.read_text().splitlines()[-1] == f"send --source envoy --message-file - {FAN}"
+    assert (f"role lead-infra has no live holder (its holder {OTHER} is unresponsive); its notice goes to"
+            f" superfan-cloud instead") in capsys.readouterr().out
+
+
+def test_with_superfan_cloud_unheld_too_the_notice_is_kept_and_sent_to_nobody(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch)
+    assert not watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
+    assert record.read_text().splitlines() == ["role --json lead-infra", "role --json superfan-cloud"]
+    [kept] = (tmp_path / "undelivered").glob("*-restart.txt")
+    assert ("notifications.role.lead-infra: role lead-infra has no live holder (unclaimed), and neither"
+            " has superfan-cloud (unclaimed)") in kept.read_text()
+
+
+def test_a_role_read_that_failed_is_no_absence_and_sends_to_nobody(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """A read the listener did not answer about the role says nothing of its holder, so the notice
+    is not moved to the fallback: it is kept, as any undelivered notice is."""
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"superfan-cloud {FAN} live")
+    monkeypatch.setenv("STUB_ENVOY_ROLE_REFUSAL", "500")
+    assert not watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
+    assert record.read_text().splitlines() == ["role --json lead-infra"]
+    out = capsys.readouterr().out
+    assert "has no live holder" not in out
+    assert "send to notifications.role.lead-infra failed: role lead-infra could not be read: exit 1:" in out
+    assert len(list((tmp_path / "undelivered").glob("*-restart.txt"))) == 1
+
+
+def test_a_session_that_two_targets_resolve_to_hears_the_notice_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"superfan-cloud {FAN} live")
+    assert watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra", "notifications.role.superfan-cloud"], "restart", "RESTARTED UTIL")
+    assert [line for line in record.read_text().splitlines() if line.startswith("send ")] == [
+        f"send --source envoy --message-file - {FAN}"]
+    assert not (tmp_path / "undelivered").exists()
