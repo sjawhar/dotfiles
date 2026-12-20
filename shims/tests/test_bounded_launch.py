@@ -139,19 +139,22 @@ class BoundedLaunch(BoundedTestCase):
     def test_harness_launch_names_an_oom_kill_the_user_manager_records_late(self) -> None:
         # The race of the shims-tests runs that failed at random (50563186319; INFRA-6922): the kernel's group kill ends
         # the command, and the user manager records Result=oom-kill only when it handles the kernel's notice that the
-        # scope's cgroup is empty, which can come after launch's first read. Until then a read shows the scope still
-        # running (or, from a read that fails, nothing). launch waits for the record and names the OOM kill, from the
-        # first read that shows it.
+        # cgroup's memory events or its population changed, which can come after launch's first read. Until then a read
+        # shows the scope still running (or, from a read that fails, nothing). launch reads until a read shows the scope
+        # ended and names the OOM kill. A read that shows the OOM kill while the manager still stops the scope does not
+        # end the wait, so the scope's failed state is reset only once the scope ended, and the unit does not stay
+        # loaded.
         if scope_runner() == BOX_SCOPE_RUNNER:
             self.skipTest("in an agent box launch names no host scope: shims/systemd-run reports an OOM kill itself")
         oom = {"ActiveState": "failed", "Result": "oom-kill"}
-        for early in ({}, {"ActiveState": "active", "Result": "success"}):
+        stopping = {"ActiveState": "deactivating", "Result": "oom-kill"}
+        for early in ({}, {"ActiveState": "active", "Result": "success"}, stopping):
             with self.subTest(early=early), self.systemctl_answering(early, oom, delay=0.5) as log:
-                with self.assertRaisesRegex(AssertionError, r"ran past MemoryMax=\S+, and its cgroup's OOM policy killed "
-                                                            r"the whole command \(signal 9\)"):
+                with self.assertRaisesRegex(AssertionError, r"ran past MemoryMax=\S+, and its cgroup's OOM policy "
+                                                            r"killed the whole command \(signal 9\)"):
                     self.launch(["/bin/sh", "-c", "kill -KILL $$"], timeout=60)
                 self.assertEqual([answer for _, answer in self.reads(log)].count("late"), 1,
-                                 "launch read on after a read showed the OOM kill")
+                                 "launch did not read until the scope ended, or read on after it")
 
     def test_harness_launch_names_a_plain_sigkill_once_the_scope_ends_or_its_wait_runs_out(self) -> None:
         # The control of that wait: a SIGKILL with no OOM kill behind it is still named a plain SIGKILL. launch reads no
@@ -169,8 +172,20 @@ class BoundedLaunch(BoundedTestCase):
             self.assertLessEqual([answer for _, answer in self.reads(log)].count("late"), 1,
                                  "launch read on after a read showed the scope ended")
         with self.subTest("the scope's end never recorded"), self.systemctl_answering(running, running, delay=0) as log:
-            with self.assertRaisesRegex(AssertionError, plain):
-                self.launch(["/bin/sh", "-c", "kill -KILL $$"], timeout=60)
+            named: list[str] = []
+
+            def kill_and_name() -> None:
+                try:
+                    self.launch(["/bin/sh", "-c", "kill -KILL $$"], timeout=60)
+                except AssertionError as error:
+                    named.append(str(error))
+
+            # In a thread, so a wait that never ends fails this case by name instead of holding the suite.
+            runner = threading.Thread(target=kill_and_name, daemon=True)
+            runner.start()
+            runner.join(timeout=120)
+            self.assertFalse(runner.is_alive(), "launch's wait for the scope's end did not end")
+            self.assertRegex(named[0] if named else "", plain)
             times = [at for at, _ in self.reads(log)]
             self.assertLess(times[-1] - times[0], self.scope_result_deadline + 10, "launch read on past its deadline")
 

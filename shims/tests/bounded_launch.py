@@ -42,13 +42,15 @@ BOX_OOM_REPORT = re.compile(r"^shims/systemd-run: oom_kill=[1-9][0-9]* in ", re.
 SCOPE_NUMBERS = itertools.count()
 LAUNCH_TIMEOUT = 120
 # How long scope_result waits for the user manager to record how a host scope ended, once its command ended by a signal
-# or was killed at its timeout. The manager learns of the end only from the kernel's notice that the scope's cgroup is
-# empty, which reaches it after the command has ended. Until it handles that notice, a read shows the scope active with
-# Result=success; when it handles it, it reads the cgroup's oom_kill count first (systemd 255, src/core/cgroup.c,
-# on_cgroup_empty_event). A single read named an OOM kill a plain SIGKILL in 5 of 320 shims-tests runs from
-# 2026-11-23 to 2026-11-30 (INFRA-6922). The first read that shows the scope ended, or Result=oom-kill, ends the wait,
-# so only a scope that stays active waits this long. 30 s, as long as launch gives a killed command to close its pipes:
-# in a suite run at a load near 600 a shell took more than 2 s to write a file (test_bounded_launch.py's timeout case).
+# or was killed at its timeout. The manager records Result=oom-kill when it handles the kernel's notice that the
+# cgroup's memory events changed or that the cgroup emptied, whichever it handles first, reading the cgroup's oom_kill
+# count on either (systemd 255, src/core/cgroup.c, on_cgroup_oom_event and on_cgroup_empty_event), and either notice can
+# reach it after the command ended. Until then a read shows the scope active with Result=success. A single read named
+# an OOM kill a plain SIGKILL in 5 of 320 shims-tests runs from 2026-11-23 to 2026-11-30 (INFRA-6922). The first read
+# that shows the scope ended (inactive or failed) ends the wait, so only a scope that never ends waits this long; each
+# read keeps its own 60 s timeout. On ubuntu-24.04 runners the read that showed the end came at most 0.093 s after the
+# first read for 800 scopes under 8 parallel runs of the OOM test, and at most 0.32 s after it for 1,600 scopes under 32
+# (INFRA-2397). 30 s, as long as launch gives a killed command to close its pipes, leaves room for a much busier box.
 SCOPE_RESULT_DEADLINE = 30
 
 
@@ -142,8 +144,8 @@ class BoundedTestCase(unittest.TestCase):
         (MEMORY_LIMIT unless a test sets it), with OOMPolicy=kill, stdin /dev/null unless INPUT is given. A command
         that outlives TIMEOUT fails the test after its whole cgroup and process group are killed, descendants holding
         its pipes included. A command a signal ended fails the test as past the memory limit when its cgroup recorded
-        an OOM kill: on the host the scope's Result=oom-kill, which the user manager records after the command ended
-        (scope_result waits for it), in a box the shim's
+        an OOM kill: on the host the scope's Result=oom-kill, which the user manager may record only after the command
+        ended (scope_result waits for the scope's end), in a box the shim's
         BOX_OOM_REPORT line. Any signal, not only SIGKILL: on the host an OOM kill ends the command by the kernel's
         group kill (memory.oom.group, SIGKILL) or by the user manager's stop of the unit (OOMPolicy=kill, SIGTERM),
         whichever reaches it first. Under 8 parallel runs on sami-devbox on 2026-11-25 the SIGTERM came first in 6 of
@@ -207,8 +209,8 @@ class BoundedTestCase(unittest.TestCase):
     def scope_result(self, unit: str | None) -> str | None:
         """The Result systemd recorded for launch's host scope UNIT (`oom-kill` after an OOM kill), its failed state then
         reset so the unit does not stay loaded; None in a box, where launch names no unit. It reads until a read shows
-        the scope ended or Result=oom-kill, or self.scope_result_deadline s (SCOPE_RESULT_DEADLINE) have passed, and
-        gives the Result of its last read."""
+        the scope ended (inactive or failed), when its Result is final and a reset clears it for good, or until
+        self.scope_result_deadline s (SCOPE_RESULT_DEADLINE) have passed, and gives the Result of its last read."""
         if unit is None:
             return None
         deadline = time.monotonic() + self.scope_result_deadline
@@ -216,8 +218,7 @@ class BoundedTestCase(unittest.TestCase):
             shown = subprocess.run(["systemctl", "--user", "show", f"{unit}.scope", "--property=ActiveState,Result"],
                                    capture_output=True, text=True, timeout=60, check=False)
             state = {name: value for name, _, value in (line.partition("=") for line in shown.stdout.splitlines())}
-            if (state.get("Result") == "oom-kill" or state.get("ActiveState") in ("inactive", "failed")
-                    or time.monotonic() >= deadline):
+            if state.get("ActiveState") in ("inactive", "failed") or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
         subprocess.run(["systemctl", "--user", "reset-failed", f"{unit}.scope"], capture_output=True, timeout=60,
