@@ -567,8 +567,9 @@ codexResets:
 # ~/.dotfiles: a pod of Sami's image keeps it at /opt/sami/dotfiles, and its omp
 # gets DOTFILES_DIR from the image's launcher (devpods/omp-real in
 # theorem-labs/sami). The broker credential commands of gws/accounts.json and
-# mailbox.toml load "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh",
-# which stopped a call from an eval cell there before it asked the broker.
+# mailbox.toml load "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh":
+# from an eval cell with no DOTFILES_DIR, where there is no ~/.dotfiles, they
+# would stop at that line before they ask the broker.
 eval:
   envPassthrough:
     names:

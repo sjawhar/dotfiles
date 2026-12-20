@@ -214,8 +214,8 @@ describe("the Python eval kernel's environment", () => {
 		// A pod of Sami's image keeps its dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles; its omp
 		// gets DOTFILES_DIR from the image's launcher (devpods/omp-real in theorem-labs/sami). The broker
 		// credential commands of gws/accounts.json and mailbox.toml load
-		// "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh": run from an eval cell with no
-		// DOTFILES_DIR there, they stop at that line and never ask the broker.
+		// "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh": from an eval cell with no
+		// DOTFILES_DIR, where there is no ~/.dotfiles, they would stop at that line and never ask the broker.
 		expect(await droppedByKernel(["DOTFILES_DIR"])).toEqual([]);
 	});
 });
