@@ -20,7 +20,7 @@ Steps 2, 4 and 6 each use a fresh, strong agent: it did not write the change, it
 9. **Check where the branch may go before you push.** Run `gh api repos/OWNER/REPO --jq .visibility`. Public, and any file, example or history in the branch came from a private repository: push nothing and ask Sami. Never open a PR into our own fork, and open one upstream only when the change belongs there (`pr-preflight` decides). Read [references/fork-and-upstream.md](references/fork-and-upstream.md) when `knives repos` lists the repository, when the change touches a fork pin (a dependency pinned to a release of our fork, such as `rev = "release/…"`), before you ship a fork member (a commit on our fork's release base, which a knives release ships), and before you open, push to or post on an upstream PR.
 10. **Open or update the PR; default to updating.** Read [references/push-and-open.md](references/push-and-open.md) before the first push, after a red CI run, and before `gh pr create`.
     - One line of work gets one PR. A defect you hit while doing it is part of it: fix it in this PR without asking.
-    - Until the PR is approved, its tests run on your own box, not CI. Before each push, run there the tests the change reaches. Push only on a pass; cite it. Push once per round (the whole change, or one review's or red run's fixes), never per fix or only to see CI.
+    - Push a comment-or-prose-only change ([definition](references/push-and-open.md)) at once; CI checks it. Push every other change only on a pass of the tests it reaches, run on your box; cite it.
     - A PR without current, observed `## Verification` evidence is not merge-ready: current means at this head, observed means you ran it.
 
 ## The plan, spec and PR also carry
