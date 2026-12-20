@@ -3959,10 +3959,9 @@ class Step:
 
     def forget_records(self) -> None:
         """The git record of each linked worktree a directory this step removed held goes too: the
-        record's own directory (<git dir>/worktrees/<name>) removed by rm_record, run as the repository's
-        owner (as_owner), which checks the repository and the record and removes them through handles
-        it holds. That removes the record and no other, and never the path it names: `git worktree
-        remove --force --force <path>` deletes
+        record's own directory (<git dir>/worktrees/<name>, checked by not_a_record) removed with `rm -rf
+        --one-file-system`, run as the repository's owner (as_owner). That removes the record and no
+        other, and never the path it names: `git worktree remove --force --force <path>` deletes
         whatever is at that path when git runs, which a worktree that came back after the check below
         would be. Every worktree an agent session adds is locked (shims/git, AGENTC-431), and `git
         worktree prune` passes over a locked record for good: on sami-devbox on 2026-12-19 two clones
@@ -3996,11 +3995,12 @@ class Step:
                     say(f"keep the git record of {tree}: it is there")
                     continue
                 common = os.path.dirname(os.path.dirname(admin))
-                if os.path.basename(os.path.dirname(admin)) != "worktrees":
-                    say(f"FAILED: keep the git record {admin} of {tree}: it is not in a worktrees directory")
+                why = not_a_record(common, admin)
+                if why:
+                    say(f"FAILED: keep the git record {admin} of {tree}: {why}")
                     self.ok = False
                     continue
-                r = as_owner(common, [*RECORD_REMOVER, common, os.path.basename(admin), tree])
+                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin])
                 try:
                     left = there(admin)
                 except OSError:
@@ -4383,79 +4383,28 @@ def recorded_tree(record: str) -> str | None:
     return os.path.dirname(os.path.normpath(os.path.join(record, named))) if named else None
 
 
-# How the record of a linked worktree is removed (Step.forget_records): by this script, run as the
-# repository's owner (as_owner), in its own process (rm_record).
-RECORD_REMOVER = [sys.executable, "-I", os.path.abspath(__file__), "--rm-record"]
-
-
-def rm_record(common: str, name: str, tree: str) -> int:
-    """`agent-clean --rm-record COMMON NAME TREE`, run as the repository's owner: remove the record
-    <COMMON>/worktrees/<NAME> of the linked worktree at TREE, and nothing else. Every part is reached
-    through a handle held on the part before it, and none through a symlink, so a part swapped after
-    the checks is never followed. COMMON must be a git directory (a HEAD file, objects and refs
-    directories); NAME's directory must hold a gitdir file that names TREE's .git and a commondir file
-    that leads back to COMMON, as `git worktree add` makes them. Exit 0 once the record is gone; 1,
-    said on stderr, when it is not removed (what was removed of it before an error stays removed)."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-
-    def line(dir_fd: int, file: str) -> str:
-        with open(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd), "rb") as f:
-            return os.fsdecode(f.readline().strip())
-
-    def empty(dir_fd: int, dev: int) -> None:
-        # Everything in the directory open as DIR_FD, through handles, never into another filesystem.
-        for e in list(os.scandir(dir_fd)):
-            st = os.stat(e.name, dir_fd=dir_fd, follow_symlinks=False)
-            if not stat.S_ISDIR(st.st_mode):
-                os.unlink(e.name, dir_fd=dir_fd)
-                continue
-            if st.st_dev != dev:
-                raise OSError(errno.EXDEV, f"another filesystem is mounted at {e.name}")
-            sub = os.open(e.name, flags, dir_fd=dir_fd)
-            try:
-                if not os.path.samestat(st, os.fstat(sub)):
-                    raise OSError(errno.EAGAIN, f"{e.name} changed while it was removed")
-                empty(sub, dev)
-            finally:
-                os.close(sub)
-            os.rmdir(e.name, dir_fd=dir_fd)  # fails when not empty: what came there since stays
-
+def not_a_record(common: str, admin: str) -> str | None:
+    """Why ADMIN is not the record of a linked worktree in the git directory COMMON, or None when it
+    is: <COMMON>/worktrees/<name>, a directory and not a symlink, with a gitdir file and a commondir
+    file that leads back to COMMON, as `git worktree add` makes it. Only such a directory is removed
+    as a record (Step.forget_records), and only by its repository's owner (as_owner), never by root:
+    a record, a repository or a .git that its owner forged or swapped is outside what this guards,
+    since the rm gives the owner nothing the owner could not do already."""
+    if os.path.basename(os.path.dirname(admin)) != "worktrees" or os.path.dirname(os.path.dirname(admin)) != common:
+        return "it is not a directory of the repository's worktrees directory"
     try:
-        common_fd = os.open(common, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            for part, kind in (("HEAD", stat.S_ISREG), ("objects", stat.S_ISDIR), ("refs", stat.S_ISDIR)):
-                try:
-                    mode = os.stat(part, dir_fd=common_fd, follow_symlinks=False).st_mode
-                except FileNotFoundError:
-                    mode = 0
-                if not kind(mode):
-                    raise ValueError(f"{common} is not a git directory: its {part} is not what git makes")
-            trees_fd = os.open("worktrees", flags, dir_fd=common_fd)
-            try:
-                admin_fd = os.open(name, flags, dir_fd=trees_fd)
-                try:
-                    named = line(admin_fd, "gitdir")
-                    if not named or os.path.dirname(os.path.normpath(os.path.join(common, "worktrees", name, named))) != tree:
-                        raise ValueError(f"its gitdir file names {named!r}, not {tree}/.git")
-                    back = line(admin_fd, "commondir")
-                    back_fd = os.open(back or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=admin_fd)
-                    try:
-                        if not back or not os.path.samestat(os.fstat(back_fd), os.fstat(common_fd)):
-                            raise ValueError(f"its commondir file ({back!r}) does not lead back to {common}")
-                    finally:
-                        os.close(back_fd)
-                    empty(admin_fd, os.fstat(admin_fd).st_dev)
-                finally:
-                    os.close(admin_fd)
-                os.rmdir(name, dir_fd=trees_fd)  # fails when not empty: a directory swapped in stays
-            finally:
-                os.close(trees_fd)
-        finally:
-            os.close(common_fd)
-    except (OSError, ValueError) as e:
-        print(e, file=sys.stderr)
-        return 1
-    return 0
+        st = os.lstat(admin)
+        if not stat.S_ISDIR(st.st_mode):
+            return "it is not a directory"
+        if not os.path.isfile(os.path.join(admin, "gitdir")):
+            return "it has no gitdir file"
+        with open(os.path.join(admin, "commondir"), "rb") as f:
+            back = os.fsdecode(f.readline().strip())
+        if not back or not os.path.samefile(os.path.join(admin, back), common):
+            return "its commondir file does not lead back to the repository"
+    except OSError as e:
+        return f"it cannot be read: {e}"
+    return None
 
 
 # --- dead directories (session-tmp, scratch-mktemp) ---------------------------------------------
@@ -5270,8 +5219,6 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--read-proc"] and len(argv) == 2:  # a read of /proc for its parent (scan_processes)
         return read_proc_child(float(argv[1]))
-    if argv[:1] == ["--rm-record"] and len(argv) == 4:  # a worktree's record, as its owner (forget_records)
-        return rm_record(argv[1], argv[2], argv[3])
     apply = "--apply" in argv
     names = [a for a in argv if a != "--apply"]
     if names == ["all"]:
