@@ -42,20 +42,15 @@ SCOPE_NUMBERS = itertools.count()
 LAUNCH_TIMEOUT = 120
 
 
-# Where shims/gh appends an agent call's record (gh_shim_record): a test's shim must never write to the durable host
-# disk or the state home of the session that runs the suite, where the records of real calls are counted.
-CALL_RECORD_PLACES = ("AGENTBOX_DURABLE", "KNIVES_GH_CALL_LOG_DIR", "XDG_STATE_HOME")
-
-
 def base_environment(*dropped: str) -> dict[str, str]:
     """os.environ without the agent markers, the PI_/LEGION_/GIT_CONFIG_ variables, shims/git's DOTFILES_GIT_SHIM (a
-    suite run under a git, from a hook or `git rebase -x`, would start each case with that git's hop count), the
-    places of gh's call records (CALL_RECORD_PLACES), and DROPPED."""
+    suite run under a git, from a hook or `git rebase -x`, would start each case with that git's hop count), and
+    DROPPED."""
     return {
         name: value
         for name, value in os.environ.items()
         if name not in AGENT_MARKERS and name not in dropped and name != "DOTFILES_GIT_SHIM"
-        and name not in CALL_RECORD_PLACES and not name.startswith(("PI_", "LEGION_", "GIT_CONFIG_"))
+        and not name.startswith(("PI_", "LEGION_", "GIT_CONFIG_"))
     }
 
 
@@ -142,6 +137,9 @@ class BoundedTestCase(unittest.TestCase):
         if "=" in os.fspath(argv[0]):
             raise ValueError(f"env would read {argv[0]!r} as a variable, not a command")
         environment = os.environ if env is None else env
+        # shims/gh records an agent call (gh_shim_record) under KNIVES_GH_CALL_LOG_DIR, else on the durable disk: a
+        # test's call goes to its own directory unless the test names the place itself ("" for the default places).
+        environment = {"KNIVES_GH_CALL_LOG_DIR": str(self.root / "gh-call-records"), **environment}
         # systemd-run runs with this process's environment, which reaches the user manager and, in a box, finds the
         # shim's tools; env -i then gives ARGV exactly ENVIRONMENT and finds ARGV[0] on its PATH, as Popen would.
         # The description replaces the unit's default one, the whole command line: with the environment in it each

@@ -131,7 +131,7 @@ class GhCallRecord(BoundedTestCase):
         durable.mkdir()
         runtime.mkdir()
         (runtime / "agentbox-session").write_text(f"version=1\npid=1\nsession={SESSION}\nfile=/x/y.jsonl\n")
-        env = {k: v for k, v in self.base.items() if k != "KNIVES_GH_CALL_LOG_DIR"}
+        env = {**self.base, "KNIVES_GH_CALL_LOG_DIR": ""}
         result = self.launch([str(GH), "issue", "list", "-R", "acme/widgets"], cwd=self.root,
                              env={**env, "AGENT_SHIM_AGENT": "1", "AGENTBOX_DURABLE": str(durable),
                                   "XDG_RUNTIME_DIR": str(runtime)}, text=False, timeout=60)
@@ -140,6 +140,17 @@ class GhCallRecord(BoundedTestCase):
         self.assertEqual(len(found), 1, found)
         self.assertEqual(found[0][1]["session_id"], SESSION)
         self.assertEqual(found[0][1]["args"], ["list"])
+
+    def test_a_host_session_with_no_durable_disk_records_in_its_state_home(self) -> None:
+        # A host session (no AGENTBOX_DURABLE) whose user has no /mnt/durable/<user> directory.
+        state = self.root / "state"
+        env = {**self.base, "KNIVES_GH_CALL_LOG_DIR": "", "USER": "no-such-user-gh-call-record",
+               "XDG_STATE_HOME": str(state), "OMP_SESSION_ID": SESSION}
+        result = self.launch([str(GH), "issue", "list", "-R", "acme/widgets"], cwd=self.root, env=env,
+                             text=False, timeout=60)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        found = self.records(state / "knives" / "gh-calls")
+        self.assertEqual(len(found), 1, found)
 
     def test_a_log_that_cannot_be_written_or_is_a_fifo_changes_nothing(self) -> None:
         # A file where the log directory would be: nothing can be made under it.

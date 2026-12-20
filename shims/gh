@@ -257,11 +257,14 @@ gh_shim_word() {
 # `gh search`) up to the first flag or word gh_shim_word refuses, a `gh api` call's method and path, the target owner
 # (gh_shim_target_owner), and "source":"shim". The shim execs the gh, so the line has no exit code (null). It never
 # holds a token, a flag's value, a body, free text, a query string or a URL's password. The lines go to
-# KNIVES_GH_CALL_LOG_DIR, else $AGENTBOX_DURABLE/knives/gh-calls (the durable host disk every box binds), else
-# $XDG_STATE_HOME/knives/gh-calls, as <UTC day>/<box>.jsonl. On 2026-12-19 and again on 2026-12-20 the agent App's
-# installation ran out of REST calls and nothing said which session spent them (dispatch://INFRA-4192); this counts
-# them in every box at once, since every box reads this file from the host. Every step may fail without a word: the
-# caller's call goes on exactly as without it, with no output, no lock and no wait (a FIFO at the file is skipped).
+# KNIVES_GH_CALL_LOG_DIR, else $AGENTBOX_DURABLE/knives/gh-calls (the durable host disk every box binds), else, for a
+# session on the host itself (no AGENTBOX_DURABLE), /mnt/durable/$USER/knives/gh-calls when that directory exists: the
+# same disk, at the path scripts/agentbox binds into every box, so host and box calls are counted in one tree. Else
+# $XDG_STATE_HOME/knives/gh-calls. Each as <UTC day>/<box>.jsonl. On 2026-12-19 and again on 2026-12-20 the agent
+# App's installation ran out of REST calls and nothing said which session spent them (dispatch://INFRA-4192); this
+# counts them in every box and host session at once, since all of them read this file from the host. Every step may
+# fail without a word: the caller's call goes on exactly as without it, with no output, no lock and no wait (a FIFO
+# at the file is skipped).
 gh_shim_record() {
     local dir state now secs frac day sid box cmd method="" path="" params="" file line words="" i j n kept=0 keep=2 a
     local -a argv=("$@")
@@ -269,6 +272,9 @@ gh_shim_record() {
     dir="${KNIVES_GH_CALL_LOG_DIR:-}"
     [[ "$dir" == /* ]] || dir=""
     [[ -n "$dir" || "${AGENTBOX_DURABLE:-}" != /* ]] || dir="$AGENTBOX_DURABLE/knives/gh-calls"
+    if [[ -z "$dir" && -z "${AGENTBOX_DURABLE:-}" && -n "${USER:-}" && -d "/mnt/durable/$USER" ]]; then
+        dir="/mnt/durable/$USER/knives/gh-calls"
+    fi
     if [[ -z "$dir" ]]; then
         state="${XDG_STATE_HOME:-}"
         [[ "$state" == /* ]] || state="${HOME:-}/.local/state"
