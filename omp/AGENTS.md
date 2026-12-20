@@ -1,6 +1,6 @@
 # omp
 
-- Extension tests: `bun test omp/extensions/__tests__/`
+- Extension tests: `bun test omp/extensions/__tests__/`. `session-env.test.ts` reads the `@sjawhar/pi-envoy` release `omp/plugins/package.json` pins from `omp/plugins/node_modules`; in a clone without it, run `bun install --frozen-lockfile` in `omp/plugins` first (the extension-tests workflow fetches only that release).
 - Test a condition rule with `omp ttsr test` (`omp ttsr --help`). A rule scoped to `tool:bash` matches nothing unless the test names `--tool bash`.
 - A new extension loads only once `installers/omp.sh` links its entry file, and a pull does not run that installer: after the change merges, run `bash installers/omp.sh` on each machine.
 - `omp/agents/` holds omp's agent definitions and `plugins/sjawhar/agents/` holds Claude Code's, under the same names: a change to one does not reach the other.
