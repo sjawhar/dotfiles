@@ -210,7 +210,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertNotIn("METADATA_READ", argv)
 
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self) -> None:
-        """omp's eval kernel and a unit pass no AGENT_SECRETS_URL on, and the client refuses without one."""
+        """A unit, and the eval kernel of an omp that has none, have no AGENT_SECRETS_URL, and the client refuses without one."""
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         with Fixture(SCRIPT) as f:
             result = f.run("storage", "buckets", "list")

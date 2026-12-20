@@ -278,8 +278,8 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(client[3]), DOTFILES / "agent-secrets" / "broker-url.sh")
 
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self):
-        # omp's eval kernel and a unit pass no AGENT_SECRETS_URL on, and the client refuses without one. HOME is a
-        # fresh directory, so a machine's own ~/.config/agent-secrets/env.local cannot stand in for broker.env.
+        # A unit, and the eval kernel of an omp that has none, have no AGENT_SECRETS_URL, and the client refuses without
+        # one. HOME is a fresh directory, so a machine's own ~/.config/agent-secrets/env.local cannot stand in for broker.env.
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         without = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS"))}
         without["HOME"] = self.temp_dir.name
@@ -1381,8 +1381,8 @@ class BoxEnrollmentWait(unittest.TestCase):
         self.assertGreaterEqual(gh_app_token.ENROLLMENT_WAIT_SECONDS, 160)
 
     def test_an_environment_without_the_key_dir_variable_waits_on_the_clients_default(self):
-        """An environment that dropped AGENT_SECRETS_* (omp's eval kernel) still reaches the
-        box's key dir: the agent-secrets client falls back to $XDG_RUNTIME_DIR/agent-secrets, so
+        """An environment without AGENT_SECRETS_* (omp's eval kernel, before omp/config.yml passed them on) still
+        reaches the box's key dir: the agent-secrets client falls back to $XDG_RUNTIME_DIR/agent-secrets, so
         the wait does too, or the client would meet the marker with only its own 20 s."""
         self.marker.touch()
         slept = []

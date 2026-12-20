@@ -78,8 +78,9 @@ machine, or as the machine itself (cybermonklabs/legion packages/envoy/cmd/ciphe
 That serves the callers no list can keep: the lane relays, units such as ossv-ops-sync, the
 speed services, and any job an agent detached, which systemd --user adopts once the tool call
 that started it exits, so it no longer descends from its session's registered root. The client
-also needs AGENT_SECRETS_URL, which omp's eval kernel and such units do not pass on, so it runs
-after agent-secrets/broker-url.sh, which loads broker.env's URL when the caller has none.
+also needs AGENT_SECRETS_URL, which such units, and the eval kernel of an omp that has none, do
+not have, so it runs after agent-secrets/broker-url.sh, which loads broker.env's URL when the
+caller has none.
 
 In an agent box the broker identity arrives after the box does, so a request waits while the
 launcher's enrollment.pending marker says one is still under way, up to 300 s
@@ -638,8 +639,8 @@ def secrets_executable() -> str:
 OWN_CHECKOUT = Path(__file__).resolve().parents[1]
 
 
-# The file that gives the client its broker URL where the caller has none (omp's eval kernel and a unit pass none on,
-# and the client refuses without one).
+# The file that gives the client its broker URL where the caller has none (a unit, or the eval kernel of an omp that has
+# none), and the client refuses without one.
 BROKER_URL_SH = OWN_CHECKOUT / "agent-secrets" / "broker-url.sh"
 
 
@@ -650,8 +651,8 @@ def client_command() -> tuple[list[str], dict[str, str]]:
     shims (mise_environment). DOTFILES_DIR is this checkout where the caller names none, so
     BROKER_URL_SH loads the broker.env beside it: without it the file reads $HOME/.dotfiles, which a
     pod of Sami's image does not have (its dotfiles are at /opt/sami/dotfiles), and omp's eval kernel
-    passes neither DOTFILES_DIR nor AGENT_SECRETS_URL on, so a git push from an eval cell there got
-    no token."""
+    passed neither DOTFILES_DIR nor AGENT_SECRETS_URL on, so a git push from an eval cell there got
+    no token. It still passes no DOTFILES_DIR."""
     environment = {**os.environ, **mise_environment()}
     environment["PATH"] = os.pathsep.join(part for part in (environment.get("PATH", ""), str(mise_shims())) if part)
     if not environment.get("DOTFILES_DIR"):

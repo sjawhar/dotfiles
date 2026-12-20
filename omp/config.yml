@@ -548,6 +548,17 @@ codexResets:
 # PLAYWRIGHT_SKIP_BROWSER_GC a `playwright install` from an eval cell deletes
 # every browser whose links it cannot read in the browsers directory agent boxes
 # share (.bashrc says why); on 2026-11-21 a fresh kernel had none of the eight.
+# dispatch://INFRA-7414: an eval cell's Envoy and Dispatch calls (scripts/envoy,
+# `dispatch envoy-credential`, a Python Envoy client) carry a broker token only
+# when their client reaches the secrets broker, and the route to it is the one
+# the bash tool already has: the AGENT_SECRETS_ variables (the broker URL, the
+# machine's identity kind and audience, the helper socket, the sign-in client's
+# id and secret file, a box's key directory) and DOTFILES_AGENT_SECRETS_URL,
+# broker-url.sh's record that lets a changed broker.env replace an inherited
+# URL. Each is a URL, a kind, an audience, a path or a client id, not a secret;
+# a secret stays in the file a path names. On 2026-12-20 eight Python runners on
+# sami-devbox had none of the six AGENT_SECRETS_ variables their omp parent had,
+# so those calls went with no credential.
 eval:
   envPassthrough:
     names:
@@ -571,6 +582,8 @@ eval:
       - PLAYWRIGHT_SKIP_BROWSER_GC
       - PUPPETEER_CACHE_DIR
       - NPM_CONFIG_PREFIX
+      - DOTFILES_AGENT_SECRETS_URL
     prefixes:
       - DISPATCH_
       - ENVOY_
+      - AGENT_SECRETS_
