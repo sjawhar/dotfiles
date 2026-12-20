@@ -269,7 +269,10 @@ new: no step, folder, volume or file, and no walk, read of /proc, chmod, rm or g
 read or an rm under way stops (what an rm left of a staged directory stays, its name saying its rm
 began); what a step staged and has not decided goes back. Each step says what it left
 ("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0 unless
-something else failed. A Docker call docker-volumes began runs to its own 10 min limit. Each read
+something else failed. A Docker call docker-volumes began runs to its own 10 min limit. The budget
+is checked between operations; a single directory read or a single process's thread scan may finish
+past it, bounded by the unit's TimeoutStartSec. A run interrupted in between (a SIGTERM, an error)
+moves back every staged folder it has not decided. Each read
 of /proc runs in a child process of this script, in a process group of its own (scan_processes),
 and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or the budget if sooner: then the whole
 group is killed, the namespace readers it started too, and the kernel closes what they held. A read
