@@ -185,8 +185,8 @@ describe("the Python eval kernel's environment", () => {
 	});
 
 	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
-		// An Envoy hub or Dispatch call from an eval cell (scripts/envoy, `dispatch envoy-credential`,
-		// a Python Envoy client) carries a broker token only when its client reaches the secrets broker,
+		// An Envoy or Dispatch call from an eval cell through `dispatch envoy-credential`, or any client
+		// that takes the broker route from its environment, carries a broker token only when it reaches the secrets broker,
 		// and these variables are the route (config.yml's eval comment says what each is: a URL, a kind,
 		// an audience, a path or a client id, not a secret). On 2026-12-20 eight Python runners on
 		// sami-devbox had none of the six AGENT_SECRETS_ variables their omp parent had, so those calls
@@ -201,10 +201,10 @@ describe("the Python eval kernel's environment", () => {
 			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
 			"AGENT_SECRETS_KEY_DIR",
 		];
-		// The control: this setting admits no credential. It checks the setting, not omp's own denylist,
-		// which also refuses the provider keys but not ACTIONS_ID_TOKEN_REQUEST_TOKEN, the GitHub Actions
-		// bearer token agent-secrets/machine-route.sh reads beside the route: for it this setting is the
-		// only gate.
+		// The control: this setting admits none of these three credentials. It checks the setting, not
+		// omp's own denylist, which also refuses the provider keys but not ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+		// the GitHub Actions bearer token agent-secrets/machine-route.sh reads beside the route: for it
+		// this setting is the only gate.
 		const credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
 		expect(await droppedByKernel(credentials)).toEqual(credentials);
 		expect(await droppedByKernel(brokerRoute)).toEqual([]);

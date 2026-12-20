@@ -548,9 +548,10 @@ codexResets:
 # PLAYWRIGHT_SKIP_BROWSER_GC a `playwright install` from an eval cell deletes
 # every browser whose links it cannot read in the browsers directory agent boxes
 # share (.bashrc says why); on 2026-11-21 a fresh kernel had none of the eight.
-# dispatch://INFRA-7414: an eval cell's Envoy and Dispatch calls (scripts/envoy,
-# `dispatch envoy-credential`, a Python Envoy client) carry a broker token only
-# when their client reaches the secrets broker. The route to it is the
+# dispatch://INFRA-7414: an Envoy or Dispatch call from an eval cell through
+# `dispatch envoy-credential`, or any client that takes the broker route from
+# its environment, carries a broker token only when that client reaches the
+# secrets broker. The route to it is the
 # AGENT_SECRETS_ variables the bash tool has (the broker URL, the machine's
 # identity kind and audience, the helper socket, the sign-in client's id and
 # secret file, a box's key directory) and DOTFILES_AGENT_SECRETS_URL,
