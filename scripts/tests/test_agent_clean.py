@@ -7853,7 +7853,7 @@ class InProcess(unittest.TestCase):
         real_as_owner = self.m.as_owner
 
         def failing_remove(repo: str, args: list[str], timeout: int = 300) -> Any:
-            if args[:2] == ["rm", "-rf"]:
+            if "--rm-record" in args:
                 return subprocess.CompletedProcess(args, 1, "", "rm: cannot remove\n")
             return real_as_owner(repo, args, timeout)
 
@@ -7906,6 +7906,66 @@ class InProcess(unittest.TestCase):
         self.assertFalse(copy.exists(), said)
         self.assertEqual(len(holders), 1, said)
         self.assertTrue((live / "work.txt").exists(), said)
+
+    def test_a_record_shaped_directory_outside_a_repository_is_not_removed(self) -> None:
+        # Sol's review of 8ebbd06a: a removed folder's .git named a directory shaped as a record
+        # (worktrees/<name> with gitdir and commondir files) under a directory that is no repository,
+        # and the record's rm deleted it, with the live data in it. The repository is checked as git
+        # makes one (HEAD, objects, refs) through the handles the removal holds, so it stays.
+        common = self.root / "not-a-repository"
+        admin = common / "worktrees" / "important-data"
+        admin.mkdir(parents=True)
+        _ = (admin / "payload.txt").write_text("live work\n", encoding="utf-8")
+        _ = (admin / "gitdir").write_text(f"{self.root / 'gone' / '.git'}\n", encoding="utf-8")
+        _ = (admin / "commondir").write_text("../..\n", encoding="utf-8")
+        _, (candidate,) = self.session_folders("candidate")
+        _ = (candidate / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            step = self.folders(candidate)
+        said = out.getvalue()
+        self.assertFalse(candidate.exists(), said)
+        self.assertTrue((admin / "payload.txt").exists(), said)
+        self.assertFalse(step.ok, said)
+        self.assertIn(f"{common} is not a git directory", said)
+
+    def test_a_worktrees_directory_swapped_for_a_symlink_is_not_followed(self) -> None:
+        # Sol's review of 8ebbd06a: the record was checked, and then `rm` reached it by its path
+        # again, so a worktrees directory swapped for a symlink right before the rm sent it into
+        # another directory with a child of the same name, which it deleted. The removal reaches each
+        # part through a handle on the one before it and follows no symlink, so it stays.
+        repo = self.pushed_clone(self.root / "repo")
+        live = self.root / "live-wt"
+        _ = self.git("worktree", "add", "-q", str(live), cwd=repo)
+        root = self.root / "session-tmp"
+        root.mkdir()
+        copy = root / "copy"
+        _ = subprocess.run(["cp", "-a", str(live), str(copy)], check=True)
+        live.rename(self.root / "live-away")
+        victim = self.root / "unrelated" / "live-wt"
+        victim.mkdir(parents=True)
+        _ = (victim / "payload").write_text("live data\n", encoding="utf-8")
+        records = repo / ".git" / "worktrees"
+        saved = repo / ".git" / "worktrees.saved"
+        real_as_owner = self.m.as_owner
+
+        def swap_then_run(repo_dir: str, args: list[str], timeout: int = 300) -> Any:
+            if not saved.exists():
+                records.rename(saved)
+                records.symlink_to(victim.parent, target_is_directory=True)
+            return real_as_owner(repo_dir, args, timeout)
+
+        out = io.StringIO()
+        with mock.patch.object(self.m, "as_owner", side_effect=swap_then_run), contextlib.redirect_stdout(out):
+            step = self.m.Step("session-tmp", True)
+            self.assertTrue(step.first_read())
+            self.assertTrue(step.take(str(copy), str(root)))
+            step.flush()
+        said = out.getvalue()
+        self.assertTrue(saved.exists(), said)
+        self.assertFalse(copy.exists(), said)
+        self.assertTrue((victim / "payload").exists(), said)
+        self.assertFalse(step.ok, said)
 
     # --- the git records of the worktrees a removed folder held (INFRA-9309) -----------------------
     # Every worktree an agent session adds is locked (shims/git, AGENTC-431), and `git worktree prune`
