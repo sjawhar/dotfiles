@@ -6325,6 +6325,23 @@ class InProcess(unittest.TestCase):
         self.assertEqual(step.removed, 1, said)
         self.assertEqual(self.staged(), [])
 
+    def test_an_alarm_stops_a_read_wherever_it_is_at_its_end(self) -> None:
+        # Sol's sweep at cfecb42b: argument and environment paths, liveness checks, lookups and mount
+        # translation each ran on past the read's end, a check in each loop being one more to miss. An
+        # alarm at the read's end stops it wherever it is now; it is not complete.
+        def slow_args(pid_dir: str) -> Any:
+            time.sleep(1.0)  # one call far past the read's end
+            return []
+
+        began = time.monotonic()
+        with mock.patch.object(self.m, "GUARD_SECONDS", 0.2), mock.patch.object(self.m, "walked_args", side_effect=slow_args), \
+                contextlib.redirect_stdout(io.StringIO()):
+            scan = self.m.scan_processes()
+        self.assertLess(time.monotonic() - began, 0.6)
+        self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), signal.SIG_DFL)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
     def test_a_read_that_runs_past_its_end_anywhere_is_not_complete(self) -> None:
         # Sol's check of eabccd45: the clock was read only between processes and not at the end, so a
         # read whose last process ran past its end was only stale, and a table read on past it too.

@@ -271,8 +271,9 @@ began); what a step staged and has not decided goes back. Each step says what it
 ("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0 unless
 something else failed. A Docker call docker-volumes began runs to its own 10 min limit. Each read
 of /proc, its namespace fallbacks too, has one deadline, AGENT_CLEAN_GUARD_SECONDS (600) after it
-began or the budget if sooner: a read that passes it stops, is not complete, and its step removes
-nothing more, moves back what it staged and fails, and the run ends there.
+began or the budget if sooner, and an alarm then (ITIMER_REAL) stops it wherever it is: a read that
+passes it is not complete, and its step removes nothing more, moves back what it staged and fails,
+and the run ends there.
 While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS (60), a line says what it is doing and
 how far it has got ("still ...: 600 s, 81234 entries"), so a walk, a read of /proc or an rm that
 stalls shows while it lasts.
@@ -499,7 +500,7 @@ def heartbeat() -> Callable[[], None]:
             say(f"still {what}: {time.monotonic() - since:.0f} s" + (f", {count} {unit}" if unit else ""))
 
     thread = threading.Thread(target=beat, name="heartbeat", daemon=True)
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGALRM})  # scan_processes's alarm too
     try:
         thread.start()
     finally:
@@ -2674,14 +2675,39 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append("the scan of /proc did not list this process")
 
 
+class ReadOverran(BaseException):
+    """The alarm at a read's end (scan_processes): raised wherever the read is, past every handler
+    of its own, as a BaseException."""
+
+
+def read_overran(_signum: int, _frame: object) -> None:
+    raise ReadOverran()
+
+
 def scan_processes() -> Scan:
+    """A read of every process (scan_host), stopped wherever it is at its end (Scan.ends) by an alarm
+    (ITIMER_REAL, SIGALRM, which only the main thread takes): a read stopped so, or one that ended
+    past its end, is not complete (Scan.late)."""
     scan = Scan()
     scan.ends = min(time.monotonic() + GUARD_SECONDS, BUDGET.ends)
+    left = scan.ends - time.monotonic()
+    timed = math.isfinite(left)
+    previous = signal.signal(signal.SIGALRM, read_overran) if timed else None
     try:
-        scan_host(scan)
-        _ = scan.late()  # a read that ended past its end is not complete, wherever it got to
+        try:
+            if timed:
+                _ = signal.setitimer(signal.ITIMER_REAL, max(left, 0.001))
+            scan_host(scan)
+        finally:
+            if timed:  # one shot: an alarm that comes before this is caught below, none comes after
+                _ = signal.setitimer(signal.ITIMER_REAL, 0)
+    except ReadOverran:
+        pass  # Scan.late, below, says so
     finally:
+        if timed:
+            _ = signal.signal(signal.SIGALRM, previous)
         scan.release_netns()  # a scan that raised before its tables were read holds none after it
+    _ = scan.late()  # a read that ended past its end is not complete, wherever it got to
     scan.finish()
     if scan.changing:
         say(f"these processes kept changing while they were read, and what they held is kept by its inode: {', '.join(scan.changing)}")
@@ -4956,6 +4982,7 @@ def take_sigterm() -> Callable[[], None]:
     done = threading.Event()
 
     def wait() -> None:
+        _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})  # scan_processes's alarm is the main thread's
         while not done.is_set():
             info = signal.sigtimedwait({signal.SIGTERM}, 1)
             if info is not None:
