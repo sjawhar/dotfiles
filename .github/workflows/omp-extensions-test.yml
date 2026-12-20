@@ -4,18 +4,21 @@ name: omp-extensions-test
 # to omp/extensions runs its tests. The push trigger covers a change pushed to main with no pull
 # request, such as the one-line change that turns a gate off. The bash gate's tests load the omp
 # release mise.toml's omp pin builds on (omp/extensions/__tests__/omp-interceptor.ts), so a change
-# to mise.toml runs them too.
+# to mise.toml runs them too. session-env.test.ts reads omp/config.yml's eval.envPassthrough, so a
+# change to that file runs them as well.
 on:
   push:
     branches: [main]
     paths:
       - "omp/extensions/**"
       - "mise.toml"
+      - "omp/config.yml"
       - ".github/workflows/omp-extensions-test.yml"
   pull_request:
     paths:
       - "omp/extensions/**"
       - "mise.toml"
+      - "omp/config.yml"
       - ".github/workflows/omp-extensions-test.yml"
 
 permissions:

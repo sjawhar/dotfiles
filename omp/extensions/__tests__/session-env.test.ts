@@ -183,6 +183,32 @@ describe("the Python eval kernel's environment", () => {
 		const unset = sessionVariables.filter(name => !new RegExp(`\\bexport\\b[^\\n]*\\b${name}=`).test(launchers));
 		expect(unset).toEqual([]);
 	});
+
+	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
+		// An Envoy hub or Dispatch call from an eval cell (scripts/envoy, `dispatch envoy-credential`,
+		// a Python Envoy client) carries a broker token only when its client reaches the secrets broker,
+		// and these variables are the route: the broker URL and the record broker-url.sh keeps of it,
+		// the machine's identity kind and audience, the helper socket, the sign-in client's id and
+		// secret file, and a box's key directory. Each is a URL, a kind, an audience, a path or a
+		// client id, not a secret. On 2026-12-20 eight Python runners on sami-devbox had none of the
+		// six AGENT_SECRETS_ variables their omp parent had, so those calls carried no credential.
+		const brokerRoute = [
+			"AGENT_SECRETS_URL",
+			"DOTFILES_AGENT_SECRETS_URL",
+			"AGENT_SECRETS_MACHINE_IDENTITY",
+			"AGENT_SECRETS_MACHINE_AUDIENCE",
+			"AGENT_SECRETS_HELPER_SOCK",
+			"AGENT_SECRETS_SIGNIN_CLIENT_ID",
+			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
+			"AGENT_SECRETS_KEY_DIR",
+		];
+		// The control: a credential stays out. omp's own denylist refuses the provider keys whatever
+		// this setting says, but not ACTIONS_ID_TOKEN_REQUEST_TOKEN, the GitHub Actions bearer token
+		// agent-secrets/machine-route.sh reads beside the route, so for it this setting is the only gate.
+		const credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+		expect(await droppedByKernel(credentials)).toEqual(credentials);
+		expect(await droppedByKernel(brokerRoute)).toEqual([]);
+	});
 });
 
 describe("the identity a session exports", () => {
