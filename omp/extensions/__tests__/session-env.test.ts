@@ -272,11 +272,12 @@ describe("the Python eval kernel's environment", () => {
 				return constant === null ? entry : (JSON.parse(constant[1]) as string);
 			});
 		expect(unresolved).toEqual([]);
-		// A list that parsed to nothing has checked nothing: 20 at pi-envoy 25.15.1.
-		expect(read.length).toBeGreaterThanOrEqual(20);
-		// The client also reads names the list leaves out: GCE_METADATA_HOST, the metadata identity's
-		// server (cipher-client's metadata-identity.ts), and AGENT_SECRETS_TRADE_ATTEMPT_MS. So every
-		// constant in the bundle that holds such a name counts too.
+		// A list that parsed to nothing has checked nothing: 21 at pi-envoy 25.22.0.
+		expect(read.length).toBeGreaterThanOrEqual(21);
+		// The client also reads names the list leaves out, such as AGENT_SECRETS_TRADE_ATTEMPT_MS; and
+		// GCE_METADATA_HOST, the metadata identity's server (cipher-client's metadata-identity.ts), was
+		// one of them before pi-envoy 25.21.0 (cybermonklabs/legion#11060). So every constant in the
+		// bundle that holds such a name counts too.
 		const constants = Array.from(
 			bundle.matchAll(/^var [A-Za-z_$][\w$]* = "((?:AGENT_SECRETS_|GCE_METADATA_|PERSON_)[A-Z0-9_]*)";$/gm),
 			m => m[1],
