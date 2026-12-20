@@ -264,10 +264,14 @@ had not yet decided, and the run ends there: no later step runs, and the run fai
 
 A run has a time budget, AGENT_CLEAN_BUDGET_SECONDS from its start (0, the default: none;
 agent-clean.service sets 14400, 4 h, inside its 5 h limit). Once it is spent the run starts nothing
-new: no step, folder, volume or file, and no more walking, reading /proc or removing; a walk or rm
-under way stops (what an rm left of a staged directory stays, its name saying its rm began); what a
-step staged and has not decided goes back. Each step says what it left ("session-tmp: time budget
-reached; 12 folders left for the next run"), and the run exits 0 unless something else failed.
+new: no step, folder, volume or file, and no walk, read of /proc, chmod, rm or git call; a walk, a
+read or an rm under way stops (what an rm left of a staged directory stays, its name saying its rm
+began); what a step staged and has not decided goes back. Each step says what it left
+("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0 unless
+something else failed. A Docker call docker-volumes began runs to its own 10 min limit. Each read
+of /proc, its namespace fallbacks too, has one deadline, AGENT_CLEAN_GUARD_SECONDS (600) after it
+began or the budget if sooner: a read that passes it stops, is not complete, and its step removes
+nothing more, moves back what it staged and fails, and the run ends there.
 While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS (60), a line says what it is doing and
 how far it has got ("still ...: 600 s, 81234 entries"), so a walk, a read of /proc or an rm that
 stalls shows while it lasts.
@@ -340,7 +344,7 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import NamedTuple
 
 ROOT = os.geteuid() == 0
@@ -940,12 +944,25 @@ class Scan:
         # thread is in it any more (netns_table). Holding one keeps the namespace alive until the end
         # of the scan, and no longer (release_netns).
         self.netns_handles: dict[str, int] = {}
+        # When the read must be done (scan_processes): GUARD_SECONDS after it began, or the run's time
+        # budget if sooner, for every part of it, the namespace fallbacks too (late). Past it the read
+        # stops, is not complete, and its step removes nothing more (live_read). OVERRAN: it did.
+        self.ends = math.inf
+        self.overran = False
 
     def release_netns(self) -> None:
         """Close every handle on a network namespace the scan holds."""
         for fd in self.netns_handles.values():
             os.close(fd)
         self.netns_handles.clear()
+
+    def late(self) -> bool:
+        """Whether the read has run past its end (ENDS); the first time, the read is made not complete."""
+        if not self.overran and time.monotonic() >= self.ends:
+            self.overran = True
+            self.problems.append(f"the read ran past {GUARD_SECONDS} s (AGENT_CLEAN_GUARD_SECONDS) or the run's time "
+                                 "budget, and stopped there")
+        return self.overran
 
     def add(self, path: str, kind: str = "named") -> None:
         """PATH, as a process holds it: KIND "tree" (its working directory or root), "exe", "file"
@@ -1422,16 +1439,16 @@ NETNS_READ = ("import ctypes, os, sys\n"
               "    sys.stdout.buffer.write(f.read())\n")
 
 
-def netns_table(fd: int) -> bytes:
+def netns_table(fd: int, seconds: float = 60.0) -> bytes:
     """The unix socket table of the network namespace FD is a handle on, as a child of this process
-    that joins it (NETNS_READ) gives it. OSError when the child cannot run, or says why it could not
-    read the table."""
+    that joins it (NETNS_READ) gives it, within SECONDS (held_table gives the read's time left).
+    OSError when the child cannot run, runs past SECONDS, or says why it could not read the table."""
     try:
         r = subprocess.run([sys.executable, "-I", "-c", NETNS_READ, str(fd)], pass_fds=(fd,), capture_output=True,
-                           timeout=60, check=False, stdin=subprocess.DEVNULL,
+                           timeout=seconds, check=False, stdin=subprocess.DEVNULL,
                            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
     except subprocess.TimeoutExpired as e:
-        raise OSError(errno.ETIMEDOUT, "the child that reads it ran past 60 s") from e
+        raise OSError(errno.ETIMEDOUT, f"the child that reads it ran past {seconds:.0f} s") from e
     if r.returncode != 0:
         said = r.stderr.decode(errors="replace").strip().splitlines()
         raise OSError(errno.EIO, f"the child that reads it exited {r.returncode}: {said[-1] if said else 'saying nothing'}")
@@ -1445,8 +1462,10 @@ def held_table(scan: Scan, namespace: str) -> str | None:
     fd = scan.netns_handles.get(namespace)
     if not ROOT or fd is None:
         return ""
+    if scan.late():
+        return "the read of /proc ran past its end before this table was read"
     try:
-        add_unix_table(scan, netns_table(fd))
+        add_unix_table(scan, netns_table(fd, min(60.0, scan.ends - time.monotonic())))
     except OSError as e:
         return f"no thread is in it now, and the handle the scan holds on it gave no table: {e.strerror or e}"
     return None
@@ -1489,7 +1508,7 @@ def namespace_table(scan: Scan, namespace: str, members: list[tuple[str, str]]) 
     return TableRead(False, "", left)
 
 
-def threads_in(namespaces: set[str]) -> tuple[dict[str, list[tuple[str, str]]], str]:
+def threads_in(namespaces: set[str], ends: float = math.inf) -> tuple[dict[str, list[tuple[str, str]]], str]:
     """Each live thread now in one of NAMESPACES, with its start time, by namespace, from one pass
     over PROC/*/task/*/ns/net; and why the pass is not complete, or "". A process or thread that exits
     meanwhile is passed over; not root, so is one whose namespace the kernel does not let this user
@@ -1501,6 +1520,8 @@ def threads_in(namespaces: set[str]) -> tuple[dict[str, list[tuple[str, str]]], 
     except OSError as e:
         return found, f"cannot list {PROC}: {e}"
     for pid in pids:
+        if time.monotonic() >= ends:
+            return found, "the read of /proc ran past its end"
         try:
             tids = os.listdir(os.path.join(PROC, pid, "task"))
         except (FileNotFoundError, ProcessLookupError):
@@ -1563,15 +1584,17 @@ def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -
 
     unread: dict[str, str] = {}  # namespace: the live thread that left it, or "" when all are gone
     for namespace, members in namespaces.items():
+        if scan.late():
+            return
         got = namespace_table(scan, namespace, members)
         if got.error:
             scan.problems.append(f"cannot read the unix sockets of {namespace}: {got.error}")
         elif not got.read:
             unread[namespace] = got.left
     for _ in range(NAMESPACE_PASSES):
-        if not unread:
+        if not unread or scan.late():
             return
-        found, why = threads_in(set(unread))
+        found, why = threads_in(set(unread), scan.ends)
         if why:
             for namespace in unread:
                 settle(namespace, "no thread seen in it is there now, and the look for a thread now in it is not "
@@ -2488,6 +2511,8 @@ def scan_host(scan: Scan) -> None:
         scan.problems.append(f"cannot list {PROC}: {e}")
         return
     for pid in pids:
+        if scan.late():  # not complete: the step removes nothing on it
+            return
         d = os.path.join(PROC, pid)
         scan.processes += 1
         DOING.count += 1
@@ -2625,6 +2650,7 @@ def scan_host(scan: Scan) -> None:
 
 def scan_processes() -> Scan:
     scan = Scan()
+    scan.ends = min(time.monotonic() + GUARD_SECONDS, BUDGET.ends)
     try:
         scan_host(scan)
     finally:
@@ -2698,6 +2724,10 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
         say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s; "
             f"this process's peak memory so far {peak} MB")
         step.timed(took)
+    if BUDGET.spent():  # the read ended, or was cut, at the run's time budget: nothing more, and no failure
+        say(f"{step.name}: the run's time budget is spent; removing nothing more")
+        step.stopped = True
+        return None
     why = None
     if scan.problems:  # a problem whose reach is not known; a container's alone blocks only its reach
         why = f"not complete ({scan.problems[0]})"
@@ -2709,6 +2739,7 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
         say(f"{step.name}: the read of /proc is {why}; removing nothing more")
         step.ok = False
         step.stopped = True
+        step.overran = scan.overran
         return None
     return scan
 
@@ -2797,14 +2828,26 @@ def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.Compl
 def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> bool:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
     filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
-    write access back first (Bazel makes parts read-only). Both stop when the run's time budget runs
-    out (Budget): what is left stays where it is, said, for the next run to finish."""
+    write access back first (Bazel makes parts read-only). Neither command starts once the run's time
+    budget is spent (Budget), checked before each, and one under way stops at it: what is left stays
+    where it is, said, for the next run to finish."""
     if not apply:
         say(f"would remove {name or path}")
         return True
+
+    def spent() -> bool:
+        if BUDGET.spent():
+            say(f"the run's time budget is spent: {name or path} is not removed now; it stays at {path} for the next run")
+            return True
+        return False
+
     DOING.now(f"removing {name or path}")
+    if spent():
+        return False
     if writable:
         _ = run(["chmod", "-R", "u+w", "--", path], timeout=min(3600.0, max(1.0, BUDGET.left())))
+        if spent():
+            return False
     r = run(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())))
     try:
         _ = os.lstat(path)
@@ -3309,7 +3352,9 @@ def restore_leftovers() -> bool:
                 ok = False
                 continue
             if removal_began(q):
-                if not remove(q, True, writable=True, name=f"{path} (its rm began in an earlier run)") and not BUDGET.reached:
+                if BUDGET.spent():  # no new rm past the budget; what undecided leftovers there are still go back
+                    say(f"{path}: its rm began in an earlier run; the run's time budget is spent, so it stays staged for the next")
+                elif not remove(q, True, writable=True, name=f"{path} (its rm began in an earlier run)") and not BUDGET.reached:
                     ok = False
                 continue
             try:
@@ -3360,16 +3405,23 @@ class TreeWalk:
         self.unknown = False
         self.entries = 0
         self.done = False
-        # The directories still to list, and the one being gone through (its path, its entries, how
-        # many are done), so a walk that stops goes on where it stopped; None before the first go().
+        # The directories still to list (None before the first go()), and the one being listed with its
+        # listing, read an entry at a time, and how to close it: a walk that stops goes on where it
+        # stopped, inside a listing of 217,000 entries too.
         self.todo: list[str] | None = None
-        self.listing: tuple[str, list[os.DirEntry[str]], int] | None = None
+        self.listing: tuple[str, Iterator[os.DirEntry[str]], Callable[[], None]] | None = None
+
+    def close(self) -> None:
+        """Close the listing a stopped walk holds open; its directory is decided, or goes back."""
+        if self.listing is not None:
+            self.listing[2]()
+            self.listing = None
 
     def go(self, held: dict[tuple[int, int], str], until: float) -> Keep | None:
-        """Walk on until the walk is done (DONE) or the monotonic clock reaches UNTIL, each entry
-        checked against HELD, the objects a read of /proc holds by their inode, and counted in DOING.
-        Why Q stays: it or an entry is held, or Q, a directory in it, or an entry's type cannot be read;
-        else None."""
+        """Walk on until the walk is done (DONE) or the monotonic clock reaches UNTIL, which is checked
+        before each listing is begun and before each entry, each entry checked against HELD, the
+        objects a read of /proc holds by their inode, and counted in DOING. Why Q stays: it or an
+        entry is held, or Q, a directory in it, or an entry's type cannot be read; else None."""
         if self.todo is None:
             try:
                 top = os.lstat(self.q)
@@ -3381,48 +3433,53 @@ class TreeWalk:
                 return ("held", f"a process holds it by its inode: {held[(top.st_dev, top.st_ino)]}")
         dev = self.dev
         while True:
+            if time.monotonic() >= until:
+                return None
             if self.listing is None:
                 if not self.todo:
                     self.done = True
                     return None
-                d = self.todo.pop()
+                d = self.todo[-1]
                 try:
-                    with os.scandir(d) as it:
-                        self.listing = (d, list(it), 0)
+                    it = os.scandir(d)
                 except OSError as e:
                     return ("unknown", f"cannot walk it for the inodes processes hold: {e}")
-            d, entries, n = self.listing
-            while n < len(entries):
-                if time.monotonic() >= until:
-                    self.listing = (d, entries, n)
-                    return None
-                e = entries[n]
-                n += 1
-                self.entries += 1
-                DOING.count += 1
-                ino = e.inode()
-                self.inos.append(ino)
-                if (dev, ino) in held:
-                    return ("held", f"a process holds {e.path} by its inode: {held[(dev, ino)]}")
-                try:  # by d_type: only a directory is stat'ed, for its filesystem
-                    if e.name == ".git" and e.is_file(follow_symlinks=False):
-                        record = worktree_record(os.path.normpath(os.path.join(self.path, os.path.relpath(d, self.q))), e.path)
-                        if record is None:
-                            self.unknown = True
-                        else:
-                            self.records.append(record)
-                    elif e.is_dir(follow_symlinks=False):
-                        if e.stat(follow_symlinks=False).st_dev == dev:
-                            self.todo.append(e.path)
-                        else:
-                            self.unknown = True  # another filesystem, mounted in it: not walked
-                    elif e.name == ".git":
-                        self.unknown = True  # a symlink, say, which git would follow
-                except ValueError:
-                    self.unknown = True
-                except OSError as err:
-                    return ("unknown", f"cannot walk it for the inodes processes hold: {err}")
-            self.listing = None
+                _ = self.todo.pop()
+                self.listing = (d, it, it.close)
+                continue
+            d, it, _ = self.listing
+            try:
+                e = next(it, None)
+            except OSError as err:
+                self.close()
+                return ("unknown", f"cannot walk it for the inodes processes hold: {err}")
+            if e is None:
+                self.close()
+                continue
+            self.entries += 1
+            DOING.count += 1
+            ino = e.inode()
+            self.inos.append(ino)
+            if (dev, ino) in held:
+                return ("held", f"a process holds {e.path} by its inode: {held[(dev, ino)]}")
+            try:  # by d_type: only a directory is stat'ed, for its filesystem
+                if e.name == ".git" and e.is_file(follow_symlinks=False):
+                    record = worktree_record(os.path.normpath(os.path.join(self.path, os.path.relpath(d, self.q))), e.path)
+                    if record is None:
+                        self.unknown = True
+                    else:
+                        self.records.append(record)
+                elif e.is_dir(follow_symlinks=False):
+                    if e.stat(follow_symlinks=False).st_dev == dev:
+                        self.todo.append(e.path)
+                    else:
+                        self.unknown = True  # another filesystem, mounted in it: not walked
+                elif e.name == ".git":
+                    self.unknown = True  # a symlink, say, which git would follow
+            except ValueError:
+                self.unknown = True
+            except OSError as err:
+                return ("unknown", f"cannot walk it for the inodes processes hold: {err}")
 
     def held(self, held: dict[tuple[int, int], str]) -> Keep | None:
         """Why Q stays for an object HELD holds by its inode that the walk listed in Q (its inode kept),
@@ -3438,7 +3495,8 @@ class Staged(NamedTuple):
     """A directory take() staged that its step has not decided: its staged name Q, its name PATH, where
     it is moved back to (SOURCE, its name through its filesystem's root mount, staging_dir), its
     STAGING directory, whether to give write access back (WRITABLE), the step's own last check (ALSO),
-    and its one walk (WALK)."""
+    its one walk (WALK), and what every read of /proc since it was staged held by inode (INODES),
+    kept while it waits in slow, so the reads of its batch still count when it is decided (judge)."""
     q: str
     path: str
     source: str
@@ -3446,6 +3504,7 @@ class Staged(NamedTuple):
     writable: bool
     also: Callable[[str], Keep | None] | None
     walk: TreeWalk
+    inodes: dict[tuple[int, int], str]
 
 
 class Step:
@@ -3460,6 +3519,8 @@ class Step:
         self.error = ""
         self.stopped = False
         self.paused = False
+        # A read of /proc ran past its end (Scan.late): the step stopped, failed, and the run ends.
+        self.overran = False
         # The read of what processes hold that the final guard checks against, how to read it again,
         # and how old it may be (first_read).
         self.scan: Scan | None = None
@@ -3547,8 +3608,7 @@ class Step:
             self.keep(path, self.too_slow(late))
             return False
         if self.scan is not None:
-            for key, held in self.scan.inodes.items():
-                self.batch_inodes.setdefault(key, held)
+            self.saw(self.scan)
         wrong = outside(path, root)
         if wrong:
             self.ok = False
@@ -3558,6 +3618,7 @@ class Step:
             walk = TreeWalk(path, path)
             DOING.now(f"{self.name}: walking {path} for the inodes processes hold", "entries")
             why = walk.go(self.scan.inodes if self.scan is not None else {}, BUDGET.ends)
+            walk.close()
             if why or not walk.done:
                 self.keep(path, why or BUDGET_KEEP)
                 return False
@@ -3590,10 +3651,18 @@ class Step:
             self.ok = False  # no free name after 5 tries, or one of the reasons above
             self.keep(path, why)
             return False
-        self.pending.append(Staged(q, path, source, staging, writable, also, TreeWalk(q, path)))  # decided whatever follows
+        self.pending.append(Staged(q, path, source, staging, writable, also, TreeWalk(q, path), {}))  # decided whatever follows
         if len(self.pending) >= QUARANTINE_BATCH:
             self.flush()
         return True
+
+    def saw(self, scan: Scan) -> None:
+        """Add what SCAN holds by inode to what the batch's reads held (batch_inodes), and to what each
+        directory waiting in slow has been held by since it was staged: a later read only adds to them."""
+        for key, held in scan.inodes.items():
+            self.batch_inodes.setdefault(key, held)
+            for item in self.slow:
+                item.inodes.setdefault(key, held)
 
     def flush(self, cap: bool = True) -> None:
         """Decide the directories take() staged (decide; CAP is its), then remove the worktree records
@@ -3601,9 +3670,8 @@ class Step:
         if not self.pending:
             self.batch_inodes = {}
             return
-        pending, self.pending = self.pending, []
         try:
-            self.decide(pending, cap)
+            self.decide(self.pending, cap)
         finally:
             self.batch_inodes = {}
         self.forget_records()
@@ -3612,25 +3680,27 @@ class Step:
         """Walk on, from where it stopped, and decide each directory left staged when its walk passed
         WALK_SECONDS (judge), one at a time, with no limit but the run's time budget: at a step's end."""
         while self.slow:
-            self.pending.append(self.slow.pop(0))
+            self.pending.append(self.slow[0])
+            _ = self.slow.pop(0)
             self.flush(cap=False)
 
     def put_back(self, items: list[Staged], why: Keep) -> None:
-        """Move each of ITEMS, staged and not decided, back, kept for WHY, emptying ITEMS. One whose
-        staged name is gone because its rm began (removing_name) stays staged, for the next run."""
+        """Move each of ITEMS, staged and not decided, back, kept for WHY; each stays on ITEMS until it
+        is back, so a stop in between leaves it for the next put_back. One whose staged name is gone
+        (moved back already, or its rm began: removing_name, which the next run finishes) is passed."""
         while items:
-            item = items.pop(0)
-            if not os.path.lexists(item.q) and os.path.lexists(removing_name(item.q)):
-                continue
-            self.keep(item.path, why)
-            if not restore(item.q, item.source):
-                self.ok = False
+            item = items[0]
+            if os.path.lexists(item.q):
+                item.walk.close()
+                self.ok = restore(item.q, item.source) and self.ok
+                self.keep(item.path, why)
+            _ = items.pop(0)
 
     def put_back_all(self, why: Keep) -> None:
         """put_back what the step staged and has not decided, slow walks too: a step that raised, or was
         stopped by a SIGTERM, decides nothing more (run_steps)."""
-        items, self.pending, self.slow = self.pending + self.slow, [], []
-        self.put_back(items, why)
+        self.put_back(self.pending, why)
+        self.put_back(self.slow, why)
 
     def forget_records(self) -> None:
         """The git record of each linked worktree a directory this step removed held goes too: `git
@@ -3644,6 +3714,9 @@ class Step:
         its record."""
         removed, self.removed_staged = self.removed_staged, []
         for walk in removed:
+            if walk.records and BUDGET.spent():  # each git call takes up to GIT_SECONDS: none starts past the budget
+                say(f"{self.name}: the run's time budget is spent; the git records of the worktrees in {walk.path} stay")
+                continue
             if walk.unknown:
                 say(f"{self.name}: {walk.path} held what could not be read whole; the record of any worktree there stays")
             for admin in walk.records:
@@ -3663,14 +3736,14 @@ class Step:
                     say(f"forgot the git record of {tree} in {common}")
 
     def decide(self, pending: list[Staged], cap: bool = True) -> None:
-        """flush()'s decisions on PENDING (judge; CAP is its). Whatever stops it (a SIGTERM, an error),
-        each directory it has not decided goes back before it ends, so nothing stays staged after a run
-        but a directory whose rm began, which the next run finishes (restore_leftovers)."""
-        undecided = list(pending)
+        """flush()'s decisions on PENDING, which each leaves once it is decided (judge; CAP is its).
+        Whatever stops it (a SIGTERM, an error), each directory it has not decided goes back before it
+        ends, so nothing stays staged after a run but a directory whose rm began, which the next run
+        finishes (restore_leftovers)."""
         try:
-            self.judge(undecided, cap)
+            self.judge(pending, cap)
         except BaseException:
-            self.put_back(undecided, ("unknown", "the run stopped before it was decided"))
+            self.put_back(pending, ("unknown", "the run stopped before it was decided"))
             raise
 
     def judge(self, undecided: list[Staged], cap: bool) -> None:
@@ -3703,9 +3776,10 @@ class Step:
                     self.stopped = True
                     why = ("unknown", "the read of /proc after its quarantine failed its checks")
                     break
-                for key, held in self.batch_inodes.items():  # this read only adds to what is held
-                    fresh.inodes.setdefault(key, held)
-                self.batch_inodes.update(fresh.inodes)
+                for union in (self.batch_inodes, item.inodes):  # this read only adds to what is held
+                    for key, held in union.items():
+                        fresh.inodes.setdefault(key, held)
+                self.saw(fresh)
                 self.scan = fresh
                 why = (self.guarded(item.path, fresh) or self.guarded(item.q, fresh)
                        or (item.also(item.q) if item.also else None) or self.walked(item, fresh, cap))
@@ -3733,7 +3807,9 @@ class Step:
             if not why and not item.walk.done and not BUDGET.spent():
                 say(f"{self.name}: the walk of {item.path} passed {WALK_SECONDS} s at {item.walk.entries} entries; it "
                     "stays staged, and its walk goes on from there after the step's other directories")
-                self.slow.append(undecided.pop(0))
+                item.inodes.update(self.batch_inodes)  # its batch's reads count when it is decided
+                self.slow.append(item)
+                _ = undecided.pop(0)
                 continue
             if not why and BUDGET.spent():
                 why = BUDGET_KEEP
@@ -3743,10 +3819,11 @@ class Step:
                     self.ok = False
                     why = ("unknown", f"refused: {wrong}")
             if why:
-                _ = undecided.pop(0)
-                self.keep(item.path, why)
+                item.walk.close()
                 if not restore(item.q, item.source):
                     self.ok = False
+                self.keep(item.path, why)
+                _ = undecided.pop(0)
                 if PACER.paused or self.stopped or BUDGET.reached:  # nothing more is removed: the rest go back too
                     self.put_back(undecided, BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure")
                                   if PACER.paused else ("unknown", "the step stopped on its read of /proc"))
@@ -3756,13 +3833,14 @@ class Step:
             try:
                 rename_noreplace(item.q, gone)
             except OSError as e:
-                _ = undecided.pop(0)
+                item.walk.close()
                 self.ok = False
+                _ = restore(item.q, item.source)
                 self.keep(item.path, ("unknown", f"cannot mark its rm as begun: {e}"))
-                if not restore(item.q, item.source):
-                    self.ok = False
+                _ = undecided.pop(0)
                 continue
             _ = undecided.pop(0)
+            item.walk.close()
             if not remove(gone, True, item.writable, name=item.path):
                 if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
                     self.ok = False
@@ -4759,6 +4837,13 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             later = names[names.index(name) + 1:]
             if later:
                 say(f"paused out on memory pressure: {', '.join(later)} not run")
+            break
+        # A read that ran past its end stopped the step, which moved back what it staged; a later step's
+        # read would run as long, so the run ends there, failed.
+        if step.overran:
+            later = names[n + 1:]
+            if later:
+                say(f"the read of /proc ran past its end: {', '.join(later)} not run")
             break
     disks("after")
     ok = leftovers_ok and all(s.ok for s in steps)

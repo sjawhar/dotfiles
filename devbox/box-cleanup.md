@@ -201,9 +201,13 @@ at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header 
 stale-tmp --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
 (`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
-its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc` or `rm`), a
-walk or `rm` under way stops, what a step staged and has not decided goes back, each step says what it
-left ("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0.
+its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
+or git call), a walk, read of `/proc` or `rm` under way stops, what a step staged and has not decided
+goes back, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
+next run"), and the run exits 0. What can still run past the budget is a Docker call (10 minutes at
+most), moving back what was staged, and the run's record and notice. A read of `/proc`, its
+namespace fallbacks too, stops at 10 minutes (`AGENT_CLEAN_GUARD_SECONDS`): it is then not complete,
+its step removes nothing more and moves back what it staged, and the run ends, failed.
 On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,000 directories for
 3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
 (`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:

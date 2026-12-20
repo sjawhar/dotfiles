@@ -43,6 +43,7 @@ import threading
 import time
 import types
 import unittest
+from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, final, override
@@ -1519,22 +1520,28 @@ class DockerVolumes(unittest.TestCase):
 
     def test_a_volume_walk_the_time_budget_runs_out_in_keeps_the_volume(self) -> None:
         # The run's time budget (AGENT_CLEAN_BUDGET_SECONDS) runs out as idle3b's files are read: that
-        # walk stops, the volume stays, and the step fails nothing.
+        # walk stops, the volume stays, and the run exits 0.
         for name in ("idle3a", "idle3b"):
             _ = self.volume(name, 3)
         real_walk = self.m.volume_walk
 
         def walk(top: str, now: float, days: int) -> Any:
             if "idle3b" in top:
-                self.m.BUDGET.ends = time.monotonic() - 1
+                time.sleep(3)  # the 2 s budget runs out before idle3b's files are read
             return real_walk(top, now, days)
 
-        with mock.patch.object(self.m, "volume_walk", side_effect=walk):
-            step, said = self.run_step(True)
-        self.assertEqual(self.calls("volume rm"), ["volume rm idle3a"])
-        self.assertEqual((step.removed, dict(step.kept), step.ok), (1, {"budget": 1}, True), said)
+        env = {"STUB_DOCKER_DANGLING": " ".join(str(v["Name"]) for v in self.volumes),
+               "STUB_DOCKER_VOLUMES_JSON": json.dumps(self.volumes), "AGENT_CLEAN_STAGING": str(self.root / "staging"),
+               "AGENT_CLEAN_DISKS": "", **{name: "" for name in ROOT_SETTINGS}}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "LOCK", str(self.root / "lock" / "run.lock")), \
+                mock.patch.object(self.m, "disks"), mock.patch.object(self.m, "volume_walk", side_effect=walk), \
+                mock.patch.object(self.m, "BUDGET_SECONDS", 2, create=True), contextlib.redirect_stdout(out):
+            code = self.m.main(["docker-volumes", "--apply"])
+        said = out.getvalue()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.calls("volume rm"), ["volume rm idle3a"], said)
         self.assertIn("keep volume idle3b: the run's time budget is spent; left for the next run", said)
-        self.assertIn("; time budget reached", said)
 
     def test_an_anonymous_volume_whose_newest_file_changed_1_day_ago_is_kept(self) -> None:
         # The file two levels down decides: every other entry is 11 days old.
@@ -2224,11 +2231,12 @@ class HostScan(unittest.TestCase):
         def ns(src: str) -> str:  # this thread was seen in FAKE_NS and has left it
             return "net:[4026500009]" if src == me else real_ns(src)
 
-        def joined(fd: int) -> bytes:
+        def joined(fd: int, seconds: float) -> bytes:
             self.assertEqual(fd, 99)
+            self.assertLessEqual(seconds, 60)  # within the read's time left
             return table
 
-        def refused(fd: int) -> bytes:
+        def refused(fd: int, seconds: float) -> bytes:
             raise OSError(errno.EIO, "the child that reads it exited 1: setns: Operation not permitted")
 
         cases = (  # (who, as root, a handle, the read through it, problem expected, the path held)
@@ -2244,7 +2252,7 @@ class HostScan(unittest.TestCase):
                 if handle:
                     scan.netns_handles[FAKE_NS] = 99  # a stand-in: nothing here closes it
                 with mock.patch.object(m, "ROOT", root), mock.patch.object(m, "net_namespace", ns), \
-                        mock.patch.object(m, "threads_in", lambda namespaces: ({}, "")), \
+                        mock.patch.object(m, "threads_in", lambda namespaces, ends: ({}, "")), \
                         mock.patch.object(m, "netns_table", read):
                     m.namespace_tables(scan, {FAKE_NS: members[who]})
                 scan.netns_handles.clear()
@@ -4598,7 +4606,8 @@ class InProcess(unittest.TestCase):
 
     def test_a_dry_run_walks_each_candidate_in_place_once(self) -> None:
         # A dry run stages nothing, so take() walks a candidate where it is, once, as a removing run
-        # walks it once staged: one holding an object a process holds by its inode is not "would remove".
+        # walks it once staged: one holding an object a process holds by its inode is not "would
+        # remove". The script before did the same (its one walk before staging); this keeps it so.
         held, free = self.root / "held", self.root / "free"
         for d in (held / "deep", free / "deep"):
             d.mkdir(parents=True)
@@ -4607,13 +4616,15 @@ class InProcess(unittest.TestCase):
         st = os.stat(f)
         self.guard.inodes[(st.st_dev, st.st_ino)] = "a test's object"
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with self.listings() as counts, contextlib.redirect_stdout(out):
             step = self.m.Step("session-tmp", False)
             self.m.clean_folders(step, [(str(self.root), str(held)), (str(self.root), str(free))])
         self.assertTrue(held.exists() and free.exists())
         self.assertEqual((step.removed, step.kept["held"]), (1, 1), out.getvalue())
         self.assertIn(f"would remove {free}", out.getvalue())
         self.assertNotIn(f"would remove {held}", out.getvalue())
+        directories = [str(held), str(held / "deep"), str(free), str(free / "deep")]
+        self.assertEqual({d: counts[d] for d in directories}, dict.fromkeys(directories, 1))
 
     def test_stale_tmp_keeps_what_a_directory_held_by_inode_after_a_fresh_read_holds(self) -> None:
         # Sol's check of 89025bc8: stale-tmp worked out the directories held by inode before its read
@@ -5250,17 +5261,18 @@ class InProcess(unittest.TestCase):
 
     def test_a_candidate_no_read_stays_in_time_for_fails_the_step(self) -> None:
         # Each read is in time when it is handed over (1.5 s old against a guard age of 3 s), and the
-        # check of what the candidate's walk kept against it takes 1.8 s more, so no read is within the
-        # guard age when the rm would start. Past READS reads the candidate is kept and renamed back, as
+        # guard's check of the staged name against it takes 1.8 s more, so no read is within the guard
+        # age when the rm would start. Past READS reads the candidate is kept and renamed back, as
         # before, and now the step fails, said. The reviewer of 5014367d saw this test make 4 reads on a
         # loaded machine: the first read was a real scan of this machine, and take() found it already
         # too old. The reads are empty scans now, and the margins seconds wide, so load does not change
-        # the count. A read after the walk checks the inodes it kept: the candidate is walked once.
+        # the count. Each directory of the candidate is listed once: a read after its walk checks the
+        # inodes the walk kept (the script before listed it once before staging, once after, and once
+        # for each read).
         candidate = self.root / "candidate"
         (candidate / "sub").mkdir(parents=True)
         reads: list[Any] = []
-        walks: list[str] = []
-        real_go, real_held = self.m.TreeWalk.go, self.m.TreeWalk.held
+        real_guarded = self.m.Step.guarded
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             scan = self.m.Scan()
@@ -5274,26 +5286,21 @@ class InProcess(unittest.TestCase):
                 scan.taken = time.monotonic() - 1.5
             return scan
 
-        def go(walk: Any, held: Any, until: float) -> Any:
-            walks.append(walk.path)
-            return real_go(walk, held, until)
-
-        def slow_held(walk: Any, held: Any) -> Any:
-            if any(held is r.inodes for r in reads):  # each read after the quarantine
+        def slow_guarded(step: Any, path: str, scan: Any) -> Any:
+            if any(scan is r for r in reads) and self.staging in Path(path).parents:  # each read after the quarantine
                 time.sleep(1.8)
-            return real_held(walk, held)
+            return real_guarded(step, path, scan)
 
         with mock.patch.object(self.m, "live_read", side_effect=read), \
-                mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=go), \
-                mock.patch.object(self.m.TreeWalk, "held", autospec=True, side_effect=slow_held), \
+                mock.patch.object(self.m.Step, "guarded", autospec=True, side_effect=slow_guarded), \
                 mock.patch.object(self.m, "RECHECK_SECONDS", 3), mock.patch.object(self.m, "RECHECK_SET", True), \
-                contextlib.redirect_stdout(io.StringIO()) as out:
+                self.listings() as counts, contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(candidate)
         self.assertEqual(len(reads), self.m.READS, out.getvalue())
         self.assertTrue((candidate / "sub").exists())
         self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), out.getvalue())
         self.assertIn(f"no read of /proc stayed within the guard age (3 s) until its rm, in {self.m.READS} reads", out.getvalue())
-        self.assertEqual(walks, [str(candidate)], "walked more than once")
+        self.assertEqual((counts[str(candidate)], counts[str(candidate / "sub")]), (1, 1), counts)
         self.assertEqual(self.staged(), [])
 
     def test_what_a_named_path_reaches_is_held_by_its_inode_whatever_the_kernel_names_it(self) -> None:
@@ -5826,7 +5833,9 @@ class InProcess(unittest.TestCase):
 
     # On sami-devbox on 2026-12-19 a run walked one staged session-tmp folder, with about 217,000
     # directories at its top level, for 3.5 h and said nothing; systemd stopped it at its TimeoutStartSec
-    # of 5 h, in the next walk of that folder, and 14 folders stayed staged after it.
+    # of 5 h, in the next walk of that folder, and 14 folders stayed staged after it. These tests go
+    # through settings, main, run_steps and os.scandir, which the script had before, so on a script
+    # without the fix they fail on what it does, not on a name it lacks.
 
     def session_folders(self, *names: str) -> tuple[Path, list[Path]]:
         """A session root holding folders NAMES, each with a file in a directory; the root and the folders."""
@@ -5838,6 +5847,47 @@ class InProcess(unittest.TestCase):
             made.append(root / name)
         return root, made
 
+    def origin(self, path: Any) -> str:
+        """The path PATH had before its folder was staged: a path under the staging directory taken back
+        through its staged name (quarantined_from); any other as it is."""
+        p = Path(os.fsdecode(path))
+        if self.staging not in p.parents:
+            return str(p)
+        rel = p.relative_to(self.staging).parts
+        return os.path.join(self.m.quarantined_from(str(self.staging / rel[0])) or rel[0], *rel[1:])
+
+    @contextlib.contextmanager
+    def listings(self, slow: Path | None = None, delay: float = 0.0, fail: Path | None = None) -> Iterator[Counter[str]]:
+        """os.scandir counted, each listing by the path its directory had before any staging; a listing
+        under SLOW takes DELAY seconds longer, and one of FAIL's staged copy raises Terminated, as a
+        SIGTERM does (take_sigterm)."""
+        counts: Counter[str] = Counter()
+        real = os.scandir
+
+        def scandir(path: Any = ".") -> Any:
+            where = self.origin(path) if not isinstance(path, int) else ""
+            counts[where] += 1
+            if fail is not None and where == str(fail) and Path(os.fsdecode(path)) != fail:
+                raise self.m.Terminated("SIGTERM from a test")
+            if slow is not None and (where == str(slow) or where.startswith(f"{slow}/")):
+                time.sleep(delay)
+            return real(path)
+
+        with mock.patch("os.scandir", side_effect=scandir):
+            yield counts
+
+    def run_main(self, args: list[str], *patches: Any, **settings: Any) -> tuple[int, str]:
+        """main(ARGS) in this process, as root, with this test's read of /proc, under PATCHES and with
+        SETTINGS as the script's module settings (made where the script has none); its exit code and
+        what it said."""
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.object(self.m, "ROOT", True), contextlib.redirect_stdout(out), *patches,
+                          *(mock.patch.object(self.m, name, value, create=True) for name, value in settings.items())):
+                _ = stack.enter_context(patch)
+            code = self.m.main(args)
+        return code, out.getvalue()
+
     def test_a_spent_time_budget_ends_the_run_cleanly_and_leaves_the_rest(self) -> None:
         # Past its time budget (AGENT_CLEAN_BUDGET_SECONDS) a run looks at no further folder and runs no
         # later step, says what it left for the next run, and exits 0.
@@ -5847,15 +5897,13 @@ class InProcess(unittest.TestCase):
 
         def remove(path: str, *args: Any, **kwargs: Any) -> Any:
             done = real_remove(path, *args, **kwargs)
-            self.m.BUDGET.ends = time.monotonic() - 1  # spent once a is removed
+            time.sleep(3)  # the 2 s budget runs out once a is removed
             return done
 
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root), "AGENT_CLEAN_LOG": str(log)}), \
-                mock.patch.object(self.m, "QUARANTINE_BATCH", 1), mock.patch.object(self.m, "remove", side_effect=remove), \
-                contextlib.redirect_stdout(out):
-            code = self.m.run_steps(["session-tmp", "stale-tmp"], True, [], True, time.time(), {})
-        said = out.getvalue()
+        code, said = self.run_main(["session-tmp", "stale-tmp", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root), "AGENT_CLEAN_LOG": str(log)}),
+                                   mock.patch.object(self.m, "remove", side_effect=remove),
+                                   QUARANTINE_BATCH=1, BUDGET_SECONDS=2)
         self.assertEqual(code, 0, said)
         self.assertFalse(a.exists(), said)
         self.assertTrue((b / "sub" / "f").exists() and (c / "sub" / "f").exists(), said)
@@ -5863,102 +5911,94 @@ class InProcess(unittest.TestCase):
         self.assertIn("session-tmp: time budget reached; 2 folders left for the next run", said)
         self.assertIn("time budget reached: stale-tmp not run; left for the next run", said)
         line = json.loads(log.read_text(encoding="utf-8"))
-        self.assertEqual((line["ok"], line["budget_reached"], [s["step"] for s in line["steps"]]), (True, True, ["session-tmp"]))
+        self.assertEqual((line["ok"], line.get("budget_reached"), [s["step"] for s in line["steps"]]), (True, True, ["session-tmp"]))
 
     def test_the_time_budget_stops_a_walk_where_it_is_and_moves_its_batch_back(self) -> None:
-        # x's walk runs into the budget part way: x is kept, and x and the rest of its batch, which
-        # nothing has decided, go back to where they were; c is never walked.
-        root, (a, x, c) = self.session_folders("a", "x", "c")
+        # x's walk runs into the budget part way: x is kept, and x and y, which nothing has decided, go
+        # back to where they were; y is never walked.
+        root, (a, x, y) = self.session_folders("a", "x", "y")
         for n in range(50):
             (x / f"d{n}").mkdir()
-        real_go = self.m.TreeWalk.go
-        walks: dict[str, Any] = {}
-
-        def go(walk: Any, held: Any, until: float) -> Any:
-            walks[walk.path] = walk
-            if walk.path != str(x):
-                return real_go(walk, held, until)
-            ticks = iter(range(10**6))
-            self.m.BUDGET.ends = 10.0  # a clock of one tick an entry reaches it at x's 10th entry
-            with mock.patch.object(self.m.time, "monotonic", side_effect=lambda: float(next(ticks))):
-                return real_go(walk, held, self.m.BUDGET.ends)
-
-        out = io.StringIO()
-        with mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=go), contextlib.redirect_stdout(out):
-            step = self.folders(a, x, c)
-        said = out.getvalue()
+        log = self.root / "log.jsonl"
+        with self.listings(slow=x, delay=0.1) as counts:
+            code, said = self.run_main(["session-tmp", "--apply"],
+                                       mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root), "AGENT_CLEAN_LOG": str(log)}),
+                                       BUDGET_SECONDS=2)
+        self.assertEqual(code, 0, said)
         self.assertFalse(a.exists(), said)
-        self.assertTrue((x / "sub" / "f").exists() and (x / "d49").is_dir() and (c / "sub" / "f").exists(), said)
+        self.assertTrue((x / "sub" / "f").exists() and (x / "d49").is_dir() and (y / "sub" / "f").exists(), said)
         self.assertEqual(self.staged(), [])
-        self.assertEqual((step.removed, dict(step.kept), step.ok), (1, {"budget": 2}, True), said)
-        self.assertIn(f"keep {x}: the run's time budget is spent; left for the next run", said)
-        self.assertTrue(0 < walks[str(x)].entries < 52 and not walks[str(x)].done, walks[str(x)].entries)
-        self.assertNotIn(str(c), walks, "a folder was walked after the budget was spent")
+        step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
+        self.assertEqual((step["removed"], step["kept"], step["ok"]), (1, {"budget": 2}, True), said)
+        self.assertLess(sum(n for where, n in counts.items() if where == str(x) or where.startswith(f"{x}/")), 52, counts)
+        self.assertFalse(any(where == str(y) or where.startswith(f"{y}/") for where in counts), counts)
 
     def test_a_walk_past_walk_seconds_waits_for_the_rest_and_goes_on_where_it_stopped(self) -> None:
-        # One slow folder no longer holds up its batch: past WALK_SECONDS its walk stops, it stays
-        # staged, the others are decided, and at the step's end its walk goes on from where it stopped.
-        # No folder is walked twice: each entry of x is listed once.
-        root, (a, x, c) = self.session_folders("a", "x", "c")
+        # One slow folder no longer holds up its batch: past AGENT_CLEAN_WALK_SECONDS its walk stops, it
+        # stays staged, the others are decided, and at the step's end its walk goes on from where it
+        # stopped. Each directory of each folder is listed once in the run.
+        root, (a, x, y) = self.session_folders("a", "x", "y")
         for n in range(30):
             (x / f"d{n}").mkdir()
-        entries = sum(len(dirs) + len(files) for _, dirs, files in os.walk(x))
-        real_go = self.m.TreeWalk.go
-        walks: dict[str, Any] = {}
-        calls: list[str] = []
-
-        def go(walk: Any, held: Any, until: float) -> Any:
-            walks[walk.path] = walk
-            calls.append(walk.path)
-            if walk.path != str(x) or calls.count(str(x)) > 1:
-                return real_go(walk, held, until)
-            ticks = iter(range(10**6))  # x's first part: a clock of one tick an entry passes WALK_SECONDS at its 10th
-            with mock.patch.object(self.m.time, "monotonic", side_effect=lambda: float(next(ticks))):
-                return real_go(walk, held, 10.0)
-
+        directories = [str(x), str(x / "sub"), *(str(x / f"d{n}") for n in range(30))]
         out = io.StringIO()
-        with mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=go), contextlib.redirect_stdout(out):
-            step = self.folders(a, x, c)
+        with self.listings(slow=x, delay=0.1) as counts, mock.patch.object(self.m, "WALK_SECONDS", 1, create=True), \
+                contextlib.redirect_stdout(out):
+            step = self.folders(a, x, y)
         said = out.getvalue()
         self.assertEqual((step.removed, step.ok), (3, True), said)
-        self.assertFalse(any(d.exists() for d in (a, x, c)), said)
+        self.assertFalse(any(d.exists() for d in (a, x, y)), said)
         self.assertEqual(self.staged(), [])
-        self.assertEqual(calls, [str(a), str(x), str(c), str(x)])
-        self.assertIn(f"the walk of {x} passed {self.m.WALK_SECONDS} s at 10 entries; it stays staged", said)
         removed = [line.split()[-1] for line in said.splitlines() if line.startswith("agent-clean: removed ")]
-        self.assertEqual(removed, [str(a), str(c), str(x)], said)
-        self.assertEqual((walks[str(x)].entries, len(walks[str(x)].inos)), (entries, entries + 1))
+        self.assertEqual(removed, [str(a), str(y), str(x)], said)
+        self.assertEqual({d: counts[d] for d in directories}, dict.fromkeys(directories, 1))
+        self.assertEqual((counts[str(a)], counts[str(a / "sub")]), (1, 1))
 
-    def test_an_interrupted_batch_moves_every_folder_it_had_not_decided_back(self) -> None:
-        # The SIGTERM (Terminated, as take_sigterm raises it) came in the walk of x, after flush() had
-        # taken the batch off the step, so the run's last flush found nothing and the rest stayed
-        # staged. Each folder not yet decided now goes back before the run ends.
-        root, (a, x, c) = self.session_folders("a", "x", "y")  # the step takes them in name order
-        real_go = self.m.TreeWalk.go
+    def test_a_walk_that_waits_keeps_what_its_batch_reads_held(self) -> None:
+        # Sol's check of a2f3fb6a: x's walk passed WALK_SECONDS and waited; the batch's reads were
+        # dropped when the batch was decided, and x went on a later read that no longer showed the
+        # process holding x/sub/f by its inode. What every read since x was staged held still counts.
+        root, (x,) = self.session_folders("x")
+        st = os.stat(x / "sub" / "f")
 
-        def go(walk: Any, held: Any, until: float) -> Any:
-            if walk.path == str(x):
-                raise self.m.Terminated("SIGTERM from a test")
-            return real_go(walk, held, until)
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.m.Scan()
+            if not quiet:  # only the step's first read sees the holder; each read after it is another scan
+                scan.inodes[(st.st_dev, st.st_ino)] = "a process holds x/sub/f by its inode"
+            scan.finish()
+            return scan
 
         out = io.StringIO()
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), \
-                mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=go), contextlib.redirect_stdout(out):
+        with mock.patch.object(self.m, "live_read", side_effect=read), self.listings(slow=x, delay=1.5), \
+                mock.patch.object(self.m, "WALK_SECONDS", 1, create=True), contextlib.redirect_stdout(out):
+            step = self.folders(x)
+        said = out.getvalue()
+        self.assertTrue((x / "sub" / "f").exists(), said)
+        self.assertEqual((step.removed, step.kept["held"]), (0, 1), said)
+        self.assertEqual(self.staged(), [])
+
+    def test_an_interrupted_batch_moves_every_folder_it_had_not_decided_back(self) -> None:
+        # The SIGTERM came in the walk of x, after flush() had taken the batch off the step, so the
+        # run's last flush found nothing and the rest stayed staged. Each folder not yet decided now
+        # goes back before the run ends.
+        root, (a, x, y) = self.session_folders("a", "x", "y")  # the step takes them in name order
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), self.listings(fail=x), \
+                contextlib.redirect_stdout(out):
             code = self.m.run_steps(["session-tmp"], True, [], True, time.time(), {})
         said = out.getvalue()
         self.assertEqual(code, 1, said)
         self.assertFalse(a.exists(), said)
-        for d in (x, c):
+        for d in (x, y):
             self.assertTrue((d / "sub" / "f").exists(), said)
-            self.assertIn(f"keep {d}: the run stopped before it was decided", said)
         self.assertEqual(self.staged(), [])
         self.assertIn("session-tmp: stopped by Terminated: SIGTERM from a test", said)
 
     def test_a_folder_whose_rm_began_is_finished_by_the_next_run_and_never_moved_back(self) -> None:
         # A SIGTERM during x's rm: x is part removed. Right before its rm a staged folder takes a name
-        # that says its rm began, and the run moves back only what it has not decided (c). The next run
+        # that says its rm began, and the run moves back only what it has not decided (y). The next run
         # removes x, with no walk and no read of /proc, and moves an undecided leftover back.
-        root, (a, x, c) = self.session_folders("a", "x", "y")  # the step takes them in name order
+        root, (a, x, y) = self.session_folders("a", "x", "y")  # the step takes them in name order
         real_remove = self.m.remove
 
         def remove(path: str, *args: Any, **kwargs: Any) -> Any:
@@ -5974,35 +6014,35 @@ class InProcess(unittest.TestCase):
         said = out.getvalue()
         self.assertEqual(code, 1, said)
         self.assertFalse(a.exists() or x.exists(), said)
-        self.assertTrue((c / "sub" / "f").exists(), said)
+        self.assertTrue((y / "sub" / "f").exists(), said)
         left = self.staged()
-        self.assertEqual([(self.m.removal_began(str(q)), self.m.quarantined_from(str(q))) for q in left], [(True, str(x))])
+        self.assertEqual([(".removing-" in q.name, self.m.quarantined_from(str(q))) for q in left], [(True, str(x))])
         undecided = root / "undecided"
         (self.quarantined(undecided) / "sub").mkdir(parents=True)
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), \
                 mock.patch.object(self.m, "live_read", side_effect=AssertionError("read /proc")), \
-                mock.patch.object(self.m.TreeWalk, "go", side_effect=AssertionError("walked")), contextlib.redirect_stdout(out):
+                self.listings() as counts, contextlib.redirect_stdout(out):
             self.assertTrue(self.m.restore_leftovers(), out.getvalue())
         self.assertEqual(self.staged(), [])
         self.assertFalse(x.exists(), "a tree whose rm began was moved back")
         self.assertTrue((undecided / "sub").is_dir())
         self.assertIn(f"removed {x} (its rm began in an earlier run)", out.getvalue())
         self.assertIn(f"restored {undecided}, left staged by an earlier run", out.getvalue())
+        self.assertFalse(any(where == str(x) or where.startswith(f"{x}/") for where in counts), counts)
 
     def test_a_silent_stretch_says_what_the_run_is_doing(self) -> None:
-        # While the run says nothing for PROGRESS_SECONDS, a line says what it is doing and how far it
-        # has got, so a stall shows while it lasts.
-        out = io.StringIO()
-        with mock.patch.object(self.m, "PROGRESS_SECONDS", 1), contextlib.redirect_stdout(out):
-            self.m.DOING.now("session-tmp: walking /x, staged, for the inodes processes hold", "entries")
-            self.m.DOING.count = 7
-            self.m.DOING.said = time.monotonic()
-            stop = self.m.heartbeat()
-            time.sleep(2.5)
-            stop()
-        self.assertRegex(out.getvalue(), r"agent-clean: still session-tmp: walking /x, staged, for the inodes processes hold: "
-                                         r"\d+ s, 7 entries")
+        # While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS, a line says what it is doing and
+        # how far it has got, so a stall shows while it lasts.
+        root, (x,) = self.session_folders("x")
+        for n in range(3):
+            (x / f"d{n}").mkdir()
+        with self.listings(slow=x, delay=0.8):
+            code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                       PROGRESS_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, rf"agent-clean: still session-tmp: walking {re.escape(str(x))}, staged, for the inodes processes "
+                               r"hold: \d+ s, \d+ entries")
 
     def test_no_in_process_step_reaches_a_root_the_test_did_not_name(self) -> None:
         # These tests read /proc through a scan of their own making, and once left the root settings
@@ -6016,15 +6056,105 @@ class InProcess(unittest.TestCase):
         base.mkdir()
         f = base / "f"
         _ = f.write_text("x", encoding="utf-8")
-        self.m.BUDGET.ends = time.monotonic() - 1
+
+        def slow_read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            time.sleep(1.5)  # the 1 s budget runs out during the step's read
+            return self.guard
+
+        code, said = self.run_main(["stale-tmp", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base),
+                                                                "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}),
+                                   mock.patch.object(self.m, "live_read", side_effect=slow_read), BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertTrue(f.exists(), said)
+        self.assertIn("; time budget reached; the rest is left for the next run", said)
+
+    def test_a_read_past_its_end_starts_no_namespace_fallback(self) -> None:
+        # Sol's check of a2f3fb6a: each network-namespace fallback had a 60 s limit of its own and the
+        # read none, so 61 of them could run past the unit's hour. A read has one end now: past it, no
+        # fallback starts and the read is not complete, so its step removes nothing.
+        scan = self.m.Scan()
+        scan.ends = time.monotonic() - 1  # its end has passed
+        r, w = os.pipe()
+        os.close(w)
+        scan.netns_handles["net:[4026539999]"] = r  # release_netns closes it
+        with mock.patch.object(self.m, "ROOT", True), \
+                mock.patch.object(self.m, "netns_table", side_effect=AssertionError("a fallback started")) as fallback:
+            try:
+                self.m.namespace_tables(scan, {"net:[4026539999]": [(str(self.root / "gone" / "task" / "1"), "0")]})
+            finally:
+                scan.release_netns()
+        self.assertEqual(fallback.call_count, 0)
+        self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
+
+    def test_the_budget_is_checked_before_each_listing_of_empty_directories(self) -> None:
+        # Sol's check of a2f3fb6a: the walk looked at the clock only between entries, so a folder of
+        # empty directories, each slow to list, was walked to its end past the budget. The clock is read
+        # before each listing begins too.
+        root, (x,) = self.session_folders("x")
+        for n in range(12):
+            (x / f"e{n}").mkdir()
+        began = time.monotonic()
+        with self.listings(slow=x, delay=0.5) as counts:
+            code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                       BUDGET_SECONDS=2)
+        self.assertEqual(code, 0, said)
+        self.assertTrue(all((x / f"e{n}").is_dir() for n in range(12)), said)
+        self.assertLess(sum(n for where, n in counts.items() if where == str(x) or where.startswith(f"{x}/")), 14, counts)
+        self.assertLess(time.monotonic() - began, 5, said)
+
+    def test_a_spent_budget_starts_no_rm_of_a_leftover_and_still_moves_back_the_rest(self) -> None:
+        # Sol's check of a2f3fb6a: the next run finished each leftover whose rm began with no look at
+        # the budget, a chmod and an rm each. Past the budget none starts; an undecided leftover still
+        # goes back.
+        root = self.root / "session-tmp"
+        root.mkdir()
+        begun, undecided = root / "begun", root / "undecided"
+        (self.quarantined(begun, "removing-abc") / "sub").mkdir(parents=True)
+        (self.quarantined(undecided) / "sub").mkdir(parents=True)
+        real_stagings, real_run = self.m.stagings, self.m.run
+        commands: list[str] = []
+
+        def stagings() -> Any:
+            time.sleep(1.5)  # the 1 s budget runs out before the leftovers are looked at
+            return real_stagings()
+
+        def run(args: list[str], *rest: Any, **kwargs: Any) -> Any:
+            commands.append(args[0])
+            return real_run(args, *rest, **kwargs)
+
+        code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                   mock.patch.object(self.m, "stagings", side_effect=stagings),
+                                   mock.patch.object(self.m, "run", side_effect=run), BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertEqual([c for c in commands if c in ("chmod", "rm")], [], said)
+        self.assertTrue((undecided / "sub").is_dir(), said)
+        self.assertEqual([self.m.quarantined_from(str(q)) for q in self.staged()], [str(begun)], said)
+
+    def test_a_stop_while_a_folder_goes_back_moves_it_back_still(self) -> None:
+        # Sol's check of a2f3fb6a: a folder was taken off the list before its move back, so a SIGTERM
+        # right then left it staged and on no list. It stays on the list until it is back, and the stop
+        # moves it back.
+        root, (x,) = self.session_folders("x")
+        st = os.stat(x / "sub" / "f")
+        self.guard.inodes[(st.st_dev, st.st_ino)] = "a test's object"  # x is kept once walked, and goes back
+        real_restore = self.m.restore
+        calls: list[str] = []
+
+        def restore(q: str, name: str) -> Any:
+            calls.append(name)
+            if len(calls) == 1:
+                raise self.m.Terminated("SIGTERM from a test")  # the stop comes as it goes back
+            return real_restore(q, name)
+
         out = io.StringIO()
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base), "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
-                contextlib.redirect_stdout(out):
-            step = self.m.Step("stale-tmp", True)
-            self.m.step_stale_tmp(step)
-        self.assertTrue(f.exists())
-        self.assertEqual((step.removed, step.ok), (0, True))
-        self.assertIn("; time budget reached; the rest is left for the next run", out.getvalue())
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), \
+                mock.patch.object(self.m, "restore", side_effect=restore), contextlib.redirect_stdout(out):
+            code = self.m.run_steps(["session-tmp"], True, [], True, time.time(), {})
+        said = out.getvalue()
+        self.assertEqual(code, 1, said)
+        self.assertTrue((x / "sub" / "f").exists(), said)
+        self.assertEqual(self.staged(), [])
 
     def test_a_leftover_goes_back_even_when_its_root_has_gone(self) -> None:
         # Sol's fixture at 18f2df39: root/candidate was staged, then the emptied root went, and the
