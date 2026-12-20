@@ -22,9 +22,15 @@ MemoryHigh=8G
 StateDirectory=agent-clean
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1
-# docker-volumes first: a later step that pauses out on memory pressure, or runs into the time limit
-# below, would otherwise keep it from running at all.
+# docker-volumes first: a later step that pauses out on memory pressure, or runs out of its time
+# budget, would otherwise keep it from running at all.
 ExecStart=/usr/local/sbin/agent-clean docker-volumes session-tmp scratch-mktemp stale-tmp --apply
 # A run walks every folder and every temporary file, and fetches the remotes of each checkout that
-# looks unpushed; 5 h stays inside the timer's 6.
+# looks unpushed; 5 h stays inside the timer's 6. The script stops itself at its 4 h budget
+# (AGENT_CLEAN_BUDGET_SECONDS), leaves the rest for the next run and exits 0: no walk, read of /proc,
+# chmod, rm or git call starts past it, and a walk, read or rm under way stops at it. What can still
+# run past it is a Docker call docker-volumes began (10 min at most each), moving back what was
+# staged, and the run's record and notice (2 min), well inside the hour left: on 2026-12-19 systemd
+# stopped a run at this limit, in the middle of a walk, with 14 folders staged.
+Environment=AGENT_CLEAN_BUDGET_SECONDS=14400
 TimeoutStartSec=5h

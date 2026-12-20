@@ -135,7 +135,7 @@ any error on a live one, a permission error too, makes the scan incomplete.
 | `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers Go's default `~/.cache/go-build`, each worktree's own and each agent box's. **Never the shared `GOCACHE`**, `gocache` at the top of one of these roots (`/mnt/scratch/<user>/gocache`, or `/mnt/nvme/<user>/gocache` on a machine without the scratch disk), which `.bashrc`, `scripts/agent-session` and `installers/go-env.sh` give every session: at its size (about 1.5 TB) a delete runs for minutes, and every build that starts meanwhile fails (on 2026-12-17 one ran 33 minutes and failed 268 builds, dispatch://INFRA-3905) | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache |
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
-| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then its record in its repository with `git worktree remove --force --force <path>`, so its branch can be checked out again; never `git worktree prune`, which passes over a locked record, and every worktree an agent session adds is locked (`shims/git`, AGENTC-431). Remove your own worktree with `agent-workspace rm <path>` or `git worktree remove <path>`, never `rm -rf`, which leaves its locked record for good (on 2026-12-19 two clones held 1,122 such records), and make a temporary worktree under `$TMPDIR`, not `/tmp` | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
+| `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then its record in its repository (the record's own directory, `<git dir>/worktrees/<name>`, removed as the repository's owner, never the path it names), so its branch can be checked out again; never `git worktree prune`, which passes over a locked record, and every worktree an agent session adds is locked (`shims/git`, AGENTC-431). Remove your own worktree with `agent-workspace rm <path>` or `git worktree remove <path>`, never `rm -rf`, which leaves its locked record for good (on 2026-12-19 two clones held 1,122 such records), and make a temporary worktree under `$TMPDIR`, not `/tmp` | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
 | `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp`, whole, with the record of each linked git worktree in it, as for `worktrees`; anything else there (a file, a symlink) is left and counted | it is dead, below |
 | `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole, with the record of each linked git worktree in it, as for `worktrees` | it is dead. A named folder (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`), and the mktemp names whose suffix lacks one of the three (about 4 in 10), `gocache` (the shared `GOCACHE` every session uses, on a deny list whatever its name) and anything not a directory (a swap file) are never touched |
 | `stale-tmp` | as root: each regular file of the box user's under `/tmp`, `/mnt/scratch/<user>/tmp` and `/mnt/nvme/<user>/tmp`, in batches of 5,000 with the count and bytes of each | its mtime and ctime are both over 2 days old, and no process may reach it: it is not a file a process holds, not beside a file a process has open or mapped, and not below a process's working directory, root or tool directory (the parent of its executable's `bin`), or a directory its arguments or environment name. A working directory at a root keeps only the root's own files. It never enters a repository, a folder with an `OWNER` file, another filesystem or a service's private `/tmp` (`systemd-private-*`, `snap-private-tmp`), whose processes name what they hold there as `/tmp/...`. Each directory is opened without following a symlink and checked to be the one listed, and each file is unlinked relative to it, so a directory swapped for a symlink never leads out of the root. Directories stay |
@@ -200,8 +200,24 @@ at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header 
 `agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp scratch-mktemp
 stale-tmp --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
-(`TimeoutStartSec`). `docker-volumes` runs first: a later step that pauses out on memory pressure,
-or runs into that limit, would otherwise keep it from running at all.
+(`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
+its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
+or git call), a walk, read of `/proc` or `rm` under way stops, what a step staged and has not decided
+goes back, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
+next run"), and the run exits 0. What can still run past the budget is a Docker call (10 minutes at
+most), moving back what was staged, and the run's record and notice. A read of `/proc` runs in a
+child process, in a process group of its own, which is killed at 10 minutes
+(`AGENT_CLEAN_GUARD_SECONDS`) or at the budget, the namespace readers it started too: the read is
+then not complete, its step removes nothing more and moves back what it staged, and past the 10
+minutes the run ends, failed. The budget is checked between operations; a single directory read or a
+single process's thread scan may finish past it, bounded by the unit's `TimeoutStartSec`. A run
+interrupted in between (a SIGTERM, an error) moves back every staged folder it has not decided.
+On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,000 directories for
+3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
+(`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:
+walking ..., staged, for the inodes processes hold: 600 s, 81234 entries"). `docker-volumes` runs
+first: a later step that pauses out on memory pressure, or runs out of the budget, would otherwise
+keep it from running at all.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
@@ -231,19 +247,28 @@ host root process (systemd services, dockerd, a command run with sudo) could sti
 the judging read and the `rm` and lose its working directory; the owner accepts that, since agents
 run as the box user and a Sysbox box's root is not the host's. A step stages its
 candidates in batches of up to 20, under names that carry their whole old paths, and one read of
-`/proc` begun after the batch's last move decides each: removed, or moved back. A directory goes only
-after a read begun after its move and still within the guard age when its `rm` starts: 60 s, or the
-first read's time and half again plus 10 s when that is longer. A run that ends in between leaves it
-staged, and the next removing run moves it back; the step says the age it uses. The floors and the
-limits are settings (`devbox/agent-clean`'s header).
+`/proc` begun after the batch's last move decides each: removed, or moved back. Each staged directory
+is walked once in a run, after that read, for an object a process holds by its inode; every later
+read is checked against the inodes that walk kept, with no new walk. A walk that passes 10 minutes
+(`AGENT_CLEAN_WALK_SECONDS`) leaves its directory staged, its walk where it stopped, and the step
+decides the rest of the batch and goes on; at the step's end that walk goes on from where it
+stopped, with what is left of the budget (it holds no handle in the folder while it waits: the
+directory it stopped in is listed again, the names it had looked at passed over). A directory goes only after a read begun after its move
+and still within the guard age when its `rm` starts: 60 s, or the first read's time and half again
+plus 10 s when that is longer. A run stopped in between (systemd's SIGTERM, an error) moves back
+each directory it has not decided before it ends. Right before its `rm` a staged directory takes a
+name that says its `rm` began (`<pid>.removing-<random>.<path>`): a run that ends during the `rm`
+leaves it so, and the next removing run finishes removing it, with no walk and no read of `/proc`,
+never moving part of a tree back; it moves back anything else left staged. The step says the age it
+uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
 directories `stale-tmp` did not enter and why, the free and total bytes of `/mnt/scratch` and
-`/mnt/nvme` before and after, and what came of the run's notice (`told`). `journalctl -u
-agent-clean` has every line it printed.
+`/mnt/nvme` before and after, what came of the run's notice (`told`), and whether the run reached its
+time budget (`budget_reached`). `journalctl -u agent-clean` has every line it printed.
 
-A step that raises, or a run systemd stops at its time limit, still writes its line, with the error, and still speaks; the run then exits 1.
+A step that raises, or a run systemd stops at its time limit, moves back what it staged and had not decided, still writes its line, with the error, and still speaks; the run then exits 1.
 
 It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
 15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
