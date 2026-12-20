@@ -80,10 +80,14 @@ that speak every pass, report-only and defer-budget, name the run instead. dispa
 approved R2 has alerts reach each fan through Slack, and no alert route names a fan's role. A role
 topic or a session id given with --owner or BOX_HEALTH_OWNER hears it over Envoy instead.
 
-Named Envoy recipients default to roles, resolved from Envoy's live session list before a direct
-send. A send succeeds only with a nonempty event_id and that session's notifications.agent topic.
-A post fleet-alert could not make, an unheld role, unavailable hub or unconfirmed receipt is
-written under `<state dir>/undelivered/` and logged. The hub runs off the watched box.
+Named Envoy recipients default to roles. Before a direct send the watch reads each role's holder
+from Envoy's role record (`envoy role --json`, GET /v1/roles/<role>): a holder whose holder_state is
+live hears it. A role that no live session holds -- unclaimed, lapsed, or held by a session that is
+not live -- sends the notice to the holder of FALLBACK_ROLE, superfan-cloud, instead, and the log
+names the unheld role in one line. A send succeeds only with a nonempty event_id and that session's
+notifications.agent topic. A post fleet-alert could not make, a role read that failed, a fallback
+role with no live holder, an unavailable hub or an unconfirmed receipt is written under
+`<state dir>/undelivered/` and logged. The hub runs off the watched box.
 
 `--report-only` (or DEVBOX_OFFBOX_REPORT_ONLY) restarts nothing and sends the box's owner one message
 naming every session it would have restarted, with its tmux stream target, cwd, --dir list and
@@ -130,6 +134,16 @@ FLEET_ALERT_TIMEOUT = 70
 DEFAULT_OWNER = FLEET_ALERTS
 DEFAULT_CHIEF = "notifications.role.chief-of-staff"
 DEFAULT_TRAIN_OWNER = "notifications.role.legion-linux-controller"
+ROLE_TOPIC = "notifications.role."
+# Where a notice for a role goes when no live session holds that role: the cloud fan, which owns
+# this watch and sami-devbox's health (dispatch://INFRA-2397). On 2026-12-20 the registry's entries
+# named 24 roles, standing leads' among them, that nobody held, and the hub keeps nothing for an
+# unheld role, so each of those notices reached nobody.
+FALLBACK_ROLE = "superfan-cloud"
+# The reasons of the listener's 404 for a role with no live holder, as agent-infra's
+# envoy-cluster/fanwatch/watch.py reads them (NO_HOLDER). Any other failed answer is a read that
+# failed, which says nothing about the role.
+NO_HOLDER = ("unclaimed", "holder_lapsed")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "devbox-offbox-watch"
 
 PRESSURE_LIMIT = 5.0          # /proc/pressure/io full avg10 above this is a stall
@@ -386,6 +400,38 @@ def session_set(sessions: list[str]) -> str:
     return f"{len(ids)}-sessions-" + hashlib.sha256(",".join(ids).encode()).hexdigest()[:12]
 
 
+def role_reading(role: str) -> tuple[str, str]:
+    """('live', holder), ('absent', why) or ('failed', why) for ROLE, from Envoy's role record:
+    `envoy role --json`, GET /v1/roles/<role> with the listener's own credential. These are the
+    fan watch's rules (agent-infra envoy-cluster/fanwatch/watch.py, role_reading): a 200 whose
+    holder_state is live names a live holder; a 200 of any other state, and the listener's 404 for
+    an unclaimed or lapsed role, names none; every other answer, and no answer, is a failed read."""
+    try:
+        done = subprocess.run([str(ENVOY), "role", "--json", role],
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        return "failed", f"role {role} could not be read: {error}"
+    if done.returncode == 0:
+        try:
+            record = json.loads(done.stdout)
+        except ValueError:
+            record = None
+        holder = record.get("holder") if isinstance(record, dict) else None
+        if not isinstance(holder, str) or not holder:
+            return "failed", (f"role {role} could not be read: an answer that names no holder:"
+                              f" {done.stdout.strip()[:200]}")
+        if record.get("holder_state") == "live":
+            return "live", holder
+        return "absent", f"its holder {holder} is {record.get('holder_state') or 'of no stated state'}"
+    # A refused read: `envoy role` prints the listener's body after "failed GET /v1/roles/<role>: ",
+    # and curl's "The requested URL returned error: <status>" after that.
+    reason = re.search(r'"reason"\s*:\s*"([a-z_]+)"', done.stderr)
+    if "returned error: 404" in done.stderr and reason and reason.group(1) in NO_HOLDER:
+        return "absent", reason.group(1)
+    detail = (done.stderr or done.stdout).strip()[:400]
+    return "failed", f"role {role} could not be read: exit {done.returncode}: {detail}"
+
+
 class Reporter:
     """#fleet-alerts and Envoy, a structured line in the log for whoever has neither, and a file on
     this machine for what did not reach its target."""
@@ -397,8 +443,9 @@ class Reporter:
 
     def send(self, targets: list[str], kind: str, text: str, about: str = "") -> bool:
         """Tell each target TEXT: FLEET_ALERTS posts it in #fleet-alerts under a key of KIND, and of
-        ABOUT (the session a notice is about) when one is given; a role topic or a session id hears
-        it over Envoy. True when every target took it."""
+        ABOUT (the session a notice is about) when one is given; a session id hears it over Envoy,
+        and so does a role topic's live holder, or FALLBACK_ROLE's for a role nobody holds live
+        (holder). True when every target took it."""
         targets = [t for t in dict.fromkeys(targets) if t]
         log(f"[{kind}] -> {', '.join(targets) or 'nobody'}: {text}")
         now = time.time()
@@ -415,7 +462,10 @@ class Reporter:
         if self.dry_run:
             return False  # No receipt exists for a dry run.
         failed = []
-        sessions = None
+        # Each role read once a send, and each session told once: an unheld role and FALLBACK_ROLE
+        # itself both resolve to the fallback's holder, who hears the notice once.
+        readings: dict[str, tuple[str, str]] = {}
+        told: dict[str, tuple[bool, str]] = {}
         for target in targets:
             if target == FLEET_ALERTS:
                 why = self.post(kind, about, text)
@@ -425,48 +475,70 @@ class Reporter:
                 else:
                     log(f"  told #fleet-alerts: {text}")
                 continue
-            try:
-                recipient = target
-                if target.startswith("notifications.role."):
-                    if sessions is None:
-                        listing = subprocess.run([str(ENVOY), "ps", "--json", "--sub-agents"],
-                                                 capture_output=True, text=True, timeout=60)
-                        if listing.returncode != 0:
-                            raise ValueError(f"session list failed: {listing.stderr.strip()}")
-                        sessions = json.loads(listing.stdout)
-                        if not isinstance(sessions, list):
-                            raise ValueError("session list is not a list")
-                    role = target.removeprefix("notifications.role.")
-                    recipient = next((s["session_id"] for s in sessions
-                                      if role in (s.get("roles") or []) and s.get("session_id")), "")
-                    if not recipient:
-                        raise ValueError(f"role {role} has no live holder")
-                done = subprocess.run([str(ENVOY), "send", "--source", "envoy",
-                                       "--message-file", "-", recipient],
-                                      input=text, capture_output=True, text=True, timeout=60)
-            except (OSError, subprocess.SubprocessError, ValueError) as error:
-                log(f"  send to {target} failed: {error}")
-                failed.append(f"{target}: {error}")
-                continue
-            if done.returncode != 0:
-                detail = (done.stderr or done.stdout).strip()
-                log(f"  send to {target} failed: exit {done.returncode}: {detail}")
-                failed.append(f"{target}: exit {done.returncode}: {detail}")
-                continue
-            try:
-                answer = json.loads(done.stdout)
-            except ValueError:
-                answer = None
-            if (not isinstance(answer, dict) or not answer.get("event_id")
-                    or answer.get("topic") != f"notifications.agent.{recipient}"):
-                detail = f"unconfirmed receipt for {recipient}: {done.stdout.strip()[:400]}"
+            recipient = target
+            if target.startswith(ROLE_TOPIC):
+                recipient, why = self.holder(target.removeprefix(ROLE_TOPIC), readings)
+                if why:
+                    log(f"  send to {target} failed: {why}")
+                    failed.append(f"{target}: {why}")
+                    continue
+            again = recipient in told
+            if not again:
+                told[recipient] = self.tell(recipient, text)
+            confirmed, detail = told[recipient]
+            if confirmed:
+                log(f"  send to {target} confirmed: {detail}" + (" (the same send)" if again else ""))
+            else:
                 log(f"  send to {target} failed: {detail}")
                 failed.append(f"{target}: {detail}")
-            else:
-                log(f"  send to {target} confirmed: {answer['event_id']} to {answer['topic']}")
         if failed:
             self.keep(kind, text, failed)
         return bool(targets) and not failed
+
+    def holder(self, role: str, readings: dict[str, tuple[str, str]]) -> tuple[str, str]:
+        """(the session that hears a notice for ROLE, "") or ("", why no session does). It is ROLE's
+        live holder. For a role that no live session holds it is FALLBACK_ROLE's, and one log line
+        names the unheld role. A read that failed names nobody, since it says nothing about the
+        role. READINGS keeps each role_reading of one send."""
+        if role not in readings:
+            readings[role] = role_reading(role)
+        state, detail = readings[role]
+        if state == "live":
+            return detail, ""
+        if state == "failed":
+            return "", detail
+        if role == FALLBACK_ROLE:
+            return "", f"role {role} has no live holder ({detail})"
+        if FALLBACK_ROLE not in readings:
+            readings[FALLBACK_ROLE] = role_reading(FALLBACK_ROLE)
+        state, fallback = readings[FALLBACK_ROLE]
+        if state == "live":
+            log(f"  role {role} has no live holder ({detail}); its notice goes to {FALLBACK_ROLE} instead")
+            return fallback, ""
+        if state == "failed":
+            return "", f"role {role} has no live holder ({detail}), and {fallback}"
+        return "", (f"role {role} has no live holder ({detail}), and neither has {FALLBACK_ROLE}"
+                    f" ({fallback})")
+
+    def tell(self, session: str, text: str) -> tuple[bool, str]:
+        """Send TEXT to SESSION with `envoy send`: (True, the receipt's event id and topic) when the
+        receipt confirms it, else (False, why not)."""
+        try:
+            done = subprocess.run([str(ENVOY), "send", "--source", "envoy",
+                                   "--message-file", "-", session],
+                                  input=text, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as error:
+            return False, str(error)
+        if done.returncode != 0:
+            return False, f"exit {done.returncode}: {(done.stderr or done.stdout).strip()}"
+        try:
+            answer = json.loads(done.stdout)
+        except ValueError:
+            answer = None
+        if (not isinstance(answer, dict) or not answer.get("event_id")
+                or answer.get("topic") != f"notifications.agent.{session}"):
+            return False, f"unconfirmed receipt for {session}: {done.stdout.strip()[:400]}"
+        return True, f"{answer['event_id']} to {answer['topic']}"
 
     def post(self, kind: str, about: str, text: str) -> str:
         """Post TEXT in #fleet-alerts through scripts/fleet-alert, under the key
