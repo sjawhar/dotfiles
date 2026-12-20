@@ -848,11 +848,12 @@ class AgentClean(unittest.TestCase):
         _ = old.write_text("x", encoding="utf-8")
         age = self.aged()
         for case, extra, said in (("blind", {"AGENT_CLEAN_MIN_PROCESSES": str(10**9)}, "blind: under 1000000000 processes or 1 open files"),
-                                  ("stale", {"AGENT_CLEAN_GUARD_SECONDS": "0"}, "stale: it took longer than 0 s")):
+                                  # A read gets AGENT_CLEAN_GUARD_SECONDS in all: with 0 it is cut at once, not complete.
+                                  ("stale", {"AGENT_CLEAN_GUARD_SECONDS": "0"}, "not complete (the read ran past AGENT_CLEAN_GUARD_SECONDS")):
             with self.subTest(case=case):
                 r = self.as_root("--apply", "stale-tmp", **age, **extra)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertIn(f"stale-tmp: the read of /proc is {said}; removing nothing more", r.stdout)
+                self.assertIn(f"stale-tmp: the read of /proc is {said}", r.stdout)
                 self.assertTrue(old.exists(), r.stdout)
 
     # --- the run's record and its notice ------------------------------------------------------
