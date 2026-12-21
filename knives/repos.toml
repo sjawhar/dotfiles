@@ -456,3 +456,7 @@ origin = "https://github.com/sjawhar/substrate.git"
 [repos.buck2]
 upstream = "https://github.com/meta/buck2"
 origin = "https://github.com/sjawhar/buck2"
+
+[repos.reclient]
+upstream = "https://github.com/bazelbuild/reclient"
+origin = "https://github.com/sjawhar/reclient"
