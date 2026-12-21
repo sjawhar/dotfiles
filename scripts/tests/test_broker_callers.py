@@ -104,9 +104,9 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
 
 class BrokerCallersTest(unittest.TestCase):
     def test_there_are_commands_to_check(self) -> None:
-        # Seven gws tiers, five mailbox commands and the Retell MCP server ask the broker today; an
+        # Eight gws tiers, six mailbox commands and the Retell MCP server ask the broker today; an
         # empty set would pass every row below with nothing checked.
-        self.assertEqual(len(broker_commands()), 13, sorted(broker_commands()))
+        self.assertEqual(len(broker_commands()), 15, sorted(broker_commands()))
 
     def test_each_command_gives_the_client_the_url_its_name_and_its_own_reason(self) -> None:
         for name, command in broker_commands().items():
