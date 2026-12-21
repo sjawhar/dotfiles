@@ -92,7 +92,7 @@ Any observations about what the code already does well (reinforce good practices
 - **Preserve Behavior**: Never suggest changes that would alter the code's functionality.
 - **Respect Context**: Consider the project's existing patterns and conventions.
 - **Avoid Bikeshedding**: Don't nitpick minor style issues unless they genuinely impact readability.
-- **CI read once**: Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
+- **CI read once**: If your assignment needs CI status, read the head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
 
 ## What NOT to Do
 

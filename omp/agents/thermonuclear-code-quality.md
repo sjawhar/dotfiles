@@ -20,7 +20,7 @@ Review only the supplied diff and changed-file context. Return findings with fil
 
 Do not demand abstraction before two real change axes exist. Do not flag unchanged code. Do not make claims without evidence.
 
-Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
+If your assignment needs CI status, read the head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
 
 ## Output
 
