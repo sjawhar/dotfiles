@@ -4,9 +4,10 @@ default_account = "personal"
 # every key through the broker's client, `agent-secrets`: their reads at the agent tier, given at
 # once to Sami's own sessions, and their writes (gmail.modify) and sends with one Dispatch grant
 # per session from the broker. The client runs after agent-secrets/broker-url.sh, which gives it
-# the broker's URL where the caller's environment has none. The broker waits up to 4 minutes for a
-# grant, so the credential timeout is longer than that. The wren account is Wren's own mailbox: its
-# read, write and send keys are agent tier in secretsd, so none of its calls needs an approval.
+# the broker's URL where the caller's environment has none. A write or send waits up to 4 minutes
+# for its grant (`--wait 4m`; a read waits for none), so the credential timeout is longer than that.
+# The wren account is Wren's own mailbox: its read, write and send keys are agent tier in secretsd,
+# so none of its calls needs an approval.
 credential_timeout_secs = 300
 scrub_env = ["SECRETSD_SESSION_TOKEN_FILE"]
 scrub_env_patterns = ["GWS_*_OAUTH"]
