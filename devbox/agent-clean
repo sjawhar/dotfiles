@@ -529,10 +529,12 @@ class Budget:
     def __init__(self) -> None:
         self.ends = math.inf
         self.reached = False
+        self.workspace_indexes: dict[tuple[str, ...], list[tuple[str, str, str]]] = {}
 
     def begin(self) -> None:
         self.ends = time.monotonic() + BUDGET_SECONDS if BUDGET_SECONDS > 0 else math.inf
         self.reached = False
+        self.workspace_indexes.clear()
 
     def left(self) -> float:
         """The seconds left (inf with no budget; 0 or less once it is spent)."""
@@ -967,6 +969,55 @@ def names_nothing(e: OSError, path: str) -> bool:
     return e.errno == errno.ENAMETOOLONG and any(len(os.fsencode(part)) > 255 for part in path.split("/"))
 
 
+def marker_text(path: str) -> str:
+    """Read a one-line workspace pointer; a malformed or unreadable one is not an absence."""
+    with open(path, "rb") as f:
+        raw = f.read(65537)
+    if len(raw) > 65536 or b"\0" in raw:
+        raise ValueError(f"invalid workspace marker {path}")
+    lines = raw.splitlines()
+    if len(lines) != 1 or not lines[0]:
+        raise ValueError(f"invalid workspace marker {path}")
+    return os.fsdecode(lines[0])
+
+
+def jj_marker(workspace: str) -> tuple[bool, str | None]:
+    """Whether WORKSPACE has jj metadata, and the store named by a pointer file, if any."""
+    path = os.path.join(workspace, ".jj", "repo")
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    if stat.S_ISLNK(st.st_mode):
+        st = os.stat(path)
+        if stat.S_ISDIR(st.st_mode):
+            return True, "repo"
+    if stat.S_ISDIR(st.st_mode):
+        return True, None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"invalid jj workspace marker {path}")
+    return True, marker_text(path)
+
+
+def git_marker(workspace: str) -> tuple[bool, str | None]:
+    """Whether WORKSPACE has Git metadata, and the gitdir named by a pointer file, if any."""
+    path = os.path.join(workspace, ".git")
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    if stat.S_ISLNK(st.st_mode):
+        st = os.stat(path)
+    if stat.S_ISDIR(st.st_mode):
+        return True, None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"invalid Git workspace marker {path}")
+    text = marker_text(path)
+    if not text.startswith("gitdir: ") or len(text) == len("gitdir: "):
+        raise ValueError(f"invalid Git workspace marker {path}")
+    return True, text[len("gitdir: "):]
+
+
 class Scan:
     """What every process this script can read holds, and why the scan is not complete, if it is not.
 
@@ -1060,6 +1111,85 @@ class Scan:
             return
         for p, st in self.names_of(path).items():
             self.hold(p, kind, st)
+
+    def add_workspace(self, path: str, link: str, thread: str,
+                      hosts_of: Callable[[str, str], list[str] | None] | None = None,
+                      foreign: bool = False, where: str | None = None) -> None:
+        """Hold the stores named by the nearest workspace to a process-held handle."""
+        if not path.startswith("/"):
+            return
+        root = current = -1
+        try:
+            try:
+                root = os.open(os.path.join(thread, "root"), os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                current = os.open(link, os.O_PATH | os.O_CLOEXEC)
+            except (FileNotFoundError, ProcessLookupError):
+                return  # the existing link check decides whether a vanished process or fd is a problem
+            if not stat.S_ISDIR(os.fstat(current).st_mode):
+                name = where if foreign else path.removesuffix(" (deleted)")
+                if name is None:
+                    name = os.readlink(f"/proc/self/fd/{current}")
+                    if not name.startswith("/") or name.endswith(" (deleted)"):
+                        raise ValueError(f"cannot place the parent of {path} in its process root")
+                    os.close(root)
+                    root = -1
+                    root = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                    hosts_of, foreign = None, False
+                os.close(current)
+                current = -1
+                current, rest = walk_from(root, root, os.path.dirname(name), thread)
+                if rest:
+                    raise ValueError(f"cannot read the parent of {path} in its process root")
+            top = os.fstat(root)
+            while True:
+                if self.late():
+                    return
+                directory = f"/proc/self/fd/{current}"
+                has_jj, jj = jj_marker(directory)
+                has_git, git = git_marker(directory)
+                if has_jj or has_git:
+                    if jj is not None:
+                        base = os.open(".jj", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=current)
+                        try:
+                            self.hold_walked(base, root, jj, thread, hosts_of, foreign)
+                        finally:
+                            os.close(base)
+                    if git is not None:
+                        self.hold_walked(current, root, git, thread, hosts_of, foreign)
+                        gitdir, rest = walk_from(current, root, git, thread)
+                        try:
+                            if rest or not stat.S_ISDIR(os.fstat(gitdir).st_mode):
+                                raise ValueError(f"cannot resolve Git directory named by {directory}/.git")
+                            try:
+                                common = marker_text(f"/proc/self/fd/{gitdir}/commondir")
+                            except FileNotFoundError:
+                                try:
+                                    os.stat("gitdir", dir_fd=gitdir, follow_symlinks=False)
+                                except FileNotFoundError:
+                                    common = None  # a separate Git directory can be its own common directory
+                                else:
+                                    raise ValueError(f"missing commondir in linked Git directory {git}")
+                            if common is not None:
+                                self.hold_walked(gitdir, root, common, thread, hosts_of, foreign)
+                        finally:
+                            os.close(gitdir)
+                    return
+                if os.path.samestat(os.fstat(current), top):
+                    return
+                parent = os.open("..", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=current)
+                if os.path.samestat(os.fstat(current), os.fstat(parent)):
+                    os.close(parent)
+                    return
+                os.close(current)
+                current = parent
+        except (OSError, ValueError) as e:
+            if not (not ROOT and isinstance(e, PermissionError)):
+                self.problems.append(f"cannot resolve the workspace for {path}, held by {thread}: {e}")
+        finally:
+            if current >= 0:
+                os.close(current)
+            if root >= 0:
+                os.close(root)
 
     def add_from(self, cwd_link: str, root_link: str, texts: list[str], thread: str,
                  hosts_of: Callable[[str, str], list[str] | None] | None = None, foreign: bool = False) -> None:
@@ -2544,6 +2674,8 @@ def scan_host(scan: Scan) -> None:
             def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
                      given: os.stat_result | None = None) -> None:
                 scan.add(path, kind)
+                if link is not None and kind in ("tree", "file"):
+                    scan.add_workspace(path, link, through)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
                     check(path, [path], link, info, spaces.host_ids, through, kind, given=given)
             return held
@@ -2572,6 +2704,8 @@ def scan_host(scan: Scan) -> None:
             where: str | None = path.removesuffix(" (deleted)")
             if kind != "named":  # the kernel's name, from the namespace's root; text is the process's own
                 where = spaces.in_root(view, where)
+                if link is not None and kind in ("tree", "file"):
+                    scan.add_workspace(path, link, through, hosts_of, True, where)
                 if where is None:
                     unclear = (f"the process at {through} holds {path}, outside its root {spaces.roots[view]}: "
                                "where that is on the host is not known")
@@ -4784,12 +4918,74 @@ def repository_alternates(path: str) -> list[tuple[str, str, str, str]]:
     return found
 
 
+def jj_pointer_index(top_dirs: list[str]) -> list[tuple[str, str, str]] | None:
+    """Index jj pointer files at each top-level directory and one directory below it, once per run."""
+    found: set[tuple[str, str, str]] = set()
+
+    def add(workspace: str) -> None:
+        _, pointer = jj_marker(workspace)
+        if pointer is None:
+            return
+        spelled = os.path.join(workspace, ".jj", pointer)
+        target = os.path.abspath(spelled)
+        try:
+            resolved = os.path.realpath(spelled, strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            resolved = os.path.realpath(spelled)
+        source, real_source = os.path.abspath(workspace), os.path.realpath(workspace)
+        for spelling in {target, resolved}:
+            found.add((spelling, source, real_source))
+
+    DOING.now("stale-folders: indexing jj workspace pointers", "entries")
+    for top in top_dirs:
+        if BUDGET.spent() or not PACER.tick():
+            return None
+        DOING.count += 1
+        add(top)
+        try:
+            children = os.scandir(top)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with children:
+            for child in children:
+                if BUDGET.spent() or not PACER.tick():
+                    return None
+                DOING.count += 1
+                try:
+                    is_dir = child.is_dir()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                if is_dir:
+                    add(child.path)
+    return sorted(found)
+
+
+def jj_pointer_user(index: list[tuple[str, str, str]], path: str) -> str | None:
+    """A workspace outside PATH whose pointer names a store at or below it, or None."""
+    bases = {os.path.abspath(path), os.path.realpath(path)}
+    for base in bases:
+        prefix = base.rstrip("/") + "/"
+        for lower, exact in ((base, True), (prefix, False)):
+            i = bisect.bisect_left(index, (lower, "", ""))
+            while i < len(index):
+                target, source, real_source = index[i]
+                if (target != base if exact else not target.startswith(prefix)):
+                    break
+                if not all(any(p == b or p.startswith(b.rstrip("/") + "/") for b in bases)
+                           for p in (source, real_source)):
+                    return source
+                i += 1
+    return None
+
+
 def step_stale_folders(step: Step) -> None:
     """List the top-level folders, keeping configured roots and shared infrastructure."""
     protected = [root for setting_name in ROOT_SETTINGS for root in roots(setting_name)]
     entries: list[tuple[str, str]] = []
     alternates: list[tuple[str, str, str, str]] = []
-    for root in roots("AGENT_CLEAN_FOLDER_ROOTS"):
+    top_dirs: list[str] = []
+    folder_roots = tuple(roots("AGENT_CLEAN_FOLDER_ROOTS"))
+    for root in folder_roots:
         try:
             found = listed(step, root)
         except OSError as e:
@@ -4801,6 +4997,8 @@ def step_stale_folders(step: Step) -> None:
         for entry in found:
             if BUDGET.spent():
                 break
+            if entry.is_dir():
+                top_dirs.append(entry.path)
             if not entry.is_dir(follow_symlinks=False):
                 step.keep(entry.path, ("not-a-directory", "not a directory or is a symlink"))
                 continue
@@ -4823,6 +5021,20 @@ def step_stale_folders(step: Step) -> None:
                 else:
                     entries.append((root, entry.path))
 
+    if BUDGET.spent():
+        return
+    pointers = BUDGET.workspace_indexes.get(folder_roots)
+    if pointers is None:
+        try:
+            pointers = jj_pointer_index(top_dirs)
+        except (OSError, ValueError) as e:
+            say(f"stale-folders: cannot index jj workspace pointers: {e}")
+            step.ok = False
+            return
+        if pointers is None:
+            return
+        BUDGET.workspace_indexes[folder_roots] = pointers
+
     snapshots: dict[str, tuple[os.stat_result, float]] = {}
     git_stores: dict[str, dict[str, str]] = {}
 
@@ -4831,6 +5043,9 @@ def step_stale_folders(step: Step) -> None:
             start = os.lstat(path)
             cutoff = folder_cutoff()
             real = os.path.realpath(path)
+            workspace = jj_pointer_user(pointers, path)
+            if workspace is not None:
+                return ("workspace-store", f"its jj store is used by {workspace}")
             for borrower, other, target, resolved in alternates:
                 if os.path.commonpath((real, other)) == real:
                     continue

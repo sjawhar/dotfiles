@@ -245,6 +245,116 @@ class AgentClean(unittest.TestCase):
             (task / "root").symlink_to(thread_root)
         return proc
 
+    def workspace_process_scan(self, workspace: Path, how: str, *, follow_workspace: bool = True) -> Any:
+        """Scan one synthetic process whose cwd, root or open file is inside WORKSPACE."""
+        inside = workspace / "sub"
+        inside.mkdir(exist_ok=True)
+        file = inside / "open"
+        _ = file.write_text("x", encoding="utf-8")
+        proc = self.fake_proc(4242, name=f"proc-{how}-{follow_workspace}", cwd=inside if how == "cwd" else Path("/"),
+                              files=(file,) if how == "file" else (), thread_root=inside if how == "root" else None)
+        with mock.patch.dict(os.environ, {**self.env, "AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_PROC_LINKS": ""}):
+            m = load_agent_clean()
+            scan = m.Scan()
+            with mock.patch.object(m, "scan_loop_backing"), contextlib.ExitStack() as stack:
+                if not follow_workspace:
+                    _ = stack.enter_context(mock.patch.object(m.Scan, "add_workspace"))
+                m.scan_host(scan)
+            scan.finish()
+        return scan
+
+    def test_process_paths_hold_a_jj_workspace_store(self) -> None:
+        store = self.root / "store" / ".jj" / "repo"
+        store.mkdir(parents=True)
+        workspace = self.root / "external"
+        (workspace / ".jj").mkdir(parents=True)
+        _ = (workspace / ".jj" / "repo").write_text(os.path.relpath(store, workspace / ".jj") + "\n", encoding="utf-8")
+        for how in ("cwd", "root", "file"):
+            with self.subTest(how=how):
+                scan = self.workspace_process_scan(workspace, how)
+                self.assertFalse(scan.problems, scan.problems)
+                self.assertIsNotNone(scan.user_of(str(store)), how)
+
+    @unittest.skipUnless(shutil.which("jj"), "needs jj")
+    def test_live_renamed_default_jj_workspace_holds_its_store(self) -> None:
+        candidates = self.root / "candidates"
+        candidates.mkdir()
+        store = candidates / "store"
+        workspace = self.root / "outside"
+        env = {**self.env, "JJ_USER": "test", "JJ_EMAIL": "test@example.com"}
+        for args in (["jj", "git", "init", "--colocate", str(store)],
+                     ["jj", "-R", str(store), "workspace", "add", "--name", "other", str(workspace)],
+                     ["jj", "-R", str(workspace), "workspace", "forget", "default"],
+                     ["jj", "-R", str(workspace), "workspace", "rename", "default"]):
+            _ = subprocess.run(args, env=env, capture_output=True, text=True, check=True, timeout=60)
+        listing = subprocess.run(["jj", "--ignore-working-copy", "-R", str(store), "workspace", "list",
+                                  "-T", 'name ++ " " ++ root ++ "\\n"'],
+                                 env=env, capture_output=True, text=True, check=True, timeout=60)
+        self.assertTrue(listing.stdout.startswith("default "), listing.stdout)
+        self.assertTrue((workspace / ".jj" / "repo").is_file())
+        control = self.workspace_process_scan(workspace, "cwd", follow_workspace=False)
+        self.assertIsNone(control.user_of(str(store / ".jj" / "repo")))
+        scan = self.workspace_process_scan(workspace, "cwd")
+        self.assertFalse(scan.problems, scan.problems)
+        self.assertIsNotNone(scan.user_of(str(store / ".jj" / "repo")))
+        future = time.time() + 31 * 86400
+        with mock.patch.dict(os.environ, {**self.env, "AGENT_CLEAN_FOLDER_ROOTS": str(candidates)}):
+            m = load_agent_clean()
+            with mock.patch.object(m, "live_read", return_value=scan), \
+                    mock.patch.object(m, "folder_cutoff", return_value=future + 60), \
+                    mock.patch.object(m.time, "time", return_value=future), contextlib.redirect_stdout(io.StringIO()):
+                step = m.Step("stale-folders", True)
+                m.step_stale_folders(step)
+        self.assertTrue(store.exists())
+        self.assertEqual(step.kept["held"], 1)
+
+    def test_process_paths_hold_a_git_worktrees_common_dir(self) -> None:
+        main = self.pushed_clone(self.root / "main")
+        workspace = self.root / "external"
+        _ = self.git("worktree", "add", "--detach", str(workspace), cwd=main)
+        for how in ("cwd", "root", "file"):
+            with self.subTest(how=how):
+                scan = self.workspace_process_scan(workspace, how)
+                self.assertFalse(scan.problems, scan.problems)
+                self.assertIsNotNone(scan.user_of(str(main / ".git")), how)
+
+    def test_process_path_holds_a_separate_git_dir_without_commondir(self) -> None:
+        common, workspace = self.root / "common.git", self.root / "workspace"
+        _ = self.git("init", "--separate-git-dir", str(common), str(workspace), cwd=self.root)
+        scan = self.workspace_process_scan(workspace, "cwd")
+        self.assertFalse(scan.problems, scan.problems)
+        self.assertIsNotNone(scan.user_of(str(common)))
+
+    def test_live_git_worktree_with_missing_commondir_makes_scan_incomplete(self) -> None:
+        main = self.pushed_clone(self.root / "main")
+        workspace = self.root / "external"
+        _ = self.git("worktree", "add", "--detach", str(workspace), cwd=main)
+        gitdir = Path((workspace / ".git").read_text(encoding="utf-8").removeprefix("gitdir: ").strip())
+        (gitdir / "commondir").unlink()
+        scan = self.workspace_process_scan(workspace, "cwd")
+        self.assertTrue(any("commondir" in problem for problem in scan.problems), scan.problems)
+
+    def test_process_workspace_lookup_stops_at_the_nearest_marker(self) -> None:
+        outer_store, inner_store = self.root / "outer-store", self.root / "inner-store"
+        outer_store.mkdir()
+        inner_store.mkdir()
+        outer, inner = self.root / "outer", self.root / "outer" / "inner"
+        for workspace, store in ((outer, outer_store), (inner, inner_store)):
+            (workspace / ".jj").mkdir(parents=True)
+            _ = (workspace / ".jj" / "repo").write_text(os.path.relpath(store, workspace / ".jj") + "\n",
+                                                       encoding="utf-8")
+        scan = self.workspace_process_scan(inner, "cwd")
+        self.assertFalse(scan.problems, scan.problems)
+        self.assertIsNotNone(scan.user_of(str(inner_store)))
+        self.assertIsNone(scan.user_of(str(outer_store)))
+
+    def test_unreadable_workspace_pointer_makes_the_process_scan_incomplete(self) -> None:
+        workspace = self.root / "workspace"
+        (workspace / ".jj").mkdir(parents=True)
+        _ = (workspace / ".jj" / "repo").write_text("", encoding="utf-8")
+        scan = self.workspace_process_scan(workspace, "cwd")
+        self.assertTrue(any("invalid workspace marker" in problem for problem in scan.problems), scan.problems)
+
     def aged(self) -> dict[str, str]:
         """What the test made so far counts as old, and what it makes after this call as recent, however
         long the run then takes to start: the cutoff is the moment of the call (AGENT_CLEAN_TEMP_BEFORE).
@@ -3933,6 +4043,40 @@ class HostScan(unittest.TestCase):
             scan.finish()
             self.assertEqual(scan.problems, [])
             held = os.stat(active)
+            self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+
+    def test_a_process_in_another_root_holds_its_jj_workspace_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            store = view / "workspace" / "store" / ".jj" / "repo"
+            store.mkdir(parents=True)
+            workspace = view / "workspace" / "active"
+            (workspace / ".jj").mkdir(parents=True)
+            _ = (workspace / ".jj" / "repo").write_text("/workspace/store/.jj/repo\n", encoding="utf-8")
+            cwd = workspace / "sub"
+            cwd.mkdir()
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", cwd, Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+                (at / "cwd").unlink()
+                (at / "cwd").symlink_to(cwd)
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            with mock.patch.object(m, "scan_loop_backing"):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            held = os.stat(store)
             self.assertIn((held.st_dev, held.st_ino), scan.inodes)
 
     def test_a_text_path_in_another_namespace_is_looked_up_as_its_kernel_would(self) -> None:
@@ -8281,7 +8425,8 @@ class InProcess(unittest.TestCase):
         _ = (candidate / "file").write_text("x", encoding="utf-8")
 
         def expire() -> bool:
-            self.m.BUDGET.ends = time.monotonic() - 1
+            if self.m.DOING.what.startswith("stale-folders: checking changes in "):
+                self.m.BUDGET.ends = time.monotonic() - 1
             return True
 
         with mock.patch.object(self.m.PACER, "tick", side_effect=expire):
@@ -8374,6 +8519,147 @@ class InProcess(unittest.TestCase):
             step, said = self.stale_folders(root)
         self.assertTrue(store.exists(), said)
         self.assertEqual(step.kept["jj-workspace"], 1, said)
+
+    def test_jj_pointer_index_keeps_stores_used_by_nearby_workspaces(self) -> None:
+        for depth in (0, 1):
+            with self.subTest(depth=depth):
+                root = self.root / f"folders-{depth}"
+                store = root / "a-store" / ".jj" / "repo"
+                store.mkdir(parents=True)
+                workspace = root / "z-workspace" if depth == 0 else root / ".workspaces" / "workspace"
+                (workspace / ".jj").mkdir(parents=True)
+                _ = (workspace / ".jj" / "repo").write_text(os.path.relpath(store, workspace / ".jj") + "\n",
+                                                            encoding="utf-8")
+
+                def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+                    return subprocess.CompletedProcess(args, 0, f"default {path}\n", "")
+
+                with mock.patch.object(self.m, "as_owner", side_effect=jj):
+                    step, said = self.stale_folders(root)
+                self.assertTrue(store.exists(), said)
+                self.assertEqual(step.kept["workspace-store"], 1, said)
+
+    def test_jj_pointer_index_resolves_dotdot_after_a_metadata_symlink(self) -> None:
+        root = self.root / "folders"
+        store = root / "a-store" / ".jj" / "repo"
+        store.mkdir(parents=True)
+        metadata = self.root / "other" / "metadata"
+        metadata.mkdir(parents=True)
+        workspace = root / "z-workspace"
+        workspace.mkdir()
+        (workspace / ".jj").symlink_to(metadata, target_is_directory=True)
+        _ = (metadata / "repo").write_text(os.path.relpath(store, metadata) + "\n", encoding="utf-8")
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, f"default {path}\n", "")
+
+        with mock.patch.object(self.m, "as_owner", side_effect=jj):
+            step, said = self.stale_folders(root)
+        self.assertTrue(store.exists(), said)
+        self.assertEqual(step.kept["workspace-store"], 1, said)
+
+    def test_jj_pointer_index_does_not_miss_a_store_after_a_prefix_lookalike(self) -> None:
+        root = self.root / "folders"
+        store = root / "a-store" / ".jj" / "repo"
+        store.mkdir(parents=True)
+        for name, target in (("y-decoy", root / "a-store-extra" / ".jj" / "repo"),
+                             ("z-workspace", store)):
+            marker = root / name / ".jj" / "repo"
+            marker.parent.mkdir(parents=True)
+            _ = marker.write_text(str(target) + "\n", encoding="utf-8")
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, f"default {path}\n", "")
+
+        with mock.patch.object(self.m, "as_owner", side_effect=jj):
+            step, said = self.stale_folders(root)
+        self.assertTrue(store.exists(), said)
+        self.assertEqual(step.kept["workspace-store"], 1, said)
+
+    def test_jj_pointer_inside_candidate_does_not_keep_it(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "bundle"
+        store = candidate / "store" / ".jj" / "repo"
+        store.mkdir(parents=True)
+        workspace = candidate / "workspace"
+        (workspace / ".jj").mkdir(parents=True)
+        _ = (workspace / ".jj" / "repo").write_text(os.path.relpath(store, workspace / ".jj") + "\n",
+                                                    encoding="utf-8")
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, f"default {path}\n", "")
+
+        with mock.patch.object(self.m, "as_owner", side_effect=jj):
+            step, said = self.stale_folders(root)
+        self.assertFalse(candidate.exists(), said)
+        self.assertEqual(step.removed, 1, said)
+
+    def test_jj_pointer_index_is_built_once_per_run(self) -> None:
+        root = self.root / "folders"
+        hidden = root / ".workspaces"
+        (hidden / "empty").mkdir(parents=True)
+        real = os.scandir
+        reads: list[str] = []
+
+        def listing(path: Any = ".") -> Any:
+            if path == str(hidden):
+                reads.append(path)
+            return real(path)
+
+        code, said = self.run_main(["stale-folders", "stale-folders", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root)}),
+                                   mock.patch.object(self.m.os, "scandir", side_effect=listing))
+        self.assertEqual(code, 0, said)
+        self.assertEqual(reads, [str(hidden)], said)
+
+    def test_jj_pointer_index_budget_exhaustion_keeps_candidates(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "candidate"
+        candidate.mkdir(parents=True)
+
+        def expire() -> bool:
+            if self.m.DOING.what == "stale-folders: indexing jj workspace pointers":
+                self.m.BUDGET.ends = time.monotonic() - 1
+            return True
+
+        with mock.patch.object(self.m.PACER, "tick", side_effect=expire):
+            step, said = self.stale_folders(root)
+        self.assertTrue(candidate.exists(), said)
+        self.assertEqual(step.removed, 0, said)
+
+    def test_invalid_jj_pointer_makes_the_index_fail_closed(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "candidate"
+        candidate.mkdir(parents=True)
+        pointer = root / "workspace" / ".jj" / "repo"
+        pointer.parent.mkdir(parents=True)
+        _ = pointer.write_text("", encoding="utf-8")
+        code, said = self.run_main(["stale-folders", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root)}),
+                                   mock.patch.object(self.m, "folder_cutoff", return_value=time.time() + 60))
+        self.assertEqual(code, 1, said)
+        self.assertTrue(candidate.exists(), said)
+
+    def test_jj_pointer_that_vanishes_during_indexing_fails_closed(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "candidate"
+        candidate.mkdir(parents=True)
+        pointer = root / ".workspaces" / "workspace" / ".jj" / "repo"
+        pointer.parent.mkdir(parents=True)
+        _ = pointer.write_text(str(candidate / ".jj" / "repo") + "\n", encoding="utf-8")
+        real = self.m.marker_text
+
+        def read(path: str) -> str:
+            if path == str(pointer):
+                raise FileNotFoundError(path)
+            return real(path)
+
+        code, said = self.run_main(["stale-folders", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root)}),
+                                   mock.patch.object(self.m, "marker_text", side_effect=read),
+                                   mock.patch.object(self.m, "folder_cutoff", return_value=time.time() + 60))
+        self.assertEqual(code, 1, said)
+        self.assertTrue(candidate.exists(), said)
 
     def test_recent_jj_store_is_kept_when_default_root_looks_internal(self) -> None:
         root = self.root / "folders"

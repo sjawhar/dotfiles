@@ -39,6 +39,12 @@ workspaces, as described below. Whatever its age, a step keeps:
   only walked a directory at a time, as `mkdir -p` follows it. A process whose main thread has
   exited, or is exiting, is read through its other threads, the next one when the one read starts
   exiting during the read, and a live thread that cannot be read makes the scan incomplete;
+- **stores used by a live workspace**: for each process's working directory, root and open or mapped
+  file, `Scan.add_workspace` walks up to the nearest workspace marker. A `.jj/repo` pointer holds
+  its store; a `.git` file holds its Git common directory
+  (`test_process_paths_hold_a_jj_workspace_store`,
+  `test_process_paths_hold_a_git_worktrees_common_dir`,
+  `test_process_workspace_lookup_stops_at_the_nearest_marker`);
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
   ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. The
   table of every network namespace any thread is in is read through a thread the scan saw in it,
@@ -175,11 +181,15 @@ If the jj listing did not already keep it, the step keeps a symlinked `.jj` or `
 it cannot walk the store's age without following that link
 (`test_symlinked_jj_directory_cannot_bypass_the_store_age_check`).
 The age is a grace period, not proof that no external workspace exists: jj can report an old root
-after a workspace is renamed. The jj list is read once before staging, so a workspace added between
-that query and removal may be missed
+after a workspace is renamed. Once per run, `jj_pointer_index` also reads `.jj/repo` pointer files
+directly under each folder root's entries and one level deeper; a pointer from outside the candidate
+keeps its store. Live processes' workspace pointers are checked by the process scan. The jj list is
+read once before staging, so an inactive workspace created outside the indexed depths between the
+index and removal may still be missed
 (`test_stale_folders_keeps_a_recorded_shared_clone_donor`,
 `test_stale_folders_keeps_an_unregistered_alternates_donor`,
-`test_recent_jj_store_is_kept_when_default_root_looks_internal`).
+`test_recent_jj_store_is_kept_when_default_root_looks_internal`,
+`test_jj_pointer_index_keeps_stores_used_by_nearby_workspaces`).
 
 Before staging a remaining folder, `folder_walk` reads its entries with `lstat` without following
 symlinks, on its own filesystem, and stops at the first mtime or ctime less than
@@ -193,6 +203,8 @@ re-reads the Git worktree records and borrower ledgers it found, without repeati
 `test_stale_folder_keeps_a_file_changed_just_before_staging`). What an otherwise dead folder contains,
 including unpushed work, does not keep it
 (`test_stale_folders_removes_a_named_folder_and_unpushed_clone`).
+
+A deep file edited through an outside hardlink between the inode walk and `rm` is not seen.
 
 Every step removes a directory the same way, in this order with nothing slow between: it waits out
 memory pressure; it checks again that nothing holds the directory and nothing is mounted in it,
