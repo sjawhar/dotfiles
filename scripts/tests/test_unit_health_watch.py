@@ -366,7 +366,7 @@ class ExpectedCompletion(Harness):
         timer_load: str = "loaded", timer_enabled: str = "enabled",
         last_trigger: str = "Sun 2026-12-20 18:05:10 UTC",
         service_type: str = "oneshot", service_state: str = "inactive", service_invocation: str = "",
-        inactive_enter: str = "", service_result: str = "success",
+        inactive_enter: str = "", service_result: str = "success", condition_result: str = "no",
     ):
         real_run = subprocess.run
 
@@ -391,7 +391,7 @@ class ExpectedCompletion(Harness):
                 else:
                     output = (
                         f"Id={self.service}\nType={service_type}\nLoadState=loaded\n"
-                        f"ActiveState={service_state}\nSubState=dead\nConditionResult=no\n"
+                        f"ActiveState={service_state}\nSubState=dead\nConditionResult={condition_result}\n"
                         f"InvocationID={service_invocation}\nInactiveEnterTimestamp={inactive_enter}\n"
                         f"Result={service_result}\nConditionTimestamp=Sun 2026-12-20 18:05:10 UTC\n"
                     )
@@ -414,6 +414,76 @@ class ExpectedCompletion(Harness):
         self.assertIn("NO RUN COMPLETED IN 3 PERIODS", told.texts[0])
         self.assertIn(self.condition, told.texts[0])
         self.assertIn("2026-12-20T18:05:10Z", told.texts[0])
+
+    def test_unlisted_system_timer_does_not_open_expected_completion(self) -> None:
+        unit = timer_unit(
+            timer=self.timer, service=self.service, scope="system", period=6 * 3600,
+            last_trigger=self.at - 60, timer_since=self.at - 2 * 86400,
+        )
+        with self.system_commands(self.system_records()):
+            told = self.run_watch([unit], self.system_records(), self.at)
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+
+    def test_expected_timer_may_count_condition_skips_as_completion(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h skip_ok=yes\n")
+        with self.system_commands(self.system_records(), condition_result="yes"):
+            states, found, error = WATCH.assess_expected(
+                options(self.state, expected=self.expected), self.at, [], True
+            )
+        self.assertEqual(error, "")
+        self.assertNotIn("unknown", states[self.timer])
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_skip_ok_accepts_condition_timestamp_when_journal_line_is_missing(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h skip_ok=yes\n")
+        with self.system_commands([]):
+            states, found, error = WATCH.assess_expected(
+                options(self.state, expected=self.expected), self.at, [], True
+            )
+        self.assertEqual(error, "")
+        self.assertNotIn("unknown", states[self.timer])
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_skip_ok_does_not_accept_an_unrelated_skipped_job(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h skip_ok=yes\n")
+        records = [{
+            "__REALTIME_TIMESTAMP": str(int((self.at - 60) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "previous",
+            "JOB_RESULT": "skipped", "MESSAGE": f"{self.service}: job skipped.",
+        }]
+        with self.system_commands(records, condition_result="yes"):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_skip_ok_also_applies_to_an_expected_user_timer(self) -> None:
+        self.expected.write_text(f"{TIMER} max_run=5h skip_ok=yes\n")
+        unit = timer_unit(period=6 * 3600, last_trigger=self.at - 60, timer_since=self.at - 2 * 86400)
+        records = [
+            record(self.at - 60, WATCH.UNIT_STARTED,
+                   f"{UNIT} was skipped because of an unmet condition check (ConditionPathExists=/missing).",
+                   "old-id", JOB_TYPE="start", JOB_RESULT="done")
+        ]
+        told = self.run_watch([unit], records, self.at)
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+
+    def test_skip_ok_clears_an_open_condition_and_does_not_repeat(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands(self.system_records()):
+            opened = self.run_watch([], [], self.at)
+            self.expected.write_text(f"{self.timer} scope=system max_run=5h skip_ok=yes\n")
+            cleared = self.run_watch([], [], self.at + 1)
+            quiet = self.run_watch([], [], self.at + 2)
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS cleared" in text for text in cleared.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in quiet.texts))
+
+    def test_skip_ok_does_not_count_a_skip_before_the_completion_window(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h skip_ok=yes\n")
+        with self.system_commands(self.system_records()):
+            _, found, _ = WATCH.assess_expected(
+                options(self.state, expected=self.expected), self.at + 23 * 3600, [], False
+            )
+        self.assertIn("timer-no-completion", found.get(self.timer, {}))
 
     def test_recent_finished_run_prevents_the_completion_condition(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")

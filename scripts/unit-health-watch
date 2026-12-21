@@ -1362,6 +1362,7 @@ def expected_timers(path: Path) -> tuple[dict[str, dict], str]:
       owner=<who>     who the alert names; comments are not read.
       max_run=<span>  the owner's allowed run time, also added to the completion window.
       scope=system    read the timer from the system manager and journal; default is user.
+      skip_ok=yes     count an unmet-condition skip in the expected completion check.
 
     A list that cannot be read is said in this run's log and in the report, and alerts nobody:
     a watch that wakes its reader about its own configuration file is a watch people turn off.
@@ -1393,6 +1394,7 @@ def expected_timers(path: Path) -> tuple[dict[str, dict], str]:
         entry: dict = {
             "owner": fields.pop("owner", ""),
             "scope": fields.pop("scope", "user"),
+            "skip_ok": fields.pop("skip_ok", "") == "yes",
             "extra": fields,
         }
         span = fields.pop("max_run", "")
@@ -1481,6 +1483,7 @@ def expected_state(entries: dict[str, dict], units: list[dict]) -> dict[str, dic
     for name, entry in entries.items():
         found[name]["owner"] = entry.get("owner") or ""
         found[name]["scope"] = entry.get("scope") or "user"
+        found[name]["skip_ok"] = entry.get("skip_ok", False)
         if entry.get("max_run"):
             found[name]["max_run"] = entry["max_run"]
     return found
@@ -1576,6 +1579,20 @@ def assess_completion(states: dict[str, dict], findings: dict[str, dict], now: f
                 ) <= now
                 for run in service_runs
             )
+            if not completed and unit.get("skip_ok"):
+                completed = any(
+                    run.get("outcome") == "skipped"
+                    and since <= (run.get("ended") or 0) <= now
+                    and any("was skipped because of an unmet condition check" in text
+                            for _, text in run.get("lines", []))
+                    for run in service_runs
+                )
+                condition_at = unit.get("condition_timestamp")
+                if (
+                    not completed and unit.get("condition_result") == "no"
+                    and condition_at and since <= condition_at <= now
+                ):
+                    completed = True
             inactive = unit.get("service_inactive_since")
             if (
                 not completed and not oneshot and live

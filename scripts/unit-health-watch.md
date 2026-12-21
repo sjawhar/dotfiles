@@ -121,7 +121,7 @@ The four conditions above are judged from a unit, so a timer that is simply **go
 invisible to all of them.
 
 The expected list, `devbox/expected-timers.txt` (`--expected`), holds timers this box must have:
-one name per line, a `#` owner comment, and optional `owner=`, `max_run=` and `scope=system`
+one name per line, a `#` owner comment, and optional `owner=`, `max_run=`, `scope=system`, and `skip_ok=yes`
 fields. The default scope is user; `scope=system` reads the system manager and system journal
 with `sudo -n`. A failed privileged read is **UNKNOWN**, not healthy. Four conditions come from
 the list, each said once and cleared on its own:
@@ -134,10 +134,12 @@ the list, each said once and cleared on its own:
   own periods. Three, not the two of TIMER STOPPED FIRING, because this is the coarse net for
   a timer that came back wrong, not the fine one for a timer that stops.
 - **NO RUN COMPLETED IN 3 PERIODS**: an enabled, periodic expected timer has no completed run in
-  three periods plus its `max_run` (zero when not specified). A skip or failure does not count as
-  a completion. The notice gives the newest skip condition or failure; if no skip line is present,
-  `ConditionResult=no` and its timestamp can supply the reason. This condition is also judged for
-  a service with an `OnFailure=` handler, because a skipped job does not start that handler.
+  three periods plus its `max_run` (zero when not specified). Failures do not count as completions.
+  A condition skip counts only when that timer has `skip_ok=yes`, for example the distribution's
+  cache cleaner, which skips when there is no cache to clean. The notice gives the newest skip
+  condition or failure; if no skip line is present, `ConditionResult=no` and its timestamp can
+  supply the reason. This condition is also judged for a service with an `OnFailure=` handler,
+  because a skipped job does not start that handler.
 
 The watch reads the journal over that longer completion window. A `--report --at` replay uses
 the journal up to that time, but the timer's enabled state and service state are current, not
@@ -264,6 +266,8 @@ session held, and then to that lead's own session, which had ended (dispatch://I
 - **A unit with no timer**: a long-running service, or work started by hand or by another unit.
 - **A run that completes and does nothing useful.** It counts what systemd recorded, not what
   the unit was for; that is each unit's own business.
+- **Repeated condition skips on a timer marked `skip_ok=yes`.** Those skips count as expected
+  outcomes even if the underlying condition later becomes a problem.
 - **System timers not in the expected list.** Only user timers are discovered automatically.
 - **System state without passwordless sudo.** A failed system read is UNKNOWN; the watch cannot
   determine whether that timer is healthy until access is restored.

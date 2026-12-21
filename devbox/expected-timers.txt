@@ -19,7 +19,7 @@
 # so). Nothing here names an absolute path.
 #
 # After the name a line may carry `key=value` fields. A value runs to the next `key=` or to
-# the end of the line, so a value may hold spaces. Three keys are read:
+# the end of the line, so a value may hold spaces. Four keys are read:
 #
 #   owner=<who>     Who the alert names. The comment after `#` may say it instead; the field
 #                   is what goes into the message.
@@ -27,6 +27,7 @@
 #                   ENDS limit and extends the completion window of either scope. Only the
 #                   unit's owner should set it.
 #   scope=system    Read this timer from the system manager and journal. Its own installer arms it.
+#   skip_ok=yes     An unmet condition is a normal outcome and counts in the completion check.
 #
 # To retire a user timer, delete its line and, when this repository has them, its unit files;
 # installers/expected-timers.sh then disarms it on each box at its next update. A system timer
@@ -133,4 +134,4 @@ agent-clean.timer scope=system max_run=5h # owner: the cloud fan (posts in #flee
 #   service, not a timer on this box, so this line does not come back with it.
 
 # --- shipped by Ubuntu's python3-launchpadlib, not by any lane ---
-launchpadlib-cache-clean.timer     # owner: the distribution package. Listed so it is not lost.
+launchpadlib-cache-clean.timer skip_ok=yes # owner: the distribution package. Listed so it is not lost.
