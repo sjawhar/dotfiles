@@ -13,9 +13,14 @@ modelRoles:
   default: anthropic/claude-opus-5-5:xhigh
   plan: anthropic/claude-fable-5-1:max
   smol: anthropic/claude-sonnet-5-5
+  # `slow` and `deep` run GPT-6.2 Sol, not GPT-6.1 Terra: on OpenAI API credits Terra's limit is 40M tokens a
+  # minute for the whole organisation, and Terra workers on sami-devbox got 429 "Limit 40000000, Used
+  # 40000000" through 2026-12-20/21 while the Codex window was spent. Sami, 2026-12-21 00:32Z
+  # (dispatch://INFRA-9221/comment/a9d5db37-007b-4704-9680-4e3afacbf2f2): "Gpt 6.1 terra has 40M TPM and 6.2 sol
+  # has 300M".
   slow:
-    - openai-codex/gpt-6.1-terra:xhigh
-    - openai/gpt-6.1-terra:xhigh
+    - openai-codex/gpt-6.2-sol:xhigh
+    - openai/gpt-6.2-sol:xhigh
   task: anthropic/claude-opus-5-5:xhigh
   vision: google/gemini-3.7-flash:medium
   # The review gates and the oracle advisors run cross-family on GPT-6.1 Sol: on Sami's Codex
@@ -60,8 +65,8 @@ modelRoles:
     - openai-codex/gpt-6.1-sol:high
     - openai/gpt-6.1-sol:high
   deep:
-    - openai-codex/gpt-6.1-terra:xhigh
-    - openai/gpt-6.1-terra:xhigh
+    - openai-codex/gpt-6.2-sol:xhigh
+    - openai/gpt-6.2-sol:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
   proactiveMemory: anthropic/claude-sonnet-5-5
   judgeLog: anthropic/claude-sonnet-5-5
