@@ -24,9 +24,10 @@
 // is logged through omp's logger and its feature stays off until the next resolution; the others
 // keep running. The installer links only this file; its imports resolve from its real path.
 //
-// The optional live experiment uses the root's confirmed Dispatch claim as its unit instead of a
-// session draw. Its tagged prompt message is replaced at each provider call, when the claim that
-// actually applies may differ from the one at the start of the turn.
+// OMP_LIVE_EXPERIMENT accepts one declaration or a chronological array for the same passage.
+// A root's confirmed Dispatch issue is assigned by creation time, including startsAt and excluding
+// endsAt (if set). Outside a phase's assignment window, use the latest started phase's current
+// arm, or the first phase's current arm before any start. Unclaimed sessions use the current time.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import bashGate from "./bash-gate";
 import gateFile from "./gates.json" with { type: "json" };
@@ -85,8 +86,13 @@ export default function experiments(pi: ExtensionAPI): void {
 	let current: ExperimentRecord | undefined;
 	let pending: { session: string; record: SessionRecord } | undefined;
 	const stopped = new Set<Feature>();
-	const lastRecord = (sm: Ctx["sessionManager"]) =>
-		sm.getEntries().findLast(entry => entry.type === "custom" && entry.customType === ENTRY_TYPE)?.data as SessionRecord | undefined;
+	const lastRecord = (sm: Ctx["sessionManager"], liveRoot?: string) =>
+		sm.getEntries().findLast(entry => {
+			if (entry.type !== "custom" || entry.customType !== ENTRY_TYPE) return false;
+			if (liveRoot === undefined) return true;
+			const record = entry.data as SessionRecord | undefined;
+			return record?.live !== undefined && record.rootSessionId === liveRoot;
+		})?.data as SessionRecord | undefined;
 
 	const resolveSession = (_event: unknown, ctx: Ctx) => {
 		const sm = ctx.sessionManager;
@@ -135,9 +141,7 @@ export default function experiments(pi: ExtensionAPI): void {
 		const session = sm.getSessionId();
 		const ancestor = rootIdFromPath(sm.getSessionFile());
 		const root = ancestor ?? session;
-		const last = lastRecord(sm);
-		const exposure = await resolveLive(ctx.agent?.kind === "sub" ? ancestor : session,
-			last?.rootSessionId === root ? last.live : undefined);
+		const exposure = await resolveLive(ctx.agent?.kind === "sub" ? ancestor : session, lastRecord(sm, root)?.live);
 		const legacy = current?.rootSessionId === root ? current : resolve(gates, root);
 		return { ...legacy, live: exposure };
 	};

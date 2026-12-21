@@ -96,13 +96,14 @@ describe("the extension", () => {
 		Object.assign(process.env, saved);
 	});
 
-	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main", holders = new Map<string, string | null>(), oldIssues = new Set<string>()) {
+	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main", holders = new Map<string, string | null>(), createdAtByIssue = new Map<string, string>()) {
 		Object.assign(process.env, env);
 		const { default: experiments } = await import("../experiments/index");
 		const handlers = new Map<string, Handler[]>();
 		let session: Session = { id: sessionId, file: sessionFile, entries: [...seed], kind };
 		const sent: { message: Message; deliverAs?: string }[] = [];
 		const errors: string[] = [];
+		const issueReads: string[] = [];
 		const pi = {
 			on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 			appendEntry: (customType: string, data: unknown) => session.entries.push({ type: "custom", customType, data }),
@@ -111,9 +112,10 @@ describe("the extension", () => {
 				expect(command).toBe("dispatch");
 				expect(args.slice(0, 2)).toEqual(["api", "--path"]);
 				const issue = /^\/api\/v1\/issues\/([A-Z0-9-]+)\?exclude=artifacts$/.exec(args[2])?.[1];
+				if (issue) issueReads.push(issue);
 				if (!issue || !holders.has(issue)) return { code: 1, stdout: "", stderr: "No fixture for that issue." };
 				const holder = holders.get(issue);
-				const created_at = oldIssues.has(issue) ? "2026-09-30T23:59:59.999999Z" : startsAt;
+				const created_at = createdAtByIssue.get(issue) ?? startsAt;
 				return { code: 0, stdout: JSON.stringify({ key: issue, created_at, claim: holder === null ? null : { actor: { kind: "session", id: holder } } }), stderr: "" };
 			},
 			logger: { error: (message: string) => errors.push(message), warn: () => {}, debug: () => {} },
@@ -141,6 +143,7 @@ describe("the extension", () => {
 		return {
 			get entries() { return session.entries; },
 			errors,
+			issueReads,
 			records: () => session.entries.filter(e => e.customType === ENTRY_TYPE).map(e => e.data as ExperimentRecord),
 			sent,
 			start: () => emit("session_start", { type: "session_start" }),
@@ -238,6 +241,17 @@ describe("the extension", () => {
 			providerRequest(payload: unknown): Promise<unknown>;
 		};
 		const arms = ["current", "rewrite"] as const;
+		const holdback = "live-holdback";
+		const holdbackStartsAt = "2026-10-08T00:00:00Z";
+		const holdbackEndsAt = "2026-10-15T00:00:00Z";
+		const primaryPhase = {
+			name: experiment, current: "current", startsAt, endsAt: holdbackStartsAt,
+			arms: arms.map(name => ({ name, weight: 1, text: armText[name] })),
+		};
+		const holdbackPhase = {
+			name: holdback, current: "rewrite", startsAt: holdbackStartsAt, endsAt: holdbackEndsAt,
+			arms: [...arms].reverse().map(name => ({ name, weight: 1, text: armText[name] })),
+		};
 		const expectedOrder = "BABBAABBBAABBABBBBBBBABBBAAAABABBBAABBBAABBAABBBBA";
 		const expectedArms = Array.from(expectedOrder, letter => letter === "A" ? "current" as const : "rewrite" as const);
 		const assignmentCases = Array.from({ length: 50 }, (_, i) => `DEMO-${i + 1}`);
@@ -281,22 +295,24 @@ describe("the extension", () => {
 			weights?: [number, number];
 			defaultState?: boolean;
 			dispatchId?: string;
-			oldIssues?: Set<string>;
+			createdAtByIssue?: Map<string, string>;
+			setting?: string;
+			stateDir?: string;
 		} = {}) {
 			const { file = rootFile(sessionId), kind = "main", seed, weights = [1, 1] } = options;
 			return bind({
 				...allOff,
 				OMP_EXPERIMENT_RULES_REFRESH: "off",
 				OMP_EXPERIMENT_BASH_GATE_LEADING: "off",
-				OMP_LIVE_EXPERIMENT: JSON.stringify({
+				OMP_LIVE_EXPERIMENT: options.setting ?? JSON.stringify({
 					name: experiment,
 					current: "current",
 					startsAt,
 					arms: arms.map((name, i) => ({ name, weight: weights[i], text: armText[name] })),
 				}),
-				...(options.defaultState ? { XDG_STATE_HOME: directory } : { DISPATCH_STATE_DIR: dispatchState }),
+				...(options.defaultState ? { XDG_STATE_HOME: directory } : { DISPATCH_STATE_DIR: options.stateDir ?? dispatchState }),
 				DISPATCH_SESSION_ID: options.dispatchId ?? sessionId,
-			}, file, seed, sessionId, kind, holders, options.oldIssues);
+			}, file, seed, sessionId, kind, holders, options.createdAtByIssue);
 		}
 
 		function liveExposures(binding: { entries: readonly Entry[] }) {
@@ -307,11 +323,11 @@ describe("the extension", () => {
 			});
 		}
 
-		function expectExposure(binding: { entries: readonly Entry[] }, issueKey: string | null, arm: Arm) {
-			expect(liveExposures(binding).at(-1)).toMatchObject({ experiment, issueKey, arm, text: armText[arm] });
+		function expectExposure(binding: { entries: readonly Entry[] }, issueKey: string | null, arm: Arm, expectedExperiment = experiment) {
+			expect(liveExposures(binding).at(-1)).toMatchObject({ experiment: expectedExperiment, issueKey, arm, text: armText[arm] });
 		}
 
-		async function observePrompt(binding: PromptBinding, issueKey: string | null): Promise<Arm> {
+		async function observePrompt(binding: PromptBinding, issueKey: string | null, expectedExperiment = experiment): Promise<Arm> {
 			const result = await binding.beforeAgentStart();
 			const contextual = await binding.nextContext(result?.message);
 			const payload = { system: result?.systemPrompt ?? [BASE_PROMPT], messages: contextual?.messages ?? [] };
@@ -321,7 +337,7 @@ describe("the extension", () => {
 			const shown = arms.filter(arm => text.includes(armText[arm]));
 			if (shown.length !== 1) throw new Error(`${issueKey ?? "No issue"}: expected exactly one arm's instruction text in the provider input, got ${JSON.stringify(shown)}`);
 			const [arm] = shown;
-			expectExposure(binding, issueKey, arm);
+			expectExposure(binding, issueKey, arm, expectedExperiment);
 			return arm;
 		}
 
@@ -402,6 +418,74 @@ describe("the extension", () => {
 				startsAt,
 				arms: arms.map(name => ({ name, weight: 2 ** 52, text: armText[name] })),
 			}), () => {}, async () => undefined)).toThrow(/weights totaling at most/);
+		});
+
+		test.each([
+			["pre-activation issue", "DEMO-1", "2026-09-30T23:59:59.999999Z", experiment, null, "current"],
+			["primary current at activation", "DEMO-2", startsAt, experiment, "DEMO-2", "current"],
+			["primary rewrite just before holdback", "DEMO-1", "2026-10-07T23:59:59.999999Z", experiment, "DEMO-1", "rewrite"],
+			["holdback at the primary cutoff", "DEMO-1", holdbackStartsAt, holdback, "DEMO-1", "current"],
+			["holdback rewrite before its end", "DEMO-4", "2026-10-14T23:59:59.999999Z", holdback, "DEMO-4", "rewrite"],
+			["shipped rewrite at the holdback cutoff", "DEMO-1", holdbackEndsAt, holdback, null, "rewrite"],
+			["shipped rewrite after the holdback", "DEMO-1", "2026-10-15T00:00:01Z", holdback, null, "rewrite"],
+		] as const)("%s receives only the text of its creation-time phase", async (_label, issue, createdAt, name, enrolled, arm) => {
+			const rootId = id(1);
+			appendClaim(rootId, issue);
+			const root = await bindLive(rootId, {
+				setting: JSON.stringify([primaryPhase, holdbackPhase]),
+				createdAtByIssue: new Map([[issue, createdAt]]),
+			});
+			await root.start();
+			expect(await observePrompt(root, enrolled, name)).toBe(arm);
+			expect(root.issueReads).toEqual([issue]);
+		});
+
+		test("an issue in a gap receives the last started phase's baseline without enrolling", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId, {
+				setting: JSON.stringify([primaryPhase, { ...holdbackPhase, startsAt: "2026-10-09T00:00:00Z" }]),
+				createdAtByIssue: new Map([[rewriteIssue, holdbackStartsAt], [currentIssue, holdbackEndsAt]]),
+			});
+			await root.start();
+			expect(await observePrompt(root, null)).toBe("current");
+			appendClaim(rootId, rewriteIssue, null);
+			appendClaim(rootId, currentIssue);
+			expect(await observePrompt(root, null, holdback)).toBe("rewrite");
+		});
+
+		test("a resumed root recovers its candidate from the journal under a new declaration", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const createdAtByIssue = new Map([[rewriteIssue, holdbackStartsAt]]);
+			const original = await bindLive(rootId, { createdAtByIssue });
+			await original.start();
+			expect(await observePrompt(original, rewriteIssue)).toBe("rewrite");
+			const { v, rootSessionId, features } = original.records().at(-1)!;
+
+			const resumed = await bindLive(rootId, {
+				setting: JSON.stringify([primaryPhase, holdbackPhase]),
+				createdAtByIssue,
+				seed: [...original.entries, { type: "custom", customType: ENTRY_TYPE, data: { v, rootSessionId, features } }],
+				stateDir: join(directory, "empty-dispatch-state"),
+			});
+			await resumed.start();
+			expect(await observePrompt(resumed, rewriteIssue, holdback)).toBe("current");
+			expect(resumed.issueReads).toEqual([rewriteIssue]);
+		});
+
+		test.each([
+			["empty list", [], /requires at least one phase/],
+			["end at start", { ...primaryPhase, endsAt: startsAt }, /endsAt must be after startsAt/],
+			["end before start", { ...primaryPhase, endsAt: "2026-09-30T23:59:59Z" }, /endsAt must be after startsAt/],
+			["end with fractions", { ...primaryPhase, endsAt: "2026-10-08T00:00:00.000Z" }, /endsAt.*whole seconds/],
+			["end with an offset", { ...primaryPhase, endsAt: "2026-10-08T00:00:00+00:00" }, /endsAt.*whole seconds/],
+			["null end", { ...primaryPhase, endsAt: null }, /endsAt.*whole seconds/],
+			["overlap", [primaryPhase, { ...holdbackPhase, startsAt: "2026-10-07T00:00:00Z" }], /chronological.*overlap/],
+			["reversed phases", [holdbackPhase, primaryPhase], /chronological.*overlap/],
+			["open-ended first phase", [{ ...primaryPhase, endsAt: undefined }, holdbackPhase], /chronological.*overlap/],
+		] as const)("refuses invalid phase dates: %s", (_label, config, error) => {
+			expect(() => configureLiveExperiment(JSON.stringify(config), () => {}, async () => undefined)).toThrow(error);
 		});
 
 		const unconfirmed: readonly [string, ((rootId: string) => void) | null][] = [
@@ -495,7 +579,7 @@ describe("the extension", () => {
 		test("a rewrite-bucket issue created before activation stays on current text", async () => {
 			const rootId = id(1);
 			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId, { oldIssues: new Set([rewriteIssue]) });
+			const root = await bindLive(rootId, { createdAtByIssue: new Map([[rewriteIssue, "2026-09-30T23:59:59.999999Z"]]) });
 			await root.start();
 			expect(await observePrompt(root, null)).toBe("current");
 		});
