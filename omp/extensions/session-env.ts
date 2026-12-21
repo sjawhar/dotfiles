@@ -93,9 +93,10 @@
 // launcher names its session), with no helper socket, for a subagent (below), and
 // for a subagent transcript resumed on its own: that process commits as its
 // session but is not it, and naming it would take that session's broker identity
-// from the process that holds it. A refusal writes one line that says what to run
-// instead, and never fails the session start. In a pod of Sami's image the name is
-// the id with `.helper` after it (helperSessionName says why).
+// from the process that holds it. A refusal writes one line that says what to run instead, and never
+// fails the session start; a refusal because the process runs inside another session's process tree
+// (an omp a session started) writes one line saying it signs as that session. In a pod of Sami's
+// image the name is the id with `.helper` after it (helperSessionName says why).
 //
 // omp binds this extension to every subagent too, and a subagent shares its
 // parent's process and environment. A session family deliberately shares one
@@ -207,6 +208,15 @@ export function helperSessionName(id: string, env: NodeJS.ProcessEnv = process.e
 }
 
 /**
+ * The helper's refusal of a register from a process already inside another session's process tree
+ * (`sessionAlreadyNamedMsg` in cybermonklabs/legion's packages/envoy/internal/cipher/helper/server.go),
+ * naming that session: what an omp started from inside a session gets, a subagent's own process or
+ * an `omp -p` review run from the session's shell. The helper refuses it by design, and every
+ * agent-secrets call of that omp signs as the enclosing session.
+ */
+const CHILD_REFUSAL = /this process is in session (\S+), which cannot become session /;
+
+/**
  * Names a host session to the agent-secrets helper in the background, unless this process has
  * named one already. The rules are in the header above.
  */
@@ -227,6 +237,13 @@ function nameSessionToHelper(id: string, report: (message: string) => void): voi
 		} catch (error) {
 			const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
 			const why = stderr || String(error);
+			const inside = CHILD_REFUSAL.exec(why);
+			if (inside) {
+				// The process signs as the enclosing session for as long as it runs, so a later
+				// session switch asks nothing more.
+				report(`session-env: this omp runs inside the process tree of session ${inside[1]}, so its agent-secrets calls sign as that session; it takes no broker identity of its own`);
+				return inside[1];
+			}
 			report(
 				`session-env: agent-secrets register --session-id ${name} failed, so this session may have no broker identity, and a helper restart ends any it has. Run that command again from this session's shell with --wait 10; if the helper refuses it again (it refuses a call with no omp above it), quit and run ~/.dotfiles/shims/omp --resume ${id}, which registers the session as it starts. Reason: ${why.split("\n").at(-1)}`,
 			);

@@ -221,8 +221,29 @@ describe("a host omp session names itself to the secrets helper", () => {
 		expect(logged()).toEqual([]);
 	});
 
+	test("saysAChildSessionSignsAsTheSessionItRunsInside", async () => {
+		// An omp started from inside another session's process tree (a subagent's own process, an
+		// `omp -p` review run from a session's shell) is a child of that session: the helper refuses
+		// to rename the session it is in, by design, and every agent-secrets call the child makes
+		// signs as that session. So the line says so, and neither that the child may have no broker
+		// identity nor that it should be resumed.
+		const sock = await listen(path.join(home, "h.sock"));
+		const parent = "01a299ea-608a-7f05-bda7-7378ec1cd891.helper";
+		const started = await start(
+			{ kind: "main", file: transcript },
+			{
+				AGENT_SECRETS_HELPER_SOCK: sock,
+				FAKE_REGISTER_ERR: `agent-secrets register: BAD_REQUEST: this process is in session ${parent}, which cannot become session ${ROOT}`,
+			},
+		);
+		expect(started.id).toBe(ROOT);
+		const lines = started.stderr.split("\n").filter(line => line.includes("session-env:"));
+		expect(lines).toEqual([
+			`session-env: this omp runs inside the process tree of session ${parent}, so its agent-secrets calls sign as that session; it takes no broker identity of its own`,
+		]);
+	});
+
 	test.each([
-		["a session of another name", `agent-secrets register: BAD_REQUEST: this process is in session 01a1a3b9-f15e-7307-af39-d0e9f1e3a3b4, which cannot become session ${ROOT}`],
 		[
 			"no omp above the call",
 			"agent-secrets register: NOT_A_SESSION: pid 4242 is in no registered session and no session launcher (omp) is an ancestor of it, so a session registered for it would end with this command; relaunch the session under agent-secrets register --exec -- omp …",
