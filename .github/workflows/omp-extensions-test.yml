@@ -55,7 +55,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           # The version mise.toml pins for the dev box.
-          bun-version: "1.4.4"
+          bun-version: "1.4.5"
       - name: Fetch the pinned broker client
         # Only the one release session-env.test.ts reads, at the path `bun install` in omp/plugins
         # would put it; the job installs no other plugin.

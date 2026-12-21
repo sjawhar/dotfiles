@@ -392,7 +392,7 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
-"github:syncthing/syncthing" = "2.1.3"  # was "latest"; pinned 2026-10-05 after measuring this box exhausting the unauthenticated GitHub API quota (see [settings.github] above) partly from floating resolution checks across this file's several "latest" tools
+"github:syncthing/syncthing" = "2.1.7"  # was "latest"; pinned 2026-10-05 after measuring this box exhausting the unauthenticated GitHub API quota (see [settings.github] above) partly from floating resolution checks across this file's several "latest" tools
 # tmux: static build by my fork of tmux/tmux-builds. Its v3.8-fix5776 tag builds
 # upstream's 3.8 tarball with patches/0001-select-layout-E-tiled-child-5776.patch,
 # upstream commit 67d1c4dc (tmux/tmux#5776): 3.8 made select-layout -E (prefix+E)
@@ -403,24 +403,24 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # dispatch://INFRA-169). Back on "github:tmux/tmux-builds", and the patch leaves the
 # fork, once upstream publishes a release that carries 67d1c4dc.
 "github:sjawhar/tmux-builds" = "3.8-fix5776"
-bat = "0.26.1"      # Cat with syntax highlighting
-bun = "1.4.4"
+bat = "0.27.0"      # Cat with syntax highlighting
+bun = "1.4.5"
 eza = "0.23.5"
-fd = "10.4.2"
-fzf = "0.74.3"
-gh = "2.106.0"  # was "latest"; 2.98.0 truncated `gh run view --log` at a 64 KiB line
-glow = "3.0.0"
+fd = "10.5.2"
+fzf = "0.75.0"
+gh = "2.106.1"  # was "latest"; 2.98.0 truncated `gh run view --log` at a 64 KiB line
+glow = "3.1.0"
 jq = "1.8.2"
-neovim = "0.12.5"
-ripgrep = "15.2.0"
+neovim = "0.12.7"
+ripgrep = "16.0.0"
 rust = "1.98.0"
-starship = "1.26.0"
-uv = "0.12.5"
-yq = "4.53.6"
+starship = "1.28.0"
+uv = "0.12.24"
+yq = "4.54.3"
 zoxide = "0.10.0"
 
 "npm:@googleworkspace/cli" = "0.22.5"
-"npm:@openai/codex" = "0.153.1"
+"npm:@openai/codex" = "0.174.0"
 # Vercel CLI: agent boxes read Lyon's Vercel request logs with the host's own CLI
 # login, mounted by agentbox/mounts (AGENTC-61).
 "npm:vercel" = "59.14.0"
@@ -454,7 +454,7 @@ mautrix-instagram = { version = "0.2609.0", asset_pattern = "mautrix-instagram-a
 "npm:agent-browser" = "0.45.0"
 
 # Development
-"npm:basedpyright" = "1.39.10"
+"npm:basedpyright" = "1.40.2"
 # mnemopi CLI: same package the omp memory backend is built from, so it must track
 # the omp pin above — it reads and rewrites the bank SQLite that runtime wrote.
 # Bump this and "github:sjawhar/oh-my-pi" together. Upstream does not publish this
@@ -463,45 +463,45 @@ mautrix-instagram = { version = "0.2609.0", asset_pattern = "mautrix-instagram-a
 "npm:@oh-my-pi/pi-mnemopi" = "18.18.6"
 actionlint = "1.7.12"  # was "latest"
 awscli = { version = "2.36.31", symlink_bins = "true" }
-"pipx:azure-cli" = { version = "2.90.0", uvx = "true" }  # `az`: Theorem's Azure credits (per-user resource groups)
-amazon-ecr-credential-helper = "0.12.0"  # ~/.docker/config.json routes every ECR registry to `ecr-login`; installed since 08-10 but unpinned, so inside a box (no ~/.local/state/mise) the shim had no version and every ECR push failed
+"pipx:azure-cli" = { version = "2.94.0", uvx = "true" }  # `az`: Theorem's Azure credits (per-user resource groups)
+amazon-ecr-credential-helper = "0.13.0"  # ~/.docker/config.json routes every ECR registry to `ecr-login`; installed since 08-10 but unpinned, so inside a box (no ~/.local/state/mise) the shim had no version and every ECR push failed
 changie = "1.26.0"  # Match Legion CI's changelog renderer
-cmake = "4.4.2"
+cmake = "4.4.5"
 ninja = "1.13.2"  # oh-my-pi's .cargo/config.toml sets CMAKE_GENERATOR=Ninja (audiopus_sys builds Opus via CMake); without a pin the mise shim has no version and `bun check` fails in check:rs
-depot = "2.102.7"
-go = "1.27.0"
+depot = "2.103.37"
+go = "1.27.4"
 golangci-lint = "2.15.0"  # Match Legion CI's quality report
-helm = "4.2.4"  # was "latest"
-kubectl = "1.36.4"  # was "latest"
-"github:nats-io/natscli" = "0.5.0"  # `nats`: inspects the Envoy NATS hubs from a shell (stream and account info); the Theorem hub's checks run it from the laptop
-node = "22.22.2"  # HOLD: 22 is LTS; 26 is non-LTS Current until Oct 2026 (ABI 147). Next deliberate upgrade target: 24 LTS
-opentofu = "1.12.6"
+helm = "4.3.3"  # was "latest"
+kubectl = "1.37.3"  # was "latest"
+"github:nats-io/natscli" = "0.5.2"  # `nats`: inspects the Envoy NATS hubs from a shell (stream and account info); the Theorem hub's checks run it from the laptop
+node = "22.23.5"  # HOLD on 22: the next major is Sami's choice of 24 LTS or 26 (LTS since 2026-10-28); 22 reaches end of life 2027-04-30
+opentofu = "1.12.13"
 shellcheck = "0.11.0"
 
 # Secrets management
 "github:str4d/age-plugin-yubikey" = "0.5.0"  # Hardware-backed age identities (YubiKey PIV); 0.5.1 has no linux release assets
-age = "1.3.1"       # Modern file encryption (for sops)
+age = "1.3.2"       # Modern file encryption (for sops)
 sops = "3.13.3"
 
 # Observability
 "cargo:cargo-deny" = "0.20.2"  # was "latest"
 "github:DataDog/pup" = "1.13.0"
-sentry-cli = "3.6.2"
-k9s = "0.51.0"  # was "latest"
+sentry-cli = "3.8.3"
+k9s = "0.60.0"  # was "latest"
 gitleaks = "8.30.1"
-opam = { version = "2.5.1", asset_pattern = "opam-*-{gnu_arch}-{os}" }
-pulumi = "3.268.0"
+opam = { version = "2.5.2", asset_pattern = "opam-*-{gnu_arch}-{os}" }
+pulumi = "3.279.0"
 crane = "0.22.1"
 java = "temurin-25"
 zizmor = "1.33.1"
 # Tools that sessions run outside any project that pins them. One pin each, so this machine and
 # Sami's pod image (theorem-labs/sami devpods/) install the same release.
-ruff = "0.17.3"
+ruff = "0.17.6"
 shfmt = "3.14.1"
 "go:golang.org/x/tools/cmd/goimports" = "0.53.0"
 "pipx:pytest" = { version = "9.2.0", uvx = "true" }
 # The version the team session image and the Envoy hubs run.
-"github:nats-io/nats-server" = "2.15.3"
+"github:nats-io/nats-server" = "2.15.4"
 
 # `forward` has one release asset, but its alias supplies the short name used by
 # the installer guard and `mise exec -- forward`.
@@ -513,7 +513,7 @@ mautrix-instagram = "github:mautrix/meta"
 
 [tools.forward]
 # 3.8.4 or later: a pane's browser grant needs it under the hardened secretsd (sjawhar/forward#79)
-version = "3.8.5"  # no forward source change; bumps url and form_urlencoded, which forward links
+version = "3.8.6"  # no forward or proto source change; Cargo.lock moves four yanked crates (sjawhar/forward#82)
 # Public releases are verified with GitHub build attestations during installation.
 platforms.linux-x64   = { asset_pattern = "forward-x86_64-unknown-linux-musl.tar.gz" }
 platforms.linux-arm64 = { asset_pattern = "forward-aarch64-unknown-linux-musl.tar.gz" }
@@ -572,7 +572,11 @@ platforms.linux-arm64 = { asset_pattern = "forward-aarch64-unknown-linux-musl.ta
 # SECRETSD_MAX_GRANT_SECS (12 h by default) after its redeem, and for that long
 # installers/secretsd.sh refuses a restart and stops install.sh; wait it out, or re-run with
 # SECRETSD_RESTART_WITH_GRANTS=1 after the box is told.
-version = "3.8.5"
+# 3.8.6 (2026-12-20) changes no daemon or client source: Cargo.lock moves four yanked crates
+# (sjawhar/forward#82), and its secretsd.ts plugin (omp/plugins/package.json) already pins v3.8.6.
+# PROTOCOL_VERSION is 4 at v3.8.5 and v3.8.6. The daemon keeps 3.8.5 until installers/secretsd.sh
+# restarts it under the rule above.
+version = "3.8.6"
 platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz" }
 
 # The agent-secrets client and host helper (AGENTC-393), from sjawhar/legion's legion-envoy-v*
@@ -607,16 +611,21 @@ platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz
 # It retains the sign-in approve scope added by legion#6279. Box login and the
 # helper protocol are unchanged from v40.30.1; v40.37.0's whoami and machine
 # login-status also succeeded on this host.
+# v40.40.3 changes broker and Dispatch code only: the agent-secrets client's
+# import closure (identity.go, machine.go, login.go, internal/cipherclient,
+# cipher-helper, internal/cipher/helper) is the same as at v40.37.0, so its
+# identity exit codes and machine login-status states do not change.
 # On a later bump, check identity exit codes and machine login-status states;
 # shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
 # treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
 # The previous pin's detailed compatibility notes and four rollback checksums
 # are in this file at 6f1e11a0fd88006d82f154e3824510dab07e288f (v35.99.0).
-version = "legion-envoy-v40.37.0"
-platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:21e7eee44ce6a8c0ce44da496b2ecc3d4dfbb1e9e4d2d59f7dbc0398e1cd985d" }
-platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:359d0e5d476e4f53b72c61d5b034c3074a4d3d7f8c31e821323b33d231647c3f" }
-platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:380fd33dd7a94ada72192efcc184b796e515cac2af3f8f4fcaa0263807f647f5" }
-platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:95fe8af7e2f1d1ab8c50aa855e79cd69b1946e5976be0d5636e12f6ed6c73bce" }
+# Rollback: legion-envoy-v40.37.0, with its checksums from git history.
+version = "legion-envoy-v40.40.3"
+platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:51660573c51828424de3189982a39acf59e7f0a3e17c05059036748d90bfe900" }
+platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:dd927358a78d29e6a31ed34cdd78ccf9b24076682036cbf8c6e6988a5ff8b83b" }
+platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:e04a0d0cb646e398aee2ad6d8353744146971edd6d139f3a04dddd6e4364f0ab" }
+platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:63cdb900184787389523042af117c343fe78973cae016fa14d82157de07f0cb4" }
 
 # Gmail triage CLI + TUI (agents use --json; humans get the bubbletea TUI).
 [tools."github:sjawhar/mailbox"]
@@ -628,7 +637,7 @@ platforms.macos-arm64 = { asset_pattern = "mailbox-darwin-arm64.tar.gz" }
 # CTX_SERVER names (.bashrc, scripts/agentbox, shims/ctx). Static musl builds, so one archive
 # serves every Linux machine; a bump is the version line alone.
 [tools."github:sjawhar/ctx-memory"]
-version = "0.4.14"
+version = "0.4.22"
 platforms.linux-x64   = { asset_pattern = "ctx-x86_64-unknown-linux-musl.tar.gz" }
 platforms.linux-arm64 = { asset_pattern = "ctx-aarch64-unknown-linux-musl.tar.gz" }
 platforms.macos-arm64 = { asset_pattern = "ctx-aarch64-apple-darwin.tar.gz" }
@@ -655,8 +664,8 @@ platforms.macos-arm64 = { asset_pattern = "codegraph-darwin-arm64.tar.gz", check
 # archive; the release tag is prefixed "fleet-v". The npm "fleetctl" package is
 # only a runtime binary downloader, so the github backend gives a pinned static binary.
 [tools."github:fleetdm/fleet"]
-version = "fleet-v4.87.0"
-platforms.linux-x64   = { asset_pattern = "fleetctl_v4.87.0_linux_amd64.tar.gz" }
-platforms.linux-arm64 = { asset_pattern = "fleetctl_v4.87.0_linux_arm64.tar.gz" }
-platforms.macos-x64   = { asset_pattern = "fleetctl_v4.87.0_macos.tar.gz" }
-platforms.macos-arm64 = { asset_pattern = "fleetctl_v4.87.0_macos.tar.gz" }
+version = "fleet-v4.94.1"
+platforms.linux-x64   = { asset_pattern = "fleetctl_v4.94.1_linux_amd64.tar.gz" }
+platforms.linux-arm64 = { asset_pattern = "fleetctl_v4.94.1_linux_arm64.tar.gz" }
+platforms.macos-x64   = { asset_pattern = "fleetctl_v4.94.1_macos.tar.gz" }
+platforms.macos-arm64 = { asset_pattern = "fleetctl_v4.94.1_macos.tar.gz" }
