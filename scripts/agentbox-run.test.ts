@@ -306,7 +306,9 @@ async function startBox(
 		...prepare(home),
 	};
 	delete env.AGENTBOX_RUNNER_PID;
-	const runner = Bun.spawn([process.execPath, RUNNER, ...launch], { env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+	const stderr = fs.openSync(path.join(rec, "runner.stderr"), "w");
+	const runner = Bun.spawn([process.execPath, RUNNER, ...launch], { env, stdin: "ignore", stdout: "ignore", stderr });
+	fs.closeSync(stderr);
 	const box = { home, runtime, rec, runner };
 	boxes.push(box);
 	if (untilOmp) await until("the first omp", () => ompPids(box).length === 1);
@@ -362,6 +364,36 @@ describe("the runner's restart", () => {
 		expect(words(recorded(box, "agentbox-argv")).slice(0, 3)).toEqual(["move", "--wake", SID]);
 		expect(answers(box)).toEqual([`started session ${SID}: hanging up omp (pid ${omp}) to resume ${file}`]);
 		expect(box.runner.exitCode).toBeNull();
+	}, TEST_LIMIT_MS);
+
+	test.each([true, false])("SQL restart checks the exact stored path, row present: %s", async (present) => {
+		const fileName = "stored-only.jsonl";
+		const box = await startBox(["omp"], (home) => {
+			const dsn = path.join(home, "dsn");
+			fs.writeFileSync(dsn, "postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable");
+			const file = path.join(home, fileName);
+			fs.writeFileSync(path.join(home, "bin/psql"),
+				`#!/bin/sh\ncat >/dev/null\n${present ? `printf '%s\\n' '${JSON.stringify([file, 100])}'` : "exit 0"}\n`,
+				{ mode: 0o755 });
+			return { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsn };
+		});
+		const [omp] = ompPids(box);
+		const file = path.join(box.home, fileName);
+		report(box, omp, file);
+		box.runner.kill("SIGUSR1");
+		try {
+			await until("the SQL restart answer", () => answers(box).length > 0);
+		} catch (error) {
+			const log = fs.readFileSync(path.join(box.home, ".cache/omp/agentbox/agentbox-test.log"), "utf8");
+			throw new Error(`SQL restart: ${error}; runner exit: ${box.runner.exitCode}; stderr: ${recorded(box, "runner.stderr")}; log: ${log}`);
+		}
+		if (present) {
+			await until("the second omp", () => ompPids(box).length === 2);
+			expect(words(recorded(box, `argv.${ompPids(box)[1]}`))).toEqual(["--resume", file]);
+		} else {
+			expect(answers(box)[0]).toContain("no readable row in omp_sessions");
+			expect(ompPids(box)).toEqual([omp]);
+		}
 	}, TEST_LIMIT_MS);
 
 	test.each([

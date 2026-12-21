@@ -175,6 +175,44 @@ class OmpScopes(unittest.TestCase):
         self.assertEqual(self.mcp(profile)["disabledServers"], DISABLED + disabled)
         self.assertEqual(self.ignored(self.generated(profile, fields)), CONFIG_IGNORED + skills)
 
+    def test_other_checkout_builds_privately_without_writing_machine_state(self) -> None:
+        # A machine install uses this checkout; a later launch from a different tree must
+        # not repoint its existing rules or rebuild its default or named profile files.
+        self.context_file("theorem\n")
+        self.assert_scoped(None, self.omp(), "theorem")
+        self.assert_scoped("theorem", self.omp("--profile", "theorem"), "theorem")
+        for profile in (None, "theorem"):
+            self.assertTrue((self.agent(profile) / "SAMI-RULES.md").exists())
+        before = links.record(self.scratch.omp)
+
+        other = links.dotfiles_tree(self.root / "other")
+        for profile in (None, "theorem"):
+            args = ("--profile", profile) if profile else ()
+            result = self.scratch.run(*args, DOTFILES_DIR=str(other), TMPDIR=str(self.root))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(links.record(self.scratch.omp), before, "machine rules, overlays, MCP and mirrors changed")
+            self.assertIn("private", result.stderr)
+            scope = next(Path(p) for p in fields_of(result.stdout)["CONFIG"].split(":")
+                         if Path(p).name == "config.scopes.theorem.yml")
+            self.assertFalse(scope.is_relative_to(self.scratch.omp))
+            self.assertTrue((scope.parent / "mcp.json").is_file())
+            self.assertTrue((scope.parent / "SAMI-RULES.md").is_file())
+
+    def test_a_box_bound_worktree_cannot_rewrite_shared_state(self) -> None:
+        self.context_file("theorem\n")
+        self.assert_scoped(None, self.omp(), "theorem")
+        before = links.record(self.scratch.omp)
+        other = links.dotfiles_tree(self.root / "bound")
+        (other / "shims").unlink()
+        (other / "shims").mkdir()
+        _ = shutil.copy2(DOTFILES / "shims/omp", other / "shims/omp")
+        env = {**self.scratch.env, "AGENTBOX_BOX": "agentbox-guard-test", "TMPDIR": str(self.root)}
+        result = subprocess.run([str(other / "shims/omp")], capture_output=True, text=True,
+                                env=env, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(links.record(self.scratch.omp), before)
+        self.assertIn("private", result.stderr)
+
     def test_the_profile_name_is_the_context(self) -> None:
         for profile, machine in (("personal", "theorem\n"), ("theorem", "personal\n")):
             with self.subTest(profile=profile):
@@ -285,15 +323,10 @@ class OmpScopes(unittest.TestCase):
         self.assertNotIn("elsewhere-skill", skills)
 
     def test_a_launch_in_a_box_leaves_the_machines_files_naming_its_checkout(self) -> None:
-        """A box shares its machine's ~/.omp, and the box image's omp launcher sets DOTFILES_DIR to the
-        image's own copy of the dotfiles, /opt/sami/dotfiles, which only boxes have, for the box's omp
-        and every process it starts. At 22:00:57Z on 2026-12-20 an omp started there pointed
-        SAMI-RULES.md and config.scopes.theorem.yml at that copy, and every session on sami-devbox lost
-        Sami's rules and its skills. In a box (AGENTBOX_BOX, from session_env) a launch takes the
-        checkout of the shim it runs, which scripts/agentbox binds at the machine's path and puts first
-        on PATH: the box's session gets the rules, skills and servers a host launch gives, and the
-        machine's files stay as that launch wrote them. The control is the same launch outside a box,
-        which takes the caller's DOTFILES_DIR as before: the same checks then see the image's paths."""
+        """The live box bind can repair shared files even with the image's DOTFILES_DIR in env.
+
+        The same image path selected outside a box is not live and must build privately.
+        """
         # The machine's checkout holds a copy of the shim, so the checkout the shim is in is this one.
         host = self.scratch.dotfiles.resolve()
         (host / "shims").unlink()
@@ -344,6 +377,10 @@ class OmpScopes(unittest.TestCase):
         # session's own launch named.
         nested = {**{name: box[name] for name in ("AGENTBOX_BOX", "AGENTBOX_HOST", "OMP_CONTEXT")},
                   "DOTFILES_DIR": str(image), "PI_CONFIG_FILES": on_host["CONFIG"]}
+        for name in before:
+            (agent / name).unlink()
+        (agent / "SAMI-RULES.md").unlink()
+        (agent / "SAMI-RULES.md").symlink_to(image / ".claude/CLAUDE.md")
         in_box = launch(**nested)
         self.assertEqual(links.link_target(agent / "SAMI-RULES.md"), rules)
         self.assertEqual(built(), before)
@@ -352,9 +389,12 @@ class OmpScopes(unittest.TestCase):
         self.assertEqual(in_box["CLAUDE"], "unset")
 
         del nested["AGENTBOX_BOX"]
-        _ = launch(**nested)
-        self.assertEqual(links.link_target(agent / "SAMI-RULES.md"), str(image / ".claude" / "CLAUDE.md"))
-        self.assertIn("config.scopes.theorem.yml", naming_the_image())
+        outside = launch(**nested)
+        self.assertEqual(built(), before)
+        self.assertEqual(links.link_target(agent / "SAMI-RULES.md"), rules)
+        self.assertEqual(naming_the_image(), [])
+        self.assertIn(str(image / "omp/config.yml"), outside["CONFIG"])
+        self.assertNotIn(str(agent / "config.scopes.theorem.yml"), outside["CONFIG"])
 
     def test_the_defaults_link_becomes_a_built_mcp_json_that_writes_do_not_cross(self) -> None:
         """installers/omp.sh linked ~/.omp/agent/mcp.json to omp/mcp.json; a write through that

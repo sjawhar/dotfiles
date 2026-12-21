@@ -195,6 +195,7 @@ const SESSION_SOURCE_FLAGS: Record<string, true> = {
 	"--resume": true,
 	"-r": true,
 	"--session": true,
+	"--restore": true,
 	"--continue": true,
 	"-c": true,
 	"--fork": true,
@@ -276,8 +277,8 @@ export function movedRefusal(argv: string[], home: string, machine: string): str
 	for (let i = 1; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--") break;
-		if ((arg === "--resume" || arg === "-r" || arg === "--session") && i + 1 < argv.length) target = argv[i + 1];
-		else if (arg.startsWith("--resume=") || arg.startsWith("--session=")) target = arg.slice(arg.indexOf("=") + 1);
+		if (/^(--resume|-r|--session|--restore|--session-id)$/.test(arg) && i + 1 < argv.length) target = argv[i + 1];
+		else if (/^(--resume|--session|--restore|--session-id)=/.test(arg)) target = arg.slice(arg.indexOf("=") + 1);
 	}
 	if (!target) return undefined;
 	const index = `${home}/.omp/agentbox-moved`;
@@ -310,15 +311,13 @@ export function movedRefusal(argv: string[], home: string, machine: string): str
 // guess: the transcript omp held open, else the newest one in a directory named after the box,
 // else its own `--resume` flag. Each guess was wrong for some session -- one idle after a resume
 // holds no writer, one working in a shared tree names its directory after that tree, one that
-// forked or switched since its launch makes the flag stale -- and a wrong guess resumed the wrong
-// session or none. A report written by an earlier omp (pid not the running one's) is refused like
-// a missing one, and so is a recorded file that is not a regular file now (a /move not yet
-// reported, or a transcript the import sweep deleted): refused before omp is hung up, so a
-// restart never stops a session it cannot resume.
+// forked or switched since its launch makes the flag stale -- and a wrong guess resumed the wrong session.
+// A report written by an earlier omp (pid not the running one's) is refused like a missing one.
+// Check the reported path in the store this box uses before hanging up omp.
 const SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const NOT_REPORTED = "the session did not report its id";
 
-function reportedSession(ompPid: number): { sid: string; file: string } | { refusal: string } {
+async function reportedSession(ompPid: number): Promise<{ sid: string; file: string } | { refusal: string }> {
 	let text: string;
 	try {
 		if (!fs.statSync(sessionReportPath).isFile()) return { refusal: `${NOT_REPORTED}: ${sessionReportPath} holds no report` };
@@ -332,6 +331,20 @@ function reportedSession(ompPid: number): { sid: string; file: string } | { refu
 	}
 	if (Number(m[1]) !== ompPid) {
 		return { refusal: `${NOT_REPORTED}: ${sessionReportPath} was written by omp pid ${m[1]}, not by the omp running now (pid ${ompPid})` };
+	}
+	if (process.env.OMP_SESSION_STORAGE === "sql") {
+		try {
+			const probe = Bun.spawn(
+				["/usr/bin/python3", path.join(import.meta.dir, "omp-session-adopt.py"), "stored", "--", m[3]],
+				{ stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+			);
+			const [status, error] = await Promise.all([probe.exited, new Response(probe.stderr).text()]);
+			if (status === 0) return { sid: m[2], file: m[3] };
+			const why = error.trim();
+			return { refusal: `session ${m[2]}: no readable row in omp_sessions for ${m[3]}${why ? ` (${why})` : ""}` };
+		} catch (error) {
+			return { refusal: `session ${m[2]}: could not check ${m[3]} in omp_sessions (${error})` };
+		}
 	}
 	let isFile = false;
 	try {
@@ -408,8 +421,8 @@ export function dispatchEnv(argv: string[], env: Record<string, string | undefin
 			const arg = argv[i];
 			if (arg === "--") break;
 			let value: string | undefined;
-			if ((arg === "--resume" || arg === "-r" || arg === "--session") && i + 1 < argv.length) value = argv[i + 1];
-			else if (arg.startsWith("--resume=") || arg.startsWith("--session=")) value = arg.slice(arg.indexOf("=") + 1);
+			if (/^(--resume|-r|--session|--restore|--session-id)$/.test(arg) && i + 1 < argv.length) value = argv[i + 1];
+			else if (/^(--resume|--session|--restore|--session-id)=/.test(arg)) value = arg.slice(arg.indexOf("=") + 1);
 			if (value === undefined) continue;
 			const id = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/.exec(value)?.[1] ??
 				/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(value)?.[1];
@@ -563,14 +576,15 @@ if (import.meta.main) {
 	let relaunch: { argv: string[]; sid: string } | undefined;
 	// The session a relaunch marker was written for, so the box's own shutdown can remove it.
 	let markedSid: string | undefined;
+	let checking = false;
 	let restarting = false;
 	let shuttingDown = false;
 
-	// Every request gets its line in the answer file before this handler returns: the oldest
-	// waiting request is this signal's, and every other one waiting is answered too, busy when this
-	// one starts a restart and with the same refusal when it does not.
-	process.on("SIGUSR1", () => {
-		const [request, ...others] = pendingRequests(requestDir, answeredRequests);
+	// Reserve the waiting requests before the store check yields, so each gets only one answer.
+	process.on("SIGUSR1", async () => {
+		const pending = pendingRequests(requestDir, answeredRequests);
+		for (const id of pending) answeredRequests.add(id);
+		const [request, ...others] = pending;
 		const reply = (word: "started" | "refused" | "busy", text: string): void => {
 			answer(word, text, request);
 			for (const other of others) {
@@ -579,10 +593,13 @@ if (import.meta.main) {
 			}
 		};
 		if (shuttingDown) return reply("refused", "the box is shutting down");
-		if (restarting) return reply("busy", "a restart is already in progress; this signal is ignored");
+		if (restarting || checking) return reply("busy", "a restart is already in progress; this signal is ignored");
 		if (!child) return reply("refused", "omp has not started yet; omp left as it is");
 		const running = child;
-		const session = reportedSession(running.pid);
+		checking = true;
+		const session = await reportedSession(running.pid);
+		checking = false;
+		if (shuttingDown || child !== running) return reply("refused", "omp ended during the restart check");
 		if ("refusal" in session) return reply("refused", `${session.refusal}; omp left running`);
 		const argv = relaunchArgv(launchArgv, session.file);
 		const moved = movedRefusal(argv, home, machine);

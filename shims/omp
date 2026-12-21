@@ -87,16 +87,8 @@ mise_paths() {
 # may give omp a HOME of its own (shims/tests/test_shim_moved_home.py).
 _omp_self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
 DOTFILES_DIR="${DOTFILES_DIR:-${_omp_self%/shims/*}}"
-# An agent box shares its machine's ~/.omp (scripts/agentbox binds it), so the paths a launch there
-# writes into it below, SAMI-RULES.md's link and the skill directories of config.scopes.<context>.yml,
-# must be paths the machine has. In a box (AGENTBOX_BOX, which session_env in scripts/agentbox sets)
-# a launch therefore takes the checkout this file is in, which scripts/agentbox binds at the machine's
-# own path and puts first on PATH, whatever DOTFILES_DIR says. The box image's omp launcher (devpods/
-# in theorem-labs/sami) sets DOTFILES_DIR to the image's copy, /opt/sami/dotfiles, for the box's omp
-# and every process it starts. At 22:00:57Z on 2026-12-20 an omp started there pointed both files at
-# that copy, which only boxes have, and every session on sami-devbox lost Sami's rules and its skills
-# until a host launch wrote them back at 22:03:15Z. To try another checkout's shim in a box, run that
-# checkout's shims/omp.
+# The image shim exports its own checkout. A box instead uses the host checkout of the
+# shim on PATH; only the live bind may update shared agent configuration (below).
 [[ -z "${AGENTBOX_BOX:-}" ]] || DOTFILES_DIR="${_omp_self%/shims/*}"
 
 # mise's environment for this directory. A session keeps the PATH it started with, so a PATH can
@@ -399,6 +391,30 @@ share_links() { # share_links SRC DST KEEP_NAME...
     [[ -n "$dotglob_was" ]] || shopt -u dotglob
 }
 root="$HOME/${PI_CONFIG_DIR:-.omp}"
+if [[ ! "$DOTFILES_DIR" -ef "$HOME/.dotfiles" ]]; then
+    # MCP reads mcp.json from the active agent directory, and named profiles derive that
+    # directory from OMP_CONFIG_ROOT. Put the whole generated configuration there, not
+    # just the skill overlay: omp and its subagents must read the same private files.
+    source_root="$root"
+    if [[ "${OMP_CONFIG_ROOT:-}" == /* ]]; then source_root="$OMP_CONFIG_ROOT"; fi
+    root="$(mktemp -d "${TMPDIR:-/tmp}/omp-checkout-XXXXXXXX")"
+    copy_agent_settings() {
+        local src="$1" dst="$2" name
+        mkdir -p "$dst"
+        for name in config.yml models.yml models.overlay.yml; do
+            if [[ -f "$src/$name" ]]; then
+                (umask 077; cp -- "$src/$name" "$dst/$name")
+            fi
+        done
+    }
+    copy_agent_settings "${PI_CODING_AGENT_DIR:-$source_root/agent}" "$root/agent"
+    if [[ -n "$profile" ]]; then
+        copy_agent_settings "$source_root/profiles/$profile/agent" "$root/profiles/$profile/agent"
+    fi
+    export OMP_CONFIG_ROOT="$root"
+    unset PI_CODING_AGENT_DIR
+    printf 'omp: %s is not the installed checkout; using private agent configuration in %s\n' "$DOTFILES_DIR" "$root" >&2
+fi
 # Sami's rules, for every session and its task subagents: ~/.omp/agent/SAMI-RULES.md, a link to
 # .claude/CLAUDE.md that omp/config.yml names in contextFiles.extra. installers/omp.sh makes it, but a
 # machine that takes a change through scripts/dotfiles-follow never runs that installer, so each

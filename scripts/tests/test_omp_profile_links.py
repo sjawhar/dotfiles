@@ -110,10 +110,12 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
     )
     write_stub(stubs, "mise", f"echo 'export PATH=\"{tool}:$PATH\"'")
     dotfiles = dotfiles_tree(root)
+    (home / ".dotfiles").symlink_to(dotfiles)
     env = {
         "DOTFILES_DIR": str(dotfiles),
         "HOME": str(home),
         "PATH": f"{stubs}:/usr/bin:/bin",
+        "TMPDIR": str(root),
         "XDG_CONFIG_HOME": str(home / ".config"),
         # No memory scope: with no user manager here each launch would wait out the shim's
         # 10 s scope retry, and the memory ceiling has its own test.

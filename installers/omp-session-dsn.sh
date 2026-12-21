@@ -1,14 +1,6 @@
 #!/bin/bash
-# Link, but do not arm, the two units a dev-box session needs to write its transcripts to Postgres
-# (dispatch://INFRA-1192): the Cloud SQL Auth Proxy to agents-postgres on 127.0.0.1:5432, and the
-# timer that keeps the DSN for omp_sessions in tmpfs (scripts/omp-session-dsn).
-#
-# Standalone installer — not sourced by install.sh, and it enables nothing itself. On sami-devbox
-# both units were armed by hand at 2026-11-04 20:57Z, once the database, the login and the proxy
-# were proved (dispatch://INFRA-1192): the DSN sits at $XDG_RUNTIME_DIR/omp-session-sql/dsn and
-# psql logs in through it as the machine's IAM database user, with no password anywhere. Run this
-# again after a change to a unit, then restart what changed. The last lines print the arming
-# commands, for a machine where they are not armed.
+# Link the runtime DSN and proxy units for host and agentbox sessions. This installer is separate
+# from install.sh and enables nothing; it prints the commands to arm the session database route.
 #
 # Run it on sami-devbox. The machine's Application Default Credentials must be a service account
 # with roles/cloudsql.client and roles/cloudsql.instanceUser on theorem-agent-infra and an IAM
@@ -17,6 +9,7 @@
 # dev-box@theorem-agent-infra through the host's relay once ~/.config/agent-identity/account names
 # it (installers/agent-identity.sh), and the VM's attached account, dev-sjawhar@, before.
 set -euo pipefail
+# shellcheck source=SCRIPTDIR/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 case "$(hostname -s)" in
@@ -50,7 +43,8 @@ Then prove the login, which needs no password:
 
   psql "$(cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql/dsn")" -Atc 'select current_user, current_database()'
 
-These serve host sessions only. scripts/agentbox gives a box no route to the database, neither the
-DSN nor the proxy (dispatch://INFRA-1720/ask/16322992), so a box resumes a session only from its
-transcript file.
+Host launches use this file directly. New agentbox containers get the same file and proxy
+through a read-only bind and a loopback relay. For resumes of old file-backed sessions, keep
+the importer from agent-infra's omp-session-sql/install.sh installed. Keep the import sweep
+disabled: it can replace a newer SQL transcript with the stale file left by adoption.
 EOF

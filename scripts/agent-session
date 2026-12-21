@@ -25,6 +25,8 @@
 #     caches there, on a machine that has one (below); on one that has not, nothing changes;
 #   - exports the model-spend telemetry variables when this machine holds the collector's token (below);
 #   - refuses to resume an omp session that `agentbox move --to` moved off this machine (below);
+#   - on a machine with the session database route, writes omp transcripts to Postgres and
+#     adopts a named file-backed session before resuming it; every resume keeps its id;
 #   - names omp/config.probe.yml, which turns the subagent progress probe on, in an omp session's
 #     PI_CONFIG_FILES only when the omp it runs is a release that holds the probe's fix (below);
 #   - sets none of DISPATCH_URL, DISPATCH_TOKEN(_FILE), ENVOY_URL, ENVOY_NATS_URL, ENVOY_TOKEN(_FILE)
@@ -91,11 +93,25 @@ if [[ "${agent##*/}" == omp ]]; then
         echo "agent-session: this session moved to $to at $at (marker $marker); it runs there now, and one session must not run on two machines. Resume it on $to. If that move failed, the move removes this marker itself; remove it by hand only after checking that the session is not running on $to." >&2
         exit 3
     }
-    prev="" target=""
+    prev="" target="" target_index=-1 target_option="" resume=0
+    session_dir="" profile=""
+    index=-1
     for arg in "$@"; do
+        index=$((index + 1))
         [[ "$arg" == -- ]] && break
-        case "$prev" in --resume|-r|--session) target="$arg" ;; esac
-        case "$arg" in --resume=*|--session=*) target="${arg#*=}" ;; esac
+        case "$prev" in
+            --resume|-r|--session|--restore|--session-id)
+                if [[ "$arg" != -* ]]; then target="$arg"; target_index="$index"; target_option=""; fi ;;
+            --session-dir) session_dir="$arg" ;;
+            --profile) profile="$arg" ;;
+        esac
+        case "$arg" in
+            --resume|-r|--session|--restore|--continue|-c|--session-id) resume=1 ;;
+            --resume=*|--session=*|--restore=*|--session-id=*)
+                resume=1; target="${arg#*=}"; target_index="$index"; target_option="${arg%%=*}=" ;;
+            --session-dir=*) session_dir="${arg#*=}" ;;
+            --profile=*) profile="${arg#*=}" ;;
+        esac
         prev="$arg"
     done
     if [[ -n "$target" ]]; then
@@ -127,6 +143,7 @@ if [[ "${agent##*/}" == omp ]]; then
         live_where="in this agent box"
     fi
     if [[ -n "$target" ]] && live="$(${live_env[@]+"${live_env[@]}"} "$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$target")"; then
+        # shellcheck disable=SC2001 # Format the first tab of each line in the listing.
         echo "agent-session: session $target is running already $live_where ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so it is not resumed. If that omp is stuck, end it by its pid first." >&2
         exit 3
     fi
@@ -235,6 +252,43 @@ if [[ -f "$session_env" && -O "$session_env" ]]; then
     else
         # shellcheck source=/dev/null
         source "$session_env"
+    fi
+fi
+
+if [[ "${agent##*/}" == omp ]]; then
+    # Do not use the sweep's DSN in ~/.local/share: the runtime DSN matches the box-account
+    # pod connection (agent-infra sessions/workload/person.go:126-129): loopback Auth Proxy, no
+    # application_name. An explicit route supplied elsewhere (e.g. a pod) stays as it was
+    # on a machine without this runtime file.
+    runtime_dir="${XDG_RUNTIME_DIR:-}"
+    # A launch with a substituted HOME must opt in with its own runtime directory, not
+    # inherit a production DSN just because it shares the host uid.
+    if [[ -z "$runtime_dir" && -d "/run/user/$UID" ]]; then
+        login_home="$(getent passwd "$UID" 2>/dev/null | cut -d: -f6 || true)"
+        if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then runtime_dir="/run/user/$UID"; fi
+    fi
+    dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
+    if [[ -f "$dsn" && -s "$dsn" ]]; then
+        export OMP_SESSION_STORAGE=sql OMP_SESSION_SQL_DSN_FILE="$dsn" OMP_SESSION_SQL_CREATE_TABLE=0
+    fi
+    if (( resume )); then export OMP_SESSION_EXCLUSIVE=1; fi
+    if [[ "${OMP_SESSION_STORAGE:-}" == sql && -f "$dsn" && -s "$dsn" && -n "$target" ]]; then
+        adopt_args=()
+        session_dir="${session_dir:-${PI_CODING_AGENT_SESSION_DIR:-}}"
+        [[ -z "$session_dir" ]] || adopt_args+=(--session-dir "$session_dir")
+        [[ -z "$profile" ]] || adopt_args+=(--profile "$profile")
+        adopted="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" adopt "${adopt_args[@]}" -- "$target")" || exit "$?"
+        if [[ -n "$adopted" ]]; then
+            # Use the exact path whose bytes we checked, even when the caller gave a prefix.
+            launch_argv=("$@")
+            if [[ "$target_option" == --session-id= ]]; then
+                target_option=--resume=
+            elif [[ -z "$target_option" && "${launch_argv[target_index-1]}" == --session-id ]]; then
+                launch_argv[target_index-1]=--resume
+            fi
+            launch_argv[target_index]="$target_option$adopted"
+            set -- "${launch_argv[@]}"
+        fi
     fi
 fi
 
@@ -386,6 +440,7 @@ if [[ -d "$nvme_home" ]]; then
         fi
         export CARGO_HOME="$nvme_home/cargo"
     fi
+    # shellcheck disable=SC2174 # Only the session-tmp directory needs mode 0700.
     if [[ -n "${AGENT_SESSION_SCRATCH:-}" && -d "${AGENT_SESSION_SCRATCH:-}" ]]; then
         export TMPDIR="$AGENT_SESSION_SCRATCH"
     elif mkdir -p -m 700 "$scratch_home/session-tmp" 2>/dev/null \
