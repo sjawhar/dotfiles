@@ -12,12 +12,14 @@ providers:
       supportsPromptCacheBreakpoints: false
       supportsLongPromptCacheRetention: false
     modelOverrides:
-      # OpenAI takes at most 922,000 input tokens for GPT-6.1 Sol (the gateway's max_input_tokens, as Legion's
-      # provider block sets it), below the catalog's 1,050,000 window. With the catalog's window a Sol session
-      # compacts past that limit, and OpenAI answers 400 context_length_exceeded (325 such answers through the
-      # gateway on 2026-12-13, dispatch://INFRA-7300/ask/34a12335-b560-4578-b380-a541919e4b27). At 922,000 the
+      # OpenAI takes at most 922,000 input tokens for GPT-6.1 Sol and GPT-6.2 Sol (the gateway's max_input_tokens,
+      # as Legion's provider block sets it), below the catalog's 1,050,000 window. With the catalog's window a Sol
+      # session compacts past that limit, and OpenAI answers 400 context_length_exceeded (325 such answers through
+      # the gateway on 2026-12-13, dispatch://INFRA-7300/ask/34a12335-b560-4578-b380-a541919e4b27). At 922,000 the
       # session compacts at that window less omp's reserve, before the limit.
       gpt-6.1-sol:
+        contextWindow: 922000
+      gpt-6.2-sol:
         contextWindow: 922000
   anthropic:
     # Universal catalog patches only. Anything that targets one machine's network
