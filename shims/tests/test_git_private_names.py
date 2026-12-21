@@ -180,6 +180,17 @@ class PrivateNamesPushTest(BoundedTestCase):
         absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/v1")
         self.assertEqual(absent.returncode, 2, absent.stderr)
 
+    def test_a_private_name_in_a_nested_tag_annotation_refuses_the_push(self) -> None:
+        self.install_rules()
+        _ = self.commit("public content")
+        _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "-a", "-m", "zebracorn-fixture", "inner")
+        _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "-a", "-m", "public annotation", "outer", "inner")
+        refused = self.run_command("git", "push", "origin", "refs/tags/outer")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/outer")
+        self.assertEqual(absent.returncode, 2, absent.stderr)
+
     def test_a_local_replace_ref_cannot_hide_the_pushed_history(self) -> None:
         self.install_rules()
         base = self.commit("public base")
@@ -326,6 +337,24 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "origin", f"{tagged}:refs/heads/topic")
         self.assert_remote_tip(tagged, "topic")
 
+    def test_a_selected_merge_path_refuses_a_private_name_from_the_public_second_parent(self) -> None:
+        self.install_rules()
+        middle = "\n".join(f"unchanged line {i}" for i in range(8))
+        _ = self.commit(f"first\n{middle}\nlast")
+        _ = self.ok("git", "switch", "-qc", "topic")
+        topic = self.commit(f"topic first\n{middle}\nlast")
+        _ = self.ok("git", "switch", "-q", "main")
+        main = self.commit(f"first\n{middle}\nzebracorn-fixture")
+        _ = self.ok("git", "push", "--no-verify", "origin", "main", "topic")
+        self.assert_remote_tip(main)
+        _ = self.ok("git", "switch", "-q", "topic")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "merge", "--no-ff", "--no-edit", "main")
+        self.assertEqual(self.ok("git", "diff-tree", "-c", "--no-commit-id", "-r", "--name-only", "HEAD"), "note")
+        refused = self.run_command("git", "push", "origin", "topic")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assert_remote_tip(topic, "topic")
+
     def test_a_large_merge_scans_only_its_added_lines_without_remerging_in_git_log(self) -> None:
         self.install_rules()
         _ = self.commit("zebracorn-fixture")
@@ -351,7 +380,49 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assert_remote_tip(clean, "large")
         events = trace.read_text(encoding="utf-8")
         self.assertFalse('"--remerge-diff"' in events, "git log rebuilt the merge to scan its patch")
-        self.assertTrue('"merge-tree","--write-tree"' in events, "the scanner did not build the merge tree")
+        self.assertFalse('"merge-tree"' in events, "the scanner rebuilt a merge it only needed to compare")
+
+    def test_five_merges_in_a_cold_clone_fetch_only_the_one_resolved_path(self) -> None:
+        self.install_rules()
+        _ = self.commit("base")
+        tip, resolved, first_parent = self.ok(
+            "bash", "-ec",
+            'commit() { git add . && git -c commit.gpgSign=false commit -qm "$1"; }\n'
+            + 'git switch -qc topic\n'
+            + 'printf "topic version\\n" > note; commit topic\n'
+            + 'git switch -q main\n'
+            + 'mkdir bulk\n'
+            + 'for ((i = 1; i <= 5; i++)); do\n'
+            + '    for ((j = 0; j < 32; j++)); do printf "main %s %s\\n" "$i" "$j" > "bulk/$i-$j"; done\n'
+            + '    if ((i == 5)); then printf "main version\\n" > note; fi\n'
+            + '    commit "Main change $i"\n'
+            + 'done\n'
+            + 'git push -q origin main topic\n'
+            + 'git switch -qc five topic\n'
+            + 'for i in 4 3 2 1; do git -c commit.gpgSign=false merge --no-edit --no-ff "main~$i" > /dev/null; done\n'
+            + 'if git -c commit.gpgSign=false merge --no-edit main > /dev/null 2>&1; then exit 1; fi\n'
+            + '[[ $(git diff --name-only --diff-filter=U) == note ]]\n'
+            + 'printf "resolved version\\n" > note; commit "Resolve note"\n'
+            + 'git rev-parse HEAD HEAD:note HEAD^1:note',
+            "five-merges",
+        ).splitlines()
+        self.assertEqual(self.ok("git", "rev-list", "--count", "--merges", "five", "^topic", "^main"), "5")
+        self.partial_clone("--no-checkout")
+        self.assert_blob_absent(resolved)
+        self.assert_blob_absent(first_parent)
+        trace = self.tmpdir / "packets"
+        self.env["GIT_TRACE_PACKET"] = str(trace)
+        old = self.ok("git", "rev-parse", "refs/remotes/guarded/topic")
+        # Trace the hook, not the pack negotiation and generation that `git push` runs after it.
+        scanned = self.scan_partial_tip(tip, destination="refs/heads/topic", old_tip=old)
+        self.assertEqual(scanned.returncode, 0, scanned.stderr)
+        packets = trace.read_text(encoding="utf-8").splitlines()
+        wants = {line.split()[-1] for line in packets if "fetch> want " in line}
+        self.assertEqual(wants, {resolved, first_parent})
+        self.assertEqual(sum("fetch> command=fetch" in line for line in packets), 1)
+        del self.env["GIT_TRACE_PACKET"]
+        _ = self.ok("git", "push", "guarded", "origin/five:refs/heads/topic")
+        self.assert_remote_tip(tip, "topic")
 
     def test_a_push_does_not_walk_thousands_of_other_remote_tracking_refs(self) -> None:
         self.install_rules()
@@ -479,7 +550,7 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assertIn("fixture-private-name", refused.stderr)
         self.assert_remote_absent("merge-probe")
 
-    def test_failed_promisor_fetch_during_a_remerge_refuses_the_push(self) -> None:
+    def test_failed_batch_fetch_of_a_merge_blob_refuses_the_push(self) -> None:
         _ = self.partial_conflicted_merge("clean resolution")
         _ = self.ok("git", "remote", "set-url", "origin", (self.root / "unreachable.git").as_uri())
 
@@ -487,7 +558,7 @@ class PrivateNamesPushTest(BoundedTestCase):
         old = self.ok("git", "rev-parse", "refs/remotes/guarded/topic")
         refused = self.run_command("git", "push", "guarded", "merge-probe:topic")
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
-        self.assertRegex(refused.stderr, r"fatal: could not fetch .* from promisor remote")
+        self.assertIn("unreachable.git", refused.stderr)
         self.assertIn("could not prepare the scan for refs/heads/merge-probe", refused.stderr)
         self.assertIn("the error above stopped the scan", refused.stderr)
         self.assertIn("nothing was sent", refused.stderr)
@@ -507,12 +578,7 @@ class PrivateNamesPushTest(BoundedTestCase):
         git_trace = self.tmpdir / "git-trace.json"
         self.env["GIT_TRACE2_EVENT"] = str(git_trace)
         self.env["GIT_TRACE2_ENV_VARS"] = "GIT_NO_LAZY_FETCH"
-        refused = self.run_command(
-            "bash", "-o", "pipefail", "-ec",
-            'printf "HEAD %s refs/heads/probe %040d\\n" "$1" 0 | '
-            + '"$HOME/.dotfiles/scripts/private-names-pre-push" guarded "$2"',
-            "missing-parent", tip, str(self.remote),
-        )
+        refused = self.scan_partial_tip(tip)
         self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertIn("could not list the commits", refused.stderr)
         self.assertFalse(trace.exists() and "fetch> want " in trace.read_text(encoding="utf-8"))
@@ -524,6 +590,31 @@ class PrivateNamesPushTest(BoundedTestCase):
                             '"param":"GIT_NO_LAZY_FETCH","value":"1"' in event for event in events),
                         "the history walk can request missing commits from the promisor")
         self.assert_remote_absent("probe")
+
+    def test_a_missing_tree_refuses_without_fetching_trees(self) -> None:
+        self.install_rules()
+        tip = self.commit("public content")
+        tree = self.ok("git", "rev-parse", "HEAD^{tree}")
+        self.partial_clone("--no-checkout", known=(), filter_spec="tree:0")
+        missing = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", tree)
+        self.assertNotEqual(missing.returncode, 0, missing.stdout)
+        trace = self.tmpdir / "packets"
+        self.env["GIT_TRACE_PACKET"] = str(trace)
+        refused = self.scan_partial_tip(tip)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("could not prepare the scan", refused.stderr)
+        self.assertFalse(trace.exists() and "fetch> want " in trace.read_text(encoding="utf-8"))
+        self.assert_remote_absent("probe")
+
+    def scan_partial_tip(
+        self, tip: str, *, destination: str = "refs/heads/probe", old_tip: str = "0" * 40,
+    ) -> subprocess.CompletedProcess[str]:
+        return self.run_command(
+            "bash", "-o", "pipefail", "-ec",
+            'printf "HEAD %s %s %s\\n" "$1" "$2" "$3" | '
+            + '"$HOME/.dotfiles/scripts/private-names-pre-push" guarded "$4"',
+            "scan-partial-tip", tip, destination, old_tip, str(self.remote),
+        )
 
     def assert_blob_absent(self, blob: str) -> None:
         unreadable = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", blob)
@@ -556,15 +647,17 @@ class PrivateNamesPushTest(BoundedTestCase):
             "resolve-conflicts", first_line,
         )
 
-    def partial_clone(self, *checkout: str, known: tuple[str, ...] = ("main", "topic")) -> None:
-        """Make self.repo a blob:none partial clone of it whose guarded remote holds the `known` branches."""
+    def partial_clone(
+        self, *checkout: str, known: tuple[str, ...] = ("main", "topic"), filter_spec: str = "blob:none",
+    ) -> None:
+        """Make self.repo a partial clone whose guarded remote holds the `known` branches."""
         promisor = self.root / "promisor.git"
         _ = self.ok("git", "clone", "-q", "--bare", str(self.repo), str(promisor))
         _ = self.ok("git", f"--git-dir={promisor}", "config", "uploadpack.allowFilter", "true")
         partial = self.root / "partial"
-        _ = self.ok("git", "clone", "-q", "--filter=blob:none", *checkout, promisor.as_uri(), str(partial))
+        _ = self.ok("git", "clone", "-q", f"--filter={filter_spec}", *checkout, promisor.as_uri(), str(partial))
         self.repo = partial
-        self.assertEqual(self.ok("git", "config", "--get", "remote.origin.partialclonefilter"), "blob:none")
+        self.assertEqual(self.ok("git", "config", "--get", "remote.origin.partialclonefilter"), filter_spec)
         self.assertEqual(self.ok("git", "config", "--get", "remote.origin.promisor"), "true")
         _ = self.ok("git", "remote", "add", "guarded", "https://github.com/cybermonklabs/legion.git")
         _ = self.ok("git", "remote", "set-url", "--push", "guarded", str(self.remote))
@@ -613,7 +706,7 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assert_remote_absent("private")
 
     def test_a_criss_cross_merge_a_partial_clone_lacks_is_fetched_and_scanned(self) -> None:
-        """Its parents have two merge bases, so git remerges from a virtual base with conflicts of its own."""
+        """The merge has two bases, but the scan only needs blobs from the result and first parent."""
         self.install_rules()
         _ = self.ok(
             "bash", "-ec",
