@@ -169,12 +169,13 @@ esac
     def launch(
         self,
         *args: str,
+        agent: str = "fakeagent",
         env: dict[str, str] | None = None,
         cwd: Path | None = None,
         timeout: float = 15,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SCRIPT), "fakeagent", *args],
+            [str(SCRIPT), agent, *args],
             cwd=self.caller if cwd is None else cwd,
             env=self.env() if env is None else env,
             capture_output=True,
@@ -599,6 +600,50 @@ esac
 
         self.assert_agent_started(result, "--mode", "path-agent")
         self.assertFalse(any(line.startswith(("install|", "which|")) for line in self.records()), self.records())
+
+    def test_claude_off_path_runs_from_claude_codes_install_dir(self) -> None:
+        # Claude Code's installer puts claude in ~/.local/bin, which .bashrc does not put on PATH: a cld whose PATH
+        # lacks it found no claude, as shims/claude did before #684.
+        write_agent(self.root / ".local" / "bin" / "claude")
+        result = self.launch("--mode", "local-bin", agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assert_agent_started(result, "--mode", "local-bin")
+        self.assertFalse(any(line.startswith(("install|", "which|")) for line in self.records()), self.records())
+
+    def test_a_claude_on_path_wins_over_claude_codes_install_dir(self) -> None:
+        write_agent(self.bin / "claude")
+        executable(self.root / ".local" / "bin" / "claude", 'echo "the local-bin claude ran"')
+        result = self.launch("--mode", "path", agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assert_agent_started(result, "--mode", "path")
+
+    def test_a_wrapper_in_claude_codes_install_dir_is_passed(self) -> None:
+        executable(self.dotfiles / "shims" / "claude", 'echo "the shim ran"')
+        (self.root / ".local" / "bin").mkdir(parents=True)
+        (self.root / ".local" / "bin" / "claude").symlink_to(self.dotfiles / "shims" / "claude")
+        result = self.launch(agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertNotIn("the shim ran", result.stdout)
+        self.assertIn(f"no claude on PATH or in {self.root}/.local/bin other than a wrapper", result.stderr)
+
+    def test_a_link_to_mise_in_claude_codes_install_dir_is_passed(self) -> None:
+        # mise run by the name claude is mise's shim, as shims/claude's is_mise_shim says.
+        (self.root / ".local" / "bin").mkdir(parents=True)
+        (self.root / ".local" / "bin" / "claude").symlink_to(self.bin / "mise")
+        result = self.launch(agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertIn(f"no claude on PATH or in {self.root}/.local/bin other than a wrapper", result.stderr)
+        self.assertTrue(any(line.startswith("which|argv=which claude") for line in self.records()), self.records())
+
+    def test_codex_off_path_is_not_taken_from_claude_codes_install_dir(self) -> None:
+        executable(self.root / ".local" / "bin" / "codex", 'echo "the local-bin codex ran"')
+        result = self.launch(agent="codex", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertNotIn("the local-bin codex ran", result.stdout)
+        self.assertIn("no codex on PATH other than a wrapper", result.stderr)
 
 
 if __name__ == "__main__":

@@ -30,11 +30,13 @@
 #   - sets none of DISPATCH_URL, DISPATCH_TOKEN(_FILE), ENVOY_URL, ENVOY_NATS_URL, ENVOY_TOKEN(_FILE)
 #     and NATS_NKEY_SEED(_FILE): each overrides one field of every profile's envoy.json, and would
 #     turn Envoy on for a profile that has none (scripts/agentbox's session_env sets none either);
-#   - execs the first <agent> on PATH that is not a wrapper, through scripts/agent-secrets-session.
-#     A wrapper is a file whose real path is in a shims/ directory (shims/omp, another checkout's
-#     copy of it) or mise's own shims dir, which falls back to PATH when mise has no version for
-#     the directory; either would hand the call back to a launcher. When there is none (a move of
-#     the checkout brought a pin nothing installed yet), it runs `mise install` once in the
+#   - execs the first <agent> on PATH that is not a wrapper, through scripts/agent-secrets-session;
+#     for claude alone, next ~/.local/bin/claude, where Claude Code's installer puts it, unless it
+#     is a wrapper or a link to mise. A wrapper is a file whose real path is in a shims/ directory
+#     (shims/omp, another checkout's copy of it) or mise's own shims dir, which falls back to PATH
+#     when mise has no version for the directory; either would hand the call back to a launcher.
+#     When there is none (a move of the checkout brought a pin nothing installed yet), it runs
+#     `mise install` once in the
 #     checkout, holding $MISE_DATA_DIR/.dotfiles-install.lock as oryx/install.sh's op step,
 #     dotfiles-sync's tools step, dotfiles-follow, shims/knives, installers/mise.sh and
 #     installers/librarian-harness-host.sh do, so a launch during a mover's install waits for it.
@@ -421,6 +423,21 @@ else
         prog="$dir/$agent"
         break
     done
+    # For claude, ~/.local/bin next, as shims/claude does: Claude Code's installer
+    # (installers/claude.sh) puts claude there, .bashrc does not put it on PATH, and mise.toml pins no
+    # claude, so a cld whose PATH lacked it exited 127. A link into a shims/ dir or to mise (mise's
+    # shim, as shims/claude's is_mise_shim says) is passed. Codex and omp do not get this step.
+    where="on PATH"
+    if [[ -z "$prog" && "$agent" == claude && -n "${HOME:-}" ]]; then
+        where+=" or in $HOME/.local/bin"
+        candidate="$HOME/.local/bin/claude"
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            real="$(realpath "$candidate")"
+            if [[ "${real%/*}" != */shims ]] && ! [[ -L "$candidate" && "$real" == */mise ]]; then
+                prog="$candidate"
+            fi
+        fi
+    fi
     if [[ -z "$prog" ]]; then
         mise_bin="$(command -v mise)" || mise_bin="$DOTFILES_DIR/bin/mise"
         [[ "$mise_bin" = /* ]] || mise_bin="$PWD/$mise_bin"
@@ -522,7 +539,7 @@ else
             reported_output=1
         fi
         if [[ -z "$prog" ]]; then
-            echo "agent-session: no $agent on PATH other than a wrapper (a shims/ dir, $mise_shims); a mise-managed agent needs its pinned version installed (mise install)" >&2
+            echo "agent-session: no $agent $where other than a wrapper (a shims/ dir, $mise_shims); a mise-managed agent needs its pinned version installed (mise install)" >&2
             if [[ -z "$reported_output" ]]; then
                 if (( out_made )); then
                     printf 'last lines of its output:\n' >&2
