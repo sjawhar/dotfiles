@@ -241,10 +241,17 @@ def mise_which(binary: str) -> Path:
 
 
 def sdk_binary(binary: str) -> Path:
-    """BINARY in the Cloud SDK's documented install location under the passwd home."""
+    """BINARY as shims/gcloud and shims/bq find it in a test pane: the first on the pane's system dirs,
+    else the Cloud SDK's documented install location under the passwd home. sami-devbox has Google's
+    apt google-cloud-cli in /usr/bin since 2026-12-18 (dispatch://INFRA-586: the snap's gcloud makes a
+    systemd scope per call), so there the pane's gcloud and bq are those; a CI runner's copies are
+    removed (.github/actions/dev-box-tools), so there the case runs the SDK fallback."""
+    found = shutil.which(binary, path=SYSTEM_PATH)
+    if found is not None:
+        return Path(found)
     path = PASSWD_HOME / ".gcloud" / "google-cloud-sdk" / "bin" / binary
     if not os.access(path, os.X_OK):
-        raise unittest.SkipTest(f"no Cloud SDK {binary} at {path}")
+        raise unittest.SkipTest(f"no {binary} on {SYSTEM_PATH} and no Cloud SDK {binary} at {path}")
     return path
 
 
