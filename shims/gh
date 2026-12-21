@@ -224,6 +224,14 @@ gh_shim_buffer_fds() {
         fi
     done
 }
+
+gh_shim_private_helper() {
+    local src="${BASH_SOURCE[0]}"
+    [[ ! -L "$src" ]] || src="$(command -p readlink -f -- "$src")"
+    _private_helper="${src%/*}/../scripts/gh-private-names"
+}
+
+_gh_agent=0
 if agent_context; then
     # The dotfiles checkout this file is in, through a link to it, not the one under HOME: a
     # caller may give gh a HOME of its own (shims/tests/test_shim_moved_home.py).
@@ -246,6 +254,21 @@ if agent_context; then
     _agent_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh-agent"
     [[ -f "$_agent_cfg/hosts.yml" && -e "$_agent_cfg/config.yml" ]] || _agent_cfg="$("$_dotfiles/scripts/gh-agent-config")"
     export GH_CONFIG_DIR="$_agent_cfg"
+    _gh_agent=1
+fi
+
+# Freeze configured aliases before selecting credentials or checking text.
+if [[ -s "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/config.yml" ]]; then
+    gh_shim_private_helper
+    exec {_alias_fd}< <("$_private_helper" --expand-aliases "$@")
+    _alias_pid=$!
+    mapfile -d '' -t _expanded <&"$_alias_fd"
+    exec {_alias_fd}<&-
+    wait "$_alias_pid" || exit 1
+    set -- "${_expanded[@]}"
+fi
+
+if ((_gh_agent)); then
     # Every `gh auth` verb except status is about the user's own login; none
     # belongs to an agent, and status goes to gh, which names the agent directory's
     # placeholder login. (Without the agent directory's placeholder hosts.yml,
@@ -571,6 +594,7 @@ if [[ -z "$_call" && ( -z "$_real_pinned" || "$_handed" != "$_real" ) ]]; then
     _call="$_digest"
 fi
 export DOTFILES_GH_SHIM="$$ $((_marker_hops + 1)) ${_call:--} $_handed"
+_launch=("$_real")
 if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
     # Backstop: a resolution bug must fail loudly here, never fork-bomb the
     # machine. Legit flows re-enter this shim at most twice (knives runs bare
@@ -582,6 +606,15 @@ if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
         echo "gh shim: refusing to recurse; KNIVES_GH_BYPASS=1 runs $_real directly" >&2
         exit 70
     fi
-    KNIVES_GH_SHIM_DEPTH=$((_depth + 1)) KNIVES_REAL_GH="$_real" exec knives gh -- "$@"
+    export KNIVES_GH_SHIM_DEPTH=$((_depth + 1)) KNIVES_REAL_GH="$_real"
+    _launch=(knives gh --)
 fi
-exec "$_real" "$@"
+# The helper decides which writes to scan and hands checked file bytes to
+# the chosen launcher. Let it see leading flags as well as command groups.
+case "${1:-}" in
+    api | pr | issue | -*)
+        gh_shim_private_helper
+        exec "$_private_helper" "${#_launch[@]}" "${_launch[@]}" "$@"
+        ;;
+esac
+exec "${_launch[@]}" "$@"
