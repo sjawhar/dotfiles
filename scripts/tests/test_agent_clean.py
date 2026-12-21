@@ -4212,6 +4212,50 @@ class HostScan(unittest.TestCase):
             held = os.stat(active)
             self.assertIn((held.st_dev, held.st_ino, "not-created"), scan.entries)
 
+    def test_a_foreign_file_resolves_each_distinct_host_spelling_once_per_observation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "viewroot" / "workspace"
+            workspace.mkdir(parents=True)
+            path, alias = workspace / "file", Path(tmp) / "alias"
+            first, second = workspace / "first", workspace / "second"
+            first.touch()
+            second.touch()
+            path.symlink_to(first)
+            alias.symlink_to(path)
+            m = self.scratch_view_module(tmp, workspace, b"tool\0")
+            to_host, names_of = m.MountSpaces.to_host, m.Scan.names_of
+            resolved: list[str] = []
+
+            def host_paths(spaces: Any, view: Any, name: str) -> list[str]:
+                if name == "/workspace/file":
+                    return [str(path), str(alias)]
+                return to_host(spaces, view, name)
+
+            def observe(_scan: Any, _d: str, _src: str, _pid: str, add: Callable[..., None], *args: Any) -> None:
+                add(str(path), "file")
+                path.unlink()
+                path.symlink_to(second)
+                add(str(path), "file")
+
+            def resolve(scan: Any, spelling: str) -> Any:
+                if spelling in (str(path), str(alias)):
+                    resolved.append(spelling)
+                return names_of(scan, spelling)
+
+            scan = m.Scan()
+            with mock.patch.object(m, "read_whole", side_effect=observe), \
+                    mock.patch.object(m.MountSpaces, "to_host", host_paths), \
+                    mock.patch.object(m.Scan, "names_of", resolve):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            self.assertIn(str(alias), scan.held)
+            self.assertEqual(resolved.count(str(alias)), 2)
+            self.assertEqual(resolved.count(str(path)), 2)
+            for target in (first, second):
+                st = target.stat()
+                self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+
     def scratch_view_process(self, tmp: str, cwd: Path, args: bytes, same_namespace: bool = False, environ: bytes = b"") -> Any:
         """A scan of a scratch /proc holding process 4242, its root the scratch viewroot under TMP, its
         working directory CWD, its arguments ARGS and environment ENVIRON; in another mount namespace,

@@ -2571,7 +2571,8 @@ def scan_host(scan: Scan) -> None:
                 return
             hosts = spaces.to_host(view, where)
             for host in hosts:
-                scan.add(host, kind)
+                if host != path:  # The exact spelling was already resolved in this call.
+                    scan.add(host, kind)
             if link is not None and not path.endswith(" (deleted)"):
                 check(path, hosts, link, info, ids, through, kind, given=given)
             elif link is None and kind == "named":
