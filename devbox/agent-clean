@@ -354,7 +354,8 @@ import sys
 import threading
 import time
 import traceback
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
 
@@ -2290,6 +2291,7 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                 continue  # the thread exited, or began to, while it was read: it holds nothing
             raise UnreadThread(task, e) from e
     read_fds(scan, add, os.path.join(src, "fd"), os.path.join(src, "fdinfo"), settling)
+    # An mmap can outlive every fd and hold another candidate; fd or cwd holds cannot replace this read.
     read_maps(scan, add, d, src, settling)
     add_cmdline(scan, src, add)
     named = set(walked_args(src))
@@ -2309,7 +2311,157 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         live = [t for t in shared if t not in walked and not shares_fs(src_tid, os.path.basename(t))]
 
 
-def scan_host(scan: Scan) -> None:
+def proc_workers() -> int:
+    """A bounded share of the CPUs this process may use, with one worker on small machines."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(32, cpus // 8))
+
+
+class ProcScanShared:
+    """The mount snapshot and network-namespace handles shared by process batches."""
+
+    def __init__(self, owner: Scan, spaces: MountSpaces, own: str) -> None:
+        self.owner, self.spaces, self.own = owner, spaces, own
+        self.lock = threading.RLock()
+        self.net_lock = threading.Lock()
+        self.applied_views: set[tuple[str, int, int]] = set()
+
+
+def merge_proc_scan(into: Scan, part: Scan) -> None:
+    """Merge a completed, ordered batch without losing holds or incomplete-read evidence."""
+    for name in SCAN_SETS:
+        getattr(into, name).update(getattr(part, name))
+    for key, why in part.inodes.items():
+        if key not in into.inodes:
+            into.inodes[key] = why
+            if why.startswith("process ") and " kept changing while it was read: " in why:
+                into.union += 1
+    for key, why in part.reached.items():
+        into.reached.setdefault(key, why)
+    for key, why in part.entries.items():
+        into.entries.setdefault(key, why)
+    for problem in part.problems:
+        if problem != SCAN_LATE or SCAN_LATE not in into.problems:
+            into.problems.append(problem)
+    for name in ("scoped", "changing", "unread", "unsettled"):
+        getattr(into, name).extend(getattr(part, name))
+    into.processes += part.processes
+    into.fds += part.fds
+    into.overran = into.overran or part.overran
+
+
+def scan_host(scan: Scan, workers: int | None = None) -> None:
+    """Read the same process snapshot with a bounded pool, or serially for WORKERS=1."""
+    count = proc_workers() if workers is None else max(1, min(32, workers))
+    if count == 1:
+        _scan_host_serial(scan)
+    else:
+        _scan_host_parallel(scan, count)
+
+
+def _scan_host_parallel(scan: Scan, workers: int) -> None:
+    """Read batches concurrently; merge in listing order and read socket namespaces after workers exit."""
+    EAGAIN.reset()
+    DOING.now("reading /proc", "processes")
+    own = ""
+    if REAL_PROC:
+        try:
+            own = net_namespace(os.path.join(PROC, "self"))
+        except OSError as e:
+            scan.problems.append(f"cannot read this process's network namespace: {e}")
+    try:
+        spaces = MountSpaces()
+    except OSError as e:
+        scan.problems.append(f"cannot read this process's mounts: {e}")
+        return
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError as e:
+        scan.problems.append(f"cannot list {PROC}: {e}")
+        return
+    shared = ProcScanShared(scan, spaces, own)
+    own_pid = str(os.getpid())
+    own_result: tuple[Scan, dict[str, list[tuple[str, str]]]] | None = None
+
+    def read_batch(batch: list[str]) -> tuple[Scan, dict[str, list[tuple[str, str]]]]:
+        part = Scan()
+        part.ends = scan.ends
+        namespaces: dict[str, list[tuple[str, str]]] = {}
+        _scan_host_serial(part, pids=batch, shared=shared, namespaces=namespaces)
+        return part, namespaces
+
+    if REAL_PROC:
+        if own_pid not in pids:
+            scan.problems.append("the scan of /proc did not list this process")
+        else:
+            own_result = read_batch([own_pid])  # before worker threads and their transient fds exist
+    batch_size = max(1, min(32, len(pids) // (workers * 4)))
+    batches: list[list[str] | None] = []
+    pending_batch: list[str] = []
+    for pid in pids:
+        if REAL_PROC and pid == own_pid:
+            if pending_batch:
+                batches.append(pending_batch)
+                pending_batch = []
+            batches.append(None)
+            continue
+        pending_batch.append(pid)
+        if len(pending_batch) == batch_size:
+            batches.append(pending_batch)
+            pending_batch = []
+    if pending_batch:
+        batches.append(pending_batch)
+
+    namespaces: dict[str, list[tuple[str, str]]] = {}
+
+    def merge(result: tuple[Scan, dict[str, list[tuple[str, str]]]]) -> None:
+        part, tables = result
+        merge_proc_scan(scan, part)
+        for namespace, members in tables.items():
+            namespaces.setdefault(namespace, []).extend(members)
+        DOING.count = scan.processes
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="agent-clean-proc") as pool:
+            pending: deque[tuple[list[str] | None, Future[tuple[Scan, dict[str, list[tuple[str, str]]]]] | None]] = deque()
+            iterator = iter(batches)
+
+            def fill() -> None:
+                while len(pending) < workers * 2 and not scan.late():
+                    try:
+                        batch = next(iterator)
+                    except StopIteration:
+                        return
+                    pending.append((batch, pool.submit(read_batch, batch) if batch is not None else None))
+
+            fill()
+            while pending:
+                batch, future = pending.popleft()
+                try:
+                    if batch is None:
+                        if own_result is not None:
+                            merge(own_result)
+                    elif future is not None:
+                        merge(future.result())
+                except Exception as e:
+                    scan.problems.append(f"a /proc worker could not finish: {type(e).__name__}: {e}")
+                fill()
+        if scan.late():
+            return
+        try:
+            add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
+        except OSError as e:
+            scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
+        namespace_tables(scan, namespaces)
+    finally:
+        scan.release_netns()
+
+
+def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: ProcScanShared | None = None,
+                      namespaces: dict[str, list[tuple[str, str]]] | None = None) -> None:
     """This user's processes, read whole; of the rest, only their arguments; and every bound unix
     socket of the network namespaces its threads are in (namespace_tables): each namespace's table
     is read through one of the threads read in it, the next one when that one is gone (exited,
@@ -2333,26 +2485,42 @@ def scan_host(scan: Scan) -> None:
     host path its namespace's mounts give it (MountSpaces), and each mount of such a namespace is held
     as used. Such a process that cannot be read blocks only what its namespace's mounts reach
     (Scan.scoped); one whose namespace cannot be read, or one in this namespace, blocks everything."""
-    EAGAIN.reset()  # each read of /proc has its own budget of waits on EAGAIN (openat2)
-    DOING.now("reading /proc", "processes")
+    if shared is None:
+        EAGAIN.reset()  # each read of /proc has its own budget of waits on EAGAIN (openat2)
+        DOING.now("reading /proc", "processes")
     me = os.getuid()
     whose = "" if ROOT else ", this user's"
     seen_self = False
-    # Each network namespace other than this process's, and the threads read in it, in order, each
-    # with its start time (start_time), so a thread gone by the time the table is read is told apart.
-    namespaces: dict[str, list[tuple[str, str]]] = {}
-    own = ""
-    if REAL_PROC:
+    if namespaces is None:
+        namespaces = {}
+    own = shared.own if shared is not None else ""
+    if shared is None and REAL_PROC:
         try:
             own = net_namespace(os.path.join(PROC, "self"))
         except OSError as e:
             scan.problems.append(f"cannot read this process's network namespace: {e}")
-
     try:
-        spaces = MountSpaces()
+        spaces = shared.spaces if shared is not None else MountSpaces()
     except OSError as e:
         scan.problems.append(f"cannot read this process's mounts: {e}")
         return
+    spaces_lock = shared.lock if shared is not None else threading.RLock()
+    net_lock = shared.net_lock if shared is not None else threading.Lock()
+    net_scan = shared.owner if shared is not None else scan
+    applied_views = shared.applied_views if shared is not None else set()
+
+    def view_table(key: tuple[str, int, int], through: str) -> tuple[list[Mount], bool]:
+        """Publish a view only after its entire mount snapshot is ready; caller holds spaces_lock."""
+        fresh = key not in spaces.tables
+        try:
+            return spaces.table(key, through), fresh
+        except BaseException:
+            if fresh:
+                for mapping in (spaces.tables, spaces.ids, spaces.kids, spaces.doubts, spaces.roots):
+                    mapping.pop(key, None)
+                for cached in [entry for entry in spaces.cache if entry[0] == key]:
+                    del spaces.cache[cached]
+            raise
 
     # What the process being read has been seen to hold on a cleaned filesystem, by (device, inode),
     # across all its reads: what a process that kept changing holds (scan_host).
@@ -2499,13 +2667,14 @@ def scan_host(scan: Scan) -> None:
         kernel name; None when that cannot be told (outside its root, under a hidden mount)."""
         try:
             key = spaces.key(thread)
-            _ = spaces.table(key, thread)
+            with spaces_lock:
+                _ = view_table(key, thread)
+                where = spaces.in_root(key, name)
+                if where is None or spaces.doubt(key, where) is not None:
+                    return None
+                return spaces.to_host(key, where)
         except OSError:
             return None
-        where = spaces.in_root(key, name)
-        if where is None or spaces.doubt(key, where) is not None:
-            return None
-        return spaces.to_host(key, where)
 
     def foreign(view: tuple[str, int, int] | None, through: str) -> bool:
         """Whether the thread at THROUGH, of VIEW, has another root or pid namespace than this
@@ -2529,22 +2698,23 @@ def scan_host(scan: Scan) -> None:
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
                     check(path, [path], link, info, spaces.host_ids, through, kind, given=given)
             return held
-        fresh = view not in spaces.tables
-        table = spaces.table(view, through)
-        ids = set(spaces.ids[view])
-        if fresh:  # a bind mount into a container is in use while the container runs
-            for mount in table:
-                # Every mount, one another hides too: its own directory, and the one it is mounted
-                # on, which it covers.
-                for used in (*spaces.through(mount, mount.point), *spaces.covered(view, mount)):
-                    if used != "/":
-                        scan.add(used)
-                # An overlay's directories hold its files: a tree in use, as its options name it and
-                # at each host path the view's mounts give it.
-                for named in mount.backing or []:
-                    for under in (named, *spaces.to_host(view, named)):
-                        scan.add(under, "tree")
-                        scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
+        mounts: list[str] = []
+        backing: list[str] = []
+        with spaces_lock:
+            table, _ = view_table(view, through)
+            ids = set(spaces.ids[view])
+            if view not in applied_views:  # a bind mount into a container is in use while it runs
+                for mount in table:
+                    mounts.extend(used for used in (*spaces.through(mount, mount.point), *spaces.covered(view, mount))
+                                  if used != "/")
+                    for named in mount.backing or []:
+                        backing.extend((named, *spaces.to_host(view, named)))
+                applied_views.add(view)
+        for used in mounts:
+            scan.add(used)
+        for under in backing:
+            scan.add(under, "tree")
+            scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
 
         def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
                        given: os.stat_result | None = None) -> None:
@@ -2553,14 +2723,16 @@ def scan_host(scan: Scan) -> None:
                 return
             where: str | None = path.removesuffix(" (deleted)")
             if kind != "named":  # the kernel's name, from the namespace's root; text is the process's own
-                where = spaces.in_root(view, where)
+                with spaces_lock:
+                    where = spaces.in_root(view, where)
                 if where is None:
                     unclear = (f"the process at {through} holds {path}, outside its root {spaces.roots[view]}: "
                                "where that is on the host is not known")
                     if link is not None:  # a name without a link is a later range of a file a link holds
                         check(path, [], link, info, ids, through, kind, unclear, given)
                     return
-            hidden = spaces.doubt(view, where)
+            with spaces_lock:
+                hidden = spaces.doubt(view, where)
             if hidden is not None:
                 unclear = (f"the process at {through} holds {path}, where its mounts hide a mount on a filesystem "
                            f"this cleans, at {hidden}: where it is on the host is not certain")
@@ -2569,7 +2741,8 @@ def scan_host(scan: Scan) -> None:
                 else:  # text: the name as the process would reach it, through its own root
                     check(path, [], os.path.join(through, "root") + where, None, ids, through, kind, unclear)
                 return
-            hosts = spaces.to_host(view, where)
+            with spaces_lock:
+                hosts = spaces.to_host(view, where)
             for host in hosts:
                 scan.add(host, kind)
             if link is not None and not path.endswith(" (deleted)"):
@@ -2613,20 +2786,24 @@ def scan_host(scan: Scan) -> None:
             start = start_time(task)
             if namespace != own:
                 namespaces.setdefault(namespace, []).append((task, start))
-                if ROOT and namespace not in scan.netns_handles:
-                    hold_netns(scan, task, namespace)
+                if ROOT:
+                    with net_lock:
+                        if namespace not in net_scan.netns_handles:
+                            hold_netns(net_scan, task, namespace)
 
-    try:
-        pids = [p for p in os.listdir(PROC) if p.isdigit()]
-    except OSError as e:
-        scan.problems.append(f"cannot list {PROC}: {e}")
-        return
+    if pids is None:
+        try:
+            pids = [p for p in os.listdir(PROC) if p.isdigit()]
+        except OSError as e:
+            scan.problems.append(f"cannot list {PROC}: {e}")
+            return
     for pid in pids:
         if scan.late():  # not complete: the step removes nothing on it
             return
         d = os.path.join(PROC, pid)
         scan.processes += 1
-        DOING.count += 1
+        if shared is None:
+            DOING.count += 1
         try:
             mine = ROOT or os.stat(d).st_uid == me
             src = live_dir(d)
@@ -2654,11 +2831,13 @@ def scan_host(scan: Scan) -> None:
             if through is not None:
                 try:
                     seen = spaces.key(through)
-                    _ = spaces.table(seen, through)
+                    with spaces_lock:
+                        _ = view_table(seen, through)
                 except OSError:
                     seen = None
-            reach = (spaces.reach(seen) if seen is not None and seen[0] != spaces.own and seen in spaces.tables
-                     and not spaces.chrooted(seen) and seen not in spaces.doubts else None)
+            with spaces_lock:
+                reach = (spaces.reach(seen) if seen is not None and seen[0] != spaces.own and seen in spaces.tables
+                         and not spaces.chrooted(seen) and seen not in spaces.doubts else None)
             if reach:
                 scan.scoped.append((problem, reach))
             else:
@@ -2747,16 +2926,17 @@ def scan_host(scan: Scan) -> None:
             continue
         if int(pid) == os.getpid():
             seen_self = True
-    try:
-        add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
-    except OSError as e:
-        scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
-    try:
-        namespace_tables(scan, namespaces)
-    finally:
-        scan.release_netns()
-    if REAL_PROC and not seen_self:
-        scan.problems.append("the scan of /proc did not list this process")
+    if shared is None:
+        try:
+            add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
+        except OSError as e:
+            scan.problems.append(f"cannot read the unix sockets in {os.path.join(PROC, 'net', 'unix')}: {e}")
+        try:
+            namespace_tables(scan, namespaces)
+        finally:
+            scan.release_netns()
+        if REAL_PROC and not seen_self:
+            scan.problems.append("the scan of /proc did not list this process")
 
 
 # How a read of /proc is run: in a child process of this script, its own process group (scan_processes).
@@ -3150,6 +3330,7 @@ class EagainBudget:
 
     def __init__(self) -> None:
         self.spent = 0.0
+        self.lock = threading.Lock()  # successful lookups never take it; EAGAIN retries share one budget
 
     def reset(self) -> None:
         self.spent = 0.0
@@ -3179,33 +3360,36 @@ def openat2(dirfd: int, path: str, resolve: int) -> int:
     OPENAT2_EAGAIN_PAUSE each, until OPENAT2_EAGAIN_SECONDS have passed since its first EAGAIN or the
     read of /proc has spent OPENAT2_EAGAIN_SCAN_SECONDS on EAGAIN; then EAGAIN is raised, naming the
     tries and the time. OSError; ENOSYS when the kernel has no openat2 (Linux before 5.6)."""
-    tries, began = 0, 0.0
-    while True:
-        tries += 1
-        try:
-            fd = openat2_call(dirfd, path, resolve)
-        except OSError as e:
-            if e.errno != errno.EAGAIN:
-                if tries > 1:
-                    EAGAIN.spent += time.monotonic() - began
-                raise
-            now = time.monotonic()
-            if tries == 1:
-                began = now
-            elapsed = now - began
+    try:
+        return openat2_call(dirfd, path, resolve)
+    except OSError as first:
+        if first.errno != errno.EAGAIN:
+            raise
+        initial = first
+    with EAGAIN.lock:
+        tries, began, last = 1, time.monotonic(), initial
+        while True:
+            elapsed = time.monotonic() - began
             spent = EAGAIN.spent + elapsed >= OPENAT2_EAGAIN_SCAN_SECONDS
             if spent or elapsed >= OPENAT2_EAGAIN_SECONDS:
                 EAGAIN.spent += elapsed
                 said = f"{tries} {'try' if tries == 1 else 'tries'} over {elapsed * 1000:.1f} ms"
                 if spent:
                     said += f"; this read of /proc has spent its {OPENAT2_EAGAIN_SCAN_SECONDS:g} s on EAGAIN"
-                raise OSError(errno.EAGAIN, f"{os.strerror(errno.EAGAIN)} ({said})", path) from e
+                raise OSError(errno.EAGAIN, f"{os.strerror(errno.EAGAIN)} ({said})", path) from last
             if tries >= OPENAT2_EAGAIN_FAST:
                 time.sleep(OPENAT2_EAGAIN_PAUSE)
-            continue
-        if tries > 1:
+            tries += 1
+            try:
+                fd = openat2_call(dirfd, path, resolve)
+            except OSError as e:
+                if e.errno != errno.EAGAIN:
+                    EAGAIN.spent += time.monotonic() - began
+                    raise
+                last = e
+                continue
             EAGAIN.spent += time.monotonic() - began
-        return fd
+            return fd
 
 
 def stat_in_root(root_link: str, path: str) -> os.stat_result:

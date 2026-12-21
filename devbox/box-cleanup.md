@@ -37,7 +37,9 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   with a space or a comma counts; a piece of 4,096 bytes or more, which the kernel refuses whole, is
   only walked a directory at a time, as `mkdir -p` follows it. A process whose main thread has
   exited, or is exiting, is read through its other threads, the next one when the one read starts
-  exiting during the read, and a live thread that cannot be read makes the scan incomplete;
+  exiting during the read, and a live thread that cannot be read makes the scan incomplete. Its maps
+  are read even when its fds or directories are already held: a file can stay mapped after its fd
+  closes, and it can belong to another candidate (`test_mapping_only_hold_is_not_skipped_after_other_process_paths`);
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
   ssh-agent's `ssh-XXXX/agent.N`), since a process's fds show a socket only as `socket:[inode]`. The
   table of every network namespace any thread is in is read through a thread the scan saw in it,
@@ -121,6 +123,12 @@ reads, is not held. A container's process that
 cannot be read blocks only the directories at, under or above the host paths its namespace's mounts
 show: each is kept, logged with what blocked it, and the rest go on. A host process that cannot be
 read, or one whose namespace's mounts cannot be read, keeps everything its step would remove.
+
+Processes are read in bounded batches, with at most 32 workers and one worker per eight available
+CPUs, rounded down (at least one). Their results are merged before the network namespace tables are
+read. A read that reaches its existing deadline is incomplete, including when workers are still
+running (`test_parallel_process_results_match_serial_including_exit_and_errors`,
+`test_deadline_with_process_reads_in_flight_makes_scan_incomplete`).
 
 The kernel does not let this user inspect some processes: another user's outside a container, and
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
