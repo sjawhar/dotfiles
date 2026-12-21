@@ -7,10 +7,10 @@
 # gitleaks run reads, so a secrets scan run by hand keeps gitleaks' own rules. With no readable
 # rules file a push to that repository is refused: a check that cannot see its rules does not pass.
 #
-# `gitleaks git` reads ordinary commit patches. `gitleaks stdin` reads merge additions, all
-# scanned commits' messages and changed paths, and the local and remote ref names.
-# A two-parent merge is compared with Git's automatic merge tree. An octopus merge is
-# compared with its first parent. This can also read lines brought in from its other parents.
+# `gitleaks git` reads commit patches with their file paths. `gitleaks stdin` reads the
+# scanned commits' messages and changed paths, tag annotations, and the local and remote ref names.
+# In the temporary scan repository, give each merge one parent representing its comparison
+# tree: Git's automatic merge for two parents, or the first parent for an octopus.
 # The scan excludes commits reachable from the destination's old tip or default branch.
 # A commit already public on another branch can be scanned again. A deletion sends nothing.
 # A finding or a scan error refuses the push. `gitleaks git` can return 0 when its git process
@@ -44,6 +44,8 @@ guarded() {
 remote=${1:?usage: private-names-pre-push <remote> <url>}
 url=${2:?usage: private-names-pre-push <remote> <url>}
 guarded "$url" || exit 0
+# Ignore replacements from the source clone. The scan view uses only the ones this hook creates.
+export GIT_NO_REPLACE_OBJECTS=1
 # The URL as messages show it: an https or ssh URL can carry a credential before its host.
 shown=$url
 if [[ $url == *://*@* ]]; then shown="${url%%://*}://${url#*@}"; fi
@@ -62,22 +64,22 @@ fetch_url=$(git config --get "remote.$remote.url" || true)
 tracks_destination=0
 if [[ -n $fetch_url ]] && guarded "$fetch_url"; then tracks_destination=1; fi
 
-known_commits() {
-  local dest=$1 old_tip=$2 default advertised oid ref
-  local -a tips=()
-  if [[ $old_tip != "$zero" ]]; then tips+=("$old_tip"); fi
+destination_default() {
   if ((tracks_destination)); then
-    if [[ $dest == refs/heads/* ]]; then tips+=("refs/remotes/$remote/${dest#refs/heads/}"); fi
-    if default=$(GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet "refs/remotes/$remote/HEAD^{commit}"); then
-      tips+=("$default")
-    else
-      tips+=("refs/remotes/$remote/main")
-    fi
+    GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet "refs/remotes/$remote/HEAD^{commit}" ||
+      printf 'refs/remotes/%s/main\n' "$remote"
   else
-    advertised=$(git ls-remote "$url" HEAD "$dest") || return
-    while read -r oid ref; do
-      if [[ $ref == HEAD || $ref == "$dest" ]]; then tips+=("$oid"); fi
-    done <<< "$advertised"
+    git ls-remote "$url" HEAD | awk '$2 == "HEAD" { print $1 }'
+  fi
+}
+
+known_commits() {
+  local dest=$1 old_tip=$2
+  local -a tips=()
+  if [[ -n $default_tip ]]; then tips+=("$default_tip"); fi
+  if [[ $old_tip != "$zero" ]]; then tips+=("$old_tip"); fi
+  if ((tracks_destination)) && [[ $dest == refs/heads/* ]]; then
+    tips+=("refs/remotes/$remote/${dest#refs/heads/}")
   fi
   # Missing tips exclude nothing. Resolve only these tips, without fetching.
   ((${#tips[@]})) || return 0
@@ -98,10 +100,12 @@ trap 'rm -rf "$scratch"' EXIT
 view=$scratch/view.git
 in_view() {
   env -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+    -u GIT_CONFIG -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u GIT_NO_REPLACE_OBJECTS -u GIT_REPLACE_REF_BASE \
     GIT_DIR="$view" GIT_NO_LAZY_FETCH=1 "$@"
 }
 in_view git init -q --bare --template= --initial-branch=view \
   --object-format="$(git rev-parse --show-object-format)"
+in_view git config --local core.useReplaceRefs true
 git rev-parse --path-format=absolute --git-path objects > "$view/objects/info/alternates"
 shallow=$(git rev-parse --path-format=absolute --git-path shallow)
 if [[ -f $shallow ]]; then cp "$shallow" "$view/shallow"; fi
@@ -142,25 +146,43 @@ fetch_changed_blobs() {
 }
 
 # Git returns 1 for an automatic merge tree with conflicts. Its first line is still the tree ID.
-# Store it for the offline scan. In a partial clone also fetch the blobs needed to read its diff.
+# In a partial clone, fetch the inputs before scanning. The replacement refs live only in
+# the scan repository, so Gitleaks sees each real commit ID and a patch with file paths.
+declare -A prepared_merges=()
+view_commit() {
+  in_view env GIT_AUTHOR_NAME=private-names GIT_AUTHOR_EMAIL=private-names@localhost \
+    GIT_COMMITTER_NAME=private-names GIT_COMMITTER_EMAIL=private-names@localhost \
+    git -c commit.gpgSign=false commit-tree "$@"
+}
+
 prepare_scan() {
-  local merge commit tree second result status
+  local merge commit first base second result status replacement
   if ((${#promisors[@]} && ${#pairs[@]})); then
     fetch_changed_blobs "${pairs[@]}" || return
   fi
   for merge in "${merges[@]}"; do
-    read -r commit tree second <<< "$merge"
+    read -r commit first second <<< "$merge"
+    [[ -z ${prepared_merges[$commit]-} ]] || continue
+    base=$first
     if [[ -n $second ]]; then
       status=0
-      result=$(GIT_NO_LAZY_FETCH=0 git merge-tree --write-tree --no-messages --allow-unrelated-histories "$tree" "$second") ||
+      result=$(GIT_NO_LAZY_FETCH=0 git merge-tree --write-tree --no-messages --allow-unrelated-histories "$first" "$second") ||
         status=$?
       ((status <= 1)) || return "$status"
-      tree=${result%%$'\n'*}
+      base=${result%%$'\n'*}
     fi
     if ((${#promisors[@]})); then
-      GIT_NO_LAZY_FETCH=0 git diff-tree -r -p "${diff_opts[@]}" "$tree" "$commit" > /dev/null || return
+      GIT_NO_LAZY_FETCH=0 git diff-tree -r -p "${diff_opts[@]}" "$base" "$commit" > /dev/null || return
     fi
-    merge_diffs+=("$tree $commit")
+    if [[ -n $second ]]; then
+      base=$(view_commit "$base" -p "$first" -m "Automatic merge tree") || return
+    fi
+    # A replacement commit needs only the original tree and a single parent.
+    # The source commit's signatures and merge tags stay in the source object.
+    replacement=$(in_view git --no-replace-objects log -1 --no-color --format=%B "$commit" |
+      view_commit "$commit^{tree}" -p "$base") || return
+    in_view git replace -f "$commit" "$replacement" || return
+    prepared_merges[$commit]=1
   done
 }
 
@@ -182,20 +204,14 @@ scan_patches() {
 }
 
 scan_stdin_input() {
-  local diff tree commit
-  for diff in "${merge_diffs[@]}"; do
-    read -r tree commit <<< "$diff"
-    # Pass only added lines. Do not scan patch headers, context or lines the merge removes.
-    in_view git diff-tree -r -p "${diff_opts[@]}" "$tree" "$commit" |
-      awk '/^diff --git / { in_hunk = 0 } /^@@ / { in_hunk = 1 } in_hunk && /^\+/ { print substr($0, 2) }' || return
-    in_view git diff-tree -r --name-only "${diff_opts[@]}" "$tree" "$commit" || return
-  done
-  if ((${#all_commits[@]})); then
-    printf '%s\n' "${all_commits[@]}" |
-      in_view git log --stdin --no-walk --no-color --format=%B || return
+  if [[ $local_type == tag ]]; then
+    GIT_NO_LAZY_FETCH=1 git cat-file tag "$local_oid" |
+      awk 'message { print } /^$/ { message = 1 }' || return
   fi
-  if ((${#pairs[@]})); then
-    printf '%s\n' "${pairs[@]}" |
+  if ((${#commits[@]})); then
+    printf '%s\n' "${commits[@]}" |
+      in_view git --no-replace-objects log --stdin --no-walk --no-color --format=%B || return
+    printf '%s\n' "${commits[@]}" |
       in_view git diff-tree --stdin --root -r --name-only --no-commit-id --no-color || return
   fi
   printf '%s\n%s\n' "$local_ref" "$remote_ref"
@@ -203,34 +219,45 @@ scan_stdin_input() {
 
 zero=$(git hash-object --stdin < /dev/null | tr '[:xdigit:]' 0)
 finding=0 failed=0
+default_loaded=0 default_tip=
 while read -r local_ref local_oid remote_ref remote_oid; do
   [[ $local_oid == "$zero" ]] && continue
+  if ((!default_loaded)); then
+    default_tip=$(destination_default) || {
+      echo "private-names: could not read the default branch for $shown, so nothing was sent." >&2
+      exit 1
+    }
+    default_loaded=1
+  fi
   known=$(known_commits "$remote_ref" "$remote_oid") || {
     echo "private-names: could not read the destination tips for $shown, so nothing was sent." >&2
     exit 1
   }
   exclude=()
   if [[ -n $known ]]; then mapfile -t exclude <<< "$known"; fi
-  sent=$(git rev-list --parents "$local_oid" "${exclude[@]}") || {
+  sent=$(GIT_NO_LAZY_FETCH=1 git rev-list --parents "$local_oid" "${exclude[@]}") || {
     echo "private-names: could not list the commits $local_ref would send, so nothing was sent to $shown." >&2
     exit 1
   }
-  all_commits=() commits=() pairs=() merges=() merge_diffs=()
+  local_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$local_oid") || {
+    echo "private-names: could not read $local_ref, so nothing was sent to $shown." >&2
+    exit 1
+  }
+  commits=() pairs=() merges=()
   while read -r commit first second rest; do
     [[ -n $commit ]] || continue
-    all_commits+=("$commit")
+    commits+=("$commit")
     if [[ -n $rest ]]; then
       merges+=("$commit $first")
     elif [[ -n $second ]]; then
       merges+=("$commit $first $second")
     else
-      commits+=("$commit")
       pairs+=("$commit${first:+ $first}")
     fi
   done <<< "$sent"
   if ! prepare_scan 2> "$scratch/fetch.log"; then
     cat "$scratch/fetch.log" >&2
-    echo "private-names: could not fetch the files that $local_ref's commits change." >&2
+    echo "private-names: could not prepare the scan for $local_ref." >&2
     failed=1
     continue
   fi

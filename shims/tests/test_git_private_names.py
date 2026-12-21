@@ -160,10 +160,39 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "other", "main")
         self.assertEqual(self.ok("git", "rev-parse", "refs/remotes/other/main"), tip)
 
-        refused = self.run_command("git", "push", str(self.remote), "main")
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        refused = self.run_command("git", "push", str(self.remote), "main", "main:refs/heads/another")
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
         self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
         self.assert_remote_absent()
+        self.assert_remote_absent("another")
+        query = f',"ls-remote",{dumps(str(self.remote))},"HEAD"'
+        self.assertEqual(trace.read_text(encoding="utf-8").count(query), 1)
+
+    def test_a_private_name_in_an_annotated_tag_refuses_the_push(self) -> None:
+        self.install_rules()
+        _ = self.commit("public content")
+        _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "-a", "-m", "zebracorn-fixture", "v1")
+        refused = self.run_command("git", "push", "origin", "refs/tags/v1")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/v1")
+        self.assertEqual(absent.returncode, 2, absent.stderr)
+
+    def test_a_local_replace_ref_cannot_hide_the_pushed_history(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        planted = self.commit("zebracorn-fixture")
+        tip = self.commit("public tip")
+        replacement = self.ok("git", "commit-tree", "HEAD^{tree}", "-p", base, "-m", "Alternate history")
+        _ = self.ok("git", "replace", tip, replacement)
+        refused = self.run_command("git", "push", "origin", "main")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stderr)
+        self.assertIn(planted, refused.stderr)
+        self.assert_remote_tip(base)
 
     def test_git_refuses_private_content_and_pushes_clean_content_with_local_hook(self) -> None:
         self.install_rules()
@@ -242,6 +271,60 @@ class PrivateNamesPushTest(BoundedTestCase):
 
         _ = self.ok("git", "push", "origin", f"{clean_merge}:refs/heads/topic")
         self.assert_remote_tip(clean_merge, "topic")
+
+    def test_a_path_qualified_rule_refuses_a_merge_and_reports_its_real_commit(self) -> None:
+        self.install_rules()
+        _ = self.rules.write_text(
+            '[[rules]]\nid = "fixture-private-name"\nregex = "zebracorn-fixture"\npath = "^note$"\n',
+            encoding="utf-8",
+        )
+        _ = self.commit("base")
+        _ = self.ok(
+            "bash", "-ec",
+            'git switch -qc topic\n'
+            + 'git -c commit.gpgSign=false commit -qm "Start topic" --allow-empty\n'
+            + 'git switch -q main\n'
+            + 'printf "public content\\n" > public\n'
+            + 'git add public\n'
+            + 'git -c commit.gpgSign=false commit -qm "Change main"\n'
+            + 'git push -q origin main topic\n'
+            + 'git switch -q topic\n'
+            + 'git -c commit.gpgSign=false merge -q --no-edit main',
+            "path-qualified-merge",
+        )
+        old = self.ok("git", "rev-parse", "refs/remotes/origin/topic")
+        planted = self.commit("zebracorn-fixture", amend=True)
+        refused = self.run_command("git", "push", "origin", "topic")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stderr)
+        self.assertIn(planted, refused.stderr)
+        self.assert_remote_tip(old, "topic")
+
+    def test_git_pushes_a_clean_merge_with_annotated_tag_metadata(self) -> None:
+        self.install_rules()
+        _ = self.commit("base")
+        tagged = self.ok(
+            "bash", "-ec",
+            'key="$TMPDIR/tag-signing-key"\n'
+            + 'ssh-keygen -q -t ed25519 -N "" -f "$key"\n'
+            + '{ printf "fixture@example.com "; cat "$key.pub"; } > "$TMPDIR/allowed-tag-signers"\n'
+            + 'git switch -qc topic\n'
+            + 'git -c commit.gpgSign=false commit -qm "Start topic" --allow-empty\n'
+            + 'git switch -q main\n'
+            + 'printf "public content\\n" > public\n'
+            + 'git add public\n'
+            + 'git -c commit.gpgSign=false commit -qm "Change main"\n'
+            + 'git -c gpg.format=ssh -c "user.signingkey=$key" tag -s -m "Signed incoming release" fixture-tag\n'
+            + 'git push -q origin main topic\n'
+            + 'git switch -q topic\n'
+            + 'git -c commit.gpgSign=false -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$TMPDIR/allowed-tag-signers"'
+            + ' merge -q --no-edit --no-ff fixture-tag\n'
+            + 'git rev-parse HEAD',
+            "annotated-tag-merge",
+        )
+        self.assertIn("\nmergetag object ", self.ok("git", "cat-file", "commit", tagged))
+        _ = self.ok("git", "push", "origin", f"{tagged}:refs/heads/topic")
+        self.assert_remote_tip(tagged, "topic")
 
     def test_a_large_merge_scans_only_its_added_lines_without_remerging_in_git_log(self) -> None:
         self.install_rules()
@@ -400,13 +483,47 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.partial_conflicted_merge("clean resolution")
         _ = self.ok("git", "remote", "set-url", "origin", (self.root / "unreachable.git").as_uri())
 
-        refused = self.run_command("git", "push", "guarded", "merge-probe")
+        # Both parents are already held by the destination. Isolate the failure in merge prep.
+        old = self.ok("git", "rev-parse", "refs/remotes/guarded/topic")
+        refused = self.run_command("git", "push", "guarded", "merge-probe:topic")
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
         self.assertRegex(refused.stderr, r"fatal: could not fetch .* from promisor remote")
-        self.assertIn("could not fetch the files that refs/heads/merge-probe's commits change", refused.stderr)
+        self.assertIn("could not prepare the scan for refs/heads/merge-probe", refused.stderr)
         self.assertIn("the error above stopped the scan", refused.stderr)
         self.assertIn("nothing was sent", refused.stderr)
-        self.assert_remote_absent("merge-probe")
+        self.assert_remote_tip(old, "topic")
+
+    def test_a_missing_parent_refuses_without_fetching_history(self) -> None:
+        self.install_rules()
+        parent = self.commit("public base")
+        tip = self.commit("public child")
+        self.partial_clone("--no-checkout", "--depth=1", known=())
+        # Expose the missing parent instead of telling Git to treat the child as a shallow root.
+        (self.repo / ".git" / "shallow").unlink()
+        missing = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", parent)
+        self.assertNotEqual(missing.returncode, 0, missing.stdout)
+        trace = self.tmpdir / "packets"
+        self.env["GIT_TRACE_PACKET"] = str(trace)
+        git_trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(git_trace)
+        self.env["GIT_TRACE2_ENV_VARS"] = "GIT_NO_LAZY_FETCH"
+        refused = self.run_command(
+            "bash", "-o", "pipefail", "-ec",
+            'printf "HEAD %s refs/heads/probe %040d\\n" "$1" 0 | '
+            + '"$HOME/.dotfiles/scripts/private-names-pre-push" guarded "$2"',
+            "missing-parent", tip, str(self.remote),
+        )
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("could not list the commits", refused.stderr)
+        self.assertFalse(trace.exists() and "fetch> want " in trace.read_text(encoding="utf-8"))
+        events = git_trace.read_text(encoding="utf-8").splitlines()
+        walks = [event.split('"sid":"', 1)[1].split('"', 1)[0] for event in events
+                 if '"event":"start"' in event and ',"rev-list","--parents",' in event]
+        self.assertEqual(len(walks), 1)
+        self.assertTrue(any(f'"sid":"{walks[0]}"' in event and
+                            '"param":"GIT_NO_LAZY_FETCH","value":"1"' in event for event in events),
+                        "the history walk can request missing commits from the promisor")
+        self.assert_remote_absent("probe")
 
     def assert_blob_absent(self, blob: str) -> None:
         unreadable = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", blob)
