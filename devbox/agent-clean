@@ -2391,6 +2391,8 @@ def _scan_host_parallel(scan: Scan, workers: int) -> None:
         part.ends = scan.ends
         namespaces: dict[str, list[tuple[str, str]]] = {}
         _scan_host_serial(part, pids=batch, shared=shared, namespaces=namespaces)
+        if part.processes != len(batch) and not part.overran:
+            part.problems.append(f"a /proc worker read {part.processes} of its {len(batch)} assigned processes")
         return part, namespaces
 
     if REAL_PROC:
@@ -2513,7 +2515,12 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         """Publish a view only after its entire mount snapshot is ready; caller holds spaces_lock."""
         fresh = key not in spaces.tables
         try:
-            return spaces.table(key, through), fresh
+            table = spaces.table(key, through)
+            if spaces.key(through) != key:
+                problem = f"the mount view of {through} changed while its mount table was read"
+                scan.problems.append(problem)
+                raise OSError(errno.ESTALE, problem)
+            return table, fresh
         except BaseException:
             if fresh:
                 for mapping in (spaces.tables, spaces.ids, spaces.kids, spaces.doubts, spaces.roots):
@@ -3366,13 +3373,21 @@ def openat2(dirfd: int, path: str, resolve: int) -> int:
         if first.errno != errno.EAGAIN:
             raise
         initial = first
-    with EAGAIN.lock:
-        tries, began, last = 1, time.monotonic(), initial
+    began = time.monotonic()
+    remaining = max(0.0, OPENAT2_EAGAIN_SECONDS - (time.monotonic() - began))
+    if not EAGAIN.lock.acquire(timeout=remaining):
+        elapsed = time.monotonic() - began
+        said = f"1 try over {elapsed * 1000:.1f} ms"
+        raise OSError(errno.EAGAIN, f"{os.strerror(errno.EAGAIN)} ({said})", path) from initial
+    try:
+        tries, held_since, last = 1, time.monotonic(), initial
         while True:
-            elapsed = time.monotonic() - began
-            spent = EAGAIN.spent + elapsed >= OPENAT2_EAGAIN_SCAN_SECONDS
+            now = time.monotonic()
+            elapsed = now - began
+            held = now - held_since
+            spent = EAGAIN.spent + held >= OPENAT2_EAGAIN_SCAN_SECONDS
             if spent or elapsed >= OPENAT2_EAGAIN_SECONDS:
-                EAGAIN.spent += elapsed
+                EAGAIN.spent += held
                 said = f"{tries} {'try' if tries == 1 else 'tries'} over {elapsed * 1000:.1f} ms"
                 if spent:
                     said += f"; this read of /proc has spent its {OPENAT2_EAGAIN_SCAN_SECONDS:g} s on EAGAIN"
@@ -3384,12 +3399,14 @@ def openat2(dirfd: int, path: str, resolve: int) -> int:
                 fd = openat2_call(dirfd, path, resolve)
             except OSError as e:
                 if e.errno != errno.EAGAIN:
-                    EAGAIN.spent += time.monotonic() - began
+                    EAGAIN.spent += time.monotonic() - held_since
                     raise
                 last = e
                 continue
-            EAGAIN.spent += time.monotonic() - began
+            EAGAIN.spent += time.monotonic() - held_since
             return fd
+    finally:
+        EAGAIN.lock.release()
 
 
 def stat_in_root(root_link: str, path: str) -> os.stat_result:

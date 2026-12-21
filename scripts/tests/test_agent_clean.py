@@ -8805,6 +8805,101 @@ class ParallelProcScan(unittest.TestCase):
                 mock.patch.object(self.m.os, "sched_getaffinity", return_value=set(range(16))):
             self.assertEqual(self.m.proc_workers(), 2)
 
+    def test_a_view_that_changes_while_mountinfo_is_read_makes_the_scan_incomplete(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        namespace = process / "ns" / "mnt"
+        namespace.parent.mkdir()
+        namespace.symlink_to("mnt:[first]")
+        _ = (process / "mountinfo").write_text("10 9 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+        original = m.mountinfo
+
+        for change in ("none", "namespace", "root"):
+            with self.subTest(change=change):
+                namespace.unlink()
+                namespace.symlink_to("mnt:[first]")
+                (process / "root").unlink()
+                (process / "root").symlink_to("/")
+                switched: list[bool] = []
+
+                def mounts(path: str) -> Any:
+                    table = original(path)
+                    if path == str(process / "mountinfo") and not switched and change != "none":
+                        if change == "namespace":
+                            namespace.unlink()
+                            namespace.symlink_to("mnt:[second]")
+                        else:
+                            (process / "root").unlink()
+                            (process / "root").symlink_to(self.root)
+                        switched.append(True)
+                    return table
+
+                scan = m.Scan()
+                with mock.patch.object(m, "mountinfo", side_effect=mounts):
+                    m.scan_host(scan, workers=2)
+                if change == "none":
+                    self.assertEqual(scan.problems, [])
+                else:
+                    self.assertEqual(switched, [True])
+                    self.assertTrue(scan.problems, f"{change} changed during mountinfo read")
+
+    def test_a_short_process_batch_makes_the_guard_refuse_the_read(self) -> None:
+        m = self.m
+        original = m._scan_host_serial
+
+        def read(scan: Any, *, pids: Any = None, shared: Any = None, namespaces: Any = None) -> None:
+            if pids is not None and "30003" in pids:
+                return  # A worker returned without visiting its assigned process.
+            original(scan, pids=pids, shared=shared, namespaces=namespaces)
+
+        scan = m.Scan()
+        with mock.patch.object(m, "_scan_host_serial", side_effect=read):
+            m.scan_host(scan, workers=2)
+        self.assertEqual(scan.processes, 3)
+        step = m.Step("session-tmp", False)
+        with mock.patch.object(m, "scan_processes", return_value=scan), \
+                mock.patch.object(m, "containers_running", return_value=None):
+            self.assertIsNone(m.live_read(step, quiet=True, dry_as_user=True))
+        self.assertFalse(step.ok)
+        self.assertTrue(scan.problems, scan.problems)
+
+    def test_eagain_lookup_times_out_while_the_shared_retry_lock_is_held(self) -> None:
+        m = self.m
+        attempted, done = threading.Event(), threading.Event()
+        outcomes: list[Any] = []
+
+        def call(dirfd: int, path: str, resolve: int) -> int:
+            attempted.set()
+            raise OSError(errno.EAGAIN, "busy", path)
+
+        def lookup() -> None:
+            try:
+                outcomes.append(m.openat2(-1, "held", m.RESOLVE_BENEATH))
+            except OSError as e:
+                outcomes.append(e)
+            finally:
+                done.set()
+
+        m.EAGAIN.reset()
+        with mock.patch.object(m, "OPENAT2_EAGAIN_SECONDS", 0.1), \
+                mock.patch.object(m, "openat2_call", side_effect=call):
+            m.EAGAIN.lock.acquire()
+            worker = threading.Thread(target=lookup)
+            try:
+                worker.start()
+                started = attempted.wait(2)
+                completed_while_locked = done.wait(0.5)
+            finally:
+                m.EAGAIN.lock.release()
+                worker.join(3)
+        self.assertTrue(started)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_while_locked, "a lookup must not wait beyond its timeout for the retry lock")
+        self.assertEqual(len(outcomes), 1)
+        self.assertIsInstance(outcomes[0], OSError)
+        self.assertEqual(outcomes[0].errno, errno.EAGAIN)
+
+
     def test_parallel_eagain_retries_share_one_read_budget(self) -> None:
         m = self.m
         clock = [0.0]

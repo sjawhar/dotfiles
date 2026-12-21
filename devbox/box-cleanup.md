@@ -97,11 +97,14 @@ namespace's `mountinfo` gives it, and each mount of such a namespace is held as 
 process names is looked up through its own root. Every `openat2` lookup the kernel answers with
 `EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link or a Bazel
 linux-sandbox, which mounts for each action) is tried again at once, up to 200 tries, then every
-10 ms, until 2 s have passed since its first `EAGAIN` (`OPENAT2_EAGAIN_SECONDS`): measured in a
-live Bazel sandbox, `EAGAIN` comes in bursts that clear within milliseconds (the worst of 2,000
-lookups needed 94 tries in a row over 11.07 ms). A read of `/proc` spends 60 s on `EAGAIN` in all
-(`OPENAT2_EAGAIN_SCAN_SECONDS`); after that a lookup that meets it fails. An exhausted `openat2`
-lookup raises `EAGAIN`. `stat_in_root` (a path a process names, looked up in its own root) passes it
+10 ms, until 2 s have passed since its first `EAGAIN` (`OPENAT2_EAGAIN_SECONDS`). Time waiting for
+the shared retry lock counts toward those 2 s; if the lock is still held when that time expires, the
+lookup fails without retrying (`test_eagain_lookup_times_out_while_the_shared_retry_lock_is_held`).
+In a live Bazel sandbox, `EAGAIN` comes in bursts that clear within milliseconds (the worst of 2,000
+lookups needed 94 tries in a row over 11.07 ms). A read of `/proc` spends 60 s on retrying `EAGAIN`
+in all (`OPENAT2_EAGAIN_SCAN_SECONDS`); it counts time holding the retry lock, not overlapping waits.
+After that a lookup that meets it fails. An exhausted `openat2` lookup raises `EAGAIN`.
+`stat_in_root` (a path a process names, looked up in its own root) passes it
 to the scan, which makes the read not complete for a live thread: as root always, and without root
 unless the lookup was the check of a held object whose name the scan does not already doubt.
 `walk_from` (an argument or environment path walked from a thread's root or working directory)
@@ -126,8 +129,11 @@ read, or one whose namespace's mounts cannot be read, keeps everything its step 
 
 Processes are read in bounded batches, with at most 32 workers and one worker per eight available
 CPUs, rounded down (at least one). Their results are merged before the network namespace tables are
-read. A read that reaches its existing deadline is incomplete, including when workers are still
-running (`test_parallel_process_results_match_serial_including_exit_and_errors`,
+read. A batch that returns without reading all its assigned process IDs makes the read incomplete.
+A mount table is published only after the process's namespace and root are checked again; a changed
+view makes the read incomplete. A read that reaches its existing deadline is incomplete, including
+when workers are still running (`test_a_short_process_batch_makes_the_guard_refuse_the_read`,
+`test_a_view_that_changes_while_mountinfo_is_read_makes_the_scan_incomplete`,
 `test_deadline_with_process_reads_in_flight_makes_scan_incomplete`).
 
 The kernel does not let this user inspect some processes: another user's outside a container, and
