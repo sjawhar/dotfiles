@@ -389,7 +389,9 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # backfill), but it does not maintain the summary link table when it deletes or invalidates a memory.
 # No script, timer or plugin on this box runs that CLI.
 # Rollback: 18.18.6-sami.20261218-162745.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261219-064046"
+# The verified fork release includes the opt-in Responses policy reset and rebuilds visible history at that boundary.
+# Roll back this pin to 18.18.6-sami.20261219-064046 with the live trial configuration unset.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261221-131505"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
