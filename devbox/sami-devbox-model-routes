@@ -62,7 +62,8 @@ yq -i '
     del(.modelRoles.slow) | del(.modelRoles.deep) | del(.modelRoles.review) | del(.modelRoles.oracle) |
     del(.task.agentModelOverrides.sol) | del(.task.agentModelOverrides.astra) |
     del(.task.agentModelOverrides["astra-api"]) | del(.task.agentModelOverrides["gpt-api"]) |
-    del(.retry.fallbackChains["openai-codex/gpt-6.1-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6-astra"])
+    del(.retry.fallbackChains["openai-codex/gpt-6.1-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6-astra"]) |
+    del(.retry.fallbackChains["openai-codex/gpt-6.2-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6.3-astra"])
 ' "$tmp/config.yml"
 
 # Install by mv, keeping each file's mode; only a changed file moves.
@@ -73,4 +74,4 @@ cmp -s "$tmp/config.yml" "$config" || mv "$tmp/config.yml" "$config"
 
 out="${OMP_AGENT_DIR:-$HOME/.omp/agent}/models.yml"
 echo "sami-devbox-model-routes: openai: $(yq -r '[.providers.openai.models[].id] | join(" ")' "$out") at $url"
-yq -r '"OpenAI roles, agents and openai-codex chain keys config.local.yml still sets (want none): " + ([.modelRoles.slow, .modelRoles.deep, .modelRoles.review, .modelRoles.oracle, .task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .retry.fallbackChains["openai-codex/gpt-6.1-sol"], .retry.fallbackChains["openai-codex/gpt-6-astra"]] | map(select(. != null)) | length | tostring)' "$config"
+yq -r '"OpenAI roles, agents and openai-codex chain keys config.local.yml still sets (want none): " + ([.modelRoles.slow, .modelRoles.deep, .modelRoles.review, .modelRoles.oracle, .task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .retry.fallbackChains["openai-codex/gpt-6.1-sol"], .retry.fallbackChains["openai-codex/gpt-6-astra"], .retry.fallbackChains["openai-codex/gpt-6.2-sol"], .retry.fallbackChains["openai-codex/gpt-6.3-astra"]] | map(select(. != null)) | length | tostring)' "$config"

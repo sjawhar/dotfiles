@@ -1,13 +1,13 @@
 ---
 name: astra-api
 description: |
-  Retired to GPT-6.1 Sol on 2026-11-03: per-token GPT-6 Astra cost about $19.8k/day
+  Retired to Sol on 2026-11-03 (GPT-6.2 Sol since 2026-12-21): per-token GPT-6 Astra cost about $19.8k/day
   (dispatch://INFRA-165), and Sami prefers Sol over Astra (dispatch://BET-545). Use `sol`
   instead. This name stays so old briefs still resolve.
   Full tool access; finishes the task it is handed and reports with evidence.
 model:
-  - "openai-codex/gpt-6.1-sol:xhigh"
-  - "openai/gpt-6.1-sol:xhigh"
+  - "openai-codex/gpt-6.2-sol:xhigh"
+  - "openai/gpt-6.2-sol:xhigh"
 color: green
 ---
 

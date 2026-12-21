@@ -23,8 +23,8 @@ modelRoles:
     - openai/gpt-6.2-sol:xhigh
   task: anthropic/claude-opus-5-5:xhigh
   vision: google/gemini-3.7-flash:medium
-  # The review gates and the oracle advisors run cross-family on GPT-6.1 Sol: on Sami's Codex
-  # subscription first, then the same model on OpenAI API credits (the `openai-codex/gpt-6.1-sol`
+  # The review gates and the oracle advisors run cross-family on GPT-6.2 Sol: on Sami's Codex
+  # subscription first, then the same model on OpenAI API credits (the `openai-codex/gpt-6.2-sol`
   # chain below), never on Claude, so a gate with neither OpenAI route refuses: a gate that answers
   # from Claude is a same-family read wearing a cross-family label. Sami, 2026-12-18 20:16Z
   # (dispatch://SAMI-11/ask/823180dc-eb24-40ff-9b9b-af7d9a91fc6b, dispatch://SAMI-12): "use my codex
@@ -48,22 +48,24 @@ modelRoles:
   # 18.18.6-sami.20261219-064046), while a top-level session went to openai/gpt-6.1-terra. With
   # the second entry, a `sol` subagent was served by openai/gpt-6.1-sol and a `deep` subagent by
   # openai/gpt-6.1-terra (14:42Z, same release).
+  # Every OpenAI role and agent runs GPT-6.2 Sol, and Astra is GPT-6.3 Astra. Sami, 2026-12-21 00:46Z
+  # (dispatch://INFRA-9221/comment/e50d4540-6acd-4743-b54c-c7b03aad6253): "6.2 sol is just better and
+  # cheaper than 6.1, upgrade wherever you can. And 6.3 astra instead of 6.X".
   review:
-    - openai-codex/gpt-6.1-sol:xhigh
-    - openai/gpt-6.1-sol:xhigh
+    - openai-codex/gpt-6.2-sol:xhigh
+    - openai/gpt-6.2-sol:xhigh
   # The Legion plugin's agents name these two roles: oracle for oracle and
   # plan-gap-analyst, deep for deep-worker. Unmapped, those agents fail with
   # "No model selected". Same models as omp/agents/oracle.md and deep.md (@slow).
   #
   # `oracle` is read-only advice, so it runs with the gates. `slow` and `deep` carry the fleet's
   # implementation volume: the subscription first, then the same model on API credits (Sami's
-  # 2026-12-18 answer above is the spend decision this note used to reserve for him), and Claude
-  # only once both OpenAI routes fail. On Claude they are same-family -- which their own agent
-  # descriptions say, and which a caller who needs a cross-family read answers by dispatching sol
-  # by name.
+  # 2026-12-18 answer above is the spend decision this note used to reserve for him). They share
+  # GPT-6.2 Sol with the gates, so they share its chain key below, which names no Claude model:
+  # when both OpenAI routes fail they refuse instead of answering from Claude.
   oracle:
-    - openai-codex/gpt-6.1-sol:high
-    - openai/gpt-6.1-sol:high
+    - openai-codex/gpt-6.2-sol:high
+    - openai/gpt-6.2-sol:high
   deep:
     - openai-codex/gpt-6.2-sol:xhigh
     - openai/gpt-6.2-sol:xhigh
@@ -191,21 +193,25 @@ retry:
     # OpenAI providers disabled it refused naming all three of its own links.
     # 2026-11-03 (INFRA cost cut, dispatch://INFRA-165): per-token
     # openai/gpt-6-astra cost about $19.8k/day once the Codex window was spent
-    # (11-02 ~21:00Z), since it was the astra chain's first link. Both astra
-    # keys go to GPT-6.1 Sol and never to a per-token Astra (Sami's Sol
+    # (11-02 ~21:00Z), since it was the astra chain's first link. Every astra
+    # key goes to GPT-6.2 Sol and never to a per-token Astra (Sami's Sol
     # preference, dispatch://BET-545): Codex Astra to Codex Sol, then Sol on
-    # credits. Codex Astra stays the `astra` agent's own model: a subscription,
-    # not per-token, used whenever its window is open.
+    # credits. Codex GPT-6.3 Astra is the `astra` agent's own model: a
+    # subscription, not per-token, used whenever its window is open. The
+    # gpt-6-astra keys stay for any brief or local file that still names it.
+    openai-codex/gpt-6.3-astra:
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
     openai-codex/gpt-6-astra:
-      - openai-codex/gpt-6.1-sol
-      - openai/gpt-6.1-sol
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
     openai/*: []
     openai/gpt-6-astra:
-      - openai-codex/gpt-6.1-sol
+      - openai-codex/gpt-6.2-sol
     openai/gpt-5.6-terra:
-      - openai-codex/gpt-6.1-sol
+      - openai-codex/gpt-6.2-sol
     # The `sol` agent (agents/sol.md), the default cross-family subagent since
-    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.1 Sol on
+    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.2 Sol on
     # the Codex subscription, then the same model on API credits (the key
     # below). The gateway bills OpenAI under team `box`'s budget -- which is
     # still PER TOKEN, not flat-rate (measured 2026-11-04, see the note at the
@@ -230,6 +236,9 @@ retry:
     # were written by Anthropic under a Sol verdict. The lesson is kept as the rule below, not
     # as a second set of names: NO chain key may resolve to `default`, and the cutover check is
     # that every id named by an agent or a chain resolves to a declared provider.
+    openai-codex/gpt-6.2-sol:
+      - openai/*
+    # GPT-6.1 Sol keeps its key for any brief or local file that still names it.
     openai-codex/gpt-6.1-sol:
       - openai/*
     # openai-codex/gpt-5.5 was retired from the catalog; the resolver already
