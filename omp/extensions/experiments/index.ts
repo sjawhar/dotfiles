@@ -23,11 +23,16 @@
 // latest such entry already says the same (a resumed session). A handler that throws or rejects
 // is logged through omp's logger and its feature stays off until the next resolution; the others
 // keep running. The installer links only this file; its imports resolve from its real path.
+//
+// The optional live experiment uses the root's confirmed Dispatch claim as its unit instead of a
+// session draw. Its tagged prompt message is replaced at each provider call, when the claim that
+// actually applies may differ from the one at the start of the turn.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import bashGate from "./bash-gate";
 import gateFile from "./gates.json" with { type: "json" };
-import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootSessionId } from "./gates";
+import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootIdFromPath, rootSessionId } from "./gates";
 import judgeLog from "./judge-log";
+import { configureLiveExperiment, type LiveExposure, type LiveResolver } from "./live";
 import proactiveMemory from "./proactive-memory";
 import rulesRefresh from "./rules-refresh";
 import selfcompact from "./selfcompact";
@@ -42,8 +47,11 @@ const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [
 	["rules_refresh", rulesRefresh],
 ];
 
+const LIVE_TEXT = "live-experiment-instructions";
+type SessionRecord = ExperimentRecord & { live?: LiveExposure };
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Ctx = {
+	agent?: { kind: "main" | "sub" };
 	sessionManager: {
 		getSessionFile(): string | undefined;
 		getSessionId(): string;
@@ -53,16 +61,26 @@ type Ctx = {
 
 export default function experiments(pi: ExtensionAPI): void {
 	const gates = resolveGates(gateFile, process.env);
+	let live: LiveResolver | undefined;
+	try {
+		live = configureLiveExperiment(process.env.OMP_LIVE_EXPERIMENT, message => pi.logger.warn(message));
+	} catch (error) {
+		pi.logger.error(`Live experiment disabled: ${String(error)}`);
+	}
 	let current: ExperimentRecord | undefined;
+	let pending: { session: string; record: SessionRecord } | undefined;
 	const stopped = new Set<Feature>();
+	const lastRecord = (sm: Ctx["sessionManager"]) =>
+		sm.getEntries().findLast(entry => entry.type === "custom" && entry.customType === ENTRY_TYPE)?.data as SessionRecord | undefined;
 
 	const resolveSession = (_event: unknown, ctx: Ctx) => {
 		const sm = ctx.sessionManager;
 		current = resolve(gates, rootSessionId(sm.getSessionFile(), sm.getSessionId()));
 		stopped.clear();
-		const entries = sm.getEntries();
-		const last = entries.findLast(e => e.type === "custom" && e.customType === ENTRY_TYPE);
-		if (!Bun.deepEquals(last?.data, current)) pi.appendEntry(ENTRY_TYPE, current);
+		pending = undefined;
+		const last = lastRecord(sm);
+		const previous = live && last?.live ? { v: last.v, rootSessionId: last.rootSessionId, features: last.features } : last;
+		if (!Bun.deepEquals(previous, current)) pi.appendEntry(ENTRY_TYPE, current);
 	};
 	pi.on("session_start", resolveSession);
 	pi.on("session_switch", resolveSession);
@@ -96,4 +114,52 @@ export default function experiments(pi: ExtensionAPI): void {
 		});
 		register(view);
 	}
+
+	const selected = (ctx: Ctx, resolveLive: LiveResolver): ExperimentRecord & { live: LiveExposure } => {
+		const sm = ctx.sessionManager;
+		const session = sm.getSessionId();
+		const ancestor = rootIdFromPath(sm.getSessionFile());
+		const root = ancestor ?? session;
+		const last = lastRecord(sm);
+		const exposure = resolveLive(ctx.agent?.kind === "sub" ? ancestor : session,
+			last?.rootSessionId === root ? last.live : undefined);
+		const legacy = current?.rootSessionId === root ? current : resolve(gates, root);
+		return { ...legacy, live: exposure };
+	};
+
+	if (live) {
+		pi.on("before_agent_start", (_event, ctx) => ({
+			message: { customType: LIVE_TEXT, content: selected(ctx, live!).live!.text, display: false, attribution: "agent" },
+		}));
+		pi.on("before_provider_request", ({ payload }, ctx) => {
+			const sm = ctx.sessionManager;
+			if (pending?.session !== sm.getSessionId()) return;
+			const { record } = pending;
+			const text = record.live!.text;
+			if (!Bun.deepEquals(lastRecord(sm), record)
+				&& (text === "" || JSON.stringify(payload)?.includes(JSON.stringify(text).slice(1, -1)))) {
+				pi.appendEntry(ENTRY_TYPE, record);
+			}
+		});
+	}
+
+	const isLiveText = (message: object) => "customType" in message && message.customType === LIVE_TEXT;
+	pi.on("context", (event, ctx) => {
+		const record = live && selected(ctx, live);
+		pending = record ? { session: ctx.sessionManager.getSessionId(), record } : undefined;
+		const exposure = record && record.live;
+		const first = event.messages.findIndex(isLiveText);
+		if (first === -1 && !exposure?.text) return;
+		const prior = event.messages[first];
+		if (prior?.role === "developer" && prior.content === exposure?.text
+			&& first === event.messages.findLastIndex(isLiveText)) return;
+
+		// The persisted start-of-turn marker is not policy for a later turn or a run without configuration.
+		const messages = event.messages.filter(message => !isLiveText(message));
+		if (exposure?.text) {
+			const developer = { role: "developer" as const, customType: LIVE_TEXT, content: exposure.text, attribution: "agent" as const, timestamp: Date.now() };
+			messages.push(developer);
+		}
+		return { messages };
+	});
 }

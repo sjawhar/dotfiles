@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import gateFile from "../experiments/gates.json" with { type: "json" };
 import { draw, ENTRY_TYPE, type ExperimentRecord, FEATURES, resolve, resolveGates, rootSessionId } from "../experiments/gates";
+import { configureLiveExperiment } from "../experiments/live";
 import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 
 // The entry imports the memory agent's and the judge log's bindings, which import @oh-my-pi/pi-ai; that resolves only inside omp.
@@ -73,25 +78,34 @@ describe("resolveGates", () => {
 
 describe("the extension", () => {
 	type Handler = (event: unknown, ctx: unknown) => unknown;
+	type Entry = { type: string; customType?: string; data?: unknown };
+	type Session = { id: string; file: string; entries: Entry[]; kind: "main" | "sub" };
+	type Message = { customType: string; content: string; display?: boolean };
+	type PromptResult = { systemPrompt?: string[]; message?: Message };
+	type ContextContent = string | readonly { type: string; text?: string }[];
+	const LIVE_ENV = ["OMP_LIVE_EXPERIMENT", "DISPATCH_STATE_DIR", "DISPATCH_SESSION_ID", "XDG_STATE_HOME", "LEGION_ISSUE"];
+	const BASE_PROMPT = "Keep the base instructions.";
 	const saved = { ...process.env };
-	beforeEach(() => {
-		for (const name of Object.keys(process.env)) if (name.startsWith("OMP_EXPERIMENT_")) delete process.env[name];
-	});
+	const clearExperimentEnv = () => {
+		for (const name of Object.keys(process.env)) if (name.startsWith("OMP_EXPERIMENT_") || LIVE_ENV.includes(name)) delete process.env[name];
+	};
+	beforeEach(clearExperimentEnv);
 	afterEach(() => {
-		for (const name of Object.keys(process.env)) if (name.startsWith("OMP_EXPERIMENT_")) delete process.env[name];
+		clearExperimentEnv();
 		Object.assign(process.env, saved);
 	});
 
-	/** The real entry bound to a fake `pi`, with every gate set from `env`, for a session whose file is `sessionFile`. */
-	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Array<{ type: string; customType?: string; data?: unknown }> = []) {
+	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main") {
 		Object.assign(process.env, env);
 		const { default: experiments } = await import("../experiments/index");
 		const handlers = new Map<string, Handler[]>();
-		const entries = [...seed];
+		let session: Session = { id: sessionId, file: sessionFile, entries: [...seed], kind };
+		const sent: { message: Message; deliverAs?: string }[] = [];
 		const errors: string[] = [];
 		const pi = {
 			on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
-			appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+			appendEntry: (customType: string, data: unknown) => session.entries.push({ type: "custom", customType, data }),
+			sendMessage: (message: Message, options?: { deliverAs?: string }) => { sent.push({ message, deliverAs: options?.deliverAs }); },
 			logger: { error: (message: string) => errors.push(message), warn: () => {}, debug: () => {} },
 			typebox: { Type: {} },
 			pi: { settings: {} },
@@ -100,8 +114,14 @@ describe("the extension", () => {
 		experiments(pi as never);
 		let branch: () => unknown[] = () => [];
 		const ctx = {
-			agent: { kind: "main" },
-			sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => ROOT, getEntries: () => entries, getBranch: () => branch() },
+			get agent() { return { kind: session.kind }; },
+			sessionManager: {
+				getSessionFile: () => session.file,
+				getSessionId: () => session.id,
+				getSessionName: () => "Working on DEMO-1",
+				getEntries: () => session.entries,
+				getBranch: () => branch(),
+			},
 		};
 		const emit = async (event: string, payload: unknown) => {
 			let out: unknown;
@@ -109,10 +129,31 @@ describe("the extension", () => {
 			return out;
 		};
 		return {
-			entries,
+			get entries() { return session.entries; },
 			errors,
-			records: () => entries.filter(e => e.customType === ENTRY_TYPE).map(e => e.data as ExperimentRecord),
+			records: () => session.entries.filter(e => e.customType === ENTRY_TYPE).map(e => e.data as ExperimentRecord),
+			sent,
 			start: () => emit("session_start", { type: "session_start" }),
+			switchTo: (next: Session) => {
+				const previousSessionFile = session.file;
+				session = next;
+				return emit("session_switch", { type: "session_switch", reason: "resume", previousSessionFile });
+			},
+			beforeAgentStart: () => emit("before_agent_start", {
+				type: "before_agent_start", prompt: "Continue work.", systemPrompt: [BASE_PROMPT],
+			}) as Promise<PromptResult | undefined>,
+			toolResult: (command = "./start-work") => emit("tool_result", {
+				type: "tool_result", toolName: "bash", toolCallId: "start-work",
+				input: { command }, content: [{ type: "text", text: "Work started." }],
+				details: {}, isError: false,
+			}),
+			nextContext: (stale?: Message) => emit("context", {
+				type: "context", messages: [
+					{ role: "user", content: "Continue work.", timestamp: 1 },
+					...(stale ? [{ ...stale, role: "custom", timestamp: 2 }] : []),
+				],
+			}) as Promise<{ messages?: { content: ContextContent }[] } | undefined>,
+			providerRequest: (payload: unknown) => emit("before_provider_request", { type: "before_provider_request", payload }),
 			context: () => emit("context", { type: "context", messages: [{ role: "user", content: "hi", timestamp: 1 }] }),
 			gh: () => emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "gh pr create --fill" } }) as Promise<{ block?: boolean } | undefined>,
 			bash: (command: string) => emit("tool_call", { toolName: "bash", toolCallId: "c2", input: { command } }) as Promise<{ block?: boolean; reason?: string } | undefined>,
@@ -173,5 +214,268 @@ describe("the extension", () => {
 		b.setBranch(() => []);
 		expect(await b.gh()).toBeUndefined();
 		expect((await b.bash("cat f"))?.block).toBe(true);
+	});
+
+	describe("live Dispatch experiment", () => {
+		const experiment = "live-v1";
+		const armText = { current: "[Live test] Use the written checklist.", rewrite: "[Live test] Report the next decision first." };
+		type Arm = keyof typeof armText;
+		type SessionArms = [Arm, Arm, Arm];
+		type PromptBinding = {
+			entries: readonly Entry[];
+			beforeAgentStart(): Promise<PromptResult | undefined>;
+			nextContext(stale?: Message): Promise<{ messages?: { content: ContextContent }[] } | undefined>;
+			providerRequest(payload: unknown): Promise<unknown>;
+		};
+		const arms = ["current", "rewrite"] as const;
+		const expectedOrder = "BABBAABBBAABBABBBBBBBABBBAAAABABBBAABBBAABBAABBBBA";
+		const expectedArms = Array.from(expectedOrder, letter => letter === "A" ? "current" as const : "rewrite" as const);
+		const assignmentCases = Array.from({ length: 50 }, (_, i) => `DEMO-${i + 1}`);
+		const rewriteIssue = "DEMO-1";
+		const currentIssue = "DEMO-2";
+		const id = (i: number) => `01a0f000-0000-7000-8000-${String(i).padStart(12, "0")}`;
+		const rootFile = (id: string) => ROOT_FILE.replace(ROOT, id);
+		let directory: string;
+		let dispatchState: string;
+
+		beforeEach(() => {
+			directory = mkdtempSync(join(tmpdir(), "live-experiment-"));
+			dispatchState = join(directory, "dispatch-state");
+		});
+		afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+		function appendOutcome(sessionId: string, outcome: { tool: string; details?: unknown; error?: string }) {
+			const path = join(dispatchState, "sessions", sessionId);
+			mkdirSync(path, { recursive: true, mode: 0o700 });
+			appendFileSync(join(path, "results.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), ...outcome })}\n`, { mode: 0o600 });
+		}
+
+		// The ledger is written from the server's confirmation, not the shell input.
+		function appendClaim(sessionId: string, issue: string, holder: string | null = sessionId) {
+			appendOutcome(sessionId, {
+				tool: "dispatch_claim",
+				details: {
+					issue, status: "in_progress",
+					claim: holder === null ? null : { actor: { kind: "session", id: holder }, at: new Date().toISOString() },
+				},
+			});
+		}
+
+		async function bindLive(sessionId: string, options: {
+			file?: string;
+			kind?: Session["kind"];
+			seed?: Entry[];
+			weights?: [number, number];
+			defaultState?: boolean;
+			dispatchId?: string;
+		} = {}) {
+			const { file = rootFile(sessionId), kind = "main", seed, weights = [1, 1] } = options;
+			return bind({
+				...allOff,
+				OMP_EXPERIMENT_RULES_REFRESH: "off",
+				OMP_EXPERIMENT_BASH_GATE_LEADING: "off",
+				OMP_LIVE_EXPERIMENT: JSON.stringify({
+					name: experiment,
+					current: "current",
+					arms: arms.map((name, i) => ({ name, weight: weights[i], text: armText[name] })),
+				}),
+				...(options.defaultState ? { XDG_STATE_HOME: directory } : { DISPATCH_STATE_DIR: dispatchState }),
+				DISPATCH_SESSION_ID: options.dispatchId ?? sessionId,
+			}, file, seed, sessionId, kind);
+		}
+
+		function liveExposures(binding: { entries: readonly Entry[] }) {
+			return binding.entries.flatMap(entry => {
+				if (entry.type !== "custom" || entry.customType !== "experiments") return [];
+				const live = (entry.data as { live?: unknown } | undefined)?.live;
+				return live === undefined ? [] : [live];
+			});
+		}
+
+		function expectExposure(binding: { entries: readonly Entry[] }, issueKey: string | null, arm: Arm) {
+			expect(liveExposures(binding).at(-1)).toMatchObject({ experiment, issueKey, arm, text: armText[arm] });
+		}
+
+		async function observePrompt(binding: PromptBinding, issueKey: string | null): Promise<Arm> {
+			const result = await binding.beforeAgentStart();
+			const contextual = await binding.nextContext(result?.message);
+			const payload = { system: result?.systemPrompt ?? [BASE_PROMPT], messages: contextual?.messages ?? [] };
+			const text = JSON.stringify(payload);
+			await binding.providerRequest(payload);
+			expect(text).toContain(BASE_PROMPT);
+			const shown = arms.filter(arm => text.includes(armText[arm]));
+			if (shown.length !== 1) throw new Error(`${issueKey ?? "No issue"}: expected exactly one arm's instruction text in the provider input, got ${JSON.stringify(shown)}`);
+			const [arm] = shown;
+			expectExposure(binding, issueKey, arm);
+			return arm;
+		}
+
+		function assertAssignment(groups: readonly SessionArms[]) {
+			expect(groups).toHaveLength(50);
+			const counts = { current: 0, rewrite: 0 };
+			for (const [i, [root, first, second]] of groups.entries()) {
+				if (root !== first || root !== second) throw new Error(`${assignmentCases[i]}: root and children got different arms`);
+				counts[root]++;
+			}
+			for (const arm of arms) {
+				if (counts[arm] < 15 || counts[arm] > 35) throw new Error(`${arm}: ${counts[arm]} issues, expected 15 to 35`);
+			}
+		}
+
+		test("negative control: session hashing splits a root from its child", () => {
+			const groups = expectedArms.map((arm): SessionArms => [arm, arm, arm]);
+			// Hashing session UUIDs ending in 003, 004, and 005 gives buckets 6703, 7064, and 2990.
+			groups[0] = ["rewrite", "rewrite", "current"];
+			expect(() => assertAssignment(groups)).toThrow("DEMO-1: root and children got different arms");
+		});
+
+		test("negative control: assigning all issues to one arm fails the 15–35 count", () => {
+			const groups = assignmentCases.map((): SessionArms => ["current", "current", "current"]);
+			expect(() => assertAssignment(groups)).toThrow("current: 50 issues, expected 15 to 35");
+		});
+
+		test("50 issue families get one issue-key arm and its text in all 150 real hooks", async () => {
+			const groups: SessionArms[] = [];
+			for (const [i, issueKey] of assignmentCases.entries()) {
+				const rootNumber = 3 * (i + 1);
+				const rootId = id(rootNumber);
+				const childDirectory = rootFile(rootId).replace(/\.jsonl$/, "");
+				appendClaim(rootId, issueKey);
+				const root = await bindLive(rootId);
+				const first = await bindLive(id(rootNumber + 1), { file: `${childDirectory}/First.jsonl`, kind: "sub" });
+				const second = await bindLive(id(rootNumber + 2), { file: `${childDirectory}/Second.jsonl`, kind: "sub" });
+				const observe = async (binding: PromptBinding & { start(): Promise<unknown> }) => {
+					await binding.start();
+					return observePrompt(binding, issueKey);
+				};
+				groups.push([await observe(root), await observe(first), await observe(second)]);
+			}
+			assertAssignment(groups);
+			expect(groups.map(([root]) => root)).toEqual(expectedArms);
+		});
+
+		test("GrowthBook v2 weighted assignments match Legion's ordered 1,000-issue fixture", async () => {
+			const digest = createHash("sha256");
+			for (let i = 1; i <= 1_000; i++) {
+				const issueKey = `DEMO-${i}`;
+				const rootId = id(i);
+				appendClaim(rootId, issueKey);
+				const root = await bindLive(rootId, { weights: [3, 7] });
+				await root.start();
+				digest.update((await observePrompt(root, issueKey)) === "current" ? "A" : "B", "ascii");
+			}
+			expect(digest.digest("hex")).toBe("ab32d35c94e9850f0511b8e2de19e38eb0fcc7253dc19395e97610594f78ecb8");
+		}, 30_000);
+
+		test("exact bucket boundaries belong to the next arm", () => {
+			const rootId = id(1);
+			appendClaim(rootId, "DEMO-659");
+			process.env.DISPATCH_STATE_DIR = dispatchState;
+			const draw = configureLiveExperiment(JSON.stringify({
+				name: experiment,
+				current: "a",
+				arms: [{name:"a", weight:1, text:"one"}, {name:"b", weight:2, text:"two"}, {name:"c", weight:7, text:"three"}],
+			}), () => {});
+			expect(draw?.(rootId)).toMatchObject({ issueKey: "DEMO-659", arm: "c", text: "three" });
+		});
+
+		test("weights outside the shared JavaScript integer range are refused", () => {
+			expect(() => configureLiveExperiment(JSON.stringify({
+				name: experiment,
+				current: "current",
+				arms: arms.map(name => ({ name, weight: 2 ** 52, text: armText[name] })),
+			}), () => {})).toThrow(/weights totaling at most/);
+		});
+
+		const unconfirmed: readonly [string, ((rootId: string) => void) | null][] = [
+			["no ledger", null],
+			["a refused claim", rootId => appendOutcome(rootId, { tool: "dispatch_claim", error: "ISSUE_CLAIMED" })],
+			["a write with no confirmed holder", rootId => appendOutcome(rootId, { tool: "dispatch_claim", details: { landed_without_answer: "DISPATCH_ANSWER_LOST" } })],
+			["a claim addressed to another session", rootId => appendClaim(rootId, rewriteIssue, id(2))],
+			["a title instead of an issue key", rootId => appendClaim(rootId, "Working on DEMO-1")],
+		];
+		test.each(unconfirmed)("issue hints cannot enroll a session: %s", async (_label, plant) => {
+			const rootId = id(1);
+			plant?.(rootId);
+			process.env.LEGION_ISSUE = rewriteIssue;
+			const root = await bindLive(rootId);
+			await root.start();
+			await root.toolResult("dispatch claim --issue DEMO-1");
+			expect(await observePrompt(root, null)).toBe("current");
+			expect(liveExposures(root)).not.toContainEqual(expect.objectContaining({ issueKey: expect.any(String) }));
+			expect(root.sent.map(({ message }) => message.content).join("\n")).not.toContain(armText.rewrite);
+		});
+
+		test("a confirmed claim changes the next model input in the same turn", async () => {
+			const rootId = id(1);
+			const root = await bindLive(rootId);
+			await root.start();
+			const stale = (await root.beforeAgentStart())?.message;
+			expect(stale?.content).toContain(armText.current);
+			expect(liveExposures(root)).toEqual([]);
+
+			appendClaim(rootId, rewriteIssue);
+			await root.toolResult();
+			const contextual = await root.nextContext(stale);
+			const addedText = [
+				...root.sent.filter(entry => entry.deliverAs === "steer").map(entry => entry.message.content),
+				...(contextual?.messages ?? []).map(({ content }) =>
+					typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n")
+				),
+			].join("\n");
+			expect(addedText).toContain(armText.rewrite);
+			expect(addedText).not.toContain(armText.current);
+			await root.providerRequest(contextual);
+			expectExposure(root, rewriteIssue, "rewrite");
+		});
+
+		test("a child uses its root's claim even when its own session has a different one", async () => {
+			const rootId = id(1);
+			const childId = id(2);
+			appendClaim(rootId, rewriteIssue);
+			appendClaim(childId, currentIssue);
+			const child = await bindLive(childId, { file: rootFile(rootId).replace(/\.jsonl$/, "/Worker.jsonl"), kind: "sub" });
+			await child.start();
+			expect(await observePrompt(child, rewriteIssue)).toBe("rewrite");
+		});
+
+		test("a resumed root reads its own persisted claim at Dispatch's default state path", async () => {
+			dispatchState = join(directory, "dispatch");
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId, { defaultState: true });
+			await root.start();
+			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
+			const resumed = await bindLive(rootId, { defaultState: true, seed: root.entries, dispatchId: id(2) });
+			await resumed.start();
+			expect(await observePrompt(resumed, rewriteIssue)).toBe("rewrite");
+		});
+
+		test("switching sessions reads the new root's claim, and releasing it restores unenrolled current text", async () => {
+			const firstId = id(1);
+			const secondId = id(2);
+			appendClaim(firstId, rewriteIssue);
+			appendClaim(secondId, currentIssue);
+			const root = await bindLive(firstId);
+			await root.start();
+			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
+			await root.switchTo({ id: secondId, file: rootFile(secondId), entries: [], kind: "main" });
+			expect(await observePrompt(root, currentIssue)).toBe("current");
+			appendClaim(secondId, currentIssue, null);
+			expect(await observePrompt(root, null)).toBe("current");
+		});
+
+		test("two held claims are ambiguous; releasing the latest leaves the earlier claim held", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			appendClaim(rootId, currentIssue);
+			const root = await bindLive(rootId);
+			await root.start();
+			expect(await observePrompt(root, null)).toBe("current");
+			appendClaim(rootId, currentIssue, null);
+			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
+			appendClaim(rootId, rewriteIssue, null);
+			expect(await observePrompt(root, null)).toBe("current");
+		});
 	});
 });
