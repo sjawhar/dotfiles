@@ -14,7 +14,7 @@
 3. Do not run `jj status` in a shared jj checkout: it snapshots another session's working copy. To audit another session's checkout without touching it, run `git -C <repo> --no-optional-locks status --porcelain`, which creates no commit and takes no index lock.
 4. If a worker's clone holds an empty commit after it reported edits, its writes went to the default checkout. Look there before you redo them.
 
-Put three questions in every lane's output contract: any write outside its own workspace, even one it reverted; how it did the work; what it did not run or check. When a lane reports such a write, check the named checkout yourself. When your own report turns out wrong, say how you did the work.
+Put three questions in every lane's output contract: any write outside its own workspace, even one it reverted; how it did the work; what it did not run or check. When a lane reports such a write, check the named checkout yourself. If your own report turns out wrong, send a separate correction only if the recipient would otherwise make a wrong decision or take a wrong action now. In that correction, say how you did the work.
 
 ## Writing a brief or long prose through a shell
 
