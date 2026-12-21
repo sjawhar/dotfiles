@@ -37,7 +37,6 @@ def launch(tmp_path: Path) -> Fixture:
     executable(tmp_path / "bin/logger", "#!/bin/sh\nexit 0\n")
     executable(tmp_path / "bin/systemctl", "#!/bin/sh\nexit 1\n")
     executable(tmp_path / "bin/curl", '#!/bin/sh\n[ -n "$DSN_ACCOUNT" ] && printf "%s\\n" "$DSN_ACCOUNT"\n')
-    executable(tmp_path / "bin/yq", '#!/bin/sh\ncase "$(cat "$3")" in (*"autoResume: true"*) echo true;; esac\n')
     executable(scripts / "omp-session-live", '''#!/bin/bash
 if [[ "${1:-}" == --list ]]; then
     [[ -z ${LIVE_IDS:-} ]] || printf '%s\\n' "$LIVE_IDS"
@@ -74,6 +73,17 @@ if 'INSERT INTO public.omp_session_files' in query:
         assert path not in rows, 'would overwrite a row'
         rows[path] = int(mtime)
     table.write_text(json.dumps(rows))
+elif 'UNION ALL SELECT to_json(i.session_id)' in query:
+    for path in rows:
+        sid = Path(path).stem.rsplit("_", 1)[-1]
+        if "'" + path + "'" in query:
+            print(json.dumps(path))
+        if "'" + sid + "'" in query and os.environ.get("UNINDEXED_ID") != sid:
+            print(json.dumps(sid))
+elif 'right(f.path, 43)' in query:
+    for path in rows:
+        if "'" + path[-43:] + "'" in query:
+            print(json.dumps(Path(path).stem.rsplit("_", 1)[-1]))
 elif match := re.search(r"WHERE i.session_id (LIKE|=) '([0-9a-f-]+)%?'", query):
     for path in rows:
         sid = Path(path).stem.rsplit("_", 1)[-1]
@@ -120,11 +130,16 @@ def write_import_script(stream, path, size, mtime_ms):
         "PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(home),
         "XDG_RUNTIME_DIR": str(runtime), "AGENT_SESSION_NVME_HOME": str(tmp_path / "nvme"),
         "DOTFILES_DIR": str(scripts.parent), "ROWS": str(rows),
+        "PI_CODING_AGENT_SESSION_DIR": str(transcript.parent),
     }
 
     def run(*args: str, **extra: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([str(DOTFILES / "scripts/agent-session"), "omp", *args],
-                              cwd=tmp_path, env=env | extra, capture_output=True, text=True, timeout=10)
+        command = [str(DOTFILES / "scripts/agent-session"), "omp", *args]
+        if args and args[0] == "check-tree":
+            command = ["/usr/bin/python3", str(scripts / "omp-session-adopt.py"), "adopt", *args[1:]]
+            extra["OMP_SESSION_SQL_DSN_FILE"] = str(dsn)
+        return subprocess.run(command, cwd=tmp_path, env=env | extra,
+                              capture_output=True, text=True, timeout=10)
 
     return run, dsn, transcript, child, rows, importer
 
@@ -141,7 +156,7 @@ def test_machine_without_dsn_keeps_file_storage(launch: Fixture) -> None:
     _ = dsn.write_text("")
     got = run("-p", "hello")
     assert got.returncode == 0, got.stderr
-    assert got.stdout.splitlines() == ["files", "none", "unset", "unset"]
+    assert got.stdout.splitlines() == ["files", "none", "unset", "1"]
 
 
 @pytest.mark.parametrize("selector", ["id", "prefix", "path"])
@@ -167,16 +182,14 @@ def test_existing_newer_row_is_not_replaced_on_second_resume(launch: Fixture) ->
         assert rows.read_text() == original
 
 
-def test_local_file_changed_after_row_blocks_resume(launch: Fixture) -> None:
+def test_newer_mtime_alone_does_not_block_identical_transcript(launch: Fixture) -> None:
     run, _, transcript, child, rows, _ = launch
     stored_ms = transcript.stat().st_mtime_ns // 1_000_000
     _ = rows.write_text(json.dumps({str(transcript): stored_ms,
                                     str(child): child.stat().st_mtime_ns // 1_000_000}))
     os.utime(transcript, ns=(transcript.stat().st_atime_ns, (stored_ms + 30_000) * 1_000_000))
-    got = run("--resume", SID)
-    assert got.returncode != 0
-    assert "newer than" in got.stderr
-    assert got.stdout == ""
+    got = run("check-tree", str(transcript))
+    assert got.returncode == 0, got.stderr
 
 
 def test_missing_importer_blocks_resume(launch: Fixture) -> None:
@@ -197,15 +210,6 @@ def test_sql_only_resume_sets_exclusive(launch: Fixture) -> None:
     assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
 
 
-def test_live_guard_refuses_before_adoption(launch: Fixture) -> None:
-    run, _, _, _, rows, _ = launch
-    got = run("--resume", SID, HELD="1")
-    assert got.returncode == 3
-    assert "running already" in got.stderr
-    assert rows.read_text() == "{}"
-    assert got.stdout == ""
-
-
 @pytest.mark.parametrize("args", [
     (), ("--continue",), ("-c",), ("--resume",), ("-r",), ("--resume=",),
     ("--continue", "--model", "openai/gpt-4o"),
@@ -214,7 +218,6 @@ def test_every_launch_adopts_the_working_directory_before_omp(launch: Fixture, a
     run, _, transcript, child, rows, _ = launch
     other = transcript.with_name(transcript.name.replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
     _ = other.write_text(transcript.read_text().replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
-    _ = (transcript.parents[2] / "config.yml").write_text("autoResume: true\n")
     got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
     assert got.returncode == 0, got.stderr
     assert got.stdout.splitlines()[-1] == "1"
@@ -228,13 +231,31 @@ def test_live_file_session_is_not_adopted(launch: Fixture) -> None:
     assert got.returncode == 0, got.stderr
     assert got.stdout.splitlines()[-1] == "1"
     assert rows.read_text() == "{}"
-
-
-def test_continue_with_intervening_options_adopts_an_id_in_another_bucket(launch: Fixture) -> None:
-    run, _, transcript, child, rows, _ = launch
-    got = run("--continue", "--model", "openai/gpt-4o", SID)
+    got = run(PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
     assert got.returncode == 0, got.stderr
-    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+    assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
+
+
+def test_newer_sql_row_is_not_overwritten_when_launching(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    sid = "01b1f00d-0000-7000-8000-00000000a003"
+    ready = transcript.with_name(transcript.name.replace(SID, sid))
+    _ = ready.write_text(transcript.read_text().replace(SID, sid))
+    stored = transcript.stat().st_mtime_ns // 1_000_000 + 30_000
+    _ = rows.write_text(json.dumps({str(transcript): stored}))
+    for _ in range(2):
+        got = run(PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+        assert got.returncode == 0, got.stderr
+        contents = cast(dict[str, int], json.loads(rows.read_text()))
+        assert set(contents) == {str(transcript), str(ready)}
+        assert contents[str(transcript)] == stored
+
+
+def test_launch_does_not_search_other_buckets_for_uuid_arguments(launch: Fixture) -> None:
+    run, _, _, _, rows, _ = launch
+    got = run("--continue", "--model", "openai/gpt-4o", SID, PI_CODING_AGENT_SESSION_DIR="")
+    assert got.returncode == 0, got.stderr
+    assert rows.read_text() == "{}"
 
 
 @pytest.mark.parametrize("args", [("-p", "--", SID), ("--no-session",), ("--fresh",)])
@@ -245,35 +266,6 @@ def test_fresh_launch_does_not_adopt_or_block_on_legacy_conflict(launch: Fixture
     got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
     assert got.returncode == 0, got.stderr
     assert rows.read_text() == original
-
-
-def test_legacy_conflict_blocks_only_unnamed_resume(launch: Fixture) -> None:
-    run, _, transcript, _, rows, _ = launch
-    sid = "01b1f00d-0000-7000-8000-00000000a003"
-    other = transcript.with_name(transcript.name.replace(SID, sid))
-    _ = other.write_text(transcript.read_text().replace(SID, sid))
-    original = json.dumps({str(transcript): 1, str(other): transcript.stat().st_mtime_ns // 1_000_000 + 60_000})
-    _ = rows.write_text(original)
-    for args in (("--resume", sid), ("--resume", sid[:8]), ("--resume", str(other)),
-                 ("-c", sid[:8]), (f"--continue={sid[:8]}",), ("--continue", str(other)),
-                 ("--no-session",)):
-        got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
-        assert got.returncode == 0, got.stderr
-    got = run("-c", PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
-    assert got.returncode == 3 and str(transcript) in got.stderr
-    assert "omp --resume" in got.stderr and got.stdout == ""
-    assert rows.read_text() == original
-
-
-def test_ambiguous_resume_prefix_names_matches_in_other_buckets(launch: Fixture) -> None:
-    run, _, transcript, _, rows, _ = launch
-    other = transcript.parent.with_name("-other") / transcript.name.replace(SID, SID[:-1] + "2")
-    other.parent.mkdir()
-    _ = other.write_text(transcript.read_text().replace(SID, SID[:-1] + "2"))
-    got = run("--resume", SID[:8])
-    assert got.returncode == 3
-    assert "ambiguous" in got.stderr and str(transcript) in got.stderr and str(other) in got.stderr
-    assert rows.read_text() == "{}" and got.stdout == ""
 
 
 @pytest.mark.parametrize("flag", ["--resume=", "--continue", "--resume-prefix", "--resume-path"])
@@ -290,18 +282,17 @@ def test_sql_only_named_resume_is_not_blocked_by_an_unrelated_stale_tree(launch:
     assert rows.read_text() == original
 
 
-@pytest.mark.parametrize("args", [("--continue",), ("--resume", SID)])
 @pytest.mark.parametrize("same_content", [False, True])
-def test_equal_size_and_mtime_require_identical_contents(
-    launch: Fixture, args: tuple[str, ...], same_content: bool,
-) -> None:
+@pytest.mark.parametrize("mtime_delta", [0, 1_000])
+def test_equal_size_requires_identical_contents(launch: Fixture, same_content: bool, mtime_delta: int) -> None:
     run, _, transcript, child, rows, _ = launch
     contents = transcript.read_text()
     other = contents if same_content else contents.replace('"session"', '"Session"')
     assert len(contents) == len(other)
-    original = json.dumps({str(path): path.stat().st_mtime_ns // 1_000_000 for path in (transcript, child)})
+    original = json.dumps({str(path): path.stat().st_mtime_ns // 1_000_000 + mtime_delta
+                           for path in (transcript, child)})
     _ = rows.write_text(original)
-    got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent),
+    got = run("check-tree", str(transcript),
               ROW_LENGTHS=json.dumps({str(path): path.stat().st_size for path in (transcript, child)}),
               ROW_CONTENTS=json.dumps({str(transcript): other, str(child): child.read_text()}))
     if same_content:
@@ -312,48 +303,21 @@ def test_equal_size_and_mtime_require_identical_contents(
     assert rows.read_text() == original
 
 
-def test_ambiguous_prefix_reports_a_local_and_sql_only_match(launch: Fixture) -> None:
+@pytest.mark.parametrize("indexed", [True, False])
+def test_existing_sql_row_at_another_path_keeps_same_id_out_of_adoption(launch: Fixture, indexed: bool) -> None:
     run, _, transcript, _, rows, _ = launch
-    other = transcript.parent.with_name("-other") / transcript.name.replace(SID, SID[:-1] + "2")
+    other = transcript.parent.with_name("-other") / transcript.name
     original = json.dumps({str(other): 1})
     _ = rows.write_text(original)
-    got = run("--resume", SID[:8])
-    assert got.returncode == 3
-    assert "ambiguous" in got.stderr and str(transcript) in got.stderr and str(other) in got.stderr
-    assert rows.read_text() == original and got.stdout == ""
+    got = run(UNINDEXED_ID="" if indexed else SID)
+    assert got.returncode == 0, got.stderr
+    assert rows.read_text() == original
 
-def test_in_box_named_resume_requires_adoption_from_the_host(launch: Fixture) -> None:
+def test_box_launch_uses_sql_without_importing_local_transcripts(launch: Fixture) -> None:
     run, _, _, _, rows, _ = launch
     got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234")
-    assert got.returncode == 3 and "agentbox new" in got.stderr
-    assert rows.read_text() == "{}" and got.stdout == ""
-
-
-@pytest.mark.parametrize("mode", ["continue", "auto", "fresh", "unrelated-option-id", "separated-id"])
-def test_live_newer_file_only_session_cannot_be_silently_skipped(launch: Fixture, mode: str) -> None:
-    run, _, transcript, _, rows, _ = launch
-    work = transcript.parents[4] / "project"
-    work.mkdir()
-    bucket = transcript.parents[1] / "-project"
-    _ = transcript.parent.rename(bucket)
-    path = bucket / transcript.name
-    older = bucket / path.name.replace(SID, "01a1f00d-0000-7000-8000-00000000a004")
-    original = json.dumps({str(older): path.stat().st_mtime_ns // 1_000_000 - 60_000})
-    _ = rows.write_text(original)
-    if mode == "auto":
-        _ = (path.parents[2] / "config.yml").write_text("autoResume: true\n")
-    args = ("--cwd", str(work), "-c") if mode == "continue" else ("--cwd", str(work))
-    if mode in ("unrelated-option-id", "separated-id"):
-        foreign = "01a1f00d-0000-7000-8000-00000000a099"
-        flags = ("--append-system-prompt", foreign) if mode == "unrelated-option-id" else ("--model", "test", foreign)
-        args = ("--cwd", str(work), "--continue", *flags)
-    got = run(*args, LIVE_IDS=SID)
-    if mode == "fresh":
-        assert got.returncode == 0, got.stderr
-    else:
-        assert got.returncode == 3 and str(path) in got.stderr
-        assert f"omp --resume {path}" in got.stderr
-    assert rows.read_text() == original
+    assert got.returncode == 0, got.stderr
+    assert rows.read_text() == "{}"
 
 
 def test_box_wide_dry_run_counts_without_importing(launch: Fixture, tmp_path: Path) -> None:
@@ -370,59 +334,13 @@ def test_box_wide_dry_run_counts_without_importing(launch: Fixture, tmp_path: Pa
     assert rows.read_text() == "{}"
 
 
-def test_duplicate_id_refuses_before_importing_either_tree(launch: Fixture) -> None:
+def test_launch_skips_both_local_copies_of_a_duplicate_id(launch: Fixture) -> None:
     run, _, transcript, _, rows, _ = launch
     duplicate = transcript.with_name(transcript.name.replace("00-00-00-000Z", "00-00-01-000Z"))
     _ = duplicate.write_text(transcript.read_text())
     got = run("--resume", str(transcript), PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
-    assert got.returncode == 3, got.stderr
-    assert "duplicate session ID" in got.stderr and SID in got.stderr
-    assert str(transcript) in got.stderr and str(duplicate) in got.stderr and "reconcil" in got.stderr
-    assert rows.read_text() == "{}" and got.stdout == ""
-
-
-@pytest.mark.parametrize("flag", ["--continue", "--resume"])
-def test_unnamed_resume_can_pick_a_newer_sql_session(launch: Fixture, flag: str) -> None:
-    run, _, transcript, _, rows, _ = launch
-    newer = transcript.with_name("2026-12-21T00-00-01-000Z_01a1f00d-0000-7000-8000-00000000a002.jsonl")
-    _ = rows.write_text(json.dumps({str(newer): transcript.stat().st_mtime_ns // 1_000_000 + 60_000}))
-    got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
     assert got.returncode == 0, got.stderr
-    assert got.stdout.splitlines()[-1] == "1"
-
-
-@pytest.mark.parametrize("flag", ["--continue", "-c", "--continue=", "-c=", "-r="])
-def test_named_continue_adopts_by_id_outside_the_working_directory(launch: Fixture, flag: str) -> None:
-    run, _, transcript, child, rows, _ = launch
-    got = run(flag + SID) if flag.endswith("=") else run(flag, SID)
-    assert got.returncode == 0, got.stderr
-    assert list(cast(dict[str, int], json.loads(rows.read_text()))) == [str(child), str(transcript)]
-    assert got.stdout.splitlines()[-1] == "1"
-
-
-@pytest.mark.parametrize("flag", ["--continue", "--resume"])
-@pytest.mark.parametrize("change", ["mtime", "size"])
-def test_unnamed_resume_refuses_stale_sql_regardless_of_mtime(
-    launch: Fixture, flag: str, change: str,
-) -> None:
-    run, _, transcript, child, rows, _ = launch
-    stat = transcript.stat()
-    mtime = stat.st_mtime_ns // 1_000_000
-    other = transcript.with_name("2026-12-21T00-00-01-000Z_01a1f00d-0000-7000-8000-00000000a002.jsonl")
-    sid = "01a1f00d-0000-7000-8000-00000000a003"
-    ready = transcript.with_name(transcript.name.replace(SID, sid))
-    _ = ready.write_text(transcript.read_text().replace(SID, sid))
-    original = {str(transcript): mtime + (-60_000 if change == "mtime" else 30_000),
-                str(child): child.stat().st_mtime_ns // 1_000_000, str(other): mtime + 60_000}
-    _ = rows.write_text(json.dumps(original))
-    got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent),
-              ROW_LENGTHS=json.dumps({str(transcript): stat.st_size - (change == "size")}))
-    assert got.returncode == 3 and str(transcript) in got.stderr
-    assert ("newer than" if change == "mtime" else "larger than") in got.stderr
-    assert "omp --resume" in got.stderr and got.stdout == ""
-    stored = cast(dict[str, int], json.loads(rows.read_text()))
-    assert set(stored) == {*original, str(ready)}
-    assert all(stored[path] == value for path, value in original.items())
+    assert rows.read_text() == "{}"
 
 
 @pytest.mark.parametrize("child_exists", [True, False])
@@ -433,38 +351,40 @@ def test_existing_parent_cannot_hide_local_child_changes(launch: Fixture, child_
         stored[str(child)] = child.stat().st_mtime_ns // 1_000_000 - 60_000
     _ = rows.write_text(json.dumps(stored))
     importer.unlink()
-    got = run("--resume", SID)
+    got = run("check-tree", str(transcript), ROW_CONTENTS=json.dumps({str(child): child.read_text().replace('"child"', '"Child"')}))
     assert got.returncode == 3 and str(child) in got.stderr
     assert rows.read_text() == json.dumps(stored) and got.stdout == ""
 
 
-def test_private_config_resume_looks_up_original_agent_dir(launch: Fixture) -> None:
+def test_private_config_prepares_original_session_directory(launch: Fixture) -> None:
     run, _, transcript, _, rows, _ = launch
-    got = run("--resume", SID, OMP_CONFIG_ROOT=str(transcript.parent / "private"),
-              DOTFILES_OMP_ADOPTION_ROOT=str(transcript.parents[3]),
-              DOTFILES_OMP_ADOPTION_AGENT_DIR=str(transcript.parents[2]))
+    work = transcript.parents[4] / "project"
+    work.mkdir()
+    bucket = transcript.parent.with_name("-project")
+    _ = transcript.parent.rename(bucket)
+    got = run("--cwd", str(work), OMP_CONFIG_ROOT=str(work / "private"),
+              DOTFILES_OMP_ADOPTION_AGENT_DIR=str(bucket.parents[1]), PI_CODING_AGENT_SESSION_DIR="")
     assert got.returncode == 0, got.stderr
-    assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
+    assert str(bucket / transcript.name) in cast(dict[str, int], json.loads(rows.read_text()))
 
 
 def test_id_created_under_another_path_after_lookup_is_not_imported(launch: Fixture) -> None:
     run, _, transcript, _, rows, _ = launch
     alias = transcript.parent / "other" / transcript.name
     got = run("--resume", str(transcript), RACE_ROOT=str(transcript), RACE_ALIAS=str(alias), RACE_SID=SID)
-    assert got.returncode == 3
+    assert got.returncode == 0, got.stderr
     contents = cast(dict[str, int], json.loads(rows.read_text()))
     assert str(alias) in contents and str(transcript) not in contents
-    assert got.stdout == ""
+    assert "skipped" in got.stderr
 
 
 @pytest.mark.parametrize("account", ["", "test@project.iam.gserviceaccount.com"])
 def test_opted_in_host_never_uses_files_after_runtime_reset(launch: Fixture, tmp_path: Path, account: str) -> None:
     run, dsn, transcript, _, rows, _ = launch
     dsn.unlink()
-    marker = tmp_path / "config/omp/session-sql-enabled"
-    marker.parent.mkdir(parents=True)
+    marker = tmp_path / "home/.omp/session-sql-enabled"
     marker.touch()
-    got = run("--resume", str(transcript), XDG_CONFIG_HOME=str(marker.parents[1]), DSN_ACCOUNT=account)
+    got = run("--resume", str(transcript), DSN_ACCOUNT=account)
     if account:
         assert got.returncode == 0, got.stderr
         assert dsn.read_text() == "postgres://test%40project.iam@127.0.0.1:5432/omp_sessions?sslmode=disable\n"
@@ -473,3 +393,12 @@ def test_opted_in_host_never_uses_files_after_runtime_reset(launch: Fixture, tmp
         assert got.returncode != 0
         assert got.stdout == "" and rows.read_text() == "{}"
         assert "systemctl --user start omp-session-dsn.service" in got.stderr
+
+
+def test_pre_rollout_box_cannot_fall_back_to_file_storage(launch: Fixture, tmp_path: Path) -> None:
+    run, dsn, _, _, rows, _ = launch
+    dsn.unlink()
+    (tmp_path / "home/.omp/session-sql-enabled").touch()
+    got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234")
+    assert got.returncode == 3 and "agentbox restart agentbox-1234" in got.stderr
+    assert not dsn.exists() and got.stdout == "" and rows.read_text() == "{}"

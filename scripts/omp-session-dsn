@@ -20,19 +20,26 @@ set -uo pipefail
 export PATH="$HOME/.dotfiles/shims:$HOME/.dotfiles/bin:$HOME/.mise/shims:$PATH"
 d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql"
 f="$d/dsn"
+marker="$HOME/.omp/session-sql-enabled"
+boxed=false
+if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
 if [[ "${1:-}" == --ensure ]]; then
     requested="${2:-}"
     [[ -f "$requested" && -s "$requested" ]] && exit 0
-    # The installer records intent on disk. Already provisioned machines also count if
-    # their proxy unit is enabled; do not borrow that opt-in under a substituted HOME.
-    if [[ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/omp/session-sql-enabled" ]]; then
+    # ~/.omp is shared with pre-rollout boxes; they cannot ask the host's systemd.
+    if [[ ! -f "$marker" && ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/omp/session-sql-enabled" ]]; then
+        "$boxed" && exit 0
         login_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
         [[ -n "$login_home" && "$HOME" -ef "$login_home" ]] || exit 0
         systemctl --user is-enabled --quiet cloud-sql-proxy-agents-postgres.service 2>/dev/null || exit 0
     fi
-    if [[ "$requested" == "$f" && -z "${AGENTBOX_BOX:-}" ]]; then "$0" || :; fi
+    if [[ "$requested" == "$f" ]] && ! "$boxed"; then "$0" || :; fi
     if [[ ! -f "$requested" || ! -s "$requested" ]]; then
-        echo "omp-session-dsn: this machine uses SQL, but its runtime connection file is missing; run systemctl --user start omp-session-dsn.service on the host" >&2
+        if "$boxed"; then
+            printf 'omp-session-dsn: this box has no SQL route; on the host run agentbox restart %q\n' "${AGENTBOX_BOX:-$(hostname -s)}" >&2
+        else
+            echo "omp-session-dsn: this machine uses SQL, but its runtime connection file is missing; run systemctl --user start omp-session-dsn.service on the host" >&2
+        fi
         exit 3
     fi
     exit 0
@@ -77,6 +84,10 @@ if [[ $account != *.gserviceaccount.com ]]; then
 fi
 login=${account%.gserviceaccount.com}
 dsn="postgres://${login/@/%40}@127.0.0.1:5432/omp_sessions?sslmode=disable"
+# The host timer also records the opt-in for machines already provisioned before the marker.
+if ! "$boxed" && [[ ! -f "$marker" ]]; then
+    mkdir -p "${marker%/*}" && install -m 600 /dev/null "$marker" || exit 1
+fi
 
 # Unchanged: leave the file alone, so a reader never sees a rename it did not need.
 if [[ -s $f && "$(cat "$f")" == "$dsn" ]]; then

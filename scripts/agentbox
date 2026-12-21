@@ -4186,7 +4186,7 @@ cmd_new() {
             [[ "$resume_sid" =~ $BOX_SID_RE ]] || resume_sid=""
         fi
         BOX_RESUME_SID="$resume_sid"
-        if [[ -n "$resume_target" ]] \
+        if [[ ! -s "$SESSION_SQL_DSN" && -n "$resume_target" ]] \
             && live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$resume_target")"; then
             # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
             die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it. If that omp is stuck, end it by its pid first."
@@ -4518,10 +4518,36 @@ restart_in_box() {
     return 0
 }
 
+box_has_session_store() {
+    local env
+    env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1")" || return 2
+    [[ $'\n'"$env"$'\n' == *$'\nOMP_SESSION_STORAGE=sql\n'* ]]
+}
+
 # restart_box BOX NOW: one box from the host, saying what happened. Status 0 when it restarted (or
 # its session was told to), 1 with the reason on stderr when it did not.
 restart_box() {
-    local box="$1" now="$2" run_user answers request line old_pid end log last
+    local box="$1" now="$2" run_user answers request line old_pid end log last route=0
+    if [[ -s "$SESSION_SQL_DSN" ]]; then box_has_session_store "$box" || route=$?; fi
+    if (( route == 2 )); then
+        echo "agentbox: could not determine the SQL route for $box; nothing was restarted" >&2
+        return 1
+    fi
+    if (( route == 1 )); then
+        if [[ "$now" == true ]]; then
+            echo "agentbox: $box needs a new box to mount the SQL route; use agentbox restart $box without --now to request this at a safe point" >&2
+            return 1
+        fi
+        if ! box_session_read "$box"; then
+            echo "agentbox: $box has no session report; run agentbox move --self inside it at a safe point to get the SQL route" >&2
+            return 1
+        fi
+        # Docker cannot add the mount or loopback relay to an existing container.
+        # shellcheck disable=SC2016 # Backticks belong to the session's instructions.
+        envoy_send_text "$BOX_SESSION_SID" 'This box predates the SQL session route. At a safe point, run `agentbox move --self` to relaunch this conversation in a new box with the same session ID.' >/dev/null || return 1
+        echo "agentbox: $box notified to re-box at a safe point for the SQL route"
+        return 0
+    fi
     if [[ -z "$(box_runner_pid "$box")" ]]; then
         echo "agentbox: $box does not run omp under the runner (scripts/agentbox-run.ts), so nothing can restart it in place; quit its session and resume it with \`omp --resume\`" >&2
         return 1
@@ -4538,7 +4564,7 @@ restart_box() {
             echo "agentbox: $box has not reported its transcript; nothing was restarted" >&2
             return 1
         fi
-        prepare_box_session "$PWD" omp --resume "$BOX_SESSION_FILE" || return "$?"
+        prepare_box_session "$PWD" omp --session-dir "${BOX_SESSION_FILE%/*}" || return "$?"
     fi
     if [[ "$now" == true ]]; then
         answers="$run_user/agentbox-restart"

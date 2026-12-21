@@ -30,7 +30,7 @@ for unit in cloud-sql-proxy-agents-postgres.service omp-session-dsn.service omp-
     ensure_link "$HOME/.dotfiles/omp/$unit" "$HOME/.config/systemd/user/$unit"
 done
 systemctl --user daemon-reload
-marker="${XDG_CONFIG_HOME:-$HOME/.config}/omp/session-sql-enabled"
+marker="$HOME/.omp/session-sql-enabled"
 mkdir -p "${marker%/*}"
 [[ -f "$marker" ]] || install -m 600 /dev/null "$marker"
 

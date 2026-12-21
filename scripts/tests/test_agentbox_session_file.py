@@ -504,6 +504,19 @@ class RestartReasons(SessionFileFixture):
                 self.assertTrue((runtime / "signals").exists(), "the runner got its signal")
                 self.assertEqual(list((runtime / "agentbox-restart.d").glob("*")), [], "the request is gone")
 
+    def test_restart_requests_rebox_when_running_box_has_no_sql_route(self) -> None:
+        self.session_file()
+        dsn = self.root / "dsn"
+        dsn.touch()
+        dsn.write_text("configured\n")
+        got = self.run_bash(f'''SESSION_SQL_DSN="{dsn}"
+box_has_session_store() {{ return 1; }}
+envoy_send_text() {{ printf '%s\\n' "$*" >>"$STUB_CALLS"; }}
+restart_box {BOX} false''')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("agentbox move --self", self.calls.read_text())
+        self.assertFalse(any(call.startswith("docker kill") for call in self.docker_calls()))
+
 
 if __name__ == "__main__":
     unittest.main()

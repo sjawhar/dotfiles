@@ -103,7 +103,7 @@ class OmpSessionLive(unittest.TestCase):
         return subprocess.run([str(LIVE), target], env=env, capture_output=True, text=True, timeout=60, check=False)
 
     def test_list_names_all_live_ids_in_one_pass(self) -> None:
-        self.omp(100, ["omp", "--continue", "--model", "test", SID])
+        self.omp(100, ["omp", "--continue", SID])
         self.omp(101, ["omp"], holds=self.other)
         self.omp(102, ["omp", "__omp_worker_daemon_broker", "01a19336-0000-7000-8000-000000000003"])
         self.omp(103, ["bash", "--resume", "01a19336-0000-7000-8000-000000000004"], comm="bash")
@@ -122,14 +122,15 @@ class OmpSessionLive(unittest.TestCase):
         executable(stubs / "psql", 'cat >"$HOME/sql-read"')
         result = subprocess.run(
             ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
-             "--named", SID, "--session-root", str(self.transcript.parents[1])],
+             "--session-dir", str(self.transcript.parent), "--dry-run"],
             env={"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.root),
                  "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENTBOX_RUN_BASE": str(self.root / "run"),
                  "OMP_SESSION_SQL_DSN_FILE": str(dsn)},
             capture_output=True, text=True, timeout=15, check=False,
         )
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn(f"{self.transcript} is live", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"live": 1', result.stdout)
+        self.assertIn('"adopted": 0', result.stdout)
         self.assertIn("BEGIN READ ONLY", (self.root / "sql-read").read_text())
 
     def test_a_session_is_live_by_its_resume_argument_its_path_or_the_file_it_holds(self) -> None:
@@ -148,6 +149,23 @@ class OmpSessionLive(unittest.TestCase):
         result = self.live(SID)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(result.stdout, "")
+
+    def test_adoption_census_uses_writers_not_uuid_arguments(self) -> None:
+        self.omp(203, ["omp", "--resume", OTHER, "--append-system-prompt", SID], holds=self.other)
+
+        def writers() -> list[str]:
+            result = subprocess.run(
+                [str(LIVE), "--list", "--stdin"], input=f"{SID}\n{OTHER}\n",
+                env={**os.environ, "OMP_SESSION_LIVE_PROC": str(self.proc),
+                     "AGENTBOX_RUN_BASE": str(self.root / "run")},
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.splitlines()
+
+        self.assertEqual(writers(), [OTHER])
+        self.omp(204, ["omp", f"--resume={SID}"], holds=self.transcript)
+        self.assertCountEqual(writers(), [SID, OTHER])
 
     def test_an_omp_that_only_reads_another_sessions_transcript_does_not_make_it_live(self) -> None:
         """An omp opens ANOTHER session's transcript read-only when a tool reads it: at

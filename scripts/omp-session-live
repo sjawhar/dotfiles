@@ -41,7 +41,8 @@
 # --wait SECONDS: ask again every 2 s until no omp runs the session or SECONDS pass. A relaunch
 # that follows a hang-up (a move, a restart, `respawn-pane -k`) starts while the old omp is still
 # tearing down, and must not be refused for it.
-# --list [--stdin]: print IDs once each. With --stdin, limit the census to the IDs read on stdin.
+# --list [--stdin]: print IDs once each. --stdin takes candidate IDs and checks actual writers,
+# not UUID-shaped arguments: the adoption check does not predict a process's session selection.
 set -uo pipefail
 P="${OMP_SESSION_LIVE_PROC:-/proc}"
 wait_for=0
@@ -171,6 +172,7 @@ for pid in ${pids[@]+"${pids[@]}"}; do
     mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
     case " ${args[*]} " in *__omp_worker*) continue ;; esac
     how="" byid=""
+    if ! "$limited"; then
     for ((i = 1; i < ${#args[@]}; i++)); do
         a="${args[i]}"
         if [[ "$a" =~ _(${uuid})\.jsonl$ ]]; then id="${BASH_REMATCH[1]}"
@@ -190,6 +192,7 @@ for pid in ${pids[@]+"${pids[@]}"}; do
         elif [[ "$(realpath -m -- "$a")" == "$file" ]]; then how="its command line names $file"; break
         fi
     done
+    fi
     if "$list"; then
         for id in ${held_ids[$pid]:-}; do list_id "$id"; done
         # A namespaced descriptor can be unreadable from the host, even though the host
