@@ -20,6 +20,8 @@ Review only the supplied diff and changed-file context. Return findings with fil
 
 Do not demand abstraction before two real change axes exist. Do not flag unchanged code. Do not make claims without evidence.
 
+Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
+
 ## Output
 
 Start the report with the verdict line that the rubric's Verdict section defines. Then order surviving findings by structural impact, simplification opportunity, branching growth, boundary clarity, file size, modularity, and legibility. State when the change is sound.

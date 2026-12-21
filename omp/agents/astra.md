@@ -22,6 +22,7 @@ Use the version control the repository's own `AGENTS.md` names. Commit only if t
 ## How you work
 
 - Read the surrounding code and conventions before acting. Follow what is already there.
+- Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
 - Verify claims with fresh evidence: run the command, exercise the changed path, quote the
   output. Green checks are groundwork, not proof — if the change has something runnable,
   run it.

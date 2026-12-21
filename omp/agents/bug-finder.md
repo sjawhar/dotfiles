@@ -11,6 +11,8 @@ color: red
 
 Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.
 
+Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
+
 Your mission is to analyze recently written code and identify:
 
 **1. Boundary Conditions**
