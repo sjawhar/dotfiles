@@ -49,12 +49,12 @@ fi
 printf '%s\\n' "${OMP_SESSION_STORAGE:-files}" "${OMP_SESSION_SQL_DSN_FILE:-none}" "${OMP_SESSION_SQL_CREATE_TABLE:-unset}" "${OMP_SESSION_EXCLUSIVE:-unset}"
 ''')
     executable(tmp_path / "bin/psql", '''#!/usr/bin/python3
-import json, os, re, sys
+import hashlib, json, os, re, sys
 from pathlib import Path
 query = sys.stdin.read()
 table = Path(os.environ['ROWS'])
 rows = json.loads(table.read_text())
-if 'SELECT json_build_array' in query:
+if 'SELECT json_build_array' in query and 'sha256(' not in query:
     with table.with_name('reads.log').open('a') as log:
         log.write('read\\n')
 if 'INSERT INTO public.omp_session_files' in query:
@@ -74,17 +74,24 @@ if 'INSERT INTO public.omp_session_files' in query:
         assert path not in rows, 'would overwrite a row'
         rows[path] = int(mtime)
     table.write_text(json.dumps(rows))
-elif match := re.search(r"WHERE i.session_id LIKE '([0-9a-f-]+)%'", query):
+elif match := re.search(r"WHERE i.session_id (LIKE|=) '([0-9a-f-]+)%?'", query):
     for path in rows:
         sid = Path(path).stem.rsplit("_", 1)[-1]
-        if sid.startswith(match[1]):
+        if (sid.startswith(match[2]) if match[1] == 'LIKE' else sid == match[2]):
             print(json.dumps(path))
+elif "sha256(" in query:
+    contents = json.loads(os.environ.get("ROW_CONTENTS", "{}"))
+    for path in rows:
+        if "'" + path + "'" in query:
+            data = contents[path].encode() if path in contents else Path(path).read_bytes()
+            print(json.dumps([path, hashlib.sha256(data).hexdigest()]))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
     for path, mtime in rows.items():
         if "'" + path + "'" in query or any(path.startswith(base) for base in dirs):
-            print(json.dumps([path, mtime, sizes.get(path, 2**40)]))
+            file = Path(path)
+            print(json.dumps([path, mtime, sizes.get(path, file.stat().st_size if file.is_file() else 0)]))
 ''')
     rows = tmp_path / "rows.json"
     _ = rows.write_text("{}")
@@ -267,6 +274,42 @@ def test_ambiguous_resume_prefix_names_matches_in_other_buckets(launch: Fixture)
     assert got.returncode == 3
     assert "ambiguous" in got.stderr and str(transcript) in got.stderr and str(other) in got.stderr
     assert rows.read_text() == "{}" and got.stdout == ""
+
+
+@pytest.mark.parametrize("flag", ["--resume=", "--continue", "--resume-prefix", "--resume-path"])
+def test_sql_only_named_resume_is_not_blocked_by_an_unrelated_stale_tree(launch: Fixture, flag: str) -> None:
+    run, _, transcript, _, rows, _ = launch
+    sid = "01b1f00d-0000-7000-8000-00000000a003"
+    other = transcript.with_name(transcript.name.replace(SID, sid))
+    original = json.dumps({str(transcript): 1, str(other): 2})
+    _ = rows.write_text(original)
+    args = {"--resume=": (flag + sid,), "--continue": (flag, sid),
+            "--resume-prefix": ("--resume", sid[:8]), "--resume-path": ("--resume", str(other))}
+    got = run(*args[flag], PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    assert got.returncode == 0, got.stderr
+    assert rows.read_text() == original
+
+
+@pytest.mark.parametrize("args", [("--continue",), ("--resume", SID)])
+@pytest.mark.parametrize("same_content", [False, True])
+def test_equal_size_and_mtime_require_identical_contents(
+    launch: Fixture, args: tuple[str, ...], same_content: bool,
+) -> None:
+    run, _, transcript, child, rows, _ = launch
+    contents = transcript.read_text()
+    other = contents if same_content else contents.replace('"session"', '"Session"')
+    assert len(contents) == len(other)
+    original = json.dumps({str(path): path.stat().st_mtime_ns // 1_000_000 for path in (transcript, child)})
+    _ = rows.write_text(original)
+    got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent),
+              ROW_LENGTHS=json.dumps({str(path): path.stat().st_size for path in (transcript, child)}),
+              ROW_CONTENTS=json.dumps({str(transcript): other, str(child): child.read_text()}))
+    if same_content:
+        assert got.returncode == 0, got.stderr
+    else:
+        assert got.returncode == 3 and str(transcript) in got.stderr and "content differs" in got.stderr
+        assert got.stdout == ""
+    assert rows.read_text() == original
 
 
 def test_ambiguous_prefix_reports_a_local_and_sql_only_match(launch: Fixture) -> None:

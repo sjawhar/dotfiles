@@ -2,6 +2,7 @@
 """Check or adopt file-backed omp session trees before SQL launches; never replace a row."""
 
 import argparse
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -144,12 +145,51 @@ def load_importer() -> Importer:
     return cast(Importer, cast(object, module))
 
 
-def ensure_unchanged(path: Path, st: os.stat_result, stored: tuple[int, int]) -> None:
+def matching_metadata(st: os.stat_result, row: tuple[int, int]) -> bool:
+    return (st.st_mtime_ns // 1_000_000, st.st_size) == row
+
+
+def store_digests(dsn: str, same: dict[Path, tuple[int, int]]) -> dict[Path, str]:
+    if not same:
+        return {}
+    # Use the same UTF-8 byte stream as the importer: inline content, then ordered parts.
+    # Match the metadata too, so changes between the two reads are not accepted.
+    values = ", ".join(f"({quote(str(path))}, {mtime}::bigint, {size}::bigint)"
+                       for path, (mtime, size) in same.items())
+    query = (
+        "SELECT json_build_array(f.path, encode(sha256(convert_to(coalesce(f.content, '') || "
+        + "coalesce((SELECT string_agg(p.content, '' ORDER BY p.start_offset) "
+        + "FROM public.omp_session_files_parts p WHERE p.path = f.path), ''), 'UTF8')), 'hex')) "
+        + f"FROM (VALUES {values}) AS wanted(path, mtime_ms, byte_len) "
+        + "JOIN public.omp_session_files f USING (path, mtime_ms) "
+        + "WHERE coalesce(f.byte_len, octet_length(f.content)) = wanted.byte_len;"
+    )
+    return {Path(path): digest for path, digest in
+            (cast(tuple[str, str], json.loads(line)) for line in sql(dsn, query))}
+
+
+def ensure_unchanged(path: Path, st: os.stat_result, stored: tuple[int, int], digest: str | None) -> None:
     stored_ms, stored_bytes = stored
     if st.st_mtime_ns // 1_000_000 > stored_ms:
         reason = "newer than"
     elif st.st_size > stored_bytes:
         reason = "larger than"
+    elif st.st_size < stored_bytes:
+        reason = "shorter than"
+    elif matching_metadata(st, stored):
+        with path.open("rb") as local:
+            before = os.fstat(local.fileno())
+            local_digest = hashlib.file_digest(local, "sha256").hexdigest()
+            after = os.fstat(local.fileno())
+        def snapshot(info: os.stat_result) -> tuple[int, int, int, int]:
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+        if snapshot(st) != snapshot(before) or snapshot(st) != snapshot(after):
+            raise Refusal(f"{path} changed during the content check; retry after its writer exits")
+        if digest is None:
+            raise Refusal(f"could not verify {path} against its SQL row; retry after its writer exits")
+        if digest != local_digest:
+            raise Refusal(f"{path} content differs from its SQL row; reconcile the transcripts before running omp --resume")
+        return
     else:
         return
     raise Refusal(f"{path} is {reason} its SQL row; run omp --resume only after reconciling the local file and the stored conversation")
@@ -280,11 +320,13 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
     counts["files"] = len(paths)
     exact = [path for path in paths if not str(path).startswith(ranges)] if ranges else paths
     stored = store_rows(dsn, exact, dirs=scan_ranges) if paths else {}
+    digests = store_digests(dsn, {path: stored[path] for stats in trees.values() for path, st in stats.items()
+                                  if path in stored and matching_metadata(st, stored[path])})
     pending: list[Path] = []
     candidates: dict[Path, str] = {}
     for root, stats in trees.items():
         try:
-            check_tree(root, stats, stored)
+            check_tree(root, stats, stored, digests)
         except Refusal as error:
             problem = str(error)
         else:
@@ -375,10 +417,11 @@ class ImportStream:
         return self.write_to_pipe(text)
 
 
-def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path, tuple[int, int]]) -> None:
+def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path, tuple[int, int]],
+               digests: dict[Path, str]) -> None:
     for path in stats:
         if path in stored:
-            ensure_unchanged(path, stats[path], stored[path])
+            ensure_unchanged(path, stats[path], stored[path], digests.get(path))
         elif root in stored:
             raise Refusal(f"{path} is missing from the stored session tree; reconcile it with SQL before running omp --resume again")
         elif stats[path].st_size == 0:
@@ -388,7 +431,9 @@ def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path,
 def adopt(dsn: str, root: Path) -> None:
     stats = tree_stats(root)
     stored = store_rows(dsn, list(stats), root)
-    check_tree(root, stats, stored)
+    digests = store_digests(dsn, {path: stored[path] for path, st in stats.items()
+                                  if path in stored and matching_metadata(st, stored[path])})
+    check_tree(root, stats, stored, digests)
     if root not in stored:
         if in_box():
             raise host_resume(root)
@@ -529,11 +574,11 @@ def main() -> int:
                     prefix = ""
                 if prefix:
                     matches = set(roots)
-                    if not re.fullmatch(UUID, prefix):
-                        matches.update(
-                            path for path in indexed_paths(dsn, prefix, prefix=True)
-                            if path.parent in dirs or path.is_relative_to(root)
-                        )
+                    whole_id = bool(re.fullmatch(UUID, prefix))
+                    matches.update(
+                        path for path in indexed_paths(dsn, prefix, prefix=not whole_id)
+                        if path.parent in dirs or path.is_relative_to(root)
+                    )
                     if len(matches) > 1:
                         copies = sorted(matches)
                         if re.fullmatch(UUID, prefix):
@@ -550,7 +595,7 @@ def main() -> int:
                     extra.add(named)
                 elif args.named.endswith(".jsonl") and not args.fresh and named is None:
                     named = Path(os.path.abspath(args.named))
-                if named is None and not args.fresh and (
+                if named is None and not args.fresh and not re.fullmatch(UUID, prefix) and (
                         args.may_resume or (not args.named and auto_resume(root.parent / "config.yml"))):
                     roots.extend(path for path in collect_roots(dirs) if path not in extra)
                     for_directory = dirs
@@ -578,7 +623,9 @@ def main() -> int:
             if stored is None:
                 return 1
             if path.is_file():
-                ensure_unchanged(path, path.stat(), stored)
+                st = path.stat()
+                digest = store_digests(dsn, {path: stored}).get(path) if matching_metadata(st, stored) else None
+                ensure_unchanged(path, st, stored, digest)
             return 0
         path = find_local(args.target, args.session_dir, args.profile)
         if path:
