@@ -15,6 +15,9 @@ unit-health-watch --report --json
 unit-health-watch --dry-run --print-alert           # decide and print; post nothing, write no state
 ```
 
+The JSON report includes `user_scope.status` and `user_scope.error`, even when a failed read
+prevents the watch from listing any user units.
+
 ## The incident it is built from
 
 From 2026-11-01 16:00Z to 2026-11-02 13:49Z, systemd killed runs of
@@ -54,7 +57,10 @@ timers missing and clear an unrelated open service incident. The reads had faile
    `OnActiveSec`, `OnBootSec` or `OnStartupSec` fires once; it is listed and not judged.
 3. **The counts come from systemd's own records about the unit**, never from what the unit prints.
    User-manager records have `USER_UNIT=`; expected system timers use the system journal's
-   `UNIT=` records. Runs are grouped by invocation id; a skipped job can retain an older id:
+   `UNIT=` records. Failed or malformed journal reads make that scope UNKNOWN and preserve its
+   incidents and run-time cache. An empty read is accepted only when the manager's timestamps show
+   no timer firing, service start or failed condition in the queried window. Runs are grouped by
+   invocation id; a skipped job can retain an older id:
 
    | Count | journal record |
    | --- | --- |
@@ -281,8 +287,8 @@ session held, and then to that lead's own session, which had ended (dispatch://I
 - **Repeated condition skips on a timer marked `skip_ok=yes`.** Those skips count as expected
   outcomes even if the underlying condition later becomes a problem.
 - **System timers not in the expected list.** Only user timers are discovered automatically.
-- **A manager that cannot be read.** The affected scope is UNKNOWN until its reads work again.
-  System reads need passwordless sudo.
+- **A manager or journal that cannot be read.** The affected scope is UNKNOWN until its reads
+  work again. System reads need passwordless sudo.
 - **The journal's horizon.** If old records have expired, the watch cannot establish an older
   completion; a timer can be reported as having no recent completion when its journal is incomplete.
 

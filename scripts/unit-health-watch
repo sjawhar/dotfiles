@@ -652,8 +652,8 @@ def run_command(argv: list[str], timeout: float = 60.0) -> str:
             stdin=subprocess.DEVNULL,
             env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
         )
-    except (OSError, subprocess.SubprocessError) as error:
-        log(f"  {' '.join(argv[:3])} failed: {error}")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        log(f"  {' '.join(argv[:3])} failed: {error}", stderr=True)
         return ""
     return done.stdout
 
@@ -670,7 +670,7 @@ def user_command(argv: list[str], timeout: float = 60.0) -> str | None:
             stdin=subprocess.DEVNULL,
             env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
         )
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
         log(f"  user manager read failed ({' '.join(argv[:3])}): {error}", stderr=True)
         return None
     if done.returncode != 0 or not done.stdout.strip():
@@ -692,7 +692,7 @@ def system_command(argv: list[str], timeout: float = 60.0) -> str | None:
             stdin=subprocess.DEVNULL,
             env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     return done.stdout if done.returncode == 0 else None
 
@@ -772,7 +772,7 @@ def calendar_period(spec: str) -> float | None:
             stdin=subprocess.DEVNULL,
             env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
         )
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
         raise PeriodUnknown(str(error)) from error
     if done.returncode != 0 or not done.stdout.strip():
         raise PeriodUnknown("systemd-analyze failed or returned no output")
@@ -985,13 +985,129 @@ JOURNAL_FIELDS = (
 )
 
 
-def journal_records(services: list[str], since: float, until: float) -> list[dict]:
-    """systemd's own records about these units, one read for all of them.
+def journal_command(argv: list[str], timeout: float = 90.0) -> str | None:
+    """Run a user journal read without treating a failed command as an empty result."""
+    try:
+        done = subprocess.run(
+            argv, capture_output=True, check=False, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        log(f"  user journal read failed: {error}", stderr=True)
+        return None
+    if done.returncode != 0:
+        log(f"  user journal read failed: exit {done.returncode}", stderr=True)
+        return None
+    return done.stdout
 
-    USER_UNIT matches only what the user manager wrote about a unit, never the unit's output, so
-    an hour of every timer here is about a thousand records and 0.1 s: the units' own output for
-    the same units over 50 hours is 200,000 records and 44 s on this box.
-    """
+
+def valid_journal_text(value: object) -> bool:
+    """Reject text that cannot be written to a UTF-8 report."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def valid_journal_message(value: object) -> bool:
+    """journalctl emits a string or a byte array for MESSAGE."""
+    return valid_journal_text(value) or (
+        isinstance(value, list)
+        and all(type(byte) is int and 0 <= byte <= 255 for byte in value)
+    )
+
+
+def journal_lines(out: str) -> list[str]:
+    """Split only on journalctl's LF record separator, not Unicode characters in messages."""
+    lines = out.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def decode_journal(
+    out: str | None, services: list[str], scope: str, since: float, until: float,
+    expectation: tuple[bool, set[str]] | None,
+) -> list[dict] | None:
+    """Decode every record; a failed, malformed, or unexpectedly empty read is unknown."""
+    require_records, required_services = expectation or (False, set())
+    if out is None:
+        return None
+    if not out:
+        if require_records:
+            log(f"  {scope} journal read failed: no records for known activity", stderr=True)
+            return None
+        return []
+    records: list[dict] = []
+    observed: set[str] = set()
+    for line in journal_lines(out):
+        if not line.strip():
+            log(f"  {scope} journal read failed: invalid record", stderr=True)
+            return None
+        try:
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError("not an object")
+            text_fields = (
+                "USER_UNIT", "UNIT", "_SYSTEMD_UNIT", "USER_INVOCATION_ID", "INVOCATION_ID",
+                "MESSAGE_ID", "JOB_TYPE", "JOB_RESULT", "UNIT_RESULT",
+            )
+            if any(key in record and not valid_journal_text(record[key]) for key in text_fields):
+                raise ValueError("invalid journal field type")
+            if "MESSAGE" in record and not valid_journal_message(record["MESSAGE"]):
+                raise ValueError("invalid journal message")
+            unit = record.get("USER_UNIT") if scope == "user" else (
+                record.get("UNIT") or record.get("_SYSTEMD_UNIT")
+            )
+            raw_stamp = record.get("__REALTIME_TIMESTAMP")
+            if isinstance(raw_stamp, bool) or not isinstance(raw_stamp, (str, int)):
+                raise ValueError("invalid journal timestamp")
+            stamp = int(raw_stamp or 0)
+            if unit not in services or not 0 < stamp < 2**64 or not any(
+                record.get(key) for key in ("MESSAGE", "MESSAGE_ID", "UNIT_RESULT", "JOB_RESULT")
+            ):
+                raise ValueError("missing or unexpected journal fields")
+            if not int(since) <= stamp / 1e6 <= int(until) + 1:
+                raise ValueError("journal record outside requested window")
+            observed.add(unit)
+            records.append(record)
+        except (TypeError, ValueError, OverflowError):
+            log(f"  {scope} journal read failed: invalid record", stderr=True)
+            return None
+    if require_records and not observed:
+        log(f"  {scope} journal read failed: no records in the requested window", stderr=True)
+        return None
+    if required_services - observed:
+        log(f"  {scope} journal read failed: missing records for known service activity", stderr=True)
+        return None
+    return records
+
+
+def journal_expected(units: list[dict], since: float, until: float) -> tuple[bool, set[str]]:
+    """Require a batch for timer fires and a service record for known starts or failed conditions."""
+    def in_window(stamp: object) -> bool:
+        return isinstance(stamp, (int, float)) and since <= stamp <= until
+
+    fired = any(in_window(unit.get("last_trigger")) for unit in units)
+    required = {
+        unit["service"] for unit in units
+        if unit.get("service") and (
+            in_window(unit.get("run_started"))
+            or (unit.get("condition_result") == "no" and in_window(unit.get("condition_timestamp")))
+        )
+    }
+    return fired or bool(required), required
+
+
+def journal_records(
+    services: list[str], since: float, until: float,
+    expectation: tuple[bool, set[str]] | None = None,
+) -> list[dict] | None:
+    """User-manager records, or None when the journal read cannot be trusted."""
     if not services:
         return []
     argv = [
@@ -1005,17 +1121,14 @@ def journal_records(services: list[str], since: float, until: float) -> list[dic
         f"--until=@{int(until) + 1}",
         *[f"USER_UNIT={service}" for service in services],
     ]
-    records = []
-    for line in run_command(argv, timeout=90).splitlines():
-        try:
-            records.append(json.loads(line))
-        except ValueError:
-            continue
-    return records
+    return decode_journal(journal_command(argv), services, "user", since, until, expectation)
 
 
-def system_journal_records(services: list[str], since: float, until: float) -> list[dict] | None:
-    """System manager records; None means the journal could not be read."""
+def system_journal_records(
+    services: list[str], since: float, until: float,
+    expectation: tuple[bool, set[str]] | None = None,
+) -> list[dict] | None:
+    """System-manager records, or None when the journal read cannot be trusted."""
     if not services:
         return []
     out = system_command(
@@ -1027,15 +1140,7 @@ def system_journal_records(services: list[str], since: float, until: float) -> l
         ],
         timeout=90,
     )
-    if out is None:
-        return None
-    records = []
-    for line in out.splitlines():
-        try:
-            records.append(json.loads(line))
-        except ValueError:
-            continue
-    return records
+    return decode_journal(out, services, "system", since, until, expectation)
 
 
 def text_of(record: dict) -> str:
@@ -1185,9 +1290,9 @@ def tally(
     return counts
 
 
-def last_own_line(service: str, since: float, until: float) -> tuple[float | None, str]:
-    """The last line the unit itself printed in [since, until], or (None, "")."""
-    out = run_command(
+def last_own_line(service: str, since: float, until: float) -> tuple[float | None, str] | None:
+    """Return the last output line, an empty result, or None for an unreadable journal."""
+    out = journal_command(
         [
             "journalctl",
             "--user",
@@ -1203,18 +1308,32 @@ def last_own_line(service: str, since: float, until: float) -> tuple[float | Non
         ],
         timeout=30,
     )
-    for line in reversed(out.splitlines()):
+    if out is None:
+        return None
+    if not out:
+        return None, ""
+    latest: tuple[float | None, str] = (None, "")
+    for line in journal_lines(out):
         try:
             record = json.loads(line)
-        except ValueError:
-            continue
-        return int(record.get("__REALTIME_TIMESTAMP") or 0) / 1e6, text_of(record)[:400]
-    return None, ""
+            if not isinstance(record, dict) or not valid_journal_message(record.get("MESSAGE")):
+                raise ValueError("invalid journal message")
+            raw_stamp = record.get("__REALTIME_TIMESTAMP")
+            if isinstance(raw_stamp, bool) or not isinstance(raw_stamp, (str, int)):
+                raise ValueError("invalid journal timestamp")
+            stamp = int(raw_stamp or 0)
+            if not 0 < stamp < 2**64:
+                raise ValueError("invalid journal timestamp")
+            latest = (stamp / 1e6, text_of(record)[:400])
+        except (TypeError, ValueError, OverflowError):
+            log("  user journal read failed: invalid service output record", stderr=True)
+            return None
+    return latest
 
 
 def own_line_for(
     service: str, counts: dict, since: float, until: float
-) -> tuple[float | None, str]:
+) -> tuple[float | None, str] | None:
     """The last line the unit printed in its last failed run, or in the window when none failed:
     what the run was doing when it ended is the line a reader needs."""
     failure = counts.get("last_failure")
@@ -1294,7 +1413,7 @@ def completed_run_times(runs: list[dict]) -> list[float]:
     ]
 
 
-def run_time_history(units: list[dict], now: float, cache: dict) -> dict[str, dict]:
+def run_time_history(units: list[dict], now: float, cache: dict) -> dict[str, dict] | None:
     """{service: {"p99", "longest", "runs", "at"}} for these units' completed runs.
 
     From `cache` (the state file's) while an entry is under RUN_TIME_REFRESH old, else from one
@@ -1312,9 +1431,16 @@ def run_time_history(units: list[dict], now: float, cache: dict) -> dict[str, di
         if now - float((cache.get(service) or {}).get("at") or 0) >= RUN_TIME_REFRESH
     ]
     if stale:
-        runs = runs_from_records(journal_records(stale, now - RUN_TIME_LOOKBACK, now))
+        since = now - RUN_TIME_LOOKBACK
+        stale_units = [unit for unit in units if unit["service"] in stale]
+        records = journal_records(stale, since, now, journal_expected(stale_units, since, now))
+        if records is None:
+            return None
+        runs = runs_from_records(records)
         for service in stale:
             times = completed_run_times(runs.get(service, []))
+            if not times and service in cache:
+                continue
             cache[service] = {
                 "p99": percentile(times, 0.99),
                 "longest": max(times, default=None),
@@ -1523,7 +1649,9 @@ EXPECTED_PROPS = [
 ]
 
 
-def expected_state(entries: dict[str, dict], units: list[dict] | None) -> dict[str, dict]:
+def expected_state(
+    entries: dict[str, dict], units: list[dict] | None, user_error: str = ""
+) -> dict[str, dict]:
     """Read user timers from discovery and system timers from the system manager.
 
     A missing user timer gets a separate show call, so a disabled timer is distinguishable
@@ -1535,11 +1663,11 @@ def expected_state(entries: dict[str, dict], units: list[dict] | None) -> dict[s
         unit["timer"]: dict(unit) for unit in (units or []) if unit["timer"] in user_names
     }
     missing_user = [name for name in user_names if name not in found]
-    user_props = show(missing_user, EXPECTED_PROPS) if units is not None and missing_user else {}
-    user_failed = units is None or user_props is None
+    user_props = show(missing_user, EXPECTED_PROPS) if not user_error and units is not None and missing_user else {}
+    user_failed = bool(user_error) or units is None or user_props is None
     if user_failed:
         for name in user_names:
-            found[name] = {"timer": name, "unknown": "user manager read failed", "user_read_failed": True}
+            found[name] = {"timer": name, "unknown": user_error or "user manager read failed", "user_read_failed": True}
         missing_user = []
     system_props = show(system_names, TIMER_PROPS, system=True) if system_names else {}
     service_names = sorted({
@@ -1670,15 +1798,17 @@ def assess_completion(
             continue
         lookback = 2 * max(EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0) for unit in candidates)
         services = sorted({unit["service"] for unit in candidates})
+        since = now - lookback
+        required = journal_expected(candidates, since, now)
         records = (
-            system_journal_records(services, now - lookback, now)
-            if scope == "system" else journal_records(services, now - lookback, now)
+            system_journal_records(services, since, now, required)
+            if scope == "system" else journal_records(services, since, now, required)
         )
         if records is None:
             for unit in states.values():
                 if unit.get("scope") == scope:
-                    unit["unknown"] = "system journal could not be read with sudo -n"
-                    unit["system_read_failed"] = True
+                    unit["unknown"] = f"{scope} journal read failed"
+                    unit[f"{scope}_read_failed"] = True
                     findings.pop(unit["timer"], None)
             continue
         runs = runs_from_records(records)
@@ -1875,6 +2005,7 @@ def report_text(
     verdicts: dict[str, dict[str, str]],
     until: float,
     live: bool = True,
+    user_error: str = "",
 ) -> str:
     lines = [
         f"unit-health-watch on {socket.gethostname()}, window ending {iso(until)}"
@@ -1889,6 +2020,8 @@ def report_text(
             f"  {'last fired':<20}  verdict"
         ),
     ]
+    if user_error:
+        lines.insert(1, f"user scope: UNKNOWN ({user_error})")
     for row in rows:
         found = verdicts.get(row["service"]) or {}
         verdict = (
@@ -2132,15 +2265,15 @@ def assess(
     now: float,
     live: bool,
     run_times: dict | None = None,
-) -> tuple[list[dict] | None, dict, dict, dict]:
-    """(units, counts by service, findings by service, window start by service).
+) -> tuple[list[dict] | None, dict, dict, dict, str]:
+    """(units, counts, findings, window starts, user-scope read error).
 
     `run_times` is the state file's cache of each unit's p99 run time (run_time_history); a
     report passes none and reads what it needs.
     """
     units = discover()
     if units is None:
-        return None, {}, {}, {}
+        return None, {}, {}, {}, "user manager read failed"
     # A `max_run=` in the expected list is the owner's own statement of how long a run of that
     # unit may take; it is carried on the unit so stuck_limit uses it (see stuck_limit).
     entries, _ = expected_timers(Path(options.expected))
@@ -2151,7 +2284,10 @@ def assess(
     periodic = [unit for unit in units if unit.get("period")]
     windows = {unit["service"]: window_for(unit, options) for unit in periodic}
     since = now - max(windows.values(), default=options.window)
-    runs = runs_from_records(journal_records(sorted(windows), since, now))
+    records = journal_records(sorted(windows), since, now, journal_expected(periodic, since, now))
+    if records is None:
+        return units, {}, {}, {}, "user journal read failed"
+    runs = runs_from_records(records)
     # Only a run already past the earliest its limit can be may be NEVER ENDS, so only those
     # units need their run time history.
     long_running = [
@@ -2165,6 +2301,8 @@ def assess(
     history = run_time_history(
         long_running, now, run_times if run_times is not None else {}
     )
+    if history is None:
+        return units, {}, {}, {}, "user journal read failed"
     counts: dict[str, dict] = {}
     findings: dict[str, dict[str, str]] = {}
     starts: dict[str, float] = {}
@@ -2188,19 +2326,19 @@ def assess(
             if service in history
             else None,
         )
-    return units, counts, findings, starts
+    return units, counts, findings, starts, ""
 
 
 def assess_expected(
     options: argparse.Namespace, now: float, units: list[dict] | None, live: bool,
-    first_seen: dict[str, float] | None = None,
+    first_seen: dict[str, float] | None = None, user_error: str = "",
 ) -> tuple[dict, dict, str]:
     """(expected timer states, their findings, list error)."""
     entries, error = expected_timers(Path(options.expected))
-    states = expected_state(entries, units)
-    user_failed = units is None or any(unit.get("user_read_failed") for unit in states.values())
+    states = expected_state(entries, units, user_error)
     timer_found = judge_expected(states, now, options, live=live)
     assess_completion(states, timer_found, now, live, first_seen)
+    user_failed = bool(user_error) or units is None or any(unit.get("user_read_failed") for unit in states.values())
     system_failed = any(unit.get("system_read_failed") for unit in states.values())
     if first_seen is not None and live and not error:
         keep = {
@@ -2228,14 +2366,19 @@ def run_once(options: argparse.Namespace) -> int:
                 first_seen = {}
         except (OSError, ValueError):
             first_seen = {}
-        units, counts, findings, starts = assess(options, now, live)
+        units, counts, findings, starts, user_error = assess(options, now, live)
         states, timer_found, list_error = assess_expected(
-            options, now, units, live, first_seen
+            options, now, units, live, first_seen, user_error
         )
-        user_failed = units is None or any(unit.get("user_read_failed") for unit in states.values())
+        user_failed = bool(user_error) or units is None or any(unit.get("user_read_failed") for unit in states.values())
+        reason = ""
         if user_failed:
+            reason = user_error or next(
+                (unit["unknown"] for unit in states.values() if unit.get("user_read_failed")),
+                "user manager read failed",
+            )
             for unit in units or []:
-                unit["unknown"] = "user manager read failed"
+                unit["unknown"] = reason
             findings = {}
         rows = [
             reading(unit, counts.get(unit["service"]), now, options) for unit in (units or [])
@@ -2245,6 +2388,7 @@ def run_once(options: argparse.Namespace) -> int:
                 json.dumps(
                     {
                         "at": iso(now),
+                        "user_scope": {"status": "UNKNOWN" if user_failed else "ok", "error": reason},
                         "units": rows,
                         "findings": findings,
                         "expected": {
@@ -2259,7 +2403,7 @@ def run_once(options: argparse.Namespace) -> int:
                 )
             )
         else:
-            print(report_text(rows, findings, now, live))
+            print(report_text(rows, findings, now, live, reason))
             print()
             print(expected_text(states, timer_found, list_error))
         return 0
@@ -2270,25 +2414,56 @@ def run_once(options: argparse.Namespace) -> int:
         return 0
     saved_run_times: dict = state.data.setdefault("run_times", {})
     run_times = dict(saved_run_times)
-    first_seen = state.data.setdefault("expected_first_seen", {})
-    units, counts, findings, starts = assess(options, now, live, run_times)
+    saved_first_seen = state.data.setdefault("expected_first_seen", {})
+    first_seen = dict(saved_first_seen)
+    units, counts, findings, starts, user_error = assess(options, now, live, run_times)
     states, timer_found, list_error = assess_expected(
-        options, now, units, live, first_seen
+        options, now, units, live, first_seen, user_error
     )
-    user_failed = units is None or any(unit.get("user_read_failed") for unit in states.values())
+    user_failed = bool(user_error) or units is None or any(unit.get("user_read_failed") for unit in states.values())
     system_failed = any(unit.get("system_read_failed") for unit in states.values())
+    incidents: dict = state.data.setdefault("incidents", {})
+    diagnostics: dict[str, tuple[float | None, str]] = {}
+    active_services = {unit["service"]: unit for unit in units or [] if unit.get("period")} if not user_failed else {}
+    if not user_failed:
+        for service, unit in active_services.items():
+            kinds = findings.get(service) or {}
+            if not any(
+                judged(unit, kind) and kinds.get(kind) and f"{service}|{kind}" not in incidents
+                for kind in KINDS
+            ):
+                continue
+            own = own_line_for(service, counts[service], starts[service], now)
+            if own is None:
+                user_failed = True
+                user_error = "user journal read failed"
+                for name, expected in states.items():
+                    if expected.get("scope") != "system":
+                        expected["unknown"] = user_error
+                        expected["user_read_failed"] = True
+                        timer_found.pop(name, None)
+                for key in [key for key in first_seen if key.startswith("user|")]:
+                    first_seen.pop(key)
+                first_seen.update({key: value for key, value in saved_first_seen.items() if key.startswith("user|")})
+                break
+            diagnostics[service] = own
+    state.data["expected_first_seen"] = first_seen
+    reason = ""
     if user_failed:
-        log("  user manager read failed: user timer findings are UNKNOWN")
+        reason = user_error or next(
+            (unit["unknown"] for unit in states.values() if unit.get("user_read_failed")),
+            "user manager read failed",
+        )
+        log(f"  {reason}: user timer findings are UNKNOWN")
         for unit in units or []:
-            unit["unknown"] = "user manager read failed"
+            unit["unknown"] = reason
         findings = {}
     else:
         state.data["run_times"] = run_times
     units = units or []
     if list_error:
         log(f"the expected timer list {options.expected} could not be read: {list_error}")
-    incidents: dict = state.data.setdefault("incidents", {})
-    by_service = {unit["service"]: unit for unit in units if unit.get("period")} if not user_failed else {}
+    by_service = active_services if not user_failed else {}
     unknown_services = {
         unit["service"] for unit in units
         if unit.get("trigger", "").startswith("unknown period:") and unit.get("service")
@@ -2385,7 +2560,7 @@ def run_once(options: argparse.Namespace) -> int:
                 kinds,
                 starts[service],
                 now,
-                own_line_for(service, counts[service], starts[service], now),
+                diagnostics[service],
             )
             for service, kinds in sorted(opened.items())
         ]
@@ -2398,7 +2573,7 @@ def run_once(options: argparse.Namespace) -> int:
         if cleared:
             sections.append("Cleared:\n" + "\n".join(f"  {line}." for line in cleared))
         rows = [reading(unit, counts.get(unit["service"]), now, options) for unit in units]
-        sections.append("Every timer now:\n" + report_text(rows, findings, now, live))
+        sections.append("Every timer now:\n" + report_text(rows, findings, now, live, reason))
         sections.append(
             f"The expected list ({options.expected}) now:\n"
             + expected_text(states, timer_found, list_error)
