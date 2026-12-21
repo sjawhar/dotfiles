@@ -2177,13 +2177,12 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> bool
 
 def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: bool) -> None:
     """The files the process at D maps, from its maps read through SRC: each mapped file through its
-    first range's map_files link (read_map), by the device and inode maps gives it, not its name
-    alone (a file replaced at the same name and mapped again is another file); a later range of it by
-    its name once a range of it was read through its link (one whose look failed, gone or moved, has
-    its next range read through that range's link). map_files is the process's (a thread has none). Then the maps are read again and
-    compared, range by range, with what was read (the device, inode and path the kernel gives each
-    range): a mapping moved onto a range already read changes it, one moved elsewhere is new. Any
-    difference reads the whole process again (Changed), up to READS times; on the read that settles it
+    first usable `map_files` link (read_map). Within one listing, a checked link stands for later
+    ranges with the same device, inode and path. A link that vanished or added a scan problem does
+    not stand for any other range. Each new listing rechecks its changed ranges through their own
+    links. `map_files` belongs to the process, not to individual threads. The maps are compared
+    range by range: a mapping moved onto a range already read changes it, one moved elsewhere is new.
+    Any difference reads the whole process again (Changed), up to READS times; on the read that settles it
     (SETTLING) what differs is read and the maps compared again, until the process has been found
     changed at CHECKS checks in all its reads; maps still not the same then did not settle
     (Scan.restless): what every read of the process showed is held by its inode (scan_host). OSError
@@ -2195,16 +2194,17 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
         return {parts[0]: (parts[3], parts[4], parts[5]) for parts in (line.split(None, 5) for line in lines)
                 if len(parts) == 6 and parts[5].startswith("/")}
 
-    mapped: set[tuple[str, str, str]] = set()
-
     def read(ranges: dict[str, tuple[str, str, str]]) -> None:
+        anchored: set[tuple[str, str, str]] = set()
         for r, mapping in ranges.items():
             if scan.late():  # not complete: its step removes nothing on it
                 return
-            if mapping in mapped:  # the same file, read through a link already: by its name
-                add(mapping[2], "file")
-            elif read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r))):
-                mapped.add(mapping)  # only a mapping read through its link stands for its later ranges
+            if mapping in anchored:
+                continue
+            problems = len(scan.problems)
+            found = read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)))
+            if found and len(scan.problems) == problems:
+                anchored.add(mapping)
 
     seen = listing()
     read(seen)
@@ -4881,13 +4881,14 @@ def step_docker(step: Step) -> None:
             return True
         return False
 
-    for args in (["builder", "prune", "--force", "--filter", f"until={days * 24}h"],
-                 ["image", "prune", "--force", "--filter", f"until={days * 24}h"]):
+    for label, args in (("pruning build cache", ["builder", "prune", "--force", "--filter", f"until={days * 24}h"]),
+                        ("pruning dangling images", ["image", "prune", "--force", "--filter", f"until={days * 24}h"])):
         if not step.apply:
             say(f"would run docker {' '.join(args)}")
             continue
         if spent():
             return
+        DOING.now(f"docker: {label}")
         r = run(["docker", *args], timeout=min(7200.0, max(1.0, BUDGET.left())))
         output = r.stdout.strip() if not isinstance(r, str) else ""
         say(f"docker {' '.join(args)}: {output.splitlines()[-1] if output else ''}")
@@ -4899,6 +4900,7 @@ def step_docker(step: Step) -> None:
     if spent():
         return
     try:
+        DOING.now("docker: finding unused old images")
         refs = old_images(days)
     except (RuntimeError, ValueError) as e:
         if spent():  # a query the budget stopped fails nothing
@@ -4916,6 +4918,7 @@ def step_docker(step: Step) -> None:
         if spent():
             return
         # Without --force Docker refuses an image a container started since the list was made uses.
+        DOING.now("docker: removing old images")
         r = run(["docker", "image", "rm", *group], timeout=min(3600.0, max(1.0, BUDGET.left())))
         done = not isinstance(r, str) and r.returncode == 0
         say(f"docker image rm {' '.join(group)}: {'done' if done else 'FAILED'}")
