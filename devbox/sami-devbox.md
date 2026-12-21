@@ -193,6 +193,8 @@ personal layout, use `devpods/tmux-agents` from the same private configuration i
 agent-new --repo owner/repo --base main --role example --title 'CI: Example' @brief.md
 ```
 
+Add `--docker` to the command when the agent needs to run containers.
+
 Use the workload ID printed by the launcher to attach:
 
 ```sh

@@ -2,7 +2,7 @@
 # agent-new: start a fresh Oh My Pi session for one request.
 #
 #   agent-new [--box|--host] [--window W | --session S] [--repo R [--base REF]]
-#             [--name N] [--title TITLE] [--role ROLE] [--size SIZE] [--dry-run] REQUEST
+#             [--name N] [--title TITLE] [--role ROLE] [--size SIZE] [--docker] [--dry-run] REQUEST
 #
 # REQUEST is a Dispatch issue key (INFRA-897), a brief file (@brief.md or a path to one), or the
 # request as text. A key becomes a first message that tells the agent to read, claim and finish
@@ -10,8 +10,9 @@
 #
 # On sami-devbox this starts an engineering pod, not a local tmux pane. --title and
 # --role default to --name, the lower-case issue key, or the brief's filename. --size
-# defaults to large. --repo accepts owner/repo or the name of a GitHub checkout under
-# ~/src. Without --base, use the named branch on origin if it exists, or origin's default.
+# defaults to large. Add --docker when the pod needs Docker. --repo accepts owner/repo or the
+# name of a GitHub checkout under ~/src. Without --base, use the named branch on origin if it
+# exists, or origin's default branch.
 # A named branch with only local work needs a push or an explicit remote --base. Without
 # --repo, the pod starts in /work without a clone. --session and --window do not open a local pane.
 #
@@ -38,7 +39,7 @@ usage() {
     exit 2
 }
 
-window="" session="" repo="" name="" base="" dry=0 box="" title="" role="" size=""
+window="" session="" repo="" name="" base="" dry=0 box="" title="" role="" size="" docker=false
 while (($#)); do
     case "$1" in
         --box) box=1; shift ;;
@@ -51,6 +52,7 @@ while (($#)); do
         --title) title="${2:?--title needs a value}"; shift 2 ;;
         --role) role="${2:?--role needs a value}"; shift 2 ;;
         --size) size="${2:?--size needs a value}"; shift 2 ;;
+        --docker) docker=true; shift ;;
         --dry-run) dry=1; shift ;;
         -h | --help) usage ;;
         --) shift; break ;;
@@ -85,10 +87,14 @@ if [[ "$host" == sami-devbox || "$host" == sami-devbox.* ]]; then
     }
     : "${title:=$name}" "${role:=$name}" "${size:=large}"
 
-    helper="$DOTFILES_DIR/.secrets/devpods/launch-agent"
+    helper_root="$DOTFILES_DIR"
+    # The box binds the host checkout here even when its image sets another DOTFILES_DIR.
+    [[ -z "${AGENTBOX_HOST:-}" ]] || helper_root="$HOME/.dotfiles"
+    helper="$helper_root/.secrets/devpods/launch-agent"
     [[ -x "$helper" ]] || { echo "agent-new: install the private launcher at $helper; nothing was launched" >&2; exit 2; }
     launch=("$helper")
     ((dry == 0)) || launch+=(--dry-run)
+    if $docker; then launch+=(--docker); fi
     launch+=("$role" "$title" "$size")
     if [[ -n "$repo" ]]; then
         checkout="$HOME/src/${repo##*/}"
@@ -145,8 +151,8 @@ if [[ "$host" == sami-devbox || "$host" == sami-devbox.* ]]; then
     fi
     exec "${launch[@]}" < <(printf '%s' "$msg")
 fi
-[[ -z "$title" && -z "$role" && -z "$size" ]] || {
-    echo "agent-new: --title, --role and --size are for engineering pod launches on sami-devbox" >&2
+[[ -z "$title" && -z "$role" && -z "$size" && "$docker" == false ]] || {
+    echo "agent-new: --title, --role, --size and --docker are for engineering pod launches on sami-devbox" >&2
     exit 2
 }
 if [[ -z "$box" ]]; then

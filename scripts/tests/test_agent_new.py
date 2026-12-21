@@ -16,6 +16,7 @@ SCRIPT = Path(os.environ.get("AGENT_NEW_UNDER_TEST", Path(__file__).resolve().pa
 def launcher(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
+    (home / ".dotfiles").symlink_to(tmp_path, target_is_directory=True)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "calls.jsonl"
@@ -105,6 +106,23 @@ def test_coordinator_inside_a_devbox_box_uses_engineering_pod(launcher):
     assert out.returncode == 0, out.stderr
     args, _ = launch_arguments(calls)
     assert args == ["infra-9369", "infra-9369", "large"]
+
+
+def test_box_uses_mounted_host_launcher_not_image_dotfiles(launcher, tmp_path):
+    out, calls = launcher(
+        "INFRA-9369", TEST_HOST="container-hostname", AGENTBOX_HOST="sami-devbox",
+        DOTFILES_DIR=str(tmp_path / "image-dotfiles"),
+    )
+    assert out.returncode == 0, out.stderr
+    args, _ = launch_arguments(calls)
+    assert args == ["infra-9369", "infra-9369", "large"]
+
+
+def test_docker_opt_in_reaches_private_launcher(launcher):
+    out, calls = launcher("--docker", "INFRA-9369")
+    assert out.returncode == 0, out.stderr
+    args, _ = launch_arguments(calls)
+    assert args == ["--docker", "infra-9369", "infra-9369", "large"]
 
 
 def test_file_brief_preserves_punctuation_and_trailing_lines(launcher, tmp_path):
@@ -206,6 +224,7 @@ def test_unrelated_hosts_keep_tmux_routing(launcher, google_vm, wanted):
 
 @pytest.mark.parametrize(("host", "command", "refused"), [
     ("sami-devbox", ["omp", "Start a new lane"], True),
+    pytest.param("sami-devbox", ["/opt/omp/bin/omp", "Fresh"], True, id="absolute-omp"),
     ("sami-devbox", ["omp", "--", "--resume", "literal brief"], True),
     ("sami-devbox", ["omp", "--system-prompt", "--resume", "New brief"], True),
     ("sami-devbox", ["omp", "--system-prompt", "--resume=existing-session"], True),
@@ -215,10 +234,17 @@ def test_unrelated_hosts_keep_tmux_routing(launcher, google_vm, wanted):
     ("sami-devbox", ["omp", "--restore", "existing-session"], False),
     ("sami-devbox", ["omp", "--restore=existing-session"], False),
     ("sami-devbox", ["omp", "--resume", "existing-session", "--fork=other-session"], True),
+    pytest.param("sami-devbox", ["omp", "-c", "00000000-0000-4000-8000-000000000001"], False, id="continue-id"),
+    pytest.param("sami-devbox", ["omp", "--continue"], True, id="bare-continue"),
     ("sami-devbox", ["omp", "--resume=--hidden", "literal brief"], False),
     ("sami-devbox", ["omp", "-p", "--no-session", "Test transient sandbox"], False),
     ("sami-devbox", ["omp", "--print=true", "--no-session=true", "Transient"], False),
+    pytest.param("sami-devbox", ["omp", "--mode=json", "--no-session", "Transient"], False, id="json-once"),
     ("sami-devbox", ["omp", "--print", "--no-session", "--mode=rpc"], True),
+    pytest.param("sami-devbox", ["omp", "acp", "--print", "--no-session"], True, id="acp-server"),
+    pytest.param("sami-devbox", ["omp", "-p", "--no-session", "acp"], True, id="acp-after-flags"),
+    pytest.param("sami-devbox", ["omp", "-p", "--no-session", "--", "acp"], False, id="acp-as-text"),
+    pytest.param("sami-devbox", ["omp", "-p", "--no-session", "join", "example.test/link"], True, id="join-interactive"),
     ("sami-devbox", ["omp", "--system-prompt", "--no-session", "--print", "Persistent"], True),
     ("sami-devbox", ["omp", "-p", "--", "--no-session is brief text"], True),
     ("sami-devbox", ["bash", "-c", "echo omp"], False),
