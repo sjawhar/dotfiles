@@ -326,10 +326,11 @@ class ReadsOnV2(unittest.TestCase):
             except urllib.error.HTTPError as e:
                 return e.code, json.loads(e.read())
 
-        production = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
-        self.assertEqual(get("/api/v2/issues?updated_since=2026-11-30T00:00:00Z"), (400, production))
-        self.assertEqual(get("/api/v2/projects?limit=201")[0], 400)
-        self.assertEqual(get(f"/api/v2/issues/{BUSY}-3/artifacts/spec-md/text")[0], 404)
+        table = dispatch_v2_routes.refusal_routes(REFUSAL["declared"])
+        with mock.patch.object(dispatch_v2_routes, "routes", return_value=table):
+            self.assertEqual(get("/api/v2/issues?updated_since=2026-11-30T00:00:00Z"), (400, REFUSAL))
+            self.assertEqual(get("/api/v2/projects?limit=201")[0], 400)
+            self.assertEqual(get(f"/api/v2/issues/{BUSY}-3/artifacts/spec-md/text")[0], 404)
         self.assertEqual([(c.route, c.status) for c in fake.calls], [(None, 400), (PROJECTS, 400), (None, 404)])
 
 

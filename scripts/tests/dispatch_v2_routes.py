@@ -114,6 +114,15 @@ def routes() -> dict:
     return json.loads(ROUTES.read_text())
 
 
+def refusal_routes(declared_issue_keys: list[str]) -> dict:
+    """Fixed routes for replaying a captured issues refusal, even when production's catalogue changes."""
+    return {"commit": "fixture", "routes": [
+        {"method": "GET", "path": "/api/v2/issues", "query": declared_issue_keys},
+        {"method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["limit", "sort"]},
+        {"method": "GET", "path": "/api/v2/projects", "query": ["include", "limit", "offset", "session"]},
+    ]}
+
+
 @functools.cache
 def calls() -> list[dict]:
     """The rows of calls.json: [{id, program, method, path, query, at_cut (where a later page sends a cut)}]."""

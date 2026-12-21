@@ -631,11 +631,12 @@ class DispatchCalls(DispatchRun):
                 return e.code, json.loads(e.read())
 
         FakeDispatch.calls = []  # a list of this test's own, not the last read's
-        production = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
-        self.assertEqual(get("/api/v2/issues?updated_since=2026-11-30T00:00:00Z"), (400, production))
-        status, body = get(f"/api/v2/issues/{NEWEST}/events?order=desc&limit=1")
-        self.assertEqual((status, body["code"], body["key"]), (400, "QUERY_KEY_UNKNOWN", "order"))
-        self.assertEqual(get(f"/api/v2/issues/{NEWEST}/artifacts/spec-md/text")[0], 404)
+        table = dispatch_v2_routes.refusal_routes(REFUSAL["declared"])
+        with mock.patch.object(dispatch_v2_routes, "routes", return_value=table):
+            self.assertEqual(get("/api/v2/issues?updated_since=2026-11-30T00:00:00Z"), (400, REFUSAL))
+            status, body = get(f"/api/v2/issues/{NEWEST}/events?order=desc&limit=1")
+            self.assertEqual((status, body["code"], body["key"]), (400, "QUERY_KEY_UNKNOWN", "order"))
+            self.assertEqual(get(f"/api/v2/issues/{NEWEST}/artifacts/spec-md/text")[0], 404)
         self.assertEqual([(c.route, c.status) for c in FakeDispatch.calls], [(None, 400), (None, 400), (None, 404)])
 
 
