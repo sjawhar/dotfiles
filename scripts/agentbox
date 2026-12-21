@@ -4117,13 +4117,17 @@ cmd_new() {
     # up to 60 s for an omp a hang-up is ending, as after a move's respawn).
     local resume_sid=""
     if [[ "${1##*/}" == omp || "${1##*/}" == omp.real ]]; then
-        local arg flag value i resume_target="" live mode="" continue_target=""
+        local arg flag value i resume_target="" live mode="" message=""
         local resume=false print_only=false no_session=false fork=false import=false
-        local leading=true continue_seen=false
+        local leading=true continue_seen=false unknown_flag=false message_count=0
         local -a omp_argv=("${@:2}")
         for ((i = 0; i < ${#omp_argv[@]}; i++)); do
             arg="${omp_argv[i]}"
-            [[ "$arg" != -- ]] || break
+            if [[ "$arg" == -- ]]; then
+                message_count=$((message_count + ${#omp_argv[@]} - i - 1))
+                message="${omp_argv[i+1]:-}"
+                break
+            fi
             flag="$arg"
             [[ "$arg" != --*=* ]] || flag="${arg%%=*}"
             value=""
@@ -4143,13 +4147,7 @@ cmd_new() {
                 --print|-p) print_only=true ;;
                 --no-session) no_session=true ;;
                 --from-claude|--from-codex) import=true ;;
-                --continue|-c)
-                    # A bare continue can start fresh; the CLI treats a following UUID as a resume.
-                    if ! $continue_seen && [[ "$flag" == "$arg" ]]; then
-                        continue_target="${omp_argv[i+1]:-}"
-                    fi
-                    continue_seen=true
-                    ;;
+                --continue|-c) continue_seen=true ;;
                 --mode|--fork|--cwd|--config|--add-dir|--provider|--model|--smol|--slow|--goal|\
                 --plan|--prewalk-into|--plan-yolo-into|--max-time|--warn-cost|--max-cost|\
                 --service-tier|--reduce-motion|--spinner-interval|--max-fps|--motion|--api-key|\
@@ -4166,7 +4164,11 @@ cmd_new() {
                         --fork) if [[ -n "$value" ]]; then fork=true; else fork=false; fi ;;
                     esac
                     ;;
-                -*) ;;
+                --help|-h|--version|-v|--allow-home|--resume-in-cwd|--no-tools|--no-lsp|--no-pty|\
+                --hide-thinking|--advisor|--wait-async|--external-thinking|--prewalk|--no-prewalk|\
+                --plan-yolo|--print-thoughts|--no-extensions|--no-skills|--no-rules|--no-context-files|\
+                --no-title|--no-ui|--auto-approve|--yolo|--omp-profile-boundary) ;;
+                -?*) unknown_flag=true ;;
                 *)
                     if $leading; then
                         leading=false
@@ -4175,12 +4177,18 @@ cmd_new() {
                             launch) continue ;;
                         esac
                     fi
+                    if [[ "$arg" != @* ]]; then
+                        message="$arg"
+                        message_count=$((message_count + 1))
+                    fi
                     ;;
             esac
         done
-        if ! $resume && [[ "${continue_target,,}" =~ $BOX_SID_RE ]]; then
+        # Bare --continue may start fresh. Only accept its unambiguous single-ID form.
+        if $continue_seen && ! $resume && ! $unknown_flag && (( message_count == 1 )) \
+            && [[ "${message,,}" =~ $BOX_SID_RE ]]; then
             resume=true
-            resume_target="$continue_target"
+            resume_target="$message"
         fi
         # Protocol modes can stay open despite --print. Fork and import create new transcripts.
         local permitted=false
