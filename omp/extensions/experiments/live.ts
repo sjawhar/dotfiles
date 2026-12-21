@@ -2,14 +2,22 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export type LiveExposure = { experiment: string; issueKey: string | null; arm: string; text: string; claimUnknown?: true };
-export type LiveResolver = (root: string | undefined, previous?: LiveExposure) => Promise<LiveExposure>;
+export type LiveAssignment = { experiment: string; issueKey: string | null; arm: string; text: string; claimUnknown?: true };
+export type StaleWindow = { startedAt: string; endedAt: string | null; requests: number };
+export type LiveRequestIntent = Omit<LiveAssignment, "text"> & {
+	surface: "system_prompt"; intendedArm: string; intendedText: string; intendedClaimActive: boolean; stale?: StaleWindow;
+};
+export type LiveResolver = {
+	resolve(root: string | undefined, previousIssueKey?: string | null): Promise<LiveAssignment>;
+	systemPrompt(base: string[], assignment: LiveAssignment): string[];
+};
 export type ReadIssueClaim = (issue: string) => Promise<{ holder: string | null; createdAt: number } | undefined>;
 
 const EXPERIMENT_NAME = /^[a-z0-9-]{1,32}$/;
 const ISSUE_KEY = /^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]*$/;
 const SESSION_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
 const BUCKETS = 10_000;
+const CLAIM_MARKER = "Live instruction trial claim is active.";
 
 function fnv1a32(text: string): number {
 	let hash = 0x811c9dc5;
@@ -124,7 +132,12 @@ export function configureLiveExperiment(setting: string | undefined, warn: (mess
 	if (!setting) return undefined;
 	const phases = parseExperiment(setting);
 	let ledger: LedgerRead | undefined;
-	let cached: { phase: Phase; exposure: LiveExposure } | undefined;
+	let cached: { phase: Phase; exposure: LiveAssignment } | undefined;
+	const texts = [...new Set(phases.flatMap(phase => phase.arms.map(arm => arm.text).filter(Boolean)))];
+	texts.sort((a, b) => b.length - a.length);
+	const passage = texts.length > 0
+		? new RegExp(texts.map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g")
+		: undefined;
 
 	function readCandidates(root: string, previous: string | null): string[] {
 		if (!SESSION_SEGMENT.test(root) || root === "." || root === "..") return [];
@@ -145,8 +158,8 @@ export function configureLiveExperiment(setting: string | undefined, warn: (mess
 		return ledger?.path === path ? ledger.issues : previous ? [previous] : [];
 	}
 
-	return async (root, previous) => {
-		const candidates = root === undefined ? [] : readCandidates(root, previous?.issueKey ?? null);
+	async function resolve(root: string | undefined, previousIssueKey: string | null = null): Promise<LiveAssignment> {
+		const candidates = root === undefined ? [] : readCandidates(root, previousIssueKey);
 		// The CLI journal discovers candidates, but a takeover need not appear in that journal.
 		const claims = await Promise.all(candidates.map(readIssueClaim));
 		const unknown = claims.some(claim => claim === undefined);
@@ -175,8 +188,46 @@ export function configureLiveExperiment(setting: string | undefined, warn: (mess
 			const bucket = BigInt(fnv1a32(String(fnv1a32(name + issueKey))) % BUCKETS) * total;
 			arm = arms.find(candidate => bucket < candidate.cutoff)!;
 		}
-		const exposure: LiveExposure = { experiment: name, issueKey, arm: arm.name, text: arm.text, ...(unknown ? { claimUnknown: true } : {}) };
+		const exposure: LiveAssignment = { experiment: name, issueKey, arm: arm.name, text: arm.text, ...(unknown ? { claimUnknown: true } : {}) };
 		cached = { phase, exposure };
 		return exposure;
+	}
+
+	function systemPrompt(base: string[], { issueKey, text }: LiveAssignment): string[] {
+		let replaced = false;
+		const result: string[] = [];
+		for (const block of base) {
+			if (block === CLAIM_MARKER) continue;
+			const rendered = passage ? block.replace(passage, () => {
+				if (replaced) return "";
+				replaced = true;
+				return text;
+			}) : block;
+			if (rendered !== "" || block === "") result.push(rendered);
+		}
+		if (!replaced && text !== "") result.push(text);
+		if (issueKey !== null) result.push(CLAIM_MARKER);
+		return result;
+	}
+
+	return { resolve, systemPrompt };
+}
+
+export function requestIntent(assignment: LiveAssignment, prepared: LiveAssignment, previous?: LiveRequestIntent): LiveRequestIntent {
+	const { text, ...assigned } = assignment;
+	const intendedClaimActive = prepared.issueKey !== null;
+	let stale = previous?.stale;
+	if (prepared.text !== text || intendedClaimActive !== (assignment.issueKey !== null)) {
+		stale = stale?.endedAt === null
+			? { ...stale, requests: stale.requests + 1 }
+			: { startedAt: new Date().toISOString(), endedAt: null, requests: 1 };
+	} else if (stale?.endedAt === null) {
+		stale = { ...stale, endedAt: new Date().toISOString() };
+	} else if (previous?.issueKey !== assignment.issueKey || previous?.experiment !== assignment.experiment || previous?.arm !== assignment.arm) {
+		stale = undefined;
+	}
+	return {
+		...assigned, surface: "system_prompt", intendedArm: prepared.arm, intendedText: prepared.text, intendedClaimActive,
+		...(stale ? { stale } : {}),
 	};
 }

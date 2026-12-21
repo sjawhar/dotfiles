@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import gateFile from "../experiments/gates.json" with { type: "json" };
 import { draw, ENTRY_TYPE, type ExperimentRecord, FEATURES, resolve, resolveGates, rootSessionId } from "../experiments/gates";
-import { configureLiveExperiment } from "../experiments/live";
+import { configureLiveExperiment, type LiveRequestIntent } from "../experiments/live";
 import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 
 // The entry imports the memory agent's and the judge log's bindings, which import @oh-my-pi/pi-ai; that resolves only inside omp.
@@ -82,7 +82,7 @@ describe("the extension", () => {
 	type Session = { id: string; file: string; entries: Entry[]; kind: "main" | "sub" };
 	type Message = { customType: string; content: string; display?: boolean };
 	type PromptResult = { systemPrompt?: string[]; message?: Message };
-	type ContextContent = string | readonly { type: string; text?: string }[];
+	type ContextMessage = { role: string; content: string };
 	const LIVE_ENV = ["OMP_LIVE_EXPERIMENT", "DISPATCH_STATE_DIR", "DISPATCH_SESSION_ID", "XDG_STATE_HOME", "LEGION_ISSUE"];
 	const BASE_PROMPT = "Keep the base instructions.";
 	const startsAt = "2026-10-01T00:00:00Z";
@@ -152,8 +152,8 @@ describe("the extension", () => {
 				session = next;
 				return emit("session_switch", { type: "session_switch", reason: "resume", previousSessionFile });
 			},
-			beforeAgentStart: () => emit("before_agent_start", {
-				type: "before_agent_start", prompt: "Continue work.", systemPrompt: [BASE_PROMPT],
+			beforeAgentStart: (systemPrompt = [BASE_PROMPT]) => emit("before_agent_start", {
+				type: "before_agent_start", reason: "prompt", prompt: "Continue work.", systemPrompt,
 			}) as Promise<PromptResult | undefined>,
 			toolResult: (command = "./start-work") => emit("tool_result", {
 				type: "tool_result", toolName: "bash", toolCallId: "start-work",
@@ -165,7 +165,7 @@ describe("the extension", () => {
 					{ role: "user", content: "Continue work.", timestamp: 1 },
 					...(stale ? [{ ...stale, role: "custom", timestamp: 2 }] : []),
 				],
-			}) as Promise<{ messages?: { content: ContextContent }[] } | undefined>,
+			}) as Promise<{ messages?: ContextMessage[] } | undefined>,
 			providerRequest: (payload: unknown) => emit("before_provider_request", { type: "before_provider_request", payload }),
 			context: () => emit("context", { type: "context", messages: [{ role: "user", content: "hi", timestamp: 1 }] }),
 			gh: () => emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "gh pr create --fill" } }) as Promise<{ block?: boolean } | undefined>,
@@ -230,14 +230,15 @@ describe("the extension", () => {
 	});
 
 	describe("live Dispatch experiment", () => {
+		const claimMarker = "Live instruction trial claim is active.";
 		const experiment = "live-v1";
 		const armText = { current: "[Live test] Use the written checklist.", rewrite: "[Live test] Report the next decision first." };
 		type Arm = keyof typeof armText;
 		type SessionArms = [Arm, Arm, Arm];
 		type PromptBinding = {
 			entries: readonly Entry[];
-			beforeAgentStart(): Promise<PromptResult | undefined>;
-			nextContext(stale?: Message): Promise<{ messages?: { content: ContextContent }[] } | undefined>;
+			beforeAgentStart(systemPrompt?: string[]): Promise<PromptResult | undefined>;
+			nextContext(stale?: Message): Promise<{ messages?: ContextMessage[] } | undefined>;
 			providerRequest(payload: unknown): Promise<unknown>;
 		};
 		const arms = ["current", "rewrite"] as const;
@@ -318,19 +319,24 @@ describe("the extension", () => {
 		function liveExposures(binding: { entries: readonly Entry[] }) {
 			return binding.entries.flatMap(entry => {
 				if (entry.type !== "custom" || entry.customType !== "experiments") return [];
-				const live = (entry.data as { live?: unknown } | undefined)?.live;
+				const live = (entry.data as { live?: LiveRequestIntent } | undefined)?.live;
 				return live === undefined ? [] : [live];
 			});
 		}
 
-		function expectExposure(binding: { entries: readonly Entry[] }, issueKey: string | null, arm: Arm, expectedExperiment = experiment) {
-			expect(liveExposures(binding).at(-1)).toMatchObject({ experiment: expectedExperiment, issueKey, arm, text: armText[arm] });
+		function expectExposure(binding: { entries: readonly Entry[] }, issueKey: string | null, arm: Arm, expectedExperiment = experiment, intendedArm = arm) {
+			expect(liveExposures(binding).at(-1)).toMatchObject({
+				experiment: expectedExperiment, issueKey, arm, intendedArm, intendedText: armText[intendedArm], surface: "system_prompt",
+			});
 		}
 
 		async function observePrompt(binding: PromptBinding, issueKey: string | null, expectedExperiment = experiment): Promise<Arm> {
 			const result = await binding.beforeAgentStart();
 			const contextual = await binding.nextContext(result?.message);
 			const payload = { system: result?.systemPrompt ?? [BASE_PROMPT], messages: contextual?.messages ?? [] };
+			expect(payload.system).toContain(BASE_PROMPT);
+			expect(payload.system.filter(block => block === claimMarker)).toHaveLength(issueKey === null ? 0 : 1);
+			expect(payload.messages.some(message => message.role === "developer")).toBe(false);
 			const text = JSON.stringify(payload);
 			await binding.providerRequest(payload);
 			expect(text).toContain(BASE_PROMPT);
@@ -408,7 +414,7 @@ describe("the extension", () => {
 				startsAt,
 				arms: [{name:"a", weight:1, text:"one"}, {name:"b", weight:2, text:"two"}, {name:"c", weight:7, text:"three"}],
 			}), () => {}, async () => ({ holder: rootId, createdAt: Date.parse(startsAt) }));
-			expect(await draw?.(rootId)).toMatchObject({ issueKey: "DEMO-659", arm: "c", text: "three" });
+			expect(await draw?.resolve(rootId)).toMatchObject({ issueKey: "DEMO-659", arm: "c", text: "three" });
 		});
 
 		test("weights outside the shared JavaScript integer range are refused", () => {
@@ -437,7 +443,7 @@ describe("the extension", () => {
 			});
 			await root.start();
 			expect(await observePrompt(root, enrolled, name)).toBe(arm);
-			expect(root.issueReads).toEqual([issue]);
+			expect(root.issueReads).toEqual([issue, issue]);
 		});
 
 		test("an issue in a gap receives the last started phase's baseline without enrolling", async () => {
@@ -471,7 +477,7 @@ describe("the extension", () => {
 			});
 			await resumed.start();
 			expect(await observePrompt(resumed, rewriteIssue, holdback)).toBe("current");
-			expect(resumed.issueReads).toEqual([rewriteIssue]);
+			expect(resumed.issueReads).toEqual([rewriteIssue, rewriteIssue]);
 		});
 
 		test.each([
@@ -507,27 +513,139 @@ describe("the extension", () => {
 			expect(root.sent.map(({ message }) => message.content).join("\n")).not.toContain(armText.rewrite);
 		});
 
-		test("a confirmed claim changes the next model input in the same turn", async () => {
+		test("same-run claim and release expose stale system text until a new run corrects it", async () => {
 			const rootId = id(1);
 			const root = await bindLive(rootId);
 			await root.start();
-			expect(JSON.stringify(await root.nextContext())).toContain(armText.current);
-			const stale = { customType: "live-experiment-instructions", content: armText.current };
+			const deliver = async (system: string[] | undefined) => {
+				await root.nextContext();
+				await root.providerRequest({ system });
+			};
+			const first = await root.beforeAgentStart();
 			expect(liveExposures(root)).toEqual([]);
+			await deliver(first?.systemPrompt);
+			expectExposure(root, null, "current");
 
 			appendClaim(rootId, rewriteIssue);
-			await root.toolResult();
-			const contextual = await root.nextContext(stale);
-			const addedText = [
-				...root.sent.filter(entry => entry.deliverAs === "steer").map(entry => entry.message.content),
-				...(contextual?.messages ?? []).map(({ content }) =>
-					typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n")
-				),
-			].join("\n");
-			expect(addedText).toContain(armText.rewrite);
-			expect(addedText).not.toContain(armText.current);
-			await root.providerRequest(contextual);
+			await deliver(first?.systemPrompt);
+			expectExposure(root, rewriteIssue, "rewrite", experiment, "current");
+			const opened = liveExposures(root).at(-1)?.stale;
+			expect(opened).toEqual({ startedAt: expect.any(String), endedAt: null, requests: 1 });
+			await deliver(first?.systemPrompt);
+			expect(liveExposures(root).at(-1)?.stale).toEqual({ startedAt: opened?.startedAt, endedAt: null, requests: 2 });
+
+			const rewrite = await root.beforeAgentStart();
+			expect(rewrite?.systemPrompt).toEqual([BASE_PROMPT, armText.rewrite, claimMarker]);
+			await deliver(rewrite?.systemPrompt);
 			expectExposure(root, rewriteIssue, "rewrite");
+			expect(liveExposures(root).at(-1)?.stale).toEqual({ startedAt: opened?.startedAt, endedAt: expect.any(String), requests: 2 });
+
+			appendClaim(rootId, rewriteIssue, null);
+			await deliver(rewrite?.systemPrompt);
+			expectExposure(root, null, "current", experiment, "rewrite");
+			expect(liveExposures(root).at(-1)?.stale).toEqual({ startedAt: expect.any(String), endedAt: null, requests: 1 });
+			const released = await root.beforeAgentStart();
+			expect(released?.systemPrompt).toEqual([BASE_PROMPT, armText.current]);
+			await deliver(released?.systemPrompt);
+			expectExposure(root, null, "current");
+		});
+
+		test("a late control claim changes the next prepared system prompt and release removes the marker", async () => {
+			const rootId = id(1);
+			const root = await bindLive(rootId);
+			await root.start();
+			const base = [`${BASE_PROMPT}\n\n${armText.current}`];
+			const initial = await root.beforeAgentStart(base);
+			expect(initial?.systemPrompt).toEqual(base);
+			await root.nextContext();
+			await root.providerRequest({ instructions: base[0] });
+			expectExposure(root, null, "current");
+
+			appendClaim(rootId, currentIssue);
+			await root.nextContext();
+			await root.providerRequest({ instructions: base[0] });
+			expect(liveExposures(root).at(-1)).toMatchObject({
+				issueKey: currentIssue, arm: "current", intendedText: armText.current, intendedClaimActive: false,
+				stale: { endedAt: null, requests: 1 },
+			});
+			const enrolled = await root.beforeAgentStart(base);
+			expect(enrolled?.systemPrompt).toEqual([...base, claimMarker]);
+			await root.nextContext();
+			await root.providerRequest({ instructions: enrolled!.systemPrompt!.join("\n\n") });
+			expect(liveExposures(root).at(-1)).toMatchObject({
+				issueKey: currentIssue, arm: "current", intendedText: armText.current, intendedClaimActive: true,
+				stale: { endedAt: expect.any(String), requests: 1 },
+			});
+
+			appendClaim(rootId, currentIssue, null);
+			const released = await root.beforeAgentStart(enrolled?.systemPrompt);
+			expect(released?.systemPrompt).toEqual(base);
+			await root.nextContext();
+			await root.providerRequest({ instructions: released!.systemPrompt!.join("\n\n") });
+			expect(liveExposures(root).at(-1)).toMatchObject({
+				issueKey: null, arm: "current", intendedText: armText.current, intendedClaimActive: false,
+			});
+		});
+
+		test("arm text in a request cannot create an intention without an agent-start preparation", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId);
+			await root.start();
+			await root.nextContext();
+			await root.providerRequest({ instructions: armText.rewrite });
+			expect(liveExposures(root)).toEqual([]);
+		});
+
+		test("request journal records intended system text independently of the wire payload", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId);
+			await root.start();
+			expect((await root.beforeAgentStart())?.systemPrompt).toEqual([BASE_PROMPT, armText.rewrite, claimMarker]);
+			await root.nextContext();
+			expect(liveExposures(root)).toEqual([]);
+			await root.providerRequest({ previous_response_id: "resp_old", input: [{ role: "user", content: "Continue." }] });
+			expect(liveExposures(root)).toEqual([{
+				experiment, issueKey: rewriteIssue, arm: "rewrite", surface: "system_prompt",
+				intendedArm: "rewrite", intendedText: armText.rewrite, intendedClaimActive: true,
+			}]);
+		});
+
+		test("replacing the baseline keeps its position and surrounding bytes, even with overlapping arm text", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId, { setting: JSON.stringify({
+				...primaryPhase, arms: [{ name: "current", weight: 1, text: "Keep notes." }, { name: "rewrite", weight: 1, text: "Keep notes. Use a checklist." }],
+			}) });
+			await root.start();
+			const prompt = ["Before\nKeep notes.\nAfter", "Unrelated block", "Keep notes."];
+			const prepared = await root.beforeAgentStart(prompt);
+			expect(prepared?.systemPrompt).toEqual(["Before\nKeep notes. Use a checklist.\nAfter", "Unrelated block", claimMarker]);
+			expect(prompt).toEqual(["Before\nKeep notes.\nAfter", "Unrelated block", "Keep notes."]);
+		});
+
+		test("an empty assigned passage removes baseline text instead of adding a message", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId, { setting: JSON.stringify({
+				...primaryPhase, arms: [{ name: "current", weight: 1, text: armText.current }, { name: "rewrite", weight: 1, text: "" }],
+			}) });
+			await root.start();
+			const prepared = await root.beforeAgentStart([BASE_PROMPT, armText.current]);
+			expect(prepared?.systemPrompt).toEqual([BASE_PROMPT, claimMarker]);
+			expect(await root.nextContext()).toBeUndefined();
+			await root.providerRequest({ system: prepared?.systemPrompt });
+			expect(liveExposures(root).at(-1)).toMatchObject({ arm: "rewrite", intendedArm: "rewrite", intendedText: "", intendedClaimActive: true, surface: "system_prompt" });
+		});
+
+		test("without a live declaration the system prompt and exposure journal are unchanged", async () => {
+			const root = await bind(allOff);
+			await root.start();
+			expect(await root.beforeAgentStart([BASE_PROMPT, armText.current])).toBeUndefined();
+			expect(await root.nextContext()).toBeUndefined();
+			await root.providerRequest({ system: [BASE_PROMPT, armText.current] });
+			expect(liveExposures(root)).toEqual([]);
 		});
 
 		test("a child uses its root's claim even when its own session has a different one", async () => {
