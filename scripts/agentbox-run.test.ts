@@ -136,6 +136,7 @@ describe("movedRefusal", () => {
 			["omp", "--resume", transcript],
 			["omp", `--resume=${transcript}`],
 			["omp", "-r", sid],
+			["omp", "-c", sid.toUpperCase()],
 			["omp", "--session", sid.slice(0, 13)],
 		]) {
 			expect(movedRefusal(argv, home, "oldbox")).toContain("moved to sami-devbox at 2026-11-02T12:00:00Z");
@@ -191,6 +192,8 @@ describe("dispatchEnv", () => {
 		const env = dispatchEnv(["omp", "--resume", transcript], { HOME: h, PATH: "/usr/bin:/bin" });
 		expect(env).toEqual({ DISPATCH_HOST: "omp", ENVOY_CONFIG_FILE: envoy, DISPATCH_SESSION_ID: sid, PATH: `${bin}:/usr/bin:/bin` });
 		expect(dispatchEnv(["omp", "-r", sid], { HOME: h, PATH: "/bin" }).DISPATCH_SESSION_ID).toBe(sid);
+		expect(dispatchEnv(["omp", "--continue", sid], { HOME: h, PATH: "/bin" }).DISPATCH_SESSION_ID).toBe(sid);
+		expect(dispatchEnv(["omp", "--continue", "summarize"], { HOME: h, PATH: "/bin" }).DISPATCH_SESSION_ID).toBeUndefined();
 	});
 
 	test("a value already set wins, and nothing is invented", () => {
@@ -373,7 +376,7 @@ describe("the runner's restart", () => {
 			fs.writeFileSync(dsn, "postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable");
 			const file = path.join(home, fileName);
 			fs.writeFileSync(path.join(home, "bin/psql"),
-				`#!/bin/sh\ncat >/dev/null\n${present ? `printf '%s\\n' '${JSON.stringify([file, 100])}'` : "exit 0"}\n`,
+				`#!/bin/sh\ncat >/dev/null\n${present ? `printf '%s\\n' '${JSON.stringify([file, 100, 1])}'` : "exit 0"}\n`,
 				{ mode: 0o755 });
 			return { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsn };
 		});

@@ -69,9 +69,10 @@ elif 'INSERT INTO public.omp_session_files' in query:
         rows[path] = int(mtime)
     table.write_text(json.dumps(rows))
 else:
+    sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     for path, mtime in rows.items():
         if "'" + path + "'" in query:
-            print(json.dumps([path, mtime]))
+            print(json.dumps([path, mtime, sizes.get(path, 2**40)]))
 ''')
     rows = tmp_path / "rows.json"
     _ = rows.write_text("{}")
@@ -203,6 +204,34 @@ def test_unnamed_resume_can_pick_a_newer_sql_session(launch: Fixture, flag: str)
     got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
     assert got.returncode == 0, got.stderr
     assert got.stdout.splitlines()[-1] == "1"
+
+
+@pytest.mark.parametrize("flag", ["--continue", "-c"])
+def test_named_continue_adopts_by_id_outside_the_working_directory(launch: Fixture, flag: str) -> None:
+    run, _, transcript, child, rows, _ = launch
+    got = run(flag, SID)
+    assert got.returncode == 0, got.stderr
+    assert list(cast(dict[str, int], json.loads(rows.read_text()))) == [str(child), str(transcript)]
+    assert got.stdout.splitlines()[-1] == "1"
+
+
+@pytest.mark.parametrize("flag", ["--continue", "--resume"])
+@pytest.mark.parametrize("change", ["mtime", "size"])
+def test_unnamed_resume_refuses_stale_sql_even_when_another_row_is_newer(
+    launch: Fixture, flag: str, change: str,
+) -> None:
+    run, _, transcript, _, rows, _ = launch
+    stat = transcript.stat()
+    mtime = stat.st_mtime_ns // 1_000_000
+    other = transcript.with_name("2026-12-21T00-00-01-000Z_01a1f00d-0000-7000-8000-00000000a002.jsonl")
+    original = json.dumps({str(transcript): mtime - 60_000 if change == "mtime" else mtime,
+                           str(other): mtime + 60_000})
+    _ = rows.write_text(original)
+    got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent),
+              ROW_LENGTHS=json.dumps({str(transcript): stat.st_size - (change == "size")}))
+    assert got.returncode == 3 and str(transcript) in got.stderr
+    assert "reconcil" in got.stderr
+    assert rows.read_text() == original and got.stdout == ""
 
 
 @pytest.mark.parametrize("child_exists", [True, False])

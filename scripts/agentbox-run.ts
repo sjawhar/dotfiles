@@ -274,12 +274,18 @@ function wakeOverEnvoy(sid: string): void {
 // Returns the refusal, or undefined when the launch may go ahead.
 export function movedRefusal(argv: string[], home: string, machine: string): string | undefined {
 	let target: string | undefined;
+	let continueTarget: string | undefined;
 	for (let i = 1; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--") break;
 		if (/^(--resume|-r|--session|--restore|--session-id)$/.test(arg) && i + 1 < argv.length) target = argv[i + 1];
 		else if (/^(--resume|--session|--restore|--session-id)=/.test(arg)) target = arg.slice(arg.indexOf("=") + 1);
+		else if (!continueTarget && (arg === "--continue" || arg === "-c")) {
+			const next = argv[i + 1]?.toLowerCase();
+			if (next && SESSION_UUID.test(next)) continueTarget = next;
+		}
 	}
+	target ||= continueTarget;
 	if (!target) return undefined;
 	const index = `${home}/.omp/agentbox-moved`;
 	const markers: string[] = [];
@@ -417,17 +423,23 @@ export function dispatchEnv(argv: string[], env: Record<string, string | undefin
 		if (fs.existsSync(file)) out.ENVOY_CONFIG_FILE = file;
 	}
 	if (!env.DISPATCH_SESSION_ID) {
+		let continueTarget: string | undefined;
 		for (let i = 1; i < argv.length; i++) {
 			const arg = argv[i];
 			if (arg === "--") break;
 			let value: string | undefined;
 			if (/^(--resume|-r|--session|--restore|--session-id)$/.test(arg) && i + 1 < argv.length) value = argv[i + 1];
 			else if (/^(--resume|--session|--restore|--session-id)=/.test(arg)) value = arg.slice(arg.indexOf("=") + 1);
+			else if (!continueTarget && (arg === "--continue" || arg === "-c")) {
+				const next = argv[i + 1]?.toLowerCase();
+				if (next && SESSION_UUID.test(next)) continueTarget = next;
+			}
 			if (value === undefined) continue;
 			const id = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/.exec(value)?.[1] ??
 				/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(value)?.[1];
 			if (id) out.DISPATCH_SESSION_ID = id;
 		}
+		if (!out.DISPATCH_SESSION_ID && continueTarget) out.DISPATCH_SESSION_ID = continueTarget;
 	}
 	const bin = `${dotfiles}/omp/plugins/node_modules/@sjawhar/pi-envoy/bin`;
 	const path = env.PATH ?? "";

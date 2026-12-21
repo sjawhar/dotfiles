@@ -4144,12 +4144,14 @@ cmd_new() {
         fi
     fi
     if [[ "$1" == omp ]]; then
-        local a prev="" resume_target="" live
+        local a prev="" resume_target="" continue_target="" live
         for a in "$@"; do
             [[ "$a" == -- ]] && break
             case "$prev" in
                 --resume|-r|--session|--restore|--session-id)
                     [[ "$a" == -* ]] || resume_target="$a" ;;
+                --continue|-c)
+                    if [[ "${a,,}" =~ $BOX_SID_RE ]]; then continue_target="${a,,}"; fi ;;
             esac
             case "$a" in
                 --resume=*|--session=*|--restore=*|--session-id=*) resume_target="${a#*=}"; is_resume=1 ;;
@@ -4157,6 +4159,7 @@ cmd_new() {
             esac
             prev="$a"
         done
+        resume_target="${resume_target:-$continue_target}"
         # The session this box resumes, for its record and for its enrollment (BOX_RESUME_SID).
         if [[ -n "$resume_target" ]]; then
             resume_sid="$(basename "$resume_target")"

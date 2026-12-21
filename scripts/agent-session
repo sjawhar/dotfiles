@@ -95,6 +95,7 @@ if [[ "${agent##*/}" == omp ]]; then
     }
     prev="" target="" target_index=-1 target_option="" resume=0
     session_dir="" profile="" session_cwd="$PWD"
+    continue_target="" continue_index=-1
     index=-1
     for arg in "$@"; do
         index=$((index + 1))
@@ -102,6 +103,11 @@ if [[ "${agent##*/}" == omp ]]; then
         case "$prev" in
             --resume|-r|--session|--restore|--session-id)
                 if [[ "$arg" != -* ]]; then target="$arg"; target_index="$index"; target_option=""; fi ;;
+            --continue|-c)
+                # omp normalizes a whole UUID after --continue to an explicit resume.
+                if [[ "${arg,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+                    continue_target="${arg,,}"; continue_index="$index"
+                fi ;;
             --session-dir) session_dir="$arg" ;;
             --profile) profile="$arg" ;;
             --cwd) session_cwd="$arg" ;;
@@ -116,6 +122,9 @@ if [[ "${agent##*/}" == omp ]]; then
         esac
         prev="$arg"
     done
+    if [[ -z "$target" && -n "$continue_target" ]]; then
+        target="$continue_target"; target_index="$continue_index"; target_option=""
+    fi
     if [[ -n "$target" ]]; then
         if [[ "$target" == *.jsonl ]]; then
             moved_refuse "${target%.jsonl}/agentbox-moved"
@@ -295,8 +304,10 @@ if [[ "${agent##*/}" == omp ]]; then
                 launch_argv=("$@")
                 if [[ "$target_option" == --session-id= ]]; then
                     target_option=--resume=
-                elif [[ -z "$target_option" && "${launch_argv[target_index-1]}" == --session-id ]]; then
-                    launch_argv[target_index-1]=--resume
+                elif [[ -z "$target_option" ]]; then
+                    case "${launch_argv[target_index-1]}" in
+                        --session-id|--continue|-c) launch_argv[target_index-1]=--resume ;;
+                    esac
                 fi
                 launch_argv[target_index]="$target_option$adopted"
                 set -- "${launch_argv[@]}"

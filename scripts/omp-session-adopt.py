@@ -108,7 +108,7 @@ def indexed_paths(dsn: str, sid: str) -> list[Path]:
     ]
 
 
-def mtimes(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Path, int]:
+def store_rows(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Path, tuple[int, int]]:
     names = ",".join(quote(str(path)) for path in paths)
     lock = ""
     if root is not None:
@@ -116,11 +116,11 @@ def mtimes(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Path, 
         key = quote(match[1] if match else str(root))
         lock = lock_sql("(SELECT coalesce((SELECT session_id FROM public.omp_session_files_ids "
                         + f"WHERE path = {quote(str(root))}), {key}))")
-    result: dict[Path, int] = {}
-    for line in sql(dsn, lock + "SELECT json_build_array(path, mtime_ms) FROM public.omp_session_files "
-                        + f"WHERE path IN ({names});"):
-        path, mtime = cast(tuple[str, int], json.loads(line))
-        result[Path(path)] = mtime
+    result: dict[Path, tuple[int, int]] = {}
+    for line in sql(dsn, lock + "SELECT json_build_array(path, mtime_ms, coalesce(byte_len, octet_length(content))) "
+                        + f"FROM public.omp_session_files WHERE path IN ({names});"):
+        path, mtime, size = cast(tuple[str, int, int], json.loads(line))
+        result[Path(path)] = (mtime, size)
     return result
 
 
@@ -137,9 +137,15 @@ def load_importer() -> Importer:
     return cast(Importer, cast(object, module))
 
 
-def ensure_unchanged(path: Path, st: os.stat_result, stored_ms: int) -> None:
+def ensure_unchanged(path: Path, st: os.stat_result, stored: tuple[int, int]) -> None:
+    stored_ms, stored_bytes = stored
     if st.st_mtime_ns // 1_000_000 > stored_ms:
-        raise Refusal(f"{path} is newer than its SQL row; run omp --resume with the SQL transcript only after reconciling the local file and the stored conversation")
+        reason = "newer than"
+    elif st.st_size > stored_bytes:
+        reason = "larger than"
+    else:
+        return
+    raise Refusal(f"{path} is {reason} its SQL row; run omp --resume only after reconciling the local file and the stored conversation")
 
 
 def project_dirs(cwd: Path, root: Path) -> list[Path]:
@@ -162,12 +168,15 @@ def project_dirs(cwd: Path, root: Path) -> list[Path]:
 def check_recent(dsn: str, cwd: Path, custom_dir: Path | None, profile: str | None) -> Path:
     dirs = [Path(os.path.abspath(custom_dir))] if custom_dir else project_dirs(cwd, session_root(profile))
     local = {
-        path: path.stat().st_mtime_ns // 1_000_000
+        path: path.stat()
         for directory in dirs
         for path in directory.glob("*.jsonl")
         if NAME.fullmatch(path.name) and path.is_file()
     }
     if local:
+        stored = store_rows(dsn, list(local))
+        for path, row in stored.items():
+            ensure_unchanged(path, local[path], row)
         matches: list[str] = []
         for directory in dirs:
             start, end = quote(f"{directory}/"), quote(f"{directory}0")
@@ -175,12 +184,10 @@ def check_recent(dsn: str, cwd: Path, custom_dir: Path | None, profile: str | No
                            + f" AND strpos(substr(path, {len(str(directory)) + 2}), '/') = 0)")
         newest_sql = int(sql(dsn, "SELECT coalesce(max(mtime_ms), 0) FROM public.omp_session_files WHERE "
                              + " OR ".join(matches) + ";")[0])
-        candidates = [path for path, mtime in local.items() if mtime > newest_sql]
-        if candidates:
-            stored = mtimes(dsn, candidates)
-            newest = max((path for path in candidates if path not in stored), key=local.__getitem__, default=None)
-            if newest is not None:
-                raise Refusal(f"unnamed resume would skip a newer file-backed session; run omp --resume {shlex.quote(str(newest))}")
+        newer = ((st.st_mtime_ns, path) for path, st in local.items()
+                 if path not in stored and st.st_mtime_ns // 1_000_000 > newest_sql)
+        if latest := max(newer, default=None):
+            raise Refusal(f"unnamed resume would skip a newer file-backed session; run omp --resume {shlex.quote(str(latest[1]))}")
     return dirs[0]
 
 
@@ -200,7 +207,7 @@ class ImportStream:
 def adopt(dsn: str, root: Path) -> None:
     children = sorted(p for p in root.with_suffix("").rglob("*.jsonl") if p.is_file())
     stats = {p: p.stat() for p in [*children, root]}
-    stored = mtimes(dsn, list(stats), root)
+    stored = store_rows(dsn, list(stats), root)
     for path in stats:
         if path in stored:
             ensure_unchanged(path, stats[path], stored[path])
@@ -301,7 +308,7 @@ def main() -> int:
             return 0
         if args.mode == "stored":
             path = Path(args.target)
-            stored = mtimes(dsn, [path]).get(path)
+            stored = store_rows(dsn, [path]).get(path)
             if stored is None:
                 return 1
             if path.is_file():
