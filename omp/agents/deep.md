@@ -2,8 +2,8 @@
 name: deep
 description: |
   Implementation and debugging specialist. Use for writing code, fixing bugs, and working
-  through a task list. Its model falls back to Anthropic Opus on failure or quota, so a turn can
-  be served under Anthropic's policy; content that must not reach Anthropic goes to sol or astra.
+  through a task list. It runs GPT-6.2 Sol (`@slow`) with no Claude fallback: when every OpenAI
+  route fails it refuses. For Anthropic-backed implementation, use `task`.
 model:
   - "@slow"
 tools: read, edit, write, glob, grep, bash, todo, task
