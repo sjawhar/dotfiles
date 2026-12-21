@@ -25,13 +25,13 @@ jobs:
       # sami-devbox's tools (.github/actions/dev-box-tools says which, and how), and the pins of
       # mise.toml the shims hand their calls to (test_shim_moved_home.py runs each one through its
       # shim): jj, knives, gh, tmux, pulumi, the Azure CLI, omp, secrets, ctx, codex (with node) and
-      # basedpyright.
+      # basedpyright, and Gitleaks for the local bare-repository push tests.
       - uses: ./.github/actions/dev-box-tools
         with:
           tools: >-
             github:sjawhar/jj github:sjawhar/knives gh github:sjawhar/tmux-builds pulumi pipx:azure-cli
-            github:sjawhar/oh-my-pi secrets github:sjawhar/ctx-memory node npm:@openai/codex npm:basedpyright
-          binaries: jj knives gh tmux pulumi az omp secrets ctx node codex basedpyright
+            github:sjawhar/oh-my-pi secrets github:sjawhar/ctx-memory node npm:@openai/codex npm:basedpyright gitleaks
+          binaries: jj knives gh tmux pulumi az omp secrets ctx node codex basedpyright gitleaks
       # shims/tests/bounded_launch.py's BoundedTestCase.launch, which the shim tests that start a command under a task
       # limit use, runs it in a transient scope of the user's systemd manager (`systemd-run --user --scope`) under a
       # task limit.

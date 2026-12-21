@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# private-names-pre-push: a git pre-push hook that refuses a push to github.com/cybermonklabs/legion,
+# a public repository, when the commits it would send name a private name of the deployment.
+#
+# gitleaks reads the deployment's rules from PRIVATE_NAMES_GITLEAKS_CONFIG, else from
+# ${XDG_CONFIG_HOME:-$HOME/.config}/gitleaks/private-names.toml. Not GITLEAKS_CONFIG, which every
+# gitleaks run reads, so a secrets scan run by hand keeps gitleaks' own rules. With no readable
+# rules file a push to that repository is refused: a check that cannot see its rules does not pass.
+#
+# For each pushed ref that sends commits, `gitleaks git` reads the lines each new commit adds, and
+# `gitleaks stdin` reads what that does not: the new commits' messages, the paths they touch, and
+# the local and remote ref names. The new commits are those the pushed commit reaches and neither the
+# remote's old tip nor the guarded repository's known commits do (below). A merge is read as its
+# difference from git's own automatic merge (--remerge-diff, git 2.36+): a line its author added is
+# read, the already public lines a clean merge brings in are not. A deletion sends nothing.
+# A finding, or any gitleaks or git error, refuses the push; git then sends nothing. `gitleaks git`
+# exits 0 when the git it runs fails (a bad object, a partial clone's failed fetch) and logs that at
+# ERR, so any ERR or FTL line it logs refuses too; a finding logs at WRN.
+# gitleaks always reads a .gitleaksignore at the checkout's root, and has no switch to stop it; the
+# guarded repository commits none.
+#
+# git runs it as: <hook> <remote> <url>, with one "<local ref> <local oid> <remote ref> <remote oid>"
+# line per ref on standard input.
+set -euo pipefail
+
+# The guarded repository, github.com/cybermonklabs/legion, also under its former name sjawhar/legion,
+# which GitHub redirects to it; in any case, with or without .git: over https, ssh (also through
+# ssh.github.com), git or scp form, whose host must be github.com itself; or a local path or file://
+# URL that ends that way, which tests use. A path below another host does not match, and neither
+# does an ssh host alias from ~/.ssh/config.
+guarded() {
+  local re='^(https?://([^/@]+@)?github\.com(:[0-9]+)?/|ssh://([^/@]+@)?(ssh\.)?github\.com(:[0-9]+)?/|git://github\.com/|([^/@:]+@)?github\.com:|(file://)?/(.*/)?github\.com/)(cybermonklabs|sjawhar)/legion(\.git)?/?$'
+  local hit=1
+  shopt -s nocasematch
+  [[ $1 =~ $re ]] && hit=0
+  shopt -u nocasematch
+  return "$hit"
+}
+
+remote=${1:?usage: private-names-pre-push <remote> <url>}
+url=${2:?usage: private-names-pre-push <remote> <url>}
+guarded "$url" || exit 0
+# The URL as messages show it: an https or ssh URL can carry a credential before its host.
+shown=$url
+if [[ $url == *://*@* ]]; then shown="${url%%://*}://${url#*@}"; fi
+
+rules=${PRIVATE_NAMES_GITLEAKS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/gitleaks/private-names.toml}
+if [[ ! -r $rules ]]; then
+  echo "private-names: no rules file at $rules, so nothing was sent to $shown." >&2
+  echo "private-names: to fix it, copy the deployment's private-names gitleaks rules there, then push again:" >&2
+  echo "  install -D -m 0644 <the deployment's private-names rules file> \"$rules\"" >&2
+  exit 1
+fi
+
+# Commits the guarded repository already holds are not read again. A named remote that fetches from
+# it holds them in its tracking refs. Any other push asks the repository for its branch and tag tips:
+# another remote's tracking refs can hold a commit the guarded repository has never seen.
+fetch_url=$(git config --get "remote.$remote.url" || true)
+known_refs=()
+known_tips=()
+if [[ -n $fetch_url ]] && guarded "$fetch_url"; then
+  known_refs=(--remotes="$remote")
+else
+  tips=$(git ls-remote --refs --heads --tags "$url") || {
+    echo "private-names: could not read $shown's branches, so nothing was sent to it." >&2
+    exit 1
+  }
+  # One batched lookup, never a lazy fetch: in a partial clone a lookup of each of thousands of
+  # missing tips would fetch each from the remote. A tip this clone lacks excludes nothing.
+  found=$(while read -r oid _; do printf '%s^{commit}\n' "$oid"; done <<< "$tips" |
+    GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)') || {
+    echo "private-names: could not look up $shown's branches here, so nothing was sent to it." >&2
+    exit 1
+  }
+  while read -r oid kind; do
+    if [[ $kind == commit ]]; then known_tips+=("$oid"); fi
+  done <<< "$found"
+fi
+
+gitleaks_flags=(--no-banner --no-color --redact --verbose --log-level=warn --config="$rules")
+# A line's own gitleaks:allow marker exempts nothing: the pusher would be the one who wrote it.
+gitleaks_flags+=(--ignore-gitleaks-allow)
+
+zero=$(git hash-object --stdin < /dev/null | tr '[:xdigit:]' 0)
+refused=0
+while read -r local_ref local_oid remote_ref remote_oid; do
+  [[ $local_oid == "$zero" ]] && continue
+  exclude=("${known_tips[@]}")
+  if [[ $remote_oid != "$zero" ]] && GIT_NO_LAZY_FETCH=1 git cat-file -e "$remote_oid^{commit}" 2> /dev/null; then
+    exclude+=("$remote_oid")
+  fi
+  # The excluded tips go on standard input: the guarded repository has tens of thousands of them,
+  # more than one argument can hold.
+  sent=$(if ((${#exclude[@]})); then printf '^%s\n' "${exclude[@]}"; fi |
+    git rev-list --stdin "$local_oid" --not "${known_refs[@]}") || {
+    echo "private-names: could not list the commits $local_ref would send, so nothing was sent to $shown." >&2
+    exit 1
+  }
+  commits=()
+  [[ -n $sent ]] && mapfile -t commits <<< "$sent"
+  for ((i = 0; i < ${#commits[@]}; i += 500)); do
+    # Its log lines are kept to read the level; its findings go on to standard error as they come.
+    # Configuration and attributes must not change the patch text gitleaks reads: an external diff,
+    # a textconv driver, colour codes, or a `-diff` attribute that shows a file as binary.
+    log=$(gitleaks git "${gitleaks_flags[@]}" \
+      --log-opts="--no-ext-diff --no-textconv --no-color --text --remerge-diff --no-walk ${commits[*]:i:500}" . \
+      2>&1 >&3 < /dev/null) || refused=1
+    if [[ -n $log ]]; then printf '%s\n' "$log" >&2; fi
+    if grep -qE '^[^ ]* (ERR|FTL) ' <<< "$log"; then refused=1; fi
+  done 3>&2
+  # Inside a `||` list errexit is off, so each git failure exits the group itself, and pipefail
+  # then refuses the push.
+  {
+    if ((${#commits[@]})); then
+      printf '%s\n' "${commits[@]}" | git log --stdin --no-walk --no-color --remerge-diff --format=%B --name-only || exit 1
+    fi
+    printf '%s\n%s\n' "$local_ref" "$remote_ref"
+  } | gitleaks stdin "${gitleaks_flags[@]}" || refused=1
+done
+if ((refused)); then
+  echo "private-names: the finding above names a private name, so nothing was sent to $shown." >&2
+  echo "private-names: rewrite the commit, message, path or branch name and push again." >&2
+fi
+exit "$refused"

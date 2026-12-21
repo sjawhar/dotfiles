@@ -157,6 +157,13 @@ class AgentboxDirs(unittest.TestCase):
         self.assertNotIn(f"{self.lane}:{self.lane}:ro", self.binds_of(args))
         self.assertEqual(self.workdir_of(args), str(self.lane))
 
+    def test_gitleaks_config_is_bound_read_only_into_each_new_box(self) -> None:
+        rules_dir = self.home / ".config" / "gitleaks"
+        rules_dir.mkdir()
+        args = self.run_args_of("--dir", str(self.lane))
+        self.assertEqual([bind for bind in self.binds_of(args) if str(rules_dir) in bind],
+                         [f"{rules_dir}:{rules_dir}:ro"])
+
     def test_every_named_directory_is_bound_and_the_first_is_the_working_directory(self) -> None:
         args = self.run_args_of("--dir", str(self.lane), "--dir", str(self.scratch))
         binds = self.binds_of(args)

@@ -160,9 +160,14 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   Shared configuration and SSH state are writable. `/mnt/durable/<host-user>` is bound when present;
   other host paths (trees under `/mnt/nvme/<host-user>`) only through a named or inferred `--dir`. The box keeps its own home and `/tmp`.
   Docker state is a complete host snapshot in that private home. A later host Docker login needs a new box.
-  A shared home path that is a link into `~/.dotfiles` (`~/.gitconfig`) is the same link in the box, so the box
-  reads the live file: each move of the checkout and each `git config --global` replaces that file.
+  The launcher preserves home symlinks that point into `~/.dotfiles` instead of binding their
+  target files. The session image can replace `~/.gitconfig` with its own configuration on startup.
   Own-host GitHub and Azure configuration is visible. App/machine defaults and existing login approvals stay unchanged.
+  The host's `~/.config/gitleaks` is mounted read-only if it exists when a box starts.
+  Install the Legion push rules there before launching the box.
+  The box image runs the private-names check through Legion's Git wrapper even on Git older than
+  2.54. If the base image does not carry the scanner, the box image adds it ahead of the inherited
+  pre-push checks.
 - **The user.** The session runs as `ubuntu` (uid 1000). To host daemons a box process is a subordinate uid,
   not yours, which is why the session bus, tmux and the metadata service reach the box through relays.
 - **Metadata service.** A relay on the box network's gateway reaches `169.254.169.254`. On a Google

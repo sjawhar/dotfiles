@@ -1,0 +1,11 @@
+#!/bin/sh
+# Both checks consume Git's proposed updates. Run the private-name check first,
+# then give the inherited hook the same bytes and arguments on success.
+set -eu
+
+hooks=${0%/*}
+updates=$(mktemp)
+trap 'rm -f -- "$updates"' EXIT
+cat > "$updates"
+"$hooks/private-names" "$@" < "$updates"
+"$hooks/pre-push.base" "$@" < "$updates"

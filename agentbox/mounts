@@ -81,6 +81,7 @@ rw .config/secretsd
 rw .config/sops
 rw .config/ctx
 rw .config/mailbox
+ro .config/gitleaks
 # the model-spend endpoint, tags and session files (scripts/agent-spend-env.sh), so box sessions export too
 rw .config/agent-spend
 # the transcript store's endpoint and reader/writer logins, so `tq` and the audits that read it work in a box
