@@ -286,14 +286,14 @@ install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugi
 
 # Vendor checkouts behind the skills-sources.json pools.
 # Our fork of compound-engineering: `sami` branch = the compound-engineering-v*
-# release tag plus fork-local patches (ce-simplify-code reviews on top-tier
-# GPT agents, not the Sonnet class; ce-babysit-pr's pr-snapshot reads a stack its
+# release tag plus fork-local patches (ce-simplify-code reviews on the `sol`
+# agent, a top-tier GPT model, not the Sonnet class; ce-babysit-pr's pr-snapshot reads a stack its
 # token cannot read as no stack; ce-test-browser waits on text with agent-browser
 # 0.45.0). This pins compound-engineering-v3.41.0 with those changes. For an upstream version bump,
 # rebase the release on its new tag, run `bun run test`, publish, and re-pin here.
 # Check that skills.ignoredSkills in omp/config.yml still names shipped skills
 # and compare the skill catalogs before adopting the new tag.
-ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 89b4d12135fa8328775ecced0f53b4b271a5b750
+ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 992910f5c498ceb70f682dc8b62cd64140e99d9d
 if [ -d "${DOTFILES_DIR}/vendor/compound-engineering/.git" ]; then
     git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote get-url upstream &>/dev/null || \
         git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote add upstream https://github.com/EveryInc/compound-engineering-plugin.git
