@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Import one file-backed omp session before its first SQL resume; never replace a row."""
+"""Check or adopt file-backed omp session trees before SQL launches; never replace a row."""
 
 import argparse
 import importlib.machinery
@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -108,8 +109,13 @@ def indexed_paths(dsn: str, sid: str) -> list[Path]:
     ]
 
 
-def store_rows(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Path, tuple[int, int]]:
+def store_rows(dsn: str, paths: list[Path], root: Path | None = None,
+               dirs: list[Path] | None = None) -> dict[Path, tuple[int, int]]:
     names = ",".join(quote(str(path)) for path in paths)
+    matches = [f"path IN ({names})"] if names else []
+    for directory in dirs or ():
+        start, end = quote(f"{directory}/"), quote(f"{directory}0")
+        matches.append(f"(path COLLATE \"C\" >= {start} AND path COLLATE \"C\" < {end})")
     lock = ""
     if root is not None:
         match = NAME.fullmatch(root.name)
@@ -118,7 +124,7 @@ def store_rows(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Pa
                         + f"WHERE path = {quote(str(root))}), {key}))")
     result: dict[Path, tuple[int, int]] = {}
     for line in sql(dsn, lock + "SELECT json_build_array(path, mtime_ms, coalesce(byte_len, octet_length(content))) "
-                        + f"FROM public.omp_session_files WHERE path IN ({names});"):
+                        + "FROM public.omp_session_files WHERE " + " OR ".join(matches) + ";"):
         path, mtime, size = cast(tuple[str, int, int], json.loads(line))
         result[Path(path)] = (mtime, size)
     return result
@@ -165,30 +171,161 @@ def project_dirs(cwd: Path, root: Path) -> list[Path]:
     return list(dict.fromkeys(dirs))
 
 
-def check_recent(dsn: str, cwd: Path, custom_dir: Path | None, profile: str | None) -> Path:
-    dirs = [Path(os.path.abspath(custom_dir))] if custom_dir else project_dirs(cwd, session_root(profile))
-    local = {
-        path: path.stat()
-        for directory in dirs
-        for path in directory.glob("*.jsonl")
-        if NAME.fullmatch(path.name) and path.is_file()
-    }
-    if local:
-        stored = store_rows(dsn, list(local))
-        for path, row in stored.items():
-            ensure_unchanged(path, local[path], row)
-        matches: list[str] = []
-        for directory in dirs:
-            start, end = quote(f"{directory}/"), quote(f"{directory}0")
-            matches.append(f"(path COLLATE \"C\" >= {start} AND path COLLATE \"C\" < {end}"
-                           + f" AND strpos(substr(path, {len(str(directory)) + 2}), '/') = 0)")
-        newest_sql = int(sql(dsn, "SELECT coalesce(max(mtime_ms), 0) FROM public.omp_session_files WHERE "
-                             + " OR ".join(matches) + ";")[0])
-        newer = ((st.st_mtime_ns, path) for path, st in local.items()
-                 if path not in stored and st.st_mtime_ns // 1_000_000 > newest_sql)
-        if latest := max(newer, default=None):
-            raise Refusal(f"unnamed resume would skip a newer file-backed session; run omp --resume {shlex.quote(str(latest[1]))}")
-    return dirs[0]
+def collect_roots(dirs: list[Path], ids: set[str] | None = None, prefix: str = "") -> list[Path]:
+    roots: list[Path] = []
+    for directory in dirs:
+        try:
+            roots.extend(p for p in directory.iterdir()
+                         if (match := NAME.fullmatch(p.name))
+                         and (ids is None or match[1] in ids or (prefix and match[1].startswith(prefix)))
+                         and p.is_file())
+        except FileNotFoundError:
+            continue
+    return roots
+
+
+def auto_resume(config: Path) -> bool:
+    active = False
+    for path in [config, *(Path(p) for p in os.environ.get("PI_CONFIG_FILES", "").split(":") if p)]:
+        if not path.is_file():
+            continue
+        result = subprocess.run(["yq", "-r", ".autoResume", str(path)], capture_output=True,
+                                text=True, timeout=10, check=False)
+        if result.returncode != 0:
+            raise Refusal(f"cannot read autoResume from {path}; check the profile configuration")
+        if (value := result.stdout.strip()) in ("true", "false"):
+            active = value == "true"
+    return active
+
+
+def find_possible(roots: list[Path], dirs: list[Path], session_root: Path, ids: set[str], prefix: str) -> list[Path]:
+    if not ids and not prefix:
+        return []
+    known = {match[1] for path in roots if (match := NAME.fullmatch(path.name))}
+    if prefix and any(sid.startswith(prefix) for sid in known):
+        prefix = ""
+    if (not ids and not prefix) or not session_root.is_dir():
+        return []
+    return collect_roots([p for p in session_root.iterdir() if p not in dirs and p.is_dir()], ids, prefix)
+
+
+
+def tree_stats(root: Path) -> dict[Path, os.stat_result]:
+    stats: dict[Path, os.stat_result] = {}
+    pending = [root.with_suffix("")]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.name.endswith(".jsonl") and entry.is_file():
+                        stats[Path(entry.path)] = entry.stat()
+        except FileNotFoundError:
+            continue
+    stats[root] = root.stat()
+    return stats
+
+
+def live_ids(candidates: set[str]) -> set[str]:
+    if not candidates:
+        return set()
+    env = os.environ.copy()
+    if Path("/.dockerenv").exists():
+        _ = env.setdefault("OMP_SESSION_LIVE_PROC", "/proc")
+    result = subprocess.run([str(Path(__file__).with_name("omp-session-live")), "--list", "--stdin"],
+                            input="\n".join(candidates) + "\n",
+                            env=env, capture_output=True, text=True, timeout=60, check=False)
+    ids = set(result.stdout.splitlines())
+    if result.returncode != 0 or any(not re.fullmatch(UUID, sid) for sid in ids):
+        raise Refusal("cannot enumerate live sessions; run omp-session-live --list on the host before retrying")
+    return ids
+
+
+def has_moved(path: Path, sid: str, marker_index: Path, machine: str) -> bool:
+    for marker in (marker_index / sid, path.with_suffix("") / "agentbox-moved"):
+        try:
+            if f"from={machine}" in marker.read_text().splitlines():
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Path, dry_run: bool,
+              dirs: list[Path], config: Path | None, may_resume: bool,
+              scan_ranges: list[Path]) -> dict[str, int]:
+    machine = os.environ.get("AGENTBOX_HOST") or socket.gethostname().split(".")[0]
+    counts = dict(trees=len(roots), files=0, ready=0, stored=0, live=0, moved=0, conflicts=0, adopted=0)
+    trees: dict[Path, dict[Path, os.stat_result]] = {}
+    names: dict[str, list[Path]] = {}
+    for root in roots:
+        match = NAME.fullmatch(root.name)
+        if match and has_moved(root, match[1], marker_index, machine):
+            if root == named:
+                raise Refusal(f"{root} moved off this machine; resume it on the destination in its agentbox-moved marker")
+            counts["moved"] += 1
+            continue
+        if match:
+            names.setdefault(match[1], []).append(root)
+        trees[root] = tree_stats(root)
+    duplicates = {sid: paths for sid, paths in names.items() if len(paths) > 1}
+    if duplicates:
+        if not dry_run:
+            sid, copies = next(iter(duplicates.items()))
+            raise duplicate_refusal(sid, copies)
+        counts["duplicate_ids"] = len(duplicates)
+    paths = list(dict.fromkeys(path for stats in trees.values() for path in stats))
+    counts["files"] = len(paths)
+    ranges = tuple(f"{directory}/" for directory in scan_ranges)
+    exact = [path for path in paths if not str(path).startswith(ranges)] if ranges else paths
+    stored = store_rows(dsn, exact, dirs=scan_ranges) if paths else {}
+    pending: list[Path] = []
+    skipped: dict[Path, int] = {}
+    candidates: dict[Path, str] = {}
+    for root, stats in trees.items():
+        try:
+            check_tree(root, stats, stored)
+        except Refusal as error:
+            problem = str(error)
+        else:
+            if root in stored:
+                counts["stored"] += 1
+                continue
+            problem = ""
+        candidates[root] = problem
+    live = live_ids({match[1] for path in candidates if (match := NAME.fullmatch(path.name))})
+    for root, problem in candidates.items():
+        match = NAME.fullmatch(root.name)
+        if match and match[1] in live:
+            counts["live"] += 1
+            if root not in stored and root.parent in dirs:
+                skipped[root] = trees[root][root].st_mtime_ns // 1_000_000
+            continue
+        if problem:
+            counts["conflicts"] += 1
+            if not dry_run:
+                raise Refusal(f"{problem}; after reconciling the transcripts, run omp --resume {shlex.quote(str(root))}")
+            continue
+        counts["ready"] += 1
+        pending.append(root)
+    if skipped and not dry_run:
+        newest_sql = max((row[0] for path, row in stored.items() if path.parent in dirs), default=0)
+        newest = max(skipped, key=skipped.__getitem__)
+        if skipped[newest] > newest_sql and (may_resume or (config is not None and auto_resume(config))):
+            raise Refusal(f"{newest} is live and not in SQL; after it exits, run omp --resume {shlex.quote(str(newest))}")
+    if not dry_run and pending:
+        importer = load_importer()
+        for root in pending:
+            import_tree(dsn, root, trees[root], stored, importer)
+            counts["adopted"] += 1
+    return counts
+
+
+def duplicate_refusal(sid: str, copies: list[Path]) -> Refusal:
+    paths = ", ".join(shlex.quote(str(path)) for path in copies)
+    return Refusal(f"duplicate session ID {sid}: {paths}; reconcile the copies before running omp --resume {sid}")
 
 
 class ImportStream:
@@ -204,24 +341,32 @@ class ImportStream:
         return self.write_to_pipe(text)
 
 
-def adopt(dsn: str, root: Path) -> None:
-    children = sorted(p for p in root.with_suffix("").rglob("*.jsonl") if p.is_file())
-    stats = {p: p.stat() for p in [*children, root]}
-    stored = store_rows(dsn, list(stats), root)
+def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path, tuple[int, int]]) -> None:
     for path in stats:
         if path in stored:
             ensure_unchanged(path, stats[path], stored[path])
         elif root in stored:
             raise Refusal(f"{path} is missing from the stored session tree; reconcile it with SQL before running omp --resume again")
-    if root in stored:
-        return
+        elif stats[path].st_size == 0:
+            raise Refusal(f"{path} is empty; check the local transcript before resuming")
 
-    importer = load_importer()
+
+def adopt(dsn: str, root: Path) -> None:
+    stats = tree_stats(root)
+    stored = store_rows(dsn, list(stats), root)
+    check_tree(root, stats, stored)
+    if root not in stored:
+        import_tree(dsn, root, stats, stored, load_importer())
+
+
+def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
+                stored: dict[Path, tuple[int, int]], importer: Importer) -> None:
     sid = importer.header_session_id(str(root))
     if sid is None or not re.fullmatch(UUID, sid):
         raise Refusal(f"{root} has no valid session ID in its header; check the transcript and run omp --resume with the original file")
-    if aliases := indexed_paths(dsn, sid):
-        raise Refusal(f"{root} has no SQL row, but its session id is already stored; run omp --resume with the stored path: {aliases[0]}")
+    match = NAME.fullmatch(root.name)
+    if match and match[1] != sid:
+        raise Refusal(f"{root} has session ID {sid} in its header, not {match[1]}; check the original transcript before resuming")
     begin, importer.PINNED_BEGIN = importer.PINNED_BEGIN, ""
     key = quote(sid)
     with subprocess.Popen(
@@ -266,6 +411,7 @@ def adopt(dsn: str, root: Path) -> None:
             raise
     if status != 0:
         raise Refusal(f"could not import and verify the session tree at {root}; check the SQL store and close any other writer, then run omp --resume again")
+    importer.PINNED_BEGIN = begin
 
 
 class Arguments(argparse.Namespace):
@@ -273,15 +419,29 @@ class Arguments(argparse.Namespace):
     target: str = ""
     session_dir: Path | None = None
     profile: str | None = None
+    session_root: Path | None = None
+    moved_index: Path | None = None
+    named: str = ""
+    dry_run: bool = False
+    possible_id: list[str] | None = None
+    may_resume: bool = False
+    fresh: bool = False
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("mode", choices=("adopt", "stored", "stored-id", "locate", "check-recent"))
-    _ = parser.add_argument("target")
+    _ = parser.add_argument("mode", choices=("adopt", "stored", "stored-id", "locate", "prepare", "all"))
+    _ = parser.add_argument("target", nargs="?", default=".")
     _ = parser.add_argument("--session-dir", type=Path)
     _ = parser.add_argument("--profile")
-    args = parser.parse_args(namespace=Arguments())
+    _ = parser.add_argument("--session-root", type=Path)
+    _ = parser.add_argument("--moved-index", type=Path)
+    _ = parser.add_argument("--named", default="")
+    _ = parser.add_argument("--dry-run", action="store_true")
+    _ = parser.add_argument("--possible-id", action="append")
+    _ = parser.add_argument("--may-resume", action="store_true")
+    _ = parser.add_argument("--fresh", action="store_true")
+    args = parser.parse_intermixed_args(namespace=Arguments())
     try:
         if args.mode == "locate":
             path = find_local(args.target, args.session_dir, args.profile)
@@ -289,6 +449,8 @@ def main() -> int:
                 print(path)
             return 0
         dsn_file = os.environ.get("OMP_SESSION_SQL_DSN_FILE")
+        if args.mode == "all" and not args.dry_run:
+            raise Refusal("box-wide adoption is a report only; run omp-session-adopt.py all --dry-run")
         if not dsn_file:
             raise Refusal("no session database connection file; check the host's omp-session-dsn.timer")
         dsn = Path(dsn_file).read_text().strip()
@@ -297,8 +459,50 @@ def main() -> int:
                 or not url.username or url.password is not None or url.path != "/omp_sessions"
                 or url.query != "sslmode=disable" or url.fragment):
             raise Refusal(f"{dsn_file} is not the passwordless loopback session store URL; run systemctl --user start omp-session-dsn.service on the host")
-        if args.mode == "check-recent":
-            print(check_recent(dsn, Path(args.target), args.session_dir, args.profile))
+        if args.mode in ("prepare", "all"):
+            root = args.session_root or session_root(args.profile)
+            index = args.moved_index or Path.home() / ".omp/agentbox-moved"
+            if args.mode == "all":
+                dirs = [path for path in root.iterdir() if path.is_dir()]
+                named = None
+            else:
+                dirs = ([Path(os.path.abspath(args.session_dir))] if args.session_dir
+                        else project_dirs(Path(args.target), root))
+                named = None
+            roots = collect_roots(dirs)
+            if args.mode == "prepare":
+                prefix = args.named.lower() if re.fullmatch(r"[0-9a-fA-F-]+", args.named) else ""
+                ids = set(args.possible_id or ())
+                if args.named.endswith(".jsonl"):
+                    named = find_local(args.named, args.session_dir, args.profile)
+                    if named is not None and (id_match := NAME.fullmatch(named.name)):
+                        ids.add(id_match[1])
+                roots.extend(find_possible(roots, dirs, root, ids, prefix))
+                if prefix:
+                    matches = [path for path in roots if (match := NAME.fullmatch(path.name))
+                               and match[1].startswith(prefix)]
+                    if len(matches) > 1:
+                        ids_matched = {path.stem.rsplit("_", 1)[1] for path in matches}
+                        if len(ids_matched) == 1:
+                            raise duplicate_refusal(next(iter(ids_matched)), matches)
+                        raise Refusal(f"{args.named} names more than one session; run omp --resume with the full session ID")
+                    if matches:
+                        named = matches[0]
+                elif named is not None and named not in roots:
+                    roots.append(named)
+                for_directory = dirs
+                config = None if args.fresh else root.parent / "config.yml"
+            else:
+                for_directory = []
+                config = None
+            counts = reconcile(dsn, roots, named, index, args.dry_run, for_directory, config,
+                               args.may_resume and not args.fresh, [root] if args.mode == "all" else dirs)
+            if args.mode == "all" or args.dry_run:
+                print(json.dumps(counts))
+            else:
+                print(dirs[0])
+                if named is not None:
+                    print(named)
             return 0
         if args.mode == "stored-id":
             paths = indexed_paths(dsn, args.target)

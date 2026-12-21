@@ -37,7 +37,14 @@ def launch(tmp_path: Path) -> Fixture:
     executable(tmp_path / "bin/logger", "#!/bin/sh\nexit 0\n")
     executable(tmp_path / "bin/systemctl", "#!/bin/sh\nexit 1\n")
     executable(tmp_path / "bin/curl", '#!/bin/sh\n[ -n "$DSN_ACCOUNT" ] && printf "%s\\n" "$DSN_ACCOUNT"\n')
-    executable(scripts / "omp-session-live", '#!/bin/bash\n[[ -n ${HELD:-} ]] && printf "42\\tomp\\n"\n')
+    executable(tmp_path / "bin/yq", '#!/bin/sh\ncase "$(cat "$3")" in (*"autoResume: true"*) echo true;; esac\n')
+    executable(scripts / "omp-session-live", '''#!/bin/bash
+if [[ "${1:-}" == --list ]]; then
+    [[ -z ${LIVE_IDS:-} ]] || printf '%s\\n' "$LIVE_IDS"
+    exit 0
+fi
+[[ -n ${HELD:-} ]] && printf "42\\tomp\\n"
+''')
     executable(tmp_path / "bin/omp", '''#!/bin/bash
 printf '%s\\n' "${OMP_SESSION_STORAGE:-files}" "${OMP_SESSION_SQL_DSN_FILE:-none}" "${OMP_SESSION_SQL_CREATE_TABLE:-unset}" "${OMP_SESSION_EXCLUSIVE:-unset}"
 ''')
@@ -47,11 +54,10 @@ from pathlib import Path
 query = sys.stdin.read()
 table = Path(os.environ['ROWS'])
 rows = json.loads(table.read_text())
-if 'SELECT coalesce(max(mtime_ms)' in query:
-    dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
-    print(max((mtime for path, mtime in rows.items()
-               if any(path.startswith(base) and '/' not in path[len(base):] for base in dirs)), default=0))
-elif 'INSERT INTO public.omp_session_files' in query:
+if 'SELECT json_build_array' in query:
+    with table.with_name('reads.log').open('a') as log:
+        log.write('read\\n')
+if 'INSERT INTO public.omp_session_files' in query:
     inserts = re.findall(r"VALUES \\('([^']+)', '', (\\d+), 0\\)", query)
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
     if root := os.environ.get('RACE_ROOT'):
@@ -70,8 +76,9 @@ elif 'INSERT INTO public.omp_session_files' in query:
     table.write_text(json.dumps(rows))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
+    dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
     for path, mtime in rows.items():
-        if "'" + path + "'" in query:
+        if "'" + path + "'" in query or any(path.startswith(base) for base in dirs):
             print(json.dumps([path, mtime, sizes.get(path, 2**40)]))
 ''')
     rows = tmp_path / "rows.json"
@@ -114,7 +121,7 @@ def test_fresh_launch_uses_box_account_route(launch: Fixture) -> None:
     run, dsn, *_ = launch
     got = run("-p", "hello")
     assert got.returncode == 0, got.stderr
-    assert got.stdout.splitlines() == ["sql", str(dsn), "0", "unset"]
+    assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
 
 
 def test_machine_without_dsn_keeps_file_storage(launch: Fixture) -> None:
@@ -187,13 +194,90 @@ def test_live_guard_refuses_before_adoption(launch: Fixture) -> None:
     assert got.stdout == ""
 
 
-@pytest.mark.parametrize("flag", ["--continue", "-c", "--resume", "-r", "--resume="])
-def test_unnamed_resume_cannot_skip_file_only_conversation(launch: Fixture, flag: str) -> None:
+@pytest.mark.parametrize("args", [
+    (), ("--continue",), ("-c",), ("--resume",), ("-r",), ("--resume=",),
+    ("--continue", "--model", "openai/gpt-4o", SID),
+])
+def test_every_launch_adopts_the_working_directory_before_omp(launch: Fixture, args: tuple[str, ...]) -> None:
+    run, _, transcript, child, rows, _ = launch
+    other = transcript.with_name(transcript.name.replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
+    _ = other.write_text(transcript.read_text().replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
+    _ = (transcript.parents[2] / "config.yml").write_text("autoResume: true\n")
+    got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines()[-1] == "1"
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child), str(other)}
+    assert rows.with_name("reads.log").read_text().splitlines() == ["read"]
+
+
+def test_live_file_session_is_not_adopted(launch: Fixture) -> None:
     run, _, transcript, _, rows, _ = launch
-    got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
-    assert got.returncode == 3
-    assert f"omp --resume {transcript}" in got.stderr
-    assert got.stdout == "" and rows.read_text() == "{}"
+    got = run(PI_CODING_AGENT_SESSION_DIR=str(transcript.parent), LIVE_IDS=SID)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines()[-1] == "1"
+    assert rows.read_text() == "{}"
+
+
+def test_continue_with_intervening_options_adopts_an_id_in_another_bucket(launch: Fixture) -> None:
+    run, _, transcript, child, rows, _ = launch
+    got = run("--continue", "--model", "openai/gpt-4o", SID)
+    assert got.returncode == 0, got.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+
+
+def test_a_uuid_token_in_a_fresh_launch_also_covers_its_bucket(launch: Fixture) -> None:
+    run, _, transcript, child, rows, _ = launch
+    got = run("-p", "--", SID)
+    assert got.returncode == 0, got.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+
+
+@pytest.mark.parametrize("mode", ["continue", "auto", "fresh"])
+def test_live_newer_file_only_session_cannot_be_silently_skipped(launch: Fixture, mode: str) -> None:
+    run, _, transcript, _, rows, _ = launch
+    work = transcript.parents[4] / "project"
+    work.mkdir()
+    bucket = transcript.parents[1] / "-project"
+    _ = transcript.parent.rename(bucket)
+    path = bucket / transcript.name
+    older = bucket / path.name.replace(SID, "01a1f00d-0000-7000-8000-00000000a004")
+    original = json.dumps({str(older): path.stat().st_mtime_ns // 1_000_000 - 60_000})
+    _ = rows.write_text(original)
+    if mode == "auto":
+        _ = (path.parents[2] / "config.yml").write_text("autoResume: true\n")
+    args = ("--cwd", str(work), "-c") if mode == "continue" else ("--cwd", str(work))
+    got = run(*args, LIVE_IDS=SID)
+    if mode == "fresh":
+        assert got.returncode == 0, got.stderr
+    else:
+        assert got.returncode == 3 and str(path) in got.stderr
+        assert f"omp --resume {path}" in got.stderr
+    assert rows.read_text() == original
+
+
+def test_box_wide_dry_run_counts_without_importing(launch: Fixture, tmp_path: Path) -> None:
+    _, dsn, transcript, _, rows, _ = launch
+    helper = tmp_path / "dotfiles/scripts/omp-session-adopt.py"
+    got = subprocess.run(
+        ["/usr/bin/python3", str(helper), "all", "--session-root", str(transcript.parents[1]), "--dry-run"],
+        env={"PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(transcript.parents[4]),
+             "ROWS": str(rows), "OMP_SESSION_SQL_DSN_FILE": str(dsn)},
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    assert got.returncode == 0, got.stderr
+    assert json.loads(got.stdout) == {"trees": 1, "files": 2, "ready": 1, "stored": 0, "live": 0, "moved": 0, "conflicts": 0, "adopted": 0}
+    assert rows.read_text() == "{}"
+
+
+def test_duplicate_id_refuses_before_importing_either_tree(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    duplicate = transcript.with_name(transcript.name.replace("00-00-00-000Z", "00-00-01-000Z"))
+    _ = duplicate.write_text(transcript.read_text())
+    got = run("--resume", str(transcript), PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    assert got.returncode == 3, got.stderr
+    assert "duplicate session ID" in got.stderr and SID in got.stderr
+    assert str(transcript) in got.stderr and str(duplicate) in got.stderr and "reconcil" in got.stderr
+    assert rows.read_text() == "{}" and got.stdout == ""
 
 
 @pytest.mark.parametrize("flag", ["--continue", "--resume"])

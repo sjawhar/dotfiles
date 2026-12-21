@@ -102,6 +102,15 @@ class OmpSessionLive(unittest.TestCase):
             env["PATH"] = f"{path}:{env['PATH']}"
         return subprocess.run([str(LIVE), target], env=env, capture_output=True, text=True, timeout=60, check=False)
 
+    def test_list_names_all_live_ids_in_one_pass(self) -> None:
+        self.omp(100, ["omp", "--continue", "--model", "test", SID])
+        self.omp(101, ["omp"], holds=self.other)
+        self.omp(102, ["omp", "__omp_worker_daemon_broker", "01a19336-0000-7000-8000-000000000003"])
+        self.omp(103, ["bash", "--resume", "01a19336-0000-7000-8000-000000000004"], comm="bash")
+        result = self.live("--list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
+
     def test_a_session_is_live_by_its_resume_argument_its_path_or_the_file_it_holds(self) -> None:
         self.omp(100, ["omp", "--resume", SID])
         self.assertEqual(self.live(SID).returncode, 0)

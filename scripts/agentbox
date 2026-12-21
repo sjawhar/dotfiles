@@ -2844,9 +2844,10 @@ session_env() {
     fi
     if [[ -s "$SESSION_SQL_DSN" ]]; then
         e+=(-e OMP_SESSION_STORAGE=sql -e "OMP_SESSION_SQL_DSN_FILE=/run/user/$UID_/omp-session-sql/dsn" \
-            -e OMP_SESSION_SQL_CREATE_TABLE=0)
+            -e OMP_SESSION_SQL_CREATE_TABLE=0 -e OMP_SESSION_EXCLUSIVE=1)
+    elif [[ -n "$resume" ]]; then
+        e+=(-e OMP_SESSION_EXCLUSIVE=1)
     fi
-    [[ -z "$resume" ]] || e+=(-e OMP_SESSION_EXCLUSIVE=1)
     # The team memory graph's server, which `ctx` (mise.toml) sends every command to, as host
     # shells get it from .bashrc. A box reaches the tailnet through the host, so the server names
     # a box's caller by the host's Tailscale login. The launcher's own value wins.

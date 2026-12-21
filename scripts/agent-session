@@ -95,7 +95,7 @@ if [[ "${agent##*/}" == omp ]]; then
     }
     prev="" target="" target_index=-1 target_option="" resume=0
     session_dir="" profile="" session_cwd="$PWD"
-    continue_target="" continue_index=-1
+    continue_target="" continue_index=-1 fresh=0
     index=-1
     for arg in "$@"; do
         index=$((index + 1))
@@ -113,7 +113,8 @@ if [[ "${agent##*/}" == omp ]]; then
             --cwd) session_cwd="$arg" ;;
         esac
         case "$arg" in
-            --resume|-r|--session|--restore|--continue|-c|--session-id) resume=1 ;;
+            --resume|-r|--session|--restore|--session-id|--continue|-c) resume=1 ;;
+            --goal|--goal=*|--no-session) fresh=1 ;;
             --resume=*|--session=*|--restore=*|--session-id=*)
                 resume=1; target="${arg#*=}"; target_index="$index"; target_option="${arg%%=*}=" ;;
             --session-dir=*) session_dir="${arg#*=}" ;;
@@ -283,35 +284,41 @@ if [[ "${agent##*/}" == omp ]]; then
         "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$dsn" || exit "$?"
     fi
     if [[ -f "$dsn" && -s "$dsn" ]]; then
-        export OMP_SESSION_STORAGE=sql OMP_SESSION_SQL_DSN_FILE="$dsn" OMP_SESSION_SQL_CREATE_TABLE=0
+        export OMP_SESSION_STORAGE=sql OMP_SESSION_SQL_DSN_FILE="$dsn" OMP_SESSION_SQL_CREATE_TABLE=0 OMP_SESSION_EXCLUSIVE=1
     fi
     if (( resume )); then export OMP_SESSION_EXCLUSIVE=1; fi
-    if (( resume )) && [[ "${OMP_SESSION_STORAGE:-}" == sql && -f "$dsn" && -s "$dsn" ]]; then
+    if [[ "${OMP_SESSION_STORAGE:-}" == sql && -f "$dsn" && -s "$dsn" ]]; then
         adopt_args=()
         session_dir="${session_dir:-${PI_CODING_AGENT_SESSION_DIR:-}}"
         [[ -z "$session_dir" ]] || adopt_args+=(--session-dir "$session_dir")
         [[ -z "$profile" ]] || adopt_args+=(--profile "$profile")
-        if [[ -z "$target" ]]; then
-            recent_dir="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" check-recent "${adopt_args[@]}" -- "$session_cwd")" || exit "$?"
-            if [[ -v DOTFILES_OMP_ADOPTION_ROOT && -z "$session_dir" ]]; then
-                # omp's private config root otherwise makes the SQL picker look in the wrong bucket.
-                export PI_CODING_AGENT_SESSION_DIR="$recent_dir"
+        [[ -z "$target" ]] || adopt_args+=("--named=$target")
+        full_id=0
+        for arg in "$@"; do
+            if [[ "${arg,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+                adopt_args+=("--possible-id=${arg,,}")
+                full_id=1
             fi
-        else
-            adopted="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" adopt "${adopt_args[@]}" -- "$target")" || exit "$?"
-            if [[ -n "$adopted" ]]; then
-                # Use the exact path whose bytes we checked, even when the caller gave a prefix.
-                launch_argv=("$@")
-                if [[ "$target_option" == --session-id= ]]; then
-                    target_option=--resume=
-                elif [[ -z "$target_option" ]]; then
-                    case "${launch_argv[target_index-1]}" in
-                        --session-id|--continue|-c) launch_argv[target_index-1]=--resume ;;
-                    esac
-                fi
-                launch_argv[target_index]="$target_option$adopted"
-                set -- "${launch_argv[@]}"
+        done
+        if (( resume && !full_id )) && [[ -z "$target" ]]; then adopt_args+=(--may-resume); fi
+        if (( fresh )); then adopt_args+=(--fresh); fi
+        prepared="$(${live_env[@]+"${live_env[@]}"} /usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" prepare "${adopt_args[@]}" -- "$session_cwd")" || exit "$?"
+        mapfile -t prepared_paths <<<"$prepared"
+        if (( resume )) && [[ -z "$target" && -v DOTFILES_OMP_ADOPTION_ROOT && -z "$session_dir" ]]; then
+            export PI_CODING_AGENT_SESSION_DIR="${prepared_paths[0]}"
+        fi
+        if (( target_index >= 0 )) && [[ -n "${prepared_paths[1]:-}" ]]; then
+            # Use the exact path whose bytes we checked, even when the caller gave a prefix.
+            launch_argv=("$@")
+            if [[ "$target_option" == --session-id= ]]; then
+                target_option=--resume=
+            elif [[ -z "$target_option" ]]; then
+                case "${launch_argv[target_index-1]}" in
+                    --session-id|--continue|-c) launch_argv[target_index-1]=--resume ;;
+                esac
             fi
+            launch_argv[target_index]="$target_option${prepared_paths[1]}"
+            set -- "${launch_argv[@]}"
         fi
     fi
 fi
