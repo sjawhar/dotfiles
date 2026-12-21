@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """installers/agent-clean-timer.sh: install a root-owned copy of devbox/agent-clean and its units,
-and arm agent-clean.timer, which runs the docker-volumes, session-tmp, scratch-mktemp and stale-tmp
+and arm agent-clean.timer, which runs the docker-volumes, session-tmp, stale-folders and stale-tmp
 steps as root every 6 hours. installers/expected-timers.sh, which scripts/dotfiles-sync runs after
 every update, runs it last.
 
@@ -180,7 +180,7 @@ class AgentCleanTimer(unittest.TestCase):
         service = (DOTFILES / "devbox" / "agent-clean.service").read_text(encoding="utf-8")
         timer = (DOTFILES / "devbox" / "agent-clean.timer").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"(?m)^ExecStart=(.*)$", service),
-                         ["/usr/local/sbin/agent-clean docker-volumes session-tmp scratch-mktemp stale-tmp --apply"])
+                         ["/usr/local/sbin/agent-clean docker-volumes session-tmp stale-folders stale-tmp --apply"])
         self.assertIn("AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1", service)
         self.assertIn("StateDirectory=agent-clean", service)
         # The lowest priority, and its own caches reclaimed first.
@@ -189,7 +189,7 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^OnCalendar=(.*)$", timer), ["00/6:00"])
         usage = subprocess.run(["python3", str(DOTFILES / "devbox" / "agent-clean"), "nosuch"], capture_output=True,
                                text=True, check=False).stderr
-        for step in ("docker-volumes", "session-tmp", "scratch-mktemp", "stale-tmp"):
+        for step in ("docker-volumes", "session-tmp", "stale-folders", "stale-tmp"):
             self.assertIn(step, usage.replace(",", " ").split())
 
 

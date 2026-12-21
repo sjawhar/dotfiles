@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """agent-clean: the disk cleanup of a dev box (devbox/box-cleanup.md). An agent runs it by hand, and
-agent-clean.timer runs its docker-volumes, session-tmp, scratch-mktemp and stale-tmp steps as root
+agent-clean.timer runs its docker-volumes, session-tmp, stale-folders and stale-tmp steps as root
 every 6 hours.
 
     agent-clean [--apply] STEP...     STEP: go-caches bazel buck2 worktrees session-tmp
-                                      scratch-mktemp stale-tmp docker docker-volumes, or all
+                                      stale-folders stale-tmp docker docker-volumes, or all
 
 Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
 the rest. A run prints `df -h` of /mnt/nvme and /mnt/scratch before and after it, and one line,
@@ -110,10 +110,9 @@ The steps, biggest first:
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
   session-tmp     as root: each dead top-level directory of the session roots; anything else there
                   is not this step's
-  scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
-                  names one (a name, a dot, then 6 to 10 letters and digits with a lowercase letter,
-                  a capital and a digit among them: ci5r15.azZ292) that is dead; never gocache, a
-                  named folder (project.backup, project.Backup) or anything not a directory
+  stale-folders   as root: top-level folders of the folder roots, except shared infrastructure,
+                  configured roots and their parents, and git or jj stores needed by other workspaces;
+                  remove only when every entry has been unchanged for AGENT_CLEAN_FOLDER_DAYS days
   stale-tmp       as root: each regular file of the box user's under /tmp and the box user's tmp
                   roots unchanged for 2 days (mtime and ctime), except one a process holds, one
                   beside a file a process has open or mapped, one below a process's working
@@ -134,10 +133,10 @@ The steps, biggest first:
                   counts as gone, without failing the step. Like docker, it goes by Docker's own
                   record of what each container uses, not by /proc
 
-A dead directory (session-tmp, scratch-mktemp): no process holds it (no working directory, root,
-open file, mapped file or path named in arguments or environment at or under it, in any process on
-the host or in a box), no filesystem is mounted in it, and it has not itself changed (its own mtime
-and ctime) for AGENT_CLEAN_TEMP_AGE seconds (2 days). What it holds does not count: a dead directory
+A dead session-tmp directory: no process holds it (no working directory, root, open file, mapped
+file or path named in arguments or environment at or under it, in any process on the host or in a
+box), no filesystem is mounted in it, and it has not itself changed (its own mtime and ctime) for
+AGENT_CLEAN_TEMP_AGE seconds (2 days). What it holds does not count: a dead directory
 goes whole, with `rm -rf --one-file-system`, one at a time.
 
 Every directory any step removes goes through the same last steps, in this order: the run waits out
@@ -249,7 +248,7 @@ its rm, in READS reads, fails the step too.
 removing nothing, when that read is not complete, is blind (it read fewer than
 AGENT_CLEAN_MIN_PROCESSES processes, 1000, or AGENT_CLEAN_MIN_FDS open files, 10000) or is stale
 (it took longer than AGENT_CLEAN_GUARD_SECONDS, 600). The box user is AGENT_CLEAN_USER, else
-SUDO_USER, else USER. Without root, session-tmp, scratch-mktemp, stale-tmp and docker-volumes refuse
+SUDO_USER, else USER. Without root, session-tmp, stale-folders, stale-tmp and docker-volumes refuse
 to run; a dry run of go-caches, bazel, buck2 or worktrees reads what this user's processes hold, and
 stops while a container runs or `docker ps` fails: a box's processes run as other users (Sysbox maps
 its uids), so only root reads them and what is bound into the box.
@@ -320,9 +319,9 @@ notice fails the run or keeps its log line from being written.
 Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
 AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
-AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
+AGENT_CLEAN_FOLDER_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
 links lead to the files, checked as /proc's are); AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
-cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_VOLUME_DAYS,
+cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_FOLDER_DAYS, AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_VOLUME_DAYS,
 AGENT_CLEAN_VOLUME_NOW (an epoch second, finite, the clock docker-volumes reads a volume's age
 against), AGENT_CLEAN_FILE_BATCH (files per stale-tmp batch), and those above.
 """
@@ -362,6 +361,7 @@ USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.
         or pwd.getpwuid(os.getuid()).pw_name)
 PROC = os.environ.get("AGENT_CLEAN_PROC", "/proc")
 REAL_PROC = os.path.realpath(PROC) == "/proc"
+SYS_BLOCK = "/sys/block"
 # A scratch /proc whose fd, cwd, root, exe and map_files links lead to the files themselves, as
 # /proc's magic links do (AGENT_CLEAN_PROC_LINKS=1): only then are they checked (check).
 CHECK_LINKS = REAL_PROC or os.environ.get("AGENT_CLEAN_PROC_LINKS") == "1"
@@ -374,17 +374,17 @@ KCMP_FS = 3
 GO_PROCESS = re.compile(r"go|go1\..*|compile|link|asm|cgo|vet")
 BAZEL_SERVER = b"A-server.jar"
 GO_README = "This directory holds cached build artifacts from the Go build system"
-# The name `mktemp -d NAME.XXXXXX` makes: a name, a dot, then 6 to 10 letters and digits that look
-# random: a lowercase letter, a capital and a digit among them, so project.backup, name.20261216,
-# project.backup2026 and project.Backup are not ones. A random suffix that lacks one of the three
-# (fork-peer.qybgNC) is kept too, which is the safe side: about 4 in 10 mktemp names.
-MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{6,10}")
-# The shared Go build cache, <scratch>/gocache: the GOCACHE .bashrc, scripts/agent-session and
-# installers/go-env.sh give every session, where <scratch> is /mnt/scratch/<user> when
-# devbox/gce-disks made it and /mnt/nvme/<user> otherwise. No step removes it: scratch-mktemp keeps
-# it whatever its name, and go-caches keeps the one at the top of a root even while no Go build runs.
-# On 2026-12-17 a delete of its 1.5 TB (a `go clean -cache`) ran 33 minutes, and 268 builds failed
-# on missing cache entries meanwhile (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1).
+# Shared infrastructure is managed outside stale-folders.
+FOLDER_DENY = {
+    "gotmp",        # Shared GOTMPDIR.
+    "agentbox",     # Agent box images, managed by agentbox/devbox-prune.
+    "box-cache",    # Agent box caches, managed by agentbox/devbox-prune.
+    "omp-worktrees",  # Knives-managed fork workspaces; use knives finish.
+    "worktrees",    # Linked worktrees, managed by their owners or the worktrees step.
+    "session-tmp",  # Managed by the session-tmp step.
+    "tmp",          # Managed by the stale-tmp step.
+}
+# The shared Go build cache must survive even when no Go build runs.
 SHARED_GOCACHE = "gocache"
 
 # The program a notice is posted in #fleet-alerts as (tell); superfans/alert-areas.yaml in
@@ -652,7 +652,7 @@ ROOT_SETTINGS = {
     "AGENT_CLEAN_BUCK_ROOTS": f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
     "AGENT_CLEAN_WORKTREE_ROOTS": f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
     "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp",
-    "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER}",
+    "AGENT_CLEAN_FOLDER_ROOTS": f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/src",
     "AGENT_CLEAN_STALE_ROOTS": f"/tmp /mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp",
 }
 
@@ -1643,8 +1643,7 @@ NAMESPACE_PASSES = 3
 def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -> None:
     """The unix socket table of each of NAMESPACES, read through the threads the scan saw in it
     (namespace_table). One whose threads are all gone or have left by then (dockerd's threads enter a
-    container's namespace and go back: on sami-devbox on 2026-12-19 that stopped scratch-mktemp,
-    INFRA-9309) may have another thread in it now, one that came after the scan listed PROC (a child
+    container's namespace and go back) may have another thread in it now, one that came after the scan listed PROC (a child
     that inherited a bound socket, a joiner by nsenter or docker exec): a pass over every
     thread (threads_in) looks for one and reads the table through it, and another pass follows while
     the threads a pass found are gone or have left before the read, up to NAMESPACE_PASSES passes in
@@ -2299,6 +2298,31 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         live = [t for t in shared if t not in walked and not shares_fs(src_tid, os.path.basename(t))]
 
 
+def scan_loop_backing(scan: Scan) -> None:
+    """Hold the backing file of each active loop device; an unreadable device makes the scan incomplete."""
+    try:
+        with os.scandir(SYS_BLOCK) as devices:
+            for device in devices:
+                if scan.late():
+                    return
+                if not re.fullmatch(r"loop[0-9]+", device.name):
+                    continue
+                directory = os.path.join(device.path, "loop")
+                try:
+                    os.stat(directory)
+                except FileNotFoundError:
+                    continue  # an unattached loop device has no loop attributes
+                path = os.path.join(directory, "backing_file")
+                with open(path, "rb") as f:
+                    backing = os.fsdecode(f.read()).removesuffix("\n")
+                if not backing.startswith("/"):
+                    raise ValueError(f"{path} did not name an absolute backing file")
+                scan.add(backing, "named")
+    except (OSError, ValueError) as e:
+        scan.problems.append(f"cannot read loop device backing files: {e}")
+
+
+
 def scan_host(scan: Scan) -> None:
     """This user's processes, read whole; of the rest, only their arguments; and every bound unix
     socket of the network namespaces its threads are in (namespace_tables): each namespace's table
@@ -2323,6 +2347,7 @@ def scan_host(scan: Scan) -> None:
     host path its namespace's mounts give it (MountSpaces), and each mount of such a namespace is held
     as used. Such a process that cannot be read blocks only what its namespace's mounts reach
     (Scan.scoped); one whose namespace cannot be read, or one in this namespace, blocks everything."""
+    scan_loop_backing(scan)
     EAGAIN.reset()  # each read of /proc has its own budget of waits on EAGAIN (openat2)
     DOING.now("reading /proc", "processes")
     me = os.getuid()
@@ -3812,12 +3837,14 @@ class Step:
         self.kept[why[0]] += 1
         say(f"keep {path}: {why[1]}")
 
-    def take(self, path: str, root: str, writable: bool = False, also: Callable[[str], Keep | None] | None = None) -> bool:
+    def take(self, path: str, root: str, writable: bool = False, also: Callable[[str], Keep | None] | None = None,
+             before: Callable[[str], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: nothing once the run's time budget is
         spent; wait out the memory pressure (a run paused out on it removes nothing more); the guard,
         against a read of what processes hold at most RECHECK_SECONDS old (read again when older, and
         after any wait on the pressure, however short: a process may have taken PATH up meanwhile),
-        ALSO, a step's own last check, and PATH not itself an object that read holds by its inode;
+        BEFORE, a check made only before staging; ALSO, a step's check repeated after staging; and PATH
+        not itself an object that read holds by its inode.
         PATH still under ROOT with no symlink between. Then, removing, PATH is staged: moved into the
         staging directory of its mount (staging_for), which only the run's user may enter, so nobody
         can enter it by any path and only a handle a process already holds reaches inside, and left
@@ -3834,6 +3861,13 @@ class Step:
         if not PACER.check():
             self.keep(path, BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
             return False
+        if before:
+            why = before(path)
+            if why:
+                if why[0] == "unknown":
+                    self.ok = False
+                self.keep(path, why)
+                return False
         late = 0.0
         if PACER.waited > waited or self.scan is None or time.monotonic() - self.scan.taken > self.recheck:
             fresh = self.read()
@@ -4409,7 +4443,7 @@ def not_a_record(common: str, admin: str) -> str | None:
     return None
 
 
-# --- dead directories (session-tmp, scratch-mktemp) ---------------------------------------------
+# --- dead directories (session-tmp, stale-folders) ----------------------------------------------
 
 
 def budget_stops(step: Step, left: int) -> bool:
@@ -4420,7 +4454,8 @@ def budget_stops(step: Step, left: int) -> bool:
     return True
 
 
-def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
+def clean_folders(step: Step, entries: list[tuple[str, str]], before: Callable[[str], Keep | None] | None = None,
+                  after: Callable[[str, str], Keep | None] | None = None) -> None:
     """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root. Once the run's
     time budget is spent it looks at no further entry, and says how many it left for the next run."""
     if not step.first_read():
@@ -4432,11 +4467,15 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
             stopped = f"; time budget reached; {len(entries) - n} folders left for the next run"
             break
         DOING.now(f"{step.name}: at folder {n + 1} of {len(entries)}, {entry}")
-        why = step.guarded(entry, step.scan) or dir_age(entry, cutoff)
+        why = step.guarded(entry, step.scan) or (dir_age(entry, cutoff) if before is None else None)
         if why:
             step.keep(entry, why)
             continue
-        _ = step.take(entry, root)  # the final guard reads /proc again when its read is old
+        if before is None:
+            _ = step.take(entry, root)
+        else:
+            also = (lambda path, original=entry: after(original, path)) if after else None
+            _ = step.take(entry, root, before=before, also=also)
         if step.stopped:
             stopped = f"; stopped at entry {n + 1}"
             break
@@ -4487,30 +4526,221 @@ def step_session_tmp(step: Step) -> None:
     clean_folders(step, entries)
 
 
-def step_scratch_mktemp(step: Step) -> None:
+def folder_cutoff() -> float:
+    """The newest allowed change in a stale folder."""
+    days = setting("AGENT_CLEAN_FOLDER_DAYS", 2)
+    if days < 0:
+        raise ValueError("AGENT_CLEAN_FOLDER_DAYS must not be negative")
+    return time.time() - days * 86400
+
+
+def external_worktree(path: str, candidate: str | None = None, logical: str | None = None) -> Keep | None:
+    """Keep a clone whose records name an existing worktree outside CANDIDATE, or cannot be read."""
+    git = os.path.join(path, ".git")
+    try:
+        try:
+            git_stat = os.lstat(git)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(git_stat.st_mode):
+            return None
+        admin = os.path.join(git, "worktrees")
+        try:
+            admin_stat = os.lstat(admin)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(admin_stat.st_mode):
+            return ("unknown", f"cannot read worktree records in {admin}")
+        candidate = os.path.realpath(candidate or path)
+        with os.scandir(admin) as records:
+            for record in records:
+                if BUDGET.spent():
+                    return BUDGET_KEEP
+                with open(os.path.join(record.path, "gitdir"), "rb") as f:
+                    named = os.fsdecode(f.readline()).rstrip("\n")
+                if not named:
+                    return ("unknown", f"empty worktree record at {record.path}")
+                record_path = os.path.join(logical, ".git", "worktrees", record.name) if logical else record.path
+                tree = os.path.dirname(os.path.normpath(os.path.join(record_path, named)))
+                try:
+                    real = os.path.realpath(tree, strict=True)
+                except FileNotFoundError:
+                    continue
+                if logical is not None or os.path.commonpath((candidate, real)) != candidate:
+                    return ("git-worktree", f"its worktree record names {real}, outside the directory being removed")
+    except OSError as e:
+        return ("unknown", f"cannot read its worktree records: {e}")
+    return None
+
+
+def jj_workspaces(path: str) -> Keep | None:
+    """Keep a jj store used by another workspace, or whose workspace list cannot be read."""
+    repo = os.path.join(path, ".jj", "repo")
+    try:
+        try:
+            st = os.stat(repo)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+    except OSError as e:
+        return ("unknown", f"cannot read its jj store: {e}")
+    if BUDGET.spent():
+        return BUDGET_KEEP
+    result = as_owner(path, ["jj", "--ignore-working-copy", "-R", path, "workspace", "list",
+                             "-T", 'name ++ "\\n"'], timeout=GIT_SECONDS)
+    if result is None or result.returncode != 0:
+        return ("unknown", "its jj workspaces cannot be listed")
+    names = result.stdout.splitlines()
+    if not names:
+        return ("unknown", "its jj workspace list is empty")
+    if any(name != "default" for name in names):
+        return ("jj-workspace", "its jj store has a workspace besides default")
+    return None
+
+
+def folder_walk(top: str, cutoff: float, *, original: str | None = None) -> Keep | None:
+    """Read entries without following links; ORIGINAL is the staged root's name before its move."""
+    staged = original is not None
+    try:
+        first = os.lstat(top)
+    except OSError as e:
+        return ("unknown", f"cannot read {top}: {e}")
+    if not stat.S_ISDIR(first.st_mode):
+        return ("unknown", f"{top} is no longer a directory")
+    todo = [(top, first)]
+    DOING.now(f"stale-folders: checking changes in {top}", "entries")
+    while todo:
+        path, seen = todo.pop()
+        if BUDGET.spent():
+            return BUDGET_KEEP
+        if not PACER.tick():
+            return BUDGET_KEEP if BUDGET.reached else ("paused", "paused out on memory pressure")
+        DOING.count += 1
+        if seen.st_dev != first.st_dev:
+            return ("mount", f"a filesystem is mounted at {path}")
+        if max(seen.st_mtime, 0 if staged and path == top else seen.st_ctime) >= cutoff:
+            return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
+        if not stat.S_ISDIR(seen.st_mode):
+            continue
+        fd = -1
+        try:
+            handle, _ = open_dir(path)
+            try:
+                fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=handle)
+            finally:
+                os.close(handle)
+            opened = os.fstat(fd)
+            if not os.path.samestat(seen, opened):
+                return ("unknown", f"{path} changed while it was read")
+            if max(opened.st_mtime, 0 if staged and path == top else opened.st_ctime) >= cutoff:
+                return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if BUDGET.spent():
+                        return BUDGET_KEEP
+                    if not PACER.tick():
+                        return BUDGET_KEEP if BUDGET.reached else ("paused", "paused out on memory pressure")
+                    DOING.count += 1
+                    st = entry.stat(follow_symlinks=False)
+                    name = os.path.join(path, entry.name)
+                    if st.st_dev != first.st_dev:
+                        return ("mount", f"a filesystem is mounted at {name}")
+                    if max(st.st_mtime, st.st_ctime) >= cutoff:
+                        return ("recent", f"{name} changed within AGENT_CLEAN_FOLDER_DAYS")
+                    if stat.S_ISDIR(st.st_mode) and (path != top or staged):
+                        if entry.name == ".git":
+                            logical = os.path.normpath(os.path.join(original, os.path.relpath(path, top))) if original else None
+                            why = external_worktree(path, original or top, logical)
+                        elif entry.name == ".jj" and not staged:
+                            why = jj_workspaces(path)
+                        else:
+                            why = None
+                        if why:
+                            return why
+                    if stat.S_ISDIR(st.st_mode):
+                        todo.append((name, st))
+            after = os.fstat(fd)
+            if max(after.st_mtime, 0 if staged and path == top else after.st_ctime) >= cutoff:
+                return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
+        except OSError as e:
+            return ("unknown", f"cannot walk {path}: {e}")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    return None
+
+
+def step_stale_folders(step: Step) -> None:
+    """List the top-level folders, keeping configured roots and shared infrastructure."""
+    protected = [root for setting_name in ROOT_SETTINGS for root in roots(setting_name)]
     entries: list[tuple[str, str]] = []
-    for root in roots("AGENT_CLEAN_SCRATCH_ROOTS"):
+    for root in roots("AGENT_CLEAN_FOLDER_ROOTS"):
         try:
             found = listed(step, root)
         except OSError as e:
-            say(f"scratch-mktemp: cannot read {root}: {e}")
+            say(f"stale-folders: cannot read {root}: {e}")
             step.ok = False
             continue
         if found is None:
             return
-        for e in found:
-            if BUDGET.spent():  # clean_folders then looks at nothing either
+        for entry in found:
+            if BUDGET.spent():
                 break
-            if e.name == SHARED_GOCACHE:
-                step.keep(e.path, SHARED_GOCACHE_KEEP)
-            elif not e.is_dir(follow_symlinks=False):
-                continue  # a swapfile or anything else not a directory is not this step's
-            elif MKTEMP_NAME.fullmatch(e.name):
-                entries.append((root, e.path))
+            if not entry.is_dir(follow_symlinks=False):
+                step.keep(entry.path, ("not-a-directory", "not a directory or is a symlink"))
+            elif entry.name.startswith("."):
+                step.keep(entry.path, ("hidden", "its name starts with a dot"))
+            elif entry.name == SHARED_GOCACHE:
+                step.keep(entry.path, SHARED_GOCACHE_KEEP)
+            elif entry.name in FOLDER_DENY:
+                step.keep(entry.path, ("infrastructure", "shared infrastructure"))
             else:
-                step.kept["named"] += 1
-    say(f"scratch-mktemp: {len(entries)} directories named as mktemp names them; {step.kept['named']} named folders left alone")
-    clean_folders(step, entries)
+                real = os.path.realpath(entry.path, strict=True)
+                if any(r == real or r.startswith(real + os.sep) for r in protected):
+                    step.keep(entry.path, ("root", "it is or contains a configured cleanup root"))
+                else:
+                    entries.append((root, entry.path))
+
+    snapshots: dict[str, tuple[os.stat_result, float]] = {}
+
+    def before(path: str) -> Keep | None:
+        try:
+            start = os.lstat(path)
+            cutoff = folder_cutoff()
+            why = jj_workspaces(path) or external_worktree(path) or folder_walk(path, cutoff)
+            if why:
+                return why
+            end = os.lstat(path)
+            if not os.path.samestat(start, end):
+                return ("unknown", "it was replaced while its age was checked")
+            if (start.st_mtime_ns, start.st_ctime_ns) != (end.st_mtime_ns, end.st_ctime_ns):
+                return ("recent", "it changed while its age was checked")
+            snapshots[path] = (end, cutoff)
+            return None
+        except OSError as e:
+            return ("unknown", f"cannot check its age: {e}")
+
+    def after(original: str, path: str) -> Keep | None:
+        try:
+            previous, cutoff = snapshots[original]
+            current = os.lstat(path)
+            if not os.path.samestat(previous, current):
+                step.ok = False
+                return ("unknown", "it was replaced after its age was checked")
+            if current.st_mtime_ns != previous.st_mtime_ns or (path == original and current.st_ctime_ns != previous.st_ctime_ns):
+                return ("recent", "it changed after its age was checked")
+            if path != original:
+                why = folder_walk(path, cutoff, original=original)
+                if why and why[0] == "unknown":
+                    step.ok = False
+                return why
+        except (OSError, KeyError) as e:
+            step.ok = False
+            return ("unknown", f"cannot recheck its age: {e}")
+        return None
+
+    clean_folders(step, entries, before, after)
 
 
 # --- stale-tmp ---------------------------------------------------------------------------------
@@ -5071,7 +5301,7 @@ def step_docker_volumes(step: Step) -> None:
 
 
 STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2, "worktrees": step_worktrees,
-         "session-tmp": step_session_tmp, "scratch-mktemp": step_scratch_mktemp, "stale-tmp": step_stale_tmp,
+         "session-tmp": step_session_tmp, "stale-folders": step_stale_folders, "stale-tmp": step_stale_tmp,
          "docker": step_docker, "docker-volumes": step_docker_volumes}
 
 

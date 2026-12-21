@@ -58,7 +58,7 @@ bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
 
 # The box's daily temporary-file sweeps run from one timer, box-cleanup.timer (tmp-empty-prune,
 # tmp-stale-reap, session-tmp-reap; devbox/box-cleanup.md). Every 6 hours a root timer,
-# agent-clean.timer, runs devbox/agent-clean's docker-volumes, session-tmp, scratch-mktemp and
+# agent-clean.timer, runs devbox/agent-clean's docker-volumes, session-tmp, stale-folders and
 # stale-tmp steps; its installer copies the script and units into /usr/local/sbin and
 # /etc/systemd/system through `sudo -n`, on a box with /mnt/scratch/<user> only. Every other
 # cleaning is an agent's, by hand, as devbox/box-cleanup.md says. A box that still has a cleaner's

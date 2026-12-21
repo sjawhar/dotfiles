@@ -6,7 +6,7 @@ scan of the processes that cannot read a live process whole, a container scan th
 finish, a Docker query that fails or a pid file that cannot be read keeps what it was about and fails
 the run; a git, jj or fetch call that fails keeps its folder as UNKNOWN.
 
-The steps agent-clean.timer runs that remove folders and files (session-tmp, scratch-mktemp,
+The steps agent-clean.timer runs that remove folders and files (session-tmp, stale-folders,
 stale-tmp) read every process as root and refuse to run otherwise, so their tests run the script
 through `sudo -n` (`env` passes the test's settings through it), with the floors of the pass over
 /proc set to 1 for a small machine, and are skipped where `sudo -n` does not work. Git there runs as
@@ -50,15 +50,15 @@ from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
 
-from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
-from gcloud_stub import FLEET_ALERT, gcloud_env, published, refusals
-from gcloud_stub import calls as gcloud_calls
+from scripts.tests.envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
+from scripts.tests.gcloud_stub import FLEET_ALERT, gcloud_env, published, refusals
+from scripts.tests.gcloud_stub import calls as gcloud_calls
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
 # Every root setting of the script (its ROOT_SETTINGS): a test sets each, empty unless it names its own,
 # so no step it runs reaches a default root (/tmp, ~/.cache) of this machine.
 ROOT_SETTINGS = ("AGENT_CLEAN_GO_ROOTS", "AGENT_CLEAN_BAZEL_ROOTS", "AGENT_CLEAN_BUCK_ROOTS", "AGENT_CLEAN_WORKTREE_ROOTS",
-                 "AGENT_CLEAN_SESSION_ROOTS", "AGENT_CLEAN_SCRATCH_ROOTS", "AGENT_CLEAN_STALE_ROOTS")
+                 "AGENT_CLEAN_SESSION_ROOTS", "AGENT_CLEAN_FOLDER_ROOTS", "AGENT_CLEAN_STALE_ROOTS")
 # A notice's key names the host as agent-clean does: its short name.
 HOST = socket.gethostname().split(".")[0]
 IS_ROOT = os.getuid() == 0
@@ -142,8 +142,9 @@ class AgentClean(unittest.TestCase):
         self.env = {"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(self.home), "USER": ME,
                     "STUB_LOG": str(self.log), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
                     **{name: "" for name in ROOT_SETTINGS}, "AGENT_CLEAN_DISKS": "",
-                    # The run's lock in the test's tree, and a calm pressure file: no test waits on this box's memory.
+                    # Isolate both the lock and recovery: --apply must not touch host staging leftovers.
                     "AGENT_CLEAN_LOCK": str(self.root / "run-lock" / "run.lock"),
+                    "AGENT_CLEAN_STAGING": str(self.root / "staging"),
                     "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")}
         _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
         # The stand-in gcloud a notice's fleet-alert publishes to, and its record of each call.
@@ -685,13 +686,34 @@ class AgentClean(unittest.TestCase):
         stale.mkdir()
         old = stale / "old"
         _ = old.write_text("x", encoding="utf-8")
-        for step in ("session-tmp", "scratch-mktemp", "stale-tmp"):
+        for step in ("session-tmp", "stale-folders", "stale-tmp"):
             with self.subTest(step=step):
                 r = self.clean(step, AGENT_CLEAN_STALE_ROOTS=str(stale), AGENT_CLEAN_TEMP_AGE="0")
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn(f"{step}: refused: it reads what every process holds, as root, and this run is not root",
                               r.stdout)
                 self.assertTrue(old.exists())
+
+    def test_subprocess_fixture_isolates_recovery_from_other_staging_directories(self) -> None:
+        m = load_agent_clean()
+        mount = self.root / "other-mount"
+        host_staging = mount / ".agent-clean-staging"
+        host_staging.mkdir(parents=True, mode=0o700)
+        q = m.quarantine_name(str(self.root / "former"), str(host_staging))
+        assert q is not None
+        leftover = Path(m.removing_name(q))
+        leftover.mkdir()
+        sentinel = leftover / "sentinel"
+        _ = sentinel.write_text("do not touch", encoding="utf-8")
+        table = self.root / "mountinfo"
+        _ = table.write_text(f"3 1 0:1 / {mount} rw - ext4 /dev/a rw\n", encoding="utf-8")
+        mounts = m.mountinfo(str(table))
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(m, "mountinfo", return_value=mounts):
+            self.assertTrue(m.restore_leftovers())
+            self.assertTrue(sentinel.exists())
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": ""}):
+                self.assertTrue(m.restore_leftovers())
+        self.assertFalse(sentinel.exists(), "control: recovery must find the same synthetic leftover without isolation")
 
     def session_root(self) -> Path:
         s = self.root / "session-tmp"
@@ -767,28 +789,23 @@ class AgentClean(unittest.TestCase):
         self.assertTrue((source / "keep-me").exists(), r.stdout)
 
     @unittest.skipUnless(SUDO, NEEDS_SUDO)
-    def test_scratch_mktemp_takes_only_old_mktemp_folders(self) -> None:
+    def test_stale_folders_removes_a_named_folder_and_unpushed_clone(self) -> None:
         scratch = self.root / "scratch"
         scratch.mkdir()
-        self.env["AGENT_CLEAN_SCRATCH_ROOTS"] = str(scratch)
-        made = scratch / "review18r3.wL54sS"
+        self.env["AGENT_CLEAN_FOLDER_ROOTS"] = str(scratch)
         named = scratch / "infra-6269-sweep"
-        gocache = scratch / "gocache"
-        for folder in (made, named, gocache):
-            folder.mkdir()
-            _ = (folder / "f").write_text("x", encoding="utf-8")
-        unpushed = self.unpushed(scratch / "bet83-pass.zH9wJI")
-        swap = scratch / "swapfile.Ab3dE9"
+        named.mkdir()
+        unpushed = self.unpushed(scratch / "local-clone")
+        cache = scratch / "gocache"
+        cache.mkdir()
+        swap = scratch / "swapfile"
         _ = swap.write_text("not a directory\n", encoding="utf-8")
-        r = self.as_root("--apply", "scratch-mktemp", **self.aged())
+        r = self.as_root("--apply", "stale-folders", AGENT_CLEAN_FOLDER_DAYS="0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse(made.exists(), r.stdout)
-        self.assertFalse(unpushed.exists(), r.stdout)  # what it holds does not keep it
-        self.assertTrue(named.exists(), r.stdout)
-        self.assertTrue(gocache.exists(), r.stdout)
-        self.assertIn(f"keep {gocache}: never touched (the shared GOCACHE)", r.stdout)
-        self.assertTrue(swap.exists(), r.stdout)
-        self.assertIn("2 directories named as mktemp names them; 1 named folders left alone", r.stdout)
+        self.assertFalse(named.exists(), r.stdout)
+        self.assertFalse(unpushed.exists(), r.stdout)
+        self.assertTrue(cache.exists() and swap.exists(), r.stdout)
+        self.assertIn(f"keep {cache}: never touched (the shared GOCACHE)", r.stdout)
 
     def stale_root(self) -> Path:
         stale = self.root / "stale"
@@ -1081,8 +1098,7 @@ class AgentClean(unittest.TestCase):
             self.assertIn("cannot tell whether a Go build runs", r.stdout)
 
     def test_a_run_stopped_by_sigterm_names_who_sent_it(self) -> None:
-        # The box dry run of a05083af: "scratch-mktemp: stopped by Terminated: signal 15", which nobody
-        # there meant to send. The stopped step's line names the sender now (sigwaitinfo).
+        # A stopped step's line names the sender (sigwaitinfo).
         self.go_cache("a/gocache")
         _ = (self.root / "pressure").write_text(CALM.replace("full avg10=0.00", "full avg10=99.00"), encoding="utf-8")
         proc = self.fake_proc(4242, comm="sleep", files=(Path("/dev/null"),))
@@ -2295,9 +2311,7 @@ class HostScan(unittest.TestCase):
         return scan, fake, read
 
     def test_a_namespace_every_member_left_is_read_through_a_thread_in_it_now(self) -> None:
-        # On sami-devbox on 2026-12-19 a dockerd thread seen in a container's namespace had gone back
-        # by the time its table was read, and scratch-mktemp stopped (INFRA-9309). The threads in the
-        # namespace now are looked up, and its table read through one of them.
+        # When the threads first seen in a namespace leave it, look for a thread in it now.
         scan, fake, read = self.leaving_readers(joins=True)
         self.assertEqual(len(read), 3, read)
         self.assertEqual([p for p in scan.problems if fake in p], [])
@@ -2313,8 +2327,7 @@ class HostScan(unittest.TestCase):
         self.assertIn("left it, and no thread is in it now", problems[0])
 
     def test_a_namespace_no_thread_is_in_is_read_through_the_handle_the_scan_holds(self) -> None:
-        # A manual run on main at 14:12Z stopped session-tmp and scratch-mktemp on "cannot read the unix
-        # sockets of net:[4026560659]: /proc/1952738/task/1952738 left it, and no thread is in it now".
+        # A namespace whose original threads have left can still hold a socket.
         # As root the scan holds a handle on each namespace from the first thread it sees in it, and
         # when no thread is in it a child joins it through that handle and reads its table
         # (netns_table). That needs root, so the join and read are stood in for here; the sudo test
@@ -3579,10 +3592,7 @@ class HostScan(unittest.TestCase):
             self.assertIsNotNone(scan.user_of(str(dead / "inside")))
 
     def test_a_link_whose_name_is_longer_than_the_kernel_gives_is_held_by_its_inode(self) -> None:
-        # sami-devbox, the dry run of 55585ab7: scratch-mktemp stopped at entry 46 of 8,538 on "could
-        # not be read whole: [Errno 36] File name too long: /proc/2363504/fd/1999", an fd open on a
-        # directory whose path is over PATH_MAX, which readlink cannot give. Its object is held by the
-        # device and inode a stat through the fd link reaches now, and the read goes on.
+        # A link whose path is over PATH_MAX is held by the device and inode a stat through it reaches.
         m = load_agent_clean()
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
@@ -5991,7 +6001,7 @@ class InProcess(unittest.TestCase):
         def scandir(path: Any = ".") -> Any:
             where = self.origin(path) if not isinstance(path, int) else ""
             counts[where] += 1
-            if fail is not None and where == str(fail) and Path(os.fsdecode(path)) != fail:
+            if not isinstance(path, int) and fail is not None and where == str(fail) and Path(os.fsdecode(path)) != fail:
                 raise self.m.Terminated("SIGTERM from a test")
             if (slow is not None and (where == str(slow) or where.startswith(f"{slow}/"))) or (slow_fds and isinstance(path, int)):
                 time.sleep(delay)
@@ -7957,11 +7967,11 @@ class InProcess(unittest.TestCase):
         trees, sessions, scratch = main / ".worktrees", self.root / "session-tmp", self.root / "scratch"
         cases = (("worktrees", self.m.step_worktrees, trees / "tw", trees / "tw", "tw"),
                  ("session-tmp", self.m.step_session_tmp, sessions / "s1", sessions / "s1" / "tmp.Xy3abc" / "sw", "sw"),
-                 ("scratch-mktemp", self.m.step_scratch_mktemp, scratch / "rev.aB3dE9", scratch / "rev.aB3dE9" / "mw", "mw"))
+                 ("stale-folders", self.m.step_stale_folders, scratch / "review", scratch / "review" / "mw", "mw"))
         for _, _, _, tree, _ in cases:
             self.locked_worktree(main, tree)
         env = {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees), "AGENT_CLEAN_SESSION_ROOTS": str(sessions),
-               "AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}
+               "AGENT_CLEAN_FOLDER_ROOTS": str(scratch), "AGENT_CLEAN_FOLDER_DAYS": "0"}
         for name, run, folder, tree, record in cases:
             with self.subTest(step=name):
                 self.assertIn(record, self.records(main), "the premise: git records the worktree")
@@ -8057,23 +8067,395 @@ class InProcess(unittest.TestCase):
         self.assertFalse((session / "old").exists())
         self.assertEqual((step.removed, step.kept["not-a-directory"]), (1, 1))
 
-    def test_scratch_mktemp_takes_only_names_that_look_random(self) -> None:
-        scratch = self.root / "scratch"
-        # Sol's review of 7792a501: project.backup2026 and project.Backup matched, so the suffix now
-        # needs a lowercase letter, a capital and a digit, in 6 to 10 characters.
-        named = ("project.backup", "name.old", "foo.config", "backup.20261216", "infra-6269-sweep",
-                 "project.backup2026", "project.Backup", "fork-peer.qybgNC", "x.aB3dEfGhIjK")
-        made = ("review18r3.wL54sS", "bet83-pass.zH9wJI", "ci5r15.azZ292")
-        for name in (*named, *made):
-            (scratch / name).mkdir(parents=True)
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}):
-            step = self.m.Step("scratch-mktemp", True)
-            self.m.step_scratch_mktemp(step)
-        for name in named:
-            self.assertTrue((scratch / name).exists(), name)
-        for name in made:
-            self.assertFalse((scratch / name).exists(), name)
-        self.assertEqual(step.kept["named"], len(named))
+    def stale_folders(self, root: Path, cutoff: float | None = None, **roots: str) -> tuple[Any, str]:
+        self.assertIn("stale-folders", self.m.STEPS)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root), **roots}), \
+                mock.patch.object(self.m, "folder_cutoff", return_value=cutoff or time.time() + 60, create=True), \
+                contextlib.redirect_stdout(out):
+            step = self.m.Step("stale-folders", True)
+            self.m.STEPS["stale-folders"](step)
+        return step, out.getvalue()
+
+    def test_stale_folders_keeps_each_excluded_entry_with_a_reason(self) -> None:
+        root = self.root / "folders"
+        root.mkdir()
+        names = ("gotmp", "agentbox", "box-cache", "omp-worktrees", "worktrees", "session-tmp", "tmp")
+        for name in (*names, "gocache", ".hidden", "deletable"):
+            (root / name).mkdir()
+        file = root / "swap"
+        _ = file.write_text("x", encoding="utf-8")
+        link = root / "link"
+        link.symlink_to(root / "deletable")
+        step, said = self.stale_folders(root)
+        for name in (*names, "gocache", ".hidden", "swap", "link"):
+            self.assertTrue(os.path.lexists(root / name), said)
+            self.assertIn(f"keep {root / name}:", said)
+        self.assertFalse((root / "deletable").exists(), said)
+        self.assertEqual(step.kept["infrastructure"], len(names), said)
+        self.assertEqual(step.kept["never"], 1, said)
+        self.assertEqual(step.kept["hidden"], 1, said)
+        self.assertEqual(step.kept["not-a-directory"], 2, said)
+
+    def test_stale_folder_keep_reasons_are_written_in_the_run_record(self) -> None:
+        root = self.root / "folders"
+        for name in (".hidden", "gotmp", "gocache", "held", "recent", "removable"):
+            (root / name).mkdir(parents=True)
+        _ = (root / "file").write_text("x", encoding="utf-8")
+        (root / "configured" / "child").mkdir(parents=True)
+        for name in ("jj", "failed-jj"):
+            (root / name / ".jj" / "repo").mkdir(parents=True)
+        main = self.pushed_clone(root / "git")
+        self.locked_worktree(main, self.root / "external")
+        held = root / "held" / "file"
+        _ = held.write_text("held", encoding="utf-8")
+        self.guard.add(str(held), "file")
+        self.guard.finish()
+        recent = root / "recent" / "file"
+        _ = recent.write_text("old", encoding="utf-8")
+        cutoff = time.time()
+        time.sleep(0.05)
+        _ = recent.write_text("new", encoding="utf-8")
+        log = self.root / "record.jsonl"
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | None:
+            return None if path.endswith("/failed-jj") else subprocess.CompletedProcess(args, 0, "default\nother\n", "")
+
+        code, said = self.run_main(["stale-folders", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root),
+                                                                "AGENT_CLEAN_BUCK_ROOTS": str(root / "configured" / "child"),
+                                                                "AGENT_CLEAN_LOG": str(log)}),
+                                   mock.patch.object(self.m, "folder_cutoff", return_value=cutoff),
+                                   mock.patch.object(self.m, "as_owner", side_effect=jj))
+        self.assertEqual(code, 1, said)
+        record = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual(record["steps"][0]["kept"],
+                         {"hidden": 1, "infrastructure": 1, "never": 1, "not-a-directory": 1, "root": 1,
+                          "held": 1, "recent": 1, "git-worktree": 1, "jj-workspace": 1, "unknown": 1}, said)
+        self.assertFalse((root / "removable").exists(), said)
+
+    def test_stale_folders_keeps_only_actual_roots_and_their_parents(self) -> None:
+        root = self.root / "folders"
+        protected = root / "repo-with-trees" / ".worktrees"
+        protected.mkdir(parents=True)
+        (root / "repo-without-trees").mkdir()
+        (root / "custom-root").mkdir()
+        step, said = self.stale_folders(root, AGENT_CLEAN_WORKTREE_ROOTS=f"{root}/*/.worktrees",
+                                        AGENT_CLEAN_BUCK_ROOTS=str(root / "custom-root"))
+        self.assertTrue(protected.is_dir(), said)
+        self.assertTrue((root / "custom-root").is_dir(), said)
+        self.assertFalse((root / "repo-without-trees").exists(), said)
+        self.assertEqual(step.kept["root"], 2, said)
+
+    def test_stale_folders_keeps_a_recent_file_deep_inside(self) -> None:
+        root = self.root / "folders"
+        old, recent = root / "old", root / "recent"
+        (old / "deep").mkdir(parents=True)
+        (recent / "deep").mkdir(parents=True)
+        file = recent / "deep" / "file"
+        _ = file.write_text("before", encoding="utf-8")
+        cutoff = time.time()
+        time.sleep(0.05)
+        _ = file.write_text("changed", encoding="utf-8")
+        step, said = self.stale_folders(root, cutoff)
+        self.assertTrue(file.exists(), said)
+        self.assertFalse(old.exists(), said)
+        self.assertEqual(step.kept["recent"], 1, said)
+        self.assertIn(str(file), said)
+
+    def test_stale_folders_default_two_day_cutoff_keeps_only_the_newer_tree(self) -> None:
+        root = self.root / "folders"
+        old, recent = root / "old", root / "recent"
+        old.mkdir(parents=True)
+        recent.mkdir()
+        file = recent / "future-mtime"
+        _ = file.write_text("x", encoding="utf-8")
+        now = time.time()
+        os.utime(file, (now + 2 * DAY, now + 2 * DAY))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root)}), \
+                mock.patch.object(self.m.time, "time", return_value=now + 3 * DAY), contextlib.redirect_stdout(out):
+            _ = os.environ.pop("AGENT_CLEAN_FOLDER_DAYS", None)
+            step = self.m.Step("stale-folders", True)
+            self.m.step_stale_folders(step)
+        self.assertTrue(recent.exists(), out.getvalue())
+        self.assertFalse(old.exists(), out.getvalue())
+        self.assertEqual(step.kept["recent"], 1, out.getvalue())
+
+    def test_stale_folder_keeps_a_recent_ctime_even_when_mtime_is_old(self) -> None:
+        root = self.root / "folders"
+        file = root / "candidate" / "child" / "file"
+        file.parent.mkdir(parents=True)
+        _ = file.write_text("x", encoding="utf-8")
+        cutoff = time.time()
+        time.sleep(0.05)
+        os.utime(file, (cutoff - 10 * DAY, cutoff - 10 * DAY))
+        step, said = self.stale_folders(root, cutoff)
+        self.assertTrue(file.exists(), said)
+        self.assertEqual(step.kept["recent"], 1, said)
+
+    def test_stale_folder_keeps_an_unreadable_walk_and_reports_failure(self) -> None:
+        root = self.root / "folders"
+        unreadable = root / "unreadable" / "child"
+        unreadable.mkdir(parents=True)
+        (root / "removable").mkdir()
+        real = os.scandir
+
+        def listing(path: Any = ".") -> Any:
+            if isinstance(path, int) and os.readlink(f"/proc/self/fd/{path}") == str(unreadable):
+                raise OSError(errno.EIO, "injected read failure")
+            return real(path)
+
+        with mock.patch.object(self.m.os, "scandir", side_effect=listing):
+            step, said = self.stale_folders(root)
+        self.assertTrue(unreadable.exists(), said)
+        self.assertFalse((root / "removable").exists(), said)
+        self.assertFalse(step.ok, said)
+        self.assertEqual(step.kept["unknown"], 1, said)
+
+    def test_stale_folder_walk_keeps_a_directory_changed_during_its_listing(self) -> None:
+        root = self.root / "folders"
+        child = root / "candidate" / "child"
+        child.mkdir(parents=True)
+        file = child / "file"
+        _ = file.write_text("x", encoding="utf-8")
+        cutoff = time.time()
+        time.sleep(0.05)
+        real = os.scandir
+        changed: list[bool] = []
+
+        def listing(path: Any = ".") -> Any:
+            if isinstance(path, int) and os.readlink(f"/proc/self/fd/{path}") == str(child) and not changed:
+                file.unlink()
+                changed.append(True)
+            return real(path)
+
+        with mock.patch.object(self.m.os, "scandir", side_effect=listing):
+            step, said = self.stale_folders(root, cutoff)
+        self.assertEqual(changed, [True], said)
+        self.assertTrue(child.exists(), said)
+        self.assertEqual(step.kept["recent"], 1, said)
+
+    def test_stale_folder_keeps_a_file_changed_just_before_staging(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "candidate"
+        candidate.mkdir(parents=True)
+        file = candidate / "file"
+        _ = file.write_text("before", encoding="utf-8")
+        cutoff = time.time()
+        time.sleep(0.05)
+        stage = self.m.stage
+        changed: list[bool] = []
+
+        def change_then_stage(source: str, under: str, staging: str, name: str) -> None:
+            _ = file.write_text("new work", encoding="utf-8")
+            changed.append(True)
+            stage(source, under, staging, name)
+
+        with mock.patch.object(self.m, "stage", side_effect=change_then_stage):
+            step, said = self.stale_folders(root, cutoff)
+        self.assertEqual(changed, [True], said)
+        self.assertEqual(file.read_text(encoding="utf-8"), "new work")
+        self.assertEqual(step.kept["recent"], 1, said)
+
+    def test_stale_folder_walk_does_not_follow_a_symlink(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "candidate"
+        candidate.mkdir(parents=True)
+        outside = self.root / "outside"
+        _ = outside.write_text("before", encoding="utf-8")
+        (candidate / "link").symlink_to(outside)
+        cutoff = time.time()
+        time.sleep(0.05)
+        _ = outside.write_text("recent", encoding="utf-8")
+        step, said = self.stale_folders(root, cutoff)
+        self.assertFalse(candidate.exists(), said)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "recent")
+        self.assertEqual(step.removed, 1, said)
+
+    def test_stale_folder_walk_keeps_the_folder_when_the_budget_expires(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "candidate"
+        candidate.mkdir(parents=True)
+        _ = (candidate / "file").write_text("x", encoding="utf-8")
+
+        def expire() -> bool:
+            self.m.BUDGET.ends = time.monotonic() - 1
+            return True
+
+        with mock.patch.object(self.m.PACER, "tick", side_effect=expire):
+            step, said = self.stale_folders(root)
+        self.assertTrue(candidate.exists(), said)
+        self.assertEqual(step.kept["budget"], 1, said)
+
+    def test_stale_folders_keeps_a_clone_with_a_linked_worktree_outside(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        outside = self.root / "outside"
+        self.locked_worktree(main, outside)
+        step, said = self.stale_folders(root)
+        self.assertTrue(main.exists() and outside.exists(), said)
+        self.assertEqual(step.kept["git-worktree"], 1, said)
+
+    def test_stale_folder_keeps_a_worktree_restored_after_the_initial_check(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        outside = self.root / "outside"
+        aside = self.root / "aside"
+        self.locked_worktree(main, outside)
+        outside.rename(aside)
+        stage = self.m.stage
+        restored: list[bool] = []
+
+        def restore_then_stage(source: str, under: str, staging: str, name: str) -> None:
+            aside.rename(outside)
+            restored.append(True)
+            stage(source, under, staging, name)
+
+        with mock.patch.object(self.m, "stage", side_effect=restore_then_stage):
+            step, said = self.stale_folders(root)
+        self.assertEqual(restored, [True], said)
+        self.assertTrue(main.exists() and outside.exists(), said)
+        self.assertEqual(step.kept["git-worktree"], 1, said)
+
+    def test_stale_folders_removes_a_clone_whose_worktree_is_inside(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        self.locked_worktree(main, main / "inner")
+        step, said = self.stale_folders(root)
+        self.assertFalse(main.exists(), said)
+        self.assertEqual(step.removed, 1, said)
+
+    def test_stale_folder_keeps_a_worktree_recreated_at_the_old_path_after_staging(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        self.locked_worktree(main, main / "inner")
+        stage = self.m.stage
+        staged: list[Path] = []
+
+        def recreate_after_stage(source: str, under: str, staging: str, name: str) -> None:
+            stage(source, under, staging, name)
+            staged.append(Path(name))
+            (main / "inner").mkdir(parents=True)
+
+        with mock.patch.object(self.m, "stage", side_effect=recreate_after_stage):
+            step, said = self.stale_folders(root)
+        self.assertEqual(len(staged), 1, said)
+        self.assertTrue((staged[0] / ".git").is_dir(), said)
+        self.assertEqual(step.kept["git-worktree"], 1, said)
+        self.assertFalse(step.ok, said)  # the recreated old name prevents a move back
+
+    def test_stale_folders_keeps_a_clone_when_a_gitdir_record_cannot_be_read(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        self.locked_worktree(main, self.root / "outside")
+        record = main / ".git" / "worktrees" / "outside" / "gitdir"
+        record.unlink()
+        step, said = self.stale_folders(root)
+        self.assertTrue(main.exists(), said)
+        self.assertEqual(step.kept["unknown"], 1, said)
+
+    def test_stale_folder_keeps_a_nested_clone_with_an_external_worktree(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "bundle" / "repo")
+        self.locked_worktree(main, self.root / "external")
+        step, said = self.stale_folders(root)
+        self.assertTrue(main.exists(), said)
+        self.assertEqual(step.kept["git-worktree"], 1, said)
+
+    def test_stale_folder_removes_a_nested_clone_with_an_internal_worktree(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "bundle" / "repo")
+        self.locked_worktree(main, root / "bundle" / "other")
+        step, said = self.stale_folders(root)
+        self.assertFalse((root / "bundle").exists(), said)
+        self.assertEqual(step.removed, 1, said)
+
+    def test_stale_folder_keeps_a_nested_jj_store_with_other_workspaces(self) -> None:
+        root = self.root / "folders"
+        repo = root / "bundle" / "repo"
+        (repo / ".jj" / "repo").mkdir(parents=True)
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, "default\nother\n", "")
+
+        with mock.patch.object(self.m, "as_owner", side_effect=jj):
+            step, said = self.stale_folders(root)
+        self.assertTrue(repo.exists(), said)
+        self.assertEqual(step.kept["jj-workspace"], 1, said)
+
+    def test_stale_folders_keeps_jj_stores_with_other_workspaces_or_failed_queries(self) -> None:
+        root = self.root / "folders"
+        for name in ("shared", "broken", "failed", "default"):
+            (root / name / ".jj" / "repo").mkdir(parents=True)
+
+        def jj(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | None:
+            self.assertEqual(args[:5], ["jj", "--ignore-working-copy", "-R", repo, "workspace"])
+            if repo.endswith("/broken"):
+                return None
+            if repo.endswith("/failed"):
+                return subprocess.CompletedProcess(args, 1, "", "failed")
+            answer = "default\nother\n" if repo.endswith("/shared") else "default\n"
+            return subprocess.CompletedProcess(args, 0, answer, "")
+
+        with mock.patch.object(self.m, "as_owner", side_effect=jj):
+            step, said = self.stale_folders(root)
+        self.assertTrue(all((root / name).exists() for name in ("shared", "broken", "failed")), said)
+        self.assertFalse((root / "default").exists(), said)
+        self.assertEqual(step.kept["jj-workspace"], 1, said)
+        self.assertEqual(step.kept["unknown"], 2, said)
+
+    @unittest.skipUnless(shutil.which("jj"), "needs jj")
+    def test_stale_folders_keeps_a_real_jj_store_with_another_workspace(self) -> None:
+        root = self.root / "folders"
+        root.mkdir()
+        main = root / "main"
+        env = {**os.environ, "JJ_USER": "test", "JJ_EMAIL": "test@example.com"}
+        _ = subprocess.run(["jj", "git", "init", str(main)], env=env, capture_output=True, text=True,
+                           check=True, timeout=60)
+        _ = subprocess.run(["jj", "-R", str(main), "workspace", "add", "--name", "other", str(self.root / "other")],
+                           env=env, capture_output=True, text=True, check=True, timeout=60)
+        step, said = self.stale_folders(root)
+        self.assertTrue(main.exists(), said)
+        self.assertEqual(step.kept["jj-workspace"], 1, said)
+
+    def test_loop_backing_file_holds_its_folder_in_a_host_scan(self) -> None:
+        root = self.root / "folders"
+        image = root / "image-owner" / "disk image.img"
+        image.parent.mkdir(parents=True)
+        _ = image.write_bytes(b"image")
+        sysblock = self.root / "sysblock"
+        backing = sysblock / "loop0" / "loop" / "backing_file"
+        backing.parent.mkdir(parents=True)
+        _ = backing.write_text(f"{image}\n", encoding="utf-8")
+        (sysblock / "loop1").mkdir()
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+        scan = self.m.Scan()
+        with mock.patch.object(self.m, "SYS_BLOCK", str(sysblock), create=True), \
+                mock.patch.object(self.m, "PROC", str(proc)), mock.patch.object(self.m, "REAL_PROC", False):
+            self.m.scan_host(scan)
+        scan.finish()
+        self.assertFalse(scan.problems, scan.problems)
+        self.assertIsNotNone(scan.user_of(str(image.parent)))
+        self.guard = scan
+        step, said = self.stale_folders(root)
+        self.assertTrue(image.exists(), said)
+        self.assertEqual(step.kept["held"], 1, said)
+
+    def test_an_unreadable_loop_backing_file_makes_the_host_scan_incomplete(self) -> None:
+        sysblock = self.root / "sysblock"
+        backing = sysblock / "loop0" / "loop" / "backing_file"
+        backing.mkdir(parents=True)
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+        scan = self.m.Scan()
+        with mock.patch.object(self.m, "SYS_BLOCK", str(sysblock), create=True), \
+                mock.patch.object(self.m, "PROC", str(proc)), mock.patch.object(self.m, "REAL_PROC", False):
+            self.m.scan_host(scan)
+        self.assertTrue(scan.problems, scan.problems)
 
     def test_stale_tmp_keeps_a_directory_moved_after_the_walk_opened_it(self) -> None:
         # Sol's review of 7792a501: a directory moved under a held working directory after fwalk
@@ -8131,9 +8513,7 @@ class InProcess(unittest.TestCase):
     # --- a lookup openat2 answers with EAGAIN (INFRA-9309) -------------------------------------------
     # openat2(RESOLVE_IN_ROOT) answers EAGAIN when it cannot be sure a `..` on the way stayed in the
     # root (a rename or mount raced it), and says the caller may retry (openat2(2)). A container's npm
-    # bin links are relative, with `..`: on sami-devbox on 2026-12-19, 103 of 2,000 lookups of one's
-    # /usr/local/bin/azurite-blob answered EAGAIN, every retry passed, and session-tmp and
-    # scratch-mktemp had stopped on the first.
+    # bin links are relative, with `..`, so a lookup racing a mount or rename needs the retry.
 
     def removal_through_flaky_lookups(self, fails: int) -> tuple[Any, Path, list[str], str]:
         """session-tmp on one dead folder, its reads of a scratch /proc whose process 4242, in another

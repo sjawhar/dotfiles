@@ -20,15 +20,16 @@ not finish in minutes, and `df` answers at once. It exits 0 when every
 check it ran had an answer and every removal worked, 1 otherwise, and 2 on a step it does not know.
 
 It needs root: `--apply` refuses to run without it, and every step that removes reads `/proc` as
-root first. Without root, `session-tmp`, `scratch-mktemp`, `stale-tmp` and `docker-volumes` refuse to
+root first. Without root, `session-tmp`, `stale-folders`, `stale-tmp` and `docker-volumes` refuse to
 run, and exit 1. A dry run of the other steps reads only this user's processes, and stops, exiting 1,
 while a container runs or `docker ps` fails: an agent box's processes run as other users, so only
 root reads them and what is bound into the box.
 
 ## What it keeps
 
-What a directory holds never keeps it: a dead directory goes whole, unpushed commits, uncommitted
-changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
+Unpushed commits, uncommitted changes, ignored files and `OWNER` files do not keep a dead directory:
+it goes whole. `stale-folders` also checks every entry's age and protects stores used by other
+workspaces, as described below. Whatever its age, a step keeps:
 
 - **anything a running process holds**: a path that is, or is under, the working directory or root
   (of any of its threads), executable, an open file (in any thread's fd table) or a mapped file of a
@@ -83,6 +84,11 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;
 - **anything with a filesystem mounted in it**;
+- **a loop device's backing file in steps that scan processes**: `scan_loop_backing` reads each
+  active device's `/sys/block/loop*/loop/backing_file` and holds its path; an unreadable backing file
+  makes the scan incomplete (`test_loop_backing_file_holds_its_folder_in_a_host_scan` and
+  `test_an_unreadable_loop_backing_file_makes_the_host_scan_incomplete`). The `docker` and
+  `docker-volumes` steps use Docker's own records instead and do not run this scan;
 - **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
   give back;
 - **a named Docker volume**, and an anonymous one that a container, running or stopped, uses.
@@ -137,17 +143,41 @@ any error on a live one, a permission error too, makes the scan incomplete.
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
 | `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then its record in its repository (the record's own directory, `<git dir>/worktrees/<name>`, removed as the repository's owner, never the path it names), so its branch can be checked out again; never `git worktree prune`, which passes over a locked record, and every worktree an agent session adds is locked (`shims/git`, AGENTC-431). Remove your own worktree with `agent-workspace rm <path>` or `git worktree remove <path>`, never `rm -rf`, which leaves its locked record for good (on 2026-12-19 two clones held 1,122 such records), and make a temporary worktree under `$TMPDIR`, not `/tmp` | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
 | `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp`, whole, with the record of each linked git worktree in it, as for `worktrees`; anything else there (a file, a symlink) is left and counted | it is dead, below |
-| `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole, with the record of each linked git worktree in it, as for `worktrees` | it is dead. A named folder (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`), and the mktemp names whose suffix lacks one of the three (about 4 in 10), `gocache` (the shared `GOCACHE` every session uses, on a deny list whatever its name) and anything not a directory (a swap file) are never touched |
+| `stale-folders` | as root: each top-level directory of `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/src`, whole, including named directories and the records of linked worktrees it holds | nothing holds it, no filesystem is mounted in it, nothing inside it has changed for 2 days, and it is not one of the exceptions below (`step_stale_folders`, `folder_walk`, `clean_folders`) |
 | `stale-tmp` | as root: each regular file of the box user's under `/tmp`, `/mnt/scratch/<user>/tmp` and `/mnt/nvme/<user>/tmp`, in batches of 5,000 with the count and bytes of each | its mtime and ctime are both over 2 days old, and no process may reach it: it is not a file a process holds, not beside a file a process has open or mapped, and not below a process's working directory, root or tool directory (the parent of its executable's `bin`), or a directory its arguments or environment name. A working directory at a root keeps only the root's own files. It never enters a repository, a folder with an `OWNER` file, another filesystem or a service's private `/tmp` (`systemd-private-*`, `snap-private-tmp`), whose processes name what they hold there as `/tmp/...`. Each directory is opened without following a symlink and checked to be the one listed, and each file is unlinked relative to it, so a directory swapped for a symlink never leads out of the root. Directories stay |
 | `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and the tags of each image no container uses that is over 7 days old and that a registry can give back: the tag's repository names a registry host (`gcr.io/...`, `localhost:5000/...`) and the image holds a digest from that repository | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A local build's tags stay. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
 | `docker-volumes` | as root: each anonymous Docker volume (label `com.docker.volume.anonymous`), one at a time, with `docker volume rm`, never `-f` (below) | no container, running or stopped, uses it (`docker volume ls --filter dangling=true`, asked again right before its removal), and nothing in its mountpoint has changed (mtime and ctime) for 2 days. Never a named volume |
 
-**A dead directory** (`session-tmp`, `scratch-mktemp`): no process holds it (no working directory,
-root, open or mapped file, or path named in arguments or environment at or under it, on the host or
-in a box), no filesystem is mounted in it, and the directory itself has not changed for 2 days (its
-own mtime and ctime: an entry made, renamed or removed directly in it changes them; the disk is
-mounted `noatime`). What it holds does not count. A dead directory goes whole, root's and other
-users' files included, with `rm -rf --one-file-system`, one directory at a time.
+**A dead session directory** (`session-tmp`): no process holds it (no working directory, root, open
+or mapped file, or path named in arguments or environment at or under it, on the host or in a box),
+no filesystem is mounted in it, and the directory itself has not changed for 2 days (its own mtime
+and ctime: an entry made, renamed or removed directly in it changes them). What it holds does not
+count (`test_session_tmp_removes_a_dead_folder_whole_whatever_it_holds`). A dead directory goes whole,
+root's and other users' files included, with `rm -rf --one-file-system`, one directory at a time.
+
+**Stale named folders** (`stale-folders`): `AGENT_CLEAN_FOLDER_ROOTS` sets the roots, expanded like
+the other root settings; `/mnt/durable` is not a default root. A file, a symlink, a name beginning
+with `.`, the shared `gocache`, and `gotmp`, `agentbox`, `box-cache`, `omp-worktrees`, `worktrees`,
+`session-tmp` and `tmp` stay (`test_stale_folders_keeps_each_excluded_entry_with_a_reason`). A
+directory that is or contains an existing configured cleanup root stays; globbed roots are compared
+by their resolved paths, not by their patterns
+(`test_stale_folders_keeps_only_actual_roots_and_their_parents`). A main Git clone in the candidate
+keeps it if a worktree record names an existing path outside the candidate, or a record cannot be
+read (`test_stale_folder_keeps_a_nested_clone_with_an_external_worktree`,
+`test_stale_folders_keeps_a_clone_when_a_gitdir_record_cannot_be_read`). A jj store in it keeps it
+if `jj workspace list` reports another workspace or cannot be read
+(`test_stale_folder_keeps_a_nested_jj_store_with_other_workspaces`,
+`test_stale_folders_keeps_jj_stores_with_other_workspaces_or_failed_queries`).
+
+Before staging a remaining folder, `folder_walk` reads its entries with `lstat` without following
+symlinks, on its own filesystem, and stops at the first mtime or ctime less than
+`AGENT_CLEAN_FOLDER_DAYS` days old (default 2). An unreadable entry or a walk that exhausts the run's
+budget keeps the folder. The walk uses the same memory-pressure pacing as other walks; after staging,
+it checks again for a change since the first walk, ignoring the staged root's ctime changed by the move
+(`test_stale_folders_keeps_a_recent_file_deep_inside`,
+`test_stale_folder_keeps_a_file_changed_just_before_staging`). What an otherwise dead folder contains,
+including unpushed work, does not keep it
+(`test_stale_folders_removes_a_named_folder_and_unpushed_clone`).
 
 Every step removes a directory the same way, in this order with nothing slow between: it waits out
 memory pressure; it checks again that nothing holds the directory and nothing is mounted in it,
@@ -176,8 +206,8 @@ the first entry under 2 days old. An entry on another filesystem keeps the volum
 that walk, right before each `docker volume rm`, it asks `docker volume ls --filter dangling=true`
 again, so a container made since keeps the volume, and reads the mount table: a mount at or under
 the volume's directory (the parent of `_data`, which Docker's local driver removes whole), a bind
-mount of the same filesystem too, keeps it (`mount`). `docker volume rm` without `-f` refuses one
-that a container takes after that. It removes one volume at a time and logs each with its size and
+mount of the same filesystem too, keeps it (`mount`). `docker volume rm` without `-f`
+refuses one that a container takes after that. It removes one volume at a time and logs each with its size and
 how long it stood unchanged. A volume removed by someone else since it was listed, which Docker
 then answers "no such volume" for, counts as gone (`gone`). A removal that fails for any other
 reason is counted (`failed`), the rest go on, and the run fails; so does a failed `docker volume
@@ -197,7 +227,7 @@ at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header 
 
 ## Every 6 hours, as root (`agent-clean.timer`)
 
-`agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp scratch-mktemp
+`agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp stale-folders
 stale-tmp --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
 (`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
