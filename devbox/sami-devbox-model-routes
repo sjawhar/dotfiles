@@ -22,8 +22,10 @@
 #      its own baseUrl and api so the entry's baseUrl still applies to every catalog row, and sets each
 #      one's contextWindow to 922000, OpenAI's input limit for GPT-6.1 Sol (omp/models.yml says why);
 #   2. in omp/config.local.yml, removes the slow, deep, review and oracle roles, the sol, astra,
-#      astra-api and gpt-api agent overrides and the `openai-codex/` chain keys, so each takes
-#      config.yml's;
+#      astra-api and gpt-api agent overrides, the `openai-codex/` chain keys and the openai/gpt-6.1-sol,
+#      openai/gpt-6-astra and openai/gpt-5.6-terra chain keys, so each takes config.yml's, and sends
+#      the openai/gpt-6.1-sol-flex key, which only this box's models declare, to GPT-6.2 Sol, Codex
+#      first (dispatch://INFRA-3905);
 #   3. rebuilds ~/.omp/agent/models.yml with scripts/omp-models-build, so a new omp reads it.
 set -euo pipefail
 
@@ -63,7 +65,10 @@ yq -i '
     del(.task.agentModelOverrides.sol) | del(.task.agentModelOverrides.astra) |
     del(.task.agentModelOverrides["astra-api"]) | del(.task.agentModelOverrides["gpt-api"]) |
     del(.retry.fallbackChains["openai-codex/gpt-6.1-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6-astra"]) |
-    del(.retry.fallbackChains["openai-codex/gpt-6.2-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6.3-astra"])
+    del(.retry.fallbackChains["openai-codex/gpt-6.2-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6.3-astra"]) |
+    del(.retry.fallbackChains["openai/gpt-6.1-sol"]) | del(.retry.fallbackChains["openai/gpt-6-astra"]) |
+    del(.retry.fallbackChains["openai/gpt-5.6-terra"]) |
+    .retry.fallbackChains["openai/gpt-6.1-sol-flex"] = ["openai-codex/gpt-6.2-sol", "openai/gpt-6.2-sol"]
 ' "$tmp/config.yml"
 
 # Install by mv, keeping each file's mode; only a changed file moves.
@@ -74,4 +79,4 @@ cmp -s "$tmp/config.yml" "$config" || mv "$tmp/config.yml" "$config"
 
 out="${OMP_AGENT_DIR:-$HOME/.omp/agent}/models.yml"
 echo "sami-devbox-model-routes: openai: $(yq -r '[.providers.openai.models[].id] | join(" ")' "$out") at $url"
-yq -r '"OpenAI roles, agents and openai-codex chain keys config.local.yml still sets (want none): " + ([.modelRoles.slow, .modelRoles.deep, .modelRoles.review, .modelRoles.oracle, .task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .retry.fallbackChains["openai-codex/gpt-6.1-sol"], .retry.fallbackChains["openai-codex/gpt-6-astra"], .retry.fallbackChains["openai-codex/gpt-6.2-sol"], .retry.fallbackChains["openai-codex/gpt-6.3-astra"]] | map(select(. != null)) | length | tostring)' "$config"
+yq -r '"OpenAI roles, agents and chain keys config.local.yml still sets (want none): " + ([.modelRoles.slow, .modelRoles.deep, .modelRoles.review, .modelRoles.oracle, .task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .retry.fallbackChains["openai-codex/gpt-6.1-sol"], .retry.fallbackChains["openai-codex/gpt-6-astra"], .retry.fallbackChains["openai-codex/gpt-6.2-sol"], .retry.fallbackChains["openai-codex/gpt-6.3-astra"], .retry.fallbackChains["openai/gpt-6.1-sol"], .retry.fallbackChains["openai/gpt-6-astra"], .retry.fallbackChains["openai/gpt-5.6-terra"]] | map(select(. != null)) | length | tostring) + "; openai/gpt-6.1-sol-flex falls to " + (.retry.fallbackChains["openai/gpt-6.1-sol-flex"] | to_json(0))' "$config"
