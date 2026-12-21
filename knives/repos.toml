@@ -452,3 +452,7 @@ base_remote = "origin"
 [repos.substrate]
 upstream = "https://github.com/agent-substrate/substrate.git"
 origin = "https://github.com/sjawhar/substrate.git"
+
+[repos.buck2]
+upstream = "https://github.com/meta/buck2"
+origin = "https://github.com/sjawhar/buck2"
