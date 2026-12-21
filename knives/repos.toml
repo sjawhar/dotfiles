@@ -23,6 +23,10 @@ workspaces = "~/.worktrees/hawk"
 upstream = "https://github.com/jj-vcs/jj"
 origin = "https://github.com/sjawhar/jj"
 ledger = "sjawhar/.knives-ledger"
+# The release is the fixed branch `sami`: its cuts are recorded as `sami` writes in the ledger
+# (2026-12-21, INFRA-759). Without this line `knives release` reads jj as a dated-cut fork and
+# finds no release.
+release_branch = "sami"
 # Without its own `workspaces`, the release claim on `sami` opens its workspace at ~/src/sami,
 # which is a clone of theorem-labs/sami, and `knives start sami` refuses (found 2026-12-19,
 # INFRA-759, as with cosmic-comp below). Existing claims keep their original location.
