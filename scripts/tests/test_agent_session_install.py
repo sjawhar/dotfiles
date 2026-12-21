@@ -610,6 +610,13 @@ esac
         self.assert_agent_started(result, "--mode", "local-bin")
         self.assertFalse(any(line.startswith(("install|", "which|")) for line in self.records()), self.records())
 
+    def test_a_claude_on_path_wins_over_claude_codes_install_dir(self) -> None:
+        write_agent(self.bin / "claude")
+        executable(self.root / ".local" / "bin" / "claude", 'echo "the local-bin claude ran"')
+        result = self.launch("--mode", "path", agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assert_agent_started(result, "--mode", "path")
+
     def test_a_wrapper_in_claude_codes_install_dir_is_passed(self) -> None:
         executable(self.dotfiles / "shims" / "claude", 'echo "the shim ran"')
         (self.root / ".local" / "bin").mkdir(parents=True)
