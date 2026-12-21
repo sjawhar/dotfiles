@@ -521,33 +521,6 @@ for config in "${git_global_configs[@]}"; do
     git_read_global_options args
     break
 done
-# Stopgap until the jj that mise.toml pins carries sjawhar/jj fix/colocated-worktree-absolute-paths
-# (94c16fb2). jj runs each colocated `git worktree add` and `git worktree repair` (`jj workspace
-# add`, so `knives start`, and `jj git colocation enable`) with `-c worktree.useRelativePaths=true`.
-# Git 2.48 and later answer it by setting extensions.relativeWorktrees in the clone's shared config,
-# and the git 2.47.3 of the agentbox and legion-worker images then refuses every command in that
-# clone: ten clones in /home/sami/src, 2026-12-17 to 2026-12-21. A command-line -c beats every
-# config file, so this drops exactly that pair from a `git worktree` call, whoever makes it, and
-# git's own worktree.useRelativePaths (absolute paths by default) decides. Remove this block when
-# the pinned jj carries that commit.
-if [[ "${args[i]:-}" == worktree ]]; then
-    kept=() k=0
-    while ((k < i)); do
-        if [[ "${args[k]}" == -c ]] && ((k + 1 < i)) && [[ "${args[k + 1]}" == worktree.useRelativePaths=true ]]; then
-            ((k += 2))
-            continue
-        fi
-        entry="${git_global_options[${args[k]}]:-}"
-        kept+=("${args[k]}")
-        if [[ "$entry" == separate\|* || "$entry" == separate-or-equals\|* ]] && ((k + 1 < i)); then
-            kept+=("${args[k + 1]}")
-            ((k += 1))
-        fi
-        ((k += 1))
-    done
-    args=("${kept[@]}" "${args[@]:i}")
-    git_read_global_options args
-fi
 set -- "${args[@]}"
 
 # A caller who selects a hooks path owns that command, and the trailer hook does not run. The shared
