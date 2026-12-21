@@ -12,7 +12,9 @@ Each case below runs a shim the way that pane does: the environment holds only w
 and the command runs in a cgroup of its own under a task limit and a timeout (`BoundedTestCase.launch`),
 so a lookup that finds the shim again fails the case instead of forking without end. The machine
 cases need this machine's own install of the pinned tool, under the uid's passwd home, and are
-skipped without it; the fixture cases build a dotfiles checkout and a mise data dir of their own.
+skipped without it; gcloud and bq take a copy on the pane's system dirs first, as their shims do
+(sdk_binary), and two more cases drop those copies to reach the SDK fallback on any machine. The
+fixture cases build a dotfiles checkout and a mise data dir of their own.
 
 So a shim takes the dotfiles checkout from DOTFILES_DIR, else from its own path (`readlink -f`),
 and mise, its configuration and its data dirs from its copy of mise_paths, never through HOME or
@@ -240,12 +242,21 @@ def mise_which(binary: str) -> Path:
     return Path(found.stdout.strip())
 
 
-def sdk_binary(binary: str) -> Path:
+def passwd_home_sdk(binary: str) -> Path:
     """BINARY in the Cloud SDK's documented install location under the passwd home."""
     path = PASSWD_HOME / ".gcloud" / "google-cloud-sdk" / "bin" / binary
     if not os.access(path, os.X_OK):
         raise unittest.SkipTest(f"no Cloud SDK {binary} at {path}")
     return path
+
+
+def sdk_binary(binary: str) -> Path:
+    """BINARY as shims/gcloud and shims/bq find it in a test pane: the first on the pane's system dirs,
+    else the Cloud SDK under the passwd home. sami-devbox has Google's apt google-cloud-cli in /usr/bin
+    since 2026-12-18 (dispatch://INFRA-586: the snap's gcloud makes a systemd scope per call), so there
+    the pane's gcloud and bq are those; a CI runner's copies are removed (.github/actions/dev-box-tools)."""
+    found = shutil.which(binary, path=SYSTEM_PATH)
+    return Path(found) if found is not None else passwd_home_sdk(binary)
 
 
 class SiblingShimsInATestPane(MovedHome):
@@ -282,11 +293,31 @@ class SiblingShimsInATestPane(MovedHome):
     def test_secrets(self) -> None:
         self.assert_runs_the_real("secrets", mise_which("secrets"), "--help")
 
+    def system_dirs_without_the_sdk(self) -> str:
+        """The pane's system dirs as one dir of links to their entries, less gcloud, bq and gsutil."""
+        bare = self.root / "system-without-sdk"
+        bare.mkdir()
+        for directory in SYSTEM_PATH.split(":"):
+            for entry in Path(directory).iterdir():
+                link = bare / entry.name
+                if entry.name not in ("gcloud", "bq", "gsutil") and not link.is_symlink():
+                    link.symlink_to(entry)
+        return str(bare)
+
     def test_bq(self) -> None:
         self.assert_runs_the_real("bq", sdk_binary("bq"), "version")
 
     def test_gcloud(self) -> None:
         self.assert_runs_the_real("gcloud", sdk_binary("gcloud"), "--version")
+
+    def test_bq_from_the_sdk_when_the_pane_has_none(self) -> None:
+        # The fallback, whatever the machine's system dirs hold.
+        path = f"{self.bin}:{self.system_dirs_without_the_sdk()}"
+        self.assert_runs_the_real("bq", passwd_home_sdk("bq"), "version", path=path)
+
+    def test_gcloud_from_the_sdk_when_the_pane_has_none(self) -> None:
+        path = f"{self.bin}:{self.system_dirs_without_the_sdk()}"
+        self.assert_runs_the_real("gcloud", passwd_home_sdk("gcloud"), "--version", path=path)
 
     def test_tmux_past_a_path_with_no_tmux_on_it(self) -> None:
         # The pane's PATH holds the system tmux; this one holds only bash, for the shim's own

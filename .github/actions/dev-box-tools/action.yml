@@ -109,9 +109,10 @@ runs:
         rm "$tarball"
         [[ "$(cat "$HOME/.gcloud/google-cloud-sdk/VERSION")" == "$version" ]] ||
           { echo "$HOME/.gcloud/google-cloud-sdk is not $version" >&2; exit 1; }
-    # No gh, az, gcloud, bq, gsutil or pulumi in the system directories, where sami-devbox has none:
-    # the runner's own copies answered there before the pinned ones (the moved-HOME panes of
-    # shims/tests/test_shim_moved_home.py search /usr/local/bin:/usr/bin:/bin).
+    # No gh, az, gcloud, bq, gsutil or pulumi in the system directories: the runner's own copies
+    # answered there before the pinned ones (the moved-HOME panes of shims/tests/test_shim_moved_home.py
+    # search /usr/local/bin:/usr/bin:/bin). sami-devbox has none but Google's apt gcloud, bq and gsutil
+    # in /usr/bin (dispatch://INFRA-586), which that test takes as the pane's; here it runs the SDK fallback.
     - name: no runner copy of a pinned command line
       shell: bash
       run: |
