@@ -243,7 +243,49 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "origin", f"{clean_merge}:refs/heads/topic")
         self.assert_remote_tip(clean_merge, "topic")
 
-    def partial_conflicted_merge(self, resolution: str) -> str:
+    def test_git_refuses_private_content_added_to_an_octopus_merge(self) -> None:
+        self.install_rules()
+        _ = self.commit("base")
+        clean = self.ok(
+            "bash", "-ec",
+            'commit() { git -c commit.gpgSign=false commit -qm "$1"; }\n'
+            + 'for branch in a b c; do\n'
+            + '    git switch -qc "$branch" main\n'
+            + '    printf "public %s\\n" "$branch" > "$branch"\n'
+            + '    git add "$branch"\n'
+            + '    commit "$branch"\n'
+            + 'done\n'
+            + 'git push -q origin a b c\n'
+            + 'git switch -qc octopus a\n'
+            + 'git -c commit.gpgSign=false merge -q --no-edit b c > /dev/null\n'
+            + 'git rev-parse HEAD',
+            "octopus-merge",
+        )
+        self.assertEqual(len(self.ok("git", "rev-list", "--parents", "-1", clean).split()), 4)
+        for name, path in (("modified", "note"), ("added", "new-file")):
+            _ = self.ok("git", "switch", "-qc", name, clean)
+            with (self.repo / path).open("a", encoding="utf-8") as file:
+                _ = file.write("zebracorn-fixture\n")
+            _ = self.ok("git", "add", path)
+            _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-q", "--amend", "--no-edit")
+            # The same tree with two parents is already scanned by --remerge-diff.
+            control = self.ok("git", "commit-tree", "HEAD^{tree}", "-p", "a", "-p", "b", "-m", "Two parents")
+            refused = self.run_command("git", "push", "origin", f"{control}:refs/heads/control")
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("fixture-private-name", refused.stderr)
+            self.assert_remote_absent("control")
+
+        self.partial_clone("--no-checkout", known=("a", "b", "c"))
+        for branch in ("modified", "added"):
+            with self.subTest(branch=branch):
+                refused = self.run_command("git", "push", "guarded", f"origin/{branch}:refs/heads/{branch}")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("fixture-private-name", refused.stderr)
+                self.assert_remote_absent(branch)
+        _ = self.ok("git", "push", "guarded", f"{clean}:refs/heads/clean")
+        self.assert_remote_tip(clean, "clean")
+
+    def partial_conflicted_merge(self, resolution: str, *, one_sided: bool = False) -> str:
         # Populate many loose-object cache shards so remerge writes into a shard Git has
         # already checked while prefetching the three input trees (Git 2.56's stale cache bug).
         def write_conflicts(side: str) -> None:
@@ -253,12 +295,18 @@ class PrivateNamesPushTest(BoundedTestCase):
 
         self.install_rules()
         write_conflicts("base")
+        if one_sided:
+            _ = (self.repo / "public").write_text("base public line\n", encoding="utf-8")
+            _ = self.ok("git", "add", "public")
         _ = self.commit("base version")
         _ = self.ok("git", "switch", "-c", "topic")
         write_conflicts("topic")
         topic = self.commit("topic version")
         _ = self.ok("git", "switch", "main")
         write_conflicts("main")
+        if one_sided:
+            _ = (self.repo / "public").write_text("main's public change\n", encoding="utf-8")
+            _ = self.ok("git", "add", "public")
         main = self.commit("main version")
         missing_blob = self.ok("git", "rev-parse", "HEAD:note")
         _ = self.ok("git", "push", "origin", "main", "topic")
@@ -271,24 +319,14 @@ class PrivateNamesPushTest(BoundedTestCase):
         write_conflicts("resolved")
         merge_tip = self.commit(resolution)
 
-        promisor = self.root / "promisor.git"
-        _ = self.ok("git", "clone", "--bare", str(self.repo), str(promisor))
-        _ = self.ok("git", f"--git-dir={promisor}", "config", "uploadpack.allowFilter", "true")
-        partial = self.root / "partial"
-        _ = self.ok("git", "clone", "--filter=blob:none", "--no-checkout", promisor.as_uri(), str(partial))
-        self.repo = partial
-        self.assertEqual(self.ok("git", "config", "--get", "remote.origin.partialclonefilter"), "blob:none")
-        self.assertEqual(self.ok("git", "config", "--get", "remote.origin.promisor"), "true")
-        _ = self.ok("git", "remote", "add", "guarded", "https://github.com/cybermonklabs/legion.git")
-        _ = self.ok("git", "remote", "set-url", "--push", "guarded", str(self.remote))
-        _ = self.ok("git", "update-ref", "refs/remotes/guarded/main", main)
-        _ = self.ok("git", "update-ref", "refs/remotes/guarded/topic", topic)
-        unreadable = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", missing_blob)
-        self.assertNotEqual(unreadable.returncode, 0, unreadable.stdout)
+        self.partial_clone("--no-checkout")
+        self.assert_blob_absent(missing_blob)
         return merge_tip
 
     def test_push_with_a_conflict_resolution_from_a_blobless_clone(self) -> None:
-        tip = self.partial_conflicted_merge("clean resolution")
+        tip = self.partial_conflicted_merge("clean resolution", one_sided=True)
+        untouched = self.ok("git", "rev-parse", "origin/main:public")
+        self.assert_blob_absent(untouched)
         trace_path = self.tmpdir / "packets"
         self.env["GIT_TRACE_PACKET"] = str(trace_path)
         _ = self.ok("git", "push", "guarded", "merge-probe")
@@ -302,6 +340,7 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assertTrue(wants, trace_path.read_text(encoding="utf-8"))
         self.assertEqual(set(wants), {"blob"})
         self.assert_remote_tip(tip, "merge-probe")
+        self.assert_blob_absent(untouched)
 
     def test_push_from_a_blobless_clone_refuses_a_private_name_only_in_the_resolution(self) -> None:
         _ = self.partial_conflicted_merge("zebracorn-fixture")
@@ -317,8 +356,150 @@ class PrivateNamesPushTest(BoundedTestCase):
         refused = self.run_command("git", "push", "guarded", "merge-probe")
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
         self.assertRegex(refused.stderr, r"fatal: could not fetch .* from promisor remote")
+        self.assertIn("could not fetch the files that refs/heads/merge-probe's commits change", refused.stderr)
+        self.assertIn("the error above stopped the scan", refused.stderr)
         self.assertIn("nothing was sent", refused.stderr)
         self.assert_remote_absent("merge-probe")
+
+    def assert_blob_absent(self, blob: str) -> None:
+        unreadable = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", blob)
+        self.assertNotEqual(unreadable.returncode, 0, f"{blob} is already here")
+
+    def commit_conflicting_histories(self) -> None:
+        """Publish two branches that conflict on the first line of the same 64 files."""
+        _ = self.ok(
+            "bash", "-ec",
+            'write() { for ((i = 0; i < 64; i++)); do printf "%s %d\\nline two\\n" "$1" "$i" > "f$i"; done; }\n'
+            + 'commit() { git add . && git -c commit.gpgSign=false commit -qm "$1"; }\n'
+            + 'write base; commit base\n'
+            + 'git switch -qc topic; write topic; commit topic\n'
+            + 'git switch -q main; write main; commit main',
+            "conflicting-histories",
+        )
+        _ = self.ok("git", "push", "origin", "main", "topic")
+
+    def resolve_merge(self, branch: str, other: str, first_line: str) -> str:
+        """Merge `other` into a new `branch` from topic, resolving each conflict; f0's first line is `first_line`."""
+        _ = self.ok("git", "switch", "-qc", branch, "topic")
+        merge = self.run_command("git", "merge", "--no-edit", other)
+        self.assertEqual(merge.returncode, 1, merge.stdout + merge.stderr)
+        return self.ok(
+            "bash", "-ec",
+            'for ((i = 0; i < 64; i++)); do printf "resolved %d\\nline two\\n" "$i" > "f$i"; done\n'
+            + 'printf "%s\\nline two\\n" "$1" > f0\n'
+            + 'git -c commit.gpgSign=false commit -qam "Merge main into topic"\n'
+            + 'git rev-parse HEAD',
+            "resolve-conflicts", first_line,
+        )
+
+    def partial_clone(self, *checkout: str, known: tuple[str, ...] = ("main", "topic")) -> None:
+        """Make self.repo a blob:none partial clone of it whose guarded remote holds the `known` branches."""
+        promisor = self.root / "promisor.git"
+        _ = self.ok("git", "clone", "-q", "--bare", str(self.repo), str(promisor))
+        _ = self.ok("git", f"--git-dir={promisor}", "config", "uploadpack.allowFilter", "true")
+        partial = self.root / "partial"
+        _ = self.ok("git", "clone", "-q", "--filter=blob:none", *checkout, promisor.as_uri(), str(partial))
+        self.repo = partial
+        self.assertEqual(self.ok("git", "config", "--get", "remote.origin.partialclonefilter"), "blob:none")
+        self.assertEqual(self.ok("git", "config", "--get", "remote.origin.promisor"), "true")
+        _ = self.ok("git", "remote", "add", "guarded", "https://github.com/cybermonklabs/legion.git")
+        _ = self.ok("git", "remote", "set-url", "--push", "guarded", str(self.remote))
+        for branch in known:
+            _ = self.ok("git", "update-ref", f"refs/remotes/guarded/{branch}", f"refs/remotes/origin/{branch}")
+
+    def test_a_conflict_resolution_made_in_a_partial_clone_pushes(self) -> None:
+        self.install_rules()
+        self.commit_conflicting_histories()
+        self.partial_clone("--branch=topic")
+        merge = self.resolve_merge("resolved", "origin/main", "resolved by hand")
+        pushed = self.run_command("git", "push", "guarded", "resolved")
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertNotIn("not our ref", pushed.stderr)
+        self.assert_remote_tip(merge, "resolved")
+
+    def test_a_private_name_in_a_partial_clone_conflict_resolution_is_refused_as_a_finding(self) -> None:
+        self.install_rules()
+        self.commit_conflicting_histories()
+        self.partial_clone("--branch=topic")
+        _ = self.resolve_merge("resolved", "origin/main", "zebracorn-fixture")
+        refused = self.run_command("git", "push", "guarded", "resolved")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertIn("the finding above names a private name", refused.stderr)
+        self.assertNotIn("not our ref", refused.stderr)
+        self.assertNotIn("the error above", refused.stderr)
+        self.assert_remote_absent("resolved")
+
+    def test_a_partial_clone_fetches_the_files_a_merge_it_lacks_changes_and_scans_them(self) -> None:
+        self.install_rules()
+        self.commit_conflicting_histories()
+        clean = self.resolve_merge("clean-merge", "main", "resolved by hand")
+        private = self.resolve_merge("private-merge", "main", "zebracorn-fixture")
+        self.partial_clone("--no-checkout")
+        for blob in (f"{clean}:f0", f"{clean}:f1", "origin/main:f1"):
+            self.assert_blob_absent(blob)
+
+        pushed = self.run_command("git", "push", "guarded", "origin/clean-merge:refs/heads/resolved")
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assert_remote_tip(clean, "resolved")
+        refused = self.run_command("git", "push", "guarded", f"{private}:refs/heads/private")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertNotIn("the error above", refused.stderr)
+        self.assert_remote_absent("private")
+
+    def test_a_criss_cross_merge_a_partial_clone_lacks_is_fetched_and_scanned(self) -> None:
+        """Its parents have two merge bases, so git remerges from a virtual base with conflicts of its own."""
+        self.install_rules()
+        _ = self.ok(
+            "bash", "-ec",
+            'write() { for ((i = 0; i < 64; i++)); do printf "%s %d\\n%s\\n" "$1" "$i" "$2" > "f$i"; done; }\n'
+            + 'commit() { git add . && git -c commit.gpgSign=false commit -qm "$1"; }\n'
+            + 'merge() {\n'
+            + '    if git -c commit.gpgSign=false merge -q --no-edit "$1" > /dev/null 2>&1; then\n'
+            + '        echo "merging $1 did not conflict" >&2\n'
+            + '        exit 1\n'
+            + '    fi\n'
+            + '}\n'
+            + 'write "line one" "line two"; commit base\n'
+            + 'git switch -qc a; write a "line two"; commit a\n'
+            + 'git switch -qc b main; write b "line two"; commit b\n'
+            + 'git switch -qc a2 a; merge b; write ab "line two"; commit "Merge b into a"\n'
+            + 'git switch -qc b2 b; merge a; write ba "line two"; commit "Merge a into b"\n'
+            + 'git switch -q a2; write ab "a3 line two"; commit a3\n'
+            + 'git switch -q b2; write b3 "line two"; commit b3\n'
+            + 'git push -q origin a2 b2\n'
+            + 'for resolution in clean private; do\n'
+            + '    git switch -qc "$resolution" a2; merge b2; write resolved "a3 line two"\n'
+            + '    if [ "$resolution" = private ]; then printf "zebracorn-fixture\\na3 line two\\n" > f0; fi\n'
+            + '    commit "Merge b2 into a2"\n'
+            + 'done',
+            "criss-cross-histories",
+        )
+        self.assertEqual(len(self.ok("git", "merge-base", "--all", "a2", "b2").splitlines()), 2)
+        clean, private = self.ok("git", "rev-parse", "clean", "private").splitlines()
+        self.partial_clone("--no-checkout", known=("a2", "b2"))
+        self.assert_blob_absent(f"{clean}:f1")
+
+        pushed = self.run_command("git", "push", "guarded", f"{clean}:refs/heads/resolved")
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assert_remote_tip(clean, "resolved")
+        refused = self.run_command("git", "push", "guarded", f"{private}:refs/heads/private")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertNotIn("the error above", refused.stderr)
+        self.assert_remote_absent("private")
+
+    def test_an_object_git_cannot_read_refuses_the_push(self) -> None:
+        self.install_rules()
+        _ = self.commit("clean")
+        blob = self.ok("git", "rev-parse", "HEAD:note")
+        (self.repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        refused = self.run_command("git", "push", "origin", "main")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertRegex(refused.stderr, f"ERR .*{blob}")
+        self.assertIn("the error above stopped the scan", refused.stderr)
+        self.assert_remote_absent()
 
     def test_gitleaks_allow_on_a_private_line_does_not_exempt_it(self) -> None:
         self.install_rules()
