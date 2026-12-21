@@ -185,9 +185,23 @@ in_box() {
     [[ "$got" == "Title: sami-devbox"* ]] && ok "Dispatch: dispatch read --issue INFRA-993 -> ${got:0:60}" || fail "Dispatch: dispatch read --issue INFRA-993 -> $got"
     dispatch_cli_check "in the box"
 
-    # MLflow, the company tracking server (tailnet Service svc:mlflow).
-    got="$(curl -sS -m 10 "http://mlflow.$TAILNET/health" 2>&1)"
-    [[ "$got" == OK ]] && ok "MLflow: http://mlflow.$TAILNET/health OK" || fail "MLflow: /health answered: $got"
+    # MLflow's internal route requires a Google identity token from dev-box@.
+    local mlflow_url=https://mlflow.internal.theorem.dev/health
+    local mlflow_audience=805240912354-r3plbrchitp0fiho7gr8f1mvuth9vq2c.apps.googleusercontent.com
+    local metadata="http://${GCE_METADATA_HOST:-metadata.google.internal}/computeMetadata/v1/instance/service-accounts/default"
+    if [[ "$(curl -fsS -m 5 --noproxy '*' -H 'Metadata-Flavor: Google' "$metadata/email")" == "$ACCOUNT" ]]; then
+        tok="$(curl -fsS -m 5 --noproxy '*' -H 'Metadata-Flavor: Google' \
+            "$metadata/identity?audience=$mlflow_audience&format=full")"
+    else
+        tok="$(gcloud auth print-identity-token --impersonate-service-account="$ACCOUNT" \
+            --audiences="$mlflow_audience" --include-email)"
+    fi
+    if [[ "$tok" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+        got="$(printf 'Authorization: Bearer %s\n' "$tok" | curl -fsS -m 10 -H @- "$mlflow_url" 2>&1)"
+        [[ "$got" == OK ]] && ok "MLflow: $mlflow_url OK" || fail "MLflow: /health answered: $got"
+    else
+        fail "MLflow: could not mint an identity token for $ACCOUNT"
+    fi
 
     gateway_check
     tools_check
