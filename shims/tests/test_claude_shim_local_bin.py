@@ -23,14 +23,18 @@ STAND_IN = '#!/bin/bash\nprintf "%s\\n" "NAME=${0##*/}" "ARGS=$*" "PATH=$PATH"\n
 
 
 class ClaudeInItsInstallDir(BoundedTestCase):
+    local_bin: Path = Path()
+    path: str = ""
+    env: dict[str, str] = {}
+
     @override
     def setUp(self) -> None:
         super().setUp()
         self.private_home()
-        self.local_bin: Path = self.home / ".local" / "bin"
+        self.local_bin = self.home / ".local" / "bin"
         self.local_bin.mkdir(parents=True)
-        self.path: str = f"{SHIMS}:/usr/bin:/bin"
-        self.env: dict[str, str] = {
+        self.path = f"{SHIMS}:/usr/bin:/bin"
+        self.env = {
             "HOME": str(self.home),
             "PATH": self.path,
             "XDG_CONFIG_HOME": str(self.xdg),
