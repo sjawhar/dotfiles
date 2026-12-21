@@ -243,6 +243,53 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "origin", f"{clean_merge}:refs/heads/topic")
         self.assert_remote_tip(clean_merge, "topic")
 
+    def test_a_large_merge_scans_only_its_added_lines_without_remerging_in_git_log(self) -> None:
+        self.install_rules()
+        _ = self.commit("zebracorn-fixture")
+        _ = self.ok(
+            "bash", "-ec",
+            'git switch -qc topic\n'
+            + 'git -c commit.gpgSign=false commit -qm "Start topic" --allow-empty\n'
+            + 'git switch -q main\n'
+            + 'mkdir bulk\n'
+            + 'for ((i = 0; i < 4325; i++)); do printf "public line\\n" > "bulk/f$i"; done\n'
+            + 'git add bulk\n'
+            + 'git -c commit.gpgSign=false commit -qm "Change main"\n'
+            + 'git push --no-verify -q origin main topic\n'
+            + 'git switch -q topic\n'
+            + 'git -c commit.gpgSign=false merge -q --no-edit main',
+            "large-merge",
+        )
+        self.assertEqual(len(self.ok("git", "diff", "--name-only", "HEAD^1", "HEAD^2").splitlines()), 4325)
+        clean = self.commit("replace a public line", amend=True)
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        _ = self.ok("git", "push", "origin", "HEAD:refs/heads/large")
+        self.assert_remote_tip(clean, "large")
+        events = trace.read_text(encoding="utf-8")
+        self.assertFalse('"--remerge-diff"' in events, "git log rebuilt the merge to scan its patch")
+        self.assertTrue('"merge-tree","--write-tree"' in events, "the scanner did not build the merge tree")
+
+    def test_a_push_does_not_walk_thousands_of_other_remote_tracking_refs(self) -> None:
+        self.install_rules()
+        main = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "push", "--no-verify", "origin", "main")
+        _ = self.ok(
+            "bash", "-o", "pipefail", "-ec",
+            'for ((i = 0; i < 4000; i++)); do printf "update refs/remotes/origin/other-%d %s\\n" "$i" "$1"; done'
+            + ' | git update-ref --stdin',
+            "many-tracking-refs", main,
+        )
+        _ = self.ok("git", "switch", "-qc", "topic")
+        tip = self.commit("clean change")
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        _ = self.ok("git", "push", "origin", "topic")
+        self.assert_remote_tip(tip, "topic")
+        events = trace.read_text(encoding="utf-8")
+        self.assertIn('"rev-list"', events)
+        self.assertFalse('"--remotes=origin"' in events, "the commit walk enumerated unrelated tracking refs")
+
     def test_git_refuses_private_content_added_to_an_octopus_merge(self) -> None:
         self.install_rules()
         _ = self.commit("base")
