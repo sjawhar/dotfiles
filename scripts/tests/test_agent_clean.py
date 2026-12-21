@@ -4079,6 +4079,99 @@ class HostScan(unittest.TestCase):
             held = os.stat(store)
             self.assertIn((held.st_dev, held.st_ino), scan.inodes)
 
+    def test_absolute_workspace_marker_symlinks_use_the_process_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            workspace = view / "workspace" / "active"
+            cwd = workspace / "sub"
+            cwd.mkdir(parents=True)
+            jj_store = view / "workspace" / "jj-store" / ".jj" / "repo"
+            jj_store.mkdir(parents=True)
+            git_store = view / "workspace" / "git-store" / ".git"
+            gitdir = git_store / "worktrees" / "active"
+            gitdir.mkdir(parents=True)
+            _ = (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+            jj_name = f"marker-jj-{Path(tmp).name}"
+            git_name = f"marker-git-{Path(tmp).name}"
+            jj_marker = view / jj_name
+            jj_marker.mkdir()
+            _ = (jj_marker / "repo").write_text("/workspace/jj-store/.jj/repo\n", encoding="utf-8")
+            _ = (view / git_name).write_text("gitdir: /workspace/git-store/.git/worktrees/active\n", encoding="utf-8")
+            (workspace / ".jj").symlink_to(f"/{jj_name}")
+            (workspace / ".git").symlink_to(f"/{git_name}")
+            self.assertFalse(Path(f"/{jj_name}").exists())
+            self.assertFalse(Path(f"/{git_name}").exists())
+            st = os.stat(tmp)
+            dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            proc = self.real_mount_proc(Path(tmp) / "proc", cwd, Path("/dev/null"), "0")
+            d = proc / "4242"
+            for at in (d, d / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "mnt").symlink_to("mnt:[7]")
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+                (at / "cwd").unlink()
+                (at / "cwd").symlink_to(cwd)
+            _ = (d / "mountinfo").write_text(f"10 9 0:99 / / rw - tmpfs tmpfs rw\n11 10 {dev} / /workspace rw - ext4 /dev/x rw\n",
+                                             encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
+                                              "AGENT_CLEAN_PROC_LINKS": "1"}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            with mock.patch.object(m, "scan_loop_backing"):
+                m.scan_host(scan)
+            scan.finish()
+            self.assertEqual(scan.problems, [])
+            for store in (jj_store, git_store):
+                held = os.stat(store)
+                self.assertIn((held.st_dev, held.st_ino), scan.inodes)
+
+    def test_unresolved_workspace_marker_holds_the_reached_inode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "viewroot"
+            marker = f"marker-{Path(tmp).name}"
+            reached = view / marker
+            reached.mkdir(parents=True)
+            workspace = view / "workspace" / "active"
+            cwd = workspace / "sub"
+            cwd.mkdir(parents=True)
+            (workspace / ".jj").symlink_to(f"/{marker}/missing")
+            self.assertFalse(Path(f"/{marker}").exists())
+            proc = self.real_mount_proc(Path(tmp) / "proc", cwd, Path("/dev/null"), "0")
+            thread = proc / "4242"
+            (thread / "root").unlink()
+            (thread / "root").symlink_to(view)
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            scan.add_workspace(str(cwd), str(thread / "cwd"), str(thread), foreign=True)
+            st = os.stat(reached)
+            self.assertEqual(scan.problems, [])
+            self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+            self.assertIn((st.st_dev, st.st_ino, "missing"), scan.entries)
+
+    def test_deleted_open_file_with_removed_parent_does_not_fail_workspace_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "deleted"
+            directory.mkdir()
+            file = directory / "open"
+            _ = file.write_text("x", encoding="utf-8")
+            fd = os.open(file, os.O_RDONLY)
+            try:
+                file.unlink()
+                directory.rmdir()
+                link = f"/proc/self/fd/{fd}"
+                deleted = os.readlink(link)
+                self.assertTrue(deleted.endswith(" (deleted)"), deleted)
+                m = load_agent_clean()
+                for name, foreign in ((deleted, False), (str(file), False), ("/foreign-name", True)):
+                    with self.subTest(name=name):
+                        scan = m.Scan()
+                        scan.add_workspace(name, link, "/proc/self", foreign=foreign)
+                        self.assertEqual(scan.problems, [])
+            finally:
+                os.close(fd)
+
     def test_a_text_path_in_another_namespace_is_looked_up_as_its_kernel_would(self) -> None:
         # Sol's check of 26d56ef4, in another mount namespace: /workspace/reference/../active, taken
         # to the host as text (normalized), named another place than the process's kernel reaches,

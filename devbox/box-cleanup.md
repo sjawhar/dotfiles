@@ -183,9 +183,11 @@ it cannot walk the store's age without following that link
 The age is a grace period, not proof that no external workspace exists: jj can report an old root
 after a workspace is renamed. Once per run, `jj_pointer_index` also reads `.jj/repo` pointer files
 directly under each folder root's entries and one level deeper; a pointer from outside the candidate
-keeps its store. Live processes' workspace pointers are checked by the process scan. The jj list is
-read once before staging, so an inactive workspace created outside the indexed depths between the
-index and removal may still be missed
+keeps its store. Live processes' workspace pointers are checked by the process scan. If jj reports
+only an internal `default` root, an inactive external workspace outside every configured folder root
+is not seen by the index or process scan; when its store has been unchanged for 30 days, it may be
+removed. The jj list is read once before staging, so an inactive workspace created outside the
+indexed depths between the index and removal may also be missed
 (`test_stale_folders_keeps_a_recorded_shared_clone_donor`,
 `test_stale_folders_keeps_an_unregistered_alternates_donor`,
 `test_recent_jj_store_is_kept_when_default_root_looks_internal`,

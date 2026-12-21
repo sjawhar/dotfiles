@@ -999,25 +999,6 @@ def jj_marker(workspace: str) -> tuple[bool, str | None]:
     return True, marker_text(path)
 
 
-def git_marker(workspace: str) -> tuple[bool, str | None]:
-    """Whether WORKSPACE has Git metadata, and the gitdir named by a pointer file, if any."""
-    path = os.path.join(workspace, ".git")
-    try:
-        st = os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return False, None
-    if stat.S_ISLNK(st.st_mode):
-        st = os.stat(path)
-    if stat.S_ISDIR(st.st_mode):
-        return True, None
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"invalid Git workspace marker {path}")
-    text = marker_text(path)
-    if not text.startswith("gitdir: ") or len(text) == len("gitdir: "):
-        raise ValueError(f"invalid Git workspace marker {path}")
-    return True, text[len("gitdir: "):]
-
-
 class Scan:
     """What every process this script can read holds, and why the scan is not complete, if it is not.
 
@@ -1116,7 +1097,7 @@ class Scan:
                       hosts_of: Callable[[str, str], list[str] | None] | None = None,
                       foreign: bool = False, where: str | None = None) -> None:
         """Hold the stores named by the nearest workspace to a process-held handle."""
-        if not path.startswith("/"):
+        if not path.startswith("/") or path.endswith(" (deleted)"):
             return
         root = current = -1
         try:
@@ -1129,7 +1110,9 @@ class Scan:
                 name = where if foreign else path.removesuffix(" (deleted)")
                 if name is None:
                     name = os.readlink(f"/proc/self/fd/{current}")
-                    if not name.startswith("/") or name.endswith(" (deleted)"):
+                    if name.endswith(" (deleted)"):
+                        return
+                    if not name.startswith("/"):
                         raise ValueError(f"cannot place the parent of {path} in its process root")
                     os.close(root)
                     root = -1
@@ -1139,40 +1122,93 @@ class Scan:
                 current = -1
                 current, rest = walk_from(root, root, os.path.dirname(name), thread)
                 if rest:
-                    raise ValueError(f"cannot read the parent of {path} in its process root")
+                    return  # a deleted parent has no workspace marker to inspect
+            def inspect(directory: int) -> bool:
+                opened: list[int] = []
+
+                def marker(base: int, name: str) -> tuple[bool, int | None, os.stat_result | None]:
+                    try:
+                        original = os.stat(name, dir_fd=base, follow_symlinks=False)
+                    except (FileNotFoundError, NotADirectoryError):
+                        return False, None, None
+                    try:
+                        fd, rest = walk_from(base, root, name, thread)
+                    except OSError:
+                        st = os.fstat(base)
+                        self.inodes.setdefault((st.st_dev, st.st_ino), f"cannot resolve workspace marker {name} for {path}")
+                        raise
+                    if rest:
+                        st = os.fstat(fd)
+                        why = f"workspace marker {name} for {path} reaches a missing path"
+                        self.inodes.setdefault((st.st_dev, st.st_ino), why)
+                        self.entries.setdefault((st.st_dev, st.st_ino, rest[0]), why)
+                        os.close(fd)
+                        return True, None, original
+                    opened.append(fd)
+                    return True, fd, original
+
+                try:
+                    has_jj, jjdir, jjstat = marker(directory, ".jj")
+                    jj: str | None = None
+                    if jjdir is not None:
+                        if stat.S_ISDIR(os.fstat(jjdir).st_mode):
+                            has_jj, repo, repost = marker(jjdir, "repo")
+                            if repo is not None:
+                                mode = os.fstat(repo).st_mode
+                                if stat.S_ISDIR(mode):
+                                    if (jjstat is not None and stat.S_ISLNK(jjstat.st_mode)) or (
+                                            repost is not None and stat.S_ISLNK(repost.st_mode)):
+                                        self.hold_walked(jjdir, root, "repo", thread, hosts_of, foreign)
+                                elif stat.S_ISREG(mode):
+                                    jj = marker_text(f"/proc/self/fd/{repo}")
+                                else:
+                                    raise ValueError("invalid jj workspace marker")
+                        else:
+                            has_jj = False
+                    has_git, gitmarker, gitstat = marker(directory, ".git")
+                    git: str | None = None
+                    if gitmarker is not None:
+                        mode = os.fstat(gitmarker).st_mode
+                        if stat.S_ISDIR(mode):
+                            if gitstat is not None and stat.S_ISLNK(gitstat.st_mode):
+                                self.hold_walked(directory, root, ".git", thread, hosts_of, foreign)
+                        elif stat.S_ISREG(mode):
+                            text = marker_text(f"/proc/self/fd/{gitmarker}")
+                            if not text.startswith("gitdir: ") or len(text) == len("gitdir: "):
+                                raise ValueError("invalid Git workspace marker")
+                            git = text[len("gitdir: "):]
+                        else:
+                            raise ValueError("invalid Git workspace marker")
+                    if not (has_jj or has_git):
+                        return False
+                    if jj is not None and jjdir is not None:
+                        self.hold_walked(jjdir, root, jj, thread, hosts_of, foreign)
+                    if git is not None:
+                        self.hold_walked(directory, root, git, thread, hosts_of, foreign)
+                        gitdir, rest = walk_from(directory, root, git, thread)
+                        opened.append(gitdir)
+                        if rest or not stat.S_ISDIR(os.fstat(gitdir).st_mode):
+                            raise ValueError(f"cannot resolve Git directory named by {path}")
+                        has_common, common, _ = marker(gitdir, "commondir")
+                        if has_common and common is not None:
+                            if not stat.S_ISREG(os.fstat(common).st_mode):
+                                raise ValueError(f"invalid commondir in Git directory {git}")
+                            self.hold_walked(gitdir, root, marker_text(f"/proc/self/fd/{common}"),
+                                             thread, hosts_of, foreign)
+                        elif not has_common:
+                            has_reverse, _, _ = marker(gitdir, "gitdir")
+                            if has_reverse:
+                                raise ValueError(f"missing commondir in linked Git directory {git}")
+                    return True
+                finally:
+                    for fd in reversed(opened):
+                        os.close(fd)
+
             top = os.fstat(root)
             while True:
                 if self.late():
                     return
-                directory = f"/proc/self/fd/{current}"
-                has_jj, jj = jj_marker(directory)
-                has_git, git = git_marker(directory)
-                if has_jj or has_git:
-                    if jj is not None:
-                        base = os.open(".jj", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=current)
-                        try:
-                            self.hold_walked(base, root, jj, thread, hosts_of, foreign)
-                        finally:
-                            os.close(base)
-                    if git is not None:
-                        self.hold_walked(current, root, git, thread, hosts_of, foreign)
-                        gitdir, rest = walk_from(current, root, git, thread)
-                        try:
-                            if rest or not stat.S_ISDIR(os.fstat(gitdir).st_mode):
-                                raise ValueError(f"cannot resolve Git directory named by {directory}/.git")
-                            try:
-                                common = marker_text(f"/proc/self/fd/{gitdir}/commondir")
-                            except FileNotFoundError:
-                                try:
-                                    os.stat("gitdir", dir_fd=gitdir, follow_symlinks=False)
-                                except FileNotFoundError:
-                                    common = None  # a separate Git directory can be its own common directory
-                                else:
-                                    raise ValueError(f"missing commondir in linked Git directory {git}")
-                            if common is not None:
-                                self.hold_walked(gitdir, root, common, thread, hosts_of, foreign)
-                        finally:
-                            os.close(gitdir)
+                if inspect(current):
                     return
                 if os.path.samestat(os.fstat(current), top):
                     return
