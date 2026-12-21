@@ -367,10 +367,14 @@ class ExpectedCompletion(Harness):
         last_trigger: str = "Sun 2026-12-20 18:05:10 UTC",
         service_type: str = "oneshot", service_state: str = "inactive", service_invocation: str = "",
         inactive_enter: str = "", service_result: str = "success", condition_result: str = "no",
+        timer_since: str = "Sat 2026-12-19 00:00:00 UTC", service_started: str = "",
+        calendar: bool = False, calendar_exit: int = 0, calendar_output: str = "",
     ):
         real_run = subprocess.run
 
         def run(argv, **kwargs):
+            if calendar and argv[:2] == ["systemd-analyze", "calendar"]:
+                return subprocess.CompletedProcess(argv, calendar_exit, calendar_output, "calendar failed")
             if argv[:2] != ["sudo", "-n"]:
                 return real_run(argv, **kwargs)
             if not sudo_available:
@@ -384,15 +388,16 @@ class ExpectedCompletion(Harness):
                         output = (
                             f"Id={self.timer}\nUnit={self.service}\nLoadState={timer_load}\n"
                             f"ActiveState=active\nUnitFileState={timer_enabled}\n"
-                            "TimersMonotonic={ OnUnitActiveUSec=6h ; next_elapse=0 }\n"
-                            f"LastTriggerUSec={last_trigger}\n"
-                            "ActiveEnterTimestamp=Sat 2026-12-19 00:00:00 UTC\n"
+                            + ("TimersCalendar={ OnCalendar=*-*-* 00/6:00:00 ; next_elapse=(null) }\n"
+                               if calendar else "TimersMonotonic={ OnUnitActiveUSec=6h ; next_elapse=0 }\n")
+                            + f"LastTriggerUSec={last_trigger}\nActiveEnterTimestamp={timer_since}\n"
                         )
                 else:
                     output = (
                         f"Id={self.service}\nType={service_type}\nLoadState=loaded\n"
                         f"ActiveState={service_state}\nSubState=dead\nConditionResult={condition_result}\n"
                         f"InvocationID={service_invocation}\nInactiveEnterTimestamp={inactive_enter}\n"
+                        f"ExecMainStartTimestamp={service_started}\n"
                         f"Result={service_result}\nConditionTimestamp=Sun 2026-12-20 18:05:10 UTC\n"
                     )
                 return subprocess.CompletedProcess(argv, 0, output, "")
@@ -414,6 +419,190 @@ class ExpectedCompletion(Harness):
         self.assertIn("NO RUN COMPLETED IN 3 PERIODS", told.texts[0])
         self.assertIn(self.condition, told.texts[0])
         self.assertIn("2026-12-20T18:05:10Z", told.texts[0])
+
+    def test_failed_calendar_period_is_unknown_and_preserves_open_incident(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands(self.system_records()):
+            opened = self.run_watch([], [], self.at)
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
+        for code, text in ((0, ""), (1, "Next elapse: Sun 2026-12-20 18:00:00 UTC\n"
+                                             "Iteration #2: Mon 2026-12-21 00:00:00 UTC\n")):
+            with self.subTest(exit=code):
+                output = io.StringIO()
+                with self.system_commands(
+                    self.system_records(), calendar=True, calendar_exit=code, calendar_output=text
+                ):
+                    states, found, error = WATCH.assess_expected(
+                        options(self.state, expected=self.expected), self.at + 1, [], True
+                    )
+                    with contextlib.redirect_stdout(output):
+                        told = self.run_watch([], [], self.at + 1)
+                self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
+                self.assertIn(f"{self.timer}: UNKNOWN", output.getvalue())
+                self.assertIn(f"{self.timer}|timer-no-completion", json.loads(self.state.read_text())["incidents"])
+                self.assertFalse(any("cleared" in text for text in told.texts))
+
+    def test_user_service_incident_survives_unknown_calendar_period(self) -> None:
+        self.state.write_text(json.dumps({
+            "incidents": {f"{UNIT}|killed": {"opened_at": self.at - 60, "why": "test"}}
+        }))
+        unit = timer_unit(period=None, trigger="unknown period: OnCalendar=hourly")
+        told = self.run_watch([unit], [], self.at)
+        self.assertIn(f"{UNIT}|killed", json.loads(self.state.read_text())["incidents"])
+        self.assertFalse(any("closed" in text or "cleared" in text for text in told.texts))
+
+    def test_empty_journal_cannot_prove_a_simple_service_completed(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands(
+            [], service_type="simple", service_invocation="current",
+            inactive_enter="Sun 2026-12-20 18:59:30 UTC", condition_result="yes",
+        ):
+            states, found, error = WATCH.assess_expected(
+                options(self.state, expected=self.expected), self.at, [], True
+            )
+        self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
+        self.assertNotIn("  ok", WATCH.expected_text(states, found, error))
+
+    def test_empty_simple_service_journal_is_unknown_in_historical_report(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands(
+            [], service_type="simple", service_invocation="current",
+            inactive_enter="Sun 2026-12-20 18:59:30 UTC", condition_result="yes",
+        ):
+            states, found, error = WATCH.assess_expected(
+                options(self.state, expected=self.expected), self.at, [], False
+            )
+        self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
+
+    def test_empty_simple_service_journal_is_unknown_even_without_a_recent_inactive_time(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        for inactive, invocation in (
+            ("", "current"),
+            ("Sat 2026-12-19 00:00:00 UTC", "current"),
+            ("", ""),
+        ):
+            with self.subTest(inactive=inactive, invocation=invocation), self.system_commands(
+                [], service_type="simple", service_invocation=invocation,
+                inactive_enter=inactive, condition_result="yes",
+            ):
+                states, found, error = WATCH.assess_expected(
+                    options(self.state, expected=self.expected), self.at, [], True
+                )
+                self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
+
+    def test_ambiguous_simple_service_state_preserves_open_incident(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        failed = [{
+            "__REALTIME_TIMESTAMP": str(int((self.at - 60) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "current",
+            "MESSAGE_ID": WATCH.UNIT_RESULT, "UNIT_RESULT": "exit-code",
+            "MESSAGE": f"{self.service}: Failed with result 'exit-code'.",
+        }]
+        kwargs = {
+            "service_type": "simple", "service_invocation": "current",
+            "inactive_enter": "Sun 2026-12-20 18:59:30 UTC", "condition_result": "yes",
+        }
+        with self.system_commands(failed, **kwargs):
+            opened = self.run_watch([], [], self.at)
+        with self.system_commands([], **kwargs):
+            told = self.run_watch([], [], self.at + 1)
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
+        self.assertIn(f"{self.timer}|timer-no-completion", json.loads(self.state.read_text())["incidents"])
+        self.assertFalse(any("cleared" in text for text in told.texts))
+
+    def test_rearmed_timer_preserves_open_incident_during_first_window(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands(self.system_records()):
+            opened = self.run_watch([], [], self.at)
+        with self.system_commands([], timer_since="Sun 2026-12-20 18:59:00 UTC", condition_result="yes"):
+            told = self.run_watch([], [], self.at + 1)
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
+        self.assertIn(f"{self.timer}|timer-no-completion", json.loads(self.state.read_text())["incidents"])
+        self.assertFalse(any("cleared" in text for text in told.texts))
+
+    def test_newly_armed_timer_gives_first_run_its_allowed_time(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        records = [{
+            "__REALTIME_TIMESTAMP": str(int((self.at - 60) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "first",
+            "MESSAGE_ID": WATCH.UNIT_STARTING, "JOB_TYPE": "start",
+            "MESSAGE": f"Starting {self.service}.",
+        }]
+        with self.system_commands(
+            records, timer_since="Sun 2026-12-20 18:59:00 UTC",
+            service_state="activating", service_invocation="first",
+            service_started="Sun 2026-12-20 18:59:00 UTC", condition_result="yes",
+        ):
+            states, found, error = WATCH.assess_expected(
+                options(self.state, expected=self.expected), self.at, [], True
+            )
+        self.assertEqual(error, "")
+        self.assertNotIn("unknown", states[self.timer])
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_old_timer_gives_its_first_started_run_max_run(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        records = [{
+            "__REALTIME_TIMESTAMP": str(int((self.at - 61) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "first",
+            "MESSAGE_ID": WATCH.UNIT_STARTING, "JOB_TYPE": "start",
+            "MESSAGE": f"Starting {self.service}.",
+        }]
+        with self.system_commands(
+            records, service_state="activating", service_invocation="first",
+            service_started="Sun 2026-12-20 18:59:00 UTC", condition_result="yes",
+        ):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+            _, later, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at + 5 * 3600, [], True)
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+        self.assertIn("timer-no-completion", later.get(self.timer, {}))
+
+    def test_condition_skips_do_not_consume_the_first_run_grace(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        records = self.system_records() + [{
+            "__REALTIME_TIMESTAMP": str(int((self.at - 61) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "first",
+            "MESSAGE_ID": WATCH.UNIT_STARTING, "JOB_TYPE": "start",
+            "MESSAGE": f"Starting {self.service}.",
+        }]
+        with self.system_commands(
+            records, service_state="activating", service_invocation="first",
+            service_started="Sun 2026-12-20 18:59:00 UTC", condition_result="yes",
+        ):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_historical_replay_uses_prior_observation_not_a_later_rearm(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        records = self.system_records() + [{
+            "__REALTIME_TIMESTAMP": str(int((self.at - 24 * 3600) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "earlier",
+            "MESSAGE_ID": WATCH.UNIT_RESULT, "UNIT_RESULT": "exit-code",
+            "MESSAGE": f"{self.service}: Failed with result 'exit-code'.",
+        }]
+        with self.system_commands(records, timer_since="Mon 2026-12-21 00:00:00 UTC"):
+            states, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], False)
+        self.assertNotIn("completion_pending", states[self.timer])
+        self.assertIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_historical_replay_waits_when_first_observation_is_too_recent(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands(self.system_records(), timer_since="Mon 2026-12-21 00:00:00 UTC"):
+            states, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], False)
+        self.assertTrue(states[self.timer].get("completion_pending"))
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_first_seen_is_remembered_when_arm_time_is_missing(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands([], timer_since="", condition_result="yes"):
+            first = self.run_watch([], [], self.at)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.run_watch([], [], self.at + 23 * 3600 + 1, report=True)
+            later = self.run_watch([], [], self.at + 23 * 3600 + 1)
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in first.texts))
+        self.assertIn("NO RUN COMPLETED IN 3 PERIODS", output.getvalue())
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in later.texts))
 
     def test_unlisted_system_timer_does_not_open_expected_completion(self) -> None:
         unit = timer_unit(
@@ -588,7 +777,7 @@ class ExpectedCompletion(Harness):
             _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], False)
         self.assertIn("timer-no-completion", found.get(self.timer, {}))
 
-    def test_simple_service_inactive_success_state_confirms_completion(self) -> None:
+    def test_simple_service_start_and_inactive_state_do_not_prove_completion(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
         started = {
             "__REALTIME_TIMESTAMP": str(int((self.at - 120) * 1_000_000)),
@@ -600,8 +789,8 @@ class ExpectedCompletion(Harness):
             [started], service_type="simple", service_invocation="current",
             inactive_enter="Sun 2026-12-20 18:59:30 UTC", service_result="success",
         ):
-            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
-        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+            states, found, error = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
 
     def test_simple_service_failure_is_not_erased_by_reset_state(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
@@ -1513,6 +1702,23 @@ class Parsing(unittest.TestCase):
             WATCH.timer_period(props, lambda spec: 3600.0),
             (3600.0, "OnCalendar=*-*-* *:00:00"),
         )
+
+    def test_valid_one_shot_calendar_is_not_an_unknown_period(self) -> None:
+        props = {"TimersCalendar": ["{ OnCalendar=2099-01-01 00:00:00 ; next_elapse=(null) }"]}
+        for text in ("Next elapse: Thu 2099-01-01 00:00:00 UTC\n", "Next elapse: never\n"):
+            with self.subTest(output=text), unittest.mock.patch.object(
+                WATCH.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, text, "")
+            ):
+                self.assertEqual(WATCH.timer_period(props), (None, "fires once"))
+
+    def test_unreadable_calendar_schedule_is_unknown_even_with_monotonic_trigger(self) -> None:
+        props = {
+            "TimersCalendar": ["{ OnCalendar=hourly }"],
+            "TimersMonotonic": ["{ OnUnitActiveUSec=30s ; next_elapse=0 }"],
+        }
+        period, trigger = WATCH.timer_period(props)
+        self.assertIsNone(period)
+        self.assertIn("unknown period", trigger)
 
     def test_systemctl_times(self) -> None:
         self.assertEqual(WATCH.parse_when("Mon 2026-11-02 11:00:00 UTC"), ELEVEN_Z)

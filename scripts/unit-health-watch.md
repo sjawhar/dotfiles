@@ -46,8 +46,9 @@ produced no start or failure for the old checks to count.
    timer unit file (which catches an enabled timer that was stopped or never loaded). The expected
    list adds its named system timers.
 2. **The period comes from the timer**: `OnUnitActiveSec` or `OnUnitInactiveSec`, or the shortest
-   gap between three elapses of `OnCalendar` (`systemd-analyze calendar --iterations=3`). A timer
-   with only `OnActiveSec`, `OnBootSec` or `OnStartupSec` fires once; it is listed and not judged.
+   gap between three elapses of `OnCalendar` (`systemd-analyze calendar --iterations=3`). A failed
+   calendar calculation is UNKNOWN and does not clear an open condition. A timer with only
+   `OnActiveSec`, `OnBootSec` or `OnStartupSec` fires once; it is listed and not judged.
 3. **The counts come from systemd's own records about the unit**, never from what the unit prints.
    User-manager records have `USER_UNIT=`; expected system timers use the system journal's
    `UNIT=` records. Runs are grouped by invocation id; a skipped job can retain an older id:
@@ -140,10 +141,15 @@ the list, each said once and cleared on its own:
   condition or failure; if no skip line is present, `ConditionResult=no` and its timestamp can
   supply the reason. This condition is also judged for a service with an `OnFailure=` handler,
   because a skipped job does not start that handler.
+  The window starts no earlier than the timer's activation, or its first observation when
+  activation is unavailable; the watch remembers that observation in its state. It waits for
+  the full window, and gives a first running service its `max_run`, before opening this condition.
+  An open condition is not cleared while waiting. For a non-oneshot service, `Started` or a
+  reset inactive state alone does not prove completion; an ambiguous state is UNKNOWN.
 
-The watch reads the journal over that longer completion window. A `--report --at` replay uses
-the journal up to that time, but the timer's enabled state and service state are current, not
-reconstructed from history.
+The watch reads a journal window twice as long to find an earlier observation; it counts
+completions only inside the allowed window. A `--report --at` replay uses the journal up to
+that time, but the timer's enabled state and service state are current, not reconstructed.
 
 `installers/expected-timers.sh` links and `enable --now`s user timers in the list; it skips
 system-scope lines and says so. `installers/agent-clean-timer.sh` installs and arms

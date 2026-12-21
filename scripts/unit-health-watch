@@ -699,12 +699,35 @@ def first(props: dict[str, list[str]], key: str) -> str:
     return values[0]
 
 
+class PeriodUnknown(Exception):
+    """The calendar could not be evaluated."""
+
+
 def calendar_period(spec: str) -> float | None:
-    """The shortest gap between three consecutive elapses of an OnCalendar spec."""
-    out = run_command(
-        ["systemd-analyze", "calendar", "--iterations=3", spec], timeout=20
-    )
-    return calendar_period_from(out)
+    """The shortest gap between three consecutive elapses, or None for a one-shot calendar."""
+    try:
+        done = subprocess.run(
+            ["systemd-analyze", "calendar", "--iterations=3", spec],
+            capture_output=True, check=False, text=True, timeout=20,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PeriodUnknown(str(error)) from error
+    if done.returncode != 0 or not done.stdout.strip():
+        raise PeriodUnknown("systemd-analyze failed or returned no output")
+    out = done.stdout
+    period = calendar_period_from(out)
+    if period:
+        return period
+    next_lines = [line.split(":", 1)[1].strip() for line in out.splitlines()
+                  if line.strip().startswith("Next elapse:")]
+    iterations = [line for line in out.splitlines() if line.strip().startswith("Iteration #")]
+    if len(next_lines) == 1 and not iterations and (
+        next_lines[0] == "never" or parse_when(next_lines[0]) is not None
+    ):
+        return None
+    raise PeriodUnknown("systemd-analyze did not return usable calendar elapses")
 
 
 def calendar_period_from(out: str) -> float | None:
@@ -746,8 +769,14 @@ def timer_period(
                 )
                 best = (seconds, f"{name}={span.strip()}")
     for value in props.get("TimersCalendar") or []:
-        for spec in _CALENDAR_RE.findall(value):
-            seconds = calendar_lookup(spec.strip())
+        specs = _CALENDAR_RE.findall(value)
+        if "OnCalendar=" in value and not specs:
+            return None, "unknown period: unreadable OnCalendar schedule"
+        for spec in specs:
+            try:
+                seconds = calendar_lookup(spec.strip())
+            except PeriodUnknown:
+                return None, f"unknown period: OnCalendar={spec.strip()}"
             if seconds and (best[0] is None or seconds < best[0]):
                 best = (seconds, f"OnCalendar={spec.strip()}")
     return best
@@ -1475,6 +1504,8 @@ def expected_state(entries: dict[str, dict], units: list[dict]) -> dict[str, dic
             "service_state": first(service, "ActiveState"),
             "service_result": first(service, "Result"),
             "invocation": first(service, "InvocationID"),
+            "run_started": parse_when(first(service, "ExecMainStartTimestamp"))
+            or parse_when(first(service, "InactiveExitTimestamp")),
             "service_inactive_since": parse_when(first(service, "InactiveEnterTimestamp")),
             "condition_result": first(service, "ConditionResult"),
             "condition_timestamp": parse_when(first(service, "ConditionTimestamp")),
@@ -1484,6 +1515,8 @@ def expected_state(entries: dict[str, dict], units: list[dict]) -> dict[str, dic
         found[name]["owner"] = entry.get("owner") or ""
         found[name]["scope"] = entry.get("scope") or "user"
         found[name]["skip_ok"] = entry.get("skip_ok", False)
+        if found[name].get("trigger", "").startswith("unknown period:"):
+            found[name]["unknown"] = found[name]["trigger"]
         if entry.get("max_run"):
             found[name]["max_run"] = entry["max_run"]
     return found
@@ -1543,7 +1576,10 @@ def judge_expected(
     return found
 
 
-def assess_completion(states: dict[str, dict], findings: dict[str, dict], now: float, live: bool) -> None:
+def assess_completion(
+    states: dict[str, dict], findings: dict[str, dict], now: float, live: bool,
+    first_seen: dict[str, float] | None = None,
+) -> None:
     """Check expected timers against completions in three periods plus max_run."""
     for scope in ("user", "system"):
         candidates = [
@@ -1555,7 +1591,7 @@ def assess_completion(states: dict[str, dict], findings: dict[str, dict], now: f
         ]
         if not candidates:
             continue
-        lookback = max(EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0) for unit in candidates)
+        lookback = 2 * max(EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0) for unit in candidates)
         services = sorted({unit["service"] for unit in candidates})
         records = (
             system_journal_records(services, now - lookback, now)
@@ -1568,8 +1604,18 @@ def assess_completion(states: dict[str, dict], findings: dict[str, dict], now: f
         runs = runs_from_records(records)
         for unit in candidates:
             limit = EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0)
-            since = now - limit
             service_runs = runs.get(unit["service"], [])
+            armed = unit.get("timer_since")
+            if not armed or armed > now:
+                key = f"{scope}|{unit['timer']}"
+                known = [run["first_seen"] for run in service_runs if 0 < run["first_seen"] <= now]
+                cached = (first_seen or {}).get(key)
+                if isinstance(cached, (int, float)) and 0 < cached <= now:
+                    known.append(cached)
+                armed = min(known, default=now)
+                if first_seen is not None and live:
+                    first_seen[key] = armed
+            since = max(now - limit, armed)
             oneshot = unit.get("service_type") in {"oneshot", ""}
             completed = any(
                 not run.get("outcome")
@@ -1593,19 +1639,39 @@ def assess_completion(states: dict[str, dict], findings: dict[str, dict], now: f
                     and condition_at and since <= condition_at <= now
                 ):
                     completed = True
-            inactive = unit.get("service_inactive_since")
+            if not completed and not oneshot and not service_runs:
+                unit["unknown"] = "journal has no evidence of a completed service run"
+                continue
             if (
                 not completed and not oneshot and live
                 and unit.get("service_state") == "inactive"
                 and unit.get("service_result") == "success"
-                and unit.get("invocation") and inactive and since <= inactive <= now
                 and not any(
-                    run["invocation"] == unit["invocation"] and run.get("outcome")
+                    (not unit.get("invocation") or run["invocation"] == unit["invocation"])
+                    and run.get("outcome")
                     for run in service_runs
                 )
             ):
-                completed = True
+                unit["unknown"] = "service state does not prove that its last run completed"
+                continue
             if completed:
+                continue
+            if now - armed < limit:
+                unit["completion_pending"] = True
+                continue
+            started = unit.get("run_started")
+            if (
+                live and started and armed <= started <= now
+                and unit.get("service_state") in RUNNING_STATES
+                and now - started < unit.get("max_run", 0)
+                and not any(
+                    armed <= run["first_seen"] < started
+                    and run["invocation"] != unit.get("invocation")
+                    and run.get("outcome") != "skipped"
+                    for run in service_runs
+                )
+            ):
+                unit["completion_pending"] = True
                 continue
             reasons: list[tuple[float, str]] = []
             for run in service_runs:
@@ -1664,7 +1730,8 @@ def expected_text(
             "; ".join(
                 HEADLINE[kind] + (f" - {kinds[kind]}" if kind == "timer-no-completion" else "")
                 for kind in EXPECTED_KINDS if kind in kinds
-            ) or "ok"
+            ) or ("WAITING FOR FIRST COMPLETION" if unit.get("completion_pending") else
+                  "not periodic, not judged" if unit.get("trigger") == "fires once" else "ok")
         )
         if unit.get("service_state") in RUNNING_STATES:
             verdict += f" (service {unit['service_state']})"
@@ -1744,7 +1811,8 @@ def report_text(
     for row in rows:
         found = verdicts.get(row["service"]) or {}
         verdict = "; ".join(HEADLINE[kind] for kind in KINDS if kind in found) or (
-            "ok" if row.get("period") else "not periodic, not judged"
+            "UNKNOWN (calendar period)" if str(row.get("trigger") or "").startswith("unknown period:")
+            else "ok" if row.get("period") else "not periodic, not judged"
         )
         if row.get("on_failure") and row.get("period"):
             verdict += f" (failed runs told by {' '.join(row['on_failure'])})"
@@ -2038,13 +2106,21 @@ def assess(
 
 
 def assess_expected(
-    options: argparse.Namespace, now: float, units: list[dict], live: bool
+    options: argparse.Namespace, now: float, units: list[dict], live: bool,
+    first_seen: dict[str, float] | None = None,
 ) -> tuple[dict, dict, str]:
     """(expected timer states, their findings, list error)."""
     entries, error = expected_timers(Path(options.expected))
     states = expected_state(entries, units)
+    if first_seen is not None and live and not error:
+        keep = {
+            f"{unit.get('scope', 'user')}|{name}" for name, unit in states.items()
+            if unit.get("unknown") or unit.get("unit_file_state") in ENABLED_STATES
+        }
+        for key in set(first_seen) - keep:
+            first_seen.pop(key)
     timer_found = judge_expected(states, now, options, live=live)
-    assess_completion(states, timer_found, now, live)
+    assess_completion(states, timer_found, now, live, first_seen)
     return states, timer_found, error
 
 
@@ -2053,9 +2129,16 @@ def run_once(options: argparse.Namespace) -> int:
     live = options.at is None
 
     if options.report:
+        try:
+            saved_state = json.loads(Path(options.state).read_text() or "{}")
+            first_seen = saved_state.get("expected_first_seen", {}) if isinstance(saved_state, dict) else {}
+            if not isinstance(first_seen, dict):
+                first_seen = {}
+        except (OSError, ValueError):
+            first_seen = {}
         units, counts, findings, starts = assess(options, now, live)
         states, timer_found, list_error = assess_expected(
-            options, now, units, live
+            options, now, units, live, first_seen
         )
         rows = [
             reading(unit, counts.get(unit["service"]), now, options) for unit in units
@@ -2089,15 +2172,20 @@ def run_once(options: argparse.Namespace) -> int:
         log(f"another run holds {options.state}; skipping this period")
         return 0
     run_times: dict = state.data.setdefault("run_times", {})
+    first_seen = state.data.setdefault("expected_first_seen", {})
     units, counts, findings, starts = assess(options, now, live, run_times)
     states, timer_found, list_error = assess_expected(
-        options, now, units, live
+        options, now, units, live, first_seen
     )
     if list_error:
         log(f"the expected timer list {options.expected} could not be read: {list_error}")
     incidents: dict = state.data.setdefault("incidents", {})
     by_service = {unit["service"]: unit for unit in units if unit.get("period")}
-    for service in [name for name in run_times if name not in by_service]:
+    unknown_services = {
+        unit["service"] for unit in units
+        if unit.get("trigger", "").startswith("unknown period:") and unit.get("service")
+    }
+    for service in [name for name in run_times if name not in by_service and name not in unknown_services]:
         run_times.pop(service)
     opened: dict[str, dict[str, str]] = {}
     opened_expected: dict[str, dict[str, str]] = {}
@@ -2138,6 +2226,8 @@ def run_once(options: argparse.Namespace) -> int:
         for kind in EXPECTED_KINDS:
             key = f"{name}|{kind}"
             incident = incidents.get(key)
+            if kind == "timer-no-completion" and states[name].get("completion_pending"):
+                continue
             why = (timer_found.get(name) or {}).get(kind)
             if why:
                 if not incident:
@@ -2162,7 +2252,7 @@ def run_once(options: argparse.Namespace) -> int:
                 )
                 incidents.pop(key)
             continue
-        if name not in by_service:
+        if name not in by_service and name not in unknown_services:
             cleared.append(
                 f"{name} {HEADLINE.get(kind, kind)} closed: no loaded timer starts this unit any more"
             )
