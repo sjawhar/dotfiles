@@ -1991,7 +1991,9 @@ repos() {
 image_tag() {
     local h
     h="$(cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
-        "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" | sha256sum | cut -c1-12)"
+        "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" \
+        "$DOTFILES_DIR/agentbox/pre-push-with-private-names" "$DOTFILES_DIR/scripts/private-names-pre-push" |
+        sha256sum | cut -c1-12)"
     echo "agentbox:$h"
 }
 
@@ -2001,7 +2003,8 @@ build_image() {
         echo "agentbox: building $tag" >&2
         # buildx with the default builder: ~/.docker/config.json may alias
         # `docker build` to depot, which needs a project this image has none of.
-        docker buildx build --builder default --load -t "$tag" "$DOTFILES_DIR/agentbox" >&2
+        docker buildx build --builder default --load --build-context "dotfiles-scripts=$DOTFILES_DIR/scripts" \
+            -t "$tag" "$DOTFILES_DIR/agentbox" >&2
     fi
 }
 

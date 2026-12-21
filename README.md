@@ -2,6 +2,18 @@
 
 Read [AGENTS.md](AGENTS.md) before changing these files.
 
+## Pushes to Legion
+
+Git 2.54 or later checks pushes to `cybermonklabs/legion`, including its
+former URL, `sjawhar/legion`. It also checks local mirrors whose paths end in
+`github.com/cybermonklabs/legion` or `github.com/sjawhar/legion`, with or without
+`.git`. The hook does not scan pushes to other destinations.
+Git and Jujutsu pushes to that repository are refused if Gitleaks finds a
+private name in the outgoing commits. The check also refuses the push if it
+cannot read the rules file at `${XDG_CONFIG_HOME:-$HOME/.config}/gitleaks/private-names.toml`
+or the path set by `PRIVATE_NAMES_GITLEAKS_CONFIG`. Install the rules file
+before pushing; the dotfiles do not supply it.
+
 ## Laptop
 
 After setup, use `ssh oryx` for a terminal on oryx. The browser asks for a

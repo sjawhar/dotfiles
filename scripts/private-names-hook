@@ -1,0 +1,12 @@
+#!/bin/bash
+# The Legion image's wrapper sets core.hooksPath for pushes. Let its pre-push
+# hook do the scan when it carries the scanner, instead of running it twice.
+set -euo pipefail
+
+worker_hooks=/opt/legion/githooks
+if [[ -x "$worker_hooks/pre-push" && -x "$worker_hooks/private-names" &&
+    "$(git config --get core.hooksPath)" == "$worker_hooks" ]]; then
+    exit 0
+fi
+
+exec "${BASH_SOURCE[0]%/*}/private-names-pre-push" "$@"

@@ -546,6 +546,45 @@ if [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
     echo "git shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
 
+from_jj() { # true when the process that ran this git is jj, also a jj binary replaced since it started
+    local exe
+    exe="$(readlink "/proc/$PPID/exe" 2> /dev/null)" || return 1
+    exe="${exe% (deleted)}"
+    [[ "${exe##*/}" == jj ]]
+}
+
+# jj puts the destination after a literal `--`. Look at Git's push URLs, not
+# its fetch URL or the remotes jj did not select. Every URL the scanner guards
+# contains "legion"; this prefilter leaves the exact decision to the hook.
+# Other URLs containing "legion" can still run configured pre-push hooks,
+# even though the private-names hook itself skips their push.
+jj_push_may_need_private_names() {
+    local k target urls
+    for ((k = i + 3; k < ${#args[@]}; k++)); do
+        [[ "${args[k]}" == -- ]] || continue
+        target="${args[k+1]:-}"
+        [[ -n "$target" ]] || return 1
+        urls="$("$_real" "${args[@]:0:i}" remote get-url --push --all -- "$target" 2> /dev/null)" || urls="$target"
+        [[ "${urls,,}" == *legion* ]]
+        return
+    done
+    return 1
+}
+
+# jj's transport skips pre-push hooks. Enable the private-names config hook without
+# opting back into hooks installed in the repository's hook directory.
+is_jj_push=0
+if [[ "${args[i]:-}" == push ]] && from_jj; then
+    is_jj_push=1
+    if [[ "${args[i+1]:-}" == --porcelain && "${args[i+2]:-}" == --no-verify ]] &&
+        jj_push_may_need_private_names &&
+        [[ "$("$_real" "${args[@]:0:i}" config --get hook.private-names.event)" == pre-push ]]; then
+        args=("${args[@]:0:i}" -c core.hooksPath=/dev/null "${args[@]:i:2}" "${args[@]:i+3}")
+        i=$((i + 2))
+        set -- "${args[@]}"
+    fi
+fi
+
 # A commit made from an omp session carries `Omp-Session: <id>`, the trailer
 # session attribution reads; omp/extensions/session-env.ts exports the id, and
 # jj commits get the same trailer from its JJ_CONFIG overlay. A missing or
@@ -623,12 +662,6 @@ fi
 # so every other command runs without bash parsing it.
 [[ "${args[i]:-}" == worktree || "${args[i]:-}" == push ]] || exec "$_real" "$@"
 
-from_jj() { # true when the process that ran this git is jj, also a jj binary replaced since it started
-    local exe
-    exe="$(readlink "/proc/$PPID/exe" 2> /dev/null)" || return 1
-    exe="${exe% (deleted)}"
-    [[ "${exe##*/}" == jj ]]
-}
 # person_branch_gate TOOL: refuses a push that would create on the remote a branch whose name starts with a
 # person token. scripts/person-branch-guard decides, from the push's own arguments and the remote's answer
 # to a dry run of it, and prints the refusal with TOOL's prefix and hint: `jj` for the push jj runs, else
@@ -684,7 +717,7 @@ person_branch_gate() {
 }
 if [[ "${args[i]}" == push ]]; then
     # The branch-name refusal is an agent session's alone: a person's push went to git above.
-    if from_jj; then person_branch_gate jj; else person_branch_gate git; fi
+    if ((is_jj_push)); then person_branch_gate jj; else person_branch_gate git; fi
     exec "$_real" "$@"
 fi
 
