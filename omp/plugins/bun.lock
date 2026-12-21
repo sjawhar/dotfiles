@@ -8,7 +8,7 @@
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#228954889c3fafdce1c1abeb317538ac8499e1d6",
         "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.5.2",
         "@sjawhar/pi-envoy": "25.23.0",
-        "@sjawhar/pi-legion": "27.0.0",
+        "@sjawhar/pi-legion": "27.17.0",
         "ctx-memory": "github:sjawhar/ctx-memory#v0.4.22",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.1.12",
         "secretsd": "github:sjawhar/forward#v3.8.6",
@@ -153,7 +153,7 @@
 
     "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@25.23.0", "", {}, "sha512-h894/AwD73hi0FW1v2XMiXLSEeapu1QG7frsAzEIRbvGR8AKxG57584HEsATQ+COAYIu3nr8Zz0SgyRKKNoLLw=="],
 
-    "@sjawhar/pi-legion": ["@sjawhar/pi-legion@27.0.0", "", { "dependencies": { "compound-engineering": "github:EveryInc/compound-engineering-plugin#compound-engineering-v3.39.0", "superpowers": "github:obra/superpowers#v7.0.2" } }, "sha512-ZXBCctlI184r8ZsWPXKcLdafZA4O4lUH0tzGf25WsWaqrHZSEMGerrPVQL3MxlOx2/kFqylAh0yFX2RWE0AlwA=="],
+    "@sjawhar/pi-legion": ["@sjawhar/pi-legion@27.17.0", "", { "dependencies": { "compound-engineering": "github:EveryInc/compound-engineering-plugin#compound-engineering-v3.39.0", "superpowers": "github:obra/superpowers#v7.0.2" } }, "sha512-OzL7Sonz2XGVXuePjgUG3EtuR2rvDrQq2fcfFamOz0N3ew1lfF0Z5ncrsXrP66dtEcCfLOKx6om9y88u5KRRMw=="],
 
     "@smithy/core": ["@smithy/core@3.33.2", "", { "dependencies": { "@smithy/types": "^4.17.2", "tslib": "^2.6.2" } }, "sha512-CUGXpnPkVdjUCbix+83sWLW9VFgQOm44MDOx/ihITJMAnOZKvL8YYIc7DR9pP/tZ8CIRvMiON/TucvygqbHO3w=="],
 
