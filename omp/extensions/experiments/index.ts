@@ -63,7 +63,22 @@ export default function experiments(pi: ExtensionAPI): void {
 	const gates = resolveGates(gateFile, process.env);
 	let live: LiveResolver | undefined;
 	try {
-		live = configureLiveExperiment(process.env.OMP_LIVE_EXPERIMENT, message => pi.logger.warn(message));
+		live = configureLiveExperiment(process.env.OMP_LIVE_EXPERIMENT, message => pi.logger.warn(message), async issue => {
+			try {
+				// Return an unknown claim before Oh My Pi's 30-second context-hook deadline.
+				const result = await pi.exec("dispatch", ["api", "--path", `/api/v1/issues/${issue}?exclude=artifacts`], { timeout: 25_000 });
+				if (result.code !== 0) return undefined;
+				const answer: { key?: string; created_at?: string; claim?: { actor?: { kind?: string; id?: string } } | null } = JSON.parse(result.stdout);
+				const createdAt = Date.parse(answer.created_at ?? "");
+				if (answer.key !== issue || !Number.isFinite(createdAt)) return undefined;
+				if (answer.claim === null) return { holder: null, createdAt };
+				const actor = answer.claim?.actor;
+				if (typeof actor?.id !== "string") return undefined;
+				return { holder: actor.kind === "session" ? actor.id : null, createdAt };
+			} catch {
+				return undefined;
+			}
+		});
 	} catch (error) {
 		pi.logger.error(`Live experiment disabled: ${String(error)}`);
 	}
@@ -115,22 +130,19 @@ export default function experiments(pi: ExtensionAPI): void {
 		register(view);
 	}
 
-	const selected = (ctx: Ctx, resolveLive: LiveResolver): ExperimentRecord & { live: LiveExposure } => {
+	const selected = async (ctx: Ctx, resolveLive: LiveResolver): Promise<ExperimentRecord & { live: LiveExposure }> => {
 		const sm = ctx.sessionManager;
 		const session = sm.getSessionId();
 		const ancestor = rootIdFromPath(sm.getSessionFile());
 		const root = ancestor ?? session;
 		const last = lastRecord(sm);
-		const exposure = resolveLive(ctx.agent?.kind === "sub" ? ancestor : session,
+		const exposure = await resolveLive(ctx.agent?.kind === "sub" ? ancestor : session,
 			last?.rootSessionId === root ? last.live : undefined);
 		const legacy = current?.rootSessionId === root ? current : resolve(gates, root);
 		return { ...legacy, live: exposure };
 	};
 
 	if (live) {
-		pi.on("before_agent_start", (_event, ctx) => ({
-			message: { customType: LIVE_TEXT, content: selected(ctx, live!).live!.text, display: false, attribution: "agent" },
-		}));
 		pi.on("before_provider_request", ({ payload }, ctx) => {
 			const sm = ctx.sessionManager;
 			if (pending?.session !== sm.getSessionId()) return;
@@ -144,8 +156,8 @@ export default function experiments(pi: ExtensionAPI): void {
 	}
 
 	const isLiveText = (message: object) => "customType" in message && message.customType === LIVE_TEXT;
-	pi.on("context", (event, ctx) => {
-		const record = live && selected(ctx, live);
+	pi.on("context", async (event, ctx) => {
+		const record = live && await selected(ctx, live);
 		pending = record ? { session: ctx.sessionManager.getSessionId(), record } : undefined;
 		const exposure = record && record.live;
 		const first = event.messages.findIndex(isLiveText);
