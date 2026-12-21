@@ -194,22 +194,34 @@ retry:
     # 2026-11-03 (INFRA cost cut, dispatch://INFRA-165): per-token
     # openai/gpt-6-astra cost about $19.8k/day once the Codex window was spent
     # (11-02 ~21:00Z), since it was the astra chain's first link. Every astra
-    # key goes to GPT-6.2 Sol and never to a per-token Astra (Sami's Sol
-    # preference, dispatch://BET-545): Codex Astra to Codex Sol, then Sol on
-    # credits. Codex GPT-6.3 Astra is the `astra` agent's own model: a
-    # subscription, not per-token, used whenever its window is open. The
-    # gpt-6-astra keys stay for any brief or local file that still names it.
+    # key goes to Sol and never to a per-token Astra (Sami's Sol preference,
+    # dispatch://BET-545). The versions follow Sami's rule of 2026-12-21 01:14Z
+    # (dispatch://INFRA-3905): GPT-6.3 Astra wherever Astra runs and GPT-6.2
+    # Sol wherever Sol or Terra runs. So Codex GPT-6.3 Astra is the `astra`
+    # agent's own model, a subscription, not per-token, used whenever its window
+    # is open; each astra key goes to Codex GPT-6.3 Astra where it is not that
+    # key itself, then Codex GPT-6.2 Sol, then GPT-6.2 Sol on credits, with no
+    # link to GPT-6.3 Astra on credits. The gpt-6-astra, gpt-5.6-terra and
+    # gpt-6.1-sol keys stay for any brief or saved session that still names
+    # them.
     openai-codex/gpt-6.3-astra:
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai-codex/gpt-6-astra:
+      - openai-codex/gpt-6.3-astra
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai/*: []
     openai/gpt-6-astra:
+      - openai-codex/gpt-6.3-astra
       - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
     openai/gpt-5.6-terra:
       - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
+    openai/gpt-6.1-sol:
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
     # The `sol` agent (agents/sol.md), the default cross-family subagent since
     # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.2 Sol on
     # the Codex subscription, then the same model on API credits (the key
@@ -238,20 +250,26 @@ retry:
     # that every id named by an agent or a chain resolves to a declared provider.
     openai-codex/gpt-6.2-sol:
       - openai/*
-    # GPT-6.1 Sol keeps its key for any brief or local file that still names it.
+    # GPT-6.1 Sol, GPT-5.6 Sol and GPT-6.1 Terra keep their keys for any brief or saved session that
+    # still names them, and fall to GPT-6.2 Sol, Codex first (dispatch://INFRA-3905). An `openai/*`
+    # step here would be the old model on API credits: the gateway allows gpt-6.1-terra 40M tokens a
+    # minute, where gpt-6.2-sol has 300M (Sami, 2026-12-21 00:33Z).
     openai-codex/gpt-6.1-sol:
-      - openai/*
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
     # openai-codex/gpt-5.5 was retired from the catalog; the resolver already
     # matched it to gpt-5.6-terra, which has its own chain below.
     openai-codex/gpt-5.6-sol:
-      - openai/*
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
       - anthropic/claude-opus-5-5
       - anthropic/claude-opus-5
       - anthropic/claude-opus-4-8:high
       - anthropic/claude-opus-4-7:high
       - anthropic/claude-opus-4-6:high
     openai-codex/gpt-6.1-terra:
-      - openai/*
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
       - anthropic/claude-opus-5-5
       - anthropic/claude-opus-5
       - anthropic/claude-opus-4-8:high
