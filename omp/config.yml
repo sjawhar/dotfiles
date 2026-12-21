@@ -197,13 +197,15 @@ retry:
     # key goes to Sol and never to a per-token Astra (Sami's Sol preference,
     # dispatch://BET-545). The versions follow Sami's rule of 2026-12-21 01:14Z
     # (dispatch://INFRA-3905): GPT-6.3 Astra wherever Astra runs and GPT-6.2
-    # Sol wherever Sol or Terra runs. So Codex GPT-6.3 Astra is the `astra`
-    # agent's own model, a subscription, not per-token, used whenever its window
-    # is open; each astra key goes to Codex GPT-6.3 Astra where it is not that
-    # key itself, then Codex GPT-6.2 Sol, then GPT-6.2 Sol on credits, with no
-    # link to GPT-6.3 Astra on credits. The gpt-6-astra, gpt-5.6-terra and
-    # gpt-6.1-sol keys stay for any brief or saved session that still names
-    # them.
+    # Sol wherever Sol or Terra runs. His answer of 01:32Z
+    # (dispatch://INFRA-9191/ask/d7c79642-c539-4f6d-9693-d0c5e69138f0) keeps
+    # Sol as the astra fallback: the rule moves nothing that runs Sol to Astra.
+    # So Codex GPT-6.3 Astra is the `astra` agent's own model, a subscription,
+    # not per-token, used whenever its window is open; each astra key goes to
+    # Codex GPT-6.3 Astra where it is not that key itself, then Codex GPT-6.2
+    # Sol, then GPT-6.2 Sol on credits, with no link to GPT-6.3 Astra on
+    # credits. The gpt-6-astra, gpt-5.6-terra and gpt-6.1-sol keys stay for any
+    # brief or saved session that still names them.
     openai-codex/gpt-6.3-astra:
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
