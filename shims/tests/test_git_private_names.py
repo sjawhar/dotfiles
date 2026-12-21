@@ -243,12 +243,22 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "origin", f"{clean_merge}:refs/heads/topic")
         self.assert_remote_tip(clean_merge, "topic")
 
-    def test_failed_promisor_fetch_during_a_remerge_refuses_the_push(self) -> None:
+    def partial_conflicted_merge(self, resolution: str) -> str:
+        # Populate many loose-object cache shards so remerge writes into a shard Git has
+        # already checked while prefetching the three input trees (Git 2.56's stale cache bug).
+        def write_conflicts(side: str) -> None:
+            for i in range(50):
+                _ = (self.repo / f"conflict-{i}").write_text(f"{side} {i}\n", encoding="utf-8")
+            _ = self.ok("git", "add", "-A")
+
         self.install_rules()
+        write_conflicts("base")
         _ = self.commit("base version")
         _ = self.ok("git", "switch", "-c", "topic")
+        write_conflicts("topic")
         topic = self.commit("topic version")
         _ = self.ok("git", "switch", "main")
+        write_conflicts("main")
         main = self.commit("main version")
         missing_blob = self.ok("git", "rev-parse", "HEAD:note")
         _ = self.ok("git", "push", "origin", "main", "topic")
@@ -258,7 +268,8 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "switch", "-c", "merge-probe", "topic")
         merge = self.run_command("git", "merge", "--no-commit", "main")
         self.assertEqual(merge.returncode, 1, merge.stdout + merge.stderr)
-        _ = self.commit("topic version")
+        write_conflicts("resolved")
+        merge_tip = self.commit(resolution)
 
         promisor = self.root / "promisor.git"
         _ = self.ok("git", "clone", "--bare", str(self.repo), str(promisor))
@@ -267,17 +278,45 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "clone", "--filter=blob:none", "--no-checkout", promisor.as_uri(), str(partial))
         self.repo = partial
         self.assertEqual(self.ok("git", "config", "--get", "remote.origin.partialclonefilter"), "blob:none")
-        _ = self.ok("git", "remote", "set-url", "origin", (self.root / "unreachable.git").as_uri())
+        self.assertEqual(self.ok("git", "config", "--get", "remote.origin.promisor"), "true")
         _ = self.ok("git", "remote", "add", "guarded", "https://github.com/cybermonklabs/legion.git")
         _ = self.ok("git", "remote", "set-url", "--push", "guarded", str(self.remote))
         _ = self.ok("git", "update-ref", "refs/remotes/guarded/main", main)
         _ = self.ok("git", "update-ref", "refs/remotes/guarded/topic", topic)
         unreadable = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", missing_blob)
         self.assertNotEqual(unreadable.returncode, 0, unreadable.stdout)
+        return merge_tip
+
+    def test_push_with_a_conflict_resolution_from_a_blobless_clone(self) -> None:
+        tip = self.partial_conflicted_merge("clean resolution")
+        trace_path = self.tmpdir / "packets"
+        self.env["GIT_TRACE_PACKET"] = str(trace_path)
+        _ = self.ok("git", "push", "guarded", "merge-probe")
+        # Committed blobs must be fetched, but every request must be for a real blob.
+        wants = self.ok(
+            "bash", "-o", "pipefail", "-ec",
+            'awk \'/fetch> want / { print $NF }\' "$1" | sort -u | '
+            + 'git --git-dir="$2" cat-file --batch-check="%(objecttype)"',
+            "check-promisor-wants", str(trace_path), str(self.root / "promisor.git"),
+        ).splitlines()
+        self.assertTrue(wants, trace_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(wants), {"blob"})
+        self.assert_remote_tip(tip, "merge-probe")
+
+    def test_push_from_a_blobless_clone_refuses_a_private_name_only_in_the_resolution(self) -> None:
+        _ = self.partial_conflicted_merge("zebracorn-fixture")
+        refused = self.run_command("git", "push", "guarded", "merge-probe")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("fixture-private-name", refused.stderr)
+        self.assert_remote_absent("merge-probe")
+
+    def test_failed_promisor_fetch_during_a_remerge_refuses_the_push(self) -> None:
+        _ = self.partial_conflicted_merge("clean resolution")
+        _ = self.ok("git", "remote", "set-url", "origin", (self.root / "unreachable.git").as_uri())
 
         refused = self.run_command("git", "push", "guarded", "merge-probe")
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
-        self.assertRegex(refused.stderr, r"ERR .*could not fetch .* from promisor remote")
+        self.assertRegex(refused.stderr, r"fatal: could not fetch .* from promisor remote")
         self.assertIn("nothing was sent", refused.stderr)
         self.assert_remote_absent("merge-probe")
 
