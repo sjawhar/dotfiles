@@ -8911,5 +8911,395 @@ class InProcess(unittest.TestCase):
             notification["summary"])
 
 
+@final
+class ParallelProcScan(unittest.TestCase):
+    """Compare serial and bounded-parallel reads of the same synthetic process snapshot."""
+    root: Path = Path()
+    proc: Path = Path()
+    candidate: Path = Path()
+    mapped: Path = Path()
+    m: Any = None
+
+    @override
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.proc = self.root / "proc"
+        (self.proc / "net").mkdir(parents=True)
+        _ = (self.proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+        self.candidate = self.root / "candidate"
+        self.candidate.mkdir()
+        self.mapped = self.candidate / "mapped"
+        _ = self.mapped.write_text("mapped", encoding="utf-8")
+        for pid in ("10001", "20002", "30003", "40004"):
+            d = self.proc / pid
+            task = d / "task" / pid
+            task.mkdir(parents=True)
+            for at in (d, task):
+                (at / "fd").mkdir()
+                (at / "fdinfo").mkdir()
+                _ = (at / "stat").write_text(f"{pid} (fixture) S 1 1 1\n", encoding="utf-8")
+                (at / "cwd").symlink_to("/")
+                (at / "root").symlink_to("/")
+            (d / "exe").symlink_to("/")
+            _ = (d / "cmdline").write_bytes(b"worker\0")
+            _ = (d / "environ").write_bytes(b"")
+            _ = (d / "maps").write_text("", encoding="utf-8")
+        first = self.proc / "10001"
+        (first / "map_files").mkdir()
+        (first / "map_files" / "1000-2000").symlink_to(self.mapped)
+        _ = (first / "maps").write_text(f"00001000-00002000 r--p 00000000 00:00 1 {self.mapped}\n",
+                                         encoding="utf-8")
+        env = {**{name: "" for name in ROOT_SETTINGS}, "AGENT_CLEAN_PROC": str(self.proc),
+               "AGENT_CLEAN_PROC_LINKS": "", "AGENT_CLEAN_DISKS": ""}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.m = load_agent_clean()
+
+    def read_snapshot(self, workers: int, fault: str = "") -> Any:
+        m = self.m
+        pid = "30003"
+        for at in (self.proc / pid, self.proc / pid / "task" / pid):
+            _ = (at / "stat").write_text(f"{pid} (fixture) S 1 1 1\n", encoding="utf-8")
+        original = m.read_whole
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            if fault == "gone" and args[3] == pid:
+                for at in (self.proc / pid, self.proc / pid / "task" / pid):
+                    _ = (at / "stat").write_text(f"{pid} (fixture) Z 1 1 1\n", encoding="utf-8")
+                raise FileNotFoundError(errno.ENOENT, "process exited", str(args[1]))
+            if fault == "unreadable" and args[3] == "40004":
+                raise OSError(errno.EIO, "live process cannot be read")
+            return original(*args, **kwargs)
+
+        scan = m.Scan()
+        with mock.patch.object(m, "read_whole", side_effect=read):
+            m.scan_host(scan, workers=workers)
+        scan.finish()
+        return scan
+
+    def test_parallel_process_results_match_serial_including_exit_and_errors(self) -> None:
+        for fault in ("", "gone", "unreadable"):
+            with self.subTest(fault=fault):
+                serial, parallel = self.read_snapshot(1, fault), self.read_snapshot(4, fault)
+                for field in ("held", "trees", "named", "files", "backing", "inodes", "entries", "problems",
+                              "scoped", "unread", "unsettled", "changing", "union", "processes", "fds", "overran"):
+                    self.assertEqual(getattr(parallel, field), getattr(serial, field), (fault, field))
+                if fault == "unreadable":
+                    self.assertTrue(parallel.problems)
+                else:
+                    self.assertEqual(parallel.problems, [])
+                self.assertIsNotNone(parallel.user_of(str(self.candidate)))
+
+    def test_default_worker_count_is_bounded_by_cpu_and_32(self) -> None:
+        for cpus, expected in ((None, 1), (1, 1), (8, 1), (16, 2), (64, 8), (288, 32), (1024, 32)):
+            with self.subTest(cpus=cpus), mock.patch.object(self.m.os, "cpu_count", return_value=cpus), \
+                    mock.patch.object(self.m.os, "sched_getaffinity", side_effect=OSError("unavailable")):
+                self.assertEqual(self.m.proc_workers(), expected)
+        with mock.patch.object(self.m.os, "cpu_count", return_value=288), \
+                mock.patch.object(self.m.os, "sched_getaffinity", return_value=set(range(16))):
+            self.assertEqual(self.m.proc_workers(), 2)
+
+    def test_a_view_that_changes_while_mountinfo_is_read_makes_the_scan_incomplete(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        namespace = process / "ns" / "mnt"
+        namespace.parent.mkdir()
+        namespace.symlink_to("mnt:[first]")
+        _ = (process / "mountinfo").write_text("10 9 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+        original = m.mountinfo
+
+        for change in ("none", "namespace", "root"):
+            with self.subTest(change=change):
+                namespace.unlink()
+                namespace.symlink_to("mnt:[first]")
+                (process / "root").unlink()
+                (process / "root").symlink_to("/")
+                switched: list[bool] = []
+
+                def mounts(path: str) -> Any:
+                    table = original(path)
+                    if path == str(process / "mountinfo") and not switched and change != "none":
+                        if change == "namespace":
+                            namespace.unlink()
+                            namespace.symlink_to("mnt:[second]")
+                        else:
+                            (process / "root").unlink()
+                            (process / "root").symlink_to(self.root)
+                        switched.append(True)
+                    return table
+
+                scan = m.Scan()
+                with mock.patch.object(m, "mountinfo", side_effect=mounts):
+                    m.scan_host(scan, workers=2)
+                if change == "none":
+                    self.assertEqual(scan.problems, [])
+                else:
+                    self.assertEqual(switched, [True])
+                    self.assertTrue(scan.problems, f"{change} changed during mountinfo read")
+
+    def test_a_short_process_batch_makes_the_guard_refuse_the_read(self) -> None:
+        m = self.m
+        original = m._scan_host_serial
+
+        def read(scan: Any, *, pids: Any = None, shared: Any = None, namespaces: Any = None) -> None:
+            if pids is not None and "30003" in pids:
+                return  # A worker returned without visiting its assigned process.
+            original(scan, pids=pids, shared=shared, namespaces=namespaces)
+
+        scan = m.Scan()
+        with mock.patch.object(m, "_scan_host_serial", side_effect=read):
+            m.scan_host(scan, workers=2)
+        self.assertEqual(scan.processes, 3)
+        step = m.Step("session-tmp", False)
+        with mock.patch.object(m, "scan_processes", return_value=scan), \
+                mock.patch.object(m, "containers_running", return_value=None):
+            self.assertIsNone(m.live_read(step, quiet=True, dry_as_user=True))
+        self.assertFalse(step.ok)
+        self.assertTrue(scan.problems, scan.problems)
+
+    def test_eagain_lookup_times_out_while_the_shared_retry_lock_is_held(self) -> None:
+        m = self.m
+        attempted, done = threading.Event(), threading.Event()
+        outcomes: list[Any] = []
+
+        def call(dirfd: int, path: str, resolve: int) -> int:
+            attempted.set()
+            raise OSError(errno.EAGAIN, "busy", path)
+
+        def lookup() -> None:
+            try:
+                outcomes.append(m.openat2(-1, "held", m.RESOLVE_BENEATH))
+            except OSError as e:
+                outcomes.append(e)
+            finally:
+                done.set()
+
+        m.EAGAIN.reset()
+        with mock.patch.object(m, "OPENAT2_EAGAIN_SECONDS", 0.1), \
+                mock.patch.object(m, "openat2_call", side_effect=call):
+            m.EAGAIN.lock.acquire()
+            worker = threading.Thread(target=lookup)
+            try:
+                worker.start()
+                started = attempted.wait(2)
+                completed_while_locked = done.wait(0.5)
+            finally:
+                m.EAGAIN.lock.release()
+                worker.join(3)
+        self.assertTrue(started)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_while_locked, "a lookup must not wait beyond its timeout for the retry lock")
+        self.assertEqual(len(outcomes), 1)
+        self.assertIsInstance(outcomes[0], OSError)
+        self.assertEqual(outcomes[0].errno, errno.EAGAIN)
+
+
+    def test_parallel_eagain_retries_share_one_read_budget(self) -> None:
+        m = self.m
+        clock = [0.0]
+        barrier = threading.Barrier(2)
+        calls: list[str] = []
+
+        def call(dirfd: int, path: str, resolve: int) -> int:
+            calls.append(path)
+            if path in ("first", "second") and calls.count(path) == 1:
+                barrier.wait(2)
+            clock[0] += 0.4
+            raise OSError(errno.EAGAIN, "busy", path)
+
+        m.EAGAIN.reset()
+        results: list[str] = []
+
+        def lookup(path: str) -> None:
+            try:
+                m.openat2(-1, path, m.RESOLVE_BENEATH)
+            except OSError as e:
+                results.append(str(e))
+
+        with mock.patch.object(m, "OPENAT2_EAGAIN_SCAN_SECONDS", 1.0), \
+                mock.patch.object(m, "OPENAT2_EAGAIN_SECONDS", 10.0), \
+                mock.patch.object(m.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(m.time, "sleep"), mock.patch.object(m, "openat2_call", side_effect=call):
+            threads = [threading.Thread(target=lookup, args=(path,)) for path in ("first", "second")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(3)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(len(results), 2, results)
+        self.assertTrue(all("this read of /proc has spent its 1 s on EAGAIN" in result for result in results), results)
+        self.assertLessEqual(len(calls), 6, calls)
+
+    def test_parallel_process_pool_reads_multiple_processes_at_once(self) -> None:
+        m = self.m
+        original = m.read_whole
+        gate = threading.Event()
+        lock = threading.Lock()
+        active, peak = [0], [0]
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+                if active[0] >= 2:
+                    gate.set()
+            try:
+                if not gate.wait(3):
+                    raise AssertionError("the pool did not overlap two process reads")
+                return original(*args, **kwargs)
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        scan = m.Scan()
+        with mock.patch.object(m, "read_whole", side_effect=read):
+            m.scan_host(scan, workers=2)
+        self.assertGreaterEqual(peak[0], 2)
+        self.assertLessEqual(peak[0], 2)
+        self.assertEqual(scan.problems, [])
+
+    def test_mapping_only_hold_is_not_skipped_after_other_process_paths(self) -> None:
+        m = self.m
+        with mock.patch.object(m, "read_maps", return_value=None):
+            blind = self.read_snapshot(4)
+        self.assertIsNone(blind.user_of(str(self.candidate)), "control: without maps this candidate is not held")
+        scan = self.read_snapshot(4)
+        self.assertEqual(scan.problems, [])
+        self.assertIsNotNone(scan.user_of(str(self.candidate)))
+
+    def test_equal_argument_names_in_distinct_roots_do_not_share_a_resolution(self) -> None:
+        targets = []
+        for pid, label in (("10001", "a"), ("20002", "b")):
+            view = self.root / f"root-{label}"
+            target = view / "data" / "held"
+            target.parent.mkdir(parents=True)
+            _ = target.write_text(label, encoding="utf-8")
+            d = self.proc / pid
+            for at in (d, d / "task" / pid):
+                (at / "root").unlink()
+                (at / "root").symlink_to(view)
+            _ = (d / "cmdline").write_bytes(b"/data/held\0")
+            targets.append(target)
+        scan = self.read_snapshot(4)
+        self.assertEqual(scan.problems, [])
+        for target in targets:
+            self.assertIsNotNone(scan.user_of(str(target)), str(target))
+
+    def test_retargeted_argument_symlink_holds_both_resolutions(self) -> None:
+        first, second = self.root / "first", self.root / "second"
+        first.mkdir()
+        second.mkdir()
+        link = self.root / "link"
+        link.symlink_to(first)
+        d = self.proc / "10001"
+        task = d / "task" / "10002"
+        (task / "fd").mkdir(parents=True)
+        (task / "fdinfo").mkdir()
+        _ = (task / "stat").write_text("10002 (fixture) S 1 1 1\n", encoding="utf-8")
+        (task / "cwd").symlink_to("/")
+        (task / "root").symlink_to("/")
+        _ = (d / "cmdline").write_bytes(os.fsencode(str(link)) + b"\0")
+        original = self.m.Scan.hold_walked
+        changed: list[bool] = []
+
+        def resolve(scan: Any, cwd: int, root: int, text: str, thread: str,
+                    hosts_of: Any = None, foreign: bool = False) -> None:
+            original(scan, cwd, root, text, thread, hosts_of, foreign)
+            if text == str(link) and not changed:
+                link.unlink()
+                link.symlink_to(second)
+                changed.append(True)
+
+        scan = self.m.Scan()
+        with mock.patch.object(self.m.Scan, "hold_walked", autospec=True, side_effect=resolve):
+            self.m.scan_host(scan, workers=4)
+        scan.finish()
+        self.assertTrue(changed)
+        self.assertEqual(scan.problems, [])
+        self.assertIsNotNone(scan.user_of(str(first)))
+        self.assertIsNotNone(scan.user_of(str(second)))
+
+    def test_retargeted_hardlink_alias_holds_both_parent_names(self) -> None:
+        first, second = self.root / "first", self.root / "second"
+        first.mkdir()
+        second.mkdir()
+        _ = (first / "held").write_text("x", encoding="utf-8")
+        os.link(first / "held", second / "held")
+        self.assertEqual(os.stat(first / "held").st_ino, os.stat(second / "held").st_ino)
+        link = self.root / "link"
+        link.symlink_to(first / "held")
+        d = self.proc / "10001"
+        task = d / "task" / "10002"
+        (task / "fd").mkdir(parents=True)
+        (task / "fdinfo").mkdir()
+        _ = (task / "stat").write_text("10002 (fixture) S 1 1 1\n", encoding="utf-8")
+        (task / "cwd").symlink_to("/")
+        (task / "root").symlink_to("/")
+        _ = (d / "cmdline").write_bytes(os.fsencode(str(link)) + b"\0")
+        original = self.m.Scan.hold_walked
+        changed: list[bool] = []
+
+        def resolve(scan: Any, cwd: int, root: int, text: str, thread: str,
+                    hosts_of: Any = None, foreign: bool = False) -> None:
+            original(scan, cwd, root, text, thread, hosts_of, foreign)
+            if text == str(link) and not changed:
+                link.unlink()
+                link.symlink_to(second / "held")
+                changed.append(True)
+
+        scan = self.m.Scan()
+        with mock.patch.object(self.m.Scan, "hold_walked", autospec=True, side_effect=resolve):
+            self.m.scan_host(scan, workers=4)
+        scan.finish()
+        self.assertTrue(changed)
+        self.assertEqual(scan.problems, [])
+        self.assertIsNotNone(scan.user_of(str(first)))
+        self.assertIsNotNone(scan.user_of(str(second)))
+
+    def test_deadline_with_process_reads_in_flight_makes_scan_incomplete(self) -> None:
+        m = self.m
+        clock = [100.0]
+        entered, release = threading.Event(), threading.Event()
+        original = m.read_whole
+        lock = threading.Lock()
+        started = [0]
+        failures: list[str] = []
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            with lock:
+                started[0] += 1
+                if started[0] >= 2:
+                    entered.set()
+            if not release.wait(3):
+                raise AssertionError("deadline control did not release a process read")
+            return original(*args, **kwargs)
+
+        def expire() -> None:
+            if not entered.wait(3):
+                failures.append("no process read started")
+            clock[0] = 102.0
+            release.set()
+
+        scan = m.Scan()
+        scan.ends = 101.0
+        supervisor = threading.Thread(target=expire)
+        with mock.patch.object(m.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(m, "read_whole", side_effect=read):
+            supervisor.start()
+            try:
+                m.scan_host(scan, workers=2)
+            finally:
+                release.set()
+                supervisor.join(4)
+        self.assertFalse(supervisor.is_alive())
+        self.assertEqual(failures, [])
+        self.assertGreaterEqual(started[0], 2)
+        self.assertTrue(scan.overran)
+        self.assertEqual(scan.problems.count(m.SCAN_LATE), 1)
+
+
 if __name__ == "__main__":
     _ = unittest.main()
