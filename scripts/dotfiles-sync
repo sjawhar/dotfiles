@@ -24,7 +24,9 @@
 # arms every timer devbox/expected-timers.txt names and disarms every timer whose unit file this
 # repository removed, so an update that adds, changes or deletes a timer takes effect without
 # devbox/install.sh: the devbox runs no dotfiles-follow. Only for ~/.dotfiles, whose list it
-# reads; elsewhere the step says it armed nothing, and a failure stops nothing below. Then
+# reads. In an agent box the host manager cannot see the box's unit links, so the step reports host
+# timers as UNKNOWN and leaves them alone. Elsewhere the step says it armed nothing, and a failure
+# stops nothing below. Then
 # `scripts/claude-plugins-update`, which brings Claude Code's plugins (CLAUDE_CONFIG_DIR is
 # ~/.dotfiles/.claude) to what .claude/settings.json declares: it registers a marketplace again
 # where its pin moved, fetches each catalog and updates each installed plugin (its header says
@@ -313,7 +315,9 @@ tools_step() (
       tools_run "knives-registry-render --if-changed" "$dir" "$limit" \
         env DOTFILES_DIR="$dir" "$dir/scripts/knives-registry-render" --if-changed || render_status=$?
     fi
-    if [[ ! -f "$dir/installers/expected-timers.sh" ]]; then
+    if [[ -n "${AGENTBOX_BOX:-}" ]]; then
+      printf 'dotfiles-sync: UNKNOWN: host timers were not reconciled from this agent box; run dotfiles-sync local on the host to reconcile them\n' >&2
+    elif [[ ! -f "$dir/installers/expected-timers.sh" ]]; then
       printf 'tools: %s has no installers/expected-timers.sh; timers not armed\n' "$dir"
     elif ! devbox_units_armed "$dir"; then
       printf 'tools: no systemd user unit here links into %s/devbox; timers not armed\n' "$dir"
