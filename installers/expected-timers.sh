@@ -1,10 +1,10 @@
 #!/bin/bash
-# Arm every timer in devbox/expected-timers.txt: link its units, then `enable --now`. Disarm every
+# Arm every user timer in devbox/expected-timers.txt: link its units, then `enable --now`. Disarm every
 # timer whose unit file this repository has removed, and remove every service link left leading to
 # a unit file this repository has removed.
 #
 # A linked .service is not an armed timer. This installer asks systemd to enable and start
-# each timer in the list. It is idempotent: enabling an enabled timer and starting a running
+# each user timer in the list. It is idempotent: enabling an enabled timer and starting a running
 # one change nothing. A timer someone disabled and stopped stays stopped, and the run names
 # it and counts it as left alone; take its line out of the list to retire it. Each timer it could
 # not arm is named on a line of its own ("expected-timers: could not arm <name>: ..."), with the
@@ -23,16 +23,14 @@
 # ~/.dotfiles is not this repository's and stays. A service still running keeps its links and the
 # run fails, naming it: stopping it is a person's call.
 #
-# The box's one root timer, agent-clean.timer, is not in the list: its own installer,
-# installers/agent-clean-timer.sh, run last, copies the script and units an update changed and arms
-# it (with --check, says what differs).
+# The root timer is listed for the watch; its own installer, run last, installs and arms it.
 #
 # Standalone installer, not sourced by install.sh. Run it on the host (never inside an
 # agentbox, which has its own ~/.config/systemd that the host manager never reads) after a
 # reset, after adding a name to the list, or whenever you want to be sure. scripts/dotfiles-sync
 # runs it after every update of a dev box's ~/.dotfiles.
 #
-#   installers/expected-timers.sh            arm every listed timer, disarm every retired one,
+#   installers/expected-timers.sh            arm listed user timers, disarm every retired one,
 #                                            remove every retired service link
 #   installers/expected-timers.sh --check    say what is wrong, change nothing
 set -euo pipefail
@@ -144,12 +142,16 @@ if ((services)); then
 fi
 
 while read -r line; do
-    # A line is a timer name, then optional key=value fields, then an optional # comment. Only
-    # the name matters here; unit-health-watch reads the fields.
+    # System timers are installed separately, not in the user manager.
     name="${line%%#*}"
     name="${name%% *}"
     name="${name// /}"
     [[ -n "$name" ]] || continue
+    fields=" ${line%%#*} "
+    if [[ "$fields" =~ [[:space:]]scope=system([[:space:]]|$) ]]; then
+        echo "expected-timers: skipping $name (system scope)"
+        continue
+    fi
     [[ "$name" == *.timer ]] || name="$name.timer"
     base="${name%.timer}"
 
