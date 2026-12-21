@@ -19,32 +19,43 @@ modelRoles:
   # (dispatch://INFRA-9221/comment/a9d5db37-007b-4704-9680-4e3afacbf2f2): "Gpt 6.1 terra has 40M TPM and 6.2 sol
   # has 300M".
   slow:
+    - openai/gpt-6.2-sol-daybreak:xhigh
     - openai-codex/gpt-6.2-sol:xhigh
     - openai/gpt-6.2-sol:xhigh
   task: anthropic/claude-opus-5-5:xhigh
   vision: google/gemini-3.7-flash:medium
-  # The review gates and the oracle advisors run cross-family on GPT-6.2 Sol: on Sami's Codex
-  # subscription first, then the same model on OpenAI API credits (the `openai-codex/gpt-6.2-sol`
-  # chain below), never on Claude, so a gate with neither OpenAI route refuses: a gate that answers
-  # from Claude is a same-family read wearing a cross-family label. Sami, 2026-12-18 20:16Z
+  # The review gates and the oracle advisors run cross-family on GPT-6.2 Sol, never on Claude, so a
+  # gate with no OpenAI route refuses: a gate that answers from Claude is a same-family read wearing
+  # a cross-family label.
+  #
+  # Each OpenAI role and agent runs its model's Daybreak name on the model gateway first, then the
+  # same model on Sami's Codex subscription, then the plain model on API credits (the gateway).
+  # Sami, 2026-12-21 02:51Z (dispatch://INFRA-3905/comment/b91a1fc2-cd68-4159-b920-4d931b445f31):
+  # "we have daybreak red now so we should be using the -cyber variants of all available GPT
+  # models". openai/gpt-6.2-sol-daybreak and openai/gpt-6.3-astra-daybreak are GPT-6.2 Sol and
+  # GPT-6.3 Astra in OpenAI project `astra-preview`, where Daybreak Red is on: the gateway adds
+  # access_programs.cyber daybreak_blue to each request, so OpenAI refuses less security work
+  # (dispatch://INFRA-9292). Same price and limits as the plain name: 300M tokens a minute for Sol,
+  # 500M for Astra (the gateway's x-ratelimit headers, 2026-12-21 02:57Z). The Codex subscription
+  # serves no Daybreak model (its model list, read before 02:58Z that day), so it is the second link.
+  # From 2026-12-18 to 2026-12-21 the subscription came first: Sami, 2026-12-18 20:16Z
   # (dispatch://SAMI-11/ask/823180dc-eb24-40ff-9b9b-af7d9a91fc6b, dispatch://SAMI-12): "use my codex
-  # subscription first and fallback on openai credits afterward (for openai models)". API credits
-  # are billed PER TOKEN, the gateway's too -- measured 2026-11-04: one client on sami-devbox took
+  # subscription first and fallback on openai credits afterward (for openai models)". So every
+  # OpenAI call the gateway serves is billed PER TOKEN to team `box`, also after the subscription's
+  # window resets (about 2026-12-26 22:00Z). Measured 2026-11-04: one client on sami-devbox took
   # gateway Sol from $14/h at 22Z to $973/h at 05:55Z, and two OpenAI auto top-ups of about $4k hit
   # the card that night. Until 2026-11-03 they ran per-token openai/gpt-5.6-terra
   # (dispatch://INFRA-165, Sami's Sol preference dispatch://BET-545); from 2026-11-04 to 2026-12-18 a
   # gateway machine's omp/config.local.yml sent them to the gateway's Sol, Flex tier first, before
   # the subscription.
   #
-  # Each OpenAI role below, and each agent in omp/agents/ that names an `openai-codex/` model, lists
-  # the same model on `openai/` (API credits) as its second entry. A top-level session uses a
-  # role's first entry. A subagent takes the later entries as its own fallbacks, and omp puts them
-  # BEFORE its model's chain key below: it pins each subagent to a `subagent:<id>` role, and a
-  # subagent of one model inherits the `default` chain there, which is Claude (omp's
-  # task/executor.ts installSubagentRetryFallbackChain; session/turn-recovery.ts routeCandidates).
-  # With one entry, every subagent on the Codex subscription in its usage reserve went to Claude,
-  # GPT-6.1 Sol and the review gates included: on 2026-12-20 a `sol` subagent asking for
-  # openai-codex/gpt-6.1-sol was served by anthropic/claude-opus-5-5 (14:36Z, omp
+  # A top-level session uses a role's first entry. A subagent takes the later entries as its own
+  # fallbacks, and omp puts them BEFORE its model's chain key below: it pins each subagent to a
+  # `subagent:<id>` role, and a subagent of one model inherits the `default` chain there, which is
+  # Claude (omp's task/executor.ts installSubagentRetryFallbackChain; session/turn-recovery.ts
+  # routeCandidates). With one entry, every subagent on the Codex subscription in its usage reserve
+  # went to Claude, GPT-6.1 Sol and the review gates included: on 2026-12-20 a `sol` subagent asking
+  # for openai-codex/gpt-6.1-sol was served by anthropic/claude-opus-5-5 (14:36Z, omp
   # 18.18.6-sami.20261219-064046), while a top-level session went to openai/gpt-6.1-terra. With
   # the second entry, a `sol` subagent was served by openai/gpt-6.1-sol and a `deep` subagent by
   # openai/gpt-6.1-terra (14:42Z, same release).
@@ -52,6 +63,7 @@ modelRoles:
   # (dispatch://INFRA-9221/comment/e50d4540-6acd-4743-b54c-c7b03aad6253): "6.2 sol is just better and
   # cheaper than 6.1, upgrade wherever you can. And 6.3 astra instead of 6.X".
   review:
+    - openai/gpt-6.2-sol-daybreak:xhigh
     - openai-codex/gpt-6.2-sol:xhigh
     - openai/gpt-6.2-sol:xhigh
   # The Legion plugin's agents name these two roles: oracle for oracle and
@@ -59,14 +71,15 @@ modelRoles:
   # "No model selected". Same models as omp/agents/oracle.md and deep.md (@slow).
   #
   # `oracle` is read-only advice, so it runs with the gates. `slow` and `deep` carry the fleet's
-  # implementation volume: the subscription first, then the same model on API credits (Sami's
-  # 2026-12-18 answer above is the spend decision this note used to reserve for him). They share
-  # GPT-6.2 Sol with the gates, so they share its chain key below, which names no Claude model:
-  # when both OpenAI routes fail they refuse instead of answering from Claude.
+  # implementation volume, in the same order. They share GPT-6.2 Sol with the gates, so they share
+  # its chain keys below, which name no Claude model: when every OpenAI route fails they refuse
+  # instead of answering from Claude.
   oracle:
+    - openai/gpt-6.2-sol-daybreak:high
     - openai-codex/gpt-6.2-sol:high
     - openai/gpt-6.2-sol:high
   deep:
+    - openai/gpt-6.2-sol-daybreak:xhigh
     - openai-codex/gpt-6.2-sol:xhigh
     - openai/gpt-6.2-sol:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
@@ -91,13 +104,13 @@ modelRoles:
 # each subagent's own transcript.
 #
 # The boundary that comes with it. `openai/*: []` below stops every OpenAI API model from inheriting
-# the Anthropic `default` chain, and a plain `task` subagent serves Claude. Since 2026-12-18 each
-# `openai-codex/` chain's first link is `openai/*`, the same model on API credits
-# (dispatch://SAMI-12), and an `openai/` model appears in a role or an agent only as the second entry
-# after the same `openai-codex/` model (the note above `review`). On a machine whose
-# built-in `openai` provider points at Theorem's model gateway (sami-devbox, Sami's pods) that link
-# is the gateway, billed to team `box`; elsewhere it is the provider's own key, and a machine with
-# none skips it. A stream that must stay off OpenAI entirely avoids every cross-family agent and
+# the Anthropic `default` chain, and a plain `task` subagent serves Claude. Since 2026-12-21 each
+# OpenAI role and agent leads on an `openai/` Daybreak name, then the same model on `openai-codex/`,
+# then the plain `openai/` model (the note above `review`), and the exact chain keys below hold the
+# same order. On a machine whose built-in `openai` provider points at Theorem's model gateway
+# (sami-devbox, Sami's pods) each `openai/` link is the gateway, billed to team `box`; the Daybreak
+# names exist only there, and those rows are declared in the machine's own models.yml (omp/models.yml
+# says where). A stream that must stay off OpenAI entirely avoids every cross-family agent and
 # every agent on the `slow`, `deep`, `review` or `oracle` role by name.
 # The model-spend records (scripts/agent-spend-env.sh, one per model call) carry
 # the spend. openai-codex (the Codex subscription) is a separate provider and
@@ -164,13 +177,13 @@ retry:
     # Exact keys beat the wildcard, model keys beat a top-level session's role
     # chains, and an effort-suffixed key matches only that effort. A subagent's
     # own `subagent:<id>` chain leads its model's key: the note above `review`
-    # says why each OpenAI role and agent lists the `openai/` model second.
+    # says why each OpenAI role and agent lists its later links itself.
     #
     # The cross-family keys below (Codex Sol and Astra, and the `openai/` ones)
     # are the exception, and none of them names an Anthropic model: a
     # cross-family review answered by Claude is a same-family review wearing
     # the wrong label, and it reads as a pass. Each degrades inside OpenAI
-    # models only -- the Codex subscription, then API credits -- and when no
+    # models only -- the Daybreak name, the Codex subscription, then API credits -- and when no
     # link is usable the spawn refuses, naming the chain key and every link it
     # tried, instead of answering. The caller then runs a Claude reader that
     # did not write the change.
@@ -202,46 +215,61 @@ retry:
     # moves nothing that runs Sol to Astra; at 01:39Z
     # (dispatch://INFRA-9191/comment/c3401a0b-9e5b-4852-9266-555eb0fe745e),
     # Codex Astra does not fall straight to Sol. So each astra key and the
-    # `astra` agent go to Codex GPT-6.3 Astra, then GPT-6.3 Astra on API
-    # credits, and only then to Codex GPT-6.2 Sol and GPT-6.2 Sol on credits.
-    # The credits link is per token at four times Sol's price (omp's price
-    # table: $8 in and $40 out per million tokens, Sol $2 and $10), and while
-    # every Codex account is spent, until about 2026-12-26 22:00Z, every astra
-    # call takes it. The gpt-6-astra, gpt-5.6-terra and gpt-6.1-sol keys stay
-    # for any brief or saved session that still names them.
-    openai-codex/gpt-6.3-astra:
+    # `astra` agent go to GPT-6.3 Astra, and only then to GPT-6.2 Sol, each in
+    # the order the note above `review` gives: the Daybreak name, Codex, then
+    # the plain model on credits. The Daybreak link is per token at four times
+    # Sol's price (omp's price table: $8 in and $40 out per million tokens, Sol
+    # $2 and $10), and as the first link every astra call takes it. The
+    # gpt-6-astra, gpt-5.6-terra and gpt-6.1-sol keys stay for any brief or
+    # saved session that still names them.
+    openai/gpt-6.3-astra-daybreak:
+      - openai-codex/gpt-6.3-astra
       - openai/gpt-6.3-astra
+      - openai/gpt-6.2-sol-daybreak
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
+    openai-codex/gpt-6.3-astra:
+      - openai/gpt-6.3-astra-daybreak
+      - openai/gpt-6.3-astra
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai-codex/gpt-6-astra:
+      - openai/gpt-6.3-astra-daybreak
       - openai-codex/gpt-6.3-astra
       - openai/gpt-6.3-astra
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai/*: []
     openai/gpt-6-astra:
+      - openai/gpt-6.3-astra-daybreak
       - openai-codex/gpt-6.3-astra
       - openai/gpt-6.3-astra
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai/gpt-5.6-terra:
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai/gpt-6.1-sol:
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     # The `sol` agent (agents/sol.md), the default cross-family subagent since
-    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.2 Sol on
-    # the Codex subscription, then the same model on API credits (the key
-    # below). The gateway bills OpenAI under team `box`'s budget -- which is
+    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.2 Sol in
+    # the same order: its Daybreak name, the Codex subscription, then the plain
+    # model on API credits (the two keys below). The gateway bills OpenAI under
+    # team `box`'s budget -- which is
     # still PER TOKEN, not flat-rate (measured 2026-11-04, see the note at the
     # top of this file). Reaching OpenAI through the gateway changes who is
     # billed, not how. Measured 2026-11-03 03:42-03:45Z from scratch sessions:
     # the gateway served `openai/gpt-6.1-sol` through a bash tool call; with
     # the gateway unreachable, and on a machine without it, the spawn fell to
     # Codex Sol and refused (`usage_limit_reached`) instead of answering. The
-    # key below names no Claude model and keeps Codex Sol off `openai-codex/*`,
-    # which ends on Claude, so a machine with neither route refuses.
+    # keys below name no Claude model and keep Codex Sol off `openai-codex/*`,
+    # which ends on Claude, so a machine with no OpenAI route refuses.
     #
     # 2026-11-06 23:4xZ: the old OSS-named provider aliases and their mirror chains are
     # GONE, with those aliases in each machine's models.local.yml, in one cutover (Sami,
@@ -256,18 +284,24 @@ retry:
     # were written by Anthropic under a Sol verdict. The lesson is kept as the rule below, not
     # as a second set of names: NO chain key may resolve to `default`, and the cutover check is
     # that every id named by an agent or a chain resolves to a declared provider.
+    openai/gpt-6.2-sol-daybreak:
+      - openai-codex/gpt-6.2-sol
+      - openai/gpt-6.2-sol
     openai-codex/gpt-6.2-sol:
-      - openai/*
+      - openai/gpt-6.2-sol-daybreak
+      - openai/gpt-6.2-sol
     # GPT-6.1 Sol, GPT-5.6 Sol and GPT-6.1 Terra keep their keys for any brief or saved session that
-    # still names them, and fall to GPT-6.2 Sol, Codex first (dispatch://INFRA-3905). An `openai/*`
-    # step here would be the old model on API credits: the gateway allows gpt-6.1-terra 40M tokens a
-    # minute, where gpt-6.2-sol has 300M (Sami, 2026-12-21 00:33Z).
+    # still names them, and fall to GPT-6.2 Sol, Daybreak name first (dispatch://INFRA-3905). An
+    # `openai/*` step here would be the old model on API credits: the gateway allows gpt-6.1-terra 40M
+    # tokens a minute, where gpt-6.2-sol has 300M (Sami, 2026-12-21 00:33Z).
     openai-codex/gpt-6.1-sol:
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     # openai-codex/gpt-5.5 was retired from the catalog; the resolver already
     # matched it to gpt-5.6-terra, which has its own chain below.
     openai-codex/gpt-5.6-sol:
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
       - anthropic/claude-opus-5-5
@@ -276,6 +310,7 @@ retry:
       - anthropic/claude-opus-4-7:high
       - anthropic/claude-opus-4-6:high
     openai-codex/gpt-6.1-terra:
+      - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
       - anthropic/claude-opus-5-5
