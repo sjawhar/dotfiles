@@ -21,21 +21,24 @@ function invalidConfig(reason: string): never {
 	throw new Error(`experiments: OMP_LIVE_EXPERIMENT ${reason}`);
 }
 
-function parseExperiment(setting: string) {
-	let config: { name?: unknown; current?: unknown; startsAt?: unknown; arms?: unknown } | null;
-	try {
-		config = JSON.parse(setting);
-	} catch {
-		invalidConfig("must be JSON");
+function parsePhaseDate(field: "startsAt" | "endsAt", value: unknown): number {
+	const timestamp = typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value) ? Date.parse(value) : NaN;
+	if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().replace(".000Z", "Z") !== value) {
+		invalidConfig(`requires ${field} in UTC RFC3339 with whole seconds`);
 	}
-	if (typeof config?.name !== "string" || !EXPERIMENT_NAME.test(config.name)) {
+	return timestamp;
+}
+
+function parsePhase(value: unknown): Phase {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) invalidConfig("requires each phase to be an object");
+	const config = value as Record<string, unknown>;
+	if (typeof config.name !== "string" || !EXPERIMENT_NAME.test(config.name)) {
 		invalidConfig("requires a name of 1–32 lowercase letters, digits, or hyphens");
 	}
 	if (!Array.isArray(config.arms) || config.arms.length < 2) invalidConfig("requires at least two arms");
-	const start = typeof config.startsAt === "string" ? Date.parse(config.startsAt) : NaN;
-	if (!Number.isFinite(start) || new Date(start).toISOString().replace(".000Z", "Z") !== config.startsAt) {
-		invalidConfig("requires startsAt in UTC RFC3339 with whole seconds");
-	}
+	const start = parsePhaseDate("startsAt", config.startsAt);
+	const end = config.endsAt === undefined ? Infinity : parsePhaseDate("endsAt", config.endsAt);
+	if (end <= start) invalidConfig("endsAt must be after startsAt");
 
 	let total = 0n;
 	const names = new Set<string>();
@@ -53,8 +56,36 @@ function parseExperiment(setting: string) {
 	});
 	if (total > BigInt(Number.MAX_SAFE_INTEGER)) invalidConfig("requires weights totaling at most 9007199254740991");
 	const current = arms.find(arm => arm.name === config.current);
-	if (!current) invalidConfig("requires current to name the arm whose text unclaimed sessions receive");
-	return { name: config.name, current, start, arms, total };
+	if (!current) invalidConfig("requires current to name the baseline arm");
+	return { name: config.name, current, start, end, arms, total };
+}
+
+type PhaseArm = { name: string; text: string; cutoff: bigint };
+type Phase = {
+	name: string;
+	current: PhaseArm;
+	start: number;
+	end: number;
+	arms: PhaseArm[];
+	total: bigint;
+};
+
+function parseExperiment(setting: string): Phase[] {
+	let config: unknown;
+	try {
+		config = JSON.parse(setting);
+	} catch {
+		invalidConfig("must be JSON");
+	}
+	const phases: Phase[] = [];
+	for (const declaration of Array.isArray(config) ? config : [config]) {
+		const phase = parsePhase(declaration);
+		const previous = phases.at(-1);
+		if (previous && phase.start < previous.end) invalidConfig("requires phases in chronological order without overlap");
+		phases.push(phase);
+	}
+	if (phases.length === 0) invalidConfig("requires at least one phase");
+	return phases;
 }
 
 type ClaimOutcome = {
@@ -91,9 +122,9 @@ type LedgerRead = { path: string; device: number; inode: number; size: number; m
 
 export function configureLiveExperiment(setting: string | undefined, warn: (message: string) => void, readIssueClaim: ReadIssueClaim): LiveResolver | undefined {
 	if (!setting) return undefined;
-	const { name, current, start, arms, total } = parseExperiment(setting);
+	const phases = parseExperiment(setting);
 	let ledger: LedgerRead | undefined;
-	let exposure: LiveExposure | undefined;
+	let cached: { phase: Phase; exposure: LiveExposure } | undefined;
 
 	function readCandidates(root: string, previous: string | null): string[] {
 		if (!SESSION_SEGMENT.test(root) || root === "." || root === "..") return [];
@@ -115,21 +146,37 @@ export function configureLiveExperiment(setting: string | undefined, warn: (mess
 	}
 
 	return async (root, previous) => {
-		const candidates = root === undefined ? [] : readCandidates(root, previous?.experiment === name ? previous.issueKey : null);
+		const candidates = root === undefined ? [] : readCandidates(root, previous?.issueKey ?? null);
 		// The CLI journal discovers candidates, but a takeover need not appear in that journal.
 		const claims = await Promise.all(candidates.map(readIssueClaim));
 		const unknown = claims.some(claim => claim === undefined);
-		const held = unknown ? [] : candidates.filter((_, i) => claims[i]?.holder === root);
-		const issueKey = held.length === 1 && (claims[candidates.indexOf(held[0]!)]?.createdAt ?? -Infinity) >= start
-			? held[0]! : null;
-		if (exposure?.issueKey === issueKey && Boolean(exposure.claimUnknown) === unknown) return exposure;
+		let held = -1;
+		if (!unknown) {
+			for (let i = 0; i < claims.length; i++) {
+				if (claims[i]?.holder !== root) continue;
+				if (held !== -1) {
+					held = -1;
+					break;
+				}
+				held = i;
+			}
+		}
+		const createdAt = claims[held]?.createdAt;
+		const when = createdAt ?? Date.now();
+		const phase = phases.findLast(candidate => candidate.start <= when) ?? phases[0]!;
+		const { name, current, start, end, arms, total } = phase;
+		const issueKey = createdAt !== undefined && createdAt >= start && createdAt < end ? candidates[held]! : null;
+		if (cached?.phase === phase && cached.exposure.issueKey === issueKey && Boolean(cached.exposure.claimUnknown) === unknown) {
+			return cached.exposure;
+		}
 		let arm = current;
 		if (issueKey !== null) {
 			// GrowthBook v2 hashes the unsigned inner hash's decimal digits, then scales against relative weights.
 			const bucket = BigInt(fnv1a32(String(fnv1a32(name + issueKey))) % BUCKETS) * total;
 			arm = arms.find(candidate => bucket < candidate.cutoff)!;
 		}
-		exposure = { experiment: name, issueKey, arm: arm.name, text: arm.text, ...(unknown ? { claimUnknown: true } : {}) };
+		const exposure: LiveExposure = { experiment: name, issueKey, arm: arm.name, text: arm.text, ...(unknown ? { claimUnknown: true } : {}) };
+		cached = { phase, exposure };
 		return exposure;
 	};
 }
