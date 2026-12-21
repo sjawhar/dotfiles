@@ -205,6 +205,93 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assertIn(planted, refused.stderr)
         self.assert_remote_tip(base)
 
+    def test_only_findings_in_commits_known_to_the_destination_are_exempt(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok("git", "switch", "-qc", "prior")
+        _ = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-q", "--amend", "-m", "zebracorn-fixture")
+        public = self.ok("git", "rev-parse", "HEAD")
+        _ = self.ok("git", "push", "--no-verify", "origin", "prior")
+
+        reused = self.run_command("git", "push", "origin", "HEAD:refs/heads/reuse")
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertIn("already public on refs/remotes/origin/prior", reused.stderr)
+        self.assert_remote_tip(public, "reuse")
+
+        named = self.run_command("git", "push", "origin", "HEAD:refs/heads/zebracorn-fixture")
+        self.assertNotEqual(named.returncode, 0, named.stdout + named.stderr)
+        self.assertIn("fixture-private-name", named.stdout + named.stderr)
+        self.assert_remote_absent("zebracorn-fixture")
+
+        _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "-a", "-m", "zebracorn-fixture", "tagged")
+        tagged = self.run_command("git", "push", "origin", "refs/tags/tagged")
+        self.assertNotEqual(tagged.returncode, 0, tagged.stdout + tagged.stderr)
+        self.assertIn("fixture-private-name", tagged.stdout + tagged.stderr)
+        absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/tagged")
+        self.assertEqual(absent.returncode, 2, absent.stderr)
+
+        _ = self.ok("git", "update-ref", "-d", "refs/remotes/origin/prior")
+        _ = self.ok("git", "update-ref", "-d", "refs/remotes/origin/reuse")
+        refused = self.run_command("git", "push", "origin", "HEAD:refs/heads/unproven")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assert_remote_absent("unproven")
+
+    def test_an_exempt_metadata_finding_does_not_hide_a_match_across_commits(self) -> None:
+        self.install_rules()
+        _ = self.rules.write_text(
+            '[[rules]]\nid = "fixture-private-name"\nregex = "zebracorn-fixture"\n'
+            + '[[rules]]\nid = "fixture-crosses-commits"\n'
+            + "regex = 'cross-new\\s+zebracorn-fixture cross-old|cross-old\\s+cross-new'\n",
+            encoding="utf-8",
+        )
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok("git", "switch", "-qc", "prior")
+        _ = self.commit("public change")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-q", "--amend", "-m",
+                    "zebracorn-fixture cross-old")
+        _ = self.ok("git", "push", "--no-verify", "origin", "prior")
+        _ = self.ok("git", "switch", "-qc", "mixed")
+        _ = self.commit("clean change")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-q", "--amend", "-m", "cross-new")
+        refused = self.run_command("git", "push", "origin", "mixed")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-crosses-commits", refused.stdout + refused.stderr)
+        self.assertIn("already public on refs/remotes/origin/prior", refused.stderr)
+        self.assert_remote_absent("mixed")
+
+    def test_a_fabricated_tracking_tip_does_not_exempt_a_finding(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main", "main:refs/heads/scratch")
+        planted = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "update-ref", "refs/remotes/origin/scratch", planted)
+        refused = self.run_command("git", "push", "origin", "main")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertNotIn("already public on", refused.stderr)
+        self.assert_remote_tip(base)
+        self.assert_remote_tip(base, "scratch")
+
+    def test_a_stale_tracking_tip_does_not_exempt_a_finding_after_a_remote_rewrite(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok("git", "switch", "-qc", "prior")
+        planted = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "push", "--no-verify", "origin", "prior")
+        _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "refs/heads/prior", base, planted)
+        self.assertEqual(self.ok("git", "rev-parse", "refs/remotes/origin/prior"), planted)
+        self.assert_remote_tip(base, "prior")
+        refused = self.run_command("git", "push", "origin", "HEAD:refs/heads/stale")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertNotIn("already public on", refused.stderr)
+        self.assert_remote_absent("stale")
+
     def test_git_refuses_private_content_and_pushes_clean_content_with_local_hook(self) -> None:
         self.install_rules()
         _ = write_executable(self.repo / ".git" / "hooks" / "pre-push", "#!/bin/sh\necho 'local pre-push ran' >&2\n")
