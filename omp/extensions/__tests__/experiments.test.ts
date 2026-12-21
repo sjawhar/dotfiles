@@ -85,6 +85,7 @@ describe("the extension", () => {
 	type ContextContent = string | readonly { type: string; text?: string }[];
 	const LIVE_ENV = ["OMP_LIVE_EXPERIMENT", "DISPATCH_STATE_DIR", "DISPATCH_SESSION_ID", "XDG_STATE_HOME", "LEGION_ISSUE"];
 	const BASE_PROMPT = "Keep the base instructions.";
+	const startsAt = "2026-10-01T00:00:00Z";
 	const saved = { ...process.env };
 	const clearExperimentEnv = () => {
 		for (const name of Object.keys(process.env)) if (name.startsWith("OMP_EXPERIMENT_") || LIVE_ENV.includes(name)) delete process.env[name];
@@ -95,7 +96,7 @@ describe("the extension", () => {
 		Object.assign(process.env, saved);
 	});
 
-	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main") {
+	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main", holders = new Map<string, string | null>(), oldIssues = new Set<string>()) {
 		Object.assign(process.env, env);
 		const { default: experiments } = await import("../experiments/index");
 		const handlers = new Map<string, Handler[]>();
@@ -106,6 +107,15 @@ describe("the extension", () => {
 			on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 			appendEntry: (customType: string, data: unknown) => session.entries.push({ type: "custom", customType, data }),
 			sendMessage: (message: Message, options?: { deliverAs?: string }) => { sent.push({ message, deliverAs: options?.deliverAs }); },
+			exec: async (command: string, args: string[]) => {
+				expect(command).toBe("dispatch");
+				expect(args.slice(0, 2)).toEqual(["api", "--path"]);
+				const issue = /^\/api\/v1\/issues\/([A-Z0-9-]+)\?exclude=artifacts$/.exec(args[2])?.[1];
+				if (!issue || !holders.has(issue)) return { code: 1, stdout: "", stderr: "No fixture for that issue." };
+				const holder = holders.get(issue);
+				const created_at = oldIssues.has(issue) ? "2026-09-30T23:59:59.999999Z" : startsAt;
+				return { code: 0, stdout: JSON.stringify({ key: issue, created_at, claim: holder === null ? null : { actor: { kind: "session", id: holder } } }), stderr: "" };
+			},
 			logger: { error: (message: string) => errors.push(message), warn: () => {}, debug: () => {} },
 			typebox: { Type: {} },
 			pi: { settings: {} },
@@ -237,8 +247,10 @@ describe("the extension", () => {
 		const rootFile = (id: string) => ROOT_FILE.replace(ROOT, id);
 		let directory: string;
 		let dispatchState: string;
+		const holders = new Map<string, string | null>();
 
 		beforeEach(() => {
+			holders.clear();
 			directory = mkdtempSync(join(tmpdir(), "live-experiment-"));
 			dispatchState = join(directory, "dispatch-state");
 		});
@@ -252,6 +264,7 @@ describe("the extension", () => {
 
 		// The ledger is written from the server's confirmation, not the shell input.
 		function appendClaim(sessionId: string, issue: string, holder: string | null = sessionId) {
+			holders.set(issue, holder);
 			appendOutcome(sessionId, {
 				tool: "dispatch_claim",
 				details: {
@@ -268,6 +281,7 @@ describe("the extension", () => {
 			weights?: [number, number];
 			defaultState?: boolean;
 			dispatchId?: string;
+			oldIssues?: Set<string>;
 		} = {}) {
 			const { file = rootFile(sessionId), kind = "main", seed, weights = [1, 1] } = options;
 			return bind({
@@ -277,11 +291,12 @@ describe("the extension", () => {
 				OMP_LIVE_EXPERIMENT: JSON.stringify({
 					name: experiment,
 					current: "current",
+					startsAt,
 					arms: arms.map((name, i) => ({ name, weight: weights[i], text: armText[name] })),
 				}),
 				...(options.defaultState ? { XDG_STATE_HOME: directory } : { DISPATCH_STATE_DIR: dispatchState }),
 				DISPATCH_SESSION_ID: options.dispatchId ?? sessionId,
-			}, file, seed, sessionId, kind);
+			}, file, seed, sessionId, kind, holders, options.oldIssues);
 		}
 
 		function liveExposures(binding: { entries: readonly Entry[] }) {
@@ -367,24 +382,26 @@ describe("the extension", () => {
 			expect(digest.digest("hex")).toBe("ab32d35c94e9850f0511b8e2de19e38eb0fcc7253dc19395e97610594f78ecb8");
 		}, 30_000);
 
-		test("exact bucket boundaries belong to the next arm", () => {
+		test("exact bucket boundaries belong to the next arm", async () => {
 			const rootId = id(1);
 			appendClaim(rootId, "DEMO-659");
 			process.env.DISPATCH_STATE_DIR = dispatchState;
 			const draw = configureLiveExperiment(JSON.stringify({
 				name: experiment,
 				current: "a",
+				startsAt,
 				arms: [{name:"a", weight:1, text:"one"}, {name:"b", weight:2, text:"two"}, {name:"c", weight:7, text:"three"}],
-			}), () => {});
-			expect(draw?.(rootId)).toMatchObject({ issueKey: "DEMO-659", arm: "c", text: "three" });
+			}), () => {}, async () => ({ holder: rootId, createdAt: Date.parse(startsAt) }));
+			expect(await draw?.(rootId)).toMatchObject({ issueKey: "DEMO-659", arm: "c", text: "three" });
 		});
 
 		test("weights outside the shared JavaScript integer range are refused", () => {
 			expect(() => configureLiveExperiment(JSON.stringify({
 				name: experiment,
 				current: "current",
+				startsAt,
 				arms: arms.map(name => ({ name, weight: 2 ** 52, text: armText[name] })),
-			}), () => {})).toThrow(/weights totaling at most/);
+			}), () => {}, async () => undefined)).toThrow(/weights totaling at most/);
 		});
 
 		const unconfirmed: readonly [string, ((rootId: string) => void) | null][] = [
@@ -410,8 +427,8 @@ describe("the extension", () => {
 			const rootId = id(1);
 			const root = await bindLive(rootId);
 			await root.start();
-			const stale = (await root.beforeAgentStart())?.message;
-			expect(stale?.content).toContain(armText.current);
+			expect(JSON.stringify(await root.nextContext())).toContain(armText.current);
+			const stale = { customType: "live-experiment-instructions", content: armText.current };
 			expect(liveExposures(root)).toEqual([]);
 
 			appendClaim(rootId, rewriteIssue);
@@ -462,6 +479,24 @@ describe("the extension", () => {
 			await root.switchTo({ id: secondId, file: rootFile(secondId), entries: [], kind: "main" });
 			expect(await observePrompt(root, currentIssue)).toBe("current");
 			appendClaim(secondId, currentIssue, null);
+			expect(await observePrompt(root, null)).toBe("current");
+		});
+
+		test("a takeover recorded only in Dispatch changes the next prompt", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId);
+			await root.start();
+			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
+			holders.set(rewriteIssue, id(2));
+			expect(await observePrompt(root, null)).toBe("current");
+		});
+
+		test("a rewrite-bucket issue created before activation stays on current text", async () => {
+			const rootId = id(1);
+			appendClaim(rootId, rewriteIssue);
+			const root = await bindLive(rootId, { oldIssues: new Set([rewriteIssue]) });
+			await root.start();
 			expect(await observePrompt(root, null)).toBe("current");
 		});
 
