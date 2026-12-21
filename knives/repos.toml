@@ -464,3 +464,7 @@ origin = "https://github.com/sjawhar/buck2"
 [repos.reclient]
 upstream = "https://github.com/bazelbuild/reclient"
 origin = "https://github.com/sjawhar/reclient"
+
+[repos.kata-containers]
+upstream = "https://github.com/kata-containers/kata-containers.git"
+origin = "https://github.com/sjawhar/kata-containers.git"
