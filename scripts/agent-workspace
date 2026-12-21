@@ -30,13 +30,13 @@ The three shapes, and when each is right:
                            the caller who genuinely needs the source to be irrelevant; it prints
                            what the copy cost.
 
-SIZE REPORTS. `new` reports checkout files separately from object storage; source growth is the
-change in the source's objects directory, not changes to refs or worktree registrations. `list`
-reports that directory's disk use for a full clone. Alternates are pointers, not followed stores.
-The sizes include object-store metadata such as pack indexes, but not other repository metadata.
-Other processes can change the source while `new` runs, so the growth is not attributed to it.
-A file another process removes while `du` walks an objects directory is left out of the size
-rather than failing the command (`object_bytes`).
+SIZE REPORTS. `new` makes the checkout first, then reports its files separately from object
+storage. It measures the source's objects directory once, or the new clone's own directory with
+`--independent`. It does not measure growth. If the object reading fails or takes more than
+three seconds, `new` reports UNKNOWN with the reason and leaves the checkout ready to use.
+`list` reports the objects directory's disk use for a full clone. Sizes include object-store
+metadata such as pack indexes, but not refs or worktree registrations. Alternates are not
+followed. Files that vanish during the walk are left out when `du` can still give a total.
 
 BRANCH AND BASE. Every shape honors --branch and --base or refuses them; none drops one. A
 worktree and --separate-repo resolve --base in the source, --independent in the new clone (a full
@@ -135,6 +135,7 @@ TRASH = ".agent-workspace-rm."
 # How GNU `du` ends each line about a path it listed and then found gone: `cannot access '…'` for
 # a file, `cannot read directory '…'` for a directory (`object_bytes`).
 VANISHED = ": No such file or directory"
+NEW_OBJECT_SIZE_TIMEOUT = 3
 
 
 def run(
@@ -164,19 +165,17 @@ def human(n: int) -> str:
     return f"{n} B"
 
 
-def object_bytes(gitdir: Path) -> int:
+def object_bytes(gitdir: Path, *, timeout: float = 1800) -> int:
     """Disk usage of this repository's object directory, not its alternates.
 
-    A size report, approximate by nature, so a file that vanishes while `du` walks is left out of
-    it rather than failing the caller. Other sessions' git writes each loose object as
-    `objects/<xx>/tmp_obj_*` and renames it, and GNU `du` exits 1 for each one it listed and then
-    could not find, after printing the total. In the shared legion clone on 2026-12-19, 2 of 12
-    runs of this `du` exited so, and `new` died on it in two sessions, once after it had made the
-    worktree. So exit 1 counts when `du` printed a total and every line of its stderr names a
-    vanished path; any other failure raises with `du`'s stderr.
+    Git may rename a temporary object between `du` listing it and reading its size. Accept the
+    total if every error is a vanished path; any other failure raises with `du`'s stderr.
     """
     objects = (gitdir / "objects").absolute()
-    du = run(["du", "-sk", str(objects) + "/"], check=False)
+    du = subprocess.run(
+        ["du", "-sk", str(objects) + "/"],
+        env={**GIT_ENV, "LC_ALL": "C"}, capture_output=True, text=True, timeout=timeout,
+    )
     total = du.stdout.split()[:1]
     errors = du.stderr.splitlines()
     vanished = bool(errors) and all(line.endswith(VANISHED) for line in errors)
@@ -185,6 +184,14 @@ def object_bytes(gitdir: Path) -> int:
     said = f":\n{du.stderr.strip()}" if du.stderr.strip() else f" and printed {du.stdout.strip()!r}"
     raise subprocess.SubprocessError(f"du -sk {objects}/ exited {du.returncode}{said}")
 
+
+def new_object_size(gitdir: Path) -> str:
+    try:
+        return f"{human(object_bytes(gitdir, timeout=NEW_OBJECT_SIZE_TIMEOUT))} of objects"
+    except subprocess.TimeoutExpired:
+        return f"UNKNOWN (du timed out after {NEW_OBJECT_SIZE_TIMEOUT:g} s)"
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return f"UNKNOWN ({' '.join(str(error).splitlines())})"
 
 
 def tree_size(path: Path) -> int:
@@ -710,7 +717,6 @@ def cmd_new(args: argparse.Namespace) -> int:
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     jj = is_jj(source)
-    before_source = object_bytes(git_dir(source))
 
     if args.independent:
         url = out(["git", "remote", "get-url", "origin"], cwd=source)
@@ -823,20 +829,18 @@ def cmd_new(args: argparse.Namespace) -> int:
         if tracking is not None:
             made += f", tracking origin/{branch} at {(commit_of(dest, 'HEAD') or '?')[:12]}"
 
-    files = tree_size(dest)
-    after_source = object_bytes(git_dir(source))
-    grew = after_source - before_source
     print(f"agent-workspace: {dest}")
-    print(f"  {made}, from {source}")
-    print(f"  checkout files: {human(files)}   source objects grew by: {human(max(grew, 0))}")
+    print(f"  {made}, from {source}", flush=True)
+    print(f"  checkout files: {human(tree_size(dest))}")
     if args.independent:
-        print(f"  its objects are its own: {human(object_bytes(dest / '.git'))}; nothing is shared,")
+        print(f"  its objects are its own: {new_object_size(dest / '.git')}; nothing is shared,")
         print("  and nothing breaks if the source goes.")
     else:
         # `rm <repo> <name>` looks under the workspaces roots only, where a --path tree need not be.
         rm = shlex.quote(str(dest.absolute())) if args.path else f"{Path(args.repo).name} {name}"
+        source_size = new_object_size(git_dir(source))
         print(
-            f"  objects stay in {git_dir(source)} ({human(after_source)} of objects); this tree holds none of them.\n"
+            f"  objects stay in {git_dir(source)} ({source_size}); this tree holds none of them.\n"
             f"  Remove or move that checkout and this tree stops working — `agent-workspace list` says so.\n"
             f"  When the work ends: agent-workspace rm {rm}"
         )

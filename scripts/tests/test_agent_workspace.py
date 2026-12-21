@@ -166,28 +166,12 @@ class AgentWorkspaceTest(WorkspaceCase):
             with self.assertRaisesRegex(AssertionError, "new copied objects into the source"):
                 self.assert_new_does_not_copy_objects("copied")
 
-    def test_new_reports_object_store_growth_and_not_worktree_metadata(self) -> None:
+    def test_new_reports_source_objects_without_worktree_metadata(self) -> None:
+        expected = self.object_disk_bytes(self.source / ".git")
+        self.assertGreater(expected, 0)
         code, output = self.run_aw("new", "proj", "plain")
         self.assertEqual(code, 0, output)
-        self.assertIn("source objects grew by: 0 B", output)
-
-        real_run = AW.run
-
-        def add_object_on_worktree_add(args, cwd=None, check=True, input=None):
-            result = real_run(args, cwd=cwd, check=check, input=input)
-            if args[:3] == ["git", "worktree", "add"]:
-                subprocess.run(
-                    ["git", "hash-object", "-w", "--stdin"], cwd=self.source,
-                    env=GIT_ENV, input="a newly copied object\n", text=True,
-                    check=True, capture_output=True,
-                )
-            return result
-
-        with mock.patch.object(AW, "run", side_effect=add_object_on_worktree_add):
-            code, output = self.run_aw("new", "proj", "copied")
-        self.assertEqual(code, 0, output)
-        self.assertNotIn("source objects grew by: 0 B", output)
-        self.assertRegex(output, r"source objects grew by: [1-9]")
+        self.assertIn(f"({AW.human(expected)} of objects)", output)
 
     def test_list_reports_clone_own_objects_without_walking_metadata(self) -> None:
         code, output = self.run_aw("new", "proj", "solo", "--independent")
@@ -1617,6 +1601,25 @@ class ObjectBytesTest(WorkspaceCase):
         self.assertEqual(code, 0, output)
         self.assertIn(f"({AW.human(self.TOTAL_KIB * 1024)} of objects)", output)
         self.assertTrue((self.wt / "proj" / "alpha" / "file.txt").is_file(), output)
+
+    def test_new_checks_out_before_slow_du_and_reports_unknown(self) -> None:
+        dest = self.wt / "proj" / "alpha"
+        du = self.bin / "du"
+        du.write_text(
+            '#!/bin/sh\n'
+            'test -f "$CHECKOUT/file.txt" || { echo "checkout not ready" >&2; exit 1; }\n'
+            'printf "123\\t%s\\n" "$2"\n'
+            'exec sleep 10\n'
+        )
+        with mock.patch.dict(AW.GIT_ENV, {"CHECKOUT": str(dest)}), mock.patch.object(
+            AW, "NEW_OBJECT_SIZE_TIMEOUT", 0.25
+        ):
+            code, output = self.run_aw("new", "proj", "alpha")
+        self.assertEqual(code, 0, output)
+        self.assertEqual((dest / "file.txt").read_text(), "one\n")
+        self.assertIn("UNKNOWN", output)
+        self.assertIn("timed out", output)
+        self.assertNotIn("123.0 KiB", output)
 
     def test_any_other_du_failure_still_raises_with_its_stderr(self) -> None:
         total = f"{self.TOTAL_KIB}\t{self.objects}/\n"
