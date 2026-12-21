@@ -1,0 +1,31 @@
+{
+  "issues": {
+    "items": [
+      {
+        "key": "DEMO-2",
+        "updated_at": "2000-01-03T02:00:00.123456Z"
+      },
+      {
+        "key": "DEMO-4",
+        "updated_at": "2000-01-03T01:00:00.123456Z"
+      }
+    ],
+    "total": 12,
+    "limit": 2,
+    "offset": 0
+  },
+  "events": {
+    "items": [
+      {
+        "id": 302,
+        "issue_key": "DEMO-2",
+        "seq": 6,
+        "type": "artifact.version",
+        "created_at": "2000-01-03T02:00:00.123456Z"
+      }
+    ],
+    "total": 6,
+    "limit": 1,
+    "offset": 0
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "projects": {
+    "items": [
+      {
+        "key": "ALPHA",
+        "name": "Example project"
+      },
+      {
+        "key": "BUSY",
+        "name": "Example with multiple pages of issues"
+      }
+    ],
+    "total": 3,
+    "limit": 2,
+    "offset": 0
+  },
+  "issues": {
+    "items": [
+      {
+        "key": "DEMO-7",
+        "title": "Upload a build context",
+        "status": "triage",
+        "resolved_priority": 0,
+        "labels": [],
+        "parent": "DEMO-1",
+        "assignee": "owner@example.invalid",
+        "claim": null,
+        "updated_at": "2000-01-02T00:00:00.123456Z"
+      },
+      {
+        "key": "DEMO-6",
+        "title": "Collect job results",
+        "status": "triage",
+        "resolved_priority": 1,
+        "labels": [],
+        "parent": "DEMO-2",
+        "assignee": "owner@example.invalid",
+        "claim": null,
+        "updated_at": "2000-01-03T00:00:00.123456Z"
+      }
+    ],
+    "total": 13,
+    "limit": 2,
+    "offset": 0
+  }
+}
