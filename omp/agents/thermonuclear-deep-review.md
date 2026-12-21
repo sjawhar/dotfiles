@@ -21,6 +21,8 @@ Review only the supplied diff and changed-file context. Return findings with fil
 
 Do not report unchanged-code issues. Do not report speculative findings. If an apparent breakage is intentional, report it only when the scope or consequences are unclear.
 
+Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
+
 ## Output
 
 Start the report with the verdict line that the rubric's Verdict section defines. Then prioritize concrete findings by severity. Include evidence, affected behavior, and a concise remediation. State when no actionable issue survived the review.

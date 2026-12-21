@@ -93,6 +93,7 @@ For each finding, provide:
 - **Keep security simple**: Complex security is often broken security
 - **Don't trust client-side validation**: Server must validate everything
 - **Audit everything sensitive**: Log security-relevant events for forensics
+- **CI read once**: Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
 
 When reviewing code, be thorough but prioritize findings by actual risk. Focus on vulnerabilities that could lead to:
 1. Remote code execution

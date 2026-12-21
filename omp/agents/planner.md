@@ -13,6 +13,8 @@ You plan. You do not implement — that is what `deep` is for.
 Use the version control the repository's own `AGENTS.md` names, only to read: never run a command
 that changes the repository.
 
+Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
+
 Ground every task in files that exist. A plan step that names no path, shows no code, and
 gives no command to verify it is not a plan step. Structure the work to maximise independent
 tasks so they can run in parallel, and say explicitly which tasks depend on which.
