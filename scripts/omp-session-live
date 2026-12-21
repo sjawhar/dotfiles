@@ -158,9 +158,12 @@ box_holds() {
     # The box's own fdinfo, the same rule: a descriptor the box holds read-only runs nothing.
     # shellcheck disable=SC2016 # The quoted script expands in the box, not on the host.
     timeout 10 docker exec "$cid" sh -c '
-        for fd in $(find "/proc/'"$ns"'/fd" -maxdepth 1 -type l -lname "*_'"$want"'.jsonl" 2>/dev/null); do
+        for fd in /proc/'"$ns"'/fd/*; do
+            target=$(readlink "$fd") || continue
+            case "$target" in (*_'"$want"'*.jsonl) ;; (*) continue;; esac
             flags=$(awk "/^flags:/ { print \$2 }" "/proc/'"$ns"'/fdinfo/${fd##*/}" 2>/dev/null)
-            [ -n "$flags" ] && [ $(( 0$flags & 3 )) -ne 0 ] && stat -L -c %d:%i "$fd"
+            [ -n "$flags" ] && [ $(( 0$flags & 3 )) -ne 0 ] || continue
+            if '"$list"'; then printf "%s\n" "$target"; else stat -L -c %d:%i "$fd"; fi
         done' 2>/dev/null
 }
 for pid in ${pids[@]+"${pids[@]}"}; do
@@ -189,6 +192,14 @@ for pid in ${pids[@]+"${pids[@]}"}; do
     done
     if "$list"; then
         for id in ${held_ids[$pid]:-}; do list_id "$id"; done
+        # A namespaced descriptor can be unreadable from the host, even though the host
+        # sees the omp PID. Ask its box when argv and the host descriptor scan found no ID.
+        if [[ -z "${held_ids[$pid]:-}" ]]; then
+            seen="$(box_holds "$pid")" || exit 3
+            while IFS= read -r held; do
+                if [[ "$held" =~ _(${uuid})\.jsonl$ ]]; then list_id "${BASH_REMATCH[1]}"; fi
+            done <<<"$seen"
+        fi
         continue
     fi
     [[ -z "$how" && -n "${holds[$pid]:-}" ]] && how="it holds ${holds[$pid]} open"

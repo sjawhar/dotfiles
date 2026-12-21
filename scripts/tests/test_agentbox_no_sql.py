@@ -26,7 +26,7 @@ SID = "01a1f00d-0000-7000-8000-00000000a001"
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
     f"ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n"
-    "clone_checkout() { :; }; close_box() { :; }; box_cache_mounts() { :; }\n"
+    "clone_checkout() { mkdir -p -- \"$2\"; }; close_box() { :; }; box_cache_mounts() { :; }\n"
     "forward_channels() { FORWARD_CHANNELS=(); }\n"
     "collect_start() { :; }\n"
 )
@@ -73,6 +73,7 @@ class SessionStoreInAgentbox(unittest.TestCase):
         # nothing made this test depend on the host's own ~/.docker.
         (dot / "scripts" / "agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts" / "agentbox-docker-snapshot")
         write_stub(dot / "scripts", "on-google-vm", "exit 1")
+        write_stub(dot / "scripts", "agent-session", '[[ "${AGENT_SESSION_PREPARE_ONLY:-}" == 1 ]]')
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
         # mount_args refuses a box with no secretsd socket to bind. The fixture's own socket, so the
@@ -121,6 +122,17 @@ class SessionStoreInAgentbox(unittest.TestCase):
         channels = next(a for a in args if a.startswith("AGENTBOX_FORWARD_CHANNELS="))
         self.assertIn("127.0.0.1:5005", channels)
         self.assertIn("127.0.0.1:5432", channels)
+
+    def test_box_creation_stops_when_host_session_preparation_refuses(self) -> None:
+        self.dsn.parent.mkdir(parents=True)
+        _ = self.dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
+        dot = Path(self.env["DOTFILES_DIR"])
+        write_stub(dot / "scripts", "agent-session", '[[ "$AGENT_SESSION_PREPARE_ONLY" == 1 && "$1" == omp ]] || exit 6\n'
+                   + 'echo "writer visible on the host" >&2; exit 3')
+        got = self.run_bash(f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new repo1 -- omp --resume {SID}")
+        self.assertEqual(got.returncode, 3, got.stderr)
+        self.assertIn("writer visible on the host", got.stderr)
+        self.assertFalse(self.run_args.exists())
 
     def test_no_dsn_leaves_box_on_file_storage(self) -> None:
         got = self.run_bash(f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new repo1 -- omp")

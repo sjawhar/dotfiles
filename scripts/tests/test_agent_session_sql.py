@@ -196,7 +196,7 @@ def test_live_guard_refuses_before_adoption(launch: Fixture) -> None:
 
 @pytest.mark.parametrize("args", [
     (), ("--continue",), ("-c",), ("--resume",), ("-r",), ("--resume=",),
-    ("--continue", "--model", "openai/gpt-4o", SID),
+    ("--continue", "--model", "openai/gpt-4o"),
 ])
 def test_every_launch_adopts_the_working_directory_before_omp(launch: Fixture, args: tuple[str, ...]) -> None:
     run, _, transcript, child, rows, _ = launch
@@ -225,14 +225,35 @@ def test_continue_with_intervening_options_adopts_an_id_in_another_bucket(launch
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
 
 
-def test_a_uuid_token_in_a_fresh_launch_also_covers_its_bucket(launch: Fixture) -> None:
-    run, _, transcript, child, rows, _ = launch
-    got = run("-p", "--", SID)
+@pytest.mark.parametrize("args", [("-p", "--", SID), ("--no-session",), ("--fresh",)])
+def test_fresh_launch_does_not_adopt_or_block_on_legacy_conflict(launch: Fixture, args: tuple[str, ...]) -> None:
+    run, _, transcript, _, rows, _ = launch
+    original = json.dumps({str(transcript): 1})
+    _ = rows.write_text(original)
+    got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
     assert got.returncode == 0, got.stderr
-    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+    assert rows.read_text() == original
 
 
-@pytest.mark.parametrize("mode", ["continue", "auto", "fresh"])
+def test_named_resume_ignores_an_unrelated_conflict(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    sid = "01a1f00d-0000-7000-8000-00000000a003"
+    other = transcript.with_name(transcript.name.replace(SID, sid))
+    original = json.dumps({str(transcript): 1, str(other): 2})
+    _ = rows.write_text(original)
+    got = run("--resume", sid, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    assert got.returncode == 0, got.stderr
+    assert rows.read_text() == original
+
+
+def test_in_box_named_resume_requires_adoption_from_the_host(launch: Fixture) -> None:
+    run, _, _, _, rows, _ = launch
+    got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234")
+    assert got.returncode == 3 and "agentbox new" in got.stderr
+    assert rows.read_text() == "{}" and got.stdout == ""
+
+
+@pytest.mark.parametrize("mode", ["continue", "auto", "fresh", "unrelated-option-id", "separated-id"])
 def test_live_newer_file_only_session_cannot_be_silently_skipped(launch: Fixture, mode: str) -> None:
     run, _, transcript, _, rows, _ = launch
     work = transcript.parents[4] / "project"
@@ -246,6 +267,10 @@ def test_live_newer_file_only_session_cannot_be_silently_skipped(launch: Fixture
     if mode == "auto":
         _ = (path.parents[2] / "config.yml").write_text("autoResume: true\n")
     args = ("--cwd", str(work), "-c") if mode == "continue" else ("--cwd", str(work))
+    if mode in ("unrelated-option-id", "separated-id"):
+        foreign = "01a1f00d-0000-7000-8000-00000000a099"
+        flags = ("--append-system-prompt", foreign) if mode == "unrelated-option-id" else ("--model", "test", foreign)
+        args = ("--cwd", str(work), "--continue", *flags)
     got = run(*args, LIVE_IDS=SID)
     if mode == "fresh":
         assert got.returncode == 0, got.stderr
@@ -290,10 +315,10 @@ def test_unnamed_resume_can_pick_a_newer_sql_session(launch: Fixture, flag: str)
     assert got.stdout.splitlines()[-1] == "1"
 
 
-@pytest.mark.parametrize("flag", ["--continue", "-c"])
+@pytest.mark.parametrize("flag", ["--continue", "-c", "--continue=", "-c=", "-r="])
 def test_named_continue_adopts_by_id_outside_the_working_directory(launch: Fixture, flag: str) -> None:
     run, _, transcript, child, rows, _ = launch
-    got = run(flag, SID)
+    got = run(flag + SID) if flag.endswith("=") else run(flag, SID)
     assert got.returncode == 0, got.stderr
     assert list(cast(dict[str, int], json.loads(rows.read_text()))) == [str(child), str(transcript)]
     assert got.stdout.splitlines()[-1] == "1"
@@ -301,7 +326,7 @@ def test_named_continue_adopts_by_id_outside_the_working_directory(launch: Fixtu
 
 @pytest.mark.parametrize("flag", ["--continue", "--resume"])
 @pytest.mark.parametrize("change", ["mtime", "size"])
-def test_unnamed_resume_refuses_stale_sql_even_when_another_row_is_newer(
+def test_unnamed_resume_ignores_stale_sql_when_another_row_is_newer(
     launch: Fixture, flag: str, change: str,
 ) -> None:
     run, _, transcript, _, rows, _ = launch
@@ -313,9 +338,8 @@ def test_unnamed_resume_refuses_stale_sql_even_when_another_row_is_newer(
     _ = rows.write_text(original)
     got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent),
               ROW_LENGTHS=json.dumps({str(transcript): stat.st_size - (change == "size")}))
-    assert got.returncode == 3 and str(transcript) in got.stderr
-    assert "reconcil" in got.stderr
-    assert rows.read_text() == original and got.stdout == ""
+    assert got.returncode == 0, got.stderr
+    assert rows.read_text() == original
 
 
 @pytest.mark.parametrize("child_exists", [True, False])

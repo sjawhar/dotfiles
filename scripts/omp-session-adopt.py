@@ -198,15 +198,10 @@ def auto_resume(config: Path) -> bool:
     return active
 
 
-def find_possible(roots: list[Path], dirs: list[Path], session_root: Path, ids: set[str], prefix: str) -> list[Path]:
-    if not ids and not prefix:
-        return []
-    known = {match[1] for path in roots if (match := NAME.fullmatch(path.name))}
-    if prefix and any(sid.startswith(prefix) for sid in known):
-        prefix = ""
+def find_possible(session_root: Path, ids: set[str], prefix: str) -> list[Path]:
     if (not ids and not prefix) or not session_root.is_dir():
         return []
-    return collect_roots([p for p in session_root.iterdir() if p not in dirs and p.is_dir()], ids, prefix)
+    return collect_roots([p for p in session_root.iterdir() if p.is_dir()], ids, prefix)
 
 
 
@@ -232,8 +227,6 @@ def live_ids(candidates: set[str]) -> set[str]:
     if not candidates:
         return set()
     env = os.environ.copy()
-    if Path("/.dockerenv").exists():
-        _ = env.setdefault("OMP_SESSION_LIVE_PROC", "/proc")
     result = subprocess.run([str(Path(__file__).with_name("omp-session-live")), "--list", "--stdin"],
                             input="\n".join(candidates) + "\n",
                             env=env, capture_output=True, text=True, timeout=60, check=False)
@@ -254,9 +247,16 @@ def has_moved(path: Path, sid: str, marker_index: Path, machine: str) -> bool:
 
 
 def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Path, dry_run: bool,
-              dirs: list[Path], config: Path | None, may_resume: bool,
-              scan_ranges: list[Path]) -> dict[str, int]:
+              dirs: list[Path], scan_ranges: list[Path], extra: set[Path]) -> dict[str, int]:
     machine = os.environ.get("AGENTBOX_HOST") or socket.gethostname().split(".")[0]
+    ranges = tuple(f"{directory}/" for directory in scan_ranges)
+    outside = {path: tree_stats(path) for path in extra if not str(path).startswith(ranges)} if dirs else {}
+    # Include SQL-only roots when deciding which local roots the unnamed resume could select.
+    stored = store_rows(dsn, [path for stats in outside.values() for path in stats],
+                        dirs=scan_ranges) if roots and dirs else {}
+    if dirs and not dry_run:
+        newest_sql = max((row[0] for path, row in stored.items() if path.parent in dirs), default=0)
+        roots = [path for path in roots if path in extra or path.stat().st_mtime_ns // 1_000_000 > newest_sql]
     counts = dict(trees=len(roots), files=0, ready=0, stored=0, live=0, moved=0, conflicts=0, adopted=0)
     trees: dict[Path, dict[Path, os.stat_result]] = {}
     names: dict[str, list[Path]] = {}
@@ -269,7 +269,7 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
             continue
         if match:
             names.setdefault(match[1], []).append(root)
-        trees[root] = tree_stats(root)
+        trees[root] = outside[root] if root in outside else tree_stats(root)
     duplicates = {sid: paths for sid, paths in names.items() if len(paths) > 1}
     if duplicates:
         if not dry_run:
@@ -278,11 +278,10 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
         counts["duplicate_ids"] = len(duplicates)
     paths = list(dict.fromkeys(path for stats in trees.values() for path in stats))
     counts["files"] = len(paths)
-    ranges = tuple(f"{directory}/" for directory in scan_ranges)
     exact = [path for path in paths if not str(path).startswith(ranges)] if ranges else paths
-    stored = store_rows(dsn, exact, dirs=scan_ranges) if paths else {}
+    if paths and not dirs:
+        stored = store_rows(dsn, exact, dirs=scan_ranges)
     pending: list[Path] = []
-    skipped: dict[Path, int] = {}
     candidates: dict[Path, str] = {}
     for root, stats in trees.items():
         try:
@@ -295,13 +294,26 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
                 continue
             problem = ""
         candidates[root] = problem
-    live = live_ids({match[1] for path in candidates if (match := NAME.fullmatch(path.name))})
+    if candidates and not dry_run and in_box():
+        raise host_resume(next(iter(candidates)))
+    candidate_ids: dict[Path, str] = {}
+    importer: Importer | None = None
+    live: set[str] = set()
+    if not in_box():
+        for path, problem in candidates.items():
+            if match := NAME.fullmatch(path.name):
+                candidate_ids[path] = match[1]
+            elif not dry_run and not problem:
+                importer = importer or load_importer()
+                sid = importer.header_session_id(str(path))
+                if sid and re.fullmatch(UUID, sid):
+                    candidate_ids[path] = sid
+        live = live_ids(set(candidate_ids.values()))
     for root, problem in candidates.items():
-        match = NAME.fullmatch(root.name)
-        if match and match[1] in live:
+        if candidate_ids.get(root) in live:
             counts["live"] += 1
-            if root not in stored and root.parent in dirs:
-                skipped[root] = trees[root][root].st_mtime_ns // 1_000_000
+            if not dry_run:
+                raise Refusal(f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}")
             continue
         if problem:
             counts["conflicts"] += 1
@@ -310,17 +322,21 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
             continue
         counts["ready"] += 1
         pending.append(root)
-    if skipped and not dry_run:
-        newest_sql = max((row[0] for path, row in stored.items() if path.parent in dirs), default=0)
-        newest = max(skipped, key=skipped.__getitem__)
-        if skipped[newest] > newest_sql and (may_resume or (config is not None and auto_resume(config))):
-            raise Refusal(f"{newest} is live and not in SQL; after it exits, run omp --resume {shlex.quote(str(newest))}")
     if not dry_run and pending:
-        importer = load_importer()
+        importer = importer or load_importer()
         for root in pending:
             import_tree(dsn, root, trees[root], stored, importer)
             counts["adopted"] += 1
     return counts
+
+
+def in_box() -> bool:
+    return bool(os.environ.get("AGENTBOX_BOX")) or Path("/.dockerenv").exists()
+
+
+def host_resume(path: Path) -> Refusal:
+    return Refusal("this session needs host-side adoption; on the host run "
+                   + f"agentbox new --dir {shlex.quote(os.getcwd())} -- omp --resume {shlex.quote(str(path))}")
 
 
 def duplicate_refusal(sid: str, copies: list[Path]) -> Refusal:
@@ -356,7 +372,13 @@ def adopt(dsn: str, root: Path) -> None:
     stored = store_rows(dsn, list(stats), root)
     check_tree(root, stats, stored)
     if root not in stored:
-        import_tree(dsn, root, stats, stored, load_importer())
+        if in_box():
+            raise host_resume(root)
+        importer = load_importer()
+        sid = importer.header_session_id(str(root))
+        if sid and sid in live_ids({sid}):
+            raise Refusal(f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}")
+        import_tree(dsn, root, stats, stored, importer)
 
 
 def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
@@ -469,15 +491,24 @@ def main() -> int:
                 dirs = ([Path(os.path.abspath(args.session_dir))] if args.session_dir
                         else project_dirs(Path(args.target), root))
                 named = None
-            roots = collect_roots(dirs)
+            roots: list[Path] = []
+            extra: set[Path] = set()
             if args.mode == "prepare":
+                for_directory: list[Path] = []
                 prefix = args.named.lower() if re.fullmatch(r"[0-9a-fA-F-]+", args.named) else ""
-                ids = set(args.possible_id or ())
+                ids: set[str] = set(args.possible_id or ()) if not args.named else set()
                 if args.named.endswith(".jsonl"):
                     named = find_local(args.named, args.session_dir, args.profile)
                     if named is not None and (id_match := NAME.fullmatch(named.name)):
                         ids.add(id_match[1])
-                roots.extend(find_possible(roots, dirs, root, ids, prefix))
+                if not args.fresh and (prefix or ids or named is not None):
+                    roots = find_possible(root, ids, prefix)
+                    if args.session_dir:
+                        roots.extend(path for path in collect_roots(dirs, ids, prefix) if path not in roots)
+                    extra.update(roots)
+                if args.fresh:
+                    named = None
+                    prefix = ""
                 if prefix:
                     matches = [path for path in roots if (match := NAME.fullmatch(path.name))
                                and match[1].startswith(prefix)]
@@ -490,13 +521,15 @@ def main() -> int:
                         named = matches[0]
                 elif named is not None and named not in roots:
                     roots.append(named)
-                for_directory = dirs
-                config = None if args.fresh else root.parent / "config.yml"
+                    extra.add(named)
+                if not args.fresh and (args.may_resume or (not args.named and auto_resume(root.parent / "config.yml"))):
+                    roots.extend(path for path in collect_roots(dirs) if path not in extra)
+                    for_directory = dirs
             else:
+                roots = collect_roots(dirs)
                 for_directory = []
-                config = None
-            counts = reconcile(dsn, roots, named, index, args.dry_run, for_directory, config,
-                               args.may_resume and not args.fresh, [root] if args.mode == "all" else dirs)
+            ranges = [root] if args.mode == "all" else for_directory
+            counts = reconcile(dsn, roots, named, index, args.dry_run, for_directory, ranges, extra)
             if args.mode == "all" or args.dry_run:
                 print(json.dumps(counts))
             else:
