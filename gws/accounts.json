@@ -15,8 +15,8 @@
         "description": "gmail.send only (+send; cannot read mail); one approval per session: a Dispatch grant from the credential broker"
       },
       "admin": {
-        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_PERSONAL_ADMIN_OAUTH", "--reason", "gws personal admin", "--wait", "4m", "--"],
-        "description": "Admin SDK Directory (users, groups, org units, domains read-only), Groups Settings and Licensing for thecybermonk.com, consented by sami@thecybermonk.com (a super admin). gws cannot call it: use the google-workspace skill's recipe for APIs gws lacks. One approval per session: a Dispatch grant from the credential broker"
+        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_PERSONAL_ADMIN_OAUTH", "--reason", "gws personal admin", "--wait", "4m", "--ttl", "1h", "--"],
+        "description": "Admin SDK Directory read-only (users, groups, org units, domains) for thecybermonk.com, consented by sami@thecybermonk.com (a super admin); no Groups Settings or Licensing. gws cannot call it: use the google-workspace skill's recipe for APIs gws lacks. One approval per hour at most: a Dispatch grant from the credential broker that ends after one hour (--ttl 1h)"
       }
     }
   },
