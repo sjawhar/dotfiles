@@ -235,14 +235,18 @@ def test_fresh_launch_does_not_adopt_or_block_on_legacy_conflict(launch: Fixture
     assert rows.read_text() == original
 
 
-def test_named_resume_ignores_an_unrelated_conflict(launch: Fixture) -> None:
+def test_legacy_conflict_blocks_only_unnamed_resume(launch: Fixture) -> None:
     run, _, transcript, _, rows, _ = launch
     sid = "01a1f00d-0000-7000-8000-00000000a003"
     other = transcript.with_name(transcript.name.replace(SID, sid))
-    original = json.dumps({str(transcript): 1, str(other): 2})
+    original = json.dumps({str(transcript): 1, str(other): transcript.stat().st_mtime_ns // 1_000_000 + 60_000})
     _ = rows.write_text(original)
-    got = run("--resume", sid, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
-    assert got.returncode == 0, got.stderr
+    for args in (("--resume", sid), ("--no-session",)):
+        got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+        assert got.returncode == 0, got.stderr
+    got = run("-c", PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    assert got.returncode == 3 and str(transcript) in got.stderr
+    assert "omp --resume" in got.stderr and got.stdout == ""
     assert rows.read_text() == original
 
 
@@ -326,20 +330,27 @@ def test_named_continue_adopts_by_id_outside_the_working_directory(launch: Fixtu
 
 @pytest.mark.parametrize("flag", ["--continue", "--resume"])
 @pytest.mark.parametrize("change", ["mtime", "size"])
-def test_unnamed_resume_ignores_stale_sql_when_another_row_is_newer(
+def test_unnamed_resume_refuses_stale_sql_regardless_of_mtime(
     launch: Fixture, flag: str, change: str,
 ) -> None:
-    run, _, transcript, _, rows, _ = launch
+    run, _, transcript, child, rows, _ = launch
     stat = transcript.stat()
     mtime = stat.st_mtime_ns // 1_000_000
     other = transcript.with_name("2026-12-21T00-00-01-000Z_01a1f00d-0000-7000-8000-00000000a002.jsonl")
-    original = json.dumps({str(transcript): mtime - 60_000 if change == "mtime" else mtime,
-                           str(other): mtime + 60_000})
-    _ = rows.write_text(original)
+    sid = "01a1f00d-0000-7000-8000-00000000a003"
+    ready = transcript.with_name(transcript.name.replace(SID, sid))
+    _ = ready.write_text(transcript.read_text().replace(SID, sid))
+    original = {str(transcript): mtime + (-60_000 if change == "mtime" else 30_000),
+                str(child): child.stat().st_mtime_ns // 1_000_000, str(other): mtime + 60_000}
+    _ = rows.write_text(json.dumps(original))
     got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent),
               ROW_LENGTHS=json.dumps({str(transcript): stat.st_size - (change == "size")}))
-    assert got.returncode == 0, got.stderr
-    assert rows.read_text() == original
+    assert got.returncode == 3 and str(transcript) in got.stderr
+    assert ("newer than" if change == "mtime" else "larger than") in got.stderr
+    assert "omp --resume" in got.stderr and got.stdout == ""
+    stored = cast(dict[str, int], json.loads(rows.read_text()))
+    assert set(stored) == {*original, str(ready)}
+    assert all(stored[path] == value for path, value in original.items())
 
 
 @pytest.mark.parametrize("child_exists", [True, False])

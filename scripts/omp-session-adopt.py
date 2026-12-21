@@ -247,16 +247,10 @@ def has_moved(path: Path, sid: str, marker_index: Path, machine: str) -> bool:
 
 
 def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Path, dry_run: bool,
-              dirs: list[Path], scan_ranges: list[Path], extra: set[Path]) -> dict[str, int]:
+              scan_ranges: list[Path], *, unnamed: bool) -> dict[str, int]:
     machine = os.environ.get("AGENTBOX_HOST") or socket.gethostname().split(".")[0]
     ranges = tuple(f"{directory}/" for directory in scan_ranges)
-    outside = {path: tree_stats(path) for path in extra if not str(path).startswith(ranges)} if dirs else {}
-    # Include SQL-only roots when deciding which local roots the unnamed resume could select.
-    stored = store_rows(dsn, [path for stats in outside.values() for path in stats],
-                        dirs=scan_ranges) if roots and dirs else {}
-    if dirs and not dry_run:
-        newest_sql = max((row[0] for path, row in stored.items() if path.parent in dirs), default=0)
-        roots = [path for path in roots if path in extra or path.stat().st_mtime_ns // 1_000_000 > newest_sql]
+    blockers: list[str] = []
     counts = dict(trees=len(roots), files=0, ready=0, stored=0, live=0, moved=0, conflicts=0, adopted=0)
     trees: dict[Path, dict[Path, os.stat_result]] = {}
     names: dict[str, list[Path]] = {}
@@ -269,18 +263,22 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
             continue
         if match:
             names.setdefault(match[1], []).append(root)
-        trees[root] = outside[root] if root in outside else tree_stats(root)
+        trees[root] = tree_stats(root)
     duplicates = {sid: paths for sid, paths in names.items() if len(paths) > 1}
     if duplicates:
         if not dry_run:
-            sid, copies = next(iter(duplicates.items()))
-            raise duplicate_refusal(sid, copies)
+            for sid, copies in duplicates.items():
+                error = duplicate_refusal(sid, copies)
+                if not unnamed:
+                    raise error
+                blockers.append(str(error))
+                for path in copies:
+                    del trees[path]
         counts["duplicate_ids"] = len(duplicates)
     paths = list(dict.fromkeys(path for stats in trees.values() for path in stats))
     counts["files"] = len(paths)
     exact = [path for path in paths if not str(path).startswith(ranges)] if ranges else paths
-    if paths and not dirs:
-        stored = store_rows(dsn, exact, dirs=scan_ranges)
+    stored = store_rows(dsn, exact, dirs=scan_ranges) if paths else {}
     pending: list[Path] = []
     candidates: dict[Path, str] = {}
     for root, stats in trees.items():
@@ -294,12 +292,13 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
                 continue
             problem = ""
         candidates[root] = problem
-    if candidates and not dry_run and in_box():
+    boxed = in_box()
+    if candidates and boxed and not dry_run and not unnamed:
         raise host_resume(next(iter(candidates)))
     candidate_ids: dict[Path, str] = {}
     importer: Importer | None = None
     live: set[str] = set()
-    if not in_box():
+    if not boxed:
         for path, problem in candidates.items():
             if match := NAME.fullmatch(path.name):
                 candidate_ids[path] = match[1]
@@ -313,20 +312,38 @@ def reconcile(dsn: str, roots: list[Path], named: Path | None, marker_index: Pat
         if candidate_ids.get(root) in live:
             counts["live"] += 1
             if not dry_run:
-                raise Refusal(f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}")
+                error = f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}"
+                if not unnamed:
+                    raise Refusal(error)
+                blockers.append(error)
             continue
         if problem:
             counts["conflicts"] += 1
             if not dry_run:
-                raise Refusal(f"{problem}; after reconciling the transcripts, run omp --resume {shlex.quote(str(root))}")
+                error = f"{problem}; after reconciling the transcripts, run omp --resume {shlex.quote(str(root))}"
+                if not unnamed:
+                    raise Refusal(error)
+                blockers.append(error)
+            continue
+        if boxed and not dry_run:
+            blockers.append(str(host_resume(root)))
             continue
         counts["ready"] += 1
         pending.append(root)
     if not dry_run and pending:
         importer = importer or load_importer()
         for root in pending:
-            import_tree(dsn, root, trees[root], stored, importer)
-            counts["adopted"] += 1
+            try:
+                import_tree(dsn, root, trees[root], stored, importer)
+            except Refusal as error:
+                if not unnamed:
+                    raise
+                blockers.append(f"{error}; check {root}")
+            else:
+                counts["adopted"] += 1
+    if blockers:
+        raise Refusal("unnamed resume refused; run omp --resume <id> for the intended session:\n  "
+                      + "\n  ".join(blockers))
     return counts
 
 
@@ -529,7 +546,7 @@ def main() -> int:
                 roots = collect_roots(dirs)
                 for_directory = []
             ranges = [root] if args.mode == "all" else for_directory
-            counts = reconcile(dsn, roots, named, index, args.dry_run, for_directory, ranges, extra)
+            counts = reconcile(dsn, roots, named, index, args.dry_run, ranges, unnamed=bool(for_directory))
             if args.mode == "all" or args.dry_run:
                 print(json.dumps(counts))
             else:
