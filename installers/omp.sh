@@ -287,23 +287,24 @@ install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugi
 # Vendor checkouts behind the skills-sources.json pools.
 # Our fork of compound-engineering: `sami` branch = the compound-engineering-v*
 # release tag plus fork-local patches (ce-simplify-code reviews on top-tier
-# GPT agents, not the Sonnet class; ce-babysit-pr's pr-snapshot handles stacks its
-# token cannot read and names all three fields required to resume). This pins
-# compound-engineering-v3.32.0 with those changes. For an upstream version bump,
+# GPT agents, not the Sonnet class; ce-babysit-pr's pr-snapshot reads a stack its
+# token cannot read as no stack; ce-test-browser waits on text with agent-browser
+# 0.45.0). This pins compound-engineering-v3.41.0 with those changes. For an upstream version bump,
 # rebase the release on its new tag, run `bun run test`, publish, and re-pin here.
 # Check that skills.ignoredSkills in omp/config.yml still names shipped skills
 # and compare the skill catalogs before adopting the new tag.
-ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 9265c4755e9b2edf5c62a505d0f12a8f640402ab
+ensure_vendor https://github.com/sjawhar/compound-engineering-plugin.git compound-engineering 89b4d12135fa8328775ecced0f53b4b271a5b750
 if [ -d "${DOTFILES_DIR}/vendor/compound-engineering/.git" ]; then
     git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote get-url upstream &>/dev/null || \
         git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote add upstream https://github.com/EveryInc/compound-engineering-plugin.git
 fi
 # Every's Compound Writing: 33 cw-* writing skills, entry skill cw-scribe.
-# Pinned to upstream HEAD at adoption (8fd0ec88, 2026-10-30). Bump: re-pin
+# Pinned to upstream HEAD 90f043ca (2026-11-19; adopted at 8fd0ec88, 2026-10-30). Bump: re-pin
 # here and diff the skill set for new arrivals and name collisions with the
 # ce-* and plugins/sjawhar skills.
-ensure_vendor https://github.com/EveryInc/compound-writing.git compound-writing 8fd0ec88c00976cf0274cb76552dc7ad9405ca92
-ensure_vendor https://github.com/github/gh-stack.git gh-stack
+ensure_vendor https://github.com/EveryInc/compound-writing.git compound-writing 90f043ca8c1b7dc86974babc0305cbc64b320e4f
+# gh-stack v0.3.0, the clone this box already runs: an unpinned vendor never moves after its clone.
+ensure_vendor https://github.com/github/gh-stack.git gh-stack 2a49e6751238633db504655d8a8eba3e433e827d
 ensure_vendor https://github.com/DataDog/pup.git pup
 # pup ships ~11 dd-* skills (plus 50 agents, pruned from omp/agents); only
 # dd-pup is wanted — the rest swamp session context. Converge fresh clones.
@@ -318,18 +319,18 @@ ensure_vendor https://github.com/getsentry/cli.git sentry-cli 33028c2ac93e027ce3
 # re-pin here and re-check jev-turn-label.py's criteria against the live docs.
 ensure_vendor https://github.com/typesafe-ai/skills.git typesafe-ai 65a39f393687675ce170e6094757de20370365b9
 # Pulumi's own agent skills (vendor skill for tool facts, dispatch://INFRA-26).
-ensure_vendor https://github.com/pulumi/agent-skills.git pulumi-agent-skills 2517e28e4bc029424e9c9ee48016394296be0f6a
+ensure_vendor https://github.com/pulumi/agent-skills.git pulumi-agent-skills ed5c8c34dc0dc24dad2a82cb605641402f41b146
 
 # GitHub CLI's own "gh" skill (reference for driving `gh`, dispatch://INFRA-26).
 # `gh skill install` places it in ~/.agents/skills (user scope), which OMP's
 # built-in "agents" discovery provider already reads natively (on by default) -
 # no skills-sources.json entry needed. This block only materializes/pins it:
-# pinned to the cli/cli v2.106.0 tag commit, matching mise.toml's
-# `gh = "2.106.0"` pin (a newer skill documents flags, e.g. `--attach`, that an
+# pinned to the cli/cli v2.106.1 tag commit, matching mise.toml's
+# `gh = "2.106.1"` pin (a newer skill documents flags, e.g. `--attach`, that an
 # older installed `gh` rejects) - re-pin here whenever mise.toml's gh version
 # moves. Non-fatal when `gh` is absent (agent boxes without it) or `gh skill`
 # is unavailable.
-GH_SKILL_PIN="529111a21612ff1e29dc45e567a157df24e0e243"
+GH_SKILL_PIN="9171e63e7e6028db976bd064d9f65ce62c93d2ff"
 GH_SKILL_FILE="${HOME}/.agents/skills/gh/SKILL.md"
 if command -v gh &>/dev/null; then
     gh_skill_present=0
