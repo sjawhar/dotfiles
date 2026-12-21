@@ -600,6 +600,37 @@ esac
         self.assert_agent_started(result, "--mode", "path-agent")
         self.assertFalse(any(line.startswith(("install|", "which|")) for line in self.records()), self.records())
 
+    def launch_named(self, agent: str, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(SCRIPT), agent, *args], cwd=self.caller, env={**self.env(), **extra},
+                              capture_output=True, check=False, text=True, timeout=15)
+
+    def test_claude_off_path_runs_from_claude_codes_install_dir(self) -> None:
+        # Claude Code's installer puts claude in ~/.local/bin, which .bashrc does not put on PATH: a cld run from an
+        # ssh command or a unit then found no claude, as shims/claude did before #684.
+        write_agent(self.root / ".local" / "bin" / "claude")
+        result = self.launch_named("claude", "--mode", "local-bin", FAKE_MISE_WRITE_AGENT="0")
+
+        self.assert_agent_started(result, "--mode", "local-bin")
+        self.assertFalse(any(line.startswith(("install|", "which|")) for line in self.records()), self.records())
+
+    def test_a_wrapper_in_claude_codes_install_dir_is_passed(self) -> None:
+        executable(self.dotfiles / "shims" / "claude", 'echo "the shim ran"')
+        (self.root / ".local" / "bin").mkdir(parents=True)
+        (self.root / ".local" / "bin" / "claude").symlink_to(self.dotfiles / "shims" / "claude")
+        result = self.launch_named("claude", FAKE_MISE_WRITE_AGENT="0")
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertNotIn("the shim ran", result.stdout)
+        self.assertIn(f"no claude on PATH or in {self.root}/.local/bin other than a wrapper", result.stderr)
+
+    def test_codex_off_path_is_not_taken_from_claude_codes_install_dir(self) -> None:
+        executable(self.root / ".local" / "bin" / "codex", 'echo "the local-bin codex ran"')
+        result = self.launch_named("codex", FAKE_MISE_WRITE_AGENT="0")
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertNotIn("the local-bin codex ran", result.stdout)
+        self.assertIn("no codex on PATH other than a wrapper", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

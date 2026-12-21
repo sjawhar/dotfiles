@@ -414,6 +414,14 @@ if [[ "$agent" == */* ]]; then
     prog="$agent"
 else
     mise_shims="${MISE_DATA_DIR:-$HOME/.mise}/shims"
+    # For claude, ~/.local/bin after PATH, as shims/claude does: Claude Code's installer
+    # (installers/claude.sh) puts claude there, and .bashrc does not put it on PATH, so a cld run from
+    # an ssh command or a unit found no claude. Codex does not get this step; its lookup is unchanged.
+    where="on PATH"
+    if [[ "$agent" == claude && -n "${HOME:-}" ]]; then
+        dirs+=("$HOME/.local/bin")
+        where+=" or in $HOME/.local/bin"
+    fi
     for dir in "${dirs[@]}"; do
         [[ "$dir" != "$mise_shims" && -f "$dir/$agent" && -x "$dir/$agent" ]] || continue
         real="$(realpath "$dir/$agent")"
@@ -522,7 +530,7 @@ else
             reported_output=1
         fi
         if [[ -z "$prog" ]]; then
-            echo "agent-session: no $agent on PATH other than a wrapper (a shims/ dir, $mise_shims); a mise-managed agent needs its pinned version installed (mise install)" >&2
+            echo "agent-session: no $agent $where other than a wrapper (a shims/ dir, $mise_shims); a mise-managed agent needs its pinned version installed (mise install)" >&2
             if [[ -z "$reported_output" ]]; then
                 if (( out_made )); then
                     printf 'last lines of its output:\n' >&2
