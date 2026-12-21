@@ -5,6 +5,7 @@ description: |
   use `sol` instead. This name stays so old briefs still resolve. Full tool access; finishes
   the task it is handed and reports with evidence.
 model:
+  - "openai/gpt-6.2-sol-daybreak:xhigh"
   - "openai-codex/gpt-6.2-sol:xhigh"
   - "openai/gpt-6.2-sol:xhigh"
 color: yellow
