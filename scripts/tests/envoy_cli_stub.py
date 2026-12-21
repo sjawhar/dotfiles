@@ -6,11 +6,14 @@ The credential command answers as the contract in scripts/envoy says: exit 0 wit
 header lines (`Authorization: DPoP <token>` and `DPoP: <proof>`), exit 3 for a machine that holds no
 credential at all, and any other exit for a credential that exists and could not be minted, each
 with a reason on stderr. STUB_CREDENTIAL_EXIT picks the exit (0 by default) and
-STUB_CREDENTIAL_TOKEN the token (MINTED by default). Nothing here is a credential.
+STUB_CREDENTIAL_TOKEN the token (MINTED by default). Each call is one broker trade: where
+STUB_CREDENTIAL_LOG names a file, each call adds a line to it with the request's method and the
+session name the trade goes under (AGENT_SECRETS_SESSION), and with STUB_CREDENTIAL_MINTED=N too,
+the first N calls mint whatever STUB_CREDENTIAL_EXIT says. Nothing here is a credential.
 
 As a library: `envoy_cli_env(directory, url)` writes the credential command into DIRECTORY and
 returns the settings that send scripts/envoy's requests to the listener at URL with its credential;
-`Listener(codes)` is such a listener for POSTs.
+`Listener(codes, sessions)` is such a listener.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from __future__ import annotations
 import http.server
 import json
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import override
 
@@ -27,12 +31,19 @@ PROOF = "pr00f-bound-to-this-request"
 NO_CREDENTIAL = "no credential: this machine has no broker route and no bearer"
 NOT_MINTED = "the broker refused the trade"
 STUB = f"""#!/bin/bash
-case "${{STUB_CREDENTIAL_EXIT:-0}}" in
+code="${{STUB_CREDENTIAL_EXIT:-0}}"
+if [ -n "${{STUB_CREDENTIAL_LOG:-}}" ]; then
+    printf '%s %s\\n' "$3" "${{AGENT_SECRETS_SESSION-<unset>}}" >>"$STUB_CREDENTIAL_LOG"
+    if [ -n "${{STUB_CREDENTIAL_MINTED:-}}" ] && [ "$(wc -l <"$STUB_CREDENTIAL_LOG")" -le "$STUB_CREDENTIAL_MINTED" ]; then
+        code=0
+    fi
+fi
+case "$code" in
     0) printf 'Authorization: DPoP %s\\nDPoP: {PROOF}\\n' "${{STUB_CREDENTIAL_TOKEN:-{MINTED}}}" ;;
     3) echo "dispatch envoy-credential: {NO_CREDENTIAL}" >&2 ;;
     *) echo "dispatch envoy-credential: {NOT_MINTED}" >&2 ;;
 esac
-exit "${{STUB_CREDENTIAL_EXIT:-0}}"
+exit "$code"
 """
 
 
@@ -58,16 +69,33 @@ def envoy_cli_env(directory: Path, url: str) -> dict[str, str]:
 
 class Listener:
     """An Envoy listener on 127.0.0.1 that records each POST's path and JSON body (posts) and its
-    Authorization and DPoP headers (auth, proofs), and answers CODES[path], 200 by default."""
+    Authorization and DPoP headers (auth, proofs), and answers CODES[path], 200 by default. It
+    records each GET's path (gets) and answers the Nth GET with SESSIONS(N), the session list:
+    no session by default."""
 
-    def __init__(self, codes: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        codes: dict[str, int] | None = None,
+        sessions: Callable[[int], list[dict[str, object]]] | None = None,
+    ) -> None:
         self.codes: dict[str, int] = codes or {}
+        self.sessions: Callable[[int], list[dict[str, object]]] = sessions or (lambda _: [])
         self.posts: list[tuple[str, dict[str, str]]] = []
+        self.gets: list[str] = []
         self.auth: list[str] = []
         self.proofs: list[str] = []
         listener = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 (the http.server name)
+                listener.gets.append(self.path)
+                body = json.dumps(listener.sessions(len(listener.gets))).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                _ = self.wfile.write(body)
+
             def do_POST(self) -> None:  # noqa: N802 (the http.server name)
                 body: dict[str, str] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 listener.posts.append((self.path, body))
