@@ -550,10 +550,12 @@ gateway_check() {
     [[ "$code" == 401 ]] && ok "model gateway: a forged token answers 401" || fail "model gateway: a forged token answered $code, want 401"
 }
 
-# The transcript store, as a session reads it: `tq` through the front door
-# (https://transcript-store.$TAILNET, agent-infra transcript-store/), which names this machine by
-# its owner's login, sami@theorem.dev, as Sami's own node, with no password (dispatch://INFRA-913,
-# dispatch://INFRA-1099). A read-only count of the sessions table must give a positive number:
+# The transcript store, as a session reads it: `tq`, which reads the store at its one name,
+# https://transcripts.internal.theorem.dev, and sends this machine's Google identity token; the
+# store names this machine by its box account (agent-infra transcript-store/README.md, "Reading at
+# the store's internal name"; dispatch://INFRA-7414). reader_url in
+# ~/.config/transcript-store/config.toml overrides that address; this box sets none.
+# A read-only count of the sessions table must give a positive number:
 # stdout's last line. tq writes on stderr a warning when a host it expects has not loaded lately.
 # It names hosts by their loads, mostly other machines' (machcsl-gcp-*, linux-speedrun), so here it
 # is a note; whether the store holds THIS machine's sessions is tq_own_sessions_check's line, which
