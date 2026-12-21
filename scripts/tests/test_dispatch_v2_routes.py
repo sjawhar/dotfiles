@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """scripts/tests/dispatch_v2_routes.py: each call of dispatch_v2/calls.json is a route of dispatch_v2/routes.json, the
-calls of an edit that changes only the API version in each path are refused, a read at one cut sends `as_of` only where
+old query keys of a prefix-only edit are refused, a read at one cut sends `as_of` only where
 the table declares it, each read at one cut uses the members its reader keeps a row by, `missing` names each call that
 an OpenAPI document does not serve and what it declares of the reads at one cut, a parameter by `$ref` is resolved or
 refused, and `capture` reads the document it is given. No test reads a network: each document is built in the test,
@@ -9,7 +9,6 @@ and `capture` reads a fake production on 127.0.0.1."""
 from __future__ import annotations
 
 import contextlib
-import copy
 import hashlib
 import http.server
 import io
@@ -32,13 +31,16 @@ SERVER = "http://127.0.0.1:8766"
 # Values of the shape each program sends for each path parameter; any other parameter gets "sample-<name>".
 SAMPLES = {"key": "DEMO-3", "id": "00000000-0000-4000-8000-000000000003", "number": "3"}
 
-# The calls that an edit of the prefix alone makes: each has no /api/v2 route, or sends a key its route does not
-# declare. Each pairs with the reason it is refused.
+# Fixed server contract for the refusal controls, independent of a production catalogue refresh.
+OLD_ISSUES_ROUTE = {"method": "GET", "path": "/api/v2/issues", "query": ["limit", "offset", "updated_from"]}
+OLD_TABLE = {"routes": [
+    OLD_ISSUES_ROUTE,
+    {"method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["limit", "sort"]},
+]}
+
+
+# The two migrated calls that still send old query keys if only the path prefix changes.
 PREFIX_ONLY = [
-    ("/api/v2/asks/open?project=DEMO", "GET /api/v2/asks/{id} declares no query key project"),
-    ("/api/v2/issues/DEMO-1/artifacts/plan-md/versions/3", "no route of routes.json"),
-    ("/api/v2/issues/DEMO-83/artifacts/x-script-md/text", "no route of routes.json"),
-    ("/api/v2/artifacts/A/text", "no route of routes.json"),
     ("/api/v2/issues?updated_since=T", "GET /api/v2/issues declares no query key updated_since"),
     ("/api/v2/issues/K/events?order=desc&limit=1", "GET /api/v2/issues/{key}/events declares no query key order"),
 ]
@@ -108,43 +110,42 @@ class RouteTable(unittest.TestCase):
                     refused.append(f"{row['id']}: served by {route['method']} {route['path']}, not {row['path']}")
         self.assertEqual(refused, [])
 
-    def test_the_calls_of_a_prefix_only_edit_are_refused(self) -> None:
-        served = []
-        for url, reason in PREFIX_ONLY:
-            try:
-                route = dispatch_v2_routes.check("GET", url)
-            except AssertionError as e:
-                self.assertIn(f"GET {url}: ", str(e))
-                self.assertIn(reason, str(e))
-            else:
-                served.append(f"GET {url} is served by {route['method']} {route['path']}")
-        self.assertEqual(served, [])
+    def test_the_old_query_keys_of_a_prefix_only_edit_are_refused(self) -> None:
+        with mock.patch.object(dispatch_v2_routes, "routes", return_value=OLD_TABLE):
+            for url, reason in PREFIX_ONLY:
+                with self.subTest(url=url):
+                    with self.assertRaises(dispatch_v2_routes.QueryKeyUnknown) as e:
+                        dispatch_v2_routes.check("GET", url)
+                    self.assertIn(f"GET {url}: ", str(e.exception))
+                    self.assertIn(reason, str(e.exception))
 
     def test_the_cut_key_is_refused_where_the_table_does_not_declare_it(self) -> None:
-        """A later page of a read at one cut sends `as_of`. On routes.json, which declares it on no route of a read by
-        offset, check refuses a call of SS1 with it, as production answers 400 QUERY_KEY_UNKNOWN; on a copy of the table
-        that declares it on SS1's route, and on cut_routes, the same call is served."""
-        table = dispatch_v2_routes.routes()
+        """The old issues route refuses SS1 with `as_of`; a route that declares it serves the same call."""
         row = next(r for r in dispatch_v2_routes.calls() if r["id"] == "SS1")
         self.assertEqual(row["at_cut"], ["as_of"])
-        self.assertNotIn("as_of", next(r for r in table["routes"] if route_of(r) == route_of(row))["query"])
         url = f"{filled(row)}&{urllib.parse.urlencode({'as_of': CUT})}"
-        with self.assertRaises(dispatch_v2_routes.QueryKeyUnknown) as e:
-            dispatch_v2_routes.check("GET", url)
+        with mock.patch.object(dispatch_v2_routes, "routes", return_value=OLD_TABLE):
+            with self.assertRaises(dispatch_v2_routes.QueryKeyUnknown) as e:
+                dispatch_v2_routes.check("GET", url)
         self.assertEqual((e.exception.route["path"], e.exception.keys), (row["path"], ["as_of"]))
         self.assertIn(f"GET {url}: GET {row['path']} declares no query key as_of", str(e.exception))
-        declares = copy.deepcopy(table)
-        route = next(r for r in declares["routes"] if route_of(r) == route_of(row))
-        route["query"] = sorted([*route["query"], "as_of"])
+        declares = {"routes": [{**OLD_ISSUES_ROUTE, "query": ["as_of", *OLD_ISSUES_ROUTE["query"]]}]}
         cut = dispatch_v2_routes.cut_routes()
-        for name, served in (("the copy", declares), ("cut_routes", cut)):
-            with self.subTest(table=name), mock.patch.object(dispatch_v2_routes, "routes", lambda t=served: t):
+        for name, served in (("route declares as_of", declares), ("cut_routes", cut)):
+            with self.subTest(table=name), mock.patch.object(dispatch_v2_routes, "routes", return_value=served):
                 self.assertEqual(dispatch_v2_routes.check("GET", url)["path"], row["path"])
-        # cut_routes adds `as_of` to the route of each row that holds it, and changes nothing else.
+
+    def test_cut_routes_adds_as_of_only_where_needed(self) -> None:
+        table = dispatch_v2_routes.routes()
         at_cut = {route_of(r) for r in dispatch_v2_routes.calls() if r.get("at_cut")}
-        want = [{**r, "query": sorted([*r["query"], "as_of"])} if route_of(r) in at_cut else r for r in table["routes"]]
-        self.assertEqual(cut["routes"], want)
+        without_cut = [{**r, "query": [k for k in r["query"] if k != "as_of"]} if route_of(r) in at_cut else r
+                       for r in table["routes"]]
+        want = [{**r, "query": sorted([*r["query"], "as_of"])} if route_of(r) in at_cut else r for r in without_cut]
         self.assertEqual(len(at_cut), 2)  # projects (E2), issues (SS1, E3)
+        for name, routes in (("undeclared", without_cut), ("already declared", want)):
+            with self.subTest(table=name), mock.patch.object(dispatch_v2_routes, "routes",
+                                                             return_value={**table, "routes": routes}):
+                self.assertEqual(dispatch_v2_routes.cut_routes(), {**table, "routes": want})
 
     def test_each_cut_row_uses_its_readers_key(self) -> None:
         """Each `at_cut` row's `uses` holds the members its reader keeps a row by (READ_KEYS), so a later page at the
@@ -162,7 +163,8 @@ class RouteTable(unittest.TestCase):
                          ["E2 lacks ['key']", "SS1 lacks ['key']"])
 
     def test_missing_names_each_call_a_document_does_not_serve(self) -> None:
-        table = dispatch_v2_routes.routes()["routes"]
+        # Start with a document that does not serve reads at one cut, regardless of what production now declares.
+        table = [{**r, "query": [k for k in r["query"] if k != "as_of"]} for r in dispatch_v2_routes.routes()["routes"]]
         rows = dispatch_v2_routes.calls()
         # The document loses E2's projects route and the updated_from key of SS1's issues route.
         gone = route_of(next(r for r in rows if r["id"] == "E2"))
@@ -180,10 +182,9 @@ class RouteTable(unittest.TestCase):
         # What `missing` must print: each row of the lost route, and each row of the other route that sends the key.
         want = {r["id"]: f"{r['method']} {r['path']}: no operation" for r in rows if route_of(r) == gone}
         want |= {r["id"]: f"declares no query key {key}" for r in rows if route_of(r) == cut and key in r["query"]}
-        # A third document serves every row and declares `as_of` on SS1's route, which routes.json does not declare.
+        # A third document serves every row and declares `as_of` on SS1's route.
         ss1_route = route_of(next(r for r in rows if r["id"] == "SS1"))
         added = {ss1_route: "as_of"}
-        self.assertEqual([r for r in table if route_of(r) in added and added[route_of(r)] in r["query"]], [])
         declares = [{**r, "query": sorted([*r["query"], added[route_of(r)]])} if route_of(r) in added else r
                     for r in table]
         # After those lines, whatever the document serves, `missing` prints whether it declares `as_of` on the route
