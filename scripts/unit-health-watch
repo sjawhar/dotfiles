@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alert when a timer-driven systemd user unit on this box stops doing its job.
+"""Alert when a timer-driven systemd unit on this box stops doing its job.
 
 Why this exists: on sami-rocqperf, from 2026-11-01 16:00Z to 2026-11-02 13:49Z, systemd killed
 between 26% and 98% of each hour's runs of `envoy-role-holder-watch` at the unit's 25 s
@@ -32,11 +32,10 @@ What one run does:
          TimeoutStopSec (a run that never ends also stops the timer from starting the next).
      A unit with its own OnFailure= handler says its own failed runs, so the first two are not
      judged for it: one message per failure.
-  4. Compare the timers this box has with the list of the timers it must have
-     (devbox/expected-timers.txt, `--expected`), and say a name in that list that is missing,
-     that is present but not enabled, or that has not fired for more than three of its own
-     periods. Steps 1 to 3 are judged from a unit, so a timer that is simply gone is invisible
-     to them.
+  4. Compare the timers this box has with devbox/expected-timers.txt (`--expected`).
+     Say when an expected timer is missing, disabled, has not fired, or has no completed
+     run in three periods plus max_run. Lines marked scope=system use the system manager and
+     journal via sudo -n; a failed read is UNKNOWN, not healthy.
   5. Say each new condition once, all of one run's news in one message of at most 600
      characters that ends with the report file holding the counts, the last error systemd
      logged, the last line the unit printed, and what to read. A condition that still holds is
@@ -102,6 +101,7 @@ UNIT_STARTING = (
 UNIT_STARTED = (
     "39f53479d3a045ac8e11786248231fbf"  # "Finished/Started X" JOB_RESULT=done
 )
+UNIT_STOPPED = "9d1aaa27d60140bd96365438aad20286"  # "Stopped X" JOB_TYPE=stop
 UNIT_FAILED = (
     "be02cf6855d2428ba40df7e9d022f03d"  # "Failed to start X"  JOB_RESULT=failed|...
 )
@@ -135,6 +135,7 @@ HEADLINE = {
     "timer-missing": "EXPECTED TIMER MISSING",
     "timer-disabled": "EXPECTED TIMER NOT ENABLED",
     "timer-stale": "EXPECTED TIMER HAS NOT RUN",
+    "timer-no-completion": "NO RUN COMPLETED IN 3 PERIODS",
 }
 # The conditions judged from a timer this user manager has, one set per loaded unit.
 KINDS = ("no-completion", "killed", "dead-timer", "stuck")
@@ -142,7 +143,7 @@ KINDS = ("no-completion", "killed", "dead-timer", "stuck")
 # all, which has no unit, no service and no journal, so none of the four above can see it: they
 # are judged from a unit, and what this list is for is the unit that is not there. Keyed by
 # timer name, not by service.
-EXPECTED_KINDS = ("timer-missing", "timer-disabled", "timer-stale")
+EXPECTED_KINDS = ("timer-missing", "timer-disabled", "timer-stale", "timer-no-completion")
 # What a unit's OnFailure= handler already says: a run that failed. A stopped timer and a run
 # that never ends fail nothing, so no handler hears of them.
 FAILURE_KINDS = ("no-completion", "killed")
@@ -656,16 +657,31 @@ def run_command(argv: list[str], timeout: float = 60.0) -> str:
     return done.stdout
 
 
-def show(units: list[str], properties: list[str]) -> dict[str, dict[str, list[str]]]:
-    """`systemctl --user show` for many units at once: {Id: {property: [values...]}}.
+def system_command(argv: list[str], timeout: float = 60.0) -> str | None:
+    """Read system state with non-interactive sudo; failure is unknown, not an empty result."""
+    try:
+        done = subprocess.run(
+            ["sudo", "-n", *argv],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
 
-    A property can repeat (TimersMonotonic has one line per trigger), so each holds a list.
-    """
+
+def show(units: list[str], properties: list[str], system: bool = False) -> dict[str, dict[str, list[str]]] | None:
+    """Systemd properties by unit id; None means a privileged read failed."""
     if not units:
         return {}
-    out = run_command(
-        ["systemctl", "--user", "show", "-p", ",".join(properties), "--", *units]
-    )
+    argv = ["systemctl", *([] if system else ["--user"]), "show", "-p", ",".join(properties), "--", *units]
+    out = system_command(argv) if system else run_command(argv)
+    if out is None:
+        return None
     found: dict[str, dict[str, list[str]]] = {}
     for block in out.split("\n\n"):
         props: dict[str, list[str]] = {}
@@ -757,6 +773,7 @@ SERVICE_PROPS = [
     "LoadState",
     "ActiveState",
     "SubState",
+    "Result",
     "TimeoutStartUSec",
     "TimeoutStopUSec",
     "OnFailure",
@@ -765,6 +782,9 @@ SERVICE_PROPS = [
     "ExecMainStartTimestamp",
     "InactiveExitTimestamp",
     "InactiveEnterTimestamp",
+    "ConditionResult",
+    "ConditionTimestamp",
+    "Conditions",
 ]
 
 
@@ -802,13 +822,13 @@ def timer_names() -> list[str]:
 
 def discover() -> list[dict]:
     """Every timer on this user manager, with its service and its period."""
-    timers = show(timer_names(), TIMER_PROPS)
+    timers = show(timer_names(), TIMER_PROPS) or {}
     services = show(
         sorted(
             {first(props, "Unit") for props in timers.values() if first(props, "Unit")}
         ),
         SERVICE_PROPS,
-    )
+    ) or {}
     found = []
     for name, props in sorted(timers.items()):
         period, trigger = timer_period(props)
@@ -836,6 +856,7 @@ def discover() -> list[dict]:
                 + (parse_timespan(first(props, "AccuracyUSec")) or 0.0),
                 "service_type": first(service, "Type"),
                 "service_state": first(service, "ActiveState"),
+                "service_result": first(service, "Result"),
                 "service_substate": first(service, "SubState"),
                 "timeout_start": parse_timespan(first(service, "TimeoutStartUSec")),
                 "timeout_stop": parse_timespan(first(service, "TimeoutStopUSec")),
@@ -848,6 +869,9 @@ def discover() -> list[dict]:
                 "service_inactive_since": parse_when(
                     first(service, "InactiveEnterTimestamp")
                 ),
+                "condition_result": first(service, "ConditionResult"),
+                "condition_timestamp": parse_when(first(service, "ConditionTimestamp")),
+                "conditions": first(service, "Conditions"),
             }
         )
     return found
@@ -889,6 +913,30 @@ def journal_records(services: list[str], since: float, until: float) -> list[dic
     return records
 
 
+def system_journal_records(services: list[str], since: float, until: float) -> list[dict] | None:
+    """System manager records; None means the journal could not be read."""
+    if not services:
+        return []
+    out = system_command(
+        [
+            "journalctl", "--system", "--no-pager", "-o", "json",
+            "--output-fields=MESSAGE_ID,JOB_TYPE,JOB_RESULT,UNIT_RESULT,INVOCATION_ID,MESSAGE,UNIT,_SYSTEMD_UNIT",
+            f"--since=@{int(since)}", f"--until=@{int(until) + 1}",
+            *[f"UNIT={service}" for service in services],
+        ],
+        timeout=90,
+    )
+    if out is None:
+        return None
+    records = []
+    for line in out.splitlines():
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    return records
+
+
 def text_of(record: dict) -> str:
     message = record.get("MESSAGE")
     if isinstance(message, list):  # journald hands non-UTF-8 text as a byte list
@@ -902,12 +950,22 @@ def runs_from_records(records: list[dict]) -> dict[str, list[dict]]:
     """{service: [run, ...]}, one run per invocation, from systemd's records about the unit."""
     runs: dict[str, dict[str, dict]] = {}
     for record in records:
-        unit = record.get("USER_UNIT")
+        unit = record.get("USER_UNIT") or record.get("UNIT") or record.get("_SYSTEMD_UNIT")
         if not unit:
             continue
         when = int(record.get("__REALTIME_TIMESTAMP") or 0) / 1e6
-        invocation = record.get("USER_INVOCATION_ID") or f"t{when:.6f}"
         message_id = record.get("MESSAGE_ID") or ""
+        text = text_of(record)
+        skipped = (
+            message_id == UNIT_SKIPPED
+            or record.get("JOB_RESULT") == "skipped"
+            or "was skipped because of an unmet condition check" in text
+        )
+        # A skipped system service can retain the previous invocation ID.
+        invocation = (
+            f"skip-{when:.6f}" if skipped else
+            record.get("USER_INVOCATION_ID") or record.get("INVOCATION_ID") or f"t{when:.6f}"
+        )
         if message_id == UNIT_RESOURCES:
             continue
         run = runs.setdefault(unit, {}).setdefault(
@@ -923,11 +981,18 @@ def runs_from_records(records: list[dict]) -> dict[str, list[dict]]:
         )
         if message_id == UNIT_STARTING:
             run["started"] = when
-        elif message_id == UNIT_SKIPPED or record.get("JOB_RESULT") == "skipped":
-            run["outcome"] = run["outcome"] or "skipped"
+        elif skipped:
+            run["outcome"] = "skipped"
             run["ended"] = when
+            run["lines"].append((when, text))
         elif message_id == UNIT_STARTED and record.get("JOB_RESULT") == "done":
             run["done"] = when
+            run["finished"] = text.startswith("Finished ")
+        elif (
+            message_id == UNIT_STOPPED and record.get("JOB_TYPE") == "stop"
+            and record.get("JOB_RESULT") == "done"
+        ) or text == f"{unit}: Deactivated successfully.":
+            run["completed_at"] = when
         elif message_id == UNIT_RESULT:
             run["outcome"] = (
                 "timeout"
@@ -940,6 +1005,8 @@ def runs_from_records(records: list[dict]) -> dict[str, list[dict]]:
             if not run["outcome"]:
                 run["outcome"] = record.get("JOB_RESULT") or "failed"
                 run["ended"] = when
+            if text and not run["lines"]:
+                run["lines"].append((when, text))
         elif message_id == UNIT_PROCESS_EXIT or not message_id:
             text = text_of(record)
             if text:
@@ -1290,14 +1357,11 @@ def expected_timers(path: Path) -> tuple[dict[str, dict], str]:
     """({timer: its fields}, "" or why the list could not be read).
 
     One name per line, `#` starts a comment anywhere, a name without `.timer` gets one. After
-    the name a line may carry `key=value` fields; two are read, and an unknown one is kept so
-    a reader of --report sees it:
+    the name a line may carry `key=value` fields; unrecognized fields are retained.
 
-      owner=<who>     who to go to. The comment after `#` may say it instead; neither is read
-                      by any rule, both are printed in the alert.
-      max_run=<span>  how long one run of this unit's service may take before RUN NEVER ENDS
-                      (stuck_limit). Without it the limit is this watch's own, which knows
-                      nothing about what the unit does.
+      owner=<who>     who the alert names; comments are not read.
+      max_run=<span>  the owner's allowed run time, also added to the completion window.
+      scope=system    read the timer from the system manager and journal; default is user.
 
     A list that cannot be read is said in this run's log and in the report, and alerts nobody:
     a watch that wakes its reader about its own configuration file is a watch people turn off.
@@ -1326,7 +1390,11 @@ def expected_timers(path: Path) -> tuple[dict[str, dict], str]:
             match.group(1).lower(): match.group(2).strip()
             for match in _FIELD_RE.finditer(rest.strip())
         }
-        entry: dict = {"owner": fields.pop("owner", ""), "extra": fields}
+        entry: dict = {
+            "owner": fields.pop("owner", ""),
+            "scope": fields.pop("scope", "user"),
+            "extra": fields,
+        }
         span = fields.pop("max_run", "")
         if span:
             seconds = parse_every(span)
@@ -1353,38 +1421,66 @@ EXPECTED_PROPS = [
 
 
 def expected_state(entries: dict[str, dict], units: list[dict]) -> dict[str, dict]:
-    """Each expected timer with what systemd says about it and what its line says: from `units`
-    where this box has the timer, and from one `systemctl show` for the rest.
+    """Read user timers from discovery and system timers from the system manager.
 
-    A timer whose unit file is there but not enabled is in neither half of `timer_names()`, so
-    telling MISSING from NOT ENABLED needs that one call: systemd answers LoadState=not-found
-    for a name with no unit file anywhere, and a loaded unit with UnitFileState=disabled for
-    one that is only unarmed. On a box where every expected timer is enabled there is nothing
-    to ask and no call is made.
+    A user timer not found by discovery gets a separate show call, so a disabled timer is
+    distinguishable from one whose unit file is missing. A failed system read is unknown.
     """
-    names = list(entries)
+    user_names = [name for name, entry in entries.items() if entry.get("scope") != "system"]
+    system_names = [name for name, entry in entries.items() if entry.get("scope") == "system"]
     found = {
-        unit["timer"]: dict(unit) for unit in units if unit["timer"] in entries
+        unit["timer"]: dict(unit) for unit in units if unit["timer"] in user_names
     }
-    unknown = [name for name in names if name not in found]
-    props = show(unknown, EXPECTED_PROPS) if unknown else {}
-    for name in unknown:
+    missing_user = [name for name in user_names if name not in found]
+    user_props = show(missing_user, EXPECTED_PROPS) or {}
+    system_props = show(system_names, TIMER_PROPS, system=True) if system_names else {}
+    service_names = sorted({
+        first(prop, "Unit") for prop in (system_props or {}).values() if first(prop, "Unit")
+    })
+    system_services = (
+        show(service_names, SERVICE_PROPS, system=True) if service_names else {}
+    ) if system_props is not None else None
+    for name in [*missing_user, *system_names]:
+        is_system = name in system_names
+        props = system_props if is_system else user_props
+        if props is None or (is_system and name not in props):
+            found[name] = {"timer": name, "unknown": "systemctl could not be read with sudo -n"}
+            continue
         prop = props.get(name, {})
+        service_name = first(prop, "Unit")
+        if is_system and service_name and system_services is None:
+            found[name] = {"timer": name, "unknown": "service state could not be read with sudo -n"}
+            continue
+        service = (system_services or {}).get(service_name, {}) if is_system else {}
+        if is_system and service_name and first(prop, "LoadState") == "loaded" and not service:
+            found[name] = {"timer": name, "unknown": "system service state was not returned"}
+            continue
         period, trigger = timer_period(prop) if prop else (None, "fires once")
         found[name] = {
             "timer": name,
-            "service": first(prop, "Unit"),
+            "service": service_name,
             "load_state": first(prop, "LoadState") or "not-found",
             "active_state": first(prop, "ActiveState"),
             "unit_file_state": first(prop, "UnitFileState"),
             "period": period,
             "trigger": trigger,
+            "inactive_trigger": trigger.startswith("OnUnitInactiveSec"),
             "last_trigger": parse_when(first(prop, "LastTriggerUSec")),
             "timer_since": parse_when(first(prop, "ActiveEnterTimestamp")),
-            "slack": 0.0,
+            "slack": (parse_timespan(first(prop, "RandomizedDelayUSec")) or 0.0)
+                     + (parse_timespan(first(prop, "AccuracyUSec")) or 0.0),
+            "service_type": first(service, "Type"),
+            "service_state": first(service, "ActiveState"),
+            "service_result": first(service, "Result"),
+            "invocation": first(service, "InvocationID"),
+            "service_inactive_since": parse_when(first(service, "InactiveEnterTimestamp")),
+            "condition_result": first(service, "ConditionResult"),
+            "condition_timestamp": parse_when(first(service, "ConditionTimestamp")),
+            "conditions": first(service, "Conditions"),
         }
     for name, entry in entries.items():
         found[name]["owner"] = entry.get("owner") or ""
+        found[name]["scope"] = entry.get("scope") or "user"
         if entry.get("max_run"):
             found[name]["max_run"] = entry["max_run"]
     return found
@@ -1400,13 +1496,15 @@ def judge_expected(
     """
     found: dict[str, dict[str, str]] = {}
     for name, unit in sorted(states.items()):
+        if unit.get("unknown"):
+            continue
         kinds: dict[str, str] = {}
         load = unit.get("load_state") or "not-found"
         state = unit.get("unit_file_state") or ""
         owner = f" (owner {unit['owner']})" if unit.get("owner") else ""
         if load in {"not-found", "error", "bad-setting"} or (not state and not load):
             kinds["timer-missing"] = (
-                f"{name}{owner} is in {options.expected} but this user manager has no such"
+                f"{name}{owner} is in {options.expected} but the {unit.get('scope', 'user')} manager has no such"
                 f" timer ({load}); nothing starts its service, and nothing will say so"
             )
         elif load == "masked" or state == "masked":
@@ -1416,7 +1514,7 @@ def judge_expected(
         elif state not in ENABLED_STATES:
             kinds["timer-disabled"] = (
                 f"{name}{owner} is {state or 'not installed'}, not enabled, so the next reset"
-                " of this box loses it; `systemctl --user enable --now` arms it"
+                f" of this box loses it; `systemctl {'--user ' if unit.get('scope') != 'system' else ''}enable --now` arms it"
             )
         elif (
             live
@@ -1440,6 +1538,81 @@ def judge_expected(
         if kinds:
             found[name] = kinds
     return found
+
+
+def assess_completion(states: dict[str, dict], findings: dict[str, dict], now: float, live: bool) -> None:
+    """Check expected timers against completions in three periods plus max_run."""
+    for scope in ("user", "system"):
+        candidates = [
+            unit for unit in states.values()
+            if unit.get("scope") == scope and not unit.get("unknown")
+            and unit.get("load_state") == "loaded"
+            and unit.get("unit_file_state") in ENABLED_STATES
+            and unit.get("period") and unit.get("service")
+        ]
+        if not candidates:
+            continue
+        lookback = max(EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0) for unit in candidates)
+        services = sorted({unit["service"] for unit in candidates})
+        records = (
+            system_journal_records(services, now - lookback, now)
+            if scope == "system" else journal_records(services, now - lookback, now)
+        )
+        if records is None:
+            for unit in candidates:
+                unit["unknown"] = "system journal could not be read with sudo -n"
+            continue
+        runs = runs_from_records(records)
+        for unit in candidates:
+            limit = EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0)
+            since = now - limit
+            service_runs = runs.get(unit["service"], [])
+            oneshot = unit.get("service_type") in {"oneshot", ""}
+            completed = any(
+                not run.get("outcome")
+                and since <= (
+                    run.get("done", 0) if oneshot and run.get("finished")
+                    else run.get("completed_at", 0) if not oneshot else 0
+                ) <= now
+                for run in service_runs
+            )
+            inactive = unit.get("service_inactive_since")
+            if (
+                not completed and not oneshot and live
+                and unit.get("service_state") == "inactive"
+                and unit.get("service_result") == "success"
+                and unit.get("invocation") and inactive and since <= inactive <= now
+                and not any(
+                    run["invocation"] == unit["invocation"] and run.get("outcome")
+                    for run in service_runs
+                )
+            ):
+                completed = True
+            if completed:
+                continue
+            reasons: list[tuple[float, str]] = []
+            for run in service_runs:
+                when = run.get("ended")
+                if not when or not since <= when <= now or not run.get("outcome"):
+                    continue
+                lines = [text for _, text in run.get("lines", []) if text]
+                if run["outcome"] == "skipped":
+                    match = re.search(r"\((Condition[^)]*)\)", lines[-1] if lines else "")
+                    reason = f"skipped: {match.group(1)}" if match else "skipped by a condition check"
+                else:
+                    reason = lines[-1] if lines else f"failed with result {run['outcome']}"
+                reasons.append((when, reason))
+            condition_at = unit.get("condition_timestamp")
+            if unit.get("condition_result") == "no" and condition_at and condition_at <= now:
+                details = "ConditionResult=no"
+                if unit.get("conditions") and unit["conditions"] != "[unprintable]":
+                    details += f" ({unit['conditions']})"
+                reasons.append((condition_at, f"skipped: {details}"))
+            why = f"no completed run in {human_time(limit)}"
+            if reasons:
+                when, reason = max(reasons, key=lambda item: item[0])
+                why += f"; {iso(when)} {reason}"
+            findings.setdefault(unit["timer"], {})["timer-no-completion"] = why
 
 
 def parse_every(text: str) -> float | None:
@@ -1470,14 +1643,21 @@ def expected_text(
     for name, unit in sorted(states.items()):
         kinds = timer_found.get(name) or {}
         verdict = (
-            "; ".join(HEADLINE[kind] for kind in EXPECTED_KINDS if kind in kinds) or "ok"
+            f"UNKNOWN ({unit['unknown']})" if unit.get("unknown") else
+            "; ".join(
+                HEADLINE[kind] + (f" - {kinds[kind]}" if kind == "timer-no-completion" else "")
+                for kind in EXPECTED_KINDS if kind in kinds
+            ) or "ok"
         )
+        if unit.get("service_state") in RUNNING_STATES:
+            verdict += f" (service {unit['service_state']})"
         if unit.get("max_run"):
             verdict += f" (max_run {human_time(unit['max_run'])})"
         # A timer with no unit file reads ActiveState=inactive like a timer between runs, so
         # the column says its LoadState instead: that is the difference the reader needs.
         load = unit.get("load_state") or "not-found"
         state = (
+            "unknown" if unit.get("unknown") else
             f"{unit.get('active_state') or '-'}/{unit.get('unit_file_state') or '-'}"
             if load == "loaded"
             else f"{load}/{unit.get('unit_file_state') or '-'}"
@@ -1577,16 +1757,15 @@ ADVICE = {
     " `systemctl --user start <timer>` re-arms it once the reason it stopped is known.",
     "stuck": "A run that never ends holds the unit, so the timer cannot start the next one."
     " Read what the run is waiting on before stopping it.",
-    "timer-missing": "This box is meant to have this timer and does not. After the reset of"
-    " 2026-11-04 three watches came back as a linked .service with no .timer, so nothing fired"
-    " and nothing complained. `installers/expected-timers.sh` links and enables every timer in"
-    " the list and is safe to run again.",
+    "timer-missing": "This box is meant to have this timer and does not. Restore its unit file"
+    " or remove it from the expected list if it was retired.",
     "timer-disabled": "The timer exists but is not enabled, so it is gone at the next reset of"
     " this box even though it may be running now. Enable it, or take its name out of the list"
     " if it was retired on purpose.",
-    "timer-stale": "The timer is enabled and has not fired for three of its own periods. Either"
-    " its service never ends (see RUN NEVER ENDS for that unit) or the timer was stopped;"
-    " `systemctl --user list-timers <timer>` says which.",
+    "timer-stale": "The timer is enabled and has not fired for three of its own periods. Read"
+    " its timer and service state to find why.",
+    "timer-no-completion": "Read the service journal and its condition checks to find why"
+    " no run completed.",
 }
 
 
@@ -1603,9 +1782,11 @@ def expected_block(name: str, unit: dict, kinds: dict[str, str], path: Path) -> 
         f" every {human_time(unit.get('period'))}, last fired {iso(unit.get('last_trigger'))},"
         f" service {unit.get('service') or 'unknown'}."
     )
+    ctl = "systemctl" if unit.get("scope") == "system" else "systemctl --user"
+    journal = "sudo -n journalctl --system" if unit.get("scope") == "system" else "journalctl --user"
     lines.append(
-        f"  Read: systemctl --user status {name}; systemctl --user list-timers --all {name};"
-        f" the list is {path}."
+        f"  Read: {ctl} status {name}; {ctl} list-timers --all {name};"
+        f" {journal} -u {unit.get('service')}; the list is {path}."
     )
     for kind in kinds:
         lines.append(f"  {ADVICE[kind]}")
@@ -1794,7 +1975,7 @@ def assess(
     entries, _ = expected_timers(Path(options.expected))
     for unit in units:
         entry = entries.get(unit["timer"]) or {}
-        if entry.get("max_run"):
+        if entry.get("scope") != "system" and entry.get("max_run"):
             unit["max_run"] = entry["max_run"]
     periodic = [unit for unit in units if unit.get("period")]
     windows = {unit["service"]: window_for(unit, options) for unit in periodic}
@@ -1842,14 +2023,11 @@ def assess(
 def assess_expected(
     options: argparse.Namespace, now: float, units: list[dict], live: bool
 ) -> tuple[dict, dict, str]:
-    """(expected timer states, their findings, list error).
-
-    Cheap: the list is one small file, and the only systemd call is the one `expected_state`
-    makes for a name this box does not have enabled.
-    """
+    """(expected timer states, their findings, list error)."""
     entries, error = expected_timers(Path(options.expected))
     states = expected_state(entries, units)
     timer_found = judge_expected(states, now, options, live=live)
+    assess_completion(states, timer_found, now, live)
     return states, timer_found, error
 
 
@@ -1937,6 +2115,9 @@ def run_once(options: argparse.Namespace) -> int:
     # An expected timer keeps its own conditions. Its key is the timer name, never a service, so
     # the two sets cannot collide.
     for name in sorted(states):
+        if states[name].get("unknown"):
+            log(f"  {name}: UNKNOWN ({states[name]['unknown']})")
+            continue
         for kind in EXPECTED_KINDS:
             key = f"{name}|{kind}"
             incident = incidents.get(key)

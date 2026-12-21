@@ -1,8 +1,9 @@
 # unit-health-watch
 
-Says when a timer-driven systemd user unit on this box stops doing its job: its runs do not
+Says when a timer-driven systemd unit on this box stops doing its job: its runs do not
 complete, they are killed at their time limit, its timer stopped firing, or one run never ends.
-It only reports. It restarts nothing and changes no unit.
+It discovers user timers and also checks system timers named in the expected list. It only reports;
+it restarts nothing and changes no unit.
 
 Armed by `devbox/install.sh` as the `unit-health-watch` user timer
 (`devbox/unit-health-watch.{service,timer}`), every 5 minutes.
@@ -35,19 +36,21 @@ envoy-role-holder-watch.service         30s  60min   118     0   115     2    1 
 running. By systemd's timestamps of the kill, the hour holds 116 killed runs and 2 that failed on
 their exit code.)
 
+On 2026-12-20 a condition on `agent-clean.service` skipped its runs for 19 hours without an alert,
+even after the hold was ready to be removed. The system timer still fired, and skipped jobs
+produced no start or failure for the old checks to count.
+
 ## What one run does
 
 1. **The list comes from the timers**: `systemctl --user list-timers --all`, plus every enabled
-   timer unit file (which catches an enabled timer that was stopped or never loaded). No unit is
-   named in this script, so a new timer is covered the moment it is loaded.
+   timer unit file (which catches an enabled timer that was stopped or never loaded). The expected
+   list adds its named system timers.
 2. **The period comes from the timer**: `OnUnitActiveSec` or `OnUnitInactiveSec`, or the shortest
    gap between three elapses of `OnCalendar` (`systemd-analyze calendar --iterations=3`). A timer
    with only `OnActiveSec`, `OnBootSec` or `OnStartupSec` fires once; it is listed and not judged.
-3. **The counts come from systemd's own records about the unit** (`USER_UNIT=`), never from what
-   the unit prints, in one `journalctl` read for every unit: one hour of them is about a thousand
-   records and 0.1 s here. The units' own output over the same two days is 200,000 records and
-   44 s, so the unit's own line is read only for a unit being reported. One run is one invocation
-   id:
+3. **The counts come from systemd's own records about the unit**, never from what the unit prints.
+   User-manager records have `USER_UNIT=`; expected system timers use the system journal's
+   `UNIT=` records. Runs are grouped by invocation id; a skipped job can retain an older id:
 
    | Count | journal record |
    | --- | --- |
@@ -63,7 +66,7 @@ their exit code.)
    period, so a unit whose owner says a run may take that long is not read as NO RUN COMPLETED
    while a run is legitimately still inside its `max_run` (box-cleanup, `max_run=4h`, caught 17.6 min in).
 
-## The four conditions judged from a unit
+## The four conditions judged from a discovered user unit
 
 Each is judged on its own, opens and clears on its own, and is said once.
 
@@ -117,26 +120,33 @@ Each is judged on its own, opens and clears on its own, and is said once.
 The four conditions above are judged from a unit, so a timer that is simply **gone** is
 invisible to all of them.
 
-So one plain list, `~/.dotfiles/devbox/expected-timers.txt` (`--expected`), holds the timers
-this box must have: one name per line, a `#` comment saying who owns it, and optional
-`key=value` fields after the name (`owner=`, `max_run=`). Three conditions come from it, each
-said once and cleared on its own:
+The expected list, `devbox/expected-timers.txt` (`--expected`), holds timers this box must have:
+one name per line, a `#` owner comment, and optional `owner=`, `max_run=` and `scope=system`
+fields. The default scope is user; `scope=system` reads the system manager and system journal
+with `sudo -n`. A failed privileged read is **UNKNOWN**, not healthy. Four conditions come from
+the list, each said once and cleared on its own:
 
-- **EXPECTED TIMER MISSING**: the user manager has no such timer (`LoadState=not-found`), or
+- **EXPECTED TIMER MISSING**: the appropriate manager has no such timer (`LoadState=not-found`), or
   it is masked. Nothing starts its service and nothing else would ever say so.
 - **EXPECTED TIMER NOT ENABLED**: the unit file is there but it is not enabled, so the next
   reset of the box loses it, even if it happens to be running now.
 - **EXPECTED TIMER HAS NOT RUN**: it is enabled and has not fired for more than three of its
   own periods. Three, not the two of TIMER STOPPED FIRING, because this is the coarse net for
   a timer that came back wrong, not the fine one for a timer that stops.
+- **NO RUN COMPLETED IN 3 PERIODS**: an enabled, periodic expected timer has no completed run in
+  three periods plus its `max_run` (zero when not specified). A skip or failure does not count as
+  a completion. The notice gives the newest skip condition or failure; if no skip line is present,
+  `ConditionResult=no` and its timestamp can supply the reason. This condition is also judged for
+  a service with an `OnFailure=` handler, because a skipped job does not start that handler.
 
-The cost is one small file read and, only for a name this box does not have enabled, one extra
-`systemctl show`; on a healthy box that call is never made.
+The watch reads the journal over that longer completion window. A `--report --at` replay uses
+the journal up to that time, but the timer's enabled state and service state are current, not
+reconstructed from history.
 
-`installers/expected-timers.sh` is the other half: it links and `enable --now`s every timer in
-the same list, and is safe to run again at any time. A link is not an armed timer, which is
-the whole of what went wrong on 2026-11-04. `installers/expected-timers.sh --check` says what
-is unarmed and changes nothing.
+`installers/expected-timers.sh` links and `enable --now`s user timers in the list; it skips
+system-scope lines and says so. `installers/agent-clean-timer.sh` installs and arms
+`agent-clean.timer`. The expected-timers installer's `--check` reports what is unarmed and changes
+nothing.
 
 ## Units with their own failure handler
 
@@ -180,10 +190,10 @@ A condition that still holds is no new fact and is not said again; a new unit or
 of a unit already open is. A unit whose timer is gone (removed, or a transient timer stopped) has
 its conditions closed with that said.
 
-Volume, replayed: every 5 min over the user journal (2026-11-01 10:50Z to 11-03 03:46Z, 41 h;
-timers' run starts, ends and stops rebuilt from it, a stopped timer taken as disabled), the
-previous version sends 81 messages, 48 a day, and this one 45, 26 a day: 13 → 5 RUN NEVER ENDS,
-17 → 8 NO RUN COMPLETED and 7 → 6 RUNS KILLED (units with an `OnFailure=` handler:
+An earlier version was replayed every 5 min over the user journal (2026-11-01 10:50Z to
+11-03 03:46Z, 41 h; timers' run starts, ends and stops rebuilt from it, a stopped timer taken
+as disabled). It sent 45 messages, 26 a day, against the version before it sending 81, 48 a day:
+13 → 5 RUN NEVER ENDS, 17 → 8 NO RUN COMPLETED and 7 → 6 RUNS KILLED (units with an `OnFailure=` handler:
 omp-session-sql-sweep, transcript-mirror), no repeat after 2 h (7 before), and every message at
 most 600 characters (the previous longest 5,020). In 2026-11-02 14:29Z to 11-03 01:50Z, while
 the previous version ran on the box, the replay gives it 33 messages against the 34 the SRE
@@ -254,8 +264,11 @@ session held, and then to that lead's own session, which had ended (dispatch://I
 - **A unit with no timer**: a long-running service, or work started by hand or by another unit.
 - **A run that completes and does nothing useful.** It counts what systemd recorded, not what
   the unit was for; that is each unit's own business.
-- **The journal's horizon.** A daily unit's two-day window is cut short where the user journal
-  starts (about 30 hours back on sami-rocqperf on 2026-11-02).
+- **System timers not in the expected list.** Only user timers are discovered automatically.
+- **System state without passwordless sudo.** A failed system read is UNKNOWN; the watch cannot
+  determine whether that timer is healthy until access is restored.
+- **The journal's horizon.** If old records have expired, the watch cannot establish an older
+  completion; a timer can be reported as having no recent completion when its journal is incomplete.
 
 ## Sessions nobody will restart
 

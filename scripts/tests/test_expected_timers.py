@@ -79,6 +79,17 @@ class ExpectedTimers(unittest.TestCase):
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
 
+    def test_system_timer_is_skipped_by_the_user_installer(self) -> None:
+        (self.home / ".dotfiles" / "devbox" / "expected-timers.txt").write_text(
+            "demo.timer\nagent-clean.timer scope=system max_run=5h # root timer\n"
+        )
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("agent-clean.timer", result.stdout)
+        self.assertIn("skip", result.stdout.lower())
+        self.assertFalse(any("--user" in call and "agent-clean.timer" in call for call in self.calls()))
+        self.assertIn("--user enable --now demo.timer", self.calls())
+
     def test_a_timer_someone_stopped_is_left_alone_and_counted(self) -> None:
         # `systemctl --user disable --now demo.timer` took the timer's link and kept the service's.
         self.user_units.mkdir(parents=True)

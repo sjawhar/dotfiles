@@ -28,6 +28,7 @@ import io
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
@@ -335,6 +336,262 @@ class Harness(unittest.TestCase):
         path = Path(text.rsplit("Full report: ", 1)[1].strip())
         self.assertEqual(path.parent, self.state.parent / "reports")
         return path.read_text()
+
+
+class ExpectedCompletion(Harness):
+    """The expected list must detect a timer that fires but never starts its service."""
+
+    timer = "agent-clean.timer"
+    service = "agent-clean.service"
+    at = float(calendar.timegm(time.strptime("2026-12-20 19:00:00", "%Y-%m-%d %H:%M:%S")))
+    condition = "ConditionPathExists=/etc/agent-clean.release"
+
+    def system_records(self) -> list[dict]:
+        events = []
+        for stamp in ("04:39:26", "06:24:59", "12:00:55", "18:05:10"):
+            when = calendar.timegm(time.strptime(f"2026-12-20 {stamp}", "%Y-%m-%d %H:%M:%S"))
+            events.append({
+                "__REALTIME_TIMESTAMP": str(when * 1_000_000),
+                "UNIT": self.service,
+                "INVOCATION_ID": "previous-invocation",
+                "MESSAGE_ID": WATCH.UNIT_STARTED,
+                "JOB_TYPE": "start",
+                "JOB_RESULT": "done",
+                "MESSAGE": f"{self.service} was skipped because of an unmet condition check ({self.condition}).",
+            })
+        return events
+
+    def system_commands(
+        self, records: list[dict], sudo_available: bool = True, journal_available: bool = True,
+        timer_load: str = "loaded", timer_enabled: str = "enabled",
+        last_trigger: str = "Sun 2026-12-20 18:05:10 UTC",
+        service_type: str = "oneshot", service_state: str = "inactive", service_invocation: str = "",
+        inactive_enter: str = "", service_result: str = "success",
+    ):
+        real_run = subprocess.run
+
+        def run(argv, **kwargs):
+            if argv[:2] != ["sudo", "-n"]:
+                return real_run(argv, **kwargs)
+            if not sudo_available:
+                return subprocess.CompletedProcess(argv, 1, "", "sudo: a password is required")
+            if "systemctl" in argv:
+                self.assertNotIn("--user", argv)
+                if self.timer in argv:
+                    if timer_load == "not-found":
+                        output = f"Id={self.timer}\nUnit=\nLoadState=not-found\nUnitFileState=\n"
+                    else:
+                        output = (
+                            f"Id={self.timer}\nUnit={self.service}\nLoadState={timer_load}\n"
+                            f"ActiveState=active\nUnitFileState={timer_enabled}\n"
+                            "TimersMonotonic={ OnUnitActiveUSec=6h ; next_elapse=0 }\n"
+                            f"LastTriggerUSec={last_trigger}\n"
+                            "ActiveEnterTimestamp=Sat 2026-12-19 00:00:00 UTC\n"
+                        )
+                else:
+                    output = (
+                        f"Id={self.service}\nType={service_type}\nLoadState=loaded\n"
+                        f"ActiveState={service_state}\nSubState=dead\nConditionResult=no\n"
+                        f"InvocationID={service_invocation}\nInactiveEnterTimestamp={inactive_enter}\n"
+                        f"Result={service_result}\nConditionTimestamp=Sun 2026-12-20 18:05:10 UTC\n"
+                    )
+                return subprocess.CompletedProcess(argv, 0, output, "")
+            if "journalctl" in argv:
+                self.assertIn("--system", argv)
+                self.assertIn(f"UNIT={self.service}", argv)
+                if not journal_available:
+                    return subprocess.CompletedProcess(argv, 1, "", "journal access denied")
+                return subprocess.CompletedProcess(argv, 0, "\n".join(map(json.dumps, records)), "")
+            return real_run(argv, **kwargs)
+
+        return unittest.mock.patch.object(WATCH.subprocess, "run", side_effect=run)
+
+    def test_condition_skips_without_starts_open_the_completion_condition(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands(self.system_records()):
+            told = self.run_watch([], [], self.at)
+        self.assertEqual(len(told.texts), 1)
+        self.assertIn("NO RUN COMPLETED IN 3 PERIODS", told.texts[0])
+        self.assertIn(self.condition, told.texts[0])
+        self.assertIn("2026-12-20T18:05:10Z", told.texts[0])
+
+    def test_recent_finished_run_prevents_the_completion_condition(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        records = self.system_records()
+        records.append({
+            "__REALTIME_TIMESTAMP": str(int((self.at - 60) * 1_000_000)),
+            "UNIT": self.service,
+            "INVOCATION_ID": "recent",
+            "MESSAGE_ID": WATCH.UNIT_STARTED,
+            "JOB_TYPE": "start",
+            "JOB_RESULT": "done",
+            "MESSAGE": f"Finished {self.service}.",
+        })
+        with self.system_commands(records):
+            states, found, error = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+            told = self.run_watch([], [], self.at)
+        self.assertEqual(error, "")
+        self.assertNotIn("unknown", states[self.timer])
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+
+    def test_system_timer_without_sudo_is_unknown_not_healthy(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        output = io.StringIO()
+        with self.system_commands([], sudo_available=False):
+            states, found, error = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+            with contextlib.redirect_stdout(output):
+                self.run_watch([], [], self.at)
+        self.assertEqual(error, "")
+        line = WATCH.expected_text(states, found, error)
+        self.assertIn("UNKNOWN", line)
+        self.assertNotIn("  ok", line)
+        self.assertIn(f"{self.timer}: UNKNOWN", output.getvalue())
+
+    def test_unreadable_system_journal_is_unknown(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands([], journal_available=False):
+            states, found, error = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
+
+    def test_completion_window_is_three_periods_plus_max_run(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        for age, should_open in ((23 * 3600 - 1, False), (23 * 3600 + 1, True)):
+            with self.subTest(age=age):
+                records = self.system_records() + [{
+                    "__REALTIME_TIMESTAMP": str(int((self.at - age) * 1_000_000)),
+                    "UNIT": self.service, "INVOCATION_ID": "finished",
+                    "MESSAGE_ID": WATCH.UNIT_STARTED, "JOB_RESULT": "done",
+                    "JOB_TYPE": "start", "MESSAGE": f"Finished {self.service}.",
+                }]
+                with self.system_commands(records):
+                    _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+                self.assertEqual("timer-no-completion" in found.get(self.timer, {}), should_open)
+
+    def test_newer_failure_is_the_reason_instead_of_an_older_skip(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        records = self.system_records() + [{
+            "__REALTIME_TIMESTAMP": str(int((self.at - 60) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "failed",
+            "MESSAGE_ID": WATCH.UNIT_RESULT, "UNIT_RESULT": "exit-code",
+            "MESSAGE": f"{self.service}: Failed with result 'exit-code'.",
+        }]
+        with self.system_commands(records):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertIn("Failed with result 'exit-code'", found[self.timer]["timer-no-completion"])
+
+    def test_condition_timestamp_supplies_reason_when_skip_line_is_missing(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        with self.system_commands([]):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        reason = found[self.timer]["timer-no-completion"]
+        self.assertIn("ConditionResult=no", reason)
+        self.assertIn("2026-12-20T18:05:10Z", reason)
+
+    def test_simple_service_that_ended_successfully_is_complete(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        started = {
+            "__REALTIME_TIMESTAMP": str(int((self.at - 120) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "current",
+            "MESSAGE_ID": WATCH.UNIT_STARTED, "JOB_RESULT": "done", "JOB_TYPE": "start",
+            "MESSAGE": f"Started {self.service}.",
+        }
+        stop = {
+            "__REALTIME_TIMESTAMP": str(int((self.at - 30) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "current",
+            "MESSAGE_ID": "9d1aaa27d60140bd96365438aad20286",
+            "JOB_RESULT": "done", "JOB_TYPE": "stop", "MESSAGE": f"Stopped {self.service}.",
+        }
+        with self.system_commands([started, stop], service_type="simple", service_invocation="current"):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_simple_service_still_running_at_replay_time_is_not_complete(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        started = {
+            "__REALTIME_TIMESTAMP": str(int((self.at - 120) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "current",
+            "MESSAGE_ID": WATCH.UNIT_STARTED, "JOB_RESULT": "done", "JOB_TYPE": "start",
+            "MESSAGE": f"Started {self.service}.",
+        }
+        with self.system_commands([started], service_type="simple", service_state="active", service_invocation="current"):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], False)
+        self.assertIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_simple_service_inactive_success_state_confirms_completion(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        started = {
+            "__REALTIME_TIMESTAMP": str(int((self.at - 120) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "current",
+            "MESSAGE_ID": WATCH.UNIT_STARTED, "JOB_RESULT": "done", "JOB_TYPE": "start",
+            "MESSAGE": f"Started {self.service}.",
+        }
+        with self.system_commands(
+            [started], service_type="simple", service_invocation="current",
+            inactive_enter="Sun 2026-12-20 18:59:30 UTC", service_result="success",
+        ):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_simple_service_failure_is_not_erased_by_reset_state(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        failed = {
+            "__REALTIME_TIMESTAMP": str(int((self.at - 60) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "current",
+            "MESSAGE_ID": WATCH.UNIT_RESULT, "UNIT_RESULT": "exit-code",
+            "MESSAGE": f"{self.service}: Failed with result 'exit-code'.",
+        }
+        with self.system_commands(
+            [failed], service_type="simple", service_invocation="current",
+            inactive_enter="Sun 2026-12-20 18:59:30 UTC", service_result="success",
+        ):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_simple_service_stopped_inside_window_counts_when_start_is_older(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        stop = {
+            "__REALTIME_TIMESTAMP": str(int((self.at - 30) * 1_000_000)),
+            "UNIT": self.service, "INVOCATION_ID": "old",
+            "MESSAGE_ID": "9d1aaa27d60140bd96365438aad20286",
+            "JOB_RESULT": "done", "JOB_TYPE": "stop", "MESSAGE": f"Stopped {self.service}.",
+        }
+        with self.system_commands([stop], service_type="simple", service_state="active"):
+            _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], False)
+        self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
+
+    def test_system_timer_missing_disabled_and_stale_use_expected_conditions(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
+        cases = (
+            ({"timer_load": "not-found"}, "timer-missing"),
+            ({"timer_enabled": "disabled"}, "timer-disabled"),
+            ({"last_trigger": "Sat 2026-12-19 00:00:00 UTC"}, "timer-stale"),
+        )
+        for config, kind in cases:
+            with self.subTest(kind=kind), self.system_commands([], **config):
+                _, found, _ = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+                self.assertIn(kind, found[self.timer])
+                if kind == "timer-disabled":
+                    self.assertNotIn("timer-no-completion", found[self.timer])
+
+    def test_user_timer_condition_skips_also_open_the_condition(self) -> None:
+        self.expected.write_text(f"{TIMER} max_run=5h\n")
+        unit = timer_unit(period=6 * 3600, last_trigger=self.at - 60, timer_since=self.at - 2 * 86400)
+        records = [
+            record(self.at - 60, WATCH.UNIT_STARTED,
+                   f"{UNIT} was skipped because of an unmet condition check (ConditionPathExists=/missing).",
+                   "old-id", JOB_TYPE="start", JOB_RESULT="done")
+        ]
+        told = self.run_watch([unit], records, self.at)
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+        self.assertTrue(any("ConditionPathExists=/missing" in text for text in told.texts))
+
+    def test_disabled_stopped_timer_reports_disabled_not_no_completion(self) -> None:
+        self.expected.write_text(f"{TIMER} max_run=5h\n")
+        unit = timer_unit(unit_file_state="disabled", active_state="inactive", period=6 * 3600)
+        told = self.run_watch([unit], [], self.at)
+        self.assertTrue(any("EXPECTED TIMER NOT ENABLED" in text for text in told.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
 
 
 class TheIncidentHour(Harness):
