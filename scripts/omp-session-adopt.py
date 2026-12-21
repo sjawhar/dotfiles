@@ -13,6 +13,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Callable, Protocol, cast
 from urllib.parse import urlsplit
@@ -30,6 +31,16 @@ class Importer(Protocol):
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NAME = re.compile(rf"^.+_({UUID})\.jsonl$")
+ID_TEMPLATE = "00000000-0000-0000-0000-000000000000"
+
+
+def is_id_prefix(key: str) -> bool:
+    # As in omp session-storage.ts:1484-1489, complete the canonical ID shape.
+    return 0 < len(key) <= len(ID_TEMPLATE) and bool(re.fullmatch(UUID, key + ID_TEMPLATE[len(key):]))
+
+
+def is_transcript_path(key: str) -> bool:
+    return key.endswith(".jsonl") or "/" in key or "\\" in key
 
 
 def agent_dir(profile_flag: str | None, *, adoption: bool = False) -> Path:
@@ -58,7 +69,7 @@ def session_root(profile_flag: str | None) -> Path:
 
 
 def find_local(target: str, custom_dir: Path | None, profile: str | None) -> Path | None:
-    if target.endswith(".jsonl"):
+    if is_transcript_path(target):
         # Keep the path omp opens, not the target of an archive symlink: SQL keys are paths.
         path = Path(os.path.abspath(target))
         return path if path.is_file() else None
@@ -108,12 +119,13 @@ def sql(dsn: str, query: str) -> list[str]:
     return [line for line in result.stdout.splitlines() if line]
 
 
-def indexed_paths(dsn: str, sid: str) -> list[Path]:
+def indexed_paths(dsn: str, sid: str, *, prefix: bool = False) -> list[Path]:
     return [
         Path(cast(str, json.loads(line)))
         for line in sql(dsn, "SELECT to_json(f.path) FROM public.omp_session_files_ids i "
                         + "JOIN public.omp_session_files f USING (path) "
-                        + f"WHERE i.session_id = {quote(sid)};")
+                        + (f"WHERE i.session_id LIKE {quote(sid + '%')};" if prefix
+                           else f"WHERE i.session_id = {quote(sid)};"))
     ]
 
 
@@ -206,20 +218,81 @@ def project_dirs(cwd: Path, root: Path) -> list[Path]:
     return list(dict.fromkeys(dirs))
 
 
-def collect_roots(dirs: list[Path]) -> dict[Path, str]:
+def collect_roots(dirs: list[Path], prefixes: tuple[str, ...] = ()) -> dict[Path, str]:
     roots: dict[Path, str] = {}
     for directory in dirs:
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
-                    if (match := NAME.fullmatch(entry.name)) and entry.is_file():
+                    if (match := NAME.fullmatch(entry.name)) and (
+                            not prefixes or match[1].startswith(prefixes)) and entry.is_file():
                         roots[Path(entry.path)] = match[1]
         except FileNotFoundError:
             continue
     return roots
 
 
+def import_hint(dsn_file: str, selector: str) -> str:
+    helper = shlex.quote(str(Path(__file__).resolve()))
+    return f"OMP_SESSION_SQL_DSN_FILE={shlex.quote(dsn_file)} {helper} adopt {shlex.quote(selector)}"
 
+
+def resolve_imports(dsn: str, dsn_file: str, root: Path, dirs: list[Path],
+                    cwd: Path, selectors: list[str]) -> dict[Path, str]:
+    prefixes = tuple({key.lower() for key in selectors if is_id_prefix(key.lower())})
+    index: dict[Path, str] = {}
+    if prefixes:
+        buckets = set(dirs)
+        if root.is_dir():
+            buckets.update(path for path in root.iterdir() if path.is_dir())
+        index = collect_roots(sorted(buckets), prefixes)
+    selected: dict[Path, str] = {}
+    for key in dict.fromkeys(selectors):
+        if is_transcript_path(key):
+            path = Path(os.path.abspath(cwd / key))
+            if path.is_file():
+                if match := NAME.fullmatch(path.name):
+                    selected[path] = match[1]
+                else:
+                    sid = load_importer().header_session_id(str(path))
+                    if sid and re.fullmatch(UUID, sid):
+                        selected[path] = sid
+                    else:
+                        print(f"omp-session-adopt: {path} does not have a valid session ID", file=sys.stderr)
+                continue
+            if store_rows(dsn, [path]):
+                continue
+        elif key.lower() in prefixes:
+            prefix = key.lower()
+            matches = [(path, sid) for path, sid in index.items() if sid.startswith(prefix)]
+            if len(matches) > 1:
+                names = ", ".join(str(path) for path, _ in matches)
+                print(f"omp-session-adopt: ambiguous local prefix {key}: {names}; "
+                      + f"to import a specific copy use {import_hint(dsn_file, '<transcript-path>')}", file=sys.stderr)
+                continue
+            if matches:
+                path, sid = matches[0]
+                selected[path] = sid
+                continue
+            if indexed_paths(dsn, prefix, prefix=not re.fullmatch(UUID, prefix)):
+                continue
+        else:
+            continue  # A continue argument can also be a prompt.
+        print(f"omp-session-adopt: local transcript {key} not found; "
+              + f"to import it when available run {import_hint(dsn_file, key)}", file=sys.stderr)
+    return selected
+
+
+def recent_roots(roots: dict[Path, str]) -> dict[Path, str]:
+    cutoff = time.time_ns() - 14 * 86_400 * 1_000_000_000
+    recent: dict[Path, str] = {}
+    for path, sid in roots.items():
+        try:
+            if path.stat().st_mtime_ns >= cutoff:
+                recent[path] = sid
+        except FileNotFoundError:
+            continue
+    return recent
 
 
 def tree_stats(root: Path) -> dict[Path, os.stat_result]:
@@ -452,6 +525,7 @@ class Arguments(argparse.Namespace):
     session_root: Path | None = None
     moved_index: Path | None = None
     dry_run: bool = False
+    include: list[str] | None = None
 
 
 def main() -> int:
@@ -463,6 +537,7 @@ def main() -> int:
     _ = parser.add_argument("--session-root", type=Path)
     _ = parser.add_argument("--moved-index", type=Path)
     _ = parser.add_argument("--dry-run", action="store_true")
+    _ = parser.add_argument("--include", action="append")
     args = parser.parse_intermixed_args(namespace=Arguments())
     try:
         if args.mode == "locate":
@@ -489,7 +564,13 @@ def main() -> int:
             else:
                 dirs = ([Path(os.path.abspath(args.session_dir))] if args.session_dir
                         else project_dirs(Path(args.target), root))
-            counts = prepare(dsn, collect_roots(dirs), index, args.dry_run)
+            local_roots = collect_roots(dirs)
+            if args.mode == "prepare":
+                local_roots = recent_roots(local_roots)
+                local_roots.update(resolve_imports(
+                    dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [],
+                ))
+            counts = prepare(dsn, local_roots, index, args.dry_run)
             if args.dry_run:
                 print(json.dumps(counts))
             else:

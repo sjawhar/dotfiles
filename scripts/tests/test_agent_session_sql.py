@@ -46,6 +46,7 @@ fi
 ''')
     executable(tmp_path / "bin/omp", '''#!/bin/bash
 printf '%s\\n' "${OMP_SESSION_STORAGE:-files}" "${OMP_SESSION_SQL_DSN_FILE:-none}" "${OMP_SESSION_SQL_CREATE_TABLE:-unset}" "${OMP_SESSION_EXCLUSIVE:-unset}"
+printf '%s\\0' "$@" >"$ROWS.argv"
 ''')
     executable(tmp_path / "bin/psql", '''#!/usr/bin/python3
 import hashlib, json, os, re, sys
@@ -251,11 +252,36 @@ def test_newer_sql_row_is_not_overwritten_when_launching(launch: Fixture) -> Non
         assert contents[str(transcript)] == stored
 
 
-def test_launch_does_not_search_other_buckets_for_uuid_arguments(launch: Fixture) -> None:
-    run, _, _, _, rows, _ = launch
-    got = run("--continue", "--model", "openai/gpt-4o", SID, PI_CODING_AGENT_SESSION_DIR="")
+@pytest.mark.parametrize("selector", ["prefix", "id", "path"])
+def test_explicit_selector_adopts_an_old_tree_across_buckets(launch: Fixture, selector: str) -> None:
+    run, _, transcript, child, rows, _ = launch
+    old = transcript.stat().st_mtime_ns - 30 * 86_400 * 1_000_000_000
+    os.utime(transcript, ns=(old, old))
+    target = {"prefix": SID[:8], "id": SID, "path": str(transcript)}[selector]
+    got = run("--resume", target, PI_CODING_AGENT_SESSION_DIR="")
     assert got.returncode == 0, got.stderr
-    assert rows.read_text() == "{}"
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+    assert rows.with_suffix(".json.argv").read_bytes().split(b"\0")[:-1] == [b"--resume", target.encode()]
+
+
+def test_background_adoption_only_imports_recent_trees(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    old = transcript.stat().st_mtime_ns - 15 * 86_400 * 1_000_000_000
+    os.utime(transcript, ns=(old, old))
+    sid = "01b1f00d-0000-7000-8000-00000000a003"
+    recent = transcript.with_name(transcript.name.replace(SID, sid))
+    _ = recent.write_text(transcript.read_text().replace(SID, sid))
+    got = run()
+    assert got.returncode == 0, got.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(recent)}
+    assert transcript.is_file()
+
+
+def test_missing_explicit_tree_reports_the_import_command(launch: Fixture) -> None:
+    run, _, _, _, _, _ = launch
+    target = "01b1f00d-0000-7000-8000-00000000a088"
+    got = run("--resume", target, PI_CODING_AGENT_SESSION_DIR="")
+    assert "not found" in got.stderr and f"omp-session-adopt.py adopt {target}" in got.stderr
 
 
 @pytest.mark.parametrize("args", [("-p", "--", SID), ("--no-session",), ("--fresh",)])
