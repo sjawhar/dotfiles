@@ -412,7 +412,13 @@ fzf = "0.75.0"
 gh = "2.106.1"  # was "latest"; 2.98.0 truncated `gh run view --log` at a 64 KiB line
 glow = "3.1.0"
 jq = "1.8.2"
-neovim = "0.12.7"
+# neovim from aqua, not the registry's first backend, vfox:jdx/vfox-neovim. mise embeds that
+# vfox plugin, so ~/.mise/plugins/neovim never exists, and a vfox exec_env cache counts as fresh
+# only while every file it depends on exists (mise v2026.10.11, crates/mise-util/src/cache.rs:463
+# and src/backend/vfox.rs:941). The cache was never fresh: every shim call on sami-devbox (jq,
+# python3, kubectl ...) rewrote one file into one folder, and on 2026-12-21 that folder's lock
+# froze sessions and made each shim call take 5-30 s (dispatch://INFRA-3530).
+"aqua:neovim/neovim" = "0.12.7"
 ripgrep = "16.0.0"
 rust = "1.98.0"
 starship = "1.28.0"
