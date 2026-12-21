@@ -903,7 +903,9 @@ class AgentClean(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual(notification["program"], "agent-clean")
         self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/failed/[0-9a-f.]+$")
-        self.assertRegex(notification["summary"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp failed\. It removed 0")
+        self.assertRegex(notification["summary"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp "
+                         r"\(refused: it reads what every process holds, as root, and this run is not root; "
+                         r"1 failure\) failed\. It removed 0")
         self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
         self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
         lines = log.read_text(encoding="utf-8").splitlines()
@@ -1242,7 +1244,7 @@ class AgentClean(unittest.TestCase):
         r = subprocess.run([sys.executable, str(SCRIPT), "buck2"], env={**self.env, "AGENT_CLEAN_BUCK_ROOTS": "src"},
                            cwd=self.root, capture_output=True, text=True, timeout=300, check=False)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("AGENT_CLEAN_BUCK_ROOTS: src is not an absolute path", r.stdout + r.stderr)
+        self.assertIn("root is not absolute: AGENT_CLEAN_BUCK_ROOTS contains 'src'", r.stdout + r.stderr)
         self.assertNotIn("would remove", r.stdout)
 
     def test_an_unknown_step_is_refused(self) -> None:
@@ -1601,6 +1603,25 @@ class DockerVolumes(unittest.TestCase):
         self.assertEqual(code, 0, out.getvalue())
         self.assertEqual([a for a in after if a[:2] in (["docker", "inspect"], ["docker", "image"])], [], out.getvalue())
 
+    def test_logging_a_docker_failure_does_not_turn_it_into_a_budget_stop(self) -> None:
+        step = self.m.Step("docker", True)
+        spent = False
+        say = self.m.say
+
+        def slow_journal(line: str) -> None:
+            nonlocal spent
+            if "error from daemon" in line:
+                spent = True  # the deadline passes while the journal writes the diagnostic
+            say(line)
+
+        result = subprocess.CompletedProcess(["docker", "builder", "prune"], 1, "", "error from daemon")
+        with mock.patch.object(self.m, "run", return_value=result) as run, \
+                mock.patch.object(self.m.BUDGET, "spent", side_effect=lambda: spent), \
+                mock.patch.object(self.m, "say", side_effect=slow_journal), contextlib.redirect_stdout(io.StringIO()):
+            self.m.step_docker(step)
+        self.assertFalse(step.ok)
+        self.assertEqual(run.call_count, 1)
+
     def test_no_volume_inspect_starts_after_the_budget_runs_out_in_the_first_list(self) -> None:
         # Sol's check of 30fbefe6: the first `docker volume inspect` started whatever the budget, so a
         # slow first dangling list could be followed by a new call of up to 10 minutes.
@@ -1700,6 +1721,130 @@ class DockerVolumes(unittest.TestCase):
         self.assertIn("keep volume a-fails: docker volume rm failed: Error response from daemon: remove a-fails: "
                       "input/output error", said)
         self.assertFalse(step.ok)
+
+    def test_volume_rm_reports_a_timeout_or_a_launch_error(self) -> None:
+        _ = self.volume("idle3", 3)
+        real_run = subprocess.run
+        args = ["docker", "volume", "rm", "idle3"]
+        for failure, expected in (
+            (subprocess.TimeoutExpired(args, 600), "timed out after 600 s"),
+            (OSError(errno.EACCES, "Permission denied", "docker"),
+             "could not start: [Errno 13] Permission denied: 'docker'"),
+        ):
+            with self.subTest(failure=failure):
+                def run(command: list[str], **kwargs: Any) -> Any:
+                    if command == args:
+                        raise failure
+                    return real_run(command, **kwargs)
+
+                with mock.patch.object(subprocess, "run", side_effect=run):
+                    step, said = self.run_step(True)
+                self.assertFalse(step.ok)
+                self.assertIn(f"keep volume idle3: docker volume rm failed: {expected}", said)
+
+    def test_volume_docker_queries_replace_the_file_walk_progress(self) -> None:
+        _ = self.volume("idle3", 3)
+        real_run = self.m.run
+        progress: list[str] = []
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            if args[:2] == ["docker", "volume"]:
+                progress.append(self.m.DOING.what)
+            return real_run(args, **kwargs)
+
+        with mock.patch.object(self.m, "run", side_effect=run):
+            step, said = self.run_step(True)
+        self.assertTrue(step.ok, said)
+        self.assertEqual(progress, ["docker-volumes: listing unused volumes",
+                                    "docker-volumes: inspecting volumes",
+                                    "docker-volumes: checking whether volume idle3 is still unused",
+                                    "docker-volumes: removing volume idle3"])
+
+    def test_failed_steps_alert_with_the_first_cause_and_failure_count(self) -> None:
+        for name in ("a-fails", "b-fails", "c-kept"):
+            _ = self.volume(name, 3)
+        env = {"STUB_DOCKER_DANGLING": "a-fails b-fails c-kept",
+               "STUB_DOCKER_VOLUMES_JSON": json.dumps(self.volumes),
+               "STUB_DOCKER_RM_FAIL": "a-fails b-fails", "STUB_DOCKER_IN_USE": "c-kept",
+               "STUB_DOCKER_FAIL": "ps-a", "AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_DISKS": ""}
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "alerted", return_value="") as post, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = self.m.run_steps(["docker-volumes", "docker"], True, [], True, time.time(), {})
+        self.assertEqual(code, 1)
+        self.assertEqual(post.call_count, 1)
+        summary = post.call_args.args[1]
+        self.assertIn("docker-volumes (docker volume rm failed: Error response from daemon: "
+                      "remove a-fails: input/output error (volume a-fails); 2 failures)", summary)
+        self.assertIn("docker (docker ps -a failed: stub docker: ps-a failed; 1 failure)", summary)
+        self.assertNotIn("b-fails", summary)
+        self.assertNotIn("c-kept", summary)
+
+    def test_a_long_first_cause_leaves_room_for_later_failed_steps(self) -> None:
+        staged = self.root / ("s" * 220)
+        destination = self.root / ("d" * 160)
+        staged.mkdir()
+        destination.mkdir()
+
+        def put_back(step: Any) -> None:
+            cause = self.m.restore(str(staged), str(destination))
+            self.assertIsNotNone(cause)
+            step.fail(cause)
+
+        def fail_query(step: Any) -> None:
+            raise OSError(f"{step.name} could not read the mount table: {'x' * 600}")
+
+        env = {"AGENT_CLEAN_NOTIFY": "1", "AGENT_CLEAN_DISKS": ""}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": put_back, "docker": fail_query}), \
+                mock.patch.object(self.m, "alerted", return_value="") as post, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = self.m.run_steps(["session-tmp", "docker"], False, [], True, time.time(), {})
+        self.assertEqual(code, 1)
+        summary = post.call_args.args[1]
+        self.assertIn("session-tmp (cannot restore staged directory: File exists", summary)
+        self.assertIn("docker (OSError: docker could not read the mount table:", summary)
+        self.assertEqual(summary.count("; 1 failure)"), 2)
+        self.assertIn("`journalctl -u agent-clean`", summary)
+        self.assertLessEqual(len(summary), 600)
+
+    def test_the_same_guard_failure_fits_in_one_alert_for_all_steps(self) -> None:
+        guarded = ["go-caches", "bazel", "buck2", "worktrees", "session-tmp", "scratch-mktemp", "stale-tmp"]
+        scan = self.m.Scan()
+        scan.finish()
+        env = {"AGENT_CLEAN_NOTIFY": "1", "STUB_DOCKER_FAIL": "ps-a volume-ls"}
+        with mock.patch.dict(os.environ, env), mock.patch.dict(self.m.STEPS, dict.fromkeys(guarded, self.m.live_read)), \
+                mock.patch.object(self.m, "scan_processes", return_value=scan), \
+                mock.patch.object(self.m, "box_uid", return_value=1000), \
+                mock.patch.object(self.m, "free_space", return_value={"/mnt/scratch": (0, 1), "/mnt/nvme": (0, 1)}), \
+                mock.patch.object(self.m, "alerted", return_value="") as post, contextlib.redirect_stdout(io.StringIO()):
+            code = self.m.run_steps([*guarded, "docker", "docker-volumes"], False, [], True, time.time(), {})
+        self.assertEqual(code, 1)
+        self.assertEqual(post.call_count, 1)
+        summary = post.call_args.args[1]
+        self.assertIn("go-caches, bazel, buck2, worktrees, session-tmp, scratch-mktemp, stale-tmp "
+                      "(the read of /proc is blind: under ", summary)
+        self.assertIn("; 1 failure each)", summary)
+        self.assertIn("docker (docker ps -a failed: stub docker: ps-a failed; 1 failure)", summary)
+        self.assertIn("docker-volumes (docker volume ls failed: stub docker: volume-ls failed; 1 failure)", summary)
+        self.assertIn("/mnt/scratch 0 GiB free; /mnt/nvme 0 GiB free", summary)
+
+    def test_a_crowded_alert_prioritizes_distinct_failure_causes(self) -> None:
+        steps = [self.m.Step(name, False) for name in self.m.STEPS if name != "docker-volumes"]
+        for pid, step in enumerate(steps, 100):
+            step.fail(f"could not read process map for {pid}")
+        volume_step = self.m.Step("docker-volumes", False)
+        with mock.patch.dict(os.environ, {"PATH": str(self.root / "missing")}), contextlib.redirect_stdout(io.StringIO()):
+            self.m.step_docker_volumes(volume_step)
+        with mock.patch.object(self.m, "alerted", return_value="") as post, contextlib.redirect_stdout(io.StringIO()):
+            _ = self.m.notice([*steps, volume_step], False, ["/mnt/nvme 1 GiB free", "/mnt/scratch 2 GiB free"], 300,
+                              "/var/lib/agent-clean/log.jsonl", time.time())
+        summary = post.call_args.args[1]
+        for pid, step in enumerate(steps, 100):
+            self.assertIn(f"{step.name} (could not read process map for {pid}; 1×)", summary)
+        self.assertIn("docker-volumes (could not start: [Errno 2]", summary)
+        self.assertIn("2 disks under 300 GiB", summary)
+        self.assertIn("`journalctl -u agent-clean`", summary)
+        self.assertLessEqual(len(summary), 600)
 
     def test_a_volume_whose_mountpoint_is_missing_or_unreadable_is_kept_and_the_run_exits_0(self) -> None:
         # One odd volume must not fail every run, and tell the box-health lead, every 6 hours. The run
@@ -5754,7 +5899,7 @@ class InProcess(unittest.TestCase):
         out = io.StringIO()
         # Whatever checked the old name before the rename saw nothing: the directory came right after.
         with mock.patch("os.path.lexists", return_value=False), contextlib.redirect_stdout(out):
-            self.assertFalse(self.m.restore(str(q), str(name)))
+            self.assertIn("File exists", self.m.restore(str(q), str(name)))
         self.assertEqual(os.readlink(f"/proc/{p.pid}/cwd"), str(name))
         self.assertTrue(q.exists())
         self.assertIn(f"FAILED to rename {q} back to {name}", out.getvalue())
@@ -6120,6 +6265,53 @@ class InProcess(unittest.TestCase):
             self.assertTrue((d / "sub" / "f").exists(), said)
         self.assertEqual(self.staged(), [])
         self.assertIn("session-tmp: stopped by Terminated: SIGTERM from a test", said)
+
+    def test_an_interrupted_guard_alerts_before_a_failed_move_back(self) -> None:
+        root, (x,) = self.session_folders("x")
+
+        def read(step: Any, **kwargs: Any) -> Any:
+            if not x.exists():  # just after staging, another process uses the old name
+                x.mkdir()
+                (x / "precious").touch()
+                raise self.m.Terminated("SIGTERM from a test")
+            return self.guard
+
+        env = {"AGENT_CLEAN_SESSION_ROOTS": str(root), "AGENT_CLEAN_NOTIFY": "1"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "live_read", side_effect=read), \
+                mock.patch.object(self.m, "alerted", return_value="") as post, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = self.m.run_steps(["session-tmp", "docker"], True, [], True, time.time(), {})
+        self.assertEqual(code, 1)
+        self.assertTrue((x / "precious").exists())
+        [staged] = self.staged()
+        self.assertTrue((staged / "sub" / "f").exists())
+        self.assertIn("File exists", out.getvalue())
+        self.assertIn("session-tmp (Terminated: SIGTERM from a test; 2 failures)", post.call_args.args[1])
+
+    def test_a_pressure_stop_alerts_before_a_failed_move_back(self) -> None:
+        root, (x,) = self.session_folders("x")
+        check = self.m.PACER.check
+
+        def pause_after_staging() -> bool:
+            if not x.exists():
+                x.mkdir()
+                (x / "precious").touch()
+                self.pressure(70.0)
+            return check()
+
+        env = {"AGENT_CLEAN_SESSION_ROOTS": str(root), "AGENT_CLEAN_NOTIFY": "1"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "PRESSURE_WAIT", 0), \
+                mock.patch.object(self.m.PACER, "check", side_effect=pause_after_staging), \
+                mock.patch.object(self.m, "alerted", return_value="") as post, contextlib.redirect_stdout(out):
+            code = self.m.run_steps(["session-tmp", "docker"], True, [], True, time.time(), {})
+        self.assertEqual(code, 1)
+        self.assertTrue((x / "precious").exists())
+        [staged] = self.staged()
+        self.assertTrue((staged / "sub" / "f").exists())
+        self.assertIn("File exists", out.getvalue())
+        self.assertIn("session-tmp (paused out on memory pressure; 2 failures)", post.call_args.args[1])
 
     def test_a_folder_whose_rm_began_is_finished_by_the_next_run_and_never_moved_back(self) -> None:
         # A SIGTERM during x's rm: x is part removed. Right before its rm a staged folder takes a name
@@ -6990,7 +7182,7 @@ class InProcess(unittest.TestCase):
         real_remove = self.m.remove
 
         def remove(path: str, *args: Any, **kwargs: Any) -> Any:
-            return False if kwargs.get("name") == str(trees / "b") else real_remove(path, *args, **kwargs)
+            return "test rm failed" if kwargs.get("name") == str(trees / "b") else real_remove(path, *args, **kwargs)
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
@@ -7050,7 +7242,7 @@ class InProcess(unittest.TestCase):
             if kwargs.get("name") == str(trees / "b"):
                 if drop_git:
                     (Path(path) / ".git").unlink()  # the rm got as far as b's .git
-                return False
+                return "test rm failed"
             return real_remove(path, *args, **kwargs)
 
         out = io.StringIO()
@@ -7074,7 +7266,7 @@ class InProcess(unittest.TestCase):
         real_remove = self.m.remove
 
         def remove(path: str, *args: Any, **kwargs: Any) -> Any:
-            return False if kwargs.get("name") == str(b) else real_remove(path, *args, **kwargs)
+            return "test rm failed" if kwargs.get("name") == str(b) else real_remove(path, *args, **kwargs)
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
@@ -7191,7 +7383,7 @@ class InProcess(unittest.TestCase):
             return why
 
         def remove(path: str, *args: Any, **kwargs: Any) -> Any:
-            return False if kwargs.get("name") == str(trees / "a-swap") else real_remove(path, *args, **kwargs)
+            return "test rm failed" if kwargs.get("name") == str(trees / "a-swap") else real_remove(path, *args, **kwargs)
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
@@ -7261,6 +7453,21 @@ class InProcess(unittest.TestCase):
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
         self.assertEqual(self.records(main), ["b"], out)
+
+    def test_bazel_shared_cache_fails_closed_when_the_mount_table_cannot_be_read(self) -> None:
+        root = self.root / "bazel"
+        cache = root / "cache"
+        cache.mkdir(parents=True)
+        step = self.m.Step("bazel", True)
+        why = ("unknown", "the mount table cannot be read: input/output error")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), \
+                mock.patch.object(self.m, "bazel_running", return_value=None), \
+                mock.patch.object(self.m, "mounts_inside", return_value=why), contextlib.redirect_stdout(io.StringIO()):
+            self.m.step_bazel(step)
+        self.assertTrue(cache.is_dir())
+        self.assertFalse(step.ok)
+        self.assertEqual(step.failures, 1)
+        self.assertIn(why[1], step.error)
 
     def test_bazel_judges_an_output_base_by_its_staged_pid_file(self) -> None:
         # Review of 76c5d6b5: after the move, the output base's own check read the pid file at the old
@@ -7421,7 +7628,7 @@ class InProcess(unittest.TestCase):
         named.mkdir()
         cases: dict[str, tuple[Path, Callable[[], Any], Callable[[Any], None]]] = {
             "an rm counts it removed": (gone, lambda: self.m.remove(str(gone), True),
-                                        lambda r: self.assertFalse(r)),
+                                        lambda r: self.assertIn("cannot tell whether it is gone", r)),
             "Bazel takes no pid file for none": (pid_file, lambda: self.m.bazel_running(str(base)),
                                                  lambda r: self.assertEqual(r[0] if r else None, "unknown")),
             "outside takes it for no symlink": (self.root, lambda: self.m.outside(str(self.root / "x"), str(self.root)),
@@ -7820,8 +8027,8 @@ class InProcess(unittest.TestCase):
         main, trees = self.worktrees("a", "b")
         real_restore = self.m.restore
 
-        def restore(q: str, name: str) -> bool:
-            return False if name == str(trees / "b") else real_restore(q, name)
+        def restore(q: str, name: str) -> str | None:
+            return "test restore failed" if name == str(trees / "b") else real_restore(q, name)
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             if quiet:  # the read after the move holds b
@@ -8396,7 +8603,7 @@ class InProcess(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual(notification["program"], "agent-clean")
         self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/failed/[0-9a-f.]+$")
-        self.assertIn("session-tmp (paused out on memory pressure) failed", notification["summary"])
+        self.assertIn("session-tmp (paused out on memory pressure; 1 failure) failed", notification["summary"])
         self.assertEqual(line["told"], notification["summary"])
 
     def test_a_busy_process_that_never_settles_keeps_what_it_holds_and_stops_nothing_else(self) -> None:
@@ -8484,7 +8691,7 @@ class InProcess(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual(notification["program"], "agent-clean")
         self.assertRegex(notification["key"], rf"^agent-clean/{re.escape(HOST)}/failed/[0-9a-f.]+$")
-        self.assertIn("session-tmp (OSError: a live process's stat failed) failed", notification["summary"])
+        self.assertIn("session-tmp (OSError: a live process's stat failed; 1 failure) failed", notification["summary"])
         self.assertEqual(line["told"], notification["summary"])
 
     def test_a_run_whose_leftovers_did_not_go_back_posts_as_failed(self) -> None:
