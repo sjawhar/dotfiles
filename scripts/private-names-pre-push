@@ -12,7 +12,8 @@
 # A merge only needs a patch for paths whose entries differ from every parent. Compare those
 # paths with the first parent's entries. A matching line from another parent still refuses the merge, even if public.
 # The scan excludes commits reachable from the destination's old tip or default branch.
-# Exclusions trust local tracking refs. Exempting a finding requires a live destination ref.
+# A large range also tries to exclude other tracked branches whose advertised tips are local.
+# The initial range trusts local tracking refs. Further exclusions and exemptions need live tips.
 # Findings in ref names or tag annotations still refuse. A scan error always refuses.
 # `gitleaks git` can return 0 when its git process fails. Treat an ERR or FTL line as an error.
 # gitleaks always reads a .gitleaksignore at the checkout's root, and has no switch to stop it; the
@@ -85,6 +86,45 @@ known_commits() {
   printf '%s^{commit}\n' "${tips[@]}" |
     GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' |
     awk '$2 == "commit" { print "^" $1 }'
+}
+
+read_live_refs() {
+  local -a limit=()
+  local proof_url
+  if [[ -n $1 ]]; then limit=("$1" --kill-after=1s 20s); fi
+  shift
+  # The recognized network URLs name the same public repository. Use its HTTPS URL so
+  # this proof does not need credentials or trust a URL rewrite from the pushing clone.
+  case $url in
+    /*|file:///*) proof_url=$url ;;
+    *) proof_url=https://github.com/cybermonklabs/legion.git ;;
+  esac
+  in_view env -u GIT_SSL_NO_VERIFY GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_TERMINAL_PROMPT=0 "${limit[@]}" git ls-remote "$proof_url" "$@"
+}
+
+wide_refs=untried
+narrow_with_live_refs() {
+  local timer
+  timer=$(command -v timeout || command -v gtimeout) || return
+  if [[ $wide_refs == untried ]]; then
+    wide_refs=failed
+    read_live_refs "$timer" 'refs/heads/*' > "$scratch/wide-refs" || return
+    wide_refs=ready
+  fi
+  [[ $wide_refs == ready ]] || return 1
+  # Use the live tip, not the tracker. It may have advanced since the last fetch.
+  git for-each-ref --format='%(refname)' "refs/remotes/$remote/" > "$scratch/tracked-refs" || return
+  awk -v prefix="refs/remotes/$remote/" -v width="${#zero}" '
+    FILENAME == ARGV[1] { tracked["refs/heads/" substr($0, length(prefix) + 1)] = 1; next }
+    NF != 2 || $1 !~ /^[0-9a-f]+$/ || length($1) != width || $2 !~ /^refs\/heads\// { exit 1 }
+    $2 in tracked && !seen[$1]++ { print $1 }
+  ' "$scratch/tracked-refs" "$scratch/wide-refs" |
+    GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' |
+    awk '$2 == "commit" { print "^" $1 }' > "$scratch/wide-excludes" || return
+  [[ -s $scratch/wide-excludes ]] || return 1
+  GIT_NO_LAZY_FETCH=1 "$timer" --kill-after=1s 20s git rev-list --parents "$@" --stdin \
+    < "$scratch/wide-excludes"
 }
 
 gitleaks_flags=(--no-banner --no-color --redact --verbose --log-level=warn --config="$rules")
@@ -286,39 +326,62 @@ commit_finding() {
 }
 
 verify_commit_findings() {
-  local commit row oid tracking ref proof_url advertised live
-  local -A candidates=() tracked_tips=() tracked_names=() wanted=() advertised_tips=()
-  for commit in "${!commits_with_findings[@]}"; do
-    row=$(GIT_NO_LAZY_FETCH=1 git for-each-ref --contains "$commit" --count=1 \
-      --format='%(objectname) %(refname)' "refs/remotes/$remote/") || return
-    if [[ -z $row ]]; then finding=1; continue; fi
-    read -r oid tracking <<< "$row"
-    ref=${tracking#"refs/remotes/$remote/"}
-    if [[ $ref != HEAD ]]; then ref=refs/heads/$ref; fi
-    candidates[$commit]=$ref
-    tracked_tips[$commit]=$oid
-    tracked_names[$commit]=$tracking
-    wanted[$ref]=1
-  done
+  local commit rows oid tracking ref advertised live present kind pair
+  local -A wanted=() advertised_tips=() proven=() needed=() available=() tried=()
+  {
+    for commit in "${!commits_with_findings[@]}"; do
+      rows=$(GIT_NO_LAZY_FETCH=1 git for-each-ref --contains "$commit" \
+        --format='%(objectname) %(refname)' "refs/remotes/$remote/") || return
+      if [[ -z $rows ]]; then finding=1; continue; fi
+      while read -r oid tracking; do
+        ref=${tracking#"refs/remotes/$remote/"}
+        if [[ $ref != HEAD ]]; then ref=refs/heads/$ref; fi
+        wanted[$ref]=1
+        printf '%s %s %s %s\n' "$commit" "$oid" "$tracking" "$ref" || return
+      done <<< "$rows"
+    done
+  } > "$scratch/finding-candidates"
   ((${#wanted[@]})) || return 0
-  # The recognized network URLs name the same public repository. Use its HTTPS URL so
-  # this proof does not need credentials or trust a URL rewrite from the pushing clone.
-  case $url in
-    /*|file:///*) proof_url=$url ;;
-    *) proof_url=https://github.com/cybermonklabs/legion.git ;;
+  case $wide_refs in
+    ready) advertised=$(cat "$scratch/wide-refs") || return ;;
+    failed) return 1 ;;
+    *) advertised=$(read_live_refs "" "${!wanted[@]}") || return ;;
   esac
-  advertised=$(in_view env -u GIT_SSL_NO_VERIFY GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    GIT_TERMINAL_PROMPT=0 git ls-remote "$proof_url" "${!wanted[@]}") || return
   while read -r oid ref; do
     [[ -n $ref && ${wanted[$ref]-} && $oid =~ ^[0-9a-f]+$ && ${#oid} == "${#zero}" ]] || continue
     advertised_tips[$ref]=$oid
   done <<< "$advertised"
-  for commit in "${!candidates[@]}"; do
-    ref=${candidates[$commit]}
+  while read -r commit oid tracking ref; do
     live=${advertised_tips[$ref]-}
-    if [[ -n $live ]] && { [[ $live == "${tracked_tips[$commit]}" ]] ||
-      GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "$commit" "$live" 2> /dev/null; }; then
-      printf 'private-names: finding in %s is already public on %s.\n' "$commit" "${tracked_names[$commit]}" >&2
+    if [[ -n $live && $live == "$oid" && ! ${proven[$commit]-} ]]; then proven[$commit]=$tracking; fi
+  done < "$scratch/finding-candidates"
+
+  # Try ancestry only for findings without an exact live match and tips already held here.
+  while read -r commit oid tracking ref; do
+    live=${advertised_tips[$ref]-}
+    if [[ ! ${proven[$commit]-} && -n $live ]]; then needed[$live]=1; fi
+  done < "$scratch/finding-candidates"
+  if ((${#needed[@]})); then
+    present=$(printf '%s\n' "${!needed[@]}" |
+      GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)') || return
+    while read -r oid kind; do
+      if [[ $kind == commit ]]; then available[$oid]=1; fi
+    done <<< "$present"
+    while read -r commit oid tracking ref; do
+      live=${advertised_tips[$ref]-}
+      [[ ! ${proven[$commit]-} && -n $live && ${available[$live]-} ]] || continue
+      pair="$commit $live"
+      [[ ! ${tried[$pair]-} ]] || continue
+      tried[$pair]=1
+      if GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "$commit" "$live" 2> /dev/null; then
+        proven[$commit]=$tracking
+      fi
+    done < "$scratch/finding-candidates"
+  fi
+
+  for commit in "${!commits_with_findings[@]}"; do
+    if [[ ${proven[$commit]-} ]]; then
+      printf 'private-names: finding in %s is already public on %s.\n' "$commit" "${proven[$commit]}" >&2
     else
       finding=1
     fi
@@ -512,6 +575,15 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     echo "private-names: could not list the commits $local_ref would send, so nothing was sent to $shown." >&2
     exit 1
   }
+  # Keep the common small push off the wide walk. Command substitution strips
+  # the final newline, so 32 separators means more than 32 commits.
+  if ((tracks_destination)) && [[ $sent == *$'\n'* ]]; then
+    separators=${sent//[!$'\n']/}
+    if ((${#separators} >= 32)) &&
+      narrow_with_live_refs "$local_oid" "${exclude[@]}" > "$scratch/narrowed" 2> /dev/null; then
+      sent=$(< "$scratch/narrowed")
+    fi
+  fi
   local_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$local_oid") || {
     echo "private-names: could not read $local_ref, so nothing was sent to $shown." >&2
     exit 1

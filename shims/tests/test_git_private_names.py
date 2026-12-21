@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 from functools import cache
@@ -495,6 +496,43 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assertNotIn("already public on", refused.stderr)
         self.assert_remote_absent("stale")
 
+    def test_a_finding_is_exempt_when_any_containing_tracking_ref_is_current(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.commit("public change")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-q", "--amend", "-m", "zebracorn-fixture")
+        planted = self.ok("git", "rev-parse", "HEAD")
+        _ = self.ok("git", "push", "--no-verify", "origin", "HEAD:refs/heads/aa-stale", "HEAD:refs/heads/zz-current")
+        remote_only = self.ok("git", f"--git-dir={self.remote}", "-c", "commit.gpgSign=false",
+                              "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "Remote-only rewrite")
+        absent = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", remote_only)
+        self.assertNotEqual(absent.returncode, 0, absent.stdout)
+        _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "refs/heads/aa-stale", remote_only, planted)
+        self.assertEqual(self.ok("git", "rev-parse", "refs/remotes/origin/aa-stale"), planted)
+        self.assert_remote_tip(remote_only, "aa-stale")
+
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        reused = self.run_command("git", "push", "origin", "HEAD:refs/heads/reused")
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertIn("already public on refs/remotes/origin/zz-current", reused.stderr)
+        self.assert_remote_tip(planted, "reused")
+        events = trace.read_text(encoding="utf-8")
+        self.assertEqual(self.patch_scan_commits(events), {planted})
+        self.assertFalse('"--remotes=origin"' in events, "the test must exercise the small range")
+        queries = [line for line in events.splitlines() if '"event":"start"' in line and ',"ls-remote",' in line
+                   and '"refs/heads/aa-stale"' in line and '"refs/heads/zz-current"' in line]
+        self.assertEqual(len(queries), 1, "the candidate refs must share one live lookup")
+
+        _ = self.ok("git", "update-ref", "-d", "refs/remotes/origin/reused")
+        _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "refs/heads/zz-current", remote_only, planted)
+        refused = self.run_command("git", "push", "origin", "HEAD:refs/heads/unproven")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertNotIn("already public on", refused.stderr)
+        self.assert_remote_absent("unproven")
+
     def test_git_refuses_private_content_and_pushes_clean_content_with_local_hook(self) -> None:
         self.install_rules()
         _ = write_executable(self.repo / ".git" / "hooks" / "pre-push", "#!/bin/sh\necho 'local pre-push ran' >&2\n")
@@ -714,6 +752,173 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "guarded", "origin/five:refs/heads/topic")
         self.assert_remote_tip(tip, "topic")
 
+    def merge_with_published_side_history(self) -> str:
+        _ = self.commit("base")
+        _ = self.ok(
+            "bash", "-o", "pipefail", "-ec",
+            'base=$(git rev-parse HEAD)\n'
+            + '{ for ((i = 0; i < 33; i++)); do\n'
+            + '    printf "commit refs/heads/side\\ncommitter Fixture <fixture@example.com> now\\ndata 0\\n\\n"\n'
+            + '    if ((i == 0)); then printf "from %s\\n" "$base"; fi\n'
+            + '    printf "\\n"\n'
+            + 'done; } | git fast-import --date-format=now --quiet\n'
+            + 'git push -q --no-verify origin main side\n'
+            + 'git switch -qc topic main\n'
+            + 'git -c commit.gpgSign=false merge -q --no-ff --no-edit side',
+            "published-side-history",
+        )
+        self.assertEqual(self.ok("git", "rev-list", "--count", "origin/side", "^origin/main"), "33")
+        return self.commit("clean merge resolution", amend=True)
+
+    def patch_scan_commits(self, events: str) -> set[str]:
+        scans = [line for line in events.splitlines() if '"event":"start"' in line
+                 and ',"log","-p",' in line and '"--no-walk"' in line]
+        self.assertTrue(scans, "the hook did not run a patch scan")
+        return {field for line in scans for field in line.split('"') if re.fullmatch(r"[0-9a-f]{40}", field)}
+
+    def test_a_wide_range_excludes_a_published_side_branch_but_still_refuses_new_content(self) -> None:
+        self.install_rules()
+        merge = self.merge_with_published_side_history()
+        planted = self.commit("zebracorn-fixture")
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        refused = self.run_command("git", "push", "origin", "topic")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertIn(planted, refused.stdout + refused.stderr)
+        self.assert_remote_absent("topic")
+        self.assertEqual(self.patch_scan_commits(trace.read_text(encoding="utf-8")), {merge, planted})
+
+    def test_a_wide_range_keeps_history_without_its_tracking_ref(self) -> None:
+        self.install_rules()
+        merge = self.merge_with_published_side_history()
+        side = set(self.ok("git", "rev-list", "side", "^main").splitlines())
+        _ = self.ok("git", "update-ref", "-d", "refs/remotes/origin/side")
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        _ = self.ok("git", "push", "origin", "topic")
+        self.assert_remote_tip(merge, "topic")
+        events = trace.read_text(encoding="utf-8")
+        self.assertEqual(self.patch_scan_commits(events), side | {merge})
+        self.assertEqual(self.wide_remote_queries(events), 1)
+
+    def wide_remote_queries(self, events: str) -> int:
+        query = f',"ls-remote",{dumps(str(self.remote))},"refs/heads/*"'
+        return sum('"event":"start"' in line and query in line for line in events.splitlines())
+
+    def append_wide_history(self, branch: str, commits: int) -> None:
+        _ = self.ok(
+            "bash", "-o", "pipefail", "-ec",
+            'base=$(git rev-parse HEAD)\n'
+            + '{ for ((i = 0; i < $2; i++)); do\n'
+            + '    printf "commit refs/heads/%s\\ncommitter Fixture <fixture@example.com> now\\ndata 0\\n\\n" "$1"\n'
+            + '    if ((i == 0)); then printf "from %s\\n" "$base"; fi\n'
+            + '    printf "\\n"\n'
+            + 'done; } | git fast-import --date-format=now --quiet',
+            "append-wide-history", branch, str(commits),
+        )
+
+    def assert_a_wide_push_still_refuses(self, branch: str, commits: int, planted: str) -> None:
+        self.append_wide_history(branch, commits)
+        self.assertEqual(self.ok("git", "rev-list", "--count", branch, "^main"), str(commits + 1))
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        refused = self.run_command("git", "push", "origin", branch)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assertIn(planted, refused.stdout + refused.stderr)
+        self.assert_remote_absent(branch)
+        events = trace.read_text(encoding="utf-8")
+        self.assertIn(planted, self.patch_scan_commits(events))
+        self.assertEqual(self.wide_remote_queries(events), 1)
+        queries = f',"ls-remote",{dumps(str(self.remote))},'
+        live_queries = [line for line in events.splitlines() if '"event":"start"' in line and queries in line]
+        self.assertEqual(len(live_queries), 1, "the findings check must reuse the wide walk's live tips")
+
+    def test_a_wide_range_does_not_exclude_a_stale_rewritten_branch(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok("git", "switch", "-qc", "prior")
+        planted = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "push", "--no-verify", "origin", "prior")
+        _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "refs/heads/prior", base, planted)
+        self.assertEqual(self.ok("git", "rev-parse", "refs/remotes/origin/prior"), planted)
+        self.assert_remote_tip(base, "prior")
+        self.assert_a_wide_push_still_refuses("wide-stale", 41, planted)
+
+    def test_a_wide_range_does_not_exclude_a_fabricated_tracking_ref(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok("git", "switch", "-qc", "local-only")
+        planted = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "update-ref", "refs/remotes/origin/forged", planted)
+        self.assert_remote_absent("forged")
+        self.assert_a_wide_push_still_refuses("wide-forged", 44, planted)
+
+    def test_a_wide_range_uses_the_live_tip_instead_of_a_fabricated_tip_for_a_real_branch(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main", "main:refs/heads/scratch")
+        _ = self.ok("git", "switch", "-qc", "local-only")
+        planted = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "update-ref", "refs/remotes/origin/scratch", planted, base)
+        self.assert_remote_tip(base, "scratch")
+        self.assert_a_wide_push_still_refuses("wide-forged-tip", 40, planted)
+
+    def test_a_wide_range_excludes_an_advanced_live_tip_already_present_locally(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok("git", "switch", "-qc", "prior")
+        planted = self.commit("zebracorn-fixture")
+        _ = self.ok("git", "push", "--no-verify", "origin", "prior")
+        advanced = self.commit("public change")
+        _ = self.ok("git", "push", "--no-verify", "origin", "prior")
+        # Keep the object the push transferred, but simulate a tracker that has not caught up.
+        _ = self.ok("git", "update-ref", "refs/remotes/origin/prior", planted, advanced)
+        self.assertEqual(self.ok("git", "rev-parse", "refs/remotes/origin/prior"), planted)
+        self.assert_remote_tip(advanced, "prior")
+        self.append_wide_history("wide-public", 40)
+        expected = set(self.ok("git", "rev-list", "wide-public", f"^{advanced}").splitlines())
+        self.assertEqual(len(expected), 40)
+        self.assertEqual(self.ok("git", "rev-list", "--count", "wide-public", "^main"), "42")
+        trace = self.tmpdir / "git-trace.json"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        _ = self.ok("git", "push", "origin", "wide-public")
+        self.assert_remote_tip(self.ok("git", "rev-parse", "wide-public"), "wide-public")
+        events = trace.read_text(encoding="utf-8")
+        self.assertEqual(self.patch_scan_commits(events), expected)
+        self.assertEqual(self.wide_remote_queries(events), 1)
+
+    def test_a_timed_out_wide_walk_cannot_hide_a_new_commit(self) -> None:
+        self.install_rules()
+        merge = self.merge_with_published_side_history()
+        side = set(self.ok("git", "rev-list", "side", "^main").splitlines())
+        planted = self.commit("zebracorn-fixture")
+        timeout = write_executable(
+            self.root / "bin" / "timeout",
+            '#!/bin/sh\n'
+            + 'case " $* " in\n'
+            + '  *" git $TIMEOUT_COMMAND "*) : > "$WIDE_TIMEOUT_USED"; printf "%s\\n" "$INCOMPLETE_RANGE"; exit 124 ;;\n'
+            + 'esac\n'
+            + f'exec {shlex.quote(str(real_binary("timeout")))} "$@"\n',
+        )
+        self.env["INCOMPLETE_RANGE"] = merge
+        self.env["PATH"] = f"{timeout.parent}{os.pathsep}{self.env['PATH']}"
+        for command in ("ls-remote", "rev-list"):
+            with self.subTest(command=command):
+                used = self.tmpdir / f"{command}-timeout-used"
+                trace = self.tmpdir / f"{command}-trace.json"
+                self.env.update(TIMEOUT_COMMAND=command, WIDE_TIMEOUT_USED=str(used), GIT_TRACE2_EVENT=str(trace))
+                refused = self.run_command("git", "push", "origin", "topic")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+                self.assert_remote_absent("topic")
+                self.assertTrue(used.is_file(), f"the wide walk did not reach {command}")
+                self.assertEqual(self.patch_scan_commits(trace.read_text(encoding="utf-8")), side | {merge, planted})
+
     def test_a_push_does_not_walk_thousands_of_other_remote_tracking_refs(self) -> None:
         self.install_rules()
         main = self.commit("zebracorn-fixture")
@@ -733,6 +938,8 @@ class PrivateNamesPushTest(BoundedTestCase):
         events = trace.read_text(encoding="utf-8")
         self.assertIn('"rev-list"', events)
         self.assertFalse('"--remotes=origin"' in events, "the commit walk enumerated unrelated tracking refs")
+        self.assertEqual(self.wide_remote_queries(events), 0)
+        self.assertEqual(self.patch_scan_commits(events), {tip})
 
     def test_git_refuses_private_content_added_to_an_octopus_merge(self) -> None:
         self.install_rules()
