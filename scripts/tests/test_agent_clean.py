@@ -8980,6 +8980,28 @@ class ParallelProcScan(unittest.TestCase):
         scan.finish()
         return scan
 
+    def require_root_statx(self) -> None:
+        """Check the kernel capability independently of the shortcut under test."""
+        m = self.m
+        statx = getattr(m.LIBC, "statx", None)
+        if statx is None:
+            self.skipTest("statx is unavailable")
+        fd = os.open("/", os.O_PATH | os.O_CLOEXEC)
+        try:
+            for dirfd, path, flags in ((-100, b"/", 0), (fd, b"", 0x1000)):
+                data = m.ctypes.create_string_buffer(256)
+                if statx(dirfd, path, flags, 0x1101, m.ctypes.byref(data)) != 0:
+                    self.skipTest("statx cannot inspect this mount root")
+                raw = data.raw
+                mask = int.from_bytes(raw[0:4], sys.byteorder)
+                attributes = int.from_bytes(raw[8:16], sys.byteorder)
+                attributes_mask = int.from_bytes(raw[56:64], sys.byteorder)
+                if mask & 0x1101 != 0x1101 or not attributes_mask & 0x2000 or not attributes & 0x2000:
+                    self.skipTest("statx does not report this mount root's identity")
+        finally:
+            os.close(fd)
+
+
     def test_parallel_process_results_match_serial_including_exit_and_errors(self) -> None:
         for fault in ("", "gone", "unreadable"):
             with self.subTest(fault=fault):
@@ -8992,6 +9014,248 @@ class ParallelProcScan(unittest.TestCase):
                 else:
                     self.assertEqual(parallel.problems, [])
                 self.assertIsNotNone(parallel.user_of(str(self.candidate)))
+
+    def test_repeated_host_root_names_do_not_reopen_the_root_for_each_lookup(self) -> None:
+        m = self.m
+        self.require_root_statx()
+        names, opens = [0], [0]
+        real_names, real_open = m.Scan.names_of, m.os.open
+        lock = threading.Lock()
+
+        def names_of(scan: Any, path: str) -> Any:
+            if path == "/":
+                with lock:
+                    names[0] += 1
+            return real_names(scan, path)
+
+        def open_path(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path == "/":
+                with lock:
+                    opens[0] += 1
+            return int(real_open(path, flags, *args, **kwargs))
+
+        with mock.patch.object(m.Scan, "names_of", names_of), mock.patch.object(m.os, "open", side_effect=open_path):
+            scan = self.read_snapshot(4)
+        self.assertEqual(scan.problems, [])
+        self.assertIn("/", scan.held)
+        self.assertGreater(names[0], opens[0], (names, opens))
+
+    def root_fixture(self) -> tuple[Any, Any]:
+        self.require_root_statx()
+        m = self.m
+        scan, root = m.Scan(), m.RootHandle()
+        scan.root_handle = root
+        self.addCleanup(root.close)
+        _ = scan.names_of("/")
+        self.assertGreaterEqual(root.fd, 0, "a verified root must be eligible")
+        return scan, root
+
+    def test_root_handle_falls_back_for_a_changed_or_unverifiable_mount(self) -> None:
+        m = self.m
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        scan, root = self.root_fixture()
+        real_statx, real_open = m.STATX, m.os.open
+        self.assertIsNotNone(root.current())  # An unchanged, verified mount is eligible.
+
+        for failure in ("missing-inode", "missing-mount-id", "missing-type", "unknown-root",
+                        "not-root", "not-directory", "different-device", "different-inode",
+                        "different-mount", "statx-error", "no-statx"):
+            with self.subTest(failure=failure):
+                def probe(dirfd: int, path: bytes, flags: int, mask: int, out: Any) -> int:
+                    if failure == "statx-error":
+                        raise OSError(errno.EIO, "statx failed")
+                    result = int(real_statx(dirfd, path, flags, mask, out))
+                    if result == 0 and path == b"/":
+                        info = m.ctypes.cast(out, m.ctypes.POINTER(m.RootStatx)).contents
+                        if failure == "missing-inode":
+                            info.mask &= ~0x0100
+                        elif failure == "missing-mount-id":
+                            info.mask &= ~0x1000
+                        elif failure == "missing-type":
+                            info.mask &= ~0x0001
+                        elif failure == "unknown-root":
+                            info.attributes_mask &= ~m.STATX_ATTR_MOUNT_ROOT
+                        elif failure == "not-root":
+                            info.attributes &= ~m.STATX_ATTR_MOUNT_ROOT
+                        elif failure == "not-directory":
+                            info.mode = stat.S_IFREG
+                        elif failure == "different-device":
+                            info.dev_minor += 1
+                        elif failure == "different-inode":
+                            info.ino += 1
+                        elif failure == "different-mount":
+                            info.mount_id += 1
+                    return result
+
+                def open_path(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+                    return int(real_open(str(replacement) if path == "/" else path, flags, *args, **kwargs))
+
+                with mock.patch.object(m, "STATX", None if failure == "no-statx" else probe), \
+                        mock.patch.object(m.os, "open", side_effect=open_path):
+                    names = scan.names_of("/")
+                self.assertIn(str(replacement), names, failure)
+                self.assertEqual(scan.problems, [], failure)
+
+    def test_root_handle_requires_the_descriptor_to_be_a_verified_mount_root(self) -> None:
+        m = self.m
+        _ = self.root_fixture()  # The same descriptor is eligible before the injected failures.
+        real_statx = m.STATX
+        for failure in ("unknown-root", "not-root", "missing-mount-id", "missing-inode", "missing-type"):
+            with self.subTest(failure=failure):
+                root = m.RootHandle()
+                fd = os.open("/", os.O_PATH | os.O_CLOEXEC)
+                try:
+                    st = os.fstat(fd)
+
+                    def probe(dirfd: int, path: bytes, flags: int, mask: int, out: Any) -> int:
+                        result = int(real_statx(dirfd, path, flags, mask, out))
+                        if result == 0 and path == b"":
+                            info = m.ctypes.cast(out, m.ctypes.POINTER(m.RootStatx)).contents
+                            if failure == "unknown-root":
+                                info.attributes_mask &= ~m.STATX_ATTR_MOUNT_ROOT
+                            elif failure == "not-root":
+                                info.attributes &= ~m.STATX_ATTR_MOUNT_ROOT
+                            elif failure == "missing-mount-id":
+                                info.mask &= ~0x1000
+                            elif failure == "missing-inode":
+                                info.mask &= ~0x0100
+                            elif failure == "missing-type":
+                                info.mask &= ~0x0001
+                        return result
+
+                    with mock.patch.object(m, "STATX", side_effect=probe):
+                        self.assertFalse(root.capture(fd, st), failure)
+                    self.assertEqual(root.fd, -1)
+                finally:
+                    if root.fd >= 0:
+                        root.close()
+                    else:
+                        os.close(fd)
+
+    def test_root_handle_rejects_descriptor_identity_mismatch(self) -> None:
+        m = self.m
+        _ = self.root_fixture()  # A correctly identified mount root is eligible.
+        for field in ("device", "inode"):
+            with self.subTest(field=field):
+                root = m.RootHandle()
+                fd = os.open("/", os.O_PATH | os.O_CLOEXEC)
+                try:
+                    st = os.fstat(fd)
+                    key = (st.st_dev + (field == "device"), st.st_ino + (field == "inode"), 123)
+                    with mock.patch.object(root, "identity", return_value=key):
+                        self.assertFalse(root.capture(fd, st), field)
+                finally:
+                    if root.fd >= 0:
+                        root.close()
+                    else:
+                        os.close(fd)
+
+    def test_root_handle_never_stands_for_a_nonroot_path(self) -> None:
+        scan, _ = self.root_fixture()
+        target = self.root / "target" / "nested"
+        target.mkdir(parents=True)
+        reference = self.root / "reference"
+        reference.symlink_to(target)
+        names = scan.names_of(str(reference / ".."))
+        self.assertIn(str(target.parent), names)
+        self.assertNotIn("/", names)
+
+    def test_root_handle_reads_its_current_name_on_each_occurrence(self) -> None:
+        m = self.m
+        scan, root = self.root_fixture()
+        first, second = str(self.root / "first"), str(self.root / "second")
+        real_readlink = m.os.readlink
+        names = iter((first, second))
+
+        def readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+            if path == f"/proc/self/fd/{root.fd}":
+                return next(names)
+            return str(real_readlink(path, *args, **kwargs))
+
+        with mock.patch.object(m.os, "readlink", side_effect=readlink):
+            scan.add("/", "named")
+            scan.add("/", "tree")
+        self.assertIn(first, scan.held)
+        self.assertIn(second, scan.held)
+        self.assertIn(second, scan.trees)
+
+    def test_root_handle_keeps_the_inode_when_its_name_cannot_be_read(self) -> None:
+        m = self.m
+        scan, root = self.root_fixture()
+        st = os.fstat(root.fd)
+        real_readlink = m.os.readlink
+
+        for err in (errno.ENAMETOOLONG, errno.ENOENT, errno.EACCES):
+            with self.subTest(err=err):
+                scan.reached.clear()
+
+                def readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+                    if path == f"/proc/self/fd/{root.fd}":
+                        raise OSError(err, os.strerror(err))
+                    return str(real_readlink(path, *args, **kwargs))
+
+                with mock.patch.object(m.os, "readlink", side_effect=readlink):
+                    names = scan.names_of("/")
+                self.assertIn("/", names)
+                self.assertIn((st.st_dev, st.st_ino), scan.reached)
+                self.assertEqual(scan.problems, [])
+
+    def test_a_root_handle_that_cannot_be_statted_uses_a_fresh_lookup(self) -> None:
+        m = self.m
+        scan, root = self.root_fixture()
+        st = os.fstat(root.fd)
+        real_fstat = m.os.fstat
+
+        def fstat(fd: int) -> os.stat_result:
+            if fd == root.fd:
+                raise OSError(errno.EBADF, "stale descriptor")
+            return real_fstat(fd)
+
+        scan.reached.clear()
+        with mock.patch.object(m.os, "fstat", side_effect=fstat):
+            names = scan.names_of("/")
+        self.assertIn("/", names)
+        self.assertIn((st.st_dev, st.st_ino), scan.reached)
+        self.assertEqual(scan.problems, [])
+
+    def test_a_replaced_root_descriptor_uses_a_fresh_lookup(self) -> None:
+        m = self.m
+        scan, root = self.root_fixture()
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        replacement_stat = os.stat(replacement)
+        real_fstat, real_open = m.os.fstat, m.os.open
+
+        def fstat(fd: int) -> os.stat_result:
+            return replacement_stat if fd == root.fd else real_fstat(fd)
+
+        def open_path(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            return int(real_open(str(replacement) if path == "/" else path, flags, *args, **kwargs))
+
+        with mock.patch.object(m.os, "fstat", side_effect=fstat), \
+                mock.patch.object(m.os, "open", side_effect=open_path):
+            names = scan.names_of("/")
+        self.assertIn(str(replacement), names)
+        self.assertEqual(scan.problems, [])
+
+    def test_root_handle_closes_after_a_process_read_fails(self) -> None:
+        m = self.m
+        handles: list[Any] = []
+
+        def read(scan: Any, *args: Any, **kwargs: Any) -> None:
+            scan.add("/", "tree")
+            handles.append(scan.root_handle)
+            raise OSError(errno.EIO, "process read failed")
+
+        scan = m.Scan()
+        with mock.patch.object(m, "read_whole", side_effect=read):
+            m.scan_host(scan, workers=1)
+        self.assertTrue(scan.problems)
+        self.assertTrue(handles)
+        self.assertTrue(all(handle is not None and handle.fd == -1 for handle in handles))
+        self.assertIsNone(scan.root_handle)
+
 
     def test_default_worker_count_is_bounded_by_cpu_and_32(self) -> None:
         for cpus, expected in ((None, 1), (1, 1), (8, 1), (16, 2), (64, 8), (288, 32), (1024, 32)):

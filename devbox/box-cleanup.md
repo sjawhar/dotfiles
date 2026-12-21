@@ -127,6 +127,14 @@ cannot be read blocks only the directories at, under or above the host paths its
 show: each is kept, logged with what blocked it, and the rest go on. A host process that cannot be
 read, or one whose namespace's mounts cannot be read, keeps everything its step would remove.
 
+Within one process read, an exact `/` lookup may reuse its open handle only when `statx` identifies
+both the handle and a fresh lookup of `/` as the same mount root, device and inode. Each use reads
+the handle's current name again. If any field or mount-root attribute is unavailable or differs,
+the ordinary lookup runs instead; no other path uses this shortcut
+(`test_root_handle_falls_back_for_a_changed_or_unverifiable_mount`,
+`test_root_handle_never_stands_for_a_nonroot_path`,
+`test_root_handle_reads_its_current_name_on_each_occurrence`).
+
 Processes are read in bounded batches, with at most 32 workers and one worker per eight available
 CPUs, rounded down (at least one). Their results are merged before the network namespace tables are
 read. A batch that returns without reading all its assigned process IDs makes the read incomplete.

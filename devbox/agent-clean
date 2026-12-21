@@ -1038,6 +1038,8 @@ class Scan:
         self.overran = False
         # The pid of the child that ran the read (scan_processes), 0 when none ran.
         self.reader = 0
+        # A verified handle for exact "/" lookups, scoped to one process read.
+        self.root_handle: RootHandle | None = None
 
     def release_netns(self) -> None:
         """Close every handle on a network namespace the scan holds."""
@@ -1214,20 +1216,28 @@ class Scan:
         only)."""
         names: dict[str, os.stat_result | None] = {os.path.normpath(path): None}
         reached = path
-        while True:
-            try:
-                fd = os.open(reached, os.O_PATH | os.O_CLOEXEC)
-                break
-            except OSError as e:
-                if names_nothing(e, reached) and reached != "/":
-                    reached = os.path.dirname(reached.rstrip("/")) or "/"  # as spelled: it can appear only under what is there
-                    continue
-                if not (not ROOT and isinstance(e, PermissionError)):
-                    self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
-                return names
+        root_handle = self.root_handle if path == "/" else None
+        cached_st = root_handle.current() if root_handle is not None else None
+        borrowed = cached_st is not None
+        if borrowed:
+            assert root_handle is not None
+            fd = root_handle.fd
+        else:
+            while True:
+                try:
+                    fd = os.open(reached, os.O_PATH | os.O_CLOEXEC)
+                    break
+                except OSError as e:
+                    if names_nothing(e, reached) and reached != "/":
+                        reached = os.path.dirname(reached.rstrip("/")) or "/"  # as spelled
+                        continue
+                    if not (not ROOT and isinstance(e, PermissionError)):
+                        self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
+                    return names
         real = ""
+        st: os.stat_result | None = None
         try:
-            st = os.fstat(fd)
+            st = cached_st if cached_st is not None else os.fstat(fd)
             try:
                 real = os.readlink(f"/proc/self/fd/{fd}")  # the one resolution: the kernel's own name for it
                 why = None if real.startswith("/") and not real.endswith(" (deleted)") else f"the kernel names it {real}"
@@ -1237,7 +1247,14 @@ class Scan:
             self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
             return names
         finally:
-            os.close(fd)
+            if not borrowed:
+                kept = False
+                try:
+                    kept = root_handle is not None and st is not None and root_handle.capture(fd, st)
+                finally:
+                    if not kept:
+                        os.close(fd)
+        assert st is not None  # an fstat error returned above
         # What the lookup opened is held by its device and inode, whatever the kernel names it: a handle
         # reached through another process's root or an fd link is named from that process's mount
         # namespace, and an absolute name alone never places it on the host.
@@ -2876,8 +2893,14 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         return add if own_view == view else adder(own_view, task)
                     reads += 1
                     scan.restless = []
-                    read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0],
-                               foreign(view, src))
+                    root_handle = RootHandle()
+                    scan.root_handle = root_handle
+                    try:
+                        read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0],
+                                   foreign(view, src))
+                    finally:
+                        scan.root_handle = None
+                        root_handle.close()
                     if settling[0]:  # what it was seen to hold, in every read, is held by inode
                         before = len(scan.inodes)
                         for key, why in seen.items():
@@ -3301,6 +3324,78 @@ LIBC = ctypes.CDLL(None, use_errno=True)
 LIBC.syscall.restype = ctypes.c_long
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
+
+STATX = getattr(LIBC, "statx", None)
+if STATX is not None:
+    STATX.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p)
+    STATX.restype = ctypes.c_int
+AT_EMPTY_PATH = 0x1000
+STATX_ROOT_FIELDS = 0x1000 | 0x0100 | 0x0001  # mount ID, inode and file type
+STATX_ATTR_MOUNT_ROOT = 0x2000
+
+
+class RootStatx(ctypes.Structure):
+    """The Linux statx layout, including the mount-root attribute and mount ID."""
+
+    _fields_ = [("mask", ctypes.c_uint32), ("block_size", ctypes.c_uint32), ("attributes", ctypes.c_uint64),
+                ("nlink", ctypes.c_uint32), ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32),
+                ("mode", ctypes.c_uint16), ("spare0", ctypes.c_uint16), ("ino", ctypes.c_uint64),
+                ("size", ctypes.c_uint64), ("blocks", ctypes.c_uint64), ("attributes_mask", ctypes.c_uint64),
+                ("times", ctypes.c_ubyte * 64), ("rdev_major", ctypes.c_uint32), ("rdev_minor", ctypes.c_uint32),
+                ("dev_major", ctypes.c_uint32), ("dev_minor", ctypes.c_uint32), ("mount_id", ctypes.c_uint64),
+                ("spare", ctypes.c_ubyte * 104)]
+
+
+class RootHandle:
+    """An exact host-root handle for one process read; never a cache of a resolved name."""
+
+    def __init__(self) -> None:
+        self.fd = -1
+        self.key: tuple[int, int, int] | None = None
+        self.buffer: RootStatx | None = None
+
+    def identity(self, dirfd: int, path: bytes, flags: int) -> tuple[int, int, int] | None:
+        """The device, inode and mount ID of a verified mount root, or None when unknown."""
+        if STATX is None:
+            return None
+        if self.buffer is None:
+            self.buffer = RootStatx()
+        info = self.buffer
+        try:
+            if STATX(dirfd, path, flags, STATX_ROOT_FIELDS, ctypes.byref(info)) != 0:
+                return None
+        except OSError:
+            return None
+        if (info.mask & STATX_ROOT_FIELDS != STATX_ROOT_FIELDS
+                or not info.attributes_mask & STATX_ATTR_MOUNT_ROOT
+                or not info.attributes & STATX_ATTR_MOUNT_ROOT or not stat.S_ISDIR(info.mode)):
+            return None
+        return os.makedev(info.dev_major, info.dev_minor), int(info.ino), int(info.mount_id)
+
+    def capture(self, fd: int, st: os.stat_result) -> bool:
+        """Keep FD only when descriptor-based statx identifies this mount's root."""
+        if self.fd >= 0:
+            return False
+        key = self.identity(fd, b"", AT_EMPTY_PATH)
+        if key is None or key[:2] != (st.st_dev, st.st_ino):
+            return False
+        self.fd, self.key = fd, key
+        return True
+
+    def current(self) -> os.stat_result | None:
+        """Reuse the handle only when a new lookup of / finds the same mount root."""
+        if self.fd < 0 or self.key is None or self.identity(AT_FDCWD, b"/", 0) != self.key:
+            return None
+        try:
+            st = os.fstat(self.fd)
+        except OSError:
+            return None
+        return st if (st.st_dev, st.st_ino) == self.key[:2] else None
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
 
 OPENAT2 = 437  # the syscall's number on x86_64 and aarch64 alike (asm-generic)
