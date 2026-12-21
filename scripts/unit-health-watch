@@ -60,6 +60,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -203,9 +204,9 @@ DEFAULT_REBOOT_WINDOW = Path("/mnt/durable/sami/restart-registry/reboot-window")
 DEFAULT_TRANSCRIPTS = Path.home() / ".omp/agent/sessions"
 
 
-def log(message: str) -> None:
+def log(message: str, *, stderr: bool = False) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    print(f"{stamp} {message}", flush=True)
+    print(f"{stamp} {message}", file=sys.stderr if stderr else sys.stdout, flush=True)
 
 
 def iso(epoch: float | None) -> str:
@@ -657,6 +658,28 @@ def run_command(argv: list[str], timeout: float = 60.0) -> str:
     return done.stdout
 
 
+def user_command(argv: list[str], timeout: float = 60.0) -> str | None:
+    """Read the user manager; a failed or empty response is unknown."""
+    try:
+        done = subprocess.run(
+            argv,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f"  user manager read failed ({' '.join(argv[:3])}): {error}", stderr=True)
+        return None
+    if done.returncode != 0 or not done.stdout.strip():
+        why = f"exit {done.returncode}" if done.returncode != 0 else "empty output"
+        log(f"  user manager read failed ({' '.join(argv[:3])}): {why}", stderr=True)
+        return None
+    return done.stdout
+
+
 def system_command(argv: list[str], timeout: float = 60.0) -> str | None:
     """Read system state with non-interactive sudo; failure is unknown, not an empty result."""
     try:
@@ -675,12 +698,14 @@ def system_command(argv: list[str], timeout: float = 60.0) -> str | None:
 
 
 def show(units: list[str], properties: list[str], system: bool = False) -> dict[str, dict[str, list[str]]] | None:
-    """Systemd properties by unit id; None means a privileged read failed."""
+    """Systemd properties by unit id; None means the manager read failed."""
     if not units:
         return {}
     argv = ["systemctl", *([] if system else ["--user"]), "show", "-p", ",".join(properties), "--", *units]
-    out = system_command(argv) if system else run_command(argv)
-    if out is None:
+    out = system_command(argv) if system else user_command(argv)
+    if out is None or not out.strip():
+        if system:
+            log("  system manager read failed (systemctl show)", stderr=True)
         return None
     found: dict[str, dict[str, list[str]]] = {}
     for block in out.split("\n\n"):
@@ -691,6 +716,41 @@ def show(units: list[str], properties: list[str], system: bool = False) -> dict[
                 props.setdefault(key, []).append(value)
         if props.get("Id"):
             found[props["Id"][0]] = props
+
+    def incomplete(name: str) -> bool:
+        props = found.get(name, {})
+        load = first(props, "LoadState")
+        if not load:
+            return True
+        if load != "loaded":
+            return False
+        # systemctl omits the unused timer schedule array; the other judgment fields
+        # must be present even when their value is empty.
+        optional = {"TimersMonotonic", "TimersCalendar", "Documentation", "Conditions"}
+        if any(key not in props for key in properties if key not in optional):
+            return True
+        if "ActiveState" in properties and not first(props, "ActiveState"):
+            return True
+        if name.endswith(".timer") and "Unit" in properties:
+            return (
+                not first(props, "Unit")
+                or "UnitFileState" not in props
+                or not (first(props, "TimersMonotonic") or first(props, "TimersCalendar"))
+            )
+        if name.endswith(".service") and "Type" in properties:
+            if not first(props, "Type"):
+                return True
+            if first(props, "ActiveState") in RUNNING_STATES:
+                return not (
+                    parse_when(first(props, "ExecMainStartTimestamp"))
+                    or parse_when(first(props, "InactiveExitTimestamp"))
+                )
+        return False
+
+    if any(incomplete(name) for name in units):
+        scope = "system" if system else "user"
+        log(f"  {scope} manager read failed (systemctl show): missing unit data", stderr=True)
+        return None
     return found
 
 
@@ -817,17 +877,19 @@ SERVICE_PROPS = [
 ]
 
 
-def timer_names() -> list[str]:
-    """Every timer systemd has loaded, and every enabled timer unit file, which catches one that
-    is enabled but was never loaded or was stopped."""
+def timer_names() -> list[str] | None:
+    """Every loaded or enabled user timer, or None when either listing failed."""
     names: set[str] = set()
-    for line in run_command(
+    timers = user_command(
         ["systemctl", "--user", "list-timers", "--all", "--no-legend", "--plain"]
-    ).splitlines():
+    )
+    if timers is None:
+        return None
+    for line in timers.splitlines():
         for word in line.split():
             if word.endswith(".timer"):
                 names.add(word)
-    for line in run_command(
+    files = user_command(
         [
             "systemctl",
             "--user",
@@ -836,7 +898,10 @@ def timer_names() -> list[str]:
             "--no-legend",
             "--plain",
         ]
-    ).splitlines():
+    )
+    if files is None:
+        return None
+    for line in files.splitlines():
         parts = line.split()
         # A template file is not a timer that runs.
         if (
@@ -849,15 +914,22 @@ def timer_names() -> list[str]:
     return sorted(names)
 
 
-def discover() -> list[dict]:
-    """Every timer on this user manager, with its service and its period."""
-    timers = show(timer_names(), TIMER_PROPS) or {}
+def discover() -> list[dict] | None:
+    """Every user timer with its service and period, or None when discovery failed."""
+    names = timer_names()
+    if names is None:
+        return None
+    timers = show(names, TIMER_PROPS)
+    if timers is None:
+        return None
     services = show(
         sorted(
             {first(props, "Unit") for props in timers.values() if first(props, "Unit")}
         ),
         SERVICE_PROPS,
-    ) or {}
+    )
+    if services is None:
+        return None
     found = []
     for name, props in sorted(timers.items()):
         period, trigger = timer_period(props)
@@ -1451,19 +1523,24 @@ EXPECTED_PROPS = [
 ]
 
 
-def expected_state(entries: dict[str, dict], units: list[dict]) -> dict[str, dict]:
+def expected_state(entries: dict[str, dict], units: list[dict] | None) -> dict[str, dict]:
     """Read user timers from discovery and system timers from the system manager.
 
-    A user timer not found by discovery gets a separate show call, so a disabled timer is
-    distinguishable from one whose unit file is missing. A failed system read is unknown.
+    A missing user timer gets a separate show call, so a disabled timer is distinguishable
+    from one whose unit file is missing. A failed manager read is unknown for that scope.
     """
     user_names = [name for name, entry in entries.items() if entry.get("scope") != "system"]
     system_names = [name for name, entry in entries.items() if entry.get("scope") == "system"]
     found = {
-        unit["timer"]: dict(unit) for unit in units if unit["timer"] in user_names
+        unit["timer"]: dict(unit) for unit in (units or []) if unit["timer"] in user_names
     }
     missing_user = [name for name in user_names if name not in found]
-    user_props = show(missing_user, EXPECTED_PROPS) or {}
+    user_props = show(missing_user, EXPECTED_PROPS) if units is not None and missing_user else {}
+    user_failed = units is None or user_props is None
+    if user_failed:
+        for name in user_names:
+            found[name] = {"timer": name, "unknown": "user manager read failed", "user_read_failed": True}
+        missing_user = []
     system_props = show(system_names, TIMER_PROPS, system=True) if system_names else {}
     service_names = sorted({
         first(prop, "Unit") for prop in (system_props or {}).values() if first(prop, "Unit")
@@ -1471,21 +1548,21 @@ def expected_state(entries: dict[str, dict], units: list[dict]) -> dict[str, dic
     system_services = (
         show(service_names, SERVICE_PROPS, system=True) if service_names else {}
     ) if system_props is not None else None
-    for name in [*missing_user, *system_names]:
+    system_failed = system_props is None or system_services is None
+    if not system_failed:
+        system_failed = (
+            any(name not in system_props for name in system_names)
+            or any(name not in system_services for name in service_names)
+        )
+    if system_failed:
+        for name in system_names:
+            found[name] = {"timer": name, "unknown": "system manager read failed", "system_read_failed": True}
+    for name in [*missing_user, *([] if system_failed else system_names)]:
         is_system = name in system_names
-        props = system_props if is_system else user_props
-        if props is None or (is_system and name not in props):
-            found[name] = {"timer": name, "unknown": "systemctl could not be read with sudo -n"}
-            continue
+        props = (system_props if is_system else user_props) or {}
         prop = props.get(name, {})
         service_name = first(prop, "Unit")
-        if is_system and service_name and system_services is None:
-            found[name] = {"timer": name, "unknown": "service state could not be read with sudo -n"}
-            continue
         service = (system_services or {}).get(service_name, {}) if is_system else {}
-        if is_system and service_name and first(prop, "LoadState") == "loaded" and not service:
-            found[name] = {"timer": name, "unknown": "system service state was not returned"}
-            continue
         period, trigger = timer_period(prop) if prop else (None, "fires once")
         found[name] = {
             "timer": name,
@@ -1598,8 +1675,11 @@ def assess_completion(
             if scope == "system" else journal_records(services, now - lookback, now)
         )
         if records is None:
-            for unit in candidates:
-                unit["unknown"] = "system journal could not be read with sudo -n"
+            for unit in states.values():
+                if unit.get("scope") == scope:
+                    unit["unknown"] = "system journal could not be read with sudo -n"
+                    unit["system_read_failed"] = True
+                    findings.pop(unit["timer"], None)
             continue
         runs = runs_from_records(records)
         for unit in candidates:
@@ -1770,6 +1850,7 @@ def reading(
         "last_trigger": iso(unit.get("last_trigger")),
         "window": window,
         "on_failure": unit.get("on_failure") or [],
+        "unknown": unit.get("unknown"),
     }
     if counts:
         row.update(
@@ -1810,9 +1891,12 @@ def report_text(
     ]
     for row in rows:
         found = verdicts.get(row["service"]) or {}
-        verdict = "; ".join(HEADLINE[kind] for kind in KINDS if kind in found) or (
-            "UNKNOWN (calendar period)" if str(row.get("trigger") or "").startswith("unknown period:")
-            else "ok" if row.get("period") else "not periodic, not judged"
+        verdict = (
+            f"UNKNOWN ({row['unknown']})" if row.get("unknown") else
+            "; ".join(HEADLINE[kind] for kind in KINDS if kind in found) or (
+                "UNKNOWN (calendar period)" if str(row.get("trigger") or "").startswith("unknown period:")
+                else "ok" if row.get("period") else "not periodic, not judged"
+            )
         )
         if row.get("on_failure") and row.get("period"):
             verdict += f" (failed runs told by {' '.join(row['on_failure'])})"
@@ -2048,13 +2132,15 @@ def assess(
     now: float,
     live: bool,
     run_times: dict | None = None,
-) -> tuple[list[dict], dict, dict, dict]:
+) -> tuple[list[dict] | None, dict, dict, dict]:
     """(units, counts by service, findings by service, window start by service).
 
     `run_times` is the state file's cache of each unit's p99 run time (run_time_history); a
     report passes none and reads what it needs.
     """
     units = discover()
+    if units is None:
+        return None, {}, {}, {}
     # A `max_run=` in the expected list is the owner's own statement of how long a run of that
     # unit may take; it is carried on the unit so stuck_limit uses it (see stuck_limit).
     entries, _ = expected_timers(Path(options.expected))
@@ -2106,21 +2192,27 @@ def assess(
 
 
 def assess_expected(
-    options: argparse.Namespace, now: float, units: list[dict], live: bool,
+    options: argparse.Namespace, now: float, units: list[dict] | None, live: bool,
     first_seen: dict[str, float] | None = None,
 ) -> tuple[dict, dict, str]:
     """(expected timer states, their findings, list error)."""
     entries, error = expected_timers(Path(options.expected))
     states = expected_state(entries, units)
+    user_failed = units is None or any(unit.get("user_read_failed") for unit in states.values())
+    timer_found = judge_expected(states, now, options, live=live)
+    assess_completion(states, timer_found, now, live, first_seen)
+    system_failed = any(unit.get("system_read_failed") for unit in states.values())
     if first_seen is not None and live and not error:
         keep = {
             f"{unit.get('scope', 'user')}|{name}" for name, unit in states.items()
             if unit.get("unknown") or unit.get("unit_file_state") in ENABLED_STATES
         }
+        if user_failed:
+            keep.update(key for key in first_seen if key.startswith("user|"))
+        if system_failed:
+            keep.update(key for key in first_seen if key.startswith("system|"))
         for key in set(first_seen) - keep:
             first_seen.pop(key)
-    timer_found = judge_expected(states, now, options, live=live)
-    assess_completion(states, timer_found, now, live, first_seen)
     return states, timer_found, error
 
 
@@ -2140,8 +2232,13 @@ def run_once(options: argparse.Namespace) -> int:
         states, timer_found, list_error = assess_expected(
             options, now, units, live, first_seen
         )
+        user_failed = units is None or any(unit.get("user_read_failed") for unit in states.values())
+        if user_failed:
+            for unit in units or []:
+                unit["unknown"] = "user manager read failed"
+            findings = {}
         rows = [
-            reading(unit, counts.get(unit["service"]), now, options) for unit in units
+            reading(unit, counts.get(unit["service"]), now, options) for unit in (units or [])
         ]
         if options.json:
             print(
@@ -2171,22 +2268,34 @@ def run_once(options: argparse.Namespace) -> int:
     if not state.locked:
         log(f"another run holds {options.state}; skipping this period")
         return 0
-    run_times: dict = state.data.setdefault("run_times", {})
+    saved_run_times: dict = state.data.setdefault("run_times", {})
+    run_times = dict(saved_run_times)
     first_seen = state.data.setdefault("expected_first_seen", {})
     units, counts, findings, starts = assess(options, now, live, run_times)
     states, timer_found, list_error = assess_expected(
         options, now, units, live, first_seen
     )
+    user_failed = units is None or any(unit.get("user_read_failed") for unit in states.values())
+    system_failed = any(unit.get("system_read_failed") for unit in states.values())
+    if user_failed:
+        log("  user manager read failed: user timer findings are UNKNOWN")
+        for unit in units or []:
+            unit["unknown"] = "user manager read failed"
+        findings = {}
+    else:
+        state.data["run_times"] = run_times
+    units = units or []
     if list_error:
         log(f"the expected timer list {options.expected} could not be read: {list_error}")
     incidents: dict = state.data.setdefault("incidents", {})
-    by_service = {unit["service"]: unit for unit in units if unit.get("period")}
+    by_service = {unit["service"]: unit for unit in units if unit.get("period")} if not user_failed else {}
     unknown_services = {
         unit["service"] for unit in units
         if unit.get("trigger", "").startswith("unknown period:") and unit.get("service")
     }
-    for service in [name for name in run_times if name not in by_service and name not in unknown_services]:
-        run_times.pop(service)
+    if not user_failed:
+        for service in [name for name in run_times if name not in by_service and name not in unknown_services]:
+            run_times.pop(service)
     opened: dict[str, dict[str, str]] = {}
     opened_expected: dict[str, dict[str, str]] = {}
     cleared: list[str] = []
@@ -2224,6 +2333,7 @@ def run_once(options: argparse.Namespace) -> int:
             log(f"  {name}: UNKNOWN ({states[name]['unknown']})")
             continue
         for kind in EXPECTED_KINDS:
+            scope = states[name].get("scope", "user")
             key = f"{name}|{kind}"
             incident = incidents.get(key)
             if kind == "timer-no-completion" and states[name].get("completion_pending"):
@@ -2231,10 +2341,11 @@ def run_once(options: argparse.Namespace) -> int:
             why = (timer_found.get(name) or {}).get(kind)
             if why:
                 if not incident:
-                    incidents[key] = {"opened_at": now, "why": why}
+                    incidents[key] = {"opened_at": now, "why": why, "scope": scope}
                     opened_expected.setdefault(name, {})[kind] = why
                 else:
                     incident["why"] = why
+                    incident.setdefault("scope", scope)
             elif incident:
                 cleared.append(
                     f"{name} {HEADLINE[kind]} cleared after {human_time(now - incident['opened_at'])}"
@@ -2246,13 +2357,14 @@ def run_once(options: argparse.Namespace) -> int:
     for key in sorted(incidents):
         name, _, kind = key.partition("|")
         if kind in EXPECTED_KINDS:
-            if name not in states:
-                cleared.append(
-                    f"{name} {HEADLINE.get(kind, kind)} closed: it is no longer in {options.expected}"
-                )
+            scope = incidents[key].get("scope") or (states.get(name) or {}).get("scope") or "user"
+            readable = not user_failed if scope == "user" else not system_failed
+            retired = name not in states
+            if retired and readable:
+                cleared.append(f"{name} {HEADLINE.get(kind, kind)} closed: it is no longer in {options.expected}")
                 incidents.pop(key)
             continue
-        if name not in by_service and name not in unknown_services:
+        if not user_failed and name not in by_service and name not in unknown_services:
             cleared.append(
                 f"{name} {HEADLINE.get(kind, kind)} closed: no loaded timer starts this unit any more"
             )
@@ -2373,13 +2485,14 @@ def run_once(options: argparse.Namespace) -> int:
             state.data.pop("pending_alerts", None)
 
     state.data["last_run"] = now
-    state.data["last_summary"] = {
-        service: {
-            key: counts[service][key]
-            for key in ("started", "completed", "killed", "failed")
+    if not user_failed:
+        state.data["last_summary"] = {
+            service: {
+                key: counts[service][key]
+                for key in ("started", "completed", "killed", "failed")
+            }
+            for service in counts
         }
-        for service in counts
-    }
     state.commit(options)
 
     # Sessions nobody will restart. Separate from everything above: its own message per id, each
@@ -2390,9 +2503,9 @@ def run_once(options: argparse.Namespace) -> int:
         report_dead_sessions(state, options, now)
     state.close()
 
+    user_count = "UNKNOWN" if user_failed else f"{len(by_service)} periodic timer(s) of {len(units)}"
     log(
-        f"checked {len(by_service)} periodic timer(s) of {len(units)},"
-        f" and {len(states)} expected timer(s);"
+        f"checked {user_count}, and {len(states)} expected timer(s);"
         f" open: {len(incidents)}; new:"
         f" {sum(len(kinds) for kinds in (*opened.values(), *opened_expected.values()))};"
         f" cleared: {len(cleared)}"

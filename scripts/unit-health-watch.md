@@ -40,6 +40,9 @@ On 2026-12-20 a condition on `agent-clean.service` skipped its runs for 19 hours
 even after the hold was ready to be removed. The system timer still fired, and skipped jobs
 produced no start or failure for the old checks to count.
 
+On 2026-12-21 at 13:21Z, empty user-manager reads made the watch report three enabled user
+timers missing and clear an unrelated open service incident. The reads had failed under load.
+
 ## What one run does
 
 1. **The list comes from the timers**: `systemctl --user list-timers --all`, plus every enabled
@@ -124,8 +127,10 @@ invisible to all of them.
 The expected list, `devbox/expected-timers.txt` (`--expected`), holds timers this box must have:
 one name per line, a `#` owner comment, and optional `owner=`, `max_run=`, `scope=system`, and `skip_ok=yes`
 fields. The default scope is user; `scope=system` reads the system manager and system journal
-with `sudo -n`. A failed privileged read is **UNKNOWN**, not healthy. Four conditions come from
-the list, each said once and cleared on its own:
+with `sudo -n`. A failed or empty user-manager read, or a `show` response missing a requested
+unit or a required judgment field, makes user timer readings **UNKNOWN**; it opens and clears
+no user incidents. A failed system read similarly freezes system incidents without preventing
+user findings. Four conditions come from the list, each said once and cleared on its own:
 
 - **EXPECTED TIMER MISSING**: the appropriate manager has no such timer (`LoadState=not-found`), or
   it is masked. Nothing starts its service and nothing else would ever say so.
@@ -196,7 +201,8 @@ advice; then the clears, and the `--report` table of every timer.
 
 A condition that still holds is no new fact and is not said again; a new unit or a new condition
 of a unit already open is. A unit whose timer is gone (removed, or a transient timer stopped) has
-its conditions closed with that said.
+its conditions closed with that said. An older expected-timer incident without a recorded scope
+uses its timer's current list scope, or user scope if the timer is no longer listed.
 
 An earlier version was replayed every 5 min over the user journal (2026-11-01 10:50Z to
 11-03 03:46Z, 41 h; timers' run starts, ends and stops rebuilt from it, a stopped timer taken
@@ -275,8 +281,8 @@ session held, and then to that lead's own session, which had ended (dispatch://I
 - **Repeated condition skips on a timer marked `skip_ok=yes`.** Those skips count as expected
   outcomes even if the underlying condition later becomes a problem.
 - **System timers not in the expected list.** Only user timers are discovered automatically.
-- **System state without passwordless sudo.** A failed system read is UNKNOWN; the watch cannot
-  determine whether that timer is healthy until access is restored.
+- **A manager that cannot be read.** The affected scope is UNKNOWN until its reads work again.
+  System reads need passwordless sudo.
 - **The journal's horizon.** If old records have expired, the watch cannot establish an older
   completion; a timer can be reported as having no recent completion when its journal is incomplete.
 

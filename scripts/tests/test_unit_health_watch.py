@@ -338,6 +338,449 @@ class Harness(unittest.TestCase):
         return path.read_text()
 
 
+class UserManagerReadFailures(Harness):
+    """A failed user-manager read is not evidence that timers disappeared."""
+
+    present_timer = "present.timer"
+    present_service = "present.service"
+    missing_timer = "missing.timer"
+    system_timer = "agent-clean.timer"
+    system_service = "agent-clean.service"
+    other_system_timer = "other-system.timer"
+
+    def commands(self, failure: str = "", system_enabled: bool | None = None,
+                 user_missing: bool = True):
+        real_run = subprocess.run
+
+        def block(name: str) -> str:
+            if name == self.present_timer:
+                return (
+                    f"Id={name}\nUnit={self.present_service}\nLoadState=loaded\n"
+                    f"ActiveState=active\nUnitFileState=enabled\n"
+                    f"TimersMonotonic={{ OnUnitActiveUSec=30s ; next_elapse=1s }}\n"
+                    "NextElapseUSecRealtime=\nRandomizedDelayUSec=0\nAccuracyUSec=1s\n"
+                    f"LastTriggerUSec=@{ELEVEN_Z - 10}\nActiveEnterTimestamp=@{TEN_Z - 86400}\n"
+                )
+            if name in {self.present_service, self.system_service}:
+                return (
+                    f"Id={name}\nType=oneshot\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n"
+                    "Result=success\nTimeoutStartUSec=25s\nTimeoutStopUSec=1min\nOnFailure=\n"
+                    "Documentation=\nInvocationID=\nExecMainStartTimestamp=\nInactiveExitTimestamp=\n"
+                    f"InactiveEnterTimestamp=@{ELEVEN_Z - 5}\nConditionResult=yes\n"
+                    "ConditionTimestamp=\nConditions=[unprintable]\n"
+                )
+            if name == self.missing_timer:
+                if user_missing:
+                    return f"Id={name}\nLoadState=not-found\nUnitFileState=\nUnit=\n"
+                return (
+                    f"Id={name}\nUnit={self.present_service}\nLoadState=loaded\n"
+                    "ActiveState=active\nUnitFileState=enabled\n"
+                    "TimersMonotonic={ OnUnitActiveUSec=30s ; next_elapse=1s }\n"
+                    f"LastTriggerUSec=@{ELEVEN_Z - 10}\nActiveEnterTimestamp=@{TEN_Z - 86400}\n"
+                )
+            if name == self.system_timer:
+                enabled = "enabled" if system_enabled else "disabled"
+                return (
+                    f"Id={name}\nUnit={self.system_service}\nLoadState=loaded\n"
+                    f"ActiveState=active\nUnitFileState={enabled}\n"
+                    f"TimersMonotonic={{ OnUnitActiveUSec=30s ; next_elapse=1s }}\n"
+                    "NextElapseUSecRealtime=\nRandomizedDelayUSec=0\nAccuracyUSec=1s\n"
+                    f"LastTriggerUSec=@{ELEVEN_Z - 10}\nActiveEnterTimestamp=@{TEN_Z - 86400}\n"
+                )
+            if name == self.other_system_timer:
+                return f"Id={name}\nUnit=\nLoadState=not-found\nUnitFileState=\n"
+            raise AssertionError(f"unexpected unit: {name}")
+
+        def run(argv, **kwargs):
+            if argv[:2] == ["systemctl", "--user"]:
+                if "list-timers" in argv:
+                    if failure == "list-timeout":
+                        raise subprocess.TimeoutExpired(argv, 60)
+                    if failure == "empty-both":
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    if failure == "list-error-with-output":
+                        return subprocess.CompletedProcess(
+                            argv, 1, f"- - - - {self.present_timer} {self.present_service}\n",
+                            "manager unavailable",
+                        )
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"- - - - {self.present_timer} {self.present_service}\n", ""
+                    )
+                if "list-unit-files" in argv:
+                    if failure == "unit-files-error":
+                        return subprocess.CompletedProcess(argv, 1, "", "manager unavailable")
+                    if failure == "unit-files-empty":
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    return subprocess.CompletedProcess(argv, 0, f"{self.present_timer} enabled\n", "")
+                if "show" in argv:
+                    names = argv[argv.index("--") + 1:]
+                    if failure == "show-no-load" and self.missing_timer in names:
+                        return subprocess.CompletedProcess(argv, 0, f"Id={self.missing_timer}\n", "")
+                    if self.present_timer in names and failure in {
+                        "timer-no-times", "timer-empty-times", "service-no-inactive",
+                    }:
+                        text = block(self.present_timer)
+                        if failure == "timer-no-times":
+                            text = text.replace(f"LastTriggerUSec=@{ELEVEN_Z - 10}\n", "")
+                            text = text.replace(f"ActiveEnterTimestamp=@{TEN_Z - 86400}\n", "")
+                        elif failure == "timer-empty-times":
+                            text = text.replace(f"LastTriggerUSec=@{ELEVEN_Z - 10}", "LastTriggerUSec=")
+                            text = text.replace(f"ActiveEnterTimestamp=@{TEN_Z - 86400}", "ActiveEnterTimestamp=")
+                        else:
+                            text = text.replace("OnUnitActiveUSec=30s", "OnUnitInactiveUSec=30s")
+                            text = text.replace(f"LastTriggerUSec=@{ELEVEN_Z - 10}", f"LastTriggerUSec=@{TEN_Z}")
+                        return subprocess.CompletedProcess(argv, 0, text, "")
+                    if self.present_service in names and failure in {"service-no-inactive", "service-no-onfailure"}:
+                        text = block(self.present_service)
+                        omitted = f"InactiveEnterTimestamp=@{ELEVEN_Z - 5}\n" if failure == "service-no-inactive" else "OnFailure=\n"
+                        return subprocess.CompletedProcess(argv, 0, text.replace(omitted, ""), "")
+                    if failure == "show-no-schedule" and self.present_timer in names:
+                        text = block(self.present_timer).replace(
+                            "TimersMonotonic={ OnUnitActiveUSec=30s ; next_elapse=1s }\n", ""
+                        )
+                        return subprocess.CompletedProcess(argv, 0, text, "")
+                    if failure == "service-no-state" and self.present_service in names:
+                        return subprocess.CompletedProcess(
+                            argv, 0, f"Id={self.present_service}\nLoadState=loaded\nType=oneshot\n", ""
+                        )
+                    if failure == "service-running-no-start" and self.present_service in names:
+                        text = block(self.present_service).replace("ActiveState=inactive", "ActiveState=activating")
+                        return subprocess.CompletedProcess(argv, 0, text, "")
+                    if failure == "service-show-error" and self.present_service in names:
+                        return subprocess.CompletedProcess(argv, 1, "", "manager unavailable")
+                    if failure == "show-timeout" and self.missing_timer in names:
+                        raise subprocess.TimeoutExpired(argv, 60)
+                    if failure == "partial-show" and len(names) > 1 and self.missing_timer in names:
+                        return subprocess.CompletedProcess(argv, 0, block(self.missing_timer), "")
+                    if failure in {"empty-both", "show-empty"}:
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    if failure == "show-error" and self.missing_timer in names:
+                        return subprocess.CompletedProcess(argv, 1, block(self.missing_timer), "manager unavailable")
+                    return subprocess.CompletedProcess(argv, 0, "\n".join(block(name) for name in names), "")
+                raise AssertionError(f"unexpected user systemctl call: {argv}")
+            if argv[:3] == ["sudo", "-n", "systemctl"]:
+                if system_enabled is None:
+                    return subprocess.CompletedProcess(argv, 1, "", "sudo unavailable")
+                names = argv[argv.index("--") + 1:]
+                if failure == "system-service-error" and self.system_service in names:
+                    return subprocess.CompletedProcess(argv, 1, "", "system manager unavailable")
+                return subprocess.CompletedProcess(argv, 0, "\n".join(block(name) for name in names), "")
+            if argv[:3] == ["sudo", "-n", "journalctl"]:
+                if failure == "system-journal-error":
+                    return subprocess.CompletedProcess(argv, 1, "", "system journal unavailable")
+                event = {
+                    "__REALTIME_TIMESTAMP": str(int((ELEVEN_Z - 5) * 1_000_000)),
+                    "UNIT": self.system_service,
+                    "INVOCATION_ID": "system-ok",
+                    "MESSAGE_ID": WATCH.UNIT_STARTED,
+                    "JOB_RESULT": "done",
+                    "MESSAGE": f"Finished {self.system_service}.",
+                }
+                return subprocess.CompletedProcess(argv, 0, json.dumps(event), "")
+            return real_run(argv, **kwargs)
+
+        return unittest.mock.patch.object(WATCH.subprocess, "run", side_effect=run)
+
+    def drive(self, failure: str = "", system_enabled: bool | None = None,
+              user_missing: bool = True, report: bool = False, json_report: bool = False) -> tuple[Told, str]:
+        output = io.StringIO()
+        before = len(published(self.gcloud)), len(self.listener.posts)
+        opts = options(
+            self.state, expected=self.expected, report=report, json=json_report,
+            registry=self.input_dirs["registry"], transcripts=self.input_dirs["transcripts"],
+            reboot_window=Path(self.tmp.name) / "reboot-window",
+        )
+        with (
+            self.commands(failure, system_enabled, user_missing),
+            unittest.mock.patch.object(WATCH, "journal_records", lambda *args: []),
+            unittest.mock.patch.object(WATCH.time, "time", lambda: ELEVEN_Z),
+            contextlib.redirect_stdout(output),
+        ):
+            WATCH.run_once(opts)
+        return self.told_since(*before), output.getvalue()
+
+    def seed_user_incidents(self) -> dict:
+        incidents = {
+            f"{self.present_service}|killed": {"opened_at": TEN_Z, "why": "earlier failure"},
+            f"{self.missing_timer}|timer-no-completion": {"opened_at": TEN_Z, "why": "earlier silence"},
+        }
+        self.state.write_text(json.dumps({"incidents": incidents}), encoding="utf-8")
+        return incidents
+
+    def test_list_timers_timeout_does_not_open_missing(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        told, output = self.drive("list-timeout")
+        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts))
+        self.assertFalse(any("NO RUN COMPLETED" in text for text in told.texts))
+        self.assertIn("UNKNOWN", output)
+
+    def test_list_timers_nonzero_with_output_is_unknown(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        told, output = self.drive("list-error-with-output")
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts))
+
+    def test_discovered_service_show_failure_freezes_user_incidents(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        original = self.seed_user_incidents()
+        told, output = self.drive("service-show-error")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("cleared" in text or "closed" in text or "EXPECTED TIMER MISSING" in text
+                             for text in told.texts))
+
+    def test_user_show_nonzero_is_unknown_not_missing(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        _, output = self.drive("show-error", report=True)
+        self.assertIn("UNKNOWN", output)
+        self.assertNotIn("not-found", output)
+        self.assertNotIn("EXPECTED TIMER MISSING", output)
+
+    def test_failed_user_read_keeps_json_report_parseable(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        _, output = self.drive("list-timeout", report=True, json_report=True)
+        report = json.loads(output)
+        self.assertIn("unknown", report["expected"]["timers"][self.missing_timer])
+
+    def test_show_timeout_freezes_already_discovered_user_incidents(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        original = self.seed_user_incidents()
+        told, output = self.drive("show-timeout")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+        self.assertIn("user manager read failed", output)
+        self.assertFalse(any("cleared" in text or "closed" in text or "EXPECTED TIMER MISSING" in text
+                             for text in told.texts))
+
+    def test_supplemental_show_failure_marks_discovered_user_timer_unknown(self) -> None:
+        self.expected.write_text(f"{self.present_timer}\n{self.missing_timer}\n")
+        _, output = self.drive("show-error", report=True)
+        row = next(line for line in output.splitlines() if line.startswith(self.present_service))
+        self.assertIn("UNKNOWN", row)
+        self.assertNotIn("EXPECTED TIMER MISSING", output)
+
+    def test_partial_show_output_is_unknown_not_missing(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\nanother.timer\n")
+        _, output = self.drive("partial-show", report=True)
+        rows = [line for line in output.splitlines() if line.startswith((self.missing_timer, "another.timer"))]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all("UNKNOWN" in line for line in rows))
+        self.assertNotIn("EXPECTED TIMER MISSING", output)
+
+    def test_show_without_loadstate_is_unknown_not_missing(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        told, output = self.drive("show-no-load")
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts))
+
+    def test_discovery_missing_schedule_or_service_state_does_not_clear(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        original = self.seed_user_incidents()
+        for failure in ("show-no-schedule", "service-no-state"):
+            with self.subTest(failure=failure):
+                self.state.write_text(json.dumps({"incidents": original}), encoding="utf-8")
+                told, output = self.drive(failure)
+                self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+                self.assertIn("UNKNOWN", output)
+                self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+
+    def test_missing_timer_timestamps_do_not_clear_dead_timer_incident(self) -> None:
+        self.expected.write_text(f"{self.present_timer}\n")
+        original = {f"{self.present_service}|dead-timer": {"opened_at": TEN_Z, "why": "earlier"}}
+        self.state.write_text(json.dumps({"incidents": original}), encoding="utf-8")
+        told, output = self.drive("timer-no-times")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+
+    def test_missing_inactive_timestamp_does_not_open_stopped_timer(self) -> None:
+        self.expected.write_text(f"{self.present_timer}\n")
+        told, output = self.drive("service-no-inactive")
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("TIMER STOPPED FIRING" in text or "EXPECTED TIMER HAS NOT RUN" in text
+                             for text in told.texts))
+
+    def test_missing_onfailure_does_not_clear_service_incident(self) -> None:
+        self.expected.write_text(f"{self.present_timer}\n")
+        original = {f"{self.present_service}|no-completion": {"opened_at": TEN_Z, "why": "earlier"}}
+        self.state.write_text(json.dumps({"incidents": original}), encoding="utf-8")
+        told, output = self.drive("service-no-onfailure")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+
+    def test_present_empty_timer_timestamps_are_not_a_failed_read(self) -> None:
+        self.expected.write_text(f"{self.present_timer}\n")
+        _, output = self.drive("timer-empty-times", report=True)
+        row = next(line for line in output.splitlines() if line.startswith(self.present_timer))
+        self.assertNotIn("UNKNOWN", row)
+
+    def test_running_service_without_start_time_preserves_stuck_incident(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        original = {f"{self.present_service}|stuck": {"opened_at": TEN_Z, "why": "earlier"}}
+        self.state.write_text(json.dumps({"incidents": original}), encoding="utf-8")
+        told, output = self.drive("service-running-no-start")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("cleared" in text or "closed" in text or "EXPECTED TIMER MISSING" in text
+                             for text in told.texts))
+
+    def test_alert_report_marks_discovered_users_unknown_when_supplemental_show_fails(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n{self.system_timer} scope=system\n")
+        told, _ = self.drive("show-error", system_enabled=False)
+        self.assertEqual(len(told.texts), 1)
+        report = self.report_of(told.texts[0])
+        row = next(line for line in report.splitlines() if line.startswith(self.present_service))
+        self.assertIn("UNKNOWN", row)
+
+    def test_failed_user_read_does_not_clear_open_incidents(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        original = self.seed_user_incidents()
+        told, _ = self.drive("list-timeout")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+
+    def test_failed_user_read_preserves_cached_observations(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        original = self.seed_user_incidents()
+        data = json.loads(self.state.read_text())
+        data["expected_first_seen"] = {f"user|{self.missing_timer}": TEN_Z, "user|removed.timer": TEN_Z}
+        data["run_times"] = {self.present_service: {"at": TEN_Z, "p99": 30}}
+        data["last_summary"] = {self.present_service: {"started": 3, "completed": 2}}
+        self.state.write_text(json.dumps(data), encoding="utf-8")
+        self.drive("show-error")
+        after = json.loads(self.state.read_text())
+        self.assertEqual(after["incidents"], original)
+        self.assertEqual(after["expected_first_seen"], data["expected_first_seen"])
+        self.assertEqual(after["run_times"], data["run_times"])
+        self.assertEqual(after["last_summary"], data["last_summary"])
+
+    def test_empty_user_list_and_show_do_not_open_or_clear_incidents(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        original = self.seed_user_incidents()
+        told, output = self.drive("empty-both")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
+        self.assertIn("UNKNOWN", output)
+        self.assertFalse(any("EXPECTED TIMER MISSING" in text or "NO RUN COMPLETED" in text
+                             or "cleared" in text or "closed" in text for text in told.texts))
+
+    def test_empty_user_show_is_unknown(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        _, output = self.drive("show-empty", report=True)
+        self.assertIn("UNKNOWN", output)
+        self.assertNotIn("EXPECTED TIMER MISSING", output)
+
+    def test_list_unit_files_failure_is_unknown(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        _, output = self.drive("unit-files-error", report=True)
+        self.assertIn("UNKNOWN", output)
+        self.assertNotIn("EXPECTED TIMER MISSING", output)
+
+    def test_empty_list_unit_files_is_unknown(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        _, output = self.drive("unit-files-empty", report=True)
+        self.assertIn("UNKNOWN", output)
+        self.assertNotIn("EXPECTED TIMER MISSING", output)
+
+    def test_successful_read_of_missing_unit_opens_missing(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        told, _ = self.drive()
+        self.assertTrue(any(f"{self.missing_timer} EXPECTED TIMER MISSING" in text for text in told.texts))
+
+    def test_user_failure_keeps_user_incidents_but_system_incident_opens_and_clears(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n{self.system_timer} scope=system\n")
+        original = self.seed_user_incidents()
+        opened, _ = self.drive("list-timeout", system_enabled=False)
+        state = json.loads(self.state.read_text())["incidents"]
+        self.assertTrue(any(f"{self.system_timer} EXPECTED TIMER NOT ENABLED" in text for text in opened.texts))
+        self.assertEqual({key: state[key] for key in original}, original)
+        self.assertNotIn(f"{self.missing_timer}|timer-missing", state)
+        self.assertFalse(any(f"{self.missing_timer} EXPECTED TIMER MISSING" in text for text in opened.texts))
+        self.assertIn(f"{self.system_timer}|timer-disabled", state)
+        cleared, _ = self.drive("list-timeout", system_enabled=True)
+        state = json.loads(self.state.read_text())["incidents"]
+        self.assertTrue(any(f"{self.system_timer} EXPECTED TIMER NOT ENABLED cleared" in text
+                            for text in cleared.texts))
+        self.assertEqual({key: state[key] for key in original}, original)
+        self.assertNotIn(f"{self.system_timer}|timer-disabled", state)
+
+    def test_system_failure_keeps_system_incident_but_user_incident_opens_and_clears(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n{self.system_timer} scope=system\n")
+        original = {f"{self.system_timer}|timer-disabled": {"opened_at": TEN_Z, "why": "earlier"}}
+        self.state.write_text(json.dumps({"incidents": original}), encoding="utf-8")
+        opened, _ = self.drive(system_enabled=None, user_missing=True)
+        state = json.loads(self.state.read_text())["incidents"]
+        self.assertTrue(any(f"{self.missing_timer} EXPECTED TIMER MISSING" in text for text in opened.texts))
+        self.assertEqual({key: state[key] for key in original}, original)
+        cleared, _ = self.drive(system_enabled=None, user_missing=False)
+        state = json.loads(self.state.read_text())["incidents"]
+        self.assertTrue(any(f"{self.missing_timer} EXPECTED TIMER MISSING cleared" in text
+                            for text in cleared.texts))
+        self.assertEqual({key: state[key] for key in original}, original)
+
+    def test_system_subread_failure_freezes_system_but_not_user_scope(self) -> None:
+        self.expected.write_text(
+            f"{self.missing_timer}\n{self.system_timer} scope=system\n{self.other_system_timer} scope=system\n"
+        )
+        original = {
+            f"{self.system_timer}|timer-disabled": {"opened_at": TEN_Z, "why": "earlier"},
+            f"{self.other_system_timer}|timer-disabled": {"opened_at": TEN_Z, "why": "earlier"},
+        }
+        for failure in ("system-service-error", "system-journal-error"):
+            with self.subTest(failure=failure):
+                self.state.write_text(json.dumps({"incidents": original}), encoding="utf-8")
+                told, _ = self.drive(failure, system_enabled=True)
+                state = json.loads(self.state.read_text())["incidents"]
+                self.assertEqual({key: state[key] for key in original}, original)
+                self.assertNotIn(f"{self.other_system_timer}|timer-missing", state)
+                self.assertTrue(any(f"{self.missing_timer} EXPECTED TIMER MISSING" in text for text in told.texts))
+
+    def test_new_expected_incidents_record_their_scope(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n{self.system_timer} scope=system\n")
+        self.drive(system_enabled=False)
+        incidents = json.loads(self.state.read_text())["incidents"]
+        self.assertEqual(incidents[f"{self.missing_timer}|timer-missing"]["scope"], "user")
+        self.assertEqual(incidents[f"{self.system_timer}|timer-disabled"]["scope"], "system")
+
+    def test_retired_incidents_clear_only_when_their_scope_is_readable(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n{self.system_timer} scope=system\n")
+        original = {
+            "retired-user.timer|timer-disabled": {"opened_at": TEN_Z, "why": "old", "scope": "user"},
+            "retired-system.timer|timer-disabled": {"opened_at": TEN_Z, "why": "old", "scope": "system"},
+            "legacy.timer|timer-disabled": {"opened_at": TEN_Z, "why": "old"},
+        }
+        for failure, enabled, cleared_key, retained_key in (
+            ("list-timeout", True, "retired-system.timer|timer-disabled", "retired-user.timer|timer-disabled"),
+            ("", None, "retired-user.timer|timer-disabled", "retired-system.timer|timer-disabled"),
+        ):
+            with self.subTest(failure=failure, system_enabled=enabled):
+                self.state.write_text(json.dumps({"incidents": original}), encoding="utf-8")
+                self.drive(failure, system_enabled=enabled)
+                incidents = json.loads(self.state.read_text())["incidents"]
+                self.assertNotIn(cleared_key, incidents)
+                self.assertEqual(incidents[retained_key], original[retained_key])
+                if failure:
+                    self.assertEqual(incidents["legacy.timer|timer-disabled"], original["legacy.timer|timer-disabled"])
+                else:
+                    self.assertNotIn("legacy.timer|timer-disabled", incidents)
+
+    def test_unscoped_system_incident_clears_when_user_read_fails(self) -> None:
+        self.expected.write_text(f"{self.system_timer} scope=system\n")
+        key = f"{self.system_timer}|timer-disabled"
+        original = {"opened_at": TEN_Z, "why": "earlier"}
+        self.state.write_text(json.dumps({"incidents": {key: original}}), encoding="utf-8")
+        told, _ = self.drive("list-timeout", system_enabled=True)
+        self.assertNotIn(key, json.loads(self.state.read_text())["incidents"])
+        self.assertTrue(any("EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts))
+
+    def test_unscoped_user_incident_stays_when_user_read_fails(self) -> None:
+        self.expected.write_text(f"{self.missing_timer}\n")
+        key = f"{self.missing_timer}|timer-no-completion"
+        original = {"opened_at": TEN_Z, "why": "earlier"}
+        self.state.write_text(json.dumps({"incidents": {key: original}}), encoding="utf-8")
+        self.drive("list-timeout")
+        self.assertEqual(json.loads(self.state.read_text())["incidents"][key], original)
+
+
 class ExpectedCompletion(Harness):
     """The expected list must detect a timer that fires but never starts its service."""
 
@@ -390,6 +833,7 @@ class ExpectedCompletion(Harness):
                             f"ActiveState=active\nUnitFileState={timer_enabled}\n"
                             + ("TimersCalendar={ OnCalendar=*-*-* 00/6:00:00 ; next_elapse=(null) }\n"
                                if calendar else "TimersMonotonic={ OnUnitActiveUSec=6h ; next_elapse=0 }\n")
+                            + "NextElapseUSecRealtime=\nRandomizedDelayUSec=0\nAccuracyUSec=1s\n"
                             + f"LastTriggerUSec={last_trigger}\nActiveEnterTimestamp={timer_since}\n"
                         )
                 else:
@@ -398,6 +842,9 @@ class ExpectedCompletion(Harness):
                         f"ActiveState={service_state}\nSubState=dead\nConditionResult={condition_result}\n"
                         f"InvocationID={service_invocation}\nInactiveEnterTimestamp={inactive_enter}\n"
                         f"ExecMainStartTimestamp={service_started}\n"
+                        f"InactiveExitTimestamp={service_started or ('Sun 2026-12-20 18:58:00 UTC' if service_state in WATCH.RUNNING_STATES else '')}\n"
+                        "TimeoutStartUSec=5h\nTimeoutStopUSec=1min\nOnFailure=\n"
+                        "Documentation=\nConditions=[unprintable]\n"
                         f"Result={service_result}\nConditionTimestamp=Sun 2026-12-20 18:05:10 UTC\n"
                     )
                 return subprocess.CompletedProcess(argv, 0, output, "")
