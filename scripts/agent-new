@@ -1,30 +1,25 @@
 #!/usr/bin/env bash
-# agent-new: start a fresh omp agent for one request, in a new tmux pane, in one command.
+# agent-new: start a fresh Oh My Pi session for one request.
 #
-#   agent-new [--box|--host] [--window W | --session S] [--repo R --name N [--base REF]]
-#             [--dry-run] REQUEST
+#   agent-new [--box|--host] [--window W | --session S] [--repo R [--base REF]]
+#             [--name N] [--title TITLE] [--role ROLE] [--size SIZE] [--dry-run] REQUEST
 #
 # REQUEST is a Dispatch issue key (INFRA-897), a brief file (@brief.md or a path to one), or the
 # request as text. A key becomes a first message that tells the agent to read, claim and finish
-# the issue; a file is attached to the first message as omp's @file; text is sent as it is.
+# the issue; a file is read on the launcher; text is sent as it is.
 #
-# --box     run the session in an agent box: the pane runs `agentbox new --dir <dir> -- omp …`
-#           (scripts/agentbox's header). The default on a Google VM (scripts/on-google-vm), where every
-#           session runs in a box (sami-devbox, dispatch://INFRA-993); --host is the default
-#           elsewhere and runs `omp` on the host. A brief outside <dir>, ~/src and
-#           /mnt/durable/<user> gives the box its directory as one more --dir.
-# --window  split a pane in this tmux window. Each stream has one window on sami-rocqperf
-#           (dispatch://INFRA-202, "Windows on sami-rocqperf"). A window that does not exist
-#           yet is made, as --session S --name W would make it (S:W; a bare W is in the caller's
-#           tmux session): on sami-devbox the stream windows are made by their first start.
-# --session open the pane as a new window named N in this tmux session, made if absent.
-#           Without --window or --session, a host session splits the caller's window, and a boxed
-#           session, or any session started outside tmux, opens a new window in the caller's
-#           tmux session (outside tmux: session `agents`). The window's name is N: --name, else
-#           the issue key in lower case, else the brief file's name without its extension.
-# --repo    start in a new worktree of ~/src/R at ~/src/R-N on branch N, cut by agent-workspace
-#           (from origin's default branch, or --base). Without --repo the pane starts in the
-#           caller's current directory, as typing `omp` there would.
+# On sami-devbox this starts an engineering pod, not a local tmux pane. --title and
+# --role default to --name, the lower-case issue key, or the brief's filename. --size
+# defaults to large. --repo accepts owner/repo or the name of a GitHub checkout under
+# ~/src. Without --base, use the named branch on origin if it exists, or origin's default.
+# A named branch with only local work needs a push or an explicit remote --base. Without
+# --repo, the pod starts in /work without a clone. --session and --window do not open a local pane.
+#
+# On other machines --box (the default on Google VMs) launches in an agent box and --host
+# (the default elsewhere) launches on the host. --window splits a tmux window, creating it
+# if needed; --session opens a named window. Without either, a host session splits the
+# caller's window when inside tmux; other launches open a new window. --repo creates a
+# worktree under ~/src with agent-workspace. The working directory is unchanged without it.
 #
 # The pane runs through the user's interactive bash, so shims/omp and scripts/agent-session give
 # the session its usual environment (gh-app routing, shims-first PATH, secrets-broker identity),
@@ -43,7 +38,7 @@ usage() {
     exit 2
 }
 
-window="" session="" repo="" name="" base="" dry=0 box=""
+window="" session="" repo="" name="" base="" dry=0 box="" title="" role="" size=""
 while (($#)); do
     case "$1" in
         --box) box=1; shift ;;
@@ -53,6 +48,9 @@ while (($#)); do
         --repo) repo="${2:?--repo needs a value}"; shift 2 ;;
         --name) name="${2:?--name needs a value}"; shift 2 ;;
         --base) base="${2:?--base needs a value}"; shift 2 ;;
+        --title) title="${2:?--title needs a value}"; shift 2 ;;
+        --role) role="${2:?--role needs a value}"; shift 2 ;;
+        --size) size="${2:?--size needs a value}"; shift 2 ;;
         --dry-run) dry=1; shift ;;
         -h | --help) usage ;;
         --) shift; break ;;
@@ -63,9 +61,6 @@ done
 (($#)) || usage
 request="$*"
 [[ -z "$window" || -z "$session" ]] || { echo "agent-new: give --window or --session, not both" >&2; exit 2; }
-if [[ -z "$box" ]]; then
-    if "$DOTFILES_DIR/scripts/on-google-vm"; then box=1; else box=0; fi
-fi
 
 brief=""
 if [[ "$request" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
@@ -78,6 +73,82 @@ elif [[ "$request" == @* || -f "$request" ]]; then
     msg="@$brief"
 else
     msg="$request"
+fi
+
+host="${AGENTBOX_HOST:-$(hostname -s)}"
+if [[ "$host" == sami-devbox || "$host" == sami-devbox.* ]]; then
+    [[ -z "$box" ]] || { echo "agent-new: --box and --host are not available on sami-devbox; launch an engineering pod" >&2; exit 2; }
+    if [[ -z "$name" && -n "$brief" ]]; then name="$(basename -- "${brief%.*}")"; fi
+    [[ -n "$name" || ( -n "$title" && -n "$role" ) ]] || {
+        echo "agent-new: give --name or both --title and --role for a request without an issue key or brief filename" >&2
+        exit 2
+    }
+    : "${title:=$name}" "${role:=$name}" "${size:=large}"
+
+    helper="$DOTFILES_DIR/.secrets/devpods/launch-agent"
+    [[ -x "$helper" ]] || { echo "agent-new: install the private launcher at $helper; nothing was launched" >&2; exit 2; }
+    launch=("$helper")
+    ((dry == 0)) || launch+=(--dry-run)
+    launch+=("$role" "$title" "$size")
+    if [[ -n "$repo" ]]; then
+        checkout="$HOME/src/${repo##*/}"
+        origin="$(git -C "$checkout" config --get remote.origin.url 2>/dev/null)" || origin=""
+        local_slug=""
+        case "$origin" in
+            https://github.com/*|ssh://git@github.com/*) local_slug="${origin#*github.com/}" ;;
+            git@github.com:*) local_slug="${origin#git@github.com:}" ;;
+        esac
+        local_slug="${local_slug%.git}"
+        if [[ "$repo" == */* ]]; then slug="$repo"; else slug="$local_slug"; fi
+        [[ "$slug" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo "agent-new: give --repo OWNER/REPO or name a checkout under ~/src with a GitHub origin" >&2
+            exit 2
+        }
+        if [[ -n "$base" ]]; then
+            base="${base#refs/heads/}"
+            base="${base#origin/}"
+        else
+            remote=(git ls-remote --symref "https://github.com/$slug")
+            if [[ "$slug" == "$local_slug" ]]; then remote=(git -C "$checkout" ls-remote --symref origin); fi
+            refs=(HEAD)
+            [[ -z "$name" ]] || refs+=("refs/heads/$name")
+            advertised="$("${remote[@]}" "${refs[@]}")" || {
+                echo "agent-new: cannot read branches of $slug; give a remote branch or tag with --base" >&2
+                exit 2
+            }
+            branch_tip=""
+            while IFS=$'\t' read -r value ref; do
+                case "$ref" in
+                    HEAD) [[ "$value" != 'ref: refs/heads/'* ]] || base="${value#ref: refs/heads/}" ;;
+                    "refs/heads/$name") branch_tip="$value" ;;
+                esac
+            done <<<"$advertised"
+            if [[ -n "$name" && "$slug" == "$local_slug" ]]; then
+                local_tip="$(git -C "$checkout" rev-parse --verify --quiet "refs/heads/$name")" || local_tip=""
+                if [[ -n "$local_tip" && "$local_tip" != "$branch_tip" ]]; then
+                    echo "agent-new: the local branch $name in $checkout differs from origin; push it or give --base" >&2
+                    exit 2
+                fi
+            fi
+            [[ -z "$branch_tip" ]] || base="$name"
+            [[ -n "$base" ]] || { echo "agent-new: no default branch for $slug; give --base" >&2; exit 2; }
+        fi
+        launch+=("$slug@$base")
+    elif [[ -n "$base" ]]; then
+        echo "agent-new: --base needs --repo" >&2
+        exit 2
+    fi
+    if [[ -n "$brief" ]]; then
+        exec "${launch[@]}" <"$brief"
+    fi
+    exec "${launch[@]}" < <(printf '%s' "$msg")
+fi
+[[ -z "$title" && -z "$role" && -z "$size" ]] || {
+    echo "agent-new: --title, --role and --size are for engineering pod launches on sami-devbox" >&2
+    exit 2
+}
+if [[ -z "$box" ]]; then
+    if "$DOTFILES_DIR/scripts/on-google-vm"; then box=1; else box=0; fi
 fi
 
 if [[ -n "$repo" ]]; then

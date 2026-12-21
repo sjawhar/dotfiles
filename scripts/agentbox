@@ -4117,13 +4117,24 @@ cmd_new() {
     # up to 60 s for an omp a hang-up is ending, as after a move's respawn).
     local resume_sid=""
     if [[ "$1" == omp ]]; then
-        local a prev="" resume_target="" live
+        local a prev="" resume_target="" live print_only=false no_session=false
         for a in "$@"; do
             [[ "$a" == -- ]] && break
             case "$prev" in --resume|-r|--session) resume_target="$a" ;; esac
-            case "$a" in --resume=*|--session=*) resume_target="${a#*=}" ;; esac
+            case "$a" in
+                --resume=*|--session=*) resume_target="${a#*=}" ;;
+                -p|--print) print_only=true ;;
+                --no-session) no_session=true ;;
+            esac
             prev="$a"
         done
+        if [[ -z "$resume_target" && ( "$print_only" == false || "$no_session" == false ) ]]; then
+            case "${AGENTBOX_HOST:-$(hostname -s)}" in
+                sami-devbox|sami-devbox.*)
+                    refuse "new Oh My Pi sessions on sami-devbox run in engineering pods; use agent-new. No box was started"
+                    ;;
+            esac
+        fi
         # The session this box resumes, for its record and for its enrollment (BOX_RESUME_SID).
         if [[ -n "$resume_target" ]]; then
             resume_sid="$(basename "$resume_target")"
