@@ -104,9 +104,9 @@ if [[ "${agent##*/}" == omp ]]; then
             --resume|-r|--session|--restore|--session-id)
                 if [[ "$arg" != -* ]]; then target="$arg"; target_index="$index"; target_option=""; fi ;;
             --continue|-c)
-                # omp normalizes a whole UUID after --continue to an explicit resume.
-                if [[ "${arg,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
-                    continue_target="${arg,,}"; continue_index="$index"
+                # A matching prefix or transcript path is also explicit in SQL mode.
+                if [[ "${arg,,}" =~ ^[0-9a-f][0-9a-f-]*$ || "$arg" == *.jsonl ]]; then
+                    continue_target="$arg"; continue_index="$index"
                 fi ;;
             --session-dir) session_dir="$arg" ;;
             --profile) profile="$arg" ;;
@@ -117,8 +117,10 @@ if [[ "${agent##*/}" == omp ]]; then
             --goal|--goal=*|--no-session|--fresh) fresh=1 ;;
             --continue=*|-c=*|-r=*)
                 resume=1
-                if [[ "${arg,,}" =~ =([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$ ]]; then
-                    target="${BASH_REMATCH[1]}"; target_index="$index"; target_option=--resume=; normalize_target=1
+                value="${arg#*=}"
+                if [[ "${value,,}" =~ ^[0-9a-f][0-9a-f-]*$ || "$value" == *.jsonl ]]; then
+                    target="$value"; target_index="$index"; target_option=--resume=
+                    if [[ "${value,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then normalize_target=1; fi
                 fi ;;
             --resume=*|--session=*|--restore=*|--session-id=*)
                 resume=1; target="${arg#*=}"; target_index="$index"; target_option="${arg%%=*}=" ;;
@@ -308,8 +310,8 @@ if [[ "${agent##*/}" == omp ]]; then
                 adopt_args+=("--possible-id=${arg,,}")
             fi
         done
-        if (( resume )) && [[ ! "${target,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ \
-                            && ! "${target,,}" =~ _[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl$ ]]; then
+        if (( resume )) && { [[ -z "$target" ]] || (( target_index == continue_index )) \
+                             || [[ "$target_option" == --resume= ]]; }; then
             adopt_args+=(--may-resume)
         fi
         if (( fresh )); then adopt_args+=(--fresh); fi

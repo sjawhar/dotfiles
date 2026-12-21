@@ -74,6 +74,11 @@ if 'INSERT INTO public.omp_session_files' in query:
         assert path not in rows, 'would overwrite a row'
         rows[path] = int(mtime)
     table.write_text(json.dumps(rows))
+elif match := re.search(r"WHERE i.session_id LIKE '([0-9a-f-]+)%'", query):
+    for path in rows:
+        sid = Path(path).stem.rsplit("_", 1)[-1]
+        if sid.startswith(match[1]):
+            print(json.dumps(path))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
@@ -237,11 +242,14 @@ def test_fresh_launch_does_not_adopt_or_block_on_legacy_conflict(launch: Fixture
 
 def test_legacy_conflict_blocks_only_unnamed_resume(launch: Fixture) -> None:
     run, _, transcript, _, rows, _ = launch
-    sid = "01a1f00d-0000-7000-8000-00000000a003"
+    sid = "01b1f00d-0000-7000-8000-00000000a003"
     other = transcript.with_name(transcript.name.replace(SID, sid))
+    _ = other.write_text(transcript.read_text().replace(SID, sid))
     original = json.dumps({str(transcript): 1, str(other): transcript.stat().st_mtime_ns // 1_000_000 + 60_000})
     _ = rows.write_text(original)
-    for args in (("--resume", sid), ("--no-session",)):
+    for args in (("--resume", sid), ("--resume", sid[:8]), ("--resume", str(other)),
+                 ("-c", sid[:8]), (f"--continue={sid[:8]}",), ("--continue", str(other)),
+                 ("--no-session",)):
         got = run(*args, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
         assert got.returncode == 0, got.stderr
     got = run("-c", PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
@@ -249,6 +257,27 @@ def test_legacy_conflict_blocks_only_unnamed_resume(launch: Fixture) -> None:
     assert "omp --resume" in got.stderr and got.stdout == ""
     assert rows.read_text() == original
 
+
+def test_ambiguous_resume_prefix_names_matches_in_other_buckets(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    other = transcript.parent.with_name("-other") / transcript.name.replace(SID, SID[:-1] + "2")
+    other.parent.mkdir()
+    _ = other.write_text(transcript.read_text().replace(SID, SID[:-1] + "2"))
+    got = run("--resume", SID[:8])
+    assert got.returncode == 3
+    assert "ambiguous" in got.stderr and str(transcript) in got.stderr and str(other) in got.stderr
+    assert rows.read_text() == "{}" and got.stdout == ""
+
+
+def test_ambiguous_prefix_reports_a_local_and_sql_only_match(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    other = transcript.parent.with_name("-other") / transcript.name.replace(SID, SID[:-1] + "2")
+    original = json.dumps({str(other): 1})
+    _ = rows.write_text(original)
+    got = run("--resume", SID[:8])
+    assert got.returncode == 3
+    assert "ambiguous" in got.stderr and str(transcript) in got.stderr and str(other) in got.stderr
+    assert rows.read_text() == original and got.stdout == ""
 
 def test_in_box_named_resume_requires_adoption_from_the_host(launch: Fixture) -> None:
     run, _, _, _, rows, _ = launch

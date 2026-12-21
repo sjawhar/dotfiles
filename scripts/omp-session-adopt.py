@@ -100,12 +100,13 @@ def sql(dsn: str, query: str) -> list[str]:
     return [line for line in result.stdout.splitlines() if line]
 
 
-def indexed_paths(dsn: str, sid: str) -> list[Path]:
+def indexed_paths(dsn: str, sid: str, *, prefix: bool = False) -> list[Path]:
     return [
         Path(cast(str, json.loads(line)))
         for line in sql(dsn, "SELECT to_json(f.path) FROM public.omp_session_files_ids i "
                         + "JOIN public.omp_session_files f USING (path) "
-                        + f"WHERE i.session_id = {quote(sid)};")
+                        + (f"WHERE i.session_id LIKE {quote(sid + '%')};" if prefix
+                           else f"WHERE i.session_id = {quote(sid)};"))
     ]
 
 
@@ -527,19 +528,30 @@ def main() -> int:
                     named = None
                     prefix = ""
                 if prefix:
-                    matches = [path for path in roots if (match := NAME.fullmatch(path.name))
-                               and match[1].startswith(prefix)]
+                    matches = set(roots)
+                    if not re.fullmatch(UUID, prefix):
+                        matches.update(
+                            path for path in indexed_paths(dsn, prefix, prefix=True)
+                            if path.parent in dirs or path.is_relative_to(root)
+                        )
                     if len(matches) > 1:
-                        ids_matched = {path.stem.rsplit("_", 1)[1] for path in matches}
-                        if len(ids_matched) == 1:
-                            raise duplicate_refusal(next(iter(ids_matched)), matches)
-                        raise Refusal(f"{args.named} names more than one session; run omp --resume with the full session ID")
+                        copies = sorted(matches)
+                        if re.fullmatch(UUID, prefix):
+                            raise duplicate_refusal(prefix, copies)
+                        paths = ", ".join(shlex.quote(str(path)) for path in copies)
+                        raise Refusal(f"ambiguous session ID prefix {prefix}: {paths}; run omp --resume with the full session ID")
                     if matches:
-                        named = matches[0]
+                        named = next(iter(matches))
+                        if named.is_file() and named not in roots:
+                            roots.append(named)
+                            extra.add(named)
                 elif named is not None and named not in roots:
                     roots.append(named)
                     extra.add(named)
-                if not args.fresh and (args.may_resume or (not args.named and auto_resume(root.parent / "config.yml"))):
+                elif args.named.endswith(".jsonl") and not args.fresh and named is None:
+                    named = Path(os.path.abspath(args.named))
+                if named is None and not args.fresh and (
+                        args.may_resume or (not args.named and auto_resume(root.parent / "config.yml"))):
                     roots.extend(path for path in collect_roots(dirs) if path not in extra)
                     for_directory = dirs
             else:
