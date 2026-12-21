@@ -153,8 +153,9 @@ class BoundedTestCase(unittest.TestCase):
         if "=" in os.fspath(argv[0]):
             raise ValueError(f"env would read {argv[0]!r} as a variable, not a command")
         environment = os.environ if env is None else env
-        # shims/gh records an agent call (gh_shim_record) under KNIVES_GH_CALL_LOG_DIR, else on the durable disk: a
-        # test's call goes to its own directory unless the test names the place itself ("" for the default places).
+        # knives gh, which shims/gh hands an agent's call to, records each call under KNIVES_GH_CALL_LOG_DIR, else on
+        # the durable disk: a test's call goes to its own directory unless the test names the place itself ("" for the
+        # default places).
         environment = {"KNIVES_GH_CALL_LOG_DIR": str(self.root / "gh-call-records"), **environment}
         # systemd-run runs with this process's environment, which reaches the user manager and, in a box, finds the
         # shim's tools; env -i then gives ARGV exactly ENVIRONMENT and finds ARGV[0] on its PATH, as Popen would.
