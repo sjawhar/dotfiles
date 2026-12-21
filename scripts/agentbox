@@ -4120,6 +4120,7 @@ cmd_new() {
         local arg flag value i resume_target="" live mode="" message=""
         local resume=false print_only=false no_session=false fork=false import=false
         local leading=true continue_seen=false unknown_flag=false message_count=0
+        local ambiguous_plan=false
         local -a omp_argv=("${@:2}")
         for ((i = 0; i < ${#omp_argv[@]}; i++)); do
             arg="${omp_argv[i]}"
@@ -4158,6 +4159,13 @@ cmd_new() {
                     if [[ "$flag" == "$arg" && $((i + 1)) -lt "${#omp_argv[@]}" ]]; then
                         i=$((i + 1))
                         value="${omp_argv[i]}"
+                        # Bootstrap can remove a global profile or alias after bare --plan.
+                        # What looked like a separate mode flag can then become the plan value.
+                        if [[ "$flag" == --plan ]]; then
+                            case "$value" in
+                                --profile|--profile=*|--alias|--alias=*) ambiguous_plan=true ;;
+                            esac
+                        fi
                     fi
                     case "$flag" in
                         --mode) [[ -z "$value" ]] || mode="$value" ;;
@@ -4192,7 +4200,7 @@ cmd_new() {
         fi
         # Protocol modes can stay open despite --print. Fork and import create new transcripts.
         local permitted=false
-        if [[ "$mode" == "" || "$mode" == text || "$mode" == json ]]; then
+        if ! $ambiguous_plan && [[ "$mode" == "" || "$mode" == text || "$mode" == json ]]; then
             if [[ "$fork" == false && "$import" == false ]] \
                 && [[ "$resume" == true || ( "$no_session" == true && ( "$print_only" == true || -n "$mode" ) ) ]]; then
                 permitted=true
