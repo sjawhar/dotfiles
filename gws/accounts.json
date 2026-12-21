@@ -3,8 +3,8 @@
     "description": "sami@thecybermonk.com (formerly sami.n.jawhar@gmail.com), Sami's personal Google account, upgraded to Google Workspace on thecybermonk.com. The read, modify, send and admin tiers use the Internal Desktop client \"gws CLI\" in project thecybermonk-gws (its JSON is the agent-tier key GWS_PERSONAL_OAUTH_CLIENT).",
     "tiers": {
       "read": {
-        "command": ["secrets", "GWS_PERSONAL_READ_OAUTH", "--"],
-        "description": "Read-only: Gmail, Calendar, Drive, Docs and Sheets (gmail.readonly, calendar.readonly, drive.readonly, documents.readonly, spreadsheets.readonly); reads, downloads and exports, and no change; a change goes on the modify tier"
+        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_PERSONAL_READ_OAUTH", "--reason", "gws personal read", "--"],
+        "description": "Read-only: Gmail, Calendar, Drive, Docs and Sheets (gmail.readonly, calendar.readonly, drive.readonly, documents.readonly, spreadsheets.readonly); reads, downloads and exports, and no change; a change goes on the modify tier. No approval: the credential broker gives it at once to Sami's own sessions"
       },
       "modify": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_PERSONAL_MODIFY_OAUTH", "--reason", "gws personal modify", "--wait", "4m", "--"],
