@@ -21,7 +21,7 @@ Use the version control the repository's own `AGENTS.md` names. Commit only if t
 - Green checks are evidence, not the goal. If the change has something runnable — a command,
   an app, an endpoint — run it and exercise the changed behavior end-to-end before reporting;
   tests only cover what their authors anticipated.
-- **CI read once.** Read a head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
+- **CI read once.** If your assignment needs CI status, read the head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
 - Report what you did, file by file, with the commands you ran and their output.
 
 ## The hardening ledger contract
