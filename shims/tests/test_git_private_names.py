@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 from functools import cache
 from itertools import product
@@ -13,11 +14,45 @@ from typing import override
 from bounded_launch import ROOT, BoundedTestCase, write_executable
 from test_jj_lock_shim import real_binary, real_jj
 
+# Every spelling of the guarded repository's URL the scanner guards.
+LEGION_URLS = (
+    *(f"{scheme}{owner}/legion{suffix}" for scheme, owner, suffix in
+      product(("https://github.com/", "git@github.com:", "ssh://git@github.com/", "ssh://git@ssh.github.com:443/"),
+              ("cybermonklabs", "sjawhar"), ("", ".git"))),
+    "https://x-access-token:fixture@github.com/cybermonklabs/legion.git",
+    "https://fixture@github.com/cybermonklabs/legion",
+    "git@github.com:CyberMonkLabs/Legion.GIT",
+    "https://github.com/cybermonklabs/legion/",
+    "https://github.com/sjawhar/legion.git/",
+    "ssh://github.com/cybermonklabs/legion.git",
+    "ssh://fixture@github.com:22/sjawhar/legion",
+    "ssh://ssh.github.com/sjawhar/legion.git",
+    "git://github.com/cybermonklabs/legion.git",
+    "http://github.com/sjawhar/legion",
+    "HTTPS://GITHUB.COM:443/sjawhar/Legion/",
+)
+
 
 @cache
 def tool_path() -> str:
     return os.pathsep.join([str(ROOT / "shims"), str(real_binary("git").parent),
                             str(real_jj().parent), str(real_binary("gitleaks").parent), os.defpath])
+
+
+def pushes(log: Path) -> list[list[str]]:
+    """The calls the git of PrivateNamesPushTest.use_git_reporting logged whose subcommand is `push`: the first
+    argument that is neither a global option nor the separate value of one (-c, -C, --git-dir and the rest). The log
+    must exist: the shim's version probe writes it on every push."""
+    calls: list[list[str]] = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        words = line.split("\x1f")[:-1]
+        k = 0
+        while k < len(words) and words[k].startswith("-"):
+            k += 2 if words[k] in ("-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                                   "--attr-source", "--shallow-file") else 1
+        if words[k:k + 1] == ["push"]:
+            calls.append(words)
+    return calls
 
 
 class PrivateNamesPushTest(BoundedTestCase):
@@ -93,21 +128,6 @@ class PrivateNamesPushTest(BoundedTestCase):
 
     def test_the_registered_hook_guards_all_legion_url_forms(self) -> None:
         self.assertIn("private-names", self.ok("git", "hook", "list", "pre-push").splitlines())
-        schemes = ("https://github.com/", "git@github.com:", "ssh://git@github.com/",
-                   "ssh://git@ssh.github.com:443/")
-        ordinary = tuple(f"{scheme}{owner}/legion{suffix}" for scheme, owner, suffix in
-                         product(schemes, ("cybermonklabs", "sjawhar"), ("", ".git")))
-        alternatives = ("https://x-access-token:fixture@github.com/cybermonklabs/legion.git",
-                        "https://fixture@github.com/cybermonklabs/legion",
-                        "git@github.com:CyberMonkLabs/Legion.GIT",
-                        "https://github.com/cybermonklabs/legion/",
-                        "https://github.com/sjawhar/legion.git/",
-                        "ssh://github.com/cybermonklabs/legion.git",
-                        "ssh://fixture@github.com:22/sjawhar/legion",
-                        "ssh://ssh.github.com/sjawhar/legion.git",
-                        "git://github.com/cybermonklabs/legion.git",
-                        "http://github.com/sjawhar/legion",
-                        "HTTPS://GITHUB.COM:443/sjawhar/Legion/")
         # Probe the registered hook directly so no URL opens a network connection.
         _ = self.ok(
             "bash", "-ec",
@@ -119,8 +139,191 @@ class PrivateNamesPushTest(BoundedTestCase):
             + '        exit 1\n'
             + '    fi\n'
             + 'done',
-            "guarded-urls", str(self.rules), *ordinary, *alternatives,
+            "guarded-urls", str(self.rules), *LEGION_URLS,
         )
+
+    def use_git_reporting(self, version: str) -> tuple[Path, Path]:
+        """Put first past shims/ on PATH a git whose `--version` prints VERSION and which hands every other call to the
+        real git, logging each call's arguments on a line, each ended by a unit separator. Returns that git and its
+        log."""
+        log = self.root / "reported-git.log"
+        git = write_executable(
+            self.root / "reported-git" / "git",
+            '#!/bin/sh\n'
+            + '{ for argument in "$@"; do printf "%s\\037" "$argument"; done; echo; } >> "$REPORTED_GIT_LOG"\n'
+            + 'if [ "$1" = --version ]; then printf "%s\\n" "$REPORTED_GIT_VERSION"; exit 0; fi\n'
+            + f'exec {shlex.quote(str(real_binary("git")))} "$@"\n',
+        )
+        self.env.update(REPORTED_GIT_LOG=str(log), REPORTED_GIT_VERSION=version,
+                        PATH=os.pathsep.join([str(ROOT / "shims"), str(git.parent), *tool_path().split(os.pathsep)[1:]]))
+        return git, log
+
+    @staticmethod
+    def old_git_refusal(git: Path, release: str | None) -> str:
+        """The line shims/git refuses a push with when GIT, of RELEASE (None: it did not say), cannot run the check."""
+        why = (f"git {release} at {git} is older than 2.54.0" if release is not None else
+               f"the git at {git} does not say its release, so it may be older than 2.54.0")
+        return (f"git shim: refusing this push, which may go to Legion: {why}, the first release that runs the "
+                f"private-names check. Nothing was sent. To fix it, run: bash {ROOT}/installers/git.sh (it needs sudo)")
+
+    def test_a_git_older_than_2_54_refuses_each_legion_url_before_git_pushes(self) -> None:
+        _ = self.commit("clean")
+        git, log = self.use_git_reporting("git version 2.53.0")
+        refusal = self.old_git_refusal(git, "2.53.0")
+        _ = self.ok(
+            "bash", "-ec",
+            'expected=$1; shift\n'
+            + 'for url in "$@"; do\n'
+            + '    git remote set-url --push origin "$url"\n'
+            + '    for repository in origin "$url"; do\n'
+            + '        output=$(git push "$repository" main 2>&1) && status=0 || status=$?\n'
+            + '        if [[ $status != 1 || "$output" != "$expected" ]]; then\n'
+            + '            printf "Expected exit 1 and the old-git refusal for git push %s (push URL %s), got %s:\\n%s\\n" \\\n'
+            + '                "$repository" "$url" "$status" "$output" >&2\n'
+            + '            exit 1\n'
+            + '        fi\n'
+            + '    done\n'
+            + 'done',
+            "old-git-legion-urls", refusal, str(self.remote), *LEGION_URLS,
+        )
+        _ = self.ok("git", "remote", "set-url", "--push", "origin", str(self.remote))
+        # Git pushes to origin by default, and to the one remote when there is no origin and nothing else names one.
+        refused = self.run_command("git", "push")
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
+        _ = self.ok("git", "remote", "rename", "origin", "publish")
+        _ = self.run_command("git", "config", "--unset-all", "branch.main.remote")
+        self.assertEqual(self.run_command("git", "config", "--get", "branch.main.remote").returncode, 1)
+        refused = self.run_command("git", "push", "--all")
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
+        # Beside a second remote, the branch's remote decides, also when a tag has the branch's name.
+        other = self.root / "other.git"
+        _ = self.ok("git", "init", "--bare", str(other))
+        _ = self.ok("git", "remote", "add", "other", str(other))
+        _ = self.ok("git", "config", "branch.main.remote", "publish")
+        _ = self.ok("git", "update-ref", "refs/tags/main", "HEAD")
+        refused = self.run_command("git", "push")
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
+        # remote.pushDefault outranks the branch's remote, so each refusal below comes from what the push names.
+        _ = self.ok("git", "config", "remote.pushDefault", "other")
+        _ = self.ok("git", "config", f"url.{self.remote}.pushInsteadOf", "upstream-alias")
+        for arguments in (("push", "--repo=publish"), ("push", "--repo", "publish"),
+                          ("push", "--no-verify", "--verify", "publish"), ("push", "--no-verify", "publish", "main", "--verify"),
+                          ("push", "--no-verify", "--no-no-verify", "publish", "main"), ("push", "--no-verify", "--no-n", "publish"),
+                          ("push", "upstream-alias", "main"),
+                          # A remote of `-c` alone, which git remote get-url does not know; its push URL counts.
+                          ("-c", f"remote.lg.url={self.remote}", "push", "lg", "main"),
+                          ("-c", f"remote.lg.url={other}", "-c", f"remote.lg.pushurl={self.remote}", "push", "lg", "main"),
+                          # An empty pushInsteadOf is a prefix of every URL.
+                          ("-c", f"url.{self.remote}.pushInsteadOf=", "push", str(other), "main")):
+            with self.subTest(arguments=arguments):
+                refused = self.run_command("git", *arguments)
+                self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
+        # An agent's push, and one the SSH rule makes an agent's, get the one line too.
+        for marker in ("AGENT_SHIM_AGENT", "1"), ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"):
+            with self.subTest(marker=marker):
+                self.env[marker[0]] = marker[1]
+                refused = self.run_command("git", "push", "publish", "main")
+                del self.env[marker[0]]
+                self.assertEqual((refused.returncode, refused.stderr), (1, refusal + "\n"))
+        self.assert_remote_absent()
+        self.assertEqual(pushes(log), [])
+        # A request for help pushes nothing, so it reaches git.
+        for arguments in (("-h", "publish"), ("-uh", "publish"), ("publish", "-h")):
+            with self.subTest(arguments=arguments):
+                help_request = self.run_command("git", "push", *arguments)
+                self.assertIn("usage: git push", help_request.stdout + help_request.stderr)
+                self.assertNotIn("git shim:", help_request.stdout + help_request.stderr)
+        # The hook may name another event after pre-push.
+        _ = self.ok("git", "config", "--add", "hook.private-names.event", "pre-merge-commit")
+        refused = self.run_command("git", "push", "publish", "main")
+        self.assertEqual((refused.returncode, refused.stderr), (1, refusal + "\n"))
+        # A last empty event unregisters the hook, so nothing is refused (git, which has no hook either, pushes);
+        # pre-push named again after it registers the hook again.
+        _ = self.ok("git", "config", "--add", "hook.private-names.event", "")
+        _ = self.ok("git", "push", "publish", "refs/heads/main:refs/heads/main")
+        self.assert_remote_tip(self.ok("git", "rev-parse", "HEAD"))
+        _ = self.ok("git", "config", "--add", "hook.private-names.event", "pre-push")
+        refused = self.run_command("git", "push", "publish", "main:refs/heads/again")
+        self.assertEqual((refused.returncode, refused.stderr), (1, refusal + "\n"))
+        self.assert_remote_absent("again")
+
+    def test_the_old_git_floor_is_release_2_54_0(self) -> None:
+        _ = self.commit("clean")
+        git, _ = self.use_git_reporting("")
+        for version, release in (("git version 2.43.0", "2.43.0"), ("git version 2.53.1", "2.53.1"),
+                                 ("git version 2.9.5", "2.9.5"), ("git version 2.47.1.windows.1", "2.47.1.windows.1"),
+                                 ("not a git version", None), ("git version 2.54garbage", None),
+                                 ("git version 2.54.0-rc0", "2.54.0-rc0"), ("git version 2.54.0.rc2", "2.54.0.rc2"),
+                                 ("git version 2.54.0", ""), ("git version 2.54.1.rc0", ""), ("git version 2.55.0.rc0", ""),
+                                 ("git version 2.56.1", ""), ("git version 3.0.0", "")):
+            with self.subTest(version=version):
+                self.env["REPORTED_GIT_VERSION"] = version
+                refused = self.run_command("git", "push", "origin", "main")
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                if release == "":
+                    # The real git ran the push and the registered check, which finds no rules here.
+                    self.assertNotIn("git shim:", refused.stderr)
+                    self.assertIn(f"no rules file at {self.rules}", refused.stderr)
+                else:
+                    self.assertEqual(refused.stderr, self.old_git_refusal(git, release) + "\n")
+        self.assert_remote_absent()
+
+    def test_a_git_older_than_2_54_pushes_to_another_remote_and_with_no_verify(self) -> None:
+        tip = self.commit("clean")
+        other = self.root / "other.git"
+        _ = self.ok("git", "init", "--bare", str(other))
+        _ = self.ok("git", "remote", "add", "other", str(other))
+        _, log = self.use_git_reporting("git version 2.43.0")
+        _ = self.ok("git", "push", "other", "main")
+        self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/main"), tip)
+        self.assertEqual(len(pushes(log)), 1, log.read_text(encoding="utf-8"))
+        _ = self.ok("git", "config", "remote.pushDefault", "other")
+        tip = self.commit("clean again", amend=True)
+        _ = self.ok("git", "push", "--force")
+        self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/main"), tip)
+        # A name that looks like Legion's but that url.<base>.insteadOf sends elsewhere.
+        _ = self.ok("git", "config", f"url.{other}.insteadOf", "legion-lookalike")
+        _ = self.ok("git", "push", "legion-lookalike", "main:refs/heads/lookalike")
+        self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/lookalike"), tip)
+        # A remote of `-c` alone whose fetch URL is Legion's and whose push URL is not.
+        _ = self.ok("git", "-c", f"remote.lg.url={self.remote}", "-c", f"remote.lg.pushurl={other}",
+                    "push", "lg", "main:refs/heads/crossed")
+        self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/crossed"), tip)
+        # The longest pushInsteadOf prefix wins over an empty one that would send the push to Legion.
+        _ = self.ok("git", "-c", f"url.{self.remote}.pushInsteadOf=", "-c", f"url.{other}.pushInsteadOf=up",
+                    "push", "up", "main:refs/heads/longest")
+        self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/longest"), tip)
+        # Of a `-c` remote's two URLs, only the one pushInsteadOf rewrites is a push URL.
+        _ = self.ok("git", "-c", f"url.{other}.pushInsteadOf=mixed-alias", "-c", "remote.lg.url=mixed-alias",
+                    "-c", f"remote.lg.url={self.remote}", "push", "lg", "main:refs/heads/mixed")
+        self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/mixed"), tip)
+        self.assert_remote_absent("mixed")
+        self.assert_remote_absent()
+        _ = self.ok("git", "push", "--no-verify", "origin", "main")
+        self.assert_remote_tip(tip)
+        _ = self.commit("clean once more", amend=True)
+        _ = self.ok("git", "push", "origin", "--no-verify", "--force", "main")
+        self.assert_remote_tip(self.ok("git", "rev-parse", "HEAD"))
+
+    def test_jj_with_a_git_older_than_2_54_refuses_legion_and_pushes_elsewhere(self) -> None:
+        tip = self.commit("clean")
+        other = self.root / "other.git"
+        _ = self.ok("git", "init", "--bare", str(other))
+        _ = self.ok("git", "remote", "add", "other", str(other))
+        _ = self.ok("jj", "git", "init", "--colocate")
+        git, log = self.use_git_reporting("git version 2.43.0")
+        refused = self.run_command("jj", "git", "push", "--remote", "origin", "--bookmark", "main")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertEqual(refused.stderr.count(self.old_git_refusal(git, "2.43.0")), 1, refused.stderr)
+        self.assert_remote_absent()
+        # A push jj starts that is not its own is a plain push.
+        refused = self.run_command("jj", "util", "exec", "--", "git", "push", "origin", "main")
+        self.assertEqual((refused.returncode, refused.stderr), (1, self.old_git_refusal(git, "2.43.0") + "\n"))
+        self.assertEqual(pushes(log), [])
+
+        _ = self.ok("jj", "git", "push", "--remote", "other", "--bookmark", "main")
+        self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/main"), tip)
+        self.assertEqual(len(pushes(log)), 1, log.read_text(encoding="utf-8"))
 
     def test_unreadable_rules_diagnostic_does_not_echo_url_credentials(self) -> None:
         refused = self.run_command(
