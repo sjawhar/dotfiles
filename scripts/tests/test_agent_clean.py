@@ -1622,6 +1622,29 @@ class DockerVolumes(unittest.TestCase):
         self.assertFalse(step.ok)
         self.assertEqual(run.call_count, 1)
 
+    def test_docker_image_commands_have_current_progress_labels(self) -> None:
+        real_run = self.m.run
+        progress: list[tuple[str, str]] = []
+        image = {"Id": "sha256:old", "Created": OLD, "RepoTags": [], "RepoDigests": []}
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            command = " ".join(args[1:3])
+            if command in ("builder prune", "image prune", "ps -aq", "image rm"):
+                progress.append((command, self.m.DOING.what))
+            return real_run(args, **kwargs)
+
+        step = self.m.Step("docker", True)
+        env = {"STUB_DOCKER_IMAGES": "sha256:old", "STUB_DOCKER_IMAGES_JSON": json.dumps([image])}
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "run", side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.m.step_docker(step)
+        self.assertTrue(step.ok)
+        self.assertEqual(self.calls("image rm"), ["image rm sha256:old"])
+        self.assertEqual(progress, [("builder prune", "docker: pruning build cache"),
+                                    ("image prune", "docker: pruning dangling images"),
+                                    ("ps -aq", "docker: finding unused old images"),
+                                    ("image rm", "docker: removing old images")])
+
     def test_no_volume_inspect_starts_after_the_budget_runs_out_in_the_first_list(self) -> None:
         # Sol's check of 30fbefe6: the first `docker volume inspect` started whatever the budget, so a
         # slow first dangling list could be followed by a new call of up to 10 minutes.
@@ -6483,6 +6506,50 @@ class InProcess(unittest.TestCase):
         me = f"/proc/{os.getpid()}"
         self.m.read_maps(scan, lambda *args, **kwargs: added.append(args), me, me, False)
         self.assertEqual(added, [])
+
+    def test_a_later_map_range_with_a_changed_path_is_anchored_again(self) -> None:
+        maps = self.root / "maps"
+        first = "1000-2000 r--p 00000000 08:01 42 /mapped\n"
+        later = "2000-3000 r-xp 00001000 08:01 42 /mapped\n"
+        alias = "3000-4000 r--p 00002000 08:01 42 /alias\n"
+        _ = maps.write_text(first + later + alias, encoding="utf-8")
+        scan = self.m.Scan()
+        opened: list[tuple[str, str | None]] = []
+
+        def add(path: str, kind: str, link: str | None = None) -> None:
+            opened.append((path, os.path.basename(link) if link else None))
+            if len(opened) == 1:
+                # This range now names the alias already anchored in the first listing.
+                _ = maps.write_text(first + later.replace("/mapped", "/alias") + alias, encoding="utf-8")
+
+        src = str(self.root)
+        with mock.patch.object(self.m, "CHECK_LINKS", True):
+            self.m.read_maps(scan, add, src, src, True)
+        self.assertEqual(opened, [("/mapped", "1000-2000"), ("/alias", "3000-4000"), ("/alias", "2000-3000")])
+        self.assertEqual(scan.mismatches, 1)
+        self.assertEqual(scan.problems, [])
+
+    def test_a_map_range_is_only_deduplicated_after_an_anchor_succeeds(self) -> None:
+        maps = self.root / "maps"
+        _ = maps.write_text("".join(f"{i}000-{i + 1}000 r--p 00000000 08:01 42 /mapped\n"
+                                    for i in range(1, 4)), encoding="utf-8")
+        src = str(self.root)
+        for gone in (True, False):
+            with self.subTest(gone=gone):
+                scan = self.m.Scan()
+                opened: list[str | None] = []
+
+                def add(path: str, kind: str, link: str | None = None) -> None:
+                    opened.append(os.path.basename(link) if link else None)
+                    if len(opened) == 1:
+                        if gone:
+                            raise self.m.Gone("first map link vanished")
+                        scan.problems.append("first map link was unreadable")
+
+                with mock.patch.object(self.m, "CHECK_LINKS", True):
+                    self.m.read_maps(scan, add, src, src, True)
+                self.assertEqual(opened, ["1000-2000", "2000-3000"])
+                self.assertEqual(scan.problems, [] if gone else ["first map link was unreadable"])
 
     def test_a_socket_table_read_stops_at_the_read_end(self) -> None:
         # Sol's check of 17279b7e: each row of a unix socket table had its path resolved past the read's

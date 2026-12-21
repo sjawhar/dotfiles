@@ -262,11 +262,12 @@ leaves it so, and the next removing run finishes removing it, with no walk and n
 never moving part of a tree back; it moves back anything else left staged. The step says the age it
 uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
-Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes and
-keeps by reason (`held`, `recent`, `unknown`, `mount`, ...), the
-directories `stale-tmp` did not enter and why, the free and total bytes of `/mnt/scratch` and
-`/mnt/nvme` before and after, what came of the run's notice (`told`), and whether the run reached its
-time budget (`budget_reached`). `journalctl -u agent-clean` has every line it printed.
+Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
+keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if
+there was none). The line also records which directories `stale-tmp` did not enter and why, the free
+and total bytes of `/mnt/scratch` and `/mnt/nvme` before and after, what came of the run's notice
+(`told`), and whether the run reached its time budget (`budget_reached`).
+`journalctl -u agent-clean` has every line it printed.
 
 A step that raises, or a run systemd stops at its time limit, moves back what it staged and had not decided, still writes its line, with the error, and still speaks; the run then exits 1.
 
