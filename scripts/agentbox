@@ -4117,18 +4117,58 @@ cmd_new() {
     # up to 60 s for an omp a hang-up is ending, as after a move's respawn).
     local resume_sid=""
     if [[ "$1" == omp ]]; then
-        local a prev="" resume_target="" live print_only=false no_session=false
-        for a in "$@"; do
-            [[ "$a" == -- ]] && break
-            case "$prev" in --resume|-r|--session) resume_target="$a" ;; esac
-            case "$a" in
-                --resume=*|--session=*) resume_target="${a#*=}" ;;
-                -p|--print) print_only=true ;;
+        local arg flag value i resume_target="" live mode=""
+        local resume=false print_only=false no_session=false fork=false import=false
+        local -a omp_argv=("${@:2}")
+        for ((i = 0; i < ${#omp_argv[@]}; i++)); do
+            arg="${omp_argv[i]}"
+            [[ "$arg" != -- ]] || break
+            flag="$arg"
+            [[ "$arg" != --*=* ]] || flag="${arg%%=*}"
+            value=""
+            if [[ "$flag" != "$arg" ]]; then
+                value="${arg#*=}"
+            fi
+            case "$flag" in
+                --resume|-r|--session|--restore)
+                    if [[ "$flag" == "$arg" && -n "${omp_argv[i+1]:-}" && "${omp_argv[i+1]}" != -* ]]; then
+                        i=$((i + 1))
+                        value="${omp_argv[i]}"
+                    fi
+                    resume=true
+                    resume_target=""
+                    [[ "$value" == -* ]] || resume_target="$value"
+                    ;;
+                --print|-p) print_only=true ;;
                 --no-session) no_session=true ;;
+                --from-claude|--from-codex) import=true ;;
+                --mode|--fork|--cwd|--config|--add-dir|--provider|--model|--smol|--slow|--goal|\
+                --plan|--prewalk-into|--plan-yolo-into|--max-time|--warn-cost|--max-cost|\
+                --service-tier|--reduce-motion|--spinner-interval|--max-fps|--motion|--api-key|\
+                --system-prompt|--system-prompt-template|--append-system-prompt|--provider-session-id|\
+                --prompt-cache-key|--session-dir|--session-id|--models|--tools|--thinking|--export|\
+                --hook|--extension|-e|--trusted-extension|--plugin-dir|--skills|--approval-mode|--profile|--alias)
+                    # OMP's built-in string flags can take even a flag-looking argument as their value.
+                    if [[ "$flag" == "$arg" && $((i + 1)) -lt "${#omp_argv[@]}" ]]; then
+                        i=$((i + 1))
+                        value="${omp_argv[i]}"
+                    fi
+                    case "$flag" in
+                        --mode) [[ -z "$value" ]] || mode="$value" ;;
+                        --fork) if [[ -n "$value" ]]; then fork=true; else fork=false; fi ;;
+                    esac
+                    ;;
             esac
-            prev="$a"
         done
-        if [[ -z "$resume_target" && ( "$print_only" == false || "$no_session" == false ) ]]; then
+        # Protocol modes can stay open despite --print. Fork and import create new transcripts.
+        local permitted=false
+        if [[ "$mode" == "" || "$mode" == text || "$mode" == json ]]; then
+            if [[ "$fork" == false && "$import" == false ]] \
+                && [[ "$resume" == true || ( "$print_only" == true && "$no_session" == true ) ]]; then
+                permitted=true
+            fi
+        fi
+        if [[ "$permitted" == false ]]; then
             case "${AGENTBOX_HOST:-$(hostname -s)}" in
                 sami-devbox|sami-devbox.*)
                     refuse "new Oh My Pi sessions on sami-devbox run in engineering pods; use agent-new. No box was started"
@@ -4137,7 +4177,7 @@ cmd_new() {
         fi
         # The session this box resumes, for its record and for its enrollment (BOX_RESUME_SID).
         if [[ -n "$resume_target" ]]; then
-            resume_sid="$(basename "$resume_target")"
+            resume_sid="$(basename -- "$resume_target")"
             resume_sid="${resume_sid%.jsonl}"
             resume_sid="${resume_sid##*_}"
             [[ "$resume_sid" =~ $BOX_SID_RE ]] || resume_sid=""

@@ -90,6 +90,7 @@ class AgentboxDirs(unittest.TestCase):
             # does not exist, so each test exercises the host's own behaviour.
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
+            "AGENTBOX_HOST": "fixture-devbox",
             "HOME": str(self.home),
             "PATH": f"{stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(self.root / "dotfiles"),

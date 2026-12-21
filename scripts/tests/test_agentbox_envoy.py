@@ -105,9 +105,9 @@ class AgentboxEnvoy(unittest.TestCase):
         return [args[i + 1] for i, arg in enumerate(args) if arg == "-e"]
 
     def test_no_box_gets_an_envoy_connection_override(self) -> None:
-        for name, command in (("default profile", ("omp",)), ("named profile", ("omp", "--profile", "theorem"))):
+        for name, profile in (("default profile", ()), ("named profile", ("--profile", "theorem"))):
             with self.subTest(name):
-                values = self.box_env(*command)
+                values = self.box_env("omp", "-p", "--no-session", *profile)
                 names = {value.split("=", 1)[0] for value in values}
                 self.assertEqual(names & set(ENVOY_VARS), set(), values)
                 self.assertIn(f"AGENTBOX_ENVOY_FORWARDER={GATEWAY}:9020", values)

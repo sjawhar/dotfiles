@@ -423,6 +423,7 @@ class EnrollFixture(unittest.TestCase):
         """The environment a bash_script runs in: the stubs first on PATH, the temp dir's paths for
         the script and the stubs, and `stubs` over them."""
         return {
+            "AGENTBOX_HOST": "fixture-devbox",
             "HOME": str(self.home),
             "PATH": f"{self.stub_dir}:/usr/bin:/bin",
             "DOTFILES_DIR": str(DOTFILES),

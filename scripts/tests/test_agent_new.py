@@ -163,6 +163,16 @@ def test_existing_coordinator_repo_argument_clones_the_requested_ref(launcher, r
     assert not (checkout.parent / "agent-infra-infra-9369").exists()
 
 
+def test_explicit_heads_ref_keeps_branch_named_under_origin(launcher, repo):
+    git, _ = repo
+    subprocess.run([*git, "push", "-q", "origin", "HEAD:refs/heads/origin/topic",
+                    "HEAD:refs/heads/topic"], check=True)
+    out, calls = launcher("--repo", "agent-infra", "--base", "refs/heads/origin/topic", "INFRA-9369")
+    assert out.returncode == 0, out.stderr
+    args, _ = launch_arguments(calls)
+    assert args[-1] == "theorem-labs/agent-infra@origin/topic"
+
+
 def test_missing_private_launcher_does_not_start_anything(launcher):
     out, calls = launcher("INFRA-9369", missing_helper=True)
     assert out.returncode != 0
@@ -197,8 +207,19 @@ def test_unrelated_hosts_keep_tmux_routing(launcher, google_vm, wanted):
 @pytest.mark.parametrize(("host", "command", "refused"), [
     ("sami-devbox", ["omp", "Start a new lane"], True),
     ("sami-devbox", ["omp", "--", "--resume", "literal brief"], True),
+    ("sami-devbox", ["omp", "--system-prompt", "--resume", "New brief"], True),
+    ("sami-devbox", ["omp", "--system-prompt", "--resume=existing-session"], True),
+    ("sami-devbox", ["omp", "--system-prompt", "--", "--restore", "existing-session"], False),
     ("sami-devbox", ["omp", "--resume", "existing-session"], False),
+    ("sami-devbox", ["omp", "--resume"], False),
+    ("sami-devbox", ["omp", "--restore", "existing-session"], False),
+    ("sami-devbox", ["omp", "--restore=existing-session"], False),
+    ("sami-devbox", ["omp", "--resume", "existing-session", "--fork=other-session"], True),
+    ("sami-devbox", ["omp", "--resume=--hidden", "literal brief"], False),
     ("sami-devbox", ["omp", "-p", "--no-session", "Test transient sandbox"], False),
+    ("sami-devbox", ["omp", "--print=true", "--no-session=true", "Transient"], False),
+    ("sami-devbox", ["omp", "--print", "--no-session", "--mode=rpc"], True),
+    ("sami-devbox", ["omp", "--system-prompt", "--no-session", "--print", "Persistent"], True),
     ("sami-devbox", ["omp", "-p", "--", "--no-session is brief text"], True),
     ("sami-devbox", ["bash", "-c", "echo omp"], False),
     ("another-google-vm", ["omp", "Start a new lane"], False),

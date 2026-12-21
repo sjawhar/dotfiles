@@ -74,6 +74,7 @@ class AgentboxGceMetadata(unittest.TestCase):
         (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
         self.run_args = self.root / "run-args"
         self.env = {
+            "AGENTBOX_HOST": "fixture-devbox",
             "HOME": str(home),
             "PATH": f"{stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(dotfiles),

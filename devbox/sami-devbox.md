@@ -184,12 +184,10 @@ What takes effect only at the next planned reset, and what to do after it:
 
 ## Starting a session
 
-On sami-devbox, `agent-new` starts a top-level Oh My Pi session in an engineering pod. Install the
-`theorem-session` release required by the private launcher using the
-[joining guide](https://github.com/theorem-labs/agent-infra/blob/main/docs/joining.md#4e-install-theorem-session).
-Install `devpods/launch-agent` from Sami's private configuration at
-`$DOTFILES_DIR/.secrets/devpods/launch-agent`. For Sami's personal layout, use `devpods/tmux-agents`
-from that configuration instead.
+On sami-devbox, `agent-new` starts a top-level Oh My Pi session in an Engineering pod. Follow
+Sami's private DevPods setup instructions to install the required `theorem-session` release and
+make `devpods/launch-agent` available at `$DOTFILES_DIR/.secrets/devpods/launch-agent`. For Sami's
+personal layout, use `devpods/tmux-agents` from the same private configuration instead.
 
 ```sh
 agent-new --repo owner/repo --base main --role example --title 'CI: Example' @brief.md

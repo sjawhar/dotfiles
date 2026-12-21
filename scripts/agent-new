@@ -105,8 +105,10 @@ if [[ "$host" == sami-devbox || "$host" == sami-devbox.* ]]; then
             exit 2
         }
         if [[ -n "$base" ]]; then
-            base="${base#refs/heads/}"
-            base="${base#origin/}"
+            case "$base" in
+                refs/heads/*) base="${base#refs/heads/}" ;;
+                origin/*) base="${base#origin/}" ;;
+            esac
         else
             remote=(git ls-remote --symref "https://github.com/$slug")
             if [[ "$slug" == "$local_slug" ]]; then remote=(git -C "$checkout" ls-remote --symref origin); fi
