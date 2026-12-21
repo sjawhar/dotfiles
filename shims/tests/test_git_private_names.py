@@ -164,7 +164,7 @@ class PrivateNamesPushTest(BoundedTestCase):
         why = (f"git {release} at {git} is older than 2.54.0" if release is not None else
                f"the git at {git} does not say its release, so it may be older than 2.54.0")
         return (f"git shim: refusing this push, which may go to Legion: {why}, the first release that runs the "
-                f"private-names check. Nothing was sent. To fix it, run: bash {ROOT}/installers/git.sh (it needs sudo)")
+                f"private-names check. Nothing was sent. To fix it, run: bash {ROOT}/installers/git.sh")
 
     def test_a_git_older_than_2_54_refuses_each_legion_url_before_git_pushes(self) -> None:
         _ = self.commit("clean")

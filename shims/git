@@ -730,10 +730,12 @@ git_runs_config_hooks() {
     fi
     ((major > 2 || (major == 2 && (minor > 54 || (minor == 54 && !candidate)))))
 }
+# Where the git package is older than 2.56 or missing and `sudo -n true` fails, installers/git.sh links
+# a user build of git instead of asking for a password.
 refuse_unscanned_push() {
     local why="the git at $_real does not say its release, so it may be older than 2.54.0"
     [[ -z "$git_release" ]] || why="git $git_release at $_real is older than 2.54.0"
-    printf 'git shim: refusing this push, which may go to Legion: %s, the first release that runs the private-names check. Nothing was sent. To fix it, run: bash %q (it needs sudo)\n' \
+    printf 'git shim: refusing this push, which may go to Legion: %s, the first release that runs the private-names check. Nothing was sent. To fix it, run: bash %q\n' \
         "$why" "$(cd -- "$_shim_dir/.." && pwd)/installers/git.sh" >&2
     exit 1
 }
