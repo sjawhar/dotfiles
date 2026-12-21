@@ -193,29 +193,35 @@ retry:
     # OpenAI providers disabled it refused naming all three of its own links.
     # 2026-11-03 (INFRA cost cut, dispatch://INFRA-165): per-token
     # openai/gpt-6-astra cost about $19.8k/day once the Codex window was spent
-    # (11-02 ~21:00Z), since it was the astra chain's first link. Every astra
-    # key goes to Sol and never to a per-token Astra (Sami's Sol preference,
-    # dispatch://BET-545). The versions follow Sami's rule of 2026-12-21 01:14Z
-    # (dispatch://INFRA-3905): GPT-6.3 Astra wherever Astra runs and GPT-6.2
-    # Sol wherever Sol or Terra runs. His answer of 01:32Z
-    # (dispatch://INFRA-9191/ask/d7c79642-c539-4f6d-9693-d0c5e69138f0) keeps
-    # Sol as the astra fallback: the rule moves nothing that runs Sol to Astra.
-    # So Codex GPT-6.3 Astra is the `astra` agent's own model, a subscription,
-    # not per-token, used whenever its window is open; each astra key goes to
-    # Codex GPT-6.3 Astra where it is not that key itself, then Codex GPT-6.2
-    # Sol, then GPT-6.2 Sol on credits, with no link to GPT-6.3 Astra on
-    # credits. The gpt-6-astra, gpt-5.6-terra and gpt-6.1-sol keys stay for any
-    # brief or saved session that still names them.
+    # (11-02 ~21:00Z), since it was the astra chain's first link. From then
+    # until 2026-12-21 every astra key went to Sol and never to a per-token
+    # Astra (Sami's Sol preference, dispatch://BET-545). Sami, 2026-12-21:
+    # at 01:14Z (dispatch://INFRA-3905), GPT-6.3 Astra wherever Astra runs and
+    # GPT-6.2 Sol wherever Sol or Terra runs; at 01:32Z
+    # (dispatch://INFRA-9191/ask/d7c79642-c539-4f6d-9693-d0c5e69138f0), that
+    # moves nothing that runs Sol to Astra; at 01:39Z
+    # (dispatch://INFRA-9191/comment/c3401a0b-9e5b-4852-9266-555eb0fe745e),
+    # Codex Astra does not fall straight to Sol. So each astra key and the
+    # `astra` agent go to Codex GPT-6.3 Astra, then GPT-6.3 Astra on API
+    # credits, and only then to Codex GPT-6.2 Sol and GPT-6.2 Sol on credits.
+    # The credits link is per token at four times Sol's price (omp's price
+    # table: $8 in and $40 out per million tokens, Sol $2 and $10), and while
+    # every Codex account is spent, until about 2026-12-26 22:00Z, every astra
+    # call takes it. The gpt-6-astra, gpt-5.6-terra and gpt-6.1-sol keys stay
+    # for any brief or saved session that still names them.
     openai-codex/gpt-6.3-astra:
+      - openai/gpt-6.3-astra
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai-codex/gpt-6-astra:
       - openai-codex/gpt-6.3-astra
+      - openai/gpt-6.3-astra
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai/*: []
     openai/gpt-6-astra:
       - openai-codex/gpt-6.3-astra
+      - openai/gpt-6.3-astra
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
     openai/gpt-5.6-terra:
