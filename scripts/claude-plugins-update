@@ -31,9 +31,13 @@ Claude Code, which registers it at a session's start and installs its enabled pl
 installs nothing.
 
 Every command runs even when another fails; the run prints each failure and exits 1. A machine with
-no `claude` on PATH gets one line and exit 0. scripts/dotfiles-sync's tools step runs it for
-~/.dotfiles alone, so `dotfiles-sync local` and dotfiles-publish run it after each move. The run
-leaves .claude/settings.json, which this repository tracks, as it found it (Claude.put_back).
+no `claude` on PATH gets one line and exit 0. shims/claude is a `claude` on PATH: wherever .bashrc
+set PATH it comes first, and where it finds no Claude Code each call exits 127, so a run that needs
+a call fails. That is meant: the root install.sh runs installers/claude.sh, which installs Claude
+Code, on every machine it sets up, so a machine without it needs its install fixed.
+scripts/dotfiles-sync's tools step runs it for ~/.dotfiles alone, so `dotfiles-sync local` and
+dotfiles-publish run it after each move.
+The run leaves .claude/settings.json, which this repository tracks, as it found it (Claude.put_back).
 """
 
 from __future__ import annotations
