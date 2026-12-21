@@ -83,7 +83,8 @@ workspaces, as described below. Whatever its age, a step keeps:
   An overlay's lower, upper, work and data directories are held as its options name them and at
   their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;
-- **anything with a filesystem mounted in it**;
+- **anything with a filesystem mounted in it**: `mounts_inside` checks the host mount table and
+  `MountSpaces` reads container mount namespaces;
 - **a loop device's backing file in steps that scan processes**: `scan_loop_backing` reads each
   active device's `/sys/block/loop*/loop/backing_file` and holds its path; an unreadable backing file
   makes the scan incomplete (`test_loop_backing_file_holds_its_folder_in_a_host_scan` and
@@ -93,9 +94,11 @@ workspaces, as described below. Whatever its age, a step keeps:
   give back;
 - **a named Docker volume**, and an anonymous one that a container, running or stopped, uses.
 
-**Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
-it was about, and the run exits 1. What processes hold is read for this user's processes from
-`/proc`; run as root, that one read covers every process in every container too. A container's
+An incomplete process scan keeps the paths it cannot judge. A root glob that cannot be expanded
+stops its step, and an unreadable or malformed Git worktree record keeps its candidate. An unreadable
+Docker volume is kept without failing the run, as described below. What processes hold is read for
+this user's processes from `/proc`; run as root, that one read covers every process in every container
+too. A container's
 process names its paths as its mount namespace sees them, so each is also held at the host path that
 namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
 process names is looked up through its own root. Every `openat2` lookup the kernel answers with
@@ -161,20 +164,23 @@ with `.`, the shared `gocache`, and `gotmp`, `agentbox`, `box-cache`, `omp-workt
 `session-tmp` and `tmp` stay (`test_stale_folders_keeps_each_excluded_entry_with_a_reason`). A
 directory that is or contains an existing configured cleanup root stays; globbed roots are compared
 by their resolved paths, not by their patterns
-(`test_stale_folders_keeps_only_actual_roots_and_their_parents`). A main Git clone in the candidate
-keeps it if a worktree record names an existing path outside the candidate, or a record cannot be
-read (`test_stale_folder_keeps_a_nested_clone_with_an_external_worktree`,
-`test_stale_folders_keeps_a_clone_when_a_gitdir_record_cannot_be_read`). A jj store in it keeps it
-if `jj workspace list` reports another workspace or cannot be read
-(`test_stale_folder_keeps_a_nested_jj_store_with_other_workspaces`,
-`test_stale_folders_keeps_jj_stores_with_other_workspaces_or_failed_queries`).
+(`test_stale_folders_keeps_only_actual_roots_and_their_parents`). A Git store, bare or not, in the
+candidate keeps it if a worktree record names an existing path outside the candidate or cannot be
+read or validated. A recorded shared-clone borrower also keeps its source. The step checks Git
+alternates files in ordinary and bare repositories directly under the folder roots; it does not
+search other locations for unregistered borrowers. A jj store keeps the candidate if another
+workspace is registered, its recorded root lies outside the candidate, or the listing cannot be read
+(`test_stale_folder_keeps_a_nested_clone_with_an_external_worktree`,
+`test_stale_folders_keeps_a_recorded_shared_clone_donor`,
+`test_stale_folders_keeps_an_unregistered_alternates_donor`,
+`test_stale_folders_keeps_a_default_jj_workspace_outside_candidate`).
 
 Before staging a remaining folder, `folder_walk` reads its entries with `lstat` without following
 symlinks, on its own filesystem, and stops at the first mtime or ctime less than
 `AGENT_CLEAN_FOLDER_DAYS` days old (default 2). An unreadable entry or a walk that exhausts the run's
-budget keeps the folder. The walk uses the same memory-pressure pacing as other walks; after staging,
-it checks again for a change since the first walk, ignoring the staged root's ctime changed by the move
-(`test_stale_folders_keeps_a_recent_file_deep_inside`,
+budget keeps the folder. The walk uses the same memory-pressure pacing as other walks. After staging,
+the existing inode walk checks age and Git registrations in that same pass; freshness retries do not
+repeat it (`test_stale_folders_keeps_a_recent_file_deep_inside`,
 `test_stale_folder_keeps_a_file_changed_just_before_staging`). What an otherwise dead folder contains,
 including unpushed work, does not keep it
 (`test_stale_folders_removes_a_named_folder_and_unpushed_clone`).

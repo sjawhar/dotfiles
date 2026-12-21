@@ -8119,7 +8119,7 @@ class InProcess(unittest.TestCase):
         log = self.root / "record.jsonl"
 
         def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | None:
-            return None if path.endswith("/failed-jj") else subprocess.CompletedProcess(args, 0, "default\nother\n", "")
+            return None if path.endswith("/failed-jj") else subprocess.CompletedProcess(args, 0, f"default {path}\nother {self.root / 'other'}\n", "")
 
         code, said = self.run_main(["stale-folders", "--apply"],
                                    mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root),
@@ -8288,6 +8288,169 @@ class InProcess(unittest.TestCase):
         self.assertTrue(candidate.exists(), said)
         self.assertEqual(step.kept["budget"], 1, said)
 
+    def test_stale_folders_keeps_a_bare_store_with_an_external_worktree(self) -> None:
+        root = self.root / "folders"
+        root.mkdir()
+        source = self.pushed_clone(self.root / "source")
+        bare = root / "bare.git"
+        _ = self.git("clone", "--bare", str(source), str(bare), cwd=self.root)
+        outside = self.root / "outside"
+        _ = self.git("worktree", "add", "--detach", str(outside), cwd=bare)
+        step, said = self.stale_folders(root)
+        self.assertTrue(bare.exists() and outside.exists(), said)
+        self.assertEqual(step.kept["git-worktree"], 1, said)
+        self.assertEqual(self.git("cat-file", "-t", "HEAD", cwd=outside).strip(), "commit")
+
+    def test_stale_folders_keeps_a_nested_bare_store_with_an_external_worktree(self) -> None:
+        root = self.root / "folders"
+        (root / "bundle").mkdir(parents=True)
+        source = self.pushed_clone(self.root / "source")
+        bare = root / "bundle" / "bare.git"
+        _ = self.git("clone", "--bare", str(source), str(bare), cwd=self.root)
+        outside = self.root / "outside"
+        _ = self.git("worktree", "add", "--detach", str(outside), cwd=bare)
+        step, said = self.stale_folders(root)
+        self.assertTrue(bare.exists() and outside.exists(), said)
+        self.assertEqual(step.kept["git-worktree"], 1, said)
+
+    def test_stale_folders_keeps_a_recorded_shared_clone_donor(self) -> None:
+        root = self.root / "folders"
+        donor = self.pushed_clone(root / "donor")
+        borrower = self.root / "borrower"
+        _ = self.git("clone", "--shared", str(donor), str(borrower), cwd=self.root)
+        _ = (donor / ".git" / "agent-workspace-borrowers").write_text(f"{borrower}\n", encoding="utf-8")
+        step, said = self.stale_folders(root)
+        self.assertTrue(donor.exists() and borrower.exists(), said)
+        self.assertEqual(step.kept["borrowed"], 1, said)
+        self.assertEqual(self.git("cat-file", "-t", "HEAD", cwd=borrower).strip(), "commit")
+
+    def test_stale_folders_keeps_a_symlinked_gitdir_with_a_recorded_borrower(self) -> None:
+        root = self.root / "folders"
+        donor = self.pushed_clone(root / "donor")
+        gitdir = self.root / "gitdir"
+        (donor / ".git").rename(gitdir)
+        (donor / ".git").symlink_to(gitdir, target_is_directory=True)
+        borrower = self.root / "borrower"
+        _ = self.git("clone", "--shared", str(donor), str(borrower), cwd=self.root)
+        _ = (gitdir / "agent-workspace-borrowers").write_text(f"{borrower}\n", encoding="utf-8")
+        step, said = self.stale_folders(root)
+        self.assertTrue(donor.exists(), said)
+        self.assertEqual(step.kept["borrowed"], 1, said)
+
+    def test_stale_folders_keeps_an_unregistered_alternates_donor(self) -> None:
+        root = self.root / "folders"
+        donor = self.pushed_clone(root / "a-donor")
+        borrower = root / "z-borrower"
+        _ = self.git("clone", "--shared", str(donor), str(borrower), cwd=self.root)
+        step, said = self.stale_folders(root)
+        self.assertTrue(donor.exists(), said)
+        self.assertEqual(step.kept["borrowed"], 1, said)
+
+    def test_stale_folders_keeps_a_corrupt_reverse_gitdir_record(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        outside = self.root / "outside"
+        self.locked_worktree(main, outside)
+        record = main / ".git" / "worktrees" / "outside" / "gitdir"
+        _ = record.write_text("not-a-gitdir-record\n", encoding="utf-8")
+        step, said = self.stale_folders(root)
+        self.assertTrue(main.exists(), said)
+        self.assertEqual(step.kept["unknown"], 1, said)
+        self.assertFalse(step.ok, said)
+
+    def test_stale_folders_keeps_a_default_jj_workspace_outside_candidate(self) -> None:
+        root = self.root / "folders"
+        store = root / "store"
+        (store / ".jj" / "repo").mkdir(parents=True)
+        outside = self.root / "outside workspace"
+        outside.mkdir()
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            answer = f"default {outside}\n" if "root" in args[-1] else "default\n"
+            return subprocess.CompletedProcess(args, 0, answer, "")
+
+        with mock.patch.object(self.m, "as_owner", side_effect=jj):
+            step, said = self.stale_folders(root)
+        self.assertTrue(store.exists(), said)
+        self.assertEqual(step.kept["jj-workspace"], 1, said)
+
+    def test_stale_folders_fails_closed_when_a_root_glob_cannot_be_read(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "bundle"
+        (candidate / "project" / "output").mkdir(parents=True)
+        real = os.scandir
+
+        def listing(path: Any = ".") -> Any:
+            if path == str(candidate):
+                raise OSError(errno.EIO, "injected glob error")
+            return real(path)
+
+        code, said = self.run_main(["stale-folders", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": str(root),
+                                                                "AGENT_CLEAN_BUCK_ROOTS": f"{candidate}/*/output"}),
+                                   mock.patch.object(self.m.os, "scandir", side_effect=listing),
+                                   mock.patch.object(self.m, "folder_cutoff", return_value=time.time() + 60))
+        self.assertEqual(code, 1, said)
+        self.assertTrue(candidate.exists(), said)
+
+    def test_stale_folders_keeps_all_candidates_if_a_folder_root_cannot_be_listed(self) -> None:
+        first, second = self.root / "first", self.root / "second"
+        candidate = first / "candidate"
+        candidate.mkdir(parents=True)
+        second.mkdir()
+        real = os.scandir
+
+        def listing(path: Any = ".") -> Any:
+            if path == str(second):
+                raise OSError(errno.EIO, "injected root error")
+            return real(path)
+
+        code, said = self.run_main(["stale-folders", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_FOLDER_ROOTS": f"{first} {second}"}),
+                                   mock.patch.object(self.m.os, "scandir", side_effect=listing),
+                                   mock.patch.object(self.m, "folder_cutoff", return_value=time.time() + 60))
+        self.assertEqual(code, 1, said)
+        self.assertTrue(candidate.exists(), said)
+
+    def test_stale_folder_recency_walk_is_not_repeated_on_a_freshness_retry(self) -> None:
+        root = self.root / "folders"
+        candidate = root / "candidate"
+        (candidate / "child").mkdir(parents=True)
+        _ = (candidate / "child" / "file").write_text("old", encoding="utf-8")
+        real = self.m.folder_walk
+        walks: list[str] = []
+        scans: list[Any] = []
+        inode_walk = self.m.TreeWalk.go
+        walked: list[bool] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.m.Scan()
+            scan.finish()
+            scans.append(scan)
+            return scan
+
+        def age(path: str, cutoff: float, **kwargs: Any) -> Any:
+            walks.append(path)
+            if kwargs.get("original"):
+                scans[-1].taken = time.monotonic() - 120
+            return real(path, cutoff, **kwargs)
+
+        def slow_inode(walk: Any, held: Any, until: float) -> Any:
+            result = inode_walk(walk, held, until)
+            if not walked:
+                scans[-1].taken = time.monotonic() - 120
+                walked.append(True)
+            return result
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), \
+                mock.patch.object(self.m, "folder_walk", side_effect=age), \
+                mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=slow_inode):
+            step, said = self.stale_folders(root)
+        self.assertFalse(candidate.exists(), said)
+        self.assertTrue(step.ok, said)
+        self.assertEqual(walks, [str(candidate)], said)
+        self.assertGreaterEqual(len(scans), 3, said)
+
     def test_stale_folders_keeps_a_clone_with_a_linked_worktree_outside(self) -> None:
         root = self.root / "folders"
         main = self.pushed_clone(root / "main")
@@ -8377,7 +8540,7 @@ class InProcess(unittest.TestCase):
         (repo / ".jj" / "repo").mkdir(parents=True)
 
         def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(args, 0, "default\nother\n", "")
+            return subprocess.CompletedProcess(args, 0, f"default {path}\nother {self.root / 'other'}\n", "")
 
         with mock.patch.object(self.m, "as_owner", side_effect=jj):
             step, said = self.stale_folders(root)
@@ -8395,7 +8558,7 @@ class InProcess(unittest.TestCase):
                 return None
             if repo.endswith("/failed"):
                 return subprocess.CompletedProcess(args, 1, "", "failed")
-            answer = "default\nother\n" if repo.endswith("/shared") else "default\n"
+            answer = f"default {repo}\nother {self.root / 'other'}\n" if repo.endswith("/shared") else f"default {repo}\n"
             return subprocess.CompletedProcess(args, 0, answer, "")
 
         with mock.patch.object(self.m, "as_owner", side_effect=jj):

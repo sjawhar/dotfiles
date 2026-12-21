@@ -664,11 +664,9 @@ def root_words(name: str) -> list[str]:
 
 
 def expand(word: str) -> list[str] | None:
-    """The paths glob.glob(WORD) gives, for an absolute WORD: a wildcard part matched by root_part
-    against each name of the directories before it, through a symlink to a directory on the way as
-    glob goes, a directory that cannot be listed passed over, and only paths that are there (lexists).
-    But each listing is read one entry at a time, and None is the answer once the run's time budget is
-    spent before the expansion is done."""
+    """The paths glob.glob(WORD) gives, for an absolute WORD, with wildcard parts matched by root_part.
+    Missing directories are skipped; any other read error is raised so the caller cannot mistake an
+    incomplete expansion for an empty one. None means the run's time budget expired."""
     parts = [p for p in word.split("/") if p]
     level = ["/"]
     for k, part in enumerate(parts):
@@ -690,10 +688,10 @@ def expand(word: str) -> list[str] | None:
                             try:
                                 if not e.is_dir():
                                     continue
-                            except OSError:
+                            except (FileNotFoundError, NotADirectoryError):
                                 continue
                         found.append(os.path.join(d, e.name))
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 continue
         level = found
     if parts and glob.has_magic(parts[-1]):
@@ -702,8 +700,11 @@ def expand(word: str) -> list[str] | None:
     for path in level:
         if BUDGET.spent():
             return None
-        if os.path.lexists(path):
-            there.append(path)
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        there.append(path)
     return there
 
 
@@ -3642,8 +3643,9 @@ class TreeWalk:
     directory, such as a symlink git would follow; a .git file that names no gitdir; another
     filesystem mounted in Q; a name it cannot place), and the record of any worktree there stays."""
 
-    def __init__(self, q: str, path: str) -> None:
-        self.q, self.path = q, path
+    def __init__(self, q: str, path: str,
+                 check: Callable[[str, str, os.stat_result], Keep | None] | None = None) -> None:
+        self.q, self.path, self.check = q, path, check
         self.dev = -1
         self.inos = array.array("Q")
         self.records: list[str] = []
@@ -3729,6 +3731,15 @@ class TreeWalk:
             if (dev, ino) in held:
                 return ("held", f"a process holds {e.path} by its inode: {held[(dev, ino)]}")
             try:  # by d_type: only a directory is stat'ed, for its filesystem
+                if self.check is not None:
+                    checked = e.stat(follow_symlinks=False)
+                    if checked.st_dev != dev:
+                        return ("mount", f"a filesystem is mounted at {e.path}")
+                    if checked.st_ino != ino:
+                        return ("unknown", f"{e.path} changed while it was read")
+                    why = self.check(self.q, e.path, checked)
+                    if why:
+                        return why
                 if e.name == ".git" and e.is_file(follow_symlinks=False):
                     record = worktree_record(os.path.normpath(os.path.join(self.path, os.path.relpath(d, self.q))), e.path)
                     if record is None:
@@ -3838,7 +3849,8 @@ class Step:
         say(f"keep {path}: {why[1]}")
 
     def take(self, path: str, root: str, writable: bool = False, also: Callable[[str], Keep | None] | None = None,
-             before: Callable[[str], Keep | None] | None = None) -> bool:
+             before: Callable[[str], Keep | None] | None = None,
+             walk_check: Callable[[str, str, os.stat_result], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: nothing once the run's time budget is
         spent; wait out the memory pressure (a run paused out on it removes nothing more); the guard,
         against a read of what processes hold at most RECHECK_SECONDS old (read again when older, and
@@ -3915,7 +3927,7 @@ class Step:
                 why = ("unknown", "its path is too long to carry in a staged name")
                 break
             # Listed before its move, so a stop during the move still finds it (put_back).
-            self.pending.append(Staged(name, path, source, staging, writable, also, TreeWalk(name, path), {}))
+            self.pending.append(Staged(name, path, source, staging, writable, also, TreeWalk(name, path, walk_check), {}))
             try:
                 stage(source, root, staging, name)
                 q = name
@@ -4455,7 +4467,8 @@ def budget_stops(step: Step, left: int) -> bool:
 
 
 def clean_folders(step: Step, entries: list[tuple[str, str]], before: Callable[[str], Keep | None] | None = None,
-                  after: Callable[[str, str], Keep | None] | None = None) -> None:
+                  after: Callable[[str, str], Keep | None] | None = None,
+                  walk_check: Callable[[str, str, str, os.stat_result], Keep | None] | None = None) -> None:
     """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root. Once the run's
     time budget is spent it looks at no further entry, and says how many it left for the next run."""
     if not step.first_read():
@@ -4475,7 +4488,8 @@ def clean_folders(step: Step, entries: list[tuple[str, str]], before: Callable[[
             _ = step.take(entry, root)
         else:
             also = (lambda path, original=entry: after(original, path)) if after else None
-            _ = step.take(entry, root, before=before, also=also)
+            check = (lambda staged, path, st, original=entry: walk_check(original, staged, path, st)) if walk_check else None
+            _ = step.take(entry, root, before=before, also=also, walk_check=check)
         if step.stopped:
             stopped = f"; stopped at entry {n + 1}"
             break
@@ -4534,16 +4548,55 @@ def folder_cutoff() -> float:
     return time.time() - days * 86400
 
 
-def external_worktree(path: str, candidate: str | None = None, logical: str | None = None) -> Keep | None:
-    """Keep a clone whose records name an existing worktree outside CANDIDATE, or cannot be read."""
-    git = os.path.join(path, ".git")
+def git_directory(path: str) -> str | None:
+    """The Git directory owned by PATH, including a bare store, or None if PATH has none."""
+    dot = os.path.join(path, ".git")
     try:
+        dot_stat = os.lstat(dot)
+    except (FileNotFoundError, NotADirectoryError):
+        dot_stat = None
+    if dot_stat is not None:
+        if stat.S_ISLNK(dot_stat.st_mode):
+            dot_stat = os.stat(dot)
+        if stat.S_ISDIR(dot_stat.st_mode):
+            return dot
+    try:
+        head = os.stat(os.path.join(path, "HEAD"))
+        objects = os.stat(os.path.join(path, "objects"))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return path if stat.S_ISREG(head.st_mode) and stat.S_ISDIR(objects.st_mode) else None
+
+
+def external_worktree(path: str, candidate: str | None = None, logical: str | None = None) -> Keep | None:
+    """Keep a Git store used outside CANDIDATE, or one whose records cannot be read."""
+    try:
+        git = git_directory(path)
+        if git is None:
+            return None
+        candidate = os.path.realpath(candidate or path)
+        ledger = os.path.join(git, "agent-workspace-borrowers")
         try:
-            git_stat = os.lstat(git)
+            with open(ledger, "rb") as borrowers:
+                for line in borrowers:
+                    if BUDGET.spent():
+                        return BUDGET_KEEP
+                    name = os.fsdecode(line).strip()
+                    if not name:
+                        continue
+                    if not os.path.isabs(name):
+                        return ("unknown", f"invalid borrower in {ledger}")
+                    borrower = os.path.realpath(name)
+                    if os.path.commonpath((candidate, borrower)) != candidate:
+                        return ("borrowed", f"its Git objects are borrowed by {borrower}")
+                    if logical is not None:
+                        try:
+                            os.lstat(borrower)
+                        except (FileNotFoundError, NotADirectoryError):
+                            continue
+                        return ("borrowed", f"its Git objects are borrowed by {borrower}")
         except FileNotFoundError:
-            return None
-        if not stat.S_ISDIR(git_stat.st_mode):
-            return None
+            pass
         admin = os.path.join(git, "worktrees")
         try:
             admin_stat = os.lstat(admin)
@@ -4551,16 +4604,17 @@ def external_worktree(path: str, candidate: str | None = None, logical: str | No
             return None
         if not stat.S_ISDIR(admin_stat.st_mode):
             return ("unknown", f"cannot read worktree records in {admin}")
-        candidate = os.path.realpath(candidate or path)
         with os.scandir(admin) as records:
             for record in records:
                 if BUDGET.spent():
                     return BUDGET_KEEP
                 with open(os.path.join(record.path, "gitdir"), "rb") as f:
                     named = os.fsdecode(f.readline()).rstrip("\n")
-                if not named:
-                    return ("unknown", f"empty worktree record at {record.path}")
-                record_path = os.path.join(logical, ".git", "worktrees", record.name) if logical else record.path
+                    extra = f.read(1)
+                if not named or extra or "\0" in named or os.path.basename(named) != ".git":
+                    return ("unknown", f"invalid worktree record at {record.path}")
+                logical_git = os.path.join(logical, ".git") if logical and git != path else logical
+                record_path = os.path.join(logical_git, "worktrees", record.name) if logical_git else record.path
                 tree = os.path.dirname(os.path.normpath(os.path.join(record_path, named)))
                 try:
                     real = os.path.realpath(tree, strict=True)
@@ -4568,13 +4622,13 @@ def external_worktree(path: str, candidate: str | None = None, logical: str | No
                     continue
                 if logical is not None or os.path.commonpath((candidate, real)) != candidate:
                     return ("git-worktree", f"its worktree record names {real}, outside the directory being removed")
-    except OSError as e:
-        return ("unknown", f"cannot read its worktree records: {e}")
+    except (OSError, ValueError) as e:
+        return ("unknown", f"cannot read its Git records: {e}")
     return None
 
 
-def jj_workspaces(path: str) -> Keep | None:
-    """Keep a jj store used by another workspace, or whose workspace list cannot be read."""
+def jj_workspaces(path: str, candidate: str | None = None) -> Keep | None:
+    """Keep a jj store with another workspace or one whose recorded root is outside CANDIDATE."""
     repo = os.path.join(path, ".jj", "repo")
     try:
         try:
@@ -4588,20 +4642,24 @@ def jj_workspaces(path: str) -> Keep | None:
     if BUDGET.spent():
         return BUDGET_KEEP
     result = as_owner(path, ["jj", "--ignore-working-copy", "-R", path, "workspace", "list",
-                             "-T", 'name ++ "\\n"'], timeout=GIT_SECONDS)
+                             "-T", 'name ++ " " ++ root ++ "\\n"'], timeout=GIT_SECONDS)
     if result is None or result.returncode != 0:
         return ("unknown", "its jj workspaces cannot be listed")
-    names = result.stdout.splitlines()
-    if not names:
+    rows = result.stdout.splitlines()
+    if not rows:
         return ("unknown", "its jj workspace list is empty")
-    if any(name != "default" for name in names):
-        return ("jj-workspace", "its jj store has a workspace besides default")
+    root_candidate = os.path.realpath(candidate or path)
+    for row in rows:
+        name, separator, root = row.partition(" ")
+        if not separator or not name or not os.path.isabs(root):
+            return ("unknown", f"its jj workspace root cannot be read: {row!r}")
+        if name != "default" or os.path.commonpath((root_candidate, os.path.realpath(root))) != root_candidate:
+            return ("jj-workspace", f"its jj workspace {name} is at {root}")
     return None
 
 
-def folder_walk(top: str, cutoff: float, *, original: str | None = None) -> Keep | None:
-    """Read entries without following links; ORIGINAL is the staged root's name before its move."""
-    staged = original is not None
+def folder_walk(top: str, cutoff: float) -> Keep | None:
+    """Read entries without following links before staging."""
     try:
         first = os.lstat(top)
     except OSError as e:
@@ -4619,7 +4677,7 @@ def folder_walk(top: str, cutoff: float, *, original: str | None = None) -> Keep
         DOING.count += 1
         if seen.st_dev != first.st_dev:
             return ("mount", f"a filesystem is mounted at {path}")
-        if max(seen.st_mtime, 0 if staged and path == top else seen.st_ctime) >= cutoff:
+        if max(seen.st_mtime, seen.st_ctime) >= cutoff:
             return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
         if not stat.S_ISDIR(seen.st_mode):
             continue
@@ -4633,7 +4691,7 @@ def folder_walk(top: str, cutoff: float, *, original: str | None = None) -> Keep
             opened = os.fstat(fd)
             if not os.path.samestat(seen, opened):
                 return ("unknown", f"{path} changed while it was read")
-            if max(opened.st_mtime, 0 if staged and path == top else opened.st_ctime) >= cutoff:
+            if max(opened.st_mtime, opened.st_ctime) >= cutoff:
                 return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
             with os.scandir(fd) as entries:
                 for entry in entries:
@@ -4648,12 +4706,12 @@ def folder_walk(top: str, cutoff: float, *, original: str | None = None) -> Keep
                         return ("mount", f"a filesystem is mounted at {name}")
                     if max(st.st_mtime, st.st_ctime) >= cutoff:
                         return ("recent", f"{name} changed within AGENT_CLEAN_FOLDER_DAYS")
-                    if stat.S_ISDIR(st.st_mode) and (path != top or staged):
-                        if entry.name == ".git":
-                            logical = os.path.normpath(os.path.join(original, os.path.relpath(path, top))) if original else None
-                            why = external_worktree(path, original or top, logical)
-                        elif entry.name == ".jj" and not staged:
-                            why = jj_workspaces(path)
+                    if path != top and (stat.S_ISDIR(st.st_mode) or
+                                        (entry.name == ".git" and stat.S_ISLNK(st.st_mode))):
+                        if entry.name in (".git", "objects"):
+                            why = external_worktree(path, top)
+                        elif entry.name == ".jj":
+                            why = jj_workspaces(path, top)
                         else:
                             why = None
                         if why:
@@ -4661,7 +4719,7 @@ def folder_walk(top: str, cutoff: float, *, original: str | None = None) -> Keep
                     if stat.S_ISDIR(st.st_mode):
                         todo.append((name, st))
             after = os.fstat(fd)
-            if max(after.st_mtime, 0 if staged and path == top else after.st_ctime) >= cutoff:
+            if max(after.st_mtime, after.st_ctime) >= cutoff:
                 return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
         except OSError as e:
             return ("unknown", f"cannot walk {path}: {e}")
@@ -4671,17 +4729,41 @@ def folder_walk(top: str, cutoff: float, *, original: str | None = None) -> Keep
     return None
 
 
+def repository_alternates(path: str) -> list[tuple[str, str, str, str]]:
+    """Object stores named by top-level PATH's ordinary or bare Git alternates files."""
+    found: list[tuple[str, str, str, str]] = []
+    for git in (os.path.join(path, ".git"), path):
+        objects = os.path.join(git, "objects")
+        alternate = os.path.join(objects, "info", "alternates")
+        try:
+            with open(alternate, "rb") as lines:
+                for raw in lines:
+                    if BUDGET.spent():
+                        return found
+                    name = os.fsdecode(raw).rstrip("\n")
+                    if not name:
+                        continue
+                    if "\0" in name or name.startswith('"'):
+                        raise ValueError(f"cannot parse {alternate}")
+                    target = os.path.abspath(os.path.join(objects, name))
+                    found.append((path, os.path.realpath(path), target, os.path.realpath(target)))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return found
+
+
 def step_stale_folders(step: Step) -> None:
     """List the top-level folders, keeping configured roots and shared infrastructure."""
     protected = [root for setting_name in ROOT_SETTINGS for root in roots(setting_name)]
     entries: list[tuple[str, str]] = []
+    alternates: list[tuple[str, str, str, str]] = []
     for root in roots("AGENT_CLEAN_FOLDER_ROOTS"):
         try:
             found = listed(step, root)
         except OSError as e:
             say(f"stale-folders: cannot read {root}: {e}")
             step.ok = False
-            continue
+            return
         if found is None:
             return
         for entry in found:
@@ -4689,7 +4771,14 @@ def step_stale_folders(step: Step) -> None:
                 break
             if not entry.is_dir(follow_symlinks=False):
                 step.keep(entry.path, ("not-a-directory", "not a directory or is a symlink"))
-            elif entry.name.startswith("."):
+                continue
+            try:
+                alternates.extend(repository_alternates(entry.path))
+            except (OSError, ValueError) as e:
+                say(f"stale-folders: cannot read Git alternates: {e}")
+                step.ok = False
+                return
+            if entry.name.startswith("."):
                 step.keep(entry.path, ("hidden", "its name starts with a dot"))
             elif entry.name == SHARED_GOCACHE:
                 step.keep(entry.path, SHARED_GOCACHE_KEEP)
@@ -4708,6 +4797,14 @@ def step_stale_folders(step: Step) -> None:
         try:
             start = os.lstat(path)
             cutoff = folder_cutoff()
+            real = os.path.realpath(path)
+            for borrower, other, target, resolved in alternates:
+                if os.path.commonpath((real, other)) == real:
+                    continue
+                if any(os.path.commonpath((base, value)) == base
+                       for base in (os.path.abspath(path), real)
+                       for value in (target, resolved)):
+                    return ("borrowed", f"its Git objects are borrowed by {borrower}")
             why = jj_workspaces(path) or external_worktree(path) or folder_walk(path, cutoff)
             if why:
                 return why
@@ -4723,24 +4820,35 @@ def step_stale_folders(step: Step) -> None:
 
     def after(original: str, path: str) -> Keep | None:
         try:
-            previous, cutoff = snapshots[original]
+            previous, _ = snapshots[original]
             current = os.lstat(path)
             if not os.path.samestat(previous, current):
                 step.ok = False
                 return ("unknown", "it was replaced after its age was checked")
             if current.st_mtime_ns != previous.st_mtime_ns or (path == original and current.st_ctime_ns != previous.st_ctime_ns):
                 return ("recent", "it changed after its age was checked")
-            if path != original:
-                why = folder_walk(path, cutoff, original=original)
-                if why and why[0] == "unknown":
-                    step.ok = False
-                return why
         except (OSError, KeyError) as e:
             step.ok = False
             return ("unknown", f"cannot recheck its age: {e}")
         return None
 
-    clean_folders(step, entries, before, after)
+    def walk_check(original: str, staged: str, path: str, st: os.stat_result) -> Keep | None:
+        cutoff = snapshots[original][1]
+        if max(st.st_mtime, st.st_ctime) >= cutoff:
+            return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
+        if ((stat.S_ISDIR(st.st_mode) and os.path.basename(path) in (".git", "objects")) or
+                (stat.S_ISLNK(st.st_mode) and os.path.basename(path) == ".git")):
+            repo = os.path.dirname(path)
+            if os.path.basename(path) == "objects" and os.path.basename(repo) == ".git":
+                return None
+            logical = os.path.normpath(os.path.join(original, os.path.relpath(repo, staged)))
+            why = external_worktree(repo, original, logical)
+            if why and why[0] == "unknown":
+                step.ok = False
+            return why
+        return None
+
+    clean_folders(step, entries, before, after, walk_check)
 
 
 # --- stale-tmp ---------------------------------------------------------------------------------
