@@ -28,12 +28,14 @@
 // A root's confirmed Dispatch issue is assigned by creation time, including startsAt and excluding
 // endsAt (if set). Outside a phase's assignment window, use the latest started phase's current
 // arm, or the first phase's current arm before any start. Unclaimed sessions use the current time.
+// OMP commits the system override at run preparation, not at each provider request.
+// A claim changed within a run can therefore differ from the text the provider receives.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import bashGate from "./bash-gate";
 import gateFile from "./gates.json" with { type: "json" };
 import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootIdFromPath, rootSessionId } from "./gates";
 import judgeLog from "./judge-log";
-import { configureLiveExperiment, type LiveExposure, type LiveResolver } from "./live";
+import { configureLiveExperiment, type LiveAssignment, type LiveRequestIntent, type LiveResolver, requestIntent } from "./live";
 import proactiveMemory from "./proactive-memory";
 import rulesRefresh from "./rules-refresh";
 import selfcompact from "./selfcompact";
@@ -49,7 +51,7 @@ const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [
 ];
 
 const LIVE_TEXT = "live-experiment-instructions";
-type SessionRecord = ExperimentRecord & { live?: LiveExposure };
+type SessionRecord = ExperimentRecord & { live?: LiveRequestIntent };
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Ctx = {
 	agent?: { kind: "main" | "sub" };
@@ -84,7 +86,8 @@ export default function experiments(pi: ExtensionAPI): void {
 		pi.logger.error(`Live experiment disabled: ${String(error)}`);
 	}
 	let current: ExperimentRecord | undefined;
-	let pending: { session: string; record: SessionRecord } | undefined;
+	let prepared: { session: string; assignment: LiveAssignment } | undefined;
+	let pending: { session: string; record: ExperimentRecord; assignment: LiveAssignment } | undefined;
 	const stopped = new Set<Feature>();
 	const lastRecord = (sm: Ctx["sessionManager"], liveRoot?: string) =>
 		sm.getEntries().findLast(entry => {
@@ -98,6 +101,7 @@ export default function experiments(pi: ExtensionAPI): void {
 		const sm = ctx.sessionManager;
 		current = resolve(gates, rootSessionId(sm.getSessionFile(), sm.getSessionId()));
 		stopped.clear();
+		prepared = undefined;
 		pending = undefined;
 		const last = lastRecord(sm);
 		const previous = live && last?.live ? { v: last.v, rootSessionId: last.rootSessionId, features: last.features } : last;
@@ -136,46 +140,41 @@ export default function experiments(pi: ExtensionAPI): void {
 		register(view);
 	}
 
-	const selected = async (ctx: Ctx, resolveLive: LiveResolver): Promise<ExperimentRecord & { live: LiveExposure }> => {
+	const selected = async (ctx: Ctx, resolveLive: LiveResolver) => {
 		const sm = ctx.sessionManager;
 		const session = sm.getSessionId();
 		const ancestor = rootIdFromPath(sm.getSessionFile());
 		const root = ancestor ?? session;
-		const exposure = await resolveLive(ctx.agent?.kind === "sub" ? ancestor : session, lastRecord(sm, root)?.live);
-		const legacy = current?.rootSessionId === root ? current : resolve(gates, root);
-		return { ...legacy, live: exposure };
+		const assignment = await resolveLive.resolve(ctx.agent?.kind === "sub" ? ancestor : session, lastRecord(sm, root)?.live?.issueKey);
+		const record = current?.rootSessionId === root ? current : resolve(gates, root);
+		return { session, record, assignment };
 	};
 
 	if (live) {
-		pi.on("before_provider_request", ({ payload }, ctx) => {
+		const resolver = live;
+		pi.on("before_agent_start", async ({ reason, systemPrompt }, ctx) => {
+			if (reason === "revive") return;
+			prepared = undefined;
+			const { session, assignment } = await selected(ctx, resolver);
+			prepared = { session, assignment };
+			return { systemPrompt: resolver.systemPrompt(systemPrompt, assignment), replaceSystemPromptPrefix: true };
+		});
+		pi.on("before_provider_request", (_event, ctx) => {
 			const sm = ctx.sessionManager;
-			if (pending?.session !== sm.getSessionId()) return;
-			const { record } = pending;
-			const text = record.live!.text;
-			if (!Bun.deepEquals(lastRecord(sm), record)
-				&& (text === "" || JSON.stringify(payload)?.includes(JSON.stringify(text).slice(1, -1)))) {
-				pi.appendEntry(ENTRY_TYPE, record);
-			}
+			const session = sm.getSessionId();
+			if (pending?.session !== session) return;
+			if (prepared?.session !== session) return;
+			const previous = lastRecord(sm, pending.record.rootSessionId);
+			const live = requestIntent(pending.assignment, prepared.assignment, previous?.live);
+			const record = { ...pending.record, live };
+			if (!Bun.deepEquals(previous, record)) pi.appendEntry(ENTRY_TYPE, record);
 		});
 	}
 
 	const isLiveText = (message: object) => "customType" in message && message.customType === LIVE_TEXT;
 	pi.on("context", async (event, ctx) => {
-		const record = live && await selected(ctx, live);
-		pending = record ? { session: ctx.sessionManager.getSessionId(), record } : undefined;
-		const exposure = record && record.live;
-		const first = event.messages.findIndex(isLiveText);
-		if (first === -1 && !exposure?.text) return;
-		const prior = event.messages[first];
-		if (prior?.role === "developer" && prior.content === exposure?.text
-			&& first === event.messages.findLastIndex(isLiveText)) return;
-
-		// The persisted start-of-turn marker is not policy for a later turn or a run without configuration.
-		const messages = event.messages.filter(message => !isLiveText(message));
-		if (exposure?.text) {
-			const developer = { role: "developer" as const, customType: LIVE_TEXT, content: exposure.text, attribution: "agent" as const, timestamp: Date.now() };
-			messages.push(developer);
-		}
-		return { messages };
+		pending = live && await selected(ctx, live);
+		// A resumed session can still have a developer message from an earlier extension.
+		if (event.messages.some(isLiveText)) return { messages: event.messages.filter(message => !isLiveText(message)) };
 	});
 }
