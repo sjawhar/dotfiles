@@ -1,0 +1,79 @@
+{
+  "items": [
+    {
+      "id": 301,
+      "issue_key": "DEMO-3",
+      "artifact_id": null,
+      "project": "DEMO",
+      "seq": 11,
+      "type": "child.status",
+      "actor": {
+        "kind": "session",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "origin": {
+          "host": "omp",
+          "machine": "example-runner",
+          "cwd": "/tmp/example-task",
+          "session_title": "Example: task pipeline"
+        },
+        "owner": "owner@example.invalid"
+      },
+      "notify": true,
+      "created_at": "2000-01-03T01:00:00.123456Z",
+      "payload": {
+        "to": "in_progress",
+        "from": "triage",
+        "child_key": "DEMO-82"
+      }
+    },
+    {
+      "id": 303,
+      "issue_key": "DEMO-3",
+      "artifact_id": null,
+      "project": "DEMO",
+      "seq": 12,
+      "type": "artifact.version",
+      "actor": {
+        "kind": "session",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "origin": {
+          "host": "omp",
+          "machine": "example-runner",
+          "cwd": "/tmp/example-task",
+          "session_title": "Example: task pipeline"
+        },
+        "owner": "owner@example.invalid"
+      },
+      "notify": false,
+      "created_at": "2000-01-03T02:00:00.123456Z",
+      "payload": {
+        "diff": "(trimmed)",
+        "name": "spec.md",
+        "version": {
+          "size": 512,
+          "named": true,
+          "number": 2,
+          "authors": [
+            {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "kind": "session",
+              "owner": "owner@example.invalid",
+              "origin": {
+                "cwd": "/tmp/example-task",
+                "host": "omp",
+                "machine": "example-runner",
+                "session_title": "Example: task pipeline"
+              }
+            }
+          ],
+          "summary": "Describe the example task",
+          "created_at": "2000-01-03T02:00:00.123456Z"
+        },
+        "artifact_id": "00000000-0000-4000-8000-000000000002"
+      }
+    }
+  ],
+  "total": 23,
+  "limit": 2,
+  "offset": 0
+}
