@@ -416,7 +416,7 @@ IMDS_PORT="${AGENTBOX_IMDS_PORT:-8169}"
 ENVOY_PORT="${AGENTBOX_ENVOY_PORT:-9020}"
 UID_="$(id -u)"
 session_runtime="${XDG_RUNTIME_DIR:-}"
-if [[ -z "$session_runtime" && -d "/run/user/$UID_" ]]; then
+if [[ -z "$session_runtime" ]]; then
     login_home="$(getent passwd "$UID_" 2>/dev/null | cut -d: -f6 || true)"
     if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then session_runtime="/run/user/$UID_"; fi
 fi
@@ -4137,6 +4137,12 @@ cmd_new() {
     # 15 live boxed sessions a second time, each in a new box (scripts/omp-session-live; it waits
     # up to 60 s for an omp a hang-up is ending, as after a move's respawn).
     local resume_sid="" is_resume=""
+    if [[ ! -s "$SESSION_SQL_DSN" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
+        "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$SESSION_SQL_DSN" || return "$?"
+        if [[ -s "$SESSION_SQL_DSN" && " ${LOOPBACK_SERVICE_PORTS[*]} " != *" 5432 "* ]]; then
+            LOOPBACK_SERVICE_PORTS+=(5432)
+        fi
+    fi
     if [[ "$1" == omp ]]; then
         local a prev="" resume_target="" live
         for a in "$@"; do
@@ -5767,7 +5773,7 @@ move_sql_transcript() {
         /usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" "$@"
 }
 
-MOVE_CROSS_HOST_SQL_REFUSAL="agentbox move --to cannot move a SQL-backed session; nothing was hung up"
+MOVE_CROSS_HOST_SQL_REFUSAL="agentbox move --to cannot move a SQL-backed session; nothing was hung up. Use theorem-session launch --move store:<session-id> to resume it in a pod from omp_sessions under the same session ID."
 # Set by a command that asks about many sessions (move_to_index_transcripts): a directory holding
 # one walk of each agent directory, which move_transcript then reads instead of walking again.
 MOVE_DEEP_INDEX_DIR=""
@@ -10365,6 +10371,37 @@ move_to_run() {
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
         return 2
     fi
+    # The job can wait across a relaunch, including the first resume of a file-backed
+    # session in SQL. Validate the whole group before copying or hanging up any member.
+    validate_go_members() {
+        local i live_pid box_env switched
+        for ((i = 0; i < n; i++)); do
+            switched=false
+            if [[ -n "${boxes[i]}" ]]; then
+                box_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${boxes[i]}" 2>/dev/null || true)"
+                if grep -qxF OMP_SESSION_STORAGE=sql <<<"$box_env"; then switched=true; fi
+            else
+                live_pid="$("$DOTFILES_DIR/scripts/omp-session-live" "${sids[i]}" 2>/dev/null | cut -f1 | head -1 || true)"
+                if [[ -n "$live_pid" && "$live_pid" != "${pids[i]}" ]]; then
+                    say "${sids[i]}: the job named pid ${pids[i]}, which is not its omp; its live omp is $live_pid"
+                    pids[i]="$live_pid"
+                fi
+                if move_uses_sql "${pids[i]}"; then switched=true; fi
+                if [[ -z "$live_pid" && "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" != omp ]]; then
+                    reason="failed: ${sids[i]} has no live omp here (the job named pid ${pids[i]}); nothing was hung up"
+                    say "$reason"
+                    log_all "$reason" "${all[@]}"
+                    return 1
+                fi
+            fi
+            if "$switched"; then
+                say "${sids[i]}: $MOVE_CROSS_HOST_SQL_REFUSAL"
+                move_refused "$MOVE_CROSS_HOST_SQL_REFUSAL" "${sids[@]}"
+                return 2
+            fi
+        done
+    }
+    validate_go_members || return "$?"
     # A path the session removed while the move held for its `--go` is dropped here, not after the
     # hang-up: the librarian removed its worktree ~/src/legion-turnfix during the hold, and the
     # native push then failed AFTER the hang-up and rolled the group back (17:27:06Z, 2026-11-03).
@@ -10376,6 +10413,7 @@ move_to_run() {
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
         return 2
     fi
+    validate_go_members || return "$?"
     MOVE_TO_STATE="hanging up ${sids[*]}"
     MOVE_TO_COMMITTED=1
     # 1. The hang-up, of every member, before anything is copied.
@@ -10388,22 +10426,6 @@ move_to_run() {
             while (( waited < MOVE_TO_HANGUP_WAIT )) && docker inspect "${boxes[i]}" >/dev/null 2>&1; do sleep 1; waited=$((waited + 1)); done
             if docker inspect "${boxes[i]}" >/dev/null 2>&1; then alive+=("$i"); else down+=("$i"); fi
         else
-            # The job's recorded pid is only a hint: R3A's job held 3161136 while the session had
-            # been resumed as 3150562, so the hang-up killed nothing, the move went on, and two
-            # copies of the session ran for four minutes (01:37-01:44Z, 2026-11-04). What is hung
-            # up is the omp that runs THIS session now.
-            local live_pid
-            live_pid="$("$DOTFILES_DIR/scripts/omp-session-live" "${sids[i]}" 2>/dev/null | cut -f1 | head -1 || true)"
-            if [[ -n "$live_pid" && "$live_pid" != "${pids[i]}" ]]; then
-                say "${sids[i]}: the job named pid ${pids[i]}, which is not its omp; its live omp is $live_pid"
-                pids[i]="$live_pid"
-            fi
-            if [[ -z "$live_pid" && "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" != omp ]]; then
-                reason="failed: ${sids[i]} has no live omp here (the job named pid ${pids[i]}); nothing was hung up"
-                say "$reason"
-                log_all "$reason" "${all[@]}"
-                return 1
-            fi
             if [[ "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" == omp ]]; then kill -HUP "${pids[i]}" 2>/dev/null || true; fi
             while (( waited < MOVE_TO_HANGUP_WAIT )) && kill -0 "${pids[i]}" 2>/dev/null; do sleep 1; waited=$((waited + 1)); done
             if kill -0 "${pids[i]}" 2>/dev/null; then alive+=("$i"); else down+=("$i"); fi

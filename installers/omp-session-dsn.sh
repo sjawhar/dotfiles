@@ -30,10 +30,13 @@ for unit in cloud-sql-proxy-agents-postgres.service omp-session-dsn.service omp-
     ensure_link "$HOME/.dotfiles/omp/$unit" "$HOME/.config/systemd/user/$unit"
 done
 systemctl --user daemon-reload
+marker="${XDG_CONFIG_HOME:-$HOME/.config}/omp/session-sql-enabled"
+mkdir -p "${marker%/*}"
+[[ -f "$marker" ]] || install -m 600 /dev/null "$marker"
 
 cat << 'EOF'
-omp-session-dsn: units linked. This script enables nothing. To arm them on a machine where they
-are not armed yet:
+omp-session-dsn: units linked and SQL storage selected for this machine. This script does not
+start or enable units. To arm the route on a machine where it is not running yet:
 
   systemctl --user enable --now cloud-sql-proxy-agents-postgres.service
   systemctl --user enable --now omp-session-dsn.timer

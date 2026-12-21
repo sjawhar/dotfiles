@@ -213,6 +213,19 @@ class OmpScopes(unittest.TestCase):
         self.assertEqual(links.record(self.scratch.omp), before)
         self.assertIn("private", result.stderr)
 
+    def test_non_live_shim_cannot_write_even_with_inherited_live_checkout(self) -> None:
+        self.context_file("theorem\n")
+        self.assert_scoped(None, self.omp(), "theorem")
+        before = links.record(self.scratch.omp)
+        other = self.root / "other-shim"
+        (other / "shims").mkdir(parents=True)
+        _ = shutil.copy2(DOTFILES / "shims/omp", other / "shims/omp")
+        result = subprocess.run([str(other / "shims/omp")], capture_output=True, text=True,
+                                env=self.scratch.env, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("private", result.stderr)
+        self.assertEqual(links.record(self.scratch.omp), before)
+
     def test_the_profile_name_is_the_context(self) -> None:
         for profile, machine in (("personal", "theorem\n"), ("theorem", "personal\n")):
             with self.subTest(profile=profile):
@@ -327,14 +340,7 @@ class OmpScopes(unittest.TestCase):
 
         The same image path selected outside a box is not live and must build privately.
         """
-        # The machine's checkout holds a copy of the shim, so the checkout the shim is in is this one.
         host = self.scratch.dotfiles.resolve()
-        (host / "shims").unlink()
-        (host / "shims").mkdir()
-        for entry in (DOTFILES / "shims").iterdir():
-            if entry.name != "omp":
-                (host / "shims" / entry.name).symlink_to(entry)
-        _ = shutil.copy2(DOTFILES / "shims" / "omp", host / "shims" / "omp")
         image = links.dotfiles_tree(self.root.resolve() / "opt" / "sami")
         agent = self.agent(None)
         rules = str(host / ".claude" / "CLAUDE.md")

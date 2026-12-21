@@ -391,12 +391,17 @@ share_links() { # share_links SRC DST KEEP_NAME...
     [[ -n "$dotglob_was" ]] || shopt -u dotglob
 }
 root="$HOME/${PI_CONFIG_DIR:-.omp}"
-if [[ ! "$DOTFILES_DIR" -ef "$HOME/.dotfiles" ]]; then
+if [[ ! "${_omp_self%/shims/*}" -ef "$HOME/.dotfiles" || ! "$DOTFILES_DIR" -ef "$HOME/.dotfiles" ]]; then
     # MCP reads mcp.json from the active agent directory, and named profiles derive that
     # directory from OMP_CONFIG_ROOT. Put the whole generated configuration there, not
     # just the skill overlay: omp and its subagents must read the same private files.
     source_root="$root"
     if [[ "${OMP_CONFIG_ROOT:-}" == /* ]]; then source_root="$OMP_CONFIG_ROOT"; fi
+    if [[ ! -v DOTFILES_OMP_ADOPTION_ROOT ]]; then
+        # The private config must not hide the file-backed sessions this launch can adopt.
+        export DOTFILES_OMP_ADOPTION_ROOT="${OMP_CONFIG_ROOT:-}"
+        export DOTFILES_OMP_ADOPTION_AGENT_DIR="${PI_CODING_AGENT_DIR:-}"
+    fi
     root="$(mktemp -d "${TMPDIR:-/tmp}/omp-checkout-XXXXXXXX")"
     copy_agent_settings() {
         local src="$1" dst="$2" name

@@ -31,20 +31,47 @@ def launch(tmp_path: Path) -> Fixture:
     runtime = tmp_path / "runtime"
     scripts = tmp_path / "dotfiles/scripts"
     scripts.mkdir(parents=True)
-    for name in ("agent-spend-env.sh", "omp-session-adopt.py"):
+    for name in ("agent-spend-env.sh", "omp-session-adopt.py", "omp-session-dsn"):
         (scripts / name).symlink_to(DOTFILES / "scripts" / name)
     executable(scripts / "agent-secrets-session", '#!/bin/bash\nexec "$@"\n')
+    executable(tmp_path / "bin/logger", "#!/bin/sh\nexit 0\n")
+    executable(tmp_path / "bin/systemctl", "#!/bin/sh\nexit 1\n")
+    executable(tmp_path / "bin/curl", '#!/bin/sh\n[ -n "$DSN_ACCOUNT" ] && printf "%s\\n" "$DSN_ACCOUNT"\n')
     executable(scripts / "omp-session-live", '#!/bin/bash\n[[ -n ${HELD:-} ]] && printf "42\\tomp\\n"\n')
     executable(tmp_path / "bin/omp", '''#!/bin/bash
 printf '%s\\n' "${OMP_SESSION_STORAGE:-files}" "${OMP_SESSION_SQL_DSN_FILE:-none}" "${OMP_SESSION_SQL_CREATE_TABLE:-unset}" "${OMP_SESSION_EXCLUSIVE:-unset}"
 ''')
     executable(tmp_path / "bin/psql", '''#!/usr/bin/python3
-import json, os, sys
+import json, os, re, sys
 from pathlib import Path
 query = sys.stdin.read()
-for path, mtime in json.loads(Path(os.environ['ROWS']).read_text()).items():
-    if "'" + path + "'" in query:
-        print(json.dumps([path, mtime]))
+table = Path(os.environ['ROWS'])
+rows = json.loads(table.read_text())
+if 'SELECT coalesce(max(mtime_ms)' in query:
+    dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
+    print(max((mtime for path, mtime in rows.items()
+               if any(path.startswith(base) and '/' not in path[len(base):] for base in dirs)), default=0))
+elif 'INSERT INTO public.omp_session_files' in query:
+    inserts = re.findall(r"VALUES \\('([^']+)', '', (\\d+), 0\\)", query)
+    assert query.count('COMMIT;') == 1 and len(inserts) > 0
+    if root := os.environ.get('RACE_ROOT'):
+        alias, sid = os.environ["RACE_ALIAS"], os.environ["RACE_SID"]
+        assert root == inserts[-1][0]
+        rows[alias] = int(inserts[-1][1])
+        table.write_text(json.dumps(rows))
+        lock = query.find("pg_advisory_xact_lock")
+        recheck = query.find("IF EXISTS")
+        insert = query.find("INSERT INTO public.omp_session_files")
+        if 0 <= lock < recheck < insert and sid in query[lock:insert]:
+            sys.exit(1)
+    for path, mtime in inserts:
+        assert path not in rows, 'would overwrite a row'
+        rows[path] = int(mtime)
+    table.write_text(json.dumps(rows))
+else:
+    for path, mtime in rows.items():
+        if "'" + path + "'" in query:
+            print(json.dumps([path, mtime]))
 ''')
     rows = tmp_path / "rows.json"
     _ = rows.write_text("{}")
@@ -59,18 +86,15 @@ for path, mtime in json.loads(Path(os.environ['ROWS']).read_text()).items():
     _ = child.write_text('{"type":"session","id":"child"}\n')
     importer = home / ".local/libexec/omp-session-sql/sweep"
     importer.parent.mkdir(parents=True)
-    _ = importer.write_text('''import json, os
+    _ = importer.write_text('''import json
 from pathlib import Path
 PINNED_BEGIN = "BEGIN;\\n"
-def import_one(dsn, path, size, mtime_ms):
-    assert dsn.startswith("postgres://test@") and size == Path(path).stat().st_size
-    assert "INSERT INTO public.omp_session_files" in PINNED_BEGIN
-    table = Path(os.environ["ROWS"])
-    rows = json.loads(table.read_text())
-    assert path not in rows, "would overwrite a row"
-    rows[path] = mtime_ms
-    table.write_text(json.dumps(rows))
-    return True, "verified-digest", "", 0
+def header_session_id(path):
+    return json.loads(Path(path).read_text().splitlines()[0])["id"]
+def write_import_script(stream, path, size, mtime_ms):
+    assert PINNED_BEGIN == "" and size == Path(path).stat().st_size
+    stream.write("DO $$ BEGIN END $$;\\nCOMMIT;\\n")
+    return "verified-digest", size, 0
 ''')
     env = {
         "PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(home),
@@ -111,9 +135,9 @@ def test_missing_row_imports_tree_before_resume(launch: Fixture, selector: str) 
 
 
 def test_existing_newer_row_is_not_replaced_on_second_resume(launch: Fixture) -> None:
-    run, dsn, transcript, _, rows, importer = launch
+    run, dsn, transcript, child, rows, importer = launch
     stored_ms = transcript.stat().st_mtime_ns // 1_000_000 + 30_000
-    original = json.dumps({str(transcript): stored_ms})
+    original = json.dumps({str(transcript): stored_ms, str(child): stored_ms})
     _ = rows.write_text(original)
     importer.unlink()
     for _ in range(2):
@@ -124,9 +148,10 @@ def test_existing_newer_row_is_not_replaced_on_second_resume(launch: Fixture) ->
 
 
 def test_local_file_changed_after_row_blocks_resume(launch: Fixture) -> None:
-    run, _, transcript, _, rows, _ = launch
+    run, _, transcript, child, rows, _ = launch
     stored_ms = transcript.stat().st_mtime_ns // 1_000_000
-    _ = rows.write_text(json.dumps({str(transcript): stored_ms}))
+    _ = rows.write_text(json.dumps({str(transcript): stored_ms,
+                                    str(child): child.stat().st_mtime_ns // 1_000_000}))
     os.utime(transcript, ns=(transcript.stat().st_atime_ns, (stored_ms + 30_000) * 1_000_000))
     got = run("--resume", SID)
     assert got.returncode != 0
@@ -159,3 +184,72 @@ def test_live_guard_refuses_before_adoption(launch: Fixture) -> None:
     assert "running already" in got.stderr
     assert rows.read_text() == "{}"
     assert got.stdout == ""
+
+
+@pytest.mark.parametrize("flag", ["--continue", "-c", "--resume", "-r", "--resume="])
+def test_unnamed_resume_cannot_skip_file_only_conversation(launch: Fixture, flag: str) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    assert got.returncode == 3
+    assert f"omp --resume {transcript}" in got.stderr
+    assert got.stdout == "" and rows.read_text() == "{}"
+
+
+@pytest.mark.parametrize("flag", ["--continue", "--resume"])
+def test_unnamed_resume_can_pick_a_newer_sql_session(launch: Fixture, flag: str) -> None:
+    run, _, transcript, _, rows, _ = launch
+    newer = transcript.with_name("2026-12-21T00-00-01-000Z_01a1f00d-0000-7000-8000-00000000a002.jsonl")
+    _ = rows.write_text(json.dumps({str(newer): transcript.stat().st_mtime_ns // 1_000_000 + 60_000}))
+    got = run(flag, PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines()[-1] == "1"
+
+
+@pytest.mark.parametrize("child_exists", [True, False])
+def test_existing_parent_cannot_hide_local_child_changes(launch: Fixture, child_exists: bool) -> None:
+    run, _, transcript, child, rows, importer = launch
+    stored = {str(transcript): transcript.stat().st_mtime_ns // 1_000_000}
+    if child_exists:
+        stored[str(child)] = child.stat().st_mtime_ns // 1_000_000 - 60_000
+    _ = rows.write_text(json.dumps(stored))
+    importer.unlink()
+    got = run("--resume", SID)
+    assert got.returncode == 3 and str(child) in got.stderr
+    assert rows.read_text() == json.dumps(stored) and got.stdout == ""
+
+
+def test_private_config_resume_looks_up_original_agent_dir(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run("--resume", SID, OMP_CONFIG_ROOT=str(transcript.parent / "private"),
+              DOTFILES_OMP_ADOPTION_ROOT=str(transcript.parents[3]),
+              DOTFILES_OMP_ADOPTION_AGENT_DIR=str(transcript.parents[2]))
+    assert got.returncode == 0, got.stderr
+    assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
+
+
+def test_id_created_under_another_path_after_lookup_is_not_imported(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    alias = transcript.parent / "other" / transcript.name
+    got = run("--resume", str(transcript), RACE_ROOT=str(transcript), RACE_ALIAS=str(alias), RACE_SID=SID)
+    assert got.returncode == 3
+    contents = cast(dict[str, int], json.loads(rows.read_text()))
+    assert str(alias) in contents and str(transcript) not in contents
+    assert got.stdout == ""
+
+
+@pytest.mark.parametrize("account", ["", "test@project.iam.gserviceaccount.com"])
+def test_opted_in_host_never_uses_files_after_runtime_reset(launch: Fixture, tmp_path: Path, account: str) -> None:
+    run, dsn, transcript, _, rows, _ = launch
+    dsn.unlink()
+    marker = tmp_path / "config/omp/session-sql-enabled"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    got = run("--resume", str(transcript), XDG_CONFIG_HOME=str(marker.parents[1]), DSN_ACCOUNT=account)
+    if account:
+        assert got.returncode == 0, got.stderr
+        assert dsn.read_text() == "postgres://test%40project.iam@127.0.0.1:5432/omp_sessions?sslmode=disable\n"
+        assert got.stdout.splitlines()[0] == "sql"
+    else:
+        assert got.returncode != 0
+        assert got.stdout == "" and rows.read_text() == "{}"
+        assert "systemctl --user start omp-session-dsn.service" in got.stderr

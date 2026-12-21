@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import stat
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -53,7 +54,8 @@ class Scratch:
 
     def run(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SHIM), *args], capture_output=True, text=True, env={**self.env, **extra}, check=False, timeout=60
+            [str(self.dotfiles / "shims/omp"), *args], capture_output=True, text=True,
+            env={**self.env, **extra}, check=False, timeout=60,
         )
 
 
@@ -110,6 +112,12 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
     )
     write_stub(stubs, "mise", f"echo 'export PATH=\"{tool}:$PATH\"'")
     dotfiles = dotfiles_tree(root)
+    (dotfiles / "shims").unlink()
+    (dotfiles / "shims").mkdir()
+    for entry in SHIM.parent.iterdir():
+        if entry.name != SHIM.name:
+            (dotfiles / "shims" / entry.name).symlink_to(entry)
+    _ = shutil.copy2(SHIM, dotfiles / "shims/omp")
     (home / ".dotfiles").symlink_to(dotfiles)
     env = {
         "DOTFILES_DIR": str(dotfiles),

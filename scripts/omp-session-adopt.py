@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -21,7 +22,8 @@ class Refusal(Exception):
 
 class Importer(Protocol):
     PINNED_BEGIN: str
-    import_one: Callable[[str, str, int, int], tuple[bool, str | None, str, int]]
+    header_session_id: Callable[[str], str | None]
+    write_import_script: Callable[["ImportStream", str, int, int], tuple[str, int, int]]
 
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -30,11 +32,12 @@ NAME = re.compile(rf"^.+_({UUID})\.jsonl$")
 
 def session_root(profile_flag: str | None) -> Path:
     home = Path.home()
-    override = Path(os.path.expanduser(os.environ.get("OMP_CONFIG_ROOT", "")))
+    override = Path(os.path.expanduser(os.environ.get("DOTFILES_OMP_ADOPTION_ROOT",
+                                                       os.environ.get("OMP_CONFIG_ROOT", ""))))
     root = override if override.is_absolute() else home / (os.environ.get("PI_CONFIG_DIR") or ".omp")
     profile = (profile_flag if profile_flag is not None
                else os.environ.get("OMP_PROFILE", os.environ.get("PI_PROFILE", ""))).strip()
-    agent = os.environ.get("PI_CODING_AGENT_DIR", "")
+    agent = os.environ.get("DOTFILES_OMP_ADOPTION_AGENT_DIR", os.environ.get("PI_CODING_AGENT_DIR", ""))
     data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share") / "omp"
     if profile and profile != "default":
         xdg_profile = data / "profiles" / profile
@@ -76,6 +79,10 @@ def find_local(target: str, custom_dir: Path | None, profile: str | None) -> Pat
 def quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
+def lock_sql(key: str) -> str:
+    return f"SELECT pg_advisory_xact_lock(hashtextextended('dotfiles/omp-session-adopt/' || {key}, 0));\n"
+
+
 
 def sql(dsn: str, query: str) -> list[str]:
     result = subprocess.run(
@@ -89,7 +96,7 @@ def sql(dsn: str, query: str) -> list[str]:
     )
     if result.returncode != 0:
         raise Refusal("cannot read omp_sessions; run systemctl --user status cloud-sql-proxy-agents-postgres.service on the host")
-    return result.stdout.splitlines()
+    return [line for line in result.stdout.splitlines() if line]
 
 
 def indexed_paths(dsn: str, sid: str) -> list[Path]:
@@ -101,10 +108,16 @@ def indexed_paths(dsn: str, sid: str) -> list[Path]:
     ]
 
 
-def mtimes(dsn: str, paths: list[Path]) -> dict[Path, int]:
+def mtimes(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Path, int]:
     names = ",".join(quote(str(path)) for path in paths)
+    lock = ""
+    if root is not None:
+        match = NAME.fullmatch(root.name)
+        key = quote(match[1] if match else str(root))
+        lock = lock_sql("(SELECT coalesce((SELECT session_id FROM public.omp_session_files_ids "
+                        + f"WHERE path = {quote(str(root))}), {key}))")
     result: dict[Path, int] = {}
-    for line in sql(dsn, "SELECT json_build_array(path, mtime_ms) FROM public.omp_session_files "
+    for line in sql(dsn, lock + "SELECT json_build_array(path, mtime_ms) FROM public.omp_session_files "
                         + f"WHERE path IN ({names});"):
         path, mtime = cast(tuple[str, int], json.loads(line))
         result[Path(path)] = mtime
@@ -129,49 +142,124 @@ def ensure_unchanged(path: Path, st: os.stat_result, stored_ms: int) -> None:
         raise Refusal(f"{path} is newer than its SQL row; run omp --resume with the SQL transcript only after reconciling the local file and the stored conversation")
 
 
+def project_dirs(cwd: Path, root: Path) -> list[Path]:
+    cwd = cwd.resolve()
+    home = Path.home().resolve()
+    temp = Path(os.environ.get("TMPDIR") or os.environ.get("TMP") or os.environ.get("TEMP") or "/tmp").resolve()
+
+    def encoded(path: Path) -> str:
+        return "" if path == Path(".") else re.sub(r"[/\\:]", "-", str(path))
+
+    dirs = [root / f"--{encoded(cwd.relative_to('/'))}--"]
+    if cwd.is_relative_to(home):
+        dirs.insert(0, root / ("-" + encoded(cwd.relative_to(home))))
+    if cwd.is_relative_to(temp):
+        relative = encoded(cwd.relative_to(temp))
+        dirs.insert(0, root / ("-tmp" + (f"-{relative}" if relative else "")))
+    return list(dict.fromkeys(dirs))
+
+
+def check_recent(dsn: str, cwd: Path, custom_dir: Path | None, profile: str | None) -> Path:
+    dirs = [Path(os.path.abspath(custom_dir))] if custom_dir else project_dirs(cwd, session_root(profile))
+    local = {
+        path: path.stat().st_mtime_ns // 1_000_000
+        for directory in dirs
+        for path in directory.glob("*.jsonl")
+        if NAME.fullmatch(path.name) and path.is_file()
+    }
+    if local:
+        matches: list[str] = []
+        for directory in dirs:
+            start, end = quote(f"{directory}/"), quote(f"{directory}0")
+            matches.append(f"(path COLLATE \"C\" >= {start} AND path COLLATE \"C\" < {end}"
+                           + f" AND strpos(substr(path, {len(str(directory)) + 2}), '/') = 0)")
+        newest_sql = int(sql(dsn, "SELECT coalesce(max(mtime_ms), 0) FROM public.omp_session_files WHERE "
+                             + " OR ".join(matches) + ";")[0])
+        candidates = [path for path, mtime in local.items() if mtime > newest_sql]
+        if candidates:
+            stored = mtimes(dsn, candidates)
+            newest = max((path for path in candidates if path not in stored), key=local.__getitem__, default=None)
+            if newest is not None:
+                raise Refusal(f"unnamed resume would skip a newer file-backed session; run omp --resume {shlex.quote(str(newest))}")
+    return dirs[0]
+
+
+class ImportStream:
+    """Keep the installed importer's COPY and digest check but suppress its per-file COMMIT."""
+
+    def __init__(self, write: Callable[[str], int]):
+        self.write_to_pipe: Callable[[str], int] = write
+
+    def write(self, text: str) -> int:
+        # COPY data may itself end with those characters. Only the digest SQL block commits.
+        if text.startswith("DO $$"):
+            text = text.removesuffix("COMMIT;\n")
+        return self.write_to_pipe(text)
+
+
 def adopt(dsn: str, root: Path) -> None:
-    st = root.stat()
-    stored = mtimes(dsn, [root]).get(root)
-    if stored is not None:
-        ensure_unchanged(root, st, stored)
+    children = sorted(p for p in root.with_suffix("").rglob("*.jsonl") if p.is_file())
+    stats = {p: p.stat() for p in [*children, root]}
+    stored = mtimes(dsn, list(stats), root)
+    for path in stats:
+        if path in stored:
+            ensure_unchanged(path, stats[path], stored[path])
+        elif root in stored:
+            raise Refusal(f"{path} is missing from the stored session tree; reconcile it with SQL before running omp --resume again")
+    if root in stored:
         return
-    match = NAME.fullmatch(root.name)
-    if match and (aliases := indexed_paths(dsn, match[1])):
-        raise Refusal(f"{root} has no SQL row, but its session id is already stored; run omp --resume with the stored path: {aliases[0]}")
 
     importer = load_importer()
-    tree = root.with_suffix("")
-    children = sorted(p for p in tree.rglob("*.jsonl") if p.is_file())
-    old = mtimes(dsn, children) if children else {}
-    stats = {path: path.stat() for path in children}
-    for path, modified in old.items():
-        ensure_unchanged(path, stats[path], modified)
-    # Root last: a partial import is retried by the next resume, which skips the children already saved.
-    stats[root] = st
-    begin = importer.PINNED_BEGIN
-    for path, before in stats.items():
-        if path in old:
-            continue
-        if path.stat() != before or not stat.S_ISREG(before.st_mode) or before.st_size == 0:
-            raise Refusal(f"{path} is empty or changed during adoption; close its writer and run omp --resume again")
-        mtime = before.st_mtime_ns // 1_000_000
-        # The sweep's importer normally replaces rows. Reserve this path in its own transaction
-        # before either DELETE: the primary key rejects a concurrent writer's row and psql stops.
-        importer.PINNED_BEGIN = begin + (
-            "INSERT INTO public.omp_session_files (path, content, mtime_ms, byte_len) "
-            + f"VALUES ({quote(str(path))}, '', {mtime}, 0);\n"
-        )
-        if path == root and match:
-            # omp does not add its id index entry when opening an existing row by path.
-            # Commit both together so later resumes and moves can use the id alone.
-            importer.PINNED_BEGIN += (
-                "INSERT INTO public.omp_session_files_ids (path, session_id) "
-                + f"VALUES ({quote(str(path))}, {quote(match[1])}) "
-                + "ON CONFLICT (path) DO UPDATE SET session_id = excluded.session_id;\n"
-            )
-        ok, digest, _, _ = importer.import_one(dsn, str(path), before.st_size, mtime)
-        if not ok or not digest:
-            raise Refusal(f"could not import and verify {path}; check the session store and close any other writer, then run omp --resume again")
+    sid = importer.header_session_id(str(root))
+    if sid is None or not re.fullmatch(UUID, sid):
+        raise Refusal(f"{root} has no valid session ID in its header; check the transcript and run omp --resume with the original file")
+    if aliases := indexed_paths(dsn, sid):
+        raise Refusal(f"{root} has no SQL row, but its session id is already stored; run omp --resume with the stored path: {aliases[0]}")
+    begin, importer.PINNED_BEGIN = importer.PINNED_BEGIN, ""
+    key = quote(sid)
+    with subprocess.Popen(
+        ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", dsn, "-f", "-"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        encoding="utf-8", env={**os.environ, "PGCONNECT_TIMEOUT": "5"},
+    ) as proc:
+        assert proc.stdin is not None
+        try:
+            _ = proc.stdin.write(begin + "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\n"
+                 + "SET LOCAL standard_conforming_strings = on;\n"
+                 + lock_sql(key)
+                 + "DO $$ BEGIN IF EXISTS (SELECT 1 FROM public.omp_session_files_ids i "
+                 + "JOIN public.omp_session_files f USING (path) "
+                 + f"WHERE i.session_id = {key}) THEN RAISE EXCEPTION 'session ID already stored'; END IF; END $$;\n")
+            stream = ImportStream(proc.stdin.write)
+            for path, before in stats.items():
+                quoted = quote(str(path))
+                mtime = before.st_mtime_ns // 1_000_000
+                if path in stored:
+                    _ = proc.stdin.write("SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM public.omp_session_files "
+                         + f"WHERE path = {quoted} AND mtime_ms >= {mtime}) THEN 1 ELSE 0 END;\n")
+                    continue
+                # Reserve the path before the importer's DELETE. A writer that won the path
+                # aborts the whole transaction rather than losing its newly written row.
+                if not stat.S_ISREG(before.st_mode) or before.st_size == 0:
+                    raise Refusal(f"{path} is empty or not a transcript; check it before running omp --resume again")
+                _ = proc.stdin.write("INSERT INTO public.omp_session_files (path, content, mtime_ms, byte_len) "
+                     + f"VALUES ({quoted}, '', {mtime}, 0);\n")
+                _ = importer.write_import_script(stream, str(path), before.st_size, mtime)
+                after = path.stat()
+                if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size) != (
+                        after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size):
+                    raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
+            _ = proc.stdin.write("INSERT INTO public.omp_session_files_ids (path, session_id) "
+                 + f"VALUES ({quote(str(root))}, {key}) "
+                 + "ON CONFLICT (path) DO UPDATE SET session_id = excluded.session_id;\nCOMMIT;\n")
+            proc.stdin.close()
+            status = proc.wait(timeout=1800)
+        except (OSError, ValueError, Refusal, subprocess.TimeoutExpired):
+            proc.kill()
+            raise
+    if status != 0:
+        raise Refusal(f"could not import and verify the session tree at {root}; check the SQL store and close any other writer, then run omp --resume again")
+
 
 class Arguments(argparse.Namespace):
     mode: str = ""
@@ -182,7 +270,7 @@ class Arguments(argparse.Namespace):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("mode", choices=("adopt", "stored", "stored-id", "locate"))
+    _ = parser.add_argument("mode", choices=("adopt", "stored", "stored-id", "locate", "check-recent"))
     _ = parser.add_argument("target")
     _ = parser.add_argument("--session-dir", type=Path)
     _ = parser.add_argument("--profile")
@@ -202,6 +290,9 @@ def main() -> int:
                 or not url.username or url.password is not None or url.path != "/omp_sessions"
                 or url.query != "sslmode=disable" or url.fragment):
             raise Refusal(f"{dsn_file} is not the passwordless loopback session store URL; run systemctl --user start omp-session-dsn.service on the host")
+        if args.mode == "check-recent":
+            print(check_recent(dsn, Path(args.target), args.session_dir, args.profile))
+            return 0
         if args.mode == "stored-id":
             paths = indexed_paths(dsn, args.target)
             if len(paths) != 1:

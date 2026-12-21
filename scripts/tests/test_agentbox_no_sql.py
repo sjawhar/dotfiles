@@ -131,6 +131,19 @@ class SessionStoreInAgentbox(unittest.TestCase):
         self.assertIn("127.0.0.1:5005", channels)
         self.assertNotIn(":5432", channels)
 
+    def test_opted_in_box_refuses_missing_runtime_dsn(self) -> None:
+        marker = self.home / ".config/omp/session-sql-enabled"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        dot = Path(self.env["DOTFILES_DIR"])
+        (dot / "scripts/omp-session-dsn").symlink_to(DOTFILES / "scripts/omp-session-dsn")
+        write_stub(self.stubs, "systemctl", "exit 1")
+        write_stub(self.stubs, "logger", "exit 0")
+        got = self.run_bash(f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new repo1 -- omp")
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("systemctl --user start omp-session-dsn.service", got.stderr)
+        self.assertFalse(self.run_args.exists())
+
     def test_a_move_copies_no_database_setting_and_reads_no_sweep_record(self) -> None:
         proc = self.root / "proc" / "1101"
         (proc / "fd").mkdir(parents=True)
@@ -168,6 +181,7 @@ printf '%s\\n' '"{path}"'""")
                             {"OMP_SESSION_STORAGE": "sql", "OMP_SESSION_ID": SID})
         self.assertNotEqual(got.returncode, 0)
         self.assertIn("agentbox move --to cannot move a SQL-backed session; nothing was hung up", got.stderr)
+        self.assertIn("theorem-session launch --move", got.stderr)
 
     def test_no_line_of_agentbox_runs_an_sql_client(self) -> None:
         """omp's own agent.db was read with sqlite3 to warn of MCP logins a target machine lacks
