@@ -4599,11 +4599,13 @@ class HostScan(unittest.TestCase):
                     mock.patch.object(m, "ROOT", True):
                 m.scan_host(scan)
             scan.finish()
-            ours = [(problem, reach) for problem, reach in scan.scoped if f"process {kid.pid}" in problem]
+            # Unrelated paths and mapped addresses can contain these digits too.
+            mentions_child = re.compile(rf"\bprocess {kid.pid}\b|/proc/{kid.pid}/")
+            ours = [(problem, reach) for problem, reach in scan.scoped if mentions_child.search(problem)]
             self.assertEqual([problem for problem, _ in ours],
                              [f"process {kid.pid} could not be read whole: [Errno 13] Permission denied: '/proc/{kid.pid}/cwd'"])
             self.assertIn(os.path.realpath(boxed), [os.path.realpath(r) for r in ours[0][1]])
-            self.assertEqual([p for p in scan.problems if str(kid.pid) in p], [])
+            self.assertEqual([p for p in scan.problems if mentions_child.search(p)], [])
             self.assertIsNotNone(scan.blocker(str(boxed / "x")))
             self.assertIsNone(scan.blocker(str(free / "x")))
 
@@ -5075,12 +5077,13 @@ class InProcess(unittest.TestCase):
         self.keeps_what_a_named_path_reaches(reference, active, mock.patch("os.lstat", side_effect=lstat))
 
     def test_a_path_the_kernel_reaches_is_held_though_python_cannot_resolve_it(self) -> None:
-        # Sol's check of 8645b5a3: three short symlinks lead through a tree deeper than PATH_MAX and
-        # back to sessions/active; the kernel's stat reaches it, Python's realpath raises
-        # ENAMETOOLONG, and the target went. The object the kernel reaches is held by its inode now.
+        # Short symlink targets lead through a tree deeper than PATH_MAX and back to sessions/active.
+        # The kernel's stat reaches it, but Python's realpath raises ENAMETOOLONG.
+        # The object the kernel reaches must still be held by its inode.
         active = self.root / "sessions" / "active"
         (active / "work").mkdir(parents=True)
         part = "d" * 200
+        jump = "/".join([part] * 5)  # 1004 bytes: fits even on XFS
         fd = os.open(self.root, os.O_DIRECTORY)
         try:
             for level in range(30):
@@ -5088,13 +5091,13 @@ class InProcess(unittest.TestCase):
                 down = os.open(part, os.O_DIRECTORY, dir_fd=fd)
                 os.close(fd)
                 fd = down
-                if level == 14:
-                    os.symlink("/".join([part] * 15), "s2", dir_fd=fd)  # on to the 30th level
-            os.symlink("/".join([".."] * 30) + "/sessions/active", "s3", dir_fd=fd)  # back up, to active
+                if (level + 1) % 5 == 0 and level < 29:
+                    os.symlink(jump, f"s{level // 5 + 2}", dir_fd=fd)
+            os.symlink("/".join([".."] * 30) + "/sessions/active", "s7", dir_fd=fd)
         finally:
             os.close(fd)
-        os.symlink("/".join([part] * 15), self.root / "s1")
-        named = self.root / "s1" / "s2" / "s3"
+        os.symlink(jump, self.root / "s1")
+        named = self.root.joinpath(*(f"s{i}" for i in range(1, 8)))
         self.assertEqual(os.stat(named).st_ino, os.stat(active).st_ino)
         with self.assertRaises(OSError):
             _ = os.path.realpath(named, strict=True)
