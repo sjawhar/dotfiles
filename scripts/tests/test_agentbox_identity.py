@@ -19,14 +19,14 @@ class AgentboxIdentity(unittest.TestCase):
             with self.subTest(host):
                 self.fixture.env["AGENTBOX_HOST"] = host
                 self.fixture.env["ENVOY_MACHINE_ID"] = "agentbox-stale-id"
-                values = self.fixture.box_env("omp")
+                values = self.fixture.box_env("omp", "-p", "--no-session")
                 self.assertIn(f"ENVOY_MACHINE_ID={host.split('.', 1)[0]}", values)
                 names = {value.split("=", 1)[0] for value in values}
                 self.assertFalse(names & set(envoy_tests.ENVOY_VARS), values)
 
     def test_identity_defaults_to_the_launching_hostname(self) -> None:
         envoy_tests.write_stub(self.fixture.root / "bin", "hostname", "echo sami-devbox.tail12ec1c.ts.net")
-        self.assertIn("ENVOY_MACHINE_ID=sami-devbox", self.fixture.box_env("omp"))
+        self.assertIn("ENVOY_MACHINE_ID=sami-devbox", self.fixture.box_env("omp", "-p", "--no-session"))
 
 
 if __name__ == "__main__":

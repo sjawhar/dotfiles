@@ -4116,17 +4116,106 @@ cmd_new() {
     # 15 live boxed sessions a second time, each in a new box (scripts/omp-session-live; it waits
     # up to 60 s for an omp a hang-up is ending, as after a move's respawn).
     local resume_sid=""
-    if [[ "$1" == omp ]]; then
-        local a prev="" resume_target="" live
-        for a in "$@"; do
-            [[ "$a" == -- ]] && break
-            case "$prev" in --resume|-r|--session) resume_target="$a" ;; esac
-            case "$a" in --resume=*|--session=*) resume_target="${a#*=}" ;; esac
-            prev="$a"
+    if [[ "${1##*/}" == omp || "${1##*/}" == omp.real ]]; then
+        local arg flag value i resume_target="" live mode="" message=""
+        local resume=false print_only=false no_session=false fork=false import=false
+        local leading=true continue_seen=false unknown_flag=false message_count=0
+        local ambiguous_plan=false
+        local -a omp_argv=("${@:2}")
+        for ((i = 0; i < ${#omp_argv[@]}; i++)); do
+            arg="${omp_argv[i]}"
+            if [[ "$arg" == -- ]]; then
+                message_count=$((message_count + ${#omp_argv[@]} - i - 1))
+                message="${omp_argv[i+1]:-}"
+                break
+            fi
+            flag="$arg"
+            [[ "$arg" != --*=* ]] || flag="${arg%%=*}"
+            value=""
+            if [[ "$flag" != "$arg" ]]; then
+                value="${arg#*=}"
+            fi
+            case "$flag" in
+                --resume|-r|--session|--restore)
+                    if [[ "$flag" == "$arg" && -n "${omp_argv[i+1]:-}" && "${omp_argv[i+1]}" != -* ]]; then
+                        i=$((i + 1))
+                        value="${omp_argv[i]}"
+                    fi
+                    resume=true
+                    resume_target=""
+                    [[ "$value" == -* ]] || resume_target="$value"
+                    ;;
+                --print|-p) print_only=true ;;
+                --no-session) no_session=true ;;
+                --from-claude|--from-codex) import=true ;;
+                --continue|-c) continue_seen=true ;;
+                --mode|--fork|--cwd|--config|--add-dir|--provider|--model|--smol|--slow|--goal|\
+                --plan|--prewalk-into|--plan-yolo-into|--max-time|--warn-cost|--max-cost|\
+                --service-tier|--reduce-motion|--spinner-interval|--max-fps|--motion|--api-key|\
+                --system-prompt|--system-prompt-template|--append-system-prompt|--provider-session-id|\
+                --prompt-cache-key|--session-dir|--session-id|--models|--tools|--thinking|--export|\
+                --hook|--extension|-e|--trusted-extension|--plugin-dir|--skills|--approval-mode|--profile|--alias)
+                    # OMP's built-in string flags can take even a flag-looking argument as their value.
+                    if [[ "$flag" == "$arg" && $((i + 1)) -lt "${#omp_argv[@]}" ]]; then
+                        i=$((i + 1))
+                        value="${omp_argv[i]}"
+                        # Bootstrap can remove a global profile or alias after bare --plan.
+                        # What looked like a separate mode flag can then become the plan value.
+                        if [[ "$flag" == --plan ]]; then
+                            case "$value" in
+                                --profile|--profile=*|--alias|--alias=*) ambiguous_plan=true ;;
+                            esac
+                        fi
+                    fi
+                    case "$flag" in
+                        --mode) [[ -z "$value" ]] || mode="$value" ;;
+                        --fork) if [[ -n "$value" ]]; then fork=true; else fork=false; fi ;;
+                    esac
+                    ;;
+                --help|-h|--version|-v|--allow-home|--resume-in-cwd|--no-tools|--no-lsp|--no-pty|\
+                --hide-thinking|--advisor|--wait-async|--external-thinking|--prewalk|--no-prewalk|\
+                --plan-yolo|--print-thoughts|--no-extensions|--no-skills|--no-rules|--no-context-files|\
+                --no-title|--no-ui|--auto-approve|--yolo|--omp-profile-boundary) ;;
+                -?*) unknown_flag=true ;;
+                *)
+                    if $leading; then
+                        leading=false
+                        case "$arg" in
+                            acp|join) mode=interactive_subcommand; break ;;
+                            launch) continue ;;
+                        esac
+                    fi
+                    if [[ "$arg" != @* ]]; then
+                        message="$arg"
+                        message_count=$((message_count + 1))
+                    fi
+                    ;;
+            esac
         done
+        # Bare --continue may start fresh. Only accept its unambiguous single-ID form.
+        if $continue_seen && ! $resume && ! $unknown_flag && (( message_count == 1 )) \
+            && [[ "${message,,}" =~ $BOX_SID_RE ]]; then
+            resume=true
+            resume_target="$message"
+        fi
+        # Protocol modes can stay open despite --print. Fork and import create new transcripts.
+        local permitted=false
+        if ! $ambiguous_plan && [[ "$mode" == "" || "$mode" == text || "$mode" == json ]]; then
+            if [[ "$fork" == false && "$import" == false ]] \
+                && [[ "$resume" == true || ( "$no_session" == true && ( "$print_only" == true || -n "$mode" ) ) ]]; then
+                permitted=true
+            fi
+        fi
+        if [[ "$permitted" == false ]]; then
+            case "${AGENTBOX_HOST:-$(hostname -s)}" in
+                sami-devbox|sami-devbox.*)
+                    refuse "new Oh My Pi sessions on sami-devbox run in engineering pods; use agent-new. No box was started"
+                    ;;
+            esac
+        fi
         # The session this box resumes, for its record and for its enrollment (BOX_RESUME_SID).
         if [[ -n "$resume_target" ]]; then
-            resume_sid="$(basename "$resume_target")"
+            resume_sid="$(basename -- "$resume_target")"
             resume_sid="${resume_sid%.jsonl}"
             resume_sid="${resume_sid##*_}"
             [[ "$resume_sid" =~ $BOX_SID_RE ]] || resume_sid=""

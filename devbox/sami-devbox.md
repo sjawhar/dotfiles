@@ -184,16 +184,30 @@ What takes effect only at the next planned reset, and what to do after it:
 
 ## Starting a session
 
-Every session on sami-devbox runs in an agent box (spec R2). Run each line on sami-devbox, or after
-`ssh sami@sami-devbox` from another machine:
+On sami-devbox, `agent-new` starts a top-level Oh My Pi session in an Engineering pod. Follow
+Sami's private DevPods setup instructions to install the required `theorem-session` release and
+make `devpods/launch-agent` available at `$DOTFILES_DIR/.secrets/devpods/launch-agent`. For Sami's
+personal layout, use `devpods/tmux-agents` from the same private configuration instead.
 
 ```sh
-agent-new --repo <repo> --name <N> @<brief>   # start: worktree ~/src/<repo>-<N>, a box, tmux window agents:<N>
-tmux capture-pane -p -t agents:<N>; agentbox ls; envoy ps | grep '<repo>-<N>'   # see
-tmux kill-window -t agents:<N>; agent-workspace rm ~/src/<repo>-<N>   # stop: the box closes, its knives claims go; then the tree
+agent-new --repo owner/repo --base main --role example --title 'CI: Example' @brief.md
 ```
 
-The worktree is a host directory, so it keeps its work after the box closes.
+Add `--docker` to the command when the agent needs to run containers.
+
+Use the workload ID printed by the launcher to attach:
+
+```sh
+theorem-session attach --session <id> --namespace engineering --cluster theorem-us-central1 --region us-central1
+```
+
+If creation succeeded but startup timed out, attach to that ID when the pod is ready instead of
+launching another workload. Detaching does not end the session. To end it and remove its kept disk,
+use `theorem-session delete --session <id>` with the same namespace, cluster and region.
+
+The session starts in `/work`; `--repo owner/repo` puts the clone in `/work/repo`. Push changes
+in that clone before a restart because the startup clones it again. Do not put secrets in the
+brief; the workload's start command carries it.
 
 ## The grading farm (retired)
 

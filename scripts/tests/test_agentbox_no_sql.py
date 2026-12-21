@@ -87,6 +87,7 @@ class NoSqlInAgentbox(unittest.TestCase):
         self.env = {
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
+            "AGENTBOX_HOST": "fixture-devbox",
             "HOME": str(self.home),
             "PATH": f"{self.stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(dot),

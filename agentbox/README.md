@@ -1,7 +1,9 @@
 # agentbox
 
-agentbox runs each agent session in its own disposable [Sysbox](https://github.com/nestybox/sysbox) container (a
-"box"). One command, `scripts/agentbox new`, starts the box and the session in it.
+`scripts/agentbox new` runs an explicit command in a disposable [Sysbox](https://github.com/nestybox/sysbox)
+container. On sami-devbox, use [`agent-new`](../devbox/sami-devbox.md#starting-a-session) for new
+top-level Oh My Pi sessions. Use `agentbox new --dir <path> -- <command>` for a command that needs a box.
+Existing sessions can still resume. A test can use `omp -p --no-session` in a temporary box.
 
 - The box gets a git clone of its own of each repository you name, and works in the first one. The clone is
   made over the network from the `origin` URL of `~/src/<repo>`, so commits you have not pushed are not in it.
