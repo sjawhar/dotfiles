@@ -281,16 +281,17 @@ group is killed, the namespace readers it started too, and the kernel closes wha
 not started for the budget, killed, or past its end is not complete: its step removes nothing more
 and moves back what it staged; past AGENT_CLEAN_GUARD_SECONDS the step fails and the run ends there.
 While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS (60), a line says what it is doing and
-how far it has got ("still ...: 600 s, 81234 entries"), so a walk, a read of /proc or an rm that
-stalls shows while it lasts.
+how far it has got ("still ...: 600 s, 81234 entries"). This includes the Docker volume queries
+and removal. A command failure distinguishes a timeout (`timed out after N s`) from a launch error
+(`could not start: <error>`).
 
-With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes and
-keeps by reason, the free space of each disk in AGENT_CLEAN_DISKS (/mnt/scratch /mnt/nvme) before
-and after, what came of its notice (`told`), and whether it reached its time budget
-(`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in
-Slack's #fleet-alerts when the run fails (a step failed, or what an earlier run left staged could not
-be moved back) or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it, as the removed
-15-minute pass spoke for a disk under its floor. It posts through the box user's copy of
+With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes,
+keeps by reason and first failure, the free space of each disk in AGENT_CLEAN_DISKS
+(/mnt/scratch /mnt/nvme) before and after, what came of its notice (`told`), and whether it reached
+its time budget (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in Slack's
+#fleet-alerts when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
+For each failed step the notice gives the first cause and the number of failures.
+It posts through the box user's copy of
 scripts/fleet-alert, AGENT_CLEAN_ALERT (~/.dotfiles/scripts/fleet-alert in that user's home), with
 the message on its stdin, as program agent-clean, under agent-clean/<host>/failed/<run> for a failed
 run, or agent-clean/<host>/disk-low for low disk. The run is systemd's INVOCATION_ID, or the start
@@ -311,9 +312,9 @@ session, and reached nobody (dispatch://INFRA-2397).
 
 What came of a notice is said, and is one of two. Posted (the helper exited 0: Pub/Sub took it):
 `told #fleet-alerts: <message>`, and the log's `told` is the message. Not posted (any other exit, or
-a helper that could not run): `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last
-stderr line>: <message>` on stderr, and the log's `told` starts `COULD NOT POST: `. The helper's
-last line says why, and how many notices the user it runs as could not post: it counts each in that
+a helper that could not run): `COULD NOT POST to #fleet-alerts: <cause>: <message>` on stderr, and
+the log's `told` starts `COULD NOT POST: `. The helper's last line says why, and how many notices
+the user it runs as could not post: it counts each in that
 user's refusal log (~/.local/state/fleet-alert/refusals.log). The helper never prints a token. No
 notice fails the run or keeps its log line from being written.
 
@@ -725,7 +726,7 @@ def roots(name: str) -> list[str]:
 
     for word in root_words(name):
         if not os.path.isabs(word):
-            raise ValueError(f"{name}: {word} is not an absolute path, so no root of it is used")
+            raise ValueError(f"root is not absolute: {name} contains {word!r}")
         paths = expand(word)
         if paths is None:
             _ = stop()
@@ -769,15 +770,24 @@ def outside(path: str, root: str) -> str | None:
 
 
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
-        stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
-    """ARGS' result, with STDIN as its input, or None when it could not be run or ran past TIMEOUT."""
+        stdin: str | None = None) -> subprocess.CompletedProcess[str] | str:
+    """ARGS' result, with STDIN as its input, or why it could not start or timed out."""
     try:
         # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
         return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
                               check=False, stdin=None if stdin is not None else subprocess.DEVNULL,
                               preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except subprocess.TimeoutExpired:
+        return f"timed out after {timeout:g} s"
+    except OSError as e:
+        return f"could not start: {e}"
+
+
+def command_error(result: subprocess.CompletedProcess[str] | str) -> str:
+    """Why the command failed: the runner's error, stderr, or its exit status."""
+    if isinstance(result, str):
+        return result
+    return result.stderr.strip() or f"exit {result.returncode}"
 
 
 def disks(when: str) -> None:
@@ -786,7 +796,7 @@ def disks(when: str) -> None:
     if not paths:
         return
     r = run(["df", "-h", *paths], timeout=60)
-    out = r.stdout.rstrip() if r is not None and r.returncode == 0 else "df failed"
+    out = r.stdout.rstrip() if not isinstance(r, str) and r.returncode == 0 else f"df failed: {command_error(r)}"
     say(f"df -h {when} the run:\n{out}")
 
 
@@ -2891,8 +2901,8 @@ def containers_running() -> str | None:
     uids), so only their arguments are read, and what is bound into a box at the host's own path is
     not seen at all. None when no container runs."""
     r = run(["docker", "ps", "-q", "--no-trunc"], timeout=120)
-    if r is None or r.returncode != 0:
-        return f"cannot tell whether a container runs: docker ps failed: {r.stderr.strip() if r and r.stderr.strip() else 'could not run it'}"
+    if isinstance(r, str) or r.returncode != 0:
+        return f"cannot tell whether a container runs: docker ps failed: {command_error(r)}"
     ids = r.stdout.split()
     if not ids:
         return None
@@ -2910,15 +2920,16 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
     worktrees). That reads what this user's processes hold, and is not complete while a container
     runs (containers_running). --apply never runs without root (main)."""
     if not ROOT and not dry_as_user:
-        say(f"{step.name}: refused: it reads what every process holds, as root, and this run is not root "
-            "(run it with sudo, or leave it to agent-clean.timer)")
-        step.ok = False
+        why = "refused: it reads what every process holds, as root, and this run is not root"
+        say(f"{step.name}: {why} (run it with sudo, or leave it to agent-clean.timer)")
+        step.fail(why)
         return None
     if ROOT:
         uid = box_uid()
         if uid is None or uid == 0:
-            say(f"{step.name}: refused: the box user is {USER}; set AGENT_CLEAN_USER to the user whose folders these are")
-            step.ok = False
+            why = f"refused: the box user is {USER}"
+            say(f"{step.name}: {why}; set AGENT_CLEAN_USER to the user whose folders these are")
+            step.fail(why)
             return None
     started = time.monotonic()
     scan = scan_processes()
@@ -2952,8 +2963,9 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
     elif took > GUARD_SECONDS:
         why = f"stale: it took longer than {GUARD_SECONDS} s"
     if why:
-        say(f"{step.name}: the read of /proc is {why}; removing nothing more")
-        step.ok = False
+        cause = f"the read of /proc is {why}"
+        say(f"{step.name}: {cause}; removing nothing more")
+        step.fail(cause)
         step.stopped = True
         step.overran = scan.overran
         return None
@@ -3033,27 +3045,26 @@ def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
             "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
 
 
-def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | None:
-    """ARGS run on REPO's behalf (owner_prefix), or None when it could not run."""
+def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | str:
+    """ARGS run on REPO's behalf (owner_prefix), or why it could not start or timed out."""
     prefix = owner_prefix(repo, timeout)
     if isinstance(prefix, str):
-        say(f"cannot run `{args[0]}` in {repo}: {prefix}")
-        return None
+        return f"cannot run `{args[0]}` in {repo}: {prefix}"
     return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout)
 
 
 # --- removal -----------------------------------------------------------------------------------
 
 
-def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> bool:
+def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> str | None:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
     filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
     write access back first (Bazel makes parts read-only). Neither command starts once the run's time
     budget is spent (Budget), checked before each, and one under way stops at it: what is left stays
-    where it is, said, for the next run to finish."""
+    where it is, said, for the next run to finish. Return the reason on failure, otherwise None."""
     if not apply:
         say(f"would remove {name or path}")
-        return True
+        return None
 
     def spent() -> bool:
         if BUDGET.spent():
@@ -3063,28 +3074,30 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> bo
 
     DOING.now(f"removing {name or path}")
     if spent():
-        return False
+        return "the run's time budget is spent"
     if writable:
-        _ = run(["chmod", "-R", "u+w", "--", path], timeout=min(3600.0, max(1.0, BUDGET.left())))
+        chmod = run(["chmod", "-R", "u+w", "--", path], timeout=min(3600.0, max(1.0, BUDGET.left())))
+        if isinstance(chmod, str):
+            say(f"chmod {path}: {chmod}")
         if spent():
-            return False
+            return "the run's time budget is spent"
     r = run(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())))
     try:
         _ = os.lstat(path)
-        said = r.stderr.strip().splitlines()[-1] if r is not None and r.stderr.strip() else "rm did not finish"
+        said = r if isinstance(r, str) else r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "rm left the path"
     except FileNotFoundError:
         said = ""
     except OSError as e:
         said = f"cannot tell whether it is gone: {e}"
     if said:
-        if r is None and BUDGET.spent():
-            say(f"stopped removing {name or path} at the run's time budget: the rest of it stays at {path} for the "
-                "next run to finish")
+        if isinstance(r, str) and BUDGET.spent():
+            say(f"stopped removing {name or path} at the run's time budget: {r}. The rest stays at {path} "
+                "for the next run to finish")
         else:
             say(f"FAILED to remove all of {path}: {said}")
-        return False
+        return f"cannot remove {name or path}: {said}"
     say(f"removed {name or path}")
-    return True
+    return None
 
 
 # A directory being removed is first moved, never over anything (rename_noreplace), into a staging
@@ -3360,23 +3373,23 @@ def open_dir(path: str, like: os.stat_result | None = None, purpose: str = "") -
     return fd, chain
 
 
-def restore(q: str, name: str) -> bool:
+def restore(q: str, name: str) -> str | None:
     """Move the staged directory Q back to NAME, never over anything, into NAME's parent as opened by
-    open_dir, each missing part made again with Q's owner and group. False, said, when it cannot be:
-    Q then stays staged, under its name, which the next removing run finds again."""
+    open_dir, each missing part made again with Q's owner and group. Return the reason on failure,
+    otherwise None. On failure Q stays staged, under its name, for the next run to find."""
     try:
         fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
     except OSError as e:
         say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
-        return False
+        return f"cannot restore staged directory: {e.strerror or e} ({name})"
     try:
         rename_noreplace(q, os.path.basename(name), dst_dir=fd)
-        return True
     except OSError as e:
         say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
-        return False
+        return f"cannot restore staged directory: {e.strerror or e} ({name})"
     finally:
         os.close(fd)
+    return None
 
 
 def stage(source: str, root: str, staging: str, name: str) -> None:
@@ -3574,7 +3587,7 @@ def restore_leftovers() -> bool:
             if removal_began(q):
                 if BUDGET.spent():  # no new rm past the budget; what undecided leftovers there are still go back
                     say(f"{path}: its rm began in an earlier run; the run's time budget is spent, so it stays staged for the next")
-                elif not remove(q, True, writable=True, name=f"{path} (its rm began in an earlier run)") and not BUDGET.reached:
+                elif remove(q, True, writable=True, name=f"{path} (its rm began in an earlier run)") and not BUDGET.reached:
                     ok = False
                 continue
             try:
@@ -3587,7 +3600,7 @@ def restore_leftovers() -> bool:
                 say(f"FAILED: {q} is staged for {path}, which is under no root a step stages from; left as it is")
                 ok = False
                 continue
-            if restore(q, path):
+            if restore(q, path) is None:
                 say(f"restored {path}, left staged by an earlier run")
             else:
                 ok = False
@@ -3758,6 +3771,8 @@ class Step:
         self.kept: Counter[str] = Counter()
         self.not_entered: Counter[str] = Counter()
         self.error = ""
+        self.failures = 0
+        self._exception_id: int | None = None
         self.stopped = False
         self.paused = False
         # A read of /proc ran past its end (Scan.late): the step stopped, failed, and the run ends.
@@ -3780,6 +3795,25 @@ class Step:
         # The read saw() last took in, so a read is taken in once (take, judge).
         self.merged: Scan | None = None
         self.recheck: float = RECHECK_SECONDS
+
+    def fail(self, cause: str) -> None:
+        """Count a failure and keep its cause if it was the first in this step."""
+        self.ok = False
+        self.failures += 1
+        if self.failures == 1:
+            self.error = cause
+
+    def fail_exception(self, error: BaseException) -> None:
+        """Record the exception before rollback. Count it only once as it unwinds through the step."""
+        if self._exception_id != id(error):
+            self._exception_id = id(error)
+            self.fail(f"{type(error).__name__}: {error}")
+
+    def pause(self) -> None:
+        """Record the pressure stop once, before any failed move back can hide it."""
+        if not self.paused:
+            self.paused = True
+            self.fail("paused out on memory pressure")
 
     def timed(self, took: float) -> None:
         """Set how old a read may be at the final guard from how long the step's first read took: at
@@ -3804,9 +3838,10 @@ class Step:
         read like it. The reason to keep the candidate it was read for."""
         say(f"{self.name}: the read of /proc took {late:.1f} s, longer than the final guard's age of {self.recheck:g} s, "
             "so no candidate could pass the guard; removing nothing more")
-        self.ok = False
+        cause = f"the read of /proc took {late:.1f} s, longer than the guard age ({self.recheck:g} s)"
+        self.fail(cause)
         self.stopped = True
-        return ("unknown", f"the read of /proc took {late:.1f} s, longer than the guard age ({self.recheck:g} s)")
+        return ("unknown", cause)
 
     def keep(self, path: str, why: Keep) -> None:
         self.kept[why[0]] += 1
@@ -3854,7 +3889,7 @@ class Step:
             return False
         wrong = outside(path, root)
         if wrong:
-            self.ok = False
+            self.fail(f"refused: {wrong}")
             self.keep(path, ("unknown", f"refused: {wrong}"))
             return False
         if not self.apply:  # nothing is staged: its one walk is in place, as a removing run's would be once staged
@@ -3865,19 +3900,18 @@ class Step:
             if why or not walk.done:
                 self.keep(path, why or BUDGET_KEEP)
                 return False
-            if remove(path, False):
+            if remove(path, False) is None:
                 self.removed += 1
             return True
         staging, source, untrusted = staging_for(path)
         if untrusted:
-            self.ok = False
+            self.fail(f"cannot stage {path}: {untrusted}")
             self.keep(path, ("unknown", f"cannot be staged: {untrusted}"))
             return False
         q, why = "", ("unknown", "no free name in its staging directory")
         for _ in range(5):
             name = quarantine_name(source, staging)
             if name is None:
-                self.ok = False
                 why = ("unknown", "its path is too long to carry in a staged name")
                 break
             # Listed before its move, so a stop during the move still finds it (put_back).
@@ -3891,11 +3925,10 @@ class Step:
                 continue  # that name is taken: never rename over it, take another
             except OSError as e:  # EXDEV (another mount), ENOSYS, EINVAL, a root or parent swapped: kept
                 _ = self.pending.pop()
-                self.ok = False
                 why = ("unknown", f"cannot stage it: {e}")
                 break
         if not q:
-            self.ok = False  # no free name after 5 tries, or one of the reasons above
+            self.fail(f"cannot stage {path}: {why[1]}")
             self.keep(path, why)
             return False
         if len(self.pending) >= QUARANTINE_BATCH:
@@ -3939,17 +3972,21 @@ class Step:
         is back, so a stop in between leaves it for the next put_back. One whose staged name is gone
         (moved back already, or its rm began: removing_name, which the next run finishes) is passed;
         one whose staged name cannot be looked up is moved back all the same, and fails the step."""
+        if PACER.paused:
+            self.pause()
         while items:
             item = items[0]
             try:
                 staged = there(item.q)
             except OSError as e:
-                say(f"FAILED: cannot tell whether {item.q} is still staged ({e}); moving it back all the same")
-                self.ok = False
+                cause = f"cannot tell whether {item.q} is still staged ({e})"
+                say(f"FAILED: {cause}; moving it back all the same")
+                self.fail(cause)
                 staged = True
             if staged:
                 item.walk.close()
-                self.ok = restore(item.q, item.source) and self.ok
+                if cause := restore(item.q, item.source):
+                    self.fail(cause)
                 self.keep(item.path, why)
             _ = items.pop(0)
 
@@ -3990,8 +4027,9 @@ class Step:
                 try:
                     present = there(tree)
                 except OSError as e:
-                    say(f"FAILED: keep the git record of {tree}: whether it is there cannot be told: {e}")
-                    self.ok = False
+                    cause = f"keep the git record of {tree}: whether it is there cannot be told: {e}"
+                    say(f"FAILED: {cause}")
+                    self.fail(cause)
                     continue
                 if present:
                     say(f"keep the git record of {tree}: it is there")
@@ -3999,18 +4037,20 @@ class Step:
                 common = os.path.dirname(os.path.dirname(admin))
                 why = not_a_record(common, admin)
                 if why:
-                    say(f"FAILED: keep the git record {admin} of {tree}: {why}")
-                    self.ok = False
+                    cause = f"keep the git record {admin} of {tree}: {why}"
+                    say(f"FAILED: {cause}")
+                    self.fail(cause)
                     continue
                 r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin])
                 try:
-                    left = there(admin)
-                except OSError:
-                    left = True  # whether the record went cannot be told
-                if r is None or r.returncode != 0 or left:
-                    said = r.stderr.strip() if r is not None and r.stderr.strip() else "it did not run, or left the record"
-                    say(f"FAILED: removing the git record {admin} of {tree} in {common}: {said}")
-                    self.ok = False
+                    left = "the record still exists" if there(admin) else ""
+                except OSError as e:
+                    left = f"cannot tell whether the record is gone: {e}"
+                if isinstance(r, str) or r.returncode != 0 or left:
+                    said = command_error(r) if isinstance(r, str) or r.returncode != 0 else left
+                    cause = f"removing the git record {admin} of {tree} in {common}: {said}"
+                    say(f"FAILED: {cause}")
+                    self.fail(cause)
                 else:
                     say(f"forgot the git record of {tree} in {common}")
 
@@ -4021,7 +4061,8 @@ class Step:
         finishes (restore_leftovers)."""
         try:
             self.judge(pending, cap)
-        except BaseException:
+        except BaseException as e:
+            self.fail_exception(e)
             self.put_back(pending, ("unknown", "the run stopped before it was decided"))
             raise
 
@@ -4077,9 +4118,9 @@ class Step:
                     why = self.too_slow(late)
                     break
                 if attempt + 1 == READS:  # kept, and the step fails: a person must see that reads cannot keep up
-                    self.ok = False
                     why = ("unknown", f"no read of /proc stayed within the guard age ({self.recheck:g} s) until its rm, "
                            f"in {READS} reads")
+                    self.fail(why[1])
                     break
                 fresh = self.read()
                 late = time.monotonic() - fresh.taken if fresh is not None else 0.0
@@ -4095,12 +4136,14 @@ class Step:
             if not why:
                 wrong = outside(item.q, item.staging)
                 if wrong:
-                    self.ok = False
                     why = ("unknown", f"refused: {wrong}")
+                    self.fail(why[1])
             if why:
                 item.walk.close()
-                if not restore(item.q, item.source):
-                    self.ok = False
+                if PACER.paused:
+                    self.pause()
+                if cause := restore(item.q, item.source):
+                    self.fail(cause)
                 self.keep(item.path, why)
                 _ = undecided.pop(0)
                 if PACER.paused or self.stopped or BUDGET.reached:  # nothing more is removed: the rest go back too
@@ -4113,16 +4156,17 @@ class Step:
                 rename_noreplace(item.q, gone)
             except OSError as e:
                 item.walk.close()
-                self.ok = False
-                _ = restore(item.q, item.source)
+                self.fail(f"cannot mark {item.path}'s rm as begun: {e}")
+                if cause := restore(item.q, item.source):
+                    self.fail(cause)
                 self.keep(item.path, ("unknown", f"cannot mark its rm as begun: {e}"))
                 _ = undecided.pop(0)
                 continue
             _ = undecided.pop(0)
             item.walk.close()
-            if not remove(gone, True, item.writable, name=item.path):
+            if cause := remove(gone, True, item.writable, name=item.path):
                 if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
-                    self.ok = False
+                    self.fail(cause)
                 continue
             self.removed += 1
             self.removed_staged.append(item.walk)
@@ -4147,8 +4191,9 @@ class Step:
         processes hold: another mount namespace that receives it (a service's, a container's) holds
         it too, and the mount is the reason."""
         if scan is None or scan.problems:
-            self.ok = False
-            return ("unknown", "the scan of what processes hold is not complete")
+            cause = "the scan of what processes hold is not complete"
+            self.fail(f"{cause} ({scan.problems[0]})" if scan is not None else cause)
+            return ("unknown", cause)
         blocker = scan.blocker(path)
         if blocker:
             return ("blocked", f"a process that may reach it could not be read: {blocker}")
@@ -4161,8 +4206,9 @@ class Step:
         try:
             entry = scan.named_entry(path)
         except OSError as e:
-            self.ok = False
-            return ("unknown", f"whether a process names it cannot be told: its parent cannot be read: {e}")
+            cause = f"whether a process names it cannot be told: its parent cannot be read: {e}"
+            self.fail(f"{path}: {cause}")
+            return ("unknown", cause)
         if entry is not None:
             return ("held", f"a process names it: {entry}")
         return None
@@ -4241,8 +4287,9 @@ def step_go_caches(step: Step) -> None:
         if problems == [BUDGET_KEEP[1]]:  # the budget ran out first: kept for the next run, nothing failed
             return BUDGET_KEEP
         if problems:
-            step.ok = False
-            return ("unknown", f"cannot tell whether a Go build runs ({problems[0]})")
+            cause = f"cannot tell whether a Go build runs ({problems[0]})"
+            step.fail(cause)
+            return ("unknown", cause)
         return ("running", f"a Go build runs ({', '.join(builds)})") if builds else None
 
     for n, (root, cache) in enumerate(caches):
@@ -4291,8 +4338,9 @@ def step_bazel(step: Step) -> None:
         try:
             found = listed(step, root)
         except OSError as e:
-            say(f"bazel: cannot read {root}: {e}")
-            step.ok = False
+            cause = f"cannot read {root}: {e}"
+            say(f"bazel: {cause}")
+            step.fail(cause)
             continue
         if found is None:
             break
@@ -4303,10 +4351,11 @@ def step_bazel(step: Step) -> None:
             shared = os.path.basename(base) in ("cache", "install")
             if not shared and not (os.path.isdir(os.path.join(base, "server")) or os.path.isdir(os.path.join(base, "execroot"))):
                 continue
+            failures = step.failures
             why = bazel_running(base) or step.guarded(base, step.scan)
+            if shared and why and why[0] == "unknown" and step.failures == failures:
+                step.fail(f"{base}: {why[1]}")
             if why:
-                if shared and why[0] == "unknown":  # whether a server runs cannot be told
-                    step.ok = False
                 step.keep(base, why)
                 continue
             _ = step.take(base, root, writable=True, also=lambda at, base=base: bazel_running(base, at))
@@ -4338,8 +4387,9 @@ def step_worktrees(step: Step) -> None:
         try:
             found = listed(step, root)
         except OSError as e:
-            say(f"worktrees: cannot read {root}: {e}")
-            step.ok = False
+            cause = f"cannot read {root}: {e}"
+            say(f"worktrees: {cause}")
+            step.fail(cause)
             continue
         if found is None:
             break
@@ -4472,8 +4522,9 @@ def step_session_tmp(step: Step) -> None:
         try:
             found = listed(step, root)
         except OSError as e:
-            say(f"session-tmp: cannot read {root}: {e}")
-            step.ok = False
+            cause = f"cannot read {root}: {e}"
+            say(f"session-tmp: {cause}")
+            step.fail(cause)
             continue
         if found is None:
             return
@@ -4493,8 +4544,9 @@ def step_scratch_mktemp(step: Step) -> None:
         try:
             found = listed(step, root)
         except OSError as e:
-            say(f"scratch-mktemp: cannot read {root}: {e}")
-            step.ok = False
+            cause = f"cannot read {root}: {e}"
+            say(f"scratch-mktemp: {cause}")
+            step.fail(cause)
             continue
         if found is None:
             return
@@ -4599,8 +4651,9 @@ def step_stale_tmp(step: Step) -> None:
         try:
             dev = os.lstat(root).st_dev
         except OSError as e:
-            say(f"stale-tmp: cannot read {root}: {e}")
-            step.ok = False
+            cause = f"cannot read {root}: {e}"
+            say(f"stale-tmp: {cause}")
+            step.fail(cause)
             continue
 
         def unreadable(_: OSError) -> None:
@@ -4736,7 +4789,7 @@ def step_stale_tmp(step: Step) -> None:
                     except OSError as err:
                         say(f"FAILED to remove {path}: {err}")
                         step.kept["failed"] += 1
-                        step.ok = False
+                        step.fail(f"cannot remove {path}: {err}")
                         continue
                 step.removed += 1
                 step.bytes += st.st_blocks * 512
@@ -4749,10 +4802,17 @@ def step_stale_tmp(step: Step) -> None:
     summary("; time budget reached; the rest is left for the next run" if BUDGET.reached else "")
 
 
+def docker_error(command: str, result: subprocess.CompletedProcess[str] | str) -> str:
+    """Keep timeouts and launch errors ahead of the command name if the alert must shorten them."""
+    if isinstance(result, str):
+        return f"{result} (docker {command})"
+    return f"docker {command} failed: {command_error(result)}"
+
+
 def docker_json(args: list[str]) -> list[dict[str, object]]:
     r = run(["docker", *args], timeout=min(600.0, max(1.0, BUDGET.left())))
-    if r is None or r.returncode != 0:
-        raise RuntimeError(f"docker {' '.join(args[:2])} failed: {r.stderr.strip() if r else 'could not run it'}")
+    if isinstance(r, str) or r.returncode != 0:
+        raise RuntimeError(docker_error("image inspect" if args[0] == "image" else "inspect", r))
     data = json.loads(r.stdout)
     if not isinstance(data, list):
         raise RuntimeError(f"docker {' '.join(args[:2])} did not answer a list")
@@ -4776,8 +4836,8 @@ def old_images(days: int) -> list[str]:
     if BUDGET.spent():
         return []
     r = run(["docker", "ps", "-aq", "--no-trunc"], timeout=min(600.0, max(1.0, BUDGET.left())))
-    if r is None or r.returncode != 0:
-        raise RuntimeError(f"docker ps -a failed: {r.stderr.strip() if r else 'could not run it'}")
+    if isinstance(r, str) or r.returncode != 0:
+        raise RuntimeError(docker_error("ps -a", r))
     containers = r.stdout.split()
     if BUDGET.spent():
         return []
@@ -4785,8 +4845,8 @@ def old_images(days: int) -> list[str]:
     if BUDGET.spent():
         return []
     r = run(["docker", "image", "ls", "-q", "--no-trunc"], timeout=min(600.0, max(1.0, BUDGET.left())))
-    if r is None or r.returncode != 0:
-        raise RuntimeError(f"docker image ls failed: {r.stderr.strip() if r else 'could not run it'}")
+    if isinstance(r, str) or r.returncode != 0:
+        raise RuntimeError(docker_error("image ls", r))
     ids = sorted(set(r.stdout.split()))
     if not ids:
         return []
@@ -4828,8 +4888,13 @@ def step_docker(step: Step) -> None:
         if spent():
             return
         r = run(["docker", *args], timeout=min(7200.0, max(1.0, BUDGET.left())))
-        say(f"docker {' '.join(args)}: {r.stdout.strip().splitlines()[-1] if r and r.stdout.strip() else ''}")
-        step.ok = step.ok and ((r is not None and r.returncode == 0) or BUDGET.spent())
+        output = r.stdout.strip() if not isinstance(r, str) else ""
+        say(f"docker {' '.join(args)}: {output.splitlines()[-1] if output else ''}")
+        if isinstance(r, str) or r.returncode != 0:
+            cause = docker_error(" ".join(args[:2]), r)
+            if not BUDGET.spent():
+                step.fail(cause)
+            say(cause)
     if spent():
         return
     try:
@@ -4838,7 +4903,7 @@ def step_docker(step: Step) -> None:
         if spent():  # a query the budget stopped fails nothing
             return
         say(f"docker: remove no image: {e}")
-        step.ok = False
+        step.fail(str(e))
         return
     if spent():
         return
@@ -4851,9 +4916,14 @@ def step_docker(step: Step) -> None:
             return
         # Without --force Docker refuses an image a container started since the list was made uses.
         r = run(["docker", "image", "rm", *group], timeout=min(3600.0, max(1.0, BUDGET.left())))
-        done = r is not None and r.returncode == 0
+        done = not isinstance(r, str) and r.returncode == 0
         say(f"docker image rm {' '.join(group)}: {'done' if done else 'FAILED'}")
-        step.ok = step.ok and (done or BUDGET.spent())
+        if not done:
+            spent_at_exit = BUDGET.spent()
+            cause = docker_error("image rm", r)
+            if not spent_at_exit:
+                step.fail(cause)
+            say(cause)
         step.removed += len(group) if done else 0
 
 
@@ -4864,8 +4934,8 @@ def dangling_volumes() -> set[str]:
     """The names of the volumes no container, running or stopped, uses (`docker volume ls --filter
     dangling=true`). RuntimeError when the query fails."""
     r = run(["docker", "volume", "ls", "-q", "--filter", "dangling=true"], timeout=600)
-    if r is None or r.returncode != 0:
-        raise RuntimeError(f"docker volume ls failed: {r.stderr.strip() if r else 'could not run it'}")
+    if isinstance(r, str) or r.returncode != 0:
+        raise RuntimeError(docker_error("volume ls", r))
     return set(r.stdout.split())
 
 
@@ -4883,11 +4953,11 @@ def inspect_volumes(names: list[str]) -> list[dict[str, object]] | None:
         if BUDGET.spent():
             return None
         r = run(["docker", "volume", "inspect", *names[i:i + 100]], timeout=600)
-        if r is None:
-            raise RuntimeError("docker volume inspect failed: could not run it")
+        if isinstance(r, str):
+            raise RuntimeError(docker_error("volume inspect", r))
         errors = [line for line in r.stderr.splitlines() if line.strip()]
         if r.returncode != 0 and not (errors and all(NO_SUCH_VOLUME.search(line) for line in errors)):
-            raise RuntimeError(f"docker volume inspect failed: {r.stderr.strip()}")
+            raise RuntimeError(docker_error("volume inspect", r))
         data = json.loads(r.stdout.strip() or "[]")
         if not isinstance(data, list):
             raise RuntimeError("docker volume inspect did not answer a list")
@@ -4953,9 +5023,9 @@ def step_docker_volumes(step: Step) -> None:
     the dangling list is asked again and the mount table read; Docker's own check that no container
     uses it comes after both. A named volume always stays."""
     if not ROOT:
-        say("docker-volumes: refused: it reads each volume's files under Docker's root, which only root may, and this "
-            "run is not root (run it with sudo, or leave it to agent-clean.timer)")
-        step.ok = False
+        cause = "refused: it reads each volume's files under Docker's root, which only root may, and this run is not root"
+        say(f"docker-volumes: {cause} (run it with sudo, or leave it to agent-clean.timer)")
+        step.fail(cause)
         return
     now_set = os.environ.get("AGENT_CLEAN_VOLUME_NOW")
     try:
@@ -4963,16 +5033,19 @@ def step_docker_volumes(step: Step) -> None:
     except ValueError:
         now = math.nan
     if VOLUME_DAYS < 1 or not math.isfinite(now):
-        say(f"docker-volumes: refused: AGENT_CLEAN_VOLUME_DAYS must be 1 or more (it is {VOLUME_DAYS}), and "
-            f"AGENT_CLEAN_VOLUME_NOW a finite number of seconds (it is {now_set!r}); removing nothing")
-        step.ok = False
+        cause = (f"refused: AGENT_CLEAN_VOLUME_DAYS must be 1 or more (it is {VOLUME_DAYS}), and "
+                 f"AGENT_CLEAN_VOLUME_NOW a finite number of seconds (it is {now_set!r})")
+        say(f"docker-volumes: {cause}; removing nothing")
+        step.fail(cause)
         return
     try:
+        DOING.now("docker-volumes: listing unused volumes")
         names = sorted(dangling_volumes())
+        DOING.now("docker-volumes: inspecting volumes")
         volumes = inspect_volumes(names)
     except (RuntimeError, ValueError) as e:
         say(f"docker-volumes: remove no volume: {e}")
-        step.ok = False
+        step.fail(str(e))
         return
     if volumes is None:
         say(f"docker-volumes: time budget reached; {len(names)} volumes left for the next run")
@@ -5020,10 +5093,11 @@ def step_docker_volumes(step: Step) -> None:
         what = f"volume {name}: {gb(size)} GB, unchanged for {(now - newest) / 86400:.1f} days"
         # Asked again: a container made since the first list (docker run -v <name>:...) keeps it.
         try:
+            DOING.now(f"docker-volumes: checking whether volume {name} is still unused")
             unused = name in dangling_volumes()
         except RuntimeError as e:
             say(f"docker-volumes: {e}; removing nothing more")
-            step.ok = False
+            step.fail(f"{e} (volume {name})")
             stopped = f"; stopped at volume {name}"
             break
         if not unused:
@@ -5036,7 +5110,8 @@ def step_docker_volumes(step: Step) -> None:
         if mount:
             step.keep(f"volume {name}", mount)
             # A mount table that cannot be read keeps every volume, and fails the step.
-            step.ok = step.ok and mount[0] != "unknown"
+            if mount[0] == "unknown":
+                step.fail(f"{mount[1]} (volume {name})")
             continue
         if not step.apply:
             say(f"would remove {what}")
@@ -5047,21 +5122,23 @@ def step_docker_volumes(step: Step) -> None:
             step.keep(f"volume {name}", BUDGET_KEEP)
             stopped = "; time budget reached"
             break
+        DOING.now(f"docker-volumes: removing volume {name}")
         r = run(["docker", "volume", "rm", name], timeout=600)
-        if r is not None and r.returncode == 0:
+        if not isinstance(r, str) and r.returncode == 0:
             say(f"removed {what}")
             step.removed += 1
             step.bytes += size
             continue
-        lines = [line for line in r.stderr.splitlines() if line.strip()] if r else []
-        said = lines[-1] if lines else f"exit {r.returncode}" if r else "could not run it"
-        if "volume is in use" in said:  # a container took it after the check: Docker refuses, as it should
+        lines = [line for line in r.stderr.splitlines() if line.strip()] if not isinstance(r, str) else []
+        said = lines[-1] if lines else command_error(r)
+        if not isinstance(r, str) and "volume is in use" in said:  # a container took it after the check
             step.keep(f"volume {name}", ("used", f"docker volume rm refused it: {said}"))
-        elif NO_SUCH_VOLUME.search(said):  # removed by someone else since the check
+        elif not isinstance(r, str) and NO_SUCH_VOLUME.search(said):  # removed by someone else since the check
             step.keep(f"volume {name}", ("gone", f"removed since it was listed: {said}"))
         else:  # counted, and the rest go on
-            step.keep(f"volume {name}", ("failed", f"docker volume rm failed: {said}"))
-            step.ok = False
+            cause = f"docker volume rm failed: {said}"
+            step.keep(f"volume {name}", ("failed", cause))
+            step.fail(f"{docker_error('volume rm', r) if isinstance(r, str) else cause} (volume {name})")
     if PACER.paused and not stopped:
         stopped = "; paused out on memory pressure"
     elif BUDGET.reached and not stopped:
@@ -5130,8 +5207,8 @@ def alerted(args: list[str], message: str) -> str:
     if isinstance(command, str):
         return f"{name} did not run: {command}"
     r = run(command, timeout=ALERT_SECONDS + 30, stdin=message)
-    if r is None:
-        return f"{name} could not be started, or outlived its timeout"
+    if isinstance(r, str):
+        return f"{name} {r}"
     lines = [line for line in r.stderr.splitlines() if line.strip()]
     if r.returncode == 0:
         for line in lines:
@@ -5173,21 +5250,49 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
     """Post the run's notice under its host and condition, with a run ID for failures. Posting it
     never fails the run."""
     try:
-        failed = [f"{s.name} ({s.error})" if s.error else s.name for s in steps if not s.ok]
-        if not ok and not failed:  # every step worked: what an earlier run left staged did not go back
-            failed = ["moving back what earlier runs left staged"]
+        failed: dict[tuple[str, int], list[str]] = {}
         kept = Counter[str]()
         for s in steps:
+            if not s.ok:
+                failed.setdefault((s.error, s.failures), []).append(s.name)
             kept.update(s.kept)
-        facts = ([f"{', '.join(failed)} failed"] if failed else []) + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
-        head = "AGENT-CLEAN FAILED" if failed else f"DISK UNDER {floor} GiB FREE AFTER AGENT-CLEAN"
+        facts = [f"{'; '.join(low)}, under {floor} GiB"] if low else []
+        head = "AGENT-CLEAN FAILED" if not ok else f"DISK UNDER {floor} GiB FREE AFTER AGENT-CLEAN"
         host = socket.gethostname().split(".")[0]
         files = sum(s.bytes for s in steps)  # stale-tmp counts its files' bytes; a directory goes uncounted
-        message = (f"{head} on {host}: {'; '.join(facts)}. It removed "
-                   f"{sum(s.removed for s in steps)}{f' ({gb(files)} GB of files)' if files else ''} and kept "
-                   f"{dict(kept.most_common(4))}. Read {log or 'its output'} and `journalctl -u agent-clean`.")
-        key = f"{ALERT_PROGRAM}/{host}/disk-low"
+        head = f"{head} on {host}: "
+        totals = (f". It removed {sum(s.removed for s in steps)}"
+                  f"{f' ({gb(files)} GB of files)' if files else ''} and kept {dict(kept.most_common(4))}.")
+        journal = "`journalctl -u agent-clean`."
+        where = f" Read {log or 'its output'} and {journal}"
         if failed:
+            # State identical failures once. Reserve space for the step names and counts first.
+            labels = [f"{', '.join(names)} (" for names in failed.values()]
+            counts = [f"; {count} {'failure' if count == 1 else 'failures'}{' each' if len(names) > 1 else ''})"
+                      for (_, count), names in failed.items()]
+            fixed = len(head) + len(" failed") + sum(map(len, labels)) + 2 * (len(labels) - 1)
+            available = MESSAGE_LIMIT - fixed - len(totals) - len(where) - sum(map(len, counts))
+            room = available - sum(len(fact) + 2 for fact in facts)
+            if room < 40 * len(labels):  # shorten the counts and omit totals before shortening the causes
+                totals = "."
+                where = f" Read {journal}"
+                facts = [f"{len(low)} {'disk' if len(low) == 1 else 'disks'} under {floor} GiB"] if low else []
+                counts = [f"; {count}×{' each' if len(names) > 1 else ''})" for (_, count), names in failed.items()]
+                room = MESSAGE_LIMIT - fixed - len(totals) - len(where) - sum(map(len, counts))
+                room -= sum(len(fact) + 2 for fact in facts)
+            limit = max(1, room // len(labels))
+            details = []
+            for (error, _), label, count in zip(failed, labels, counts, strict=True):
+                cause = " ".join(error.split()).encode("utf-8", "backslashreplace").decode("utf-8")
+                if len(cause) > limit:
+                    cause = cause[:limit - 1] + "…"
+                details.append(f"{label}{cause}{count}")
+            facts.insert(0, f"{', '.join(details)} failed")
+        elif not ok:  # every step worked: what an earlier run left staged did not go back
+            facts.insert(0, "moving back what earlier runs left staged failed")
+        message = f"{head}{'; '.join(facts)}{totals}{where}"
+        key = f"{ALERT_PROGRAM}/{host}/disk-low"
+        if not ok:
             run = os.environ.get("INVOCATION_ID") or f"{started:.9f}"
             key = f"{ALERT_PROGRAM}/{host}/failed/{run}"
         return tell(message, key)
@@ -5277,23 +5382,21 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
                 STEPS[name](step)
                 step.flush()  # a batch the step left staged
                 step.finish_slow()
-            except BaseException:
+            except BaseException as e:
+                step.fail_exception(e)
                 # What it staged and had not decided goes back, decided by no read: nothing stays
                 # staged after the run but a directory whose rm began (Step.decide).
                 step.put_back_all(("unknown", "the step stopped before it was decided"))
                 raise
         except Exception as e:  # noqa: BLE001 - any error must be recorded, then the run fails
-            step.ok = False
-            step.error = f"{type(e).__name__}: {e}"
+            step.fail_exception(e)
             traceback.print_exc()
-            say(f"{name}: stopped by {step.error}")
+            say(f"{name}: stopped by {type(e).__name__}: {e}")
             if isinstance(e, Terminated):
                 break
         # A spent wait on memory pressure ends the run: no later step walks or removes.
         if PACER.paused:
-            step.paused = True
-            step.ok = False
-            step.error = "paused out on memory pressure"
+            step.pause()
             later = names[names.index(name) + 1:]
             if later:
                 say(f"paused out on memory pressure: {', '.join(later)} not run")
