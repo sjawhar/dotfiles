@@ -412,34 +412,6 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("no claude on PATH; Claude Code plugins not updated", r.stdout)
         self.assertEqual(self.calls(), [])
 
-    def through_the_shim(self) -> None:
-        """Put shims/claude first on PATH and the stand-in claude out of PATH, as the laptop's tools step had them on
-        2026-12-21: .bashrc puts the shims dir first and does not add ~/.local/bin."""
-        shims = self.checkout / "shims"
-        shims.mkdir()
-        _ = shutil.copy2(DOTFILES / "shims" / "claude", shims / "claude")
-        (self.root / "bin" / "claude").unlink()
-        self.env["PATH"] = f"{shims}:/usr/bin:/bin"
-
-    def test_claude_in_its_install_dir_is_reached_through_the_shim(self) -> None:
-        # The laptop on 2026-12-21: Claude Code in ~/.local/bin, where Claude Code's installer puts it.
-        self.through_the_shim()
-        (self.home / ".local" / "bin").mkdir(parents=True)
-        write_executable(self.home / ".local" / "bin" / "claude", FAKE_CLAUDE)
-        self.with_stale("claude-plugins-official")
-        r = self.update()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("plugin update superpowers@claude-plugins-official", self.calls())
-
-    def test_a_machine_whose_only_claude_is_the_shim_fails_naming_where_it_looked(self) -> None:
-        # The root install.sh installs Claude Code on every machine it sets up: this is an install to fix, not a skip.
-        self.through_the_shim()
-        self.with_stale("claude-plugins-official")
-        r = self.update()
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(f"no claude on PATH past this shim or in {self.home}/.local/bin other than a wrapper", r.stdout)
-        self.assertEqual(self.calls(), [])
-
 
 @final
 class SyncToolsStepUpdatesClaudePlugins(FakeClaudeMachine):

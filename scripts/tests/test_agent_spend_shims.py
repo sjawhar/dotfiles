@@ -11,8 +11,8 @@ built-in metrics exporter would send a generic or metrics header to OpenAI), whi
 Claude Code gets host.name, the machine's host name, among its tags (Claude Code before v2.1.326 cannot name it
 itself) unless it inherited one, under the setup's rule; Codex keeps a host.name it inherited and gets none of its
 own. A caller on a different collector keeps everything. The shim takes the first real binary past its own PATH
-entry, then for claude in ~/.local/bin (where Claude Code's installer puts it), never mise's shims dir (which hands
-the call back to PATH) or another shims/ copy, and hands it its arguments and PATH unchanged.
+entry, never mise's shims dir (which hands the call back to PATH) or another shims/ copy, and hands it its arguments
+and PATH unchanged.
 
 Technique: the real shims, run with DOTFILES_DIR at a scratch copy holding scripts/agent-spend-env.sh and a test
 person, XDG_CONFIG_HOME holding the endpoint as the company's spend setup writes it; PATH is the shims dir, a
@@ -214,47 +214,6 @@ class AgentSpendShimTest(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, 127, result.stderr)
-
-    def test_claude_off_path_runs_from_claude_codes_install_dir(self) -> None:
-        # Claude Code's installer puts claude in ~/.local/bin, which .bashrc does not put on PATH: on 2026-12-21 the
-        # shell of dotfiles-sync's tools step on the laptop lacked it, and every claude that step ran exited 127.
-        local_bin = self.root / ".local" / "bin"
-        local_bin.mkdir(parents=True)
-        _ = shutil.copy(self.root / "bin" / "claude", local_bin / "claude")
-        path = f"{SHIMS}:{self.root / 'mise' / 'shims'}:/usr/bin:/bin"
-        out = self.run_shim("claude", {"PATH": path}, "--version")
-        self.assertEqual((out["NAME"], out["ARGS"], out["PATH"]), ("claude", "--version", path))
-
-    def test_a_wrapper_in_claude_codes_install_dir_is_exit_127_not_a_loop(self) -> None:
-        local_bin = self.root / ".local" / "bin"
-        local_bin.mkdir(parents=True)
-        (local_bin / "claude").symlink_to(SHIMS / "claude")
-        result = subprocess.run(
-            ["claude"],
-            env={**self.base, "PATH": f"{SHIMS}:{self.root / 'mise' / 'shims'}:/usr/bin:/bin"},
-            cwd=self.root,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 127, result.stderr)
-        self.assertIn(f"no claude on PATH past this shim or in {local_bin}", result.stderr)
-
-    def test_codex_off_path_is_not_taken_from_claude_codes_install_dir(self) -> None:
-        # Codex does not get the ~/.local/bin step: a codex there, off PATH, is not run.
-        local_bin = self.root / ".local" / "bin"
-        local_bin.mkdir(parents=True)
-        _ = shutil.copy(self.root / "bin" / "codex", local_bin / "codex")
-        result = subprocess.run(
-            ["codex"],
-            env={**self.base, "PATH": f"{SHIMS}:{self.root / 'mise' / 'shims'}:/usr/bin:/bin"},
-            cwd=self.root,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
-        self.assertIn("no codex on PATH past this shim other than a wrapper", result.stderr)
 
 
 class TrackedClaudeSettingsTest(unittest.TestCase):
