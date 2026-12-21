@@ -8396,6 +8396,29 @@ class InProcess(unittest.TestCase):
         self.assertFalse(old.exists(), said)
         self.assertEqual(step.kept["jj-recent"], 1, said)
 
+    def test_symlinked_jj_directory_cannot_bypass_the_store_age_check(self) -> None:
+        root = self.root / "folders"
+        store = root / "store"
+        store.mkdir(parents=True)
+        metadata = self.root / "metadata"
+        (metadata / "repo").mkdir(parents=True)
+        changed = metadata / "repo" / "entry"
+        _ = changed.write_text("x", encoding="utf-8")
+        (store / ".jj").symlink_to(metadata, target_is_directory=True)
+        now = time.time()
+        os.utime(changed, (now + 2 * DAY, now + 2 * DAY))
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, f"default {path}\n", "")
+
+        with mock.patch.dict(os.environ, {}), mock.patch.object(self.m.time, "time", return_value=now + 31 * DAY), \
+                mock.patch.object(self.m, "as_owner", side_effect=jj):
+            _ = os.environ.pop("AGENT_CLEAN_JJ_KEEP_DAYS", None)
+            step, said = self.stale_folders(root)
+        self.assertTrue(store.exists(), said)
+        self.assertFalse(step.ok, said)
+        self.assertEqual(step.kept["unknown"], 1, said)
+
     def test_jj_workspace_list_runs_only_before_staging(self) -> None:
         root = self.root / "folders"
         store = root / "store"

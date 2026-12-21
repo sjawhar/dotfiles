@@ -4728,6 +4728,8 @@ def folder_walk(top: str, cutoff: float, *, jj_cutoff: float | None = None, chec
                     name = os.path.join(path, entry.name)
                     if st.st_dev != first.st_dev:
                         return ("mount", f"a filesystem is mounted at {name}")
+                    if entry.name == ".jj" and stat.S_ISLNK(st.st_mode) and jj_cutoff is not None:
+                        return ("unknown", f"cannot check a symlinked jj directory at {name}")
                     store_entry = os.path.basename(path) == ".jj" and entry.name == "repo"
                     if store_entry and stat.S_ISLNK(st.st_mode) and jj_cutoff is not None:
                         return ("unknown", f"cannot check a symlinked jj store at {name}")

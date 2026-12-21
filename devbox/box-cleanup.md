@@ -171,6 +171,9 @@ alternates files in ordinary and bare repositories directly under the folder roo
 search other locations for unregistered borrowers. A jj store keeps the candidate if another
 workspace is registered, its recorded root lies outside the candidate, the listing cannot be read,
 or any entry in `.jj/repo` has changed within `AGENT_CLEAN_JJ_KEEP_DAYS` (30 days by default).
+If the jj listing did not already keep it, the step keeps a symlinked `.jj` or `.jj/repo` as unknown:
+it cannot walk the store's age without following that link
+(`test_symlinked_jj_directory_cannot_bypass_the_store_age_check`).
 The age is a grace period, not proof that no external workspace exists: jj can report an old root
 after a workspace is renamed. The jj list is read once before staging, so a workspace added between
 that query and removal may be missed
