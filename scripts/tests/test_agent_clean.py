@@ -33,6 +33,7 @@ import json
 import os
 import pwd
 import re
+import selectors
 import shutil
 import signal
 import socket
@@ -46,6 +47,7 @@ import types
 import unittest
 from collections import Counter
 from collections.abc import Callable, Iterator
+from functools import cache
 from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
@@ -53,6 +55,7 @@ from unittest import mock
 from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
 from gcloud_stub import FLEET_ALERT, gcloud_env, published, refusals
 from gcloud_stub import calls as gcloud_calls
+from shims.tests.bounded_launch import BoundedTestCase
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
 # Every root setting of the script (its ROOT_SETTINGS): a test sets each, empty unless it names its own,
@@ -65,6 +68,8 @@ IS_ROOT = os.getuid() == 0
 ME = pwd.getpwuid(os.getuid()).pw_name
 OLD = "2026-01-01T00:00:00.123456789Z"
 NEW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+CAPABILITY_TIMEOUT = 15
+
 # The lock shims/git puts on every worktree an agent session adds (AGENTC-431).
 AGENT_LOCK = "agent session: locked on add (AGENTC-431)"
 
@@ -100,37 +105,41 @@ exit 0
 """
 
 
-def sudo_works() -> bool:
-    return shutil.which("sudo") is not None and subprocess.run(
-        ["sudo", "-n", "true"], capture_output=True, check=False).returncode == 0
-
-
-def userns_works() -> bool:
-    """Can this user be root in a user namespace of its own (`unshare -r`)?"""
-    return shutil.which("unshare") is not None and subprocess.run(
-        ["unshare", "-r", "true"], capture_output=True, check=False).returncode == 0
-
-
-SUDO = sudo_works()
+SUDO_PROBE = ("sudo", "-n", "true")
 NEEDS_SUDO = "needs `sudo -n` to run as root"
 
 
+@cache
+def capability_failure(command: tuple[str, ...]) -> tuple[str, bool]:
+    if shutil.which(command[0]) is None:
+        return f"{command[0]} is unavailable", False
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=CAPABILITY_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        return f"`{' '.join(command)}` did not answer within {CAPABILITY_TIMEOUT}s", True
+    return (result.stderr.strip() or f"exit {result.returncode}", False) if result.returncode else ("", False)
+
+
+def require_capability(test: unittest.TestCase, command: tuple[str, ...], reason: str) -> None:
+    failure, timed_out = capability_failure(command)
+    if timed_out:
+        test.fail(f"{reason}: {failure}")
+    if failure:
+        test.skipTest(f"{reason}: {failure}")
+
+
 @final
-class AgentClean(unittest.TestCase):
-    root: Path = Path()
+class AgentClean(BoundedTestCase):
     home: Path = Path()
     log: Path = Path()
     env: dict[str, str] = {}
     gcloud: Path = Path()
+    sudo_cleanup = False
 
     @override
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
-        if SUDO:
-            # A root run, or a test, may leave root-owned files; this runs before the cleanup above.
-            self.addCleanup(subprocess.run, ["sudo", "-n", "rm", "-rf", "--", str(self.root)], check=False)
+        super().setUp()
+        self.root = self.root.resolve()
         self.home = self.root / "home"
         self.home.mkdir()
         stubs = self.root / "bin"
@@ -144,10 +153,21 @@ class AgentClean(unittest.TestCase):
                     **{name: "" for name in ROOT_SETTINGS}, "AGENT_CLEAN_DISKS": "",
                     # The run's lock in the test's tree, and a calm pressure file: no test waits on this box's memory.
                     "AGENT_CLEAN_LOCK": str(self.root / "run-lock" / "run.lock"),
+                    "AGENT_CLEAN_STAGING": str(self.root / ".staging"),
                     "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")}
         _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
+        # CLI tests model the census unless they explicitly run the real scan in a private namespace.
+        self.env["AGENT_CLEAN_PROC"] = str(self.fake_proc(4242, name="idle-proc", files=(self.root / "pressure",)))
         # The stand-in gcloud a notice's fleet-alert publishes to, and its record of each call.
         self.gcloud = self.root / "gcloud"
+
+    def require_sudo(self) -> None:
+        require_capability(self, SUDO_PROBE, NEEDS_SUDO)
+        if not self.sudo_cleanup:
+            # Only a fixture that used sudo can leave root-owned files in this directory.
+            self.addCleanup(subprocess.run, ["sudo", "-n", "timeout", str(CHILD_SECONDS), "rm", "-rf", "--", str(self.root)],
+                            timeout=CHILD_SECONDS + CAPABILITY_TIMEOUT, check=True)
+            self.sudo_cleanup = True
 
     def clean(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         """The script with ARGS: as this user, or as root through `sudo -n` when it removes (--apply
@@ -157,49 +177,29 @@ class AgentClean(unittest.TestCase):
         return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **extra}, capture_output=True,
                               text=True, timeout=300, check=False)
 
-    def as_root(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    def clean_fixture(self, *args: str, proc: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
+        """Run the CLI with the fixture census and an explicit bound on its reader."""
+        if proc is not None:
+            extra["AGENT_CLEAN_PROC"] = str(proc)
+        return self.clean(*args, AGENT_CLEAN_GUARD_SECONDS=str(CAPABILITY_TIMEOUT), **extra)
+
+    def root_command(self, *args: str, **extra: str) -> list[str]:
         """The script as root, with this user as the box user and floors a small machine passes."""
-        if not SUDO:
-            self.skipTest(NEEDS_SUDO)
+        self.require_sudo()
         env = {**self.env, "AGENT_CLEAN_USER": ME, "AGENT_CLEAN_MIN_PROCESSES": "1", "AGENT_CLEAN_MIN_FDS": "1", **extra}
-        return subprocess.run(["sudo", "-n", "env", *(f"{k}={v}" for k, v in env.items()), sys.executable, str(SCRIPT),
-                               *args], capture_output=True, text=True, timeout=600, check=False)
+        return ["sudo", "-n", "env", *(f"{k}={v}" for k, v in env.items()), sys.executable, str(SCRIPT), *args]
+
+    def as_root(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(self.root_command(*args, **extra), capture_output=True, text=True, timeout=600, check=False)
 
     def root_file(self, path: Path) -> None:
         """A file root owns at PATH."""
+        self.require_sudo()
         _ = subprocess.run(["sudo", "-n", "install", "-m", "644", "-o", "root", "-g", "root", "/dev/null", str(path)],
                            check=True)
 
     def calls(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
-
-    def started(self, args: list[str], ready: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
-        """A process of ARGS, killed at the end of the test, once its /proc entry shows READY (a path
-        its cwd, exe or an fd points at, or text in its environment)."""
-        p = subprocess.Popen(args, cwd=cwd, env=env)
-        self.addCleanup(p.wait, CHILD_SECONDS)
-        self.addCleanup(p.kill)
-        pid = p.pid
-        for _ in range(100):
-            try:
-                fd_dir = Path(f"/proc/{pid}/fd")
-                links = [os.readlink(fd_dir / f) for f in os.listdir(fd_dir)]
-                seen = [os.readlink(f"/proc/{pid}/cwd"), os.readlink(f"/proc/{pid}/exe"), *links]
-                if ready in seen or ready.encode() in Path(f"/proc/{pid}/environ").read_bytes():
-                    return
-            except OSError:
-                pass
-            time.sleep(0.05)
-        self.fail(f"the process never showed {ready}")
-
-    def hold(self, path: Path, how: str) -> None:
-        """A real process that holds PATH: as its working directory, or with a file in it open. It
-        lives until the test's cleanup kills it."""
-        if how == "cwd":
-            self.started(["sleep", "infinity"], str(path), cwd=path)
-        else:
-            self.started([sys.executable, "-c", "import sys, threading; f = open(sys.argv[1]); threading.Event().wait()",
-                          str(path)], str(path))
 
     def fake_proc(self, pid: int, state: str = "S", comm: str = "x", cmdline: bytes = b"x\0",
                   fd: str = "dir", *, name: str = "proc", cwd: Path = Path("/"), exe: Path = Path("/"),
@@ -343,58 +343,113 @@ class AgentClean(unittest.TestCase):
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 shutil.rmtree(proc)
 
-    @unittest.skipUnless(userns_works(), "needs `unshare -r` to be root without sudo")
     def test_as_root_a_live_process_it_cannot_read_keeps_everything(self) -> None:
-        # Root reads every /proc entry, so there a permission error is a failed read, not the
-        # kernel's boundary. Root of a user namespace of its own is refused the processes of other
-        # users outside it, as real root never is.
-        if all(os.stat(f"/proc/{p}").st_uid == os.getuid() for p in os.listdir("/proc") if p.isdigit()):
-            self.skipTest("every process here is this user's")
+        require_capability(self, ("unshare", "-r", "true"), "needs `unshare -r` to be root without sudo")
+        require_capability(self, ("sudo", "-n", "-u", "nobody", "true"), "needs to start a fixture as another user")
         out = self.buck_outs("old")["old"]
-        r = subprocess.run(["unshare", "-r", sys.executable, str(SCRIPT), "--apply", "buck2"],
-                           env=self.env, capture_output=True, text=True, timeout=300, check=False)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertTrue(out.exists(), r.stdout)
-        self.assertRegex(r.stdout, r"process \d+ could not be read whole: \[Errno 13\]")
-        self.assertIn("buck2: the read of /proc is not complete", r.stdout)  # live_read stops the step
+        # Keep a process with different real credentials alive by holding its stdin open.
+        foreign = subprocess.Popen(["timeout", "--kill-after=2s", "300s", "sudo", "-n", "-u", "nobody", "/bin/sh",
+                                    "-c", 'printf "%s\\n" "$$"; exec /bin/cat'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert foreign.stdin is not None and foreign.stdout is not None
+        self.addCleanup(foreign.stdout.close)
+        self.addCleanup(foreign.wait, CHILD_SECONDS)
+        self.addCleanup(foreign.stdin.close)
+        pid = child_ready(self, foreign)
+        self.assertRegex(pid, r"^[1-9][0-9]*$")
+        process = Path("/proc") / pid
+        self.assertEqual(process.stat().st_uid, pwd.getpwnam("nobody").pw_uid)
+        # The census adds just this real kernel record to the readable fixture row.
+        entry = Path(self.env["AGENT_CLEAN_PROC"]) / pid
+        entry.symlink_to(process)
+        command = ["unshare", "-r", sys.executable, str(SCRIPT), "--apply", "buck2"]
+        env = {**self.env, "AGENT_CLEAN_MIN_PROCESSES": "1", "AGENT_CLEAN_MIN_FDS": "1",
+               "AGENT_CLEAN_GUARD_SECONDS": str(CAPABILITY_TIMEOUT)}
+        guarded = self.launch(command, env=env)
+        self.assertEqual(guarded.returncode, 1, guarded.stdout + guarded.stderr)
+        self.assertTrue(out.is_dir(), guarded.stdout)
+        self.assertIn(f"process {pid} could not be read whole: [Errno 13]", guarded.stdout)
+        self.assertIn("buck2: the read of /proc is not complete", guarded.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+        # With the same command and readable row, omitting the foreign PID allows removal.
+        entry.unlink()
+        control = self.launch(command, env=env)
+        self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+        self.assertFalse(out.exists(), control.stdout)
+
     def test_as_root_every_process_is_read_and_a_kernel_thread_is_no_failure(self) -> None:
+        self.require_sudo()
         outs = self.buck_outs("free", "held")
-        self.hold(outs["held"] / "v2" / "db", "file")
-        r = self.as_root("--apply", "buck2")
+        proc = self.fake_proc(4242, files=(outs["held"] / "v2" / "db",))
+        _ = subprocess.run(["sudo", "-n", "chown", "nobody", str(proc / "4242")], timeout=CAPABILITY_TIMEOUT, check=True)
+        _ = self.fake_proc(4243, comm="kworker")
+        (proc / "4243" / "exe").unlink()
+        for entry in (proc / "4243", proc / "4243" / "task" / "4243"):
+            _ = (entry / "stat").write_text("4243 (kworker) S 2 0 0 0 -1 2097216 0 0\n", encoding="utf-8")
+        r = self.clean_fixture("--apply", "buck2", proc=proc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("cannot tell what holds what", r.stdout)
         self.assertFalse(outs["free"].exists(), r.stdout)
         self.assertIn(f"keep {outs['held']}: a process holds {outs['held']}/v2/db", r.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
+    def clean_in_private_proc(self, shell: str, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        """Use real procfs for mount tests, without inspecting the box's unrelated processes."""
+        self.require_sudo()
+        unshare = shutil.which("unshare")
+        if unshare is None:
+            self.skipTest("cannot bind-mount here: unshare is unavailable")
+        env = {**self.env, "AGENT_CLEAN_PROC": "/proc", "AGENT_CLEAN_USER": ME,
+               "AGENT_CLEAN_MIN_PROCESSES": "1", "AGENT_CLEAN_MIN_FDS": "1", **extra}
+        result = self.launch([
+            "sudo", "-n", unshare, "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
+            "env", *(f"{k}={v}" for k, v in env.items()), "/bin/bash", "-c", shell, "clean-fixture", *args,
+        ], env={"PATH": os.defpath, "LC_ALL": "C"})
+        if result.returncode == 77 or (result.stderr.startswith("unshare:") and "Operation not permitted" in result.stderr):
+            self.skipTest(f"cannot bind-mount in an isolated namespace: {result.stderr.strip()}")
+        return result
+
+    def clean_with_nested_mount(self, source: Path, mount: Path, cwd: Path, *names: str) -> subprocess.CompletedProcess[str]:
+        # The holder shares the fixture's PID namespace but has a different mount table.
+        return self.clean_in_private_proc(
+            """
+            exec 3< <(
+                unshare --mount -- /bin/sh -ec '
+                    mount --bind "$1" "$2" || { echo unavailable; exit 77; }
+                    cd "$3"
+                    shift 3
+                    exec "$@"
+                ' hold-mount "${@:2}"
+            )
+            if ! IFS= read -r -t 15 state <&3; then
+                echo "mount fixture did not report readiness" >&2
+                exit 1
+            fi
+            case "$state" in
+                unavailable) exit 77;;
+                ready) exec "$1" "$AGENT_CLEAN_TEST_SCRIPT" buck2;;
+                *) echo "unexpected mount fixture readiness: $state" >&2; exit 1;;
+            esac
+            """,
+            sys.executable, str(source), str(mount), str(cwd), sys.executable, "-c",
+            "import threading; print('ready', flush=True); threading.Event().wait()", *names,
+            AGENT_CLEAN_TEST_SCRIPT=str(SCRIPT),
+        )
+
     def test_a_process_in_another_mount_namespace_holds_the_host_path_of_its_mount(self) -> None:
+        self.require_sudo()
         # The docker exec scan is gone: as root the host reads every process, a box's too, and names its
         # paths as the host sees them. Here a process in a mount namespace of its own sits in `inside`,
         # where that namespace binds boxed's buck-out: boxed is kept, as the box's view alone would not.
         outs = self.buck_outs("boxed", "free")
         inside = self.root / "inside"
         inside.mkdir()
-        # The process in the namespace names `inside` in its arguments, so the cleanup's pkill finds it.
-        p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
-                              f"mount --bind '{outs['boxed']}' '{inside}' && cd '{inside}' && echo in && "
-                              f"exec '{sys.executable}' -c 'import threading; threading.Event().wait()' '{inside}'"],
-                             stdout=subprocess.PIPE, text=True)
-        assert p.stdout is not None
-        # Cleanups run last first: the pkill ends the child, then the wait, bounded, reaps sudo.
-        self.addCleanup(p.wait, CHILD_SECONDS)
-        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", f"{inside}$"], check=False,
-                        timeout=CHILD_SECONDS)
-        if p.stdout.readline().strip() != "in":
-            self.skipTest("cannot make a mount namespace here")
-        r = self.as_root("buck2")
+        r = self.clean_with_nested_mount(outs["boxed"], inside, inside)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep {outs['boxed']}: a process holds {outs['boxed']}", r.stdout)
         self.assertIn(f"would remove {outs['free']}", r.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_what_a_process_in_another_mount_namespace_names_through_its_binds_is_held(self) -> None:
+        self.require_sudo()
         # The reader of 684737ad: what a walk reached was held by the name the kernel gives its handle,
         # but for a handle on a mount of another namespace the kernel builds that name from that
         # namespace's root (fs/d_path.c): a path through a bind only it has was held under its
@@ -406,25 +461,14 @@ class AgentClean(unittest.TestCase):
         inside = self.root / "inside"
         inside.mkdir()
         (self.root / "ln").symlink_to(f"{inside}/linked/buck-out")
-        code = "import threading; print('in', flush=True); threading.Event().wait()"
-        p = subprocess.Popen(["sudo", "-n", "unshare", "--mount", "--propagation", "private", "sh", "-c",
-                              f"mount --bind '{self.root / 'src'}' '{inside}' && cd '{self.root}' && "
-                              f"exec '{sys.executable}' -c \"{code}\" inside/named/buck-out ln"],
-                             stdout=subprocess.PIPE, text=True)
-        assert p.stdout is not None
-        self.addCleanup(p.wait, CHILD_SECONDS)
-        self.addCleanup(subprocess.run, ["sudo", "-n", "pkill", "-f", "inside/named/buck-out"], check=False,
-                        timeout=CHILD_SECONDS)
-        if p.stdout.readline().strip() != "in":
-            self.skipTest("cannot make a mount namespace here")
-        r = self.as_root("buck2")
+        r = self.clean_with_nested_mount(self.root / "src", inside, self.root, "inside/named/buck-out", "ln")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep {outs['named']}", r.stdout)
         self.assertIn(f"keep {outs['linked']}", r.stdout)
         self.assertIn(f"would remove {outs['free']}", r.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_a_namespace_whose_only_thread_left_is_read_through_the_held_handle(self) -> None:
+        self.require_sudo()
         # As root, for real: a process in a network namespace of its own binds a socket, the scan's
         # handle is taken while it is there, then it goes back to the host's namespace keeping the
         # socket, so no thread is in its namespace. A child of the scan joins it through the handle
@@ -500,9 +544,9 @@ class AgentClean(unittest.TestCase):
             if (out / "agent.1").exists():
                 break
             time.sleep(0.05)
-        r = self.clean("buck2")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"keep {out}: a process holds {out}/agent.1", r.stdout)
+        m = load_agent_clean()
+        self.assertEqual(m.Step("buck2", False).guarded(str(out), fixture_scan(m, p.pid)),
+                         ("held", f"a process holds {out}/agent.1"))
 
     def test_a_thread_keeps_what_it_holds_after_its_main_thread_exits(self) -> None:
         out = self.buck_outs("held-by-thread")["held-by-thread"]
@@ -520,9 +564,11 @@ class AgentClean(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertEqual(state, "Z", "the main thread did not exit")
-        r = self.clean("buck2")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"keep {out}: a process holds {out}", r.stdout)
+        m = load_agent_clean()
+        why = m.Step("buck2", False).guarded(str(out), fixture_scan(m, p.pid))
+        self.assertIsNotNone(why)
+        self.assertEqual(why[0], "held")
+        self.assertIn(str(out), why[1])
 
     @unittest.skipIf(IS_ROOT, "root reads every file")
     def test_a_process_whose_state_cannot_be_read_is_a_problem_not_a_traceback(self) -> None:
@@ -548,11 +594,12 @@ class AgentClean(unittest.TestCase):
             if b"active,session" in Path(f"/proc/{p.pid}/environ").read_bytes():
                 break
             time.sleep(0.05)
-        r = self.clean("buck2")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = load_agent_clean()
+        scan = fixture_scan(m, p.pid)
+        step = m.Step("buck2", False)
         for name in ("with space", "active,session"):
-            self.assertIn(f"keep {outs[name]}: a process holds {outs[name]}", r.stdout)
-        self.assertIn(f"would remove {outs['free']}", r.stdout)
+            self.assertEqual(step.guarded(str(outs[name]), scan), ("held", f"a process holds {outs[name]}"))
+        self.assertIsNone(step.guarded(str(outs["free"]), scan))
 
     def test_a_thread_with_a_root_of_its_own_keeps_it(self) -> None:
         # Sol's re-review of 4b7b3815: a thread that unshared its filesystem attributes and chrooted
@@ -585,24 +632,19 @@ class AgentClean(unittest.TestCase):
         assert p.stdin is not None and p.stdout is not None
         _ = p.stdin.write(f"{held}\n")
         p.stdin.flush()
-        said = p.stdout.readline().strip()
+        said = child_ready(self, p)
         if said == "no unshare":
             self.skipTest("this machine refuses unshare(CLONE_FILES)")
         self.assertEqual(said, "ok")
         self.assertNotIn(str(out), Path(f"/proc/{p.pid}/cmdline").read_text(encoding="utf-8", errors="replace"))
         self.assertNotIn(str(out), Path(f"/proc/{p.pid}/environ").read_text(encoding="utf-8", errors="replace"))
-        r = self.clean("buck2")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"keep {out}: a process holds {held}", r.stdout)
         # The control: with each thread taken to share its process's fd table, so no worker's table is
         # read, nothing holds the file.
         m = load_agent_clean()
 
         def holds(shares: Any) -> bool:
-            scan = m.Scan()
             with mock.patch.object(m, "shares_files", shares):
-                m.scan_host(scan)
-            scan.finish()
+                scan = fixture_scan(m, p.pid)
             return scan.user_of(str(held)) is not None
 
         self.assertTrue(holds(m.shares_files))
@@ -610,8 +652,7 @@ class AgentClean(unittest.TestCase):
 
     def hold_lock_as_root(self) -> subprocess.Popen[str]:
         """A root process holding the run's lock, as a removing run would, until its stdin closes."""
-        if not SUDO:
-            self.skipTest(NEEDS_SUDO)
+        self.require_sudo()
         code = ("import fcntl, os, sys; lock = sys.argv[1]; os.makedirs(os.path.dirname(lock), 0o755, exist_ok=True); "
                 "fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644); fcntl.flock(fd, fcntl.LOCK_EX); "
                 "print('held', flush=True); sys.stdin.read()")
@@ -620,7 +661,7 @@ class AgentClean(unittest.TestCase):
         assert p.stdin is not None and p.stdout is not None
         self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.stdin.close)
-        self.assertEqual(p.stdout.readline().strip(), "held")
+        self.assertEqual(child_ready(self, p), "held")
         return p
 
     def test_a_second_removing_run_walks_nothing_while_one_holds_the_lock(self) -> None:
@@ -628,14 +669,14 @@ class AgentClean(unittest.TestCase):
         # pressure, so a second run must not add a walk of its own.
         out = self.buck_outs("old")["old"]
         holder = self.hold_lock_as_root()
-        r = self.clean("--apply", "buck2")
+        r = self.clean_fixture("--apply", "buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"another agent-clean run holds {self.env['AGENT_CLEAN_LOCK']}, so this one walks nothing", r.stdout)
         self.assertTrue(out.exists(), r.stdout)
         assert holder.stdin is not None
         holder.stdin.close()
         _ = holder.wait(CHILD_SECONDS)
-        r = self.clean("--apply", "buck2")
+        r = self.clean_fixture("--apply", "buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(out.exists(), r.stdout)
 
@@ -654,12 +695,12 @@ class AgentClean(unittest.TestCase):
         out = self.buck_outs("old")["old"]
         lock = Path(self.env["AGENT_CLEAN_LOCK"])
         lock.parent.mkdir()
-        r = self.clean("--apply", "buck2")
+        r = self.clean_fixture("--apply", "buck2")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"cannot take the run's lock {lock}", r.stderr)
         self.assertTrue(out.exists(), r.stdout)
         lock.parent.rmdir()
-        r = self.clean("--apply", "buck2")
+        r = self.clean_fixture("--apply", "buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st = lock.parent.stat()
         self.assertEqual((st.st_uid, stat.S_IMODE(st.st_mode)), (0, 0o755))
@@ -699,8 +740,8 @@ class AgentClean(unittest.TestCase):
         self.env["AGENT_CLEAN_SESSION_ROOTS"] = str(s)
         return s
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_session_tmp_removes_a_dead_folder_whole_whatever_it_holds(self) -> None:
+        self.require_sudo()
         # Sami, 2026-12-17: no folder is kept for what it holds. A dead folder goes whole: unpushed
         # commits, uncommitted changes, an OWNER file, another user's and root's files included.
         s = self.session_root()
@@ -714,15 +755,15 @@ class AgentClean(unittest.TestCase):
         foreign.mkdir()
         _ = subprocess.run(["sudo", "-n", "install", "-m", "644", "-o", "nobody", "/dev/null", str(foreign / "f")], check=True)
         self.root_file(owned / "root-file")
-        r = self.as_root("--apply", "session-tmp", **self.aged())
+        r = self.clean_fixture("--apply", "session-tmp", **self.aged())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for folder in (unpushed.parent, dirty.parent, owned, foreign):
             self.assertFalse(folder.exists(), r.stdout)
             self.assertIn(f"removed {folder}\n", r.stdout)
         self.assertEqual(list(s.iterdir()), [])
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_session_tmp_keeps_a_live_or_recent_folder(self) -> None:
+        self.require_sudo()
         # Only liveness and the folder's own age keep it: a working directory or a path named in an
         # environment inside it, a mount in it, or a change to the folder itself in the age.
         s = self.session_root()
@@ -730,9 +771,10 @@ class AgentClean(unittest.TestCase):
         for folder in (held, named, dead):
             (folder / "sub").mkdir(parents=True)
         age = self.aged()
-        self.hold(held / "sub", "cwd")
-        self.started(["sleep", "infinity"], f"{named}/x", env={**os.environ, "SOME_DIR": f"{named}/x"})
-        r = self.as_root("--apply", "session-tmp", **age)
+        proc = self.fake_proc(4242, cwd=held / "sub", files=(self.root / "pressure",))
+        _ = self.fake_proc(4243)
+        _ = (proc / "4243" / "environ").write_bytes(f"SOME_DIR={named}/x\0".encode())
+        r = self.clean_fixture("--apply", "session-tmp", proc=proc, **age)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertRegex(r.stdout, f"keep {held}: a process holds {held}/sub")
         self.assertRegex(r.stdout, f"keep {named}: a process holds {named}/x")
@@ -741,12 +783,12 @@ class AgentClean(unittest.TestCase):
         # A folder made again is kept while its own age holds it.
         fresh = s / "fresh"
         fresh.mkdir()
-        r = self.as_root("--apply", "session-tmp")
+        r = self.clean_fixture("--apply", "session-tmp", proc=proc)
         self.assertTrue(fresh.exists(), r.stdout)
         self.assertIn(f"keep {fresh}: it changed in the last 48 h", r.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_a_bind_mount_inside_keeps_the_folder_and_its_source(self) -> None:
+        self.require_sudo()
         # rm runs with --one-file-system, which skips another filesystem; a bind mount of the same
         # filesystem is caught first, by the mount table: a folder with anything mounted in it is kept.
         s = self.session_root()
@@ -755,19 +797,16 @@ class AgentClean(unittest.TestCase):
         source = self.root / "source"
         source.mkdir()
         _ = (source / "keep-me").write_text("x", encoding="utf-8")
-        age = self.aged()
-        mounted = subprocess.run(["sudo", "-n", "mount", "--bind", str(source), str(dead / "mnt")], capture_output=True,
-                                 text=True, check=False)
-        if mounted.returncode != 0:
-            self.skipTest(f"cannot bind-mount here: {mounted.stderr.strip()}")
-        self.addCleanup(subprocess.run, ["sudo", "-n", "umount", str(dead / "mnt")], check=False)
-        r = self.as_root("--apply", "session-tmp", **age)
+        r = self.clean_in_private_proc(
+            'mount --bind "$1" "$2" || exit 77; shift 2; exec "$@"',
+            str(source), str(dead / "mnt"), sys.executable, str(SCRIPT), "--apply", "session-tmp", **self.aged(),
+        )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep {dead}: a filesystem is mounted", r.stdout)
         self.assertTrue((source / "keep-me").exists(), r.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_scratch_mktemp_takes_only_old_mktemp_folders(self) -> None:
+        self.require_sudo()
         scratch = self.root / "scratch"
         scratch.mkdir()
         self.env["AGENT_CLEAN_SCRATCH_ROOTS"] = str(scratch)
@@ -780,7 +819,7 @@ class AgentClean(unittest.TestCase):
         unpushed = self.unpushed(scratch / "bet83-pass.zH9wJI")
         swap = scratch / "swapfile.Ab3dE9"
         _ = swap.write_text("not a directory\n", encoding="utf-8")
-        r = self.as_root("--apply", "scratch-mktemp", **self.aged())
+        r = self.clean_fixture("--apply", "scratch-mktemp", **self.aged())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(made.exists(), r.stdout)
         self.assertFalse(unpushed.exists(), r.stdout)  # what it holds does not keep it
@@ -796,8 +835,8 @@ class AgentClean(unittest.TestCase):
         self.env["AGENT_CLEAN_STALE_ROOTS"] = str(stale)
         return stale
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_stale_tmp_removes_old_files_no_process_may_reach(self) -> None:
+        self.require_sudo()
         t = self.stale_root()
         files = {name: t / name for name in (
             "loose", "cwd/sub/f", "open/sibling", "open/held", "open/sub/deeper", "tool/lib/data",
@@ -829,8 +868,8 @@ class AgentClean(unittest.TestCase):
         self.assertTrue(tool.exists(), r.stdout)
         self.assertIn("stale-tmp: removed 3 files", r.stdout)
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_stale_tmp_deletes_in_counted_batches(self) -> None:
+        self.require_sudo()
         t = self.stale_root()
         for i in range(5):
             _ = (t / f"f{i}").write_text("x" * 5000, encoding="utf-8")
@@ -842,8 +881,8 @@ class AgentClean(unittest.TestCase):
         self.assertIn("stale-tmp: removed 5 files, 0.0 GB, in 2 full batches of 2 and 1 more", r.stdout)
         self.assertEqual(list(t.iterdir()), [])
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_stale_tmp_stops_on_a_blind_or_stale_read_of_proc(self) -> None:
+        self.require_sudo()
         t = self.stale_root()
         old = t / "old"
         _ = old.write_text("x", encoding="utf-8")
@@ -1138,7 +1177,8 @@ class AgentClean(unittest.TestCase):
         no_pid = self.bazel_base("never", None)
         running = self.bazel_base("running", str(os.getpid()))
         garbled = self.bazel_base("garbled", "not a pid")
-        r = self.clean("--apply", "bazel")
+        proc = self.fake_proc(os.getpid(), files=(self.root / "pressure",))
+        r = self.clean_fixture("--apply", "bazel", proc=proc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(ended.exists(), r.stdout)
         self.assertFalse(no_pid.exists(), r.stdout)
@@ -1149,7 +1189,7 @@ class AgentClean(unittest.TestCase):
     def test_bazel_keeps_an_output_base_whose_pid_file_cannot_be_read(self) -> None:
         base = self.bazel_base("hidden", "1")
         (base / "server" / "server.pid.txt").chmod(0)
-        r = self.clean("bazel")
+        r = self.clean_fixture("bazel")
         self.assertTrue(base.exists(), r.stdout)
         self.assertIn(f"keep {base}: its server's pid cannot be read", r.stdout)
 
@@ -1171,8 +1211,8 @@ class AgentClean(unittest.TestCase):
 
     def test_buck2_removes_a_buck_out_nothing_holds(self) -> None:
         outs = self.buck_outs("a", "b")
-        self.hold(outs["b"] / "v2" / "db", "file")
-        r = self.clean("--apply", "buck2")
+        proc = self.fake_proc(4242, files=(outs["b"] / "v2" / "db",))
+        r = self.clean_fixture("--apply", "buck2", proc=proc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(outs["a"].exists(), r.stdout)
         self.assertTrue(outs["b"].exists(), r.stdout)
@@ -1189,13 +1229,17 @@ class AgentClean(unittest.TestCase):
         _ = self.git("worktree", "add", "-q", "-b", "feature", str(trees / "branch"), cwd=main)
         _ = (trees / "dirty" / "new.txt").write_text("new\n", encoding="utf-8")
         _ = self.git("commit", "-q", "--allow-empty", "-m", "detached", cwd=trees / "detached")
-        self.hold(trees / "held", "cwd")
-        r = self.clean("worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
+        proc = self.fake_proc(4242, cwd=trees / "held", files=(self.root / "pressure",))
+        fixture = {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees), "AGENT_CLEAN_PROC": str(proc)}
+        r = self.clean("worktrees", **fixture)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for name in ("branch", "clean", "detached", "dirty"):
             self.assertIn(f"would remove {trees}/{name}", r.stdout)
         self.assertIn(f"keep {trees}/held: a process holds {trees}/held", r.stdout)
-        r = self.clean("--apply", "worktrees", AGENT_CLEAN_WORKTREE_ROOTS=str(trees))
+        if IS_ROOT:
+            r = self.launch([sys.executable, str(SCRIPT), "--apply", "worktrees"], env={**self.env, **fixture})
+        else:
+            r = self.launch(self.root_command("--apply", "worktrees", **fixture), env={"PATH": os.defpath, "LC_ALL": "C"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         listed = self.git("worktree", "list", cwd=main)
         for name in ("branch", "clean", "detached", "dirty"):
@@ -1260,6 +1304,43 @@ WAITS = "import threading; print('in', flush=True); threading.Event().wait()"
 # How long a test waits for a child it has ended to be reaped: a wait that outlasts it fails the test
 # (TimeoutExpired) instead of hanging the run, as one on a child still alive would.
 CHILD_SECONDS = 60
+
+
+def child_ready(test: unittest.TestCase, child: subprocess.Popen[Any]) -> str:
+    """Read one readiness line without an unbounded pipe read."""
+    assert child.stdout is not None
+    deadline = time.monotonic() + CHILD_SECONDS
+    line = bytearray()
+    with selectors.DefaultSelector() as ready:
+        _ = ready.register(child.stdout, selectors.EVENT_READ)
+        while not line.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not ready.select(remaining):
+                test.fail(f"fixture process {child.pid} did not send its readiness line in {CHILD_SECONDS}s")
+            byte = os.read(child.stdout.fileno(), 1)
+            if not byte:
+                break
+            line.extend(byte)
+    return line.decode().strip()
+
+
+def fixture_scan(m: Any, *pids: int) -> Any:
+    """Read the real kernel records for the fixture's processes, not every process on this box."""
+    # The collector refuses an incomplete /proc view that omits itself.
+    wanted = {str(os.getpid()), *(str(pid) for pid in pids)}
+    listdir = os.listdir
+
+    def listed(path: Any = ".") -> Any:
+        entries = listdir(path)
+        return [pid for pid in entries if pid in wanted] if path == m.PROC else entries
+
+    scan = m.Scan()
+    with mock.patch.object(m.os, "listdir", new=listed):
+        m.scan_host(scan)
+    scan.finish()
+    return scan
+
+
 # Run as root by test_a_namespace_whose_only_thread_left_is_read_through_the_held_handle, with the
 # script and a socket path: a child in a network namespace of its own (unshare --net) binds the socket;
 # the scan's handle on that namespace is taken; the child goes back to the host's namespace, keeping
@@ -1347,8 +1428,7 @@ def alias_for(test: unittest.TestCase, path: Path) -> tuple[Path, str]:
     found = bind_alias(path)
     if found is not None:
         return found
-    if not SUDO:
-        test.skipTest("needs a second mount of the test's filesystem, or `sudo -n` to make one")
+    require_capability(test, SUDO_PROBE, "needs a second mount of the test's filesystem, or `sudo -n` to make one")
     point = path.parent / f"{path.name}-bind"
     point.mkdir()
     _ = subprocess.run(["sudo", "-n", "mount", "--bind", str(path), str(point)], check=True)
@@ -2095,10 +2175,8 @@ class HostScan(unittest.TestCase):
             else:
                 real_add(scan, table)
 
-        scan = m.Scan()
         with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "add_unix_sockets", add_unix):
-            m.scan_host(scan)
-        scan.finish()
+            scan = fixture_scan(m, *(kid.pid for kid in kids))
         return scan, FAKE_NS
 
     def sleeps(self) -> list[subprocess.Popen[bytes]]:
@@ -2235,6 +2313,9 @@ class HostScan(unittest.TestCase):
         def listdir(path: Any = ".") -> list[str]:
             if how == "unlisted" and alive and path == m.PROC:
                 raise PermissionError(13, "Permission denied", path)
+            if path == m.PROC:
+                wanted = {str(os.getpid()), str(kid.pid), *(str(j.pid) for j in joiners)}
+                return [entry for entry in real_listdir(path) if entry in wanted]
             return real_listdir(path)
 
         scan = m.Scan()
@@ -2346,11 +2427,9 @@ class HostScan(unittest.TestCase):
             if not table.startswith(task + "/"):
                 real_add(scan, table)
 
-        scan = m.Scan()
         with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "start_time", start), \
                 mock.patch.object(m, "add_unix_sockets", add):
-            m.scan_host(scan)
-        scan.finish()
+            scan = fixture_scan(m, kid.pid)
         problems = [p for p in scan.problems if FAKE_NS in p]
         self.assertEqual(len(problems), 1, scan.problems)
         self.assertIn("left it", problems[0])
@@ -4702,9 +4781,8 @@ class HostScan(unittest.TestCase):
                             raise error
                         return real_readlink(path, *args, **kwargs)
 
-                    scan = m.Scan()
                     with mock.patch.object(m.os, "readlink", side_effect=vanishing):
-                        m.scan_host(scan)
+                        scan = fixture_scan(m, kid.pid)
                     self.assertTrue(hit, "the process was never read, so the case shows nothing")
                     self.assertEqual(len([p for p in scan.problems if f"process {kid.pid}," in p]), 0 if exits else 1,
                                      scan.problems)
@@ -4891,15 +4969,8 @@ class InProcess(unittest.TestCase):
         _ = self.git("push", "-q", "origin", "HEAD:main", cwd=where)
         return where
 
-    def reads_host_before_rm(self, step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-        """A live read: the test's own scan, except the read right before an rm (the quiet one), which
-        reads this machine's processes as this user."""
-        if not quiet:
-            return self.guard
-        fresh = self.m.Scan()
-        self.m.scan_host(fresh)
-        fresh.finish()
-        return fresh
+    def reads_before_rm(self, quiet: bool, *pids: int) -> Any:
+        return fixture_scan(self.m, *pids) if quiet else self.guard
 
     def folders(self, *entries: Path) -> Any:
         step = self.m.Step("session-tmp", True)
@@ -5193,30 +5264,31 @@ class InProcess(unittest.TestCase):
                              cwd=here, stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
-        assert p.stdout is not None
-        self.assertEqual(p.stdout.readline().strip(), "in")
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+        self.assertEqual(child_ready(self, p), "in")
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: fixture_scan(self.m, p.pid)), \
                 contextlib.redirect_stdout(io.StringIO()):
             step = self.folders(sibling)
         self.assertTrue((sibling / "work").is_dir())
         self.assertEqual((step.removed, step.kept["held"]), (0, 1))
 
-    def live_process(self, args: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
+    def live_process(self, args: list[str], cwd: Path, env: dict[str, str] | None = None) -> int:
         """A live Python process running ARGS (its code first) in CWD, with ENV added to its
         environment, once it says it is ready."""
         p = subprocess.Popen([sys.executable, "-c", *args], cwd=cwd, stdout=subprocess.PIPE, text=True,
                              env={**os.environ, **(env or {})})
         self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
-        assert p.stdout is not None
-        said = p.stdout.readline().strip()
+        said = child_ready(self, p)
         if said == "no unshare":
             self.skipTest("this machine refuses unshare(CLONE_FS)")
         self.assertEqual(said, "in")
+        return p.pid
 
-    def scanned_keeps(self, target: Path) -> None:
-        """session-tmp, against reads of this machine's processes, keeps TARGET, held."""
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+    def scanned_keeps(self, target: Path, pid: int) -> None:
+        """session-tmp keeps TARGET when a real fixture process holds it."""
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: fixture_scan(self.m, pid)), \
                 contextlib.redirect_stdout(io.StringIO()):
             step = self.folders(target)
         self.assertTrue((target / "work").is_dir())
@@ -5253,7 +5325,7 @@ class InProcess(unittest.TestCase):
         self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
         assert p.stdin is not None and p.stdout is not None
-        worker = p.stdout.readline().strip()
+        worker = child_ready(self, p)
         real_shares = self.m.shares_fs
         moved: list[bool] = []
 
@@ -5263,12 +5335,12 @@ class InProcess(unittest.TestCase):
                 assert p.stdin is not None and p.stdout is not None
                 _ = p.stdin.write("go\n")
                 p.stdin.flush()
-                self.assertEqual(p.stdout.readline().strip(), "moved")
+                self.assertEqual(child_ready(self, p), "moved")
                 moved.append(True)
             return answer
 
         with mock.patch.object(self.m, "shares_fs", side_effect=shares):
-            self.scanned_keeps(active)
+            self.scanned_keeps(active, p.pid)
         self.assertTrue(moved)
 
     def test_a_folder_named_through_another_bind_of_it_is_kept(self) -> None:
@@ -5282,8 +5354,8 @@ class InProcess(unittest.TestCase):
         alias, _ = alias_for(self, self.root / "real")
         active = self.root / "real" / "sessions" / "active"
         (active / "work").mkdir(parents=True)
-        self.live_process([WAITS, str(alias / "sessions" / "active")], self.root)
-        self.scanned_keeps(active)
+        pid = self.live_process([WAITS, str(alias / "sessions" / "active")], self.root)
+        self.scanned_keeps(active, pid)
 
     def test_a_worktree_an_earlier_run_left_staged_keeps_its_record_at_any_staging_mode(self) -> None:
         # The reader of 7e1df33f (fx6): a .agent-clean-staging of the run's user at mode 0755 (root ran
@@ -5320,8 +5392,8 @@ class InProcess(unittest.TestCase):
         here.mkdir()
         (active / "work").mkdir(parents=True)
         up = "/".join([".."] * len(here.parts[1:]))
-        self.live_process([WAITS, f"{up}/proc/self/cwd/../active"], here)
-        self.scanned_keeps(active)
+        pid = self.live_process([WAITS, f"{up}/proc/self/cwd/../active"], here)
+        self.scanned_keeps(active, pid)
 
     def test_a_walk_through_procfs_self_is_never_shared(self) -> None:
         # Sol's check of ecb87a5d: two live processes, in a/here and b/here, name
@@ -5329,14 +5401,15 @@ class InProcess(unittest.TestCase):
         # was shared, and b's active went. A walk through procfs's self or a process's link is the
         # thread's own now.
         actives = []
+        pids = []
         for name in ("a", "b"):
             (self.root / name / "here").mkdir(parents=True)
             active = self.root / name / "active"
             (active / "work").mkdir(parents=True)
             actives.append(active)
-            self.live_process([WAITS, "/proc/self/cwd/../active"],
-                              self.root / name / "here")
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+            pids.append(self.live_process([WAITS, "/proc/self/cwd/../active"], self.root / name / "here"))
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: fixture_scan(self.m, *pids)), \
                 contextlib.redirect_stdout(io.StringIO()):
             step = self.folders(*actives)
         self.assertTrue(all((a / "work").is_dir() for a in actives))
@@ -5354,8 +5427,7 @@ class InProcess(unittest.TestCase):
             (active / "work").mkdir(parents=True)
         reference = here / "reference"
         reference.symlink_to(actives[0])
-        for _ in range(2):
-            self.live_process([WAITS, "reference"], here)
+        pids = [self.live_process([WAITS, "reference"], here) for _ in range(2)]
         retargeted: list[bool] = []
         real_walk = self.m.walk_from
 
@@ -5371,7 +5443,7 @@ class InProcess(unittest.TestCase):
             reference.unlink()
             reference.symlink_to(actives[0])
             retargeted.clear()
-            return self.host_scan()
+            return fixture_scan(self.m, *pids)
 
         with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -5391,9 +5463,7 @@ class InProcess(unittest.TestCase):
             (active / "work").mkdir(parents=True)
         reference = here / "reference"
         reference.symlink_to(actives[0])
-        for _ in range(2):
-            self.live_process([WAITS], self.root,
-                              {"LOOKUP": str(reference)})
+        pids = [self.live_process([WAITS], self.root, {"LOOKUP": str(reference)}) for _ in range(2)]
         retargeted: list[bool] = []
         real_names_of = self.m.Scan.names_of
 
@@ -5409,7 +5479,7 @@ class InProcess(unittest.TestCase):
             reference.unlink()
             reference.symlink_to(actives[0])
             retargeted.clear()
-            return self.host_scan()
+            return fixture_scan(self.m, *pids)
 
         with mock.patch.object(self.m.Scan, "names_of", names_of), mock.patch.object(self.m, "live_read", side_effect=read), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -5453,14 +5523,14 @@ class InProcess(unittest.TestCase):
         self.addCleanup(mover.wait, CHILD_SECONDS)
         self.addCleanup(mover.kill)
         assert mover.stdin is not None and mover.stdout is not None
-        self.assertEqual(mover.stdout.readline().strip(), "in")
-        self.live_process([WAITS, "../active"], a / "here")
+        self.assertEqual(child_ready(self, mover), "in")
+        steady = self.live_process([WAITS, "../active"], a / "here")
 
         def move(to: Path) -> None:
             assert mover.stdin is not None and mover.stdout is not None
             _ = mover.stdin.write(f"{to}\n")
             mover.stdin.flush()
-            self.assertEqual(mover.stdout.readline().strip(), "moved")
+            self.assertEqual(child_ready(self, mover), "moved")
 
         moved: list[bool] = []
         real_walk = self.m.walk_from
@@ -5474,7 +5544,7 @@ class InProcess(unittest.TestCase):
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             move(a / "here")
             moved.clear()
-            return self.host_scan()
+            return fixture_scan(self.m, mover.pid, steady)
 
         with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -5490,8 +5560,8 @@ class InProcess(unittest.TestCase):
         inner.mkdir()
         (active / "work").mkdir(parents=True)
         (here / "-ref").symlink_to(inner)
-        self.live_process([WAITS, "--", "-ref/../active"], here)
-        self.scanned_keeps(active)
+        pid = self.live_process([WAITS, "--", "-ref/../active"], here)
+        self.scanned_keeps(active, pid)
 
     def test_a_relative_argument_is_resolved_from_every_live_threads_working_directory(self) -> None:
         # Sol's check of 0a9754f8: only one thread's working directory was used, and a worker that
@@ -5512,8 +5582,8 @@ class InProcess(unittest.TestCase):
                 "    threading.Event().wait()\n"
                 "threading.Thread(target=work, daemon=True).start()\n"
                 "threading.Event().wait()\n")
-        self.live_process([code, "../active", str(sessions / "w")], elsewhere)
-        self.scanned_keeps(active)
+        pid = self.live_process([code, "../active", str(sessions / "w")], elsewhere)
+        self.scanned_keeps(active, pid)
 
     def held_open(self, path: Path) -> subprocess.Popen[str]:
         """A process that holds PATH open, whatever it is renamed to."""
@@ -5522,8 +5592,7 @@ class InProcess(unittest.TestCase):
                               str(path)], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
-        assert p.stdout is not None
-        self.assertEqual(p.stdout.readline().strip(), "in")
+        self.assertEqual(child_ready(self, p), "in")
         return p
 
     def test_what_a_read_before_the_quarantine_held_by_inode_stays_held(self) -> None:
@@ -5560,7 +5629,7 @@ class InProcess(unittest.TestCase):
         reads: list[bool] = []
 
         def slow(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            scan = self.host_scan()
+            scan = fixture_scan(self.m)
             if not quiet:
                 return scan  # the first read: begun just now
             reads.append(quiet)
@@ -5756,12 +5825,12 @@ class InProcess(unittest.TestCase):
                              text=True, env={**os.environ, "OUT": out_path})
         self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
-        assert p.stdout is not None
-        self.assertEqual(p.stdout.readline().strip(), "in")
-        scan = self.host_scan()
+        self.assertEqual(child_ready(self, p), "in")
+        scan = fixture_scan(self.m, p.pid)
         self.assertEqual(scan.problems, [])
         self.assertIn((deep.st_dev, deep.st_ino), scan.inodes)
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: fixture_scan(self.m, p.pid)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(active, free)
         self.assertTrue(active.is_dir(), out.getvalue())
@@ -5779,9 +5848,10 @@ class InProcess(unittest.TestCase):
             (d / "work").mkdir(parents=True)
         out_path = str(active / "work") + "".join(f"/{'p' * 200}" for _ in range(21))
         self.assertGreater(len(out_path.encode()), 4096)  # PATH_MAX
-        self.live_process([WAITS], self.root, {"OUT": out_path})
-        self.assertEqual(self.host_scan().problems, [])
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+        pid = self.live_process([WAITS], self.root, {"OUT": out_path})
+        self.assertEqual(fixture_scan(self.m, pid).problems, [])
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: fixture_scan(self.m, pid)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(active, free)
         self.assertTrue((active / "work").is_dir(), out.getvalue())
@@ -5802,9 +5872,10 @@ class InProcess(unittest.TestCase):
             (d / "work").mkdir(parents=True)
         value = ":".join([str(deep)] * 40 + [str(active / "work"), "/usr/bin", "/bin"])
         self.assertGreater(len(value.encode()), 4096)  # PATH_MAX
-        self.live_process([WAITS], self.root, {"PATH": value})
-        self.assertEqual([p for p in self.host_scan().problems if str(deep) in p], [])
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+        pid = self.live_process([WAITS], self.root, {"PATH": value})
+        self.assertEqual([p for p in fixture_scan(self.m, pid).problems if str(deep) in p], [])
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: fixture_scan(self.m, pid)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(active, free)
         self.assertTrue((active / "work").is_dir(), out.getvalue())
@@ -5827,7 +5898,11 @@ class InProcess(unittest.TestCase):
             if os.readlink(f"/proc/{p.pid}/cwd") == str(held / "sub"):
                 break
             time.sleep(0.05)
-        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm):
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            return fixture_scan(self.m, p.pid) if quiet else self.guard
+
+        with mock.patch.object(self.m, "live_read", side_effect=read):
             step = self.folders(held, free)
         self.assertEqual(os.readlink(f"/proc/{p.pid}/cwd"), str(held / "sub"))
         self.assertFalse(free.exists())
@@ -5850,7 +5925,7 @@ class InProcess(unittest.TestCase):
         real_go = self.m.TreeWalk.go
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            scan = self.guard if not quiet else self.host_scan()
+            scan = self.guard if not quiet else fixture_scan(self.m, *(p.pid for p in started))
             scan.inodes[(st.st_dev, st.st_ino)] = "an object elsewhere on the filesystem, so the walk runs"
             return scan
 
@@ -5876,8 +5951,8 @@ class InProcess(unittest.TestCase):
         self.assertEqual(started, [])
         self.assertFalse(candidate.exists())
 
-    @unittest.skipUnless(SUDO, NEEDS_SUDO)
     def test_a_staged_tree_cannot_be_entered_by_path(self) -> None:
+        require_capability(self, SUDO_PROBE, NEEDS_SUDO)
         # Sol's check of 8de8a5f4. Another user, who may enter the candidate where it was, gets EACCES
         # at its staged path while the read that judges it runs: the staging directory is the run's
         # user's (root's on a box), mode 0700.
@@ -6020,7 +6095,7 @@ class InProcess(unittest.TestCase):
         st = os.stat(outside)
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            scan = self.reads_host_before_rm(step, quiet)
+            scan = self.reads_before_rm(quiet)
             scan.inodes[(st.st_dev, st.st_ino)] = "the held file, so the walk runs"
             return scan
 
@@ -6076,7 +6151,8 @@ class InProcess(unittest.TestCase):
                         break
                     time.sleep(0.05)
 
-        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False:
+                               self.reads_before_rm(quiet, *(p.pid for p in started))), \
                 mock.patch.object(self.m, "stage", side_effect=stage):
             step = self.folders(candidate)
         for p in started:
@@ -6100,7 +6176,7 @@ class InProcess(unittest.TestCase):
         real_go = self.m.TreeWalk.go
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            scan = self.guard if not quiet else self.host_scan()
+            scan = self.guard if not quiet else fixture_scan(self.m, *(p.pid for p in started))
             scan.inodes[(st.st_dev, st.st_ino)] = "an object elsewhere on the filesystem, so the walk runs"
             return scan
 
@@ -6683,7 +6759,11 @@ class InProcess(unittest.TestCase):
         # was always moved back. A stopped walk keeps the rest of its listing in memory, no fd.
         root, (x,) = self.session_folders("x")
         out = io.StringIO()
-        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), self.listings(slow=x, delay=1.5), \
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            return fixture_scan(self.m) if quiet else self.guard
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), self.listings(slow=x, delay=1.5), \
                 mock.patch.object(self.m, "WALK_SECONDS", 1, create=True), contextlib.redirect_stdout(out):
             step = self.folders(x)
         said = out.getvalue()
@@ -6698,9 +6778,15 @@ class InProcess(unittest.TestCase):
         marks.mkdir(exist_ok=True)
         script = self.root / "reader.py"
         _ = script.write_text("import os, subprocess, sys, time\n"
-                              f"open({str(marks / 'reader')!r}, 'w').write(str(os.getpid()))\n"
+                              "from pathlib import Path\n"
+                              f"marks = Path({str(marks)!r})\n"
+                              "def publish(name, pid):\n"
+                              "    temporary = marks / (name + '.pending')\n"
+                              "    temporary.write_text(str(pid))\n"
+                              "    temporary.replace(marks / name)\n"
+                              "publish('reader', os.getpid())\n"
                               "kid = subprocess.Popen(['sleep', '60'])\n"
-                              f"open({str(marks / 'kid')!r}, 'w').write(str(kid.pid))\n"
+                              "publish('kid', kid.pid)\n"
                               "held = [os.open('/', os.O_RDONLY) for _ in range(5)]\n"
                               "time.sleep(60)\n", encoding="utf-8")
         return [sys.executable, str(script)], marks
@@ -6734,8 +6820,13 @@ class InProcess(unittest.TestCase):
         self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
         self.assertEqual(len(os.listdir("/proc/self/fd")), fds, "the read left fds in this process")
         self.assertTrue((marks / "reader").exists() and (marks / "kid").exists(), "the read did not run in a child")
+        # communicate() waits for the reader, not for its child to stop after SIGKILL.
+        deadline = time.monotonic() + 5
         for name in ("reader", "kid"):
-            self.assertFalse(self.alive(int((marks / name).read_text(encoding="utf-8"))), f"its {name} still runs")
+            pid = int((marks / name).read_text(encoding="utf-8"))
+            while self.alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(self.alive(pid), f"its {name} still runs")
 
     def test_a_read_that_overruns_removes_nothing(self) -> None:
         # The step's read is killed at its end: not complete, so the step removes nothing and fails.
@@ -7921,7 +8012,8 @@ class InProcess(unittest.TestCase):
             if os.readlink(f"/proc/{p.pid}/cwd") == str(candidate / "sub"):
                 break
             time.sleep(0.05)
-        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: self.reads_before_rm(quiet, p.pid)), \
                 mock.patch.object(self.m, "RECHECK_SECONDS", 0):
             step = self.folders(candidate)
         self.assertTrue(candidate.exists())
@@ -7975,7 +8067,8 @@ class InProcess(unittest.TestCase):
                 real_sleep(0.05)
             self.pressure(1.0)
 
-        with mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False:
+                               self.reads_before_rm(quiet, *(p.pid for p in started))), \
                 mock.patch.object(self.m, "RECHECK_SECONDS", 1), mock.patch.object(self.m.time, "sleep", pause):
             step = self.folders(candidate)
         for p in started:
@@ -8021,7 +8114,7 @@ class InProcess(unittest.TestCase):
                     reads.append(quiet)
                     if not reads[:-1]:  # the step's first read: the test's own, empty
                         return self.guard
-                    return self.host_scan()
+                    return fixture_scan(self.m, *(p.pid for p in started))
 
                 with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m.time, "sleep", pause), \
                         mock.patch.object(self.m, "PRESSURE_EVERY", 1), \
@@ -8049,24 +8142,11 @@ class InProcess(unittest.TestCase):
             _ = self.git("worktree", "add", "-q", "--detach", str(trees / name), cwd=main)
         return main, trees
 
-    def host_scan(self) -> Any:
-        fresh = self.m.Scan()
-        self.m.scan_host(fresh)
-        fresh.finish()
-        return fresh
-
-    def host_scan_now(self) -> Any:
-        """host_scan, taken as begun when it is handed over: on a loaded machine a scan of this
-        machine's processes takes seconds, longer than the guard ages these tests use, and would stop
-        the step as too slow for the guard."""
-        fresh = self.host_scan()
-        fresh.taken = time.monotonic()
-        return fresh
 
     def test_a_worktree_that_goes_live_during_a_slow_removal_is_kept(self) -> None:
         # Sol's review of f3b13f75: the worktree step never read the processes again, so a worktree
-        # that became active while the first one was being removed was removed too. The reads are taken
-        # as begun when handed over (host_scan_now): under load a scan here took over the 2 s guard age.
+        # that became active while the first one was being removed was removed too. The guard
+        # rereads the fixture holder that appears after the initial empty read.
         _, trees = self.worktrees("a", "b")
         scans = [self.guard]
         real_remove = self.m.remove
@@ -8088,7 +8168,7 @@ class InProcess(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
                 mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False:
-                                  scans.pop() if scans else self.host_scan_now()), \
+                                  scans.pop() if scans else fixture_scan(self.m, *(p.pid for p in started))), \
                 mock.patch.object(self.m, "remove", side_effect=remove_and_start), mock.patch.object(self.m, "RECHECK_SECONDS", 2), \
                 mock.patch.object(self.m, "RECHECK_SET", True):
             step = self.m.Step("worktrees", True)
@@ -8122,8 +8202,11 @@ class InProcess(unittest.TestCase):
                     time.sleep(0.05)
             real_stage(source, *args)
 
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            return fixture_scan(self.m, *(p.pid for p in started)) if quiet else self.guard
+
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}), \
-                mock.patch.object(self.m, "live_read", side_effect=self.reads_host_before_rm), \
+                mock.patch.object(self.m, "live_read", side_effect=read), \
                 mock.patch.object(self.m, "stage", side_effect=stage), contextlib.redirect_stdout(io.StringIO()):
             step = self.m.Step("worktrees", True)
             self.m.step_worktrees(step)
@@ -8737,11 +8820,10 @@ class InProcess(unittest.TestCase):
                              stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.wait, CHILD_SECONDS)
         self.addCleanup(p.kill)
-        assert p.stdout is not None
-        self.assertEqual(p.stdout.readline().strip(), "in")
+        self.assertEqual(child_ready(self, p), "in")
         line, scan = None, self.m.Scan()
         for _ in range(3):  # it churns far faster than a check of its table: unsettled, nearly always at once
-            scan = self.host_scan()
+            scan = fixture_scan(self.m, p.pid)
             self.assertEqual([q for q in scan.problems if str(p.pid) in q], [])
             line = next((u for u in scan.unsettled if u.startswith(f"{p.pid} (")), None)
             if line is not None:
@@ -8750,7 +8832,8 @@ class InProcess(unittest.TestCase):
         self.assertRegex(line or "", r"; [1-9][0-9]* objects it showed are held by their inode")
         opened = os.stat(held / "work" / "open")
         self.assertIn((opened.st_dev, opened.st_ino), scan.inodes)
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: self.host_scan()), \
+        with mock.patch.object(self.m, "live_read",
+                               side_effect=lambda step, quiet=False, dry_as_user=False: fixture_scan(self.m, p.pid)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(held, free)
         self.assertTrue((held / "work").is_dir(), out.getvalue())

@@ -68,6 +68,9 @@ jobs:
           mkdir /mnt/nvme/scratch
           sudo snap install google-cloud-cli --classic
           [[ -x /snap/bin/gcloud ]] || { echo "the snap installed no /snap/bin/gcloud" >&2; exit 1; }
+      # The cleaner and reaper tests use BoundedTestCase to run commands in a transient user scope.
+      - name: a scope of the user manager
+        run: systemd-run --user --scope --quiet --collect -p TasksMax=64 -- true
       - uses: ./.github/actions/pytest-guarded
         env:
           PYTHONPATH: .
