@@ -16,7 +16,7 @@ Read this in Phase 2, before you send the check-in.
    ```
 
 2. Drain replies with `envoy_inbox` (one reply arrives per turn) into three lists: live (protected), released (the owner gave the path up), holds (a human said to keep it). A live claim beats someone else's release; an explicit hold beats everything. A late reply still counts: re-read the lists before each removal.
-3. Find the Legion daemon paths. Read the registry file itself: in a Legion pane `XDG_STATE_HOME` points inside the daemon's state, so `legion legions` prints `[]` while a daemon runs.
+3. Find the Legion daemon paths. Read the registry file itself: `legion legions` reads the registry under the shell's `XDG_STATE_HOME` (or home), and a shell that resolves to another, empty registry (a pane run as a separate user, a scratch state directory) shows none while a daemon runs: plain `legion legions` prints nothing and `legion legions --json` prints `[]`.
 
    ```bash
    (set -eo pipefail; r=~/.local/state/legion/legions.json; [ -e "$r" ] || exit 0
