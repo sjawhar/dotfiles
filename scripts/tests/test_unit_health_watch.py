@@ -370,30 +370,41 @@ class UserManagerReadFailures(Harness):
                 return block(self.system_service).replace(self.system_service, self.other_system_service)
             if name == self.present_timer:
                 trigger = TEN_Z - 120 if failure in {"journal-empty-unfired", "journal-whitespace-unfired", "journal-outside-unfired"} else ELEVEN_Z - 10
+                schedule = (
+                    "TimersCalendar={ OnCalendar=*-*-* *:*:00 ; next_elapse=1s }\n"
+                    if failure.startswith("coalesced-")
+                    else "TimersMonotonic={ OnUnitActiveUSec=30s ; next_elapse=1s }\n"
+                )
                 return (
                     f"Id={name}\nUnit={self.present_service}\nLoadState=loaded\n"
                     f"ActiveState=active\nUnitFileState=enabled\n"
-                    f"TimersMonotonic={{ OnUnitActiveUSec=30s ; next_elapse=1s }}\n"
+                    f"{schedule}"
                     "NextElapseUSecRealtime=\nRandomizedDelayUSec=0\nAccuracyUSec=1s\n"
                     f"LastTriggerUSec=@{trigger}\nActiveEnterTimestamp=@{TEN_Z - 86400}\n"
                 )
             if name in {self.present_service, self.system_service}:
+                coalesced = name == self.present_service and failure.startswith("coalesced-")
                 running = name == self.present_service and failure == "journal-history-error"
-                active = "activating" if running else "inactive"
-                started = f"@{ELEVEN_Z - 1200}" if running else (
-                    f"@{ELEVEN_Z - 120}" if failure in {
-                        "journal-partial-started", "system-journal-partial-started",
-                    } else ""
-                )
+                active = "active" if coalesced else "activating" if running else "inactive"
+                if coalesced:
+                    age = {"coalesced-recent-run": 1800, "coalesced-window-boundary": 3600}.get(failure, 7200)
+                    started = f"@{ELEVEN_Z - age}"
+                elif running:
+                    started = f"@{ELEVEN_Z - 1200}"
+                elif failure in {"journal-partial-started", "system-journal-partial-started"}:
+                    started = f"@{ELEVEN_Z - 120}"
+                else:
+                    started = ""
                 inactive = TEN_Z - 120 if failure in {
                     "journal-empty-unfired", "journal-whitespace-unfired", "journal-outside-unfired",
                     "system-journal-empty-unfired", "system-journal-whitespace-unfired", "system-journal-outside-unfired",
                 } else ELEVEN_Z - 5
                 timeout = "infinity" if running else "25s"
                 return (
-                    f"Id={name}\nType=oneshot\nLoadState=loaded\nActiveState={active}\nSubState=dead\n"
+                    f"Id={name}\nType={'simple' if coalesced else 'oneshot'}\nLoadState=loaded\n"
+                    f"ActiveState={active}\nSubState={'' if failure == 'coalesced-no-substate' else 'exited' if failure == 'coalesced-exited' else 'running' if coalesced else 'dead'}\n"
                     f"Result=success\nTimeoutStartUSec={timeout}\nTimeoutStopUSec=1min\nOnFailure=\n"
-                    f"Documentation=\nInvocationID={'running' if running else ''}\n"
+                    f"Documentation=\nInvocationID={'running' if running or coalesced else ''}\n"
                     f"ExecMainStartTimestamp={started}\nInactiveExitTimestamp={started}\n"
                     f"InactiveEnterTimestamp=@{inactive}\nConditionResult=yes\n"
                     "ConditionTimestamp=\nConditions=[unprintable]\n"
@@ -426,6 +437,13 @@ class UserManagerReadFailures(Harness):
             raise AssertionError(f"unexpected unit: {name}")
 
         def run(argv, **kwargs):
+            if argv[:2] == ["systemd-analyze", "calendar"] and failure.startswith("coalesced-"):
+                output = (
+                    "Next elapse: Mon 2026-11-02 11:01:00 UTC\n"
+                    "Iteration #2: Mon 2026-11-02 11:02:00 UTC\n"
+                    "Iteration #3: Mon 2026-11-02 11:03:00 UTC\n"
+                )
+                return subprocess.CompletedProcess(argv, 0, output, "")
             if argv[:2] == ["systemctl", "--user"]:
                 if "list-timers" in argv:
                     if failure == "list-timeout":
@@ -529,6 +547,8 @@ class UserManagerReadFailures(Harness):
                               "ok", self.present_service, JOB_TYPE="start", JOB_RESULT="done")
                 valid = json.dumps(start if failure == "journal-history-error" else done)
                 self.user_journal_calls.append(argv)
+                if failure.startswith("coalesced-"):
+                    return subprocess.CompletedProcess(argv, 0, "", "")
                 if failure == "journal-unicode-separators":
                     done["MESSAGE"] = f"Finished {self.present_service}.\u2028detail\u2029end"
                     return subprocess.CompletedProcess(argv, 0, json.dumps(done, ensure_ascii=False) + "\n", "")
@@ -844,6 +864,49 @@ class UserManagerReadFailures(Harness):
             )
         self.assertIsNotNone(records)
         self.assertEqual([item["USER_UNIT"] for item in records], [self.present_service])
+
+    def test_coalesced_calendar_timer_still_detects_long_running_service(self) -> None:
+        told, output = self.drive("coalesced-long-run")
+        incidents = json.loads(self.state.read_text())["incidents"]
+        self.assertTrue(self.user_journal_calls)
+        self.assertTrue(any(
+            f"--since=@{int(ELEVEN_Z - 3600)}" in argv for argv in self.user_journal_calls
+        ))
+        self.assertNotIn("UNKNOWN", output)
+        self.assertIn(f"{self.present_service}|stuck", incidents)
+        self.assertTrue(any("RUN NEVER ENDS" in text for text in told.texts))
+
+    def test_expected_coalesced_calendar_timer_is_not_unknown(self) -> None:
+        self.expected.write_text(f"{self.present_timer}\n")
+        told, output = self.drive("coalesced-long-run")
+        incidents = json.loads(self.state.read_text())["incidents"]
+        self.assertNotIn("UNKNOWN", output)
+        self.assertIn(f"{self.present_service}|stuck", incidents)
+        self.assertTrue(any("RUN NEVER ENDS" in text for text in told.texts))
+
+    def test_started_in_window_still_requires_a_journal_record(self) -> None:
+        for failure in ("coalesced-recent-run", "coalesced-window-boundary"):
+            with self.subTest(failure=failure):
+                told, output = self.drive(failure)
+                incidents = json.loads(self.state.read_text())["incidents"]
+                self.assertTrue(self.user_journal_calls)
+                self.assertIn("UNKNOWN", output)
+                self.assertNotIn(f"{self.present_service}|stuck", incidents)
+                self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts))
+
+    def test_coalesced_active_exited_service_is_not_a_running_hang(self) -> None:
+        told, output = self.drive("coalesced-exited")
+        incidents = json.loads(self.state.read_text())["incidents"]
+        self.assertNotIn("UNKNOWN", output)
+        self.assertNotIn(f"{self.present_service}|stuck", incidents)
+        self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts))
+
+    def test_coalesced_service_without_substate_is_unknown(self) -> None:
+        told, output = self.drive("coalesced-no-substate")
+        incidents = json.loads(self.state.read_text())["incidents"]
+        self.assertIn("UNKNOWN", output)
+        self.assertNotIn(f"{self.present_service}|stuck", incidents)
+        self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts))
 
     def test_failed_journal_is_visible_without_expected_user_timer(self) -> None:
         self.expected.write_text(f"{self.system_timer} scope=system\n")
@@ -1331,6 +1394,7 @@ class ExpectedCompletion(Harness):
         timer_load: str = "loaded", timer_enabled: str = "enabled",
         last_trigger: str = "Sun 2026-12-20 18:05:10 UTC",
         service_type: str = "oneshot", service_state: str = "inactive", service_invocation: str = "",
+        service_substate: str = "dead", period: str = "6h",
         inactive_enter: str = "", service_result: str = "success", condition_result: str = "no",
         timer_since: str = "Sat 2026-12-19 00:00:00 UTC", service_started: str = "",
         calendar: bool = False, calendar_exit: int = 0, calendar_output: str = "",
@@ -1354,14 +1418,14 @@ class ExpectedCompletion(Harness):
                             f"Id={self.timer}\nUnit={self.service}\nLoadState={timer_load}\n"
                             f"ActiveState=active\nUnitFileState={timer_enabled}\n"
                             + ("TimersCalendar={ OnCalendar=*-*-* 00/6:00:00 ; next_elapse=(null) }\n"
-                               if calendar else "TimersMonotonic={ OnUnitActiveUSec=6h ; next_elapse=0 }\n")
+                               if calendar else f"TimersMonotonic={{ OnUnitActiveUSec={period} ; next_elapse=0 }}\n")
                             + "NextElapseUSecRealtime=\nRandomizedDelayUSec=0\nAccuracyUSec=1s\n"
                             + f"LastTriggerUSec={last_trigger}\nActiveEnterTimestamp={timer_since}\n"
                         )
                 else:
                     output = (
                         f"Id={self.service}\nType={service_type}\nLoadState=loaded\n"
-                        f"ActiveState={service_state}\nSubState=dead\nConditionResult={condition_result}\n"
+                        f"ActiveState={service_state}\nSubState={service_substate}\nConditionResult={condition_result}\n"
                         f"InvocationID={service_invocation}\nInactiveEnterTimestamp={inactive_enter}\n"
                         f"ExecMainStartTimestamp={service_started}\n"
                         f"InactiveExitTimestamp={service_started or ('Sun 2026-12-20 18:58:00 UTC' if service_state in WATCH.RUNNING_STATES else '')}\n"
@@ -1686,6 +1750,27 @@ class ExpectedCompletion(Harness):
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
         with self.system_commands([], last_trigger="", condition_result="no"):
             states, found, error = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
+
+    def test_coalesced_running_system_timer_is_judged_without_unknown(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system\n")
+        with self.system_commands(
+            [], period="1min", last_trigger="Sun 2026-12-20 18:59:50 UTC",
+            service_type="simple", service_state="active", service_substate="running",
+            service_started="Sun 2026-12-20 17:00:00 UTC", condition_result="yes",
+        ):
+            states, found, error = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], True)
+        self.assertNotIn("UNKNOWN", WATCH.expected_text(states, found, error))
+        self.assertIn("timer-no-completion", found[self.timer])
+
+    def test_historical_empty_system_journal_does_not_infer_current_running_state(self) -> None:
+        self.expected.write_text(f"{self.timer} scope=system\n")
+        with self.system_commands(
+            [], period="1min", last_trigger="Sun 2026-12-20 18:59:50 UTC",
+            service_type="simple", service_state="active", service_substate="running",
+            service_started="Sun 2026-12-20 17:00:00 UTC", condition_result="yes",
+        ):
+            states, found, error = WATCH.assess_expected(options(self.state, expected=self.expected), self.at, [], False)
         self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
 
     def test_completion_window_is_three_periods_plus_max_run(self) -> None:

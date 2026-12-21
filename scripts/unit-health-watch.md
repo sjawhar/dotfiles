@@ -58,9 +58,9 @@ timers missing and clear an unrelated open service incident. The reads had faile
 3. **The counts come from systemd's own records about the unit**, never from what the unit prints.
    User-manager records have `USER_UNIT=`; expected system timers use the system journal's
    `UNIT=` records. Failed or malformed journal reads make that scope UNKNOWN and preserve its
-   incidents and run-time cache. An empty read is accepted only when the manager's timestamps show
-   no timer firing, service start or failed condition in the queried window. Runs are grouped by
-   invocation id; a skipped job can retain an older id:
+   incidents and run-time cache. An empty read is accepted when no service start or failed condition
+   is known in the window, and no timer fired except while its service was already active before
+   the window. Runs are grouped by invocation id; a skipped job can retain an older id:
 
    | Count | journal record |
    | --- | --- |
@@ -100,7 +100,8 @@ Each is judged on its own, opens and clears on its own, and is said once.
   runs of the last two days is longer, that is the limit. For a oneshot the limit is never past
   `TimeoutStartSec` + `TimeoutStopSec`, even below the floor: by then systemd itself should have
   ended the run. The p99 is at most the longest completed run, so the raise never passes twice
-  the longest. A run that never ends holds the unit, so its timer cannot start the next one.
+  the longest. An `active (exited)` service has no running main process and is not judged stuck. A run
+  that never ends holds the unit, so its timer cannot start the next one.
 
   Why the p99: replayed over this box's user journal (2026-11-01 10:50Z to 11-03 03:46Z, 41 h),
   the floor opened this 13 times, and every one of those runs ended by itself: transcript-import

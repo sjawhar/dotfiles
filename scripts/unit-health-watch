@@ -738,7 +738,7 @@ def show(units: list[str], properties: list[str], system: bool = False) -> dict[
                 or not (first(props, "TimersMonotonic") or first(props, "TimersCalendar"))
             )
         if name.endswith(".service") and "Type" in properties:
-            if not first(props, "Type"):
+            if not first(props, "Type") or not first(props, "SubState"):
                 return True
             if first(props, "ActiveState") in RUNNING_STATES:
                 return not (
@@ -1088,11 +1088,23 @@ def decode_journal(
 
 
 def journal_expected(units: list[dict], since: float, until: float) -> tuple[bool, set[str]]:
-    """Require a batch for timer fires and a service record for known starts or failed conditions."""
+    """Require a batch for effective triggers and records for known starts or failed conditions."""
     def in_window(stamp: object) -> bool:
         return isinstance(stamp, (int, float)) and since <= stamp <= until
 
-    fired = any(in_window(unit.get("last_trigger")) for unit in units)
+    def effective_trigger(unit: dict) -> bool:
+        trigger = unit.get("last_trigger")
+        started = unit.get("run_started")
+        already_active = (
+            unit.get("service_state") == "active"
+            and isinstance(started, (int, float))
+            and isinstance(trigger, (int, float))
+            and started < since
+            and started <= trigger
+        )
+        return in_window(trigger) and not already_active
+
+    fired = any(effective_trigger(unit) for unit in units)
     required = {
         unit["service"] for unit in units
         if unit.get("service") and (
@@ -1483,6 +1495,12 @@ def stuck_limit(
     return limit, source
 
 
+def service_is_running(unit: dict) -> bool:
+    """An active-but-exited service has no running main process."""
+    state = unit.get("service_state")
+    return state in RUNNING_STATES and not (state == "active" and unit.get("service_substate") == "exited")
+
+
 def judged(unit: dict, kind: str) -> bool:
     """Whether this watch says `kind` for this unit: not a failed run of a unit whose OnFailure=
     handler says its failures itself (omp-session-sql-sweep, for one), so each failure
@@ -1528,7 +1546,7 @@ def judge(
         )
     if not live:
         return found
-    running = unit.get("service_state") in RUNNING_STATES
+    running = service_is_running(unit)
     enabled = unit.get("unit_file_state") in ENABLED_STATES
     timer_active = unit.get("active_state") == "active"
     if not timer_active and enabled:
@@ -1707,6 +1725,7 @@ def expected_state(
                      + (parse_timespan(first(prop, "AccuracyUSec")) or 0.0),
             "service_type": first(service, "Type"),
             "service_state": first(service, "ActiveState"),
+            "service_substate": first(service, "SubState"),
             "service_result": first(service, "Result"),
             "invocation": first(service, "InvocationID"),
             "run_started": parse_when(first(service, "ExecMainStartTimestamp"))
@@ -1849,7 +1868,13 @@ def assess_completion(
                     and condition_at and since <= condition_at <= now
                 ):
                     completed = True
-            if not completed and not oneshot and not service_runs:
+            started = unit.get("run_started")
+            active_through_window = (
+                live and unit.get("service_state") == "active"
+                and unit.get("service_substate") == "running"
+                and isinstance(started, (int, float)) and started < since
+            )
+            if not completed and not oneshot and not service_runs and not active_through_window:
                 unit["unknown"] = "journal has no evidence of a completed service run"
                 continue
             if (
@@ -2294,7 +2319,7 @@ def assess(
         unit
         for unit in periodic
         if live
-        and unit.get("service_state") in RUNNING_STATES
+        and service_is_running(unit)
         and unit.get("run_started")
         and now - unit["run_started"] > stuck_earliest(unit, options)
     ]
