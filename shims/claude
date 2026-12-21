@@ -101,11 +101,12 @@ is_mise_shim() {
 # Entries ahead of this shim's own (`-ef`: its dir however PATH spells it) had their turn. A file whose
 # real path is in a `shims/` dir is a wrapper (this file, another checkout's copy), and mise's own shim
 # hands the call back to PATH when mise has no version for the directory; neither is taken. mise's
-# install dirs are: they hold the real codex. For claude, ~/.local/bin is searched last, under the
-# same rules: Claude Code's installer (installers/claude.sh) puts claude there, a link into
-# ~/.local/share/claude/versions, and .bashrc does not put it on PATH. On 2026-12-21 the shell of
-# dotfiles-sync's tools step on the laptop (`ssh ... bash -s`, .bashrc sourced) lacked it, and every
-# claude it ran exited 127. Codex is mise's, so a stray ~/.local/bin/codex never wins over its pin.
+# install dirs are: they hold the real codex. For claude, when HOME is set, ~/.local/bin comes next,
+# after the remaining PATH entries and before asking mise, under the same rules: Claude Code's
+# installer (installers/claude.sh) puts claude there, a link into ~/.local/share/claude/versions, and
+# .bashrc does not put it on PATH. On 2026-12-21 the shell of dotfiles-sync's tools step on the laptop
+# (`ssh ... bash -s`, .bashrc sourced) lacked it, and every claude it ran exited 127. Codex does not
+# get this step; its lookup is unchanged.
 IFS=':' read -ra dirs <<< "${PATH:-}"
 for i in "${!dirs[@]}"; do
     if [[ "${dirs[i]}/$name" -ef "${BASH_SOURCE[0]}" ]]; then

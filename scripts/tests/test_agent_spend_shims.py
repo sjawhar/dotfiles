@@ -241,7 +241,7 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertIn(f"no claude on PATH past this shim or in {local_bin}", result.stderr)
 
     def test_codex_off_path_is_not_taken_from_claude_codes_install_dir(self) -> None:
-        # Codex is mise's: a stray ~/.local/bin/codex never stands in for its pin.
+        # Codex does not get the ~/.local/bin step: a codex there, off PATH, is not run.
         local_bin = self.root / ".local" / "bin"
         local_bin.mkdir(parents=True)
         _ = shutil.copy(self.root / "bin" / "codex", local_bin / "codex")

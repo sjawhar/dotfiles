@@ -432,7 +432,7 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("plugin update superpowers@claude-plugins-official", self.calls())
 
     def test_a_machine_whose_only_claude_is_the_shim_fails_naming_where_it_looked(self) -> None:
-        # install.sh installs Claude Code on every machine, so this is an install to fix, not a machine to skip.
+        # The root install.sh installs Claude Code on every machine it sets up: this is an install to fix, not a skip.
         self.through_the_shim()
         self.with_stale("claude-plugins-official")
         r = self.update()
