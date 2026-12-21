@@ -112,7 +112,8 @@ The steps, biggest first:
                   is not this step's
   stale-folders   as root: top-level folders of the folder roots, except shared infrastructure,
                   configured roots and their parents, and git or jj stores needed by other workspaces;
-                  remove only when every entry has been unchanged for AGENT_CLEAN_FOLDER_DAYS days
+                  remove only when every entry has been unchanged for AGENT_CLEAN_FOLDER_DAYS days,
+                  and every jj store has been unchanged for AGENT_CLEAN_JJ_KEEP_DAYS days
   stale-tmp       as root: each regular file of the box user's under /tmp and the box user's tmp
                   roots unchanged for 2 days (mtime and ctime), except one a process holds, one
                   beside a file a process has open or mapped, one below a process's working
@@ -321,7 +322,8 @@ whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZE
 AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
 AGENT_CLEAN_FOLDER_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
 links lead to the files, checked as /proc's are); AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
-cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_FOLDER_DAYS, AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_VOLUME_DAYS,
+cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_FOLDER_DAYS, AGENT_CLEAN_JJ_KEEP_DAYS,
+AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_VOLUME_DAYS,
 AGENT_CLEAN_VOLUME_NOW (an epoch second, finite, the clock docker-volumes reads a volume's age
 against), AGENT_CLEAN_FILE_BATCH (files per stale-tmp batch), and those above.
 """
@@ -4106,8 +4108,14 @@ class Step:
                         fresh.inodes.setdefault(key, held)
                 self.saw(fresh)
                 self.scan = fresh
-                why = (self.guarded(item.path, fresh) or self.guarded(item.q, fresh)
-                       or (item.also(item.q) if item.also else None) or self.walked(item, fresh, cap))
+                why = self.guarded(item.path, fresh) or self.guarded(item.q, fresh)
+                if not why:
+                    if item.walk.check is None:
+                        why = (item.also(item.q) if item.also else None) or self.walked(item, fresh, cap)
+                    else:
+                        why = self.walked(item, fresh, cap)
+                        if not why and item.walk.done and item.also:
+                            why = item.also(item.q)
                 if not why and not item.walk.done:
                     break  # its walk stopped at WALK_SECONDS or at the budget: below
                 waited = PACER.waited
@@ -4548,6 +4556,14 @@ def folder_cutoff() -> float:
     return time.time() - days * 86400
 
 
+def jj_keep_cutoff() -> float:
+    """The newest allowed change in a jj store."""
+    days = setting("AGENT_CLEAN_JJ_KEEP_DAYS", 30)
+    if days < 0:
+        raise ValueError("AGENT_CLEAN_JJ_KEEP_DAYS must not be negative")
+    return time.time() - days * 86400
+
+
 def git_directory(path: str) -> str | None:
     """The Git directory owned by PATH, including a bare store, or None if PATH has none."""
     dot = os.path.join(path, ".git")
@@ -4627,8 +4643,8 @@ def external_worktree(path: str, candidate: str | None = None, logical: str | No
     return None
 
 
-def jj_workspaces(path: str, candidate: str | None = None) -> Keep | None:
-    """Keep a jj store with another workspace or one whose recorded root is outside CANDIDATE."""
+def jj_workspaces(path: str, candidate: str | None = None, *, check_age: bool = True) -> Keep | None:
+    """Keep a shared, unreadable or recently changed jj store."""
     repo = os.path.join(path, ".jj", "repo")
     try:
         try:
@@ -4655,21 +4671,29 @@ def jj_workspaces(path: str, candidate: str | None = None) -> Keep | None:
             return ("unknown", f"its jj workspace root cannot be read: {row!r}")
         if name != "default" or os.path.commonpath((root_candidate, os.path.realpath(root))) != root_candidate:
             return ("jj-workspace", f"its jj workspace {name} is at {root}")
+    if check_age:
+        try:
+            return folder_walk(repo, jj_keep_cutoff(), check_stores=False, recent_reason="jj-recent")
+        except (OSError, ValueError) as e:
+            return ("unknown", f"cannot check its jj store age: {e}")
     return None
 
 
-def folder_walk(top: str, cutoff: float) -> Keep | None:
-    """Read entries without following links before staging."""
+def folder_walk(top: str, cutoff: float, *, jj_cutoff: float | None = None, check_stores: bool = True,
+                recent_reason: str = "recent") -> Keep | None:
+    """Read entries without following links before staging, with the longer jj-store age where set."""
     try:
         first = os.lstat(top)
     except OSError as e:
         return ("unknown", f"cannot read {top}: {e}")
     if not stat.S_ISDIR(first.st_mode):
         return ("unknown", f"{top} is no longer a directory")
-    todo = [(top, first)]
+    todo = [(top, first, False)]
     DOING.now(f"stale-folders: checking changes in {top}", "entries")
     while todo:
-        path, seen = todo.pop()
+        path, seen, in_jj = todo.pop()
+        limit = min(cutoff, jj_cutoff) if in_jj and jj_cutoff is not None else cutoff
+        reason = "jj-recent" if in_jj and jj_cutoff is not None else recent_reason
         if BUDGET.spent():
             return BUDGET_KEEP
         if not PACER.tick():
@@ -4677,8 +4701,8 @@ def folder_walk(top: str, cutoff: float) -> Keep | None:
         DOING.count += 1
         if seen.st_dev != first.st_dev:
             return ("mount", f"a filesystem is mounted at {path}")
-        if max(seen.st_mtime, seen.st_ctime) >= cutoff:
-            return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
+        if max(seen.st_mtime, seen.st_ctime) >= limit:
+            return (reason, f"{path} changed within the configured age")
         if not stat.S_ISDIR(seen.st_mode):
             continue
         fd = -1
@@ -4691,8 +4715,8 @@ def folder_walk(top: str, cutoff: float) -> Keep | None:
             opened = os.fstat(fd)
             if not os.path.samestat(seen, opened):
                 return ("unknown", f"{path} changed while it was read")
-            if max(opened.st_mtime, opened.st_ctime) >= cutoff:
-                return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
+            if max(opened.st_mtime, opened.st_ctime) >= limit:
+                return (reason, f"{path} changed within the configured age")
             with os.scandir(fd) as entries:
                 for entry in entries:
                     if BUDGET.spent():
@@ -4704,23 +4728,29 @@ def folder_walk(top: str, cutoff: float) -> Keep | None:
                     name = os.path.join(path, entry.name)
                     if st.st_dev != first.st_dev:
                         return ("mount", f"a filesystem is mounted at {name}")
-                    if max(st.st_mtime, st.st_ctime) >= cutoff:
-                        return ("recent", f"{name} changed within AGENT_CLEAN_FOLDER_DAYS")
-                    if path != top and (stat.S_ISDIR(st.st_mode) or
-                                        (entry.name == ".git" and stat.S_ISLNK(st.st_mode))):
+                    store_entry = os.path.basename(path) == ".jj" and entry.name == "repo"
+                    if store_entry and stat.S_ISLNK(st.st_mode) and jj_cutoff is not None:
+                        return ("unknown", f"cannot check a symlinked jj store at {name}")
+                    child_in_jj = in_jj or (store_entry and stat.S_ISDIR(st.st_mode))
+                    child_limit = min(cutoff, jj_cutoff) if child_in_jj and jj_cutoff is not None else cutoff
+                    child_reason = "jj-recent" if child_in_jj and jj_cutoff is not None else recent_reason
+                    if max(st.st_mtime, st.st_ctime) >= child_limit:
+                        return (child_reason, f"{name} changed within the configured age")
+                    if check_stores and path != top and (stat.S_ISDIR(st.st_mode) or
+                                                        (entry.name == ".git" and stat.S_ISLNK(st.st_mode))):
                         if entry.name in (".git", "objects"):
                             why = external_worktree(path, top)
                         elif entry.name == ".jj":
-                            why = jj_workspaces(path, top)
+                            why = jj_workspaces(path, top, check_age=False)
                         else:
                             why = None
                         if why:
                             return why
                     if stat.S_ISDIR(st.st_mode):
-                        todo.append((name, st))
+                        todo.append((name, st, child_in_jj))
             after = os.fstat(fd)
-            if max(after.st_mtime, after.st_ctime) >= cutoff:
-                return ("recent", f"{path} changed within AGENT_CLEAN_FOLDER_DAYS")
+            if max(after.st_mtime, after.st_ctime) >= limit:
+                return (reason, f"{path} changed within the configured age")
         except OSError as e:
             return ("unknown", f"cannot walk {path}: {e}")
         finally:
@@ -4792,6 +4822,7 @@ def step_stale_folders(step: Step) -> None:
                     entries.append((root, entry.path))
 
     snapshots: dict[str, tuple[os.stat_result, float]] = {}
+    git_stores: dict[str, dict[str, str]] = {}
 
     def before(path: str) -> Keep | None:
         try:
@@ -4805,7 +4836,8 @@ def step_stale_folders(step: Step) -> None:
                        for base in (os.path.abspath(path), real)
                        for value in (target, resolved)):
                     return ("borrowed", f"its Git objects are borrowed by {borrower}")
-            why = jj_workspaces(path) or external_worktree(path) or folder_walk(path, cutoff)
+            why = (jj_workspaces(path, check_age=False) or external_worktree(path)
+                   or folder_walk(path, cutoff, jj_cutoff=jj_keep_cutoff()))
             if why:
                 return why
             end = os.lstat(path)
@@ -4815,7 +4847,7 @@ def step_stale_folders(step: Step) -> None:
                 return ("recent", "it changed while its age was checked")
             snapshots[path] = (end, cutoff)
             return None
-        except OSError as e:
+        except (OSError, ValueError) as e:
             return ("unknown", f"cannot check its age: {e}")
 
     def after(original: str, path: str) -> Keep | None:
@@ -4827,6 +4859,13 @@ def step_stale_folders(step: Step) -> None:
                 return ("unknown", "it was replaced after its age was checked")
             if current.st_mtime_ns != previous.st_mtime_ns or (path == original and current.st_ctime_ns != previous.st_ctime_ns):
                 return ("recent", "it changed after its age was checked")
+            if path != original:
+                for repo, logical in git_stores.get(original, {}).items():
+                    why = external_worktree(repo, original, logical)
+                    if why:
+                        if why[0] == "unknown":
+                            step.ok = False
+                        return why
         except (OSError, KeyError) as e:
             step.ok = False
             return ("unknown", f"cannot recheck its age: {e}")
@@ -4842,6 +4881,7 @@ def step_stale_folders(step: Step) -> None:
             if os.path.basename(path) == "objects" and os.path.basename(repo) == ".git":
                 return None
             logical = os.path.normpath(os.path.join(original, os.path.relpath(repo, staged)))
+            git_stores.setdefault(original, {})[repo] = logical
             why = external_worktree(repo, original, logical)
             if why and why[0] == "unknown":
                 step.ok = False

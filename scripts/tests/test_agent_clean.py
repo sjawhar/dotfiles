@@ -4643,7 +4643,8 @@ class InProcess(unittest.TestCase):
         # Every root setting is empty unless a test names its own (ROOT_SETTINGS): live_read is a scan
         # of the test's own making here, so a step that reached a default root would remove what this
         # machine's processes hold. A run of these tests against an older script did that to /tmp.
-        env = mock.patch.dict(os.environ, {"AGENT_CLEAN_USER": ME, "AGENT_CLEAN_TEMP_AGE": "0", "GIT_CONFIG_NOSYSTEM": "1",
+        env = mock.patch.dict(os.environ, {"AGENT_CLEAN_USER": ME, "AGENT_CLEAN_TEMP_AGE": "0",
+                                           "AGENT_CLEAN_JJ_KEEP_DAYS": "0", "GIT_CONFIG_NOSYSTEM": "1",
                                            "GIT_CONFIG_GLOBAL": "/dev/null", "AGENT_CLEAN_DISKS": "",
                                            "AGENT_CLEAN_LOCK": str(self.root / "agent-clean.lock"),
                                            "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure"),
@@ -8373,6 +8374,108 @@ class InProcess(unittest.TestCase):
             step, said = self.stale_folders(root)
         self.assertTrue(store.exists(), said)
         self.assertEqual(step.kept["jj-workspace"], 1, said)
+
+    def test_recent_jj_store_is_kept_when_default_root_looks_internal(self) -> None:
+        root = self.root / "folders"
+        old, recent = root / "old", root / "recent"
+        for store in (old, recent):
+            (store / ".jj" / "repo" / "deep").mkdir(parents=True)
+        changed = recent / ".jj" / "repo" / "deep" / "entry"
+        _ = changed.write_text("x", encoding="utf-8")
+        now = time.time()
+        os.utime(changed, (now + 2 * DAY, now + 2 * DAY))
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, f"default {self.origin(path)}\n", "")
+
+        with mock.patch.dict(os.environ, {}), mock.patch.object(self.m.time, "time", return_value=now + 31 * DAY), \
+                mock.patch.object(self.m, "as_owner", side_effect=jj):
+            _ = os.environ.pop("AGENT_CLEAN_JJ_KEEP_DAYS", None)
+            step, said = self.stale_folders(root)
+        self.assertTrue(recent.exists(), said)
+        self.assertFalse(old.exists(), said)
+        self.assertEqual(step.kept["jj-recent"], 1, said)
+
+    def test_jj_workspace_list_runs_only_before_staging(self) -> None:
+        root = self.root / "folders"
+        store = root / "store"
+        (store / ".jj" / "repo").mkdir(parents=True)
+        calls: list[str] = []
+
+        def jj(path: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+            calls.append(path)
+            return subprocess.CompletedProcess(args, 0, f"default {path}\n", "")
+
+        with mock.patch.object(self.m, "as_owner", side_effect=jj):
+            step, said = self.stale_folders(root)
+        self.assertFalse(store.exists(), said)
+        self.assertEqual(step.removed, 1, said)
+        self.assertEqual(calls, [str(store)], said)
+
+    def test_worktree_restored_during_freshness_retry_keeps_its_store(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        outside, aside = self.root / "outside", self.root / "aside"
+        self.locked_worktree(main, outside)
+        outside.rename(aside)
+        inode_walk = self.m.TreeWalk.go
+        scans: list[Any] = []
+        walked: list[bool] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if len(scans) == 2:
+                aside.rename(outside)
+            scan = self.m.Scan()
+            scan.finish()
+            scans.append(scan)
+            return scan
+
+        def slow_inode(walk: Any, held: Any, until: float) -> Any:
+            result = inode_walk(walk, held, until)
+            if not walked:
+                scans[-1].taken = time.monotonic() - 120
+                walked.append(True)
+            return result
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), \
+                mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=slow_inode):
+            step, said = self.stale_folders(root)
+        self.assertGreaterEqual(len(scans), 3, said)
+        self.assertTrue(main.exists() and outside.exists(), said)
+        self.assertEqual(step.kept["git-worktree"], 1, said)
+
+    def test_borrower_added_during_freshness_retry_keeps_its_source(self) -> None:
+        root = self.root / "folders"
+        main = self.pushed_clone(root / "main")
+        borrower = self.root / "borrower"
+        borrower.mkdir()
+        inode_walk = self.m.TreeWalk.go
+        scans: list[Any] = []
+        walked: list[bool] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if len(scans) == 2:
+                staged = self.staged()
+                self.assertEqual(len(staged), 1)
+                _ = (staged[0] / ".git" / "agent-workspace-borrowers").write_text(f"{borrower}\n", encoding="utf-8")
+            scan = self.m.Scan()
+            scan.finish()
+            scans.append(scan)
+            return scan
+
+        def slow_inode(walk: Any, held: Any, until: float) -> Any:
+            result = inode_walk(walk, held, until)
+            if not walked:
+                scans[-1].taken = time.monotonic() - 120
+                walked.append(True)
+            return result
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), \
+                mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=slow_inode):
+            step, said = self.stale_folders(root)
+        self.assertGreaterEqual(len(scans), 3, said)
+        self.assertTrue(main.exists(), said)
+        self.assertEqual(step.kept["borrowed"], 1, said)
 
     def test_stale_folders_fails_closed_when_a_root_glob_cannot_be_read(self) -> None:
         root = self.root / "folders"

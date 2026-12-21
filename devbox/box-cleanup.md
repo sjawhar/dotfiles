@@ -169,18 +169,24 @@ candidate keeps it if a worktree record names an existing path outside the candi
 read or validated. A recorded shared-clone borrower also keeps its source. The step checks Git
 alternates files in ordinary and bare repositories directly under the folder roots; it does not
 search other locations for unregistered borrowers. A jj store keeps the candidate if another
-workspace is registered, its recorded root lies outside the candidate, or the listing cannot be read
-(`test_stale_folder_keeps_a_nested_clone_with_an_external_worktree`,
-`test_stale_folders_keeps_a_recorded_shared_clone_donor`,
+workspace is registered, its recorded root lies outside the candidate, the listing cannot be read,
+or any entry in `.jj/repo` has changed within `AGENT_CLEAN_JJ_KEEP_DAYS` (30 days by default).
+The age is a grace period, not proof that no external workspace exists: jj can report an old root
+after a workspace is renamed. The jj list is read once before staging, so a workspace added between
+that query and removal may be missed
+(`test_stale_folders_keeps_a_recorded_shared_clone_donor`,
 `test_stale_folders_keeps_an_unregistered_alternates_donor`,
-`test_stale_folders_keeps_a_default_jj_workspace_outside_candidate`).
+`test_recent_jj_store_is_kept_when_default_root_looks_internal`).
 
 Before staging a remaining folder, `folder_walk` reads its entries with `lstat` without following
 symlinks, on its own filesystem, and stops at the first mtime or ctime less than
 `AGENT_CLEAN_FOLDER_DAYS` days old (default 2). An unreadable entry or a walk that exhausts the run's
 budget keeps the folder. The walk uses the same memory-pressure pacing as other walks. After staging,
-the existing inode walk checks age and Git registrations in that same pass; freshness retries do not
-repeat it (`test_stale_folders_keeps_a_recent_file_deep_inside`,
+the existing inode walk checks age and Git registrations in that same pass; each freshness attempt
+re-reads the Git worktree records and borrower ledgers it found, without repeating the inode walk
+(`test_worktree_restored_during_freshness_retry_keeps_its_store`,
+`test_borrower_added_during_freshness_retry_keeps_its_source`,
+`test_stale_folders_keeps_a_recent_file_deep_inside`,
 `test_stale_folder_keeps_a_file_changed_just_before_staging`). What an otherwise dead folder contains,
 including unpushed work, does not keep it
 (`test_stale_folders_removes_a_named_folder_and_unpushed_clone`).
