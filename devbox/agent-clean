@@ -1097,7 +1097,7 @@ class Scan:
                       hosts_of: Callable[[str, str], list[str] | None] | None = None,
                       foreign: bool = False, where: str | None = None) -> None:
         """Hold the stores named by the nearest workspace to a process-held handle."""
-        if not path.startswith("/") or path.endswith(" (deleted)"):
+        if not path.startswith("/"):
             return
         root = current = -1
         try:
@@ -1106,12 +1106,33 @@ class Scan:
                 current = os.open(link, os.O_PATH | os.O_CLOEXEC)
             except (FileNotFoundError, ProcessLookupError):
                 return  # the existing link check decides whether a vanished process or fd is a problem
-            if not stat.S_ISDIR(os.fstat(current).st_mode):
-                name = where if foreign else path.removesuffix(" (deleted)")
+            held = os.fstat(current)
+            if held.st_nlink == 0:
+                if not stat.S_ISDIR(held.st_mode):
+                    return
+                name = where if foreign else path
+                if foreign and name is not None and path.endswith(" (deleted)") and not name.endswith(" (deleted)"):
+                    name += " (deleted)"
                 if name is None:
                     name = os.readlink(f"/proc/self/fd/{current}")
-                    if name.endswith(" (deleted)"):
+                    try:
+                        named = os.stat(name)
+                    except (FileNotFoundError, NotADirectoryError):
                         return
+                    if not os.path.samestat(held, named):
+                        return
+                else:
+                    named_fd, rest = walk_from(root, root, name, thread)
+                    try:
+                        if rest or not os.path.samestat(held, os.fstat(named_fd)):
+                            return
+                    finally:
+                        os.close(named_fd)
+            self.reached.setdefault((held.st_dev, held.st_ino), path)
+            if not stat.S_ISDIR(held.st_mode):
+                name = where if foreign else path
+                if name is None:
+                    name = os.readlink(f"/proc/self/fd/{current}")
                     if not name.startswith("/"):
                         raise ValueError(f"cannot place the parent of {path} in its process root")
                     os.close(root)

@@ -245,11 +245,12 @@ class AgentClean(unittest.TestCase):
             (task / "root").symlink_to(thread_root)
         return proc
 
-    def workspace_process_scan(self, workspace: Path, how: str, *, follow_workspace: bool = True) -> Any:
+    def workspace_process_scan(self, workspace: Path, how: str, *, follow_workspace: bool = True,
+                               directory: str = "sub", filename: str = "open") -> Any:
         """Scan one synthetic process whose cwd, root or open file is inside WORKSPACE."""
-        inside = workspace / "sub"
+        inside = workspace / directory
         inside.mkdir(exist_ok=True)
-        file = inside / "open"
+        file = inside / filename
         _ = file.write_text("x", encoding="utf-8")
         proc = self.fake_proc(4242, name=f"proc-{how}-{follow_workspace}", cwd=inside if how == "cwd" else Path("/"),
                               files=(file,) if how == "file" else (), thread_root=inside if how == "root" else None)
@@ -274,6 +275,53 @@ class AgentClean(unittest.TestCase):
                 scan = self.workspace_process_scan(workspace, how)
                 self.assertFalse(scan.problems, scan.problems)
                 self.assertIsNotNone(scan.user_of(str(store)), how)
+
+    def test_live_workspace_paths_named_deleted_still_hold_their_store(self) -> None:
+        store = self.root / "store" / ".jj" / "repo"
+        store.mkdir(parents=True)
+        workspace = self.root / "external"
+        (workspace / ".jj").mkdir(parents=True)
+        _ = (workspace / ".jj" / "repo").write_text(os.path.relpath(store, workspace / ".jj") + "\n", encoding="utf-8")
+        for how in ("cwd", "root", "file"):
+            with self.subTest(how=how):
+                directory = "working (deleted)" if how != "file" else "sub"
+                filename = "open (deleted)" if how == "file" else "open"
+                scan = self.workspace_process_scan(workspace, how, directory=directory, filename=filename)
+                held_path = workspace / directory / filename if how == "file" else workspace / directory
+                self.assertGreater(os.stat(held_path).st_nlink, 0)
+                self.assertFalse(scan.problems, scan.problems)
+                self.assertIsNotNone(scan.user_of(str(store)), how)
+
+    def test_live_directory_named_deleted_is_held_by_its_inode(self) -> None:
+        directory = self.root / "working (deleted)"
+        directory.mkdir()
+        scan = self.workspace_process_scan(directory, "cwd", directory=".")
+        st = os.stat(directory)
+        self.assertGreater(st.st_nlink, 0)
+        self.assertFalse(scan.problems, scan.problems)
+        self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+
+    def test_real_process_in_directory_named_deleted_holds_its_workspace_store(self) -> None:
+        store = self.root / "store" / ".jj" / "repo"
+        store.mkdir(parents=True)
+        workspace = self.root / "external"
+        (workspace / ".jj").mkdir(parents=True)
+        _ = (workspace / ".jj" / "repo").write_text(os.path.relpath(store, workspace / ".jj") + "\n", encoding="utf-8")
+        inside = workspace / "working (deleted)"
+        inside.mkdir()
+        process = subprocess.Popen(["sleep", "infinity"], cwd=inside)
+        self.addCleanup(process.wait, CHILD_SECONDS)
+        self.addCleanup(process.kill)
+        link = f"/proc/{process.pid}/cwd"
+        name = os.readlink(link)
+        self.assertTrue(name.endswith(" (deleted)"), name)
+        self.assertGreater(os.stat(link).st_nlink, 0)
+        m = load_agent_clean()
+        scan = m.Scan()
+        scan.add_workspace(name, link, f"/proc/{process.pid}")
+        scan.finish()
+        self.assertFalse(scan.problems, scan.problems)
+        self.assertIsNotNone(scan.user_of(str(store)))
 
     @unittest.skipUnless(shutil.which("jj"), "needs jj")
     def test_live_renamed_default_jj_workspace_holds_its_store(self) -> None:
@@ -4169,6 +4217,95 @@ class HostScan(unittest.TestCase):
                         scan = m.Scan()
                         scan.add_workspace(name, link, "/proc/self", foreign=foreign)
                         self.assertEqual(scan.problems, [])
+            finally:
+                os.close(fd)
+
+    def test_zero_link_directory_still_named_is_not_treated_as_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            inside = workspace / "working (deleted)"
+            inside.mkdir(parents=True)
+            store = Path(tmp) / "store"
+            store.mkdir()
+            (workspace / ".jj").mkdir()
+            _ = (workspace / ".jj" / "repo").write_text(str(store) + "\n", encoding="utf-8")
+            fd = os.open(inside, os.O_PATH | os.O_DIRECTORY)
+            real_fstat = os.fstat
+            actual = real_fstat(fd)
+
+            def no_links(handle: int) -> os.stat_result:
+                st = real_fstat(handle)
+                if os.path.samestat(st, actual):
+                    fields = list(st)
+                    fields[3] = 0
+                    return os.stat_result(fields)
+                return st
+
+            try:
+                m = load_agent_clean()
+                scan = m.Scan()
+                with mock.patch.object(m.os, "fstat", side_effect=no_links):
+                    scan.add_workspace(str(inside), f"/proc/self/fd/{fd}", "/proc/self")
+                scan.finish()
+                self.assertFalse(scan.problems, scan.problems)
+                self.assertIsNotNone(scan.user_of(str(store)))
+            finally:
+                os.close(fd)
+
+    def test_zero_link_named_directory_is_resolved_in_its_process_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            view = Path(tmp) / "view"
+            workspace = view / "workspace" / "active"
+            inside = workspace / "working (deleted)"
+            inside.mkdir(parents=True)
+            store = view / "workspace" / "store"
+            store.mkdir()
+            (workspace / ".jj").mkdir()
+            _ = (workspace / ".jj" / "repo").write_text("/workspace/store\n", encoding="utf-8")
+            proc = self.real_mount_proc(Path(tmp) / "proc", inside, Path("/dev/null"), "0")
+            thread = proc / "4242"
+            (thread / "root").unlink()
+            (thread / "root").symlink_to(view)
+            actual = os.stat(inside)
+            real_fstat = os.fstat
+
+            def no_links(handle: int) -> os.stat_result:
+                st = real_fstat(handle)
+                if os.path.samestat(st, actual):
+                    fields = list(st)
+                    fields[3] = 0
+                    return os.stat_result(fields)
+                return st
+
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+                m = load_agent_clean()
+            scan = m.Scan()
+            with mock.patch.object(m.os, "fstat", side_effect=no_links):
+                scan.add_workspace(str(inside), str(thread / "cwd"), str(thread), foreign=True,
+                                   where="/workspace/active/working")
+            self.assertFalse(scan.problems, scan.problems)
+            self.assertIn((os.stat(store).st_dev, os.stat(store).st_ino), scan.inodes)
+
+    def test_unlinked_directory_handle_does_not_hold_its_former_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            inside = workspace / "gone"
+            inside.mkdir(parents=True)
+            store = Path(tmp) / "store"
+            store.mkdir()
+            (workspace / ".jj").mkdir()
+            _ = (workspace / ".jj" / "repo").write_text(str(store) + "\n", encoding="utf-8")
+            fd = os.open(inside, os.O_PATH | os.O_DIRECTORY)
+            try:
+                inside.rmdir()
+                self.assertEqual(os.fstat(fd).st_nlink, 0)
+                link = f"/proc/self/fd/{fd}"
+                m = load_agent_clean()
+                scan = m.Scan()
+                scan.add_workspace(os.readlink(link), link, "/proc/self")
+                scan.finish()
+                self.assertFalse(scan.problems, scan.problems)
+                self.assertIsNone(scan.user_of(str(store)))
             finally:
                 os.close(fd)
 

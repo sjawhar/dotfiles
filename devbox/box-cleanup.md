@@ -41,8 +41,10 @@ workspaces, as described below. Whatever its age, a step keeps:
   exiting during the read, and a live thread that cannot be read makes the scan incomplete;
 - **stores used by a live workspace**: for each process's working directory, root and open or mapped
   file, `Scan.add_workspace` walks up to the nearest workspace marker. A `.jj/repo` pointer holds
-  its store; a `.git` file holds its Git common directory
-  (`test_process_paths_hold_a_jj_workspace_store`,
+  its store; a `.git` file holds its Git common directory. A handle is not treated as unlinked from
+  a `(deleted)` name alone; a zero-link directory is skipped only when its name no longer resolves to
+  that inode (`test_live_workspace_paths_named_deleted_still_hold_their_store`,
+  `test_zero_link_directory_still_named_is_not_treated_as_deleted`,
   `test_process_paths_hold_a_git_worktrees_common_dir`,
   `test_process_workspace_lookup_stops_at_the_nearest_marker`);
 - **a live unix socket's directory**: the path every bound socket in `/proc/<pid>/net/unix` shows (an
