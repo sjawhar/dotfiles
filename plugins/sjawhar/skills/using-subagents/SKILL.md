@@ -43,7 +43,7 @@ Rule 1 binds your own calls too whenever your cwd is not the tree you edit: chec
 - Address each message to one agent or session, never a broadcast: every working lane is interrupted, and lanes given different broadcasts act on contradictory instructions.
 - A message's `at` stamp is when it was sent, and delivery lags.
 - A subagent runs inside its parent's process, so a parent that finishes ends every child it still has, with no notice. Dispatch a lane that waits on an external job (a Kubernetes Job, a long build) at top level, never under an agent about to report, and do not finish while a child of yours still waits. `read proc://` no longer listing a lane is the only sign it died.
-- Push a branch after every reviewed task, and keep no subagent's work unpushed past its own task: a branch only in a working copy is one bad command from gone.
+- Commit each reviewed task at once, in a described commit, and push its branch as `opening-a-pr` step 10 says. Push before you leave the workspace: a branch only in a working copy is one bad command from gone.
 
 ## When a lane reports
 

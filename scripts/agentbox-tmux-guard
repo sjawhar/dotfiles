@@ -109,10 +109,22 @@ SHELL_RUNNER_VALUE_FLAGS = ("-c", "-d", "-t")
 # Commands that hand the SERVER a tmux command to run later, or in another session, where the
 # marker cannot follow: the environment of an if-shell condition is not the environment of its
 # branch, and a binding or a hook outlives the box that installed it. Refused (INFRA-1538).
+# if-shell is judged whole instead (if_shell_allowed), and only claude-envoy's guarded write,
+# which starts no shell and makes no pane of its own, passes.
 NESTED_TMUX_COMMANDS = (
-    "if-shell", "if", "bind-key", "bind", "set-hook", "confirm-before", "confirm",
+    "bind-key", "bind", "set-hook", "confirm-before", "confirm",
     "command-prompt", "display-menu", "menu",
 )
+# The condition an if-shell -F may have: every `#` opens `&&:`, `||:`, `==:`, `!=:` or `!:`, whose
+# operands tmux 3.8 expands once, or a plain variable, and no `;` chains modifiers. A format starts
+# a shell through `#(`, and through a modifier that expands a value or an argument a second time
+# (E, T, and s, whose arguments format.c expands twice), which can build a `#(` out of text
+# holding none.
+COMPARING_CONDITION = re.compile(r"(?:[^#;]|#\{(?:&&:|\|\|:|==:|!=:|!:|[a-z_]+\}))*")
+# Text tmux's command parser (cmd-parse.y) reads as plain words split at whitespace and `;`.
+PLAIN_BRANCH = re.compile(r"[A-Za-z0-9_%@.,:/+; \t-]+")
+# The one word starting with `%` that parser takes as a word, not a directive: a pane id.
+PANE_WORD = re.compile(r"%[%0-9]*")
 
 
 def log(line: str) -> None:
@@ -171,7 +183,90 @@ def refuse_nested(word: str) -> None:
         "  eventually makes would run as the person whose server it is (dispatch://INFRA-1538),\n"
         "  and a key binding or a hook a box installs outlives the box.\n"
         "  Instead: run the work in a pane of your own now — `tmux new-window -d <command>`,\n"
-        "  which this relay marks — and read it back with capture-pane.")
+        "  which this relay marks — and read it back with capture-pane. An if-shell passes only\n"
+        "  with -F, a condition that compares plain format variables (#{==:#{pane_id},%1}), and\n"
+        "  branches of send-keys and display-message.")
+
+
+def if_shell_allowed(args: list[str]) -> bool:
+    """Whether a box's if-shell, given the arguments after its command word as tmux reads them,
+    is claude-envoy's guarded write: the rule of ~/.dotfiles/shims/tmux's if_shell_allowed.
+
+    tmux 3.8 reads `if-shell [-bF] [-t pane] condition command [command]` (cmd-if-shell.c, flags
+    as arguments.c's args_parse reads them). -F makes the condition a format, not a shell
+    command, and the condition must be a COMPARING_CONDITION. tmux 3.8 expands nothing in a pane
+    target: a `#` there is refused only to keep the form narrow. Each branch must be a list of
+    send-keys and display-message commands."""
+    index, format_condition = 0, False
+    while index < len(args):
+        word = args[index]
+        if not word.startswith("-") or word == "-":
+            break
+        index += 1
+        if word == "--":
+            break
+        flags = word[1:]
+        while flags:
+            flag, flags = flags[0], flags[1:]
+            if flag == "F":
+                format_condition = True
+            elif flag == "t":
+                if not flags:
+                    if index == len(args):
+                        return False
+                    flags, index = args[index], index + 1
+                if "#" in flags:
+                    return False
+                break
+            elif flag != "b":
+                return False
+    positional = args[index:]
+    if not format_condition or len(positional) not in (2, 3):
+        return False
+    if not COMPARING_CONDITION.fullmatch(positional[0]):
+        return False
+    return all(if_shell_branch_allowed(branch) for branch in positional[1:])
+
+
+def if_shell_branch_allowed(branch: str) -> bool:
+    """Whether tmux's command parser reads BRANCH as one or more send-keys and display-message
+    commands and nothing else. Only plain words pass: no quote, escape, variable, tilde, block,
+    comment or format (`#`), no `=`, which makes a leading word an assignment to the server's
+    global environment, and no `%` word other than a pane id, since `%if` and the rest are
+    directives. send-keys may not take -X, a copy-mode command (copy-pipe runs a shell), -K,
+    which runs a client's key bindings, or -M and -c, which serve those; its template is
+    "c:FHKlMN:Rt:X". A send-keys into a pane in copy mode still runs that mode's key binding,
+    as a top-level send-keys, which this relay passes, already does."""
+    if not PLAIN_BRANCH.fullmatch(branch):
+        return False
+    commands = 0
+    for command in branch.split(";"):
+        words = command.split()
+        if not words:
+            continue
+        commands += 1
+        if any(word.startswith("%") and not PANE_WORD.fullmatch(word) for word in words):
+            return False
+        if words[0] in ("display-message", "display"):
+            continue
+        if words[0] not in ("send-keys", "send"):
+            return False
+        # The flags before the first key, as tmux reads them; a key may itself start with `-`.
+        index = 1
+        while index < len(words):
+            word = words[index]
+            index += 1
+            if not word.startswith("-") or word in ("-", "--"):
+                break
+            flags = word[1:]
+            while flags:
+                flag, flags = flags[0], flags[1:]
+                if flag in "Nt":
+                    index += 0 if flags else 1
+                    break
+                if flag not in "FHlR":
+                    return False
+    return commands > 0
 
 
 def tmux_bin() -> str:
@@ -413,6 +508,8 @@ def mark_new_panes(args: list[str]) -> list[str]:
         index += 1
     starts_command = True
     awaiting_shell_command = False
+    if_shell: str | None = None  # the if-shell command word whose arguments are being read
+    if_shell_args: list[str] = []
     rest = args[index:]
     position = 0
     while position < len(rest):
@@ -425,6 +522,15 @@ def mark_new_panes(args: list[str]) -> list[str]:
         else:
             ends_command, word = False, arg
         if starts_command and word:
+            if "if-shell".startswith(word):
+                # Read to the end of the command, then judged whole (if_shell_allowed); tmux
+                # takes any unambiguous prefix, and only if-shell starts with `i`.
+                if ends_command:
+                    refuse_nested(word)
+                if_shell, if_shell_args = word, []
+                out.append(arg)
+                starts_command = False
+                continue
             if any(name.startswith(word) for name in NESTED_TMUX_COMMANDS):
                 refuse_nested(word)
             if any(name.startswith(word) for name in PANE_CREATORS):
@@ -439,6 +545,20 @@ def mark_new_panes(args: list[str]) -> list[str]:
                 awaiting_shell_command = not ends_command
                 starts_command = ends_command
                 continue
+        if if_shell is not None:
+            # tmux drops an argument that is only the `;` ending the command, and reads a
+            # trailing `\;` as a literal `;`.
+            if not ends_command and arg.endswith("\\;"):
+                if_shell_args.append(arg[:-2] + ";")
+            elif not ends_command or word:
+                if_shell_args.append(word)
+            out.append(arg)
+            if ends_command:
+                if not if_shell_allowed(if_shell_args):
+                    refuse_nested(if_shell)
+                if_shell = None
+            starts_command = ends_command
+            continue
         if awaiting_shell_command and not ends_command:
             if "C" in arg[1:] and arg.startswith("-"):
                 # run-shell -C: the argument is a tmux command the server runs, not a shell
@@ -460,6 +580,8 @@ def mark_new_panes(args: list[str]) -> list[str]:
         if ends_command:
             awaiting_shell_command = False
         starts_command = ends_command
+    if if_shell is not None and not if_shell_allowed(if_shell_args):
+        refuse_nested(if_shell)
     return out
 
 

@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
-# sami-devbox-model-routes: (sami-devbox only) route omp's cross-family agents and the review and oracle roles to
-# GPT-6.1 Sol through the model gateway, and keep the implementation roles on config.yml's Codex-then-Claude.
+# sami-devbox-model-routes: (sami-devbox only) declare the model gateway's Flex tiers of GPT-6.1 Sol and
+# the Daybreak names of GPT-6.2 Sol and GPT-6.3 Astra in omp/models.local.yml, and keep
+# omp/config.local.yml from routing any OpenAI role or agent itself, so omp/config.yml's order holds:
+# the Daybreak name on the gateway, then the Codex subscription, then the plain model on API credits.
 # Run by devbox/sami-devbox-provision at step install, after install.sh's models.yml build and
 # once mise has installed yq; safe to run again (dispatch://INFRA-993).
 #
-# sami-devbox has held Sami's ChatGPT (Codex) login since 2026-11-11 00:53Z, so the implementation
-# roles run on the Codex subscription and fall to Claude on the gateway only when Codex refuses
-# (measured 00:53Z: a fresh deep subagent served by openai-codex/gpt-5.6-terra). Without that
-# login a Codex turn goes straight to Claude. The gateway serves GPT-6.1 Sol to the dev-box@ ID
-# token (team box), per token. Sami's decision of 2026-11-11
-# (dispatch://INFRA-2212/ask/7aea7dfe-7b75-48a3-ae31-f2573aaeea2c): the implementation roles use
-# Codex then Claude, never the per-token OpenAI API; only the cross-family agents stay on Sol. From
-# 2026-11-03 20:55Z to then this script put slow and deep on gateway Sol at xhigh too, and that
-# route cost $13,112 of OpenAI on 11-06..11-08.
+# sami-devbox has held Sami's ChatGPT (Codex) login since 2026-11-11 00:53Z. Sami, 2026-12-18 20:16Z
+# (dispatch://SAMI-11/ask/823180dc-eb24-40ff-9b9b-af7d9a91fc6b, dispatch://SAMI-12): "use my codex
+# subscription first and fallback on openai credits afterward (for openai models)". Sami, 2026-12-21
+# 02:51Z (dispatch://INFRA-3905/comment/b91a1fc2-cd68-4159-b920-4d931b445f31): "we have daybreak red now
+# so we should be using the -cyber variants of all available GPT models", which the subscription does
+# not serve, so omp/config.yml's roles, agents and OpenAI chains lead on the gateway's Daybreak name,
+# then Codex, then API credits; here every `openai/` link is the gateway, per token, billed to team box.
+# This replaces the routes this script wrote from 2026-11-03: the review and
+# oracle roles and the sol, astra, astra-api and gpt-api agents on the gateway's Sol before the
+# subscription, and (until Sami's 2026-11-11 answer,
+# dispatch://INFRA-2212/ask/7aea7dfe-7b75-48a3-ae31-f2573aaeea2c) slow and deep too.
 #
 # The gateway is reached only through omp's built-in provider ids (dispatch://INFRA-5923): the `openai`
 # entry of omp/models.local.yml holds the gateway's /v1 and the box's per-call token, and omp's catalog
 # rows of `openai` go there. This script:
 #   1. in omp/models.local.yml, makes sure that `openai` entry declares the gateway's two Flex tiers of
-#      GPT-6.1 Sol, `gpt-6.1-sol-flex` and `gpt-6.1-sol-flex-only`, which omp's catalog lacks, each with
-#      its own baseUrl and api so the entry's baseUrl still applies to every catalog row, and sets each
-#      one's contextWindow to 922000, OpenAI's input limit for GPT-6.1 Sol (omp/models.yml says why);
-#   2. in omp/config.local.yml, points the review and oracle roles at the Flex tier then the standard
-#      tier (`openai/gpt-6.1-sol-flex`, `openai/gpt-6.1-sol`), and the cross-family sol, astra,
-#      astra-api and gpt-api agents at `openai/gpt-6.1-sol`. These selectors live in that machine-local
-#      file, never in omp/config.yml, so a machine without the gateway never resolves them to a
-#      per-token OpenAI key. It removes any slow or deep role, so those take config.yml's Codex models
-#      and their Claude fallback;
+#      GPT-6.1 Sol, `gpt-6.1-sol-flex` and `gpt-6.1-sol-flex-only`, which omp's catalog lacks, and the
+#      Daybreak names `gpt-6.2-sol-daybreak` and `gpt-6.3-astra-daybreak`, which the gateway lists with
+#      no reasoning field (omp/models.local.yml says why that needs a row), each with its own baseUrl and
+#      api so the entry's baseUrl still applies to every catalog row, and sets each Flex tier's
+#      contextWindow to 922000, OpenAI's input limit for GPT-6.1 Sol (omp/models.yml says why);
+#   2. in omp/config.local.yml, removes the slow, deep, review and oracle roles, the sol, astra,
+#      astra-api and gpt-api agent overrides, the `openai-codex/` chain keys and the openai/gpt-6.1-sol,
+#      openai/gpt-6-astra and openai/gpt-5.6-terra chain keys, so each takes config.yml's, and sends
+#      the openai/gpt-6.1-sol-flex key, which only this box's models declare, to GPT-6.2 Sol, Daybreak
+#      name first (dispatch://INFRA-3905);
 #   3. rebuilds ~/.omp/agent/models.yml with scripts/omp-models-build, so a new omp reads it.
 set -euo pipefail
 
@@ -40,9 +45,6 @@ url="$(yq -r '.providers.openai.baseUrl // ""' "$models")"
 [[ -n "$url" ]] || { echo "sami-devbox-model-routes: no openai baseUrl in $models" >&2; exit 1; }
 key="$(yq -r '.providers.openai.apiKey // ""' "$models")"
 [[ "$key" == '!'* ]] || { echo "sami-devbox-model-routes: openai's apiKey in $models is not a !command" >&2; exit 1; }
-
-SOL=openai/gpt-6.1-sol
-FLEX=openai/gpt-6.1-sol-flex
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -63,15 +65,33 @@ for id in gpt-6.1-sol-flex gpt-6.1-sol-flex-only; do
     ' "$tmp/models.yml"
     ID="$id" yq -i '(.providers.openai.models[] | select(.id == strenv(ID)) | .contextWindow) = 922000' "$tmp/models.yml"
 done
+# The Daybreak names (dispatch://INFRA-9292): GPT-6.2 Sol and GPT-6.3 Astra in OpenAI project
+# astra-preview, at the base model's price and limits (the gateway's /model/info rows). Each is added
+# only when the entry lacks it.
+while read -r id input cost; do
+    ID="$id" INPUT="$input" COST="$cost" URL="$url" yq -i '
+        (select([.providers.openai.models[]? | select(.id == strenv(ID))] | length == 0)
+            | .providers.openai.models) += [{
+                "id": strenv(ID), "name": strenv(ID), "api": "openai-responses", "baseUrl": strenv(URL),
+                "reasoning": true, "input": (strenv(INPUT) | split(",")), "contextWindow": 922000,
+                "maxTokens": 128000, "cost": (strenv(COST) | from_json),
+                "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]}}]
+    ' "$tmp/models.yml"
+done <<'EOF'
+gpt-6.2-sol-daybreak text {"input":2,"output":10,"cacheRead":0.1,"cacheWrite":2.5}
+gpt-6.3-astra-daybreak text,image {"input":8,"output":40,"cacheRead":0.4,"cacheWrite":10}
+EOF
 
-SOL="$SOL" FLEX="$FLEX" yq -i '
-    del(.modelRoles.slow) | del(.modelRoles.deep) |
-    .modelRoles.review = [strenv(FLEX) + ":xhigh", strenv(SOL) + ":xhigh"] |
-    .modelRoles.oracle = [strenv(FLEX) + ":high", strenv(SOL) + ":high"] |
-    .task.agentModelOverrides.sol = strenv(SOL) + ":xhigh" |
-    .task.agentModelOverrides.astra = strenv(SOL) + ":xhigh" |
-    .task.agentModelOverrides["astra-api"] = strenv(SOL) + ":xhigh" |
-    .task.agentModelOverrides["gpt-api"] = strenv(SOL) + ":xhigh"
+yq -i '
+    del(.modelRoles.slow) | del(.modelRoles.deep) | del(.modelRoles.review) | del(.modelRoles.oracle) |
+    del(.task.agentModelOverrides.sol) | del(.task.agentModelOverrides.astra) |
+    del(.task.agentModelOverrides["astra-api"]) | del(.task.agentModelOverrides["gpt-api"]) |
+    del(.retry.fallbackChains["openai-codex/gpt-6.1-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6-astra"]) |
+    del(.retry.fallbackChains["openai-codex/gpt-6.2-sol"]) | del(.retry.fallbackChains["openai-codex/gpt-6.3-astra"]) |
+    del(.retry.fallbackChains["openai/gpt-6.2-sol-daybreak"]) | del(.retry.fallbackChains["openai/gpt-6.3-astra-daybreak"]) |
+    del(.retry.fallbackChains["openai/gpt-6.1-sol"]) | del(.retry.fallbackChains["openai/gpt-6-astra"]) |
+    del(.retry.fallbackChains["openai/gpt-5.6-terra"]) |
+    .retry.fallbackChains["openai/gpt-6.1-sol-flex"] = ["openai/gpt-6.2-sol-daybreak", "openai-codex/gpt-6.2-sol", "openai/gpt-6.2-sol"]
 ' "$tmp/config.yml"
 
 # Install by mv, keeping each file's mode; only a changed file moves.
@@ -82,4 +102,4 @@ cmp -s "$tmp/config.yml" "$config" || mv "$tmp/config.yml" "$config"
 
 out="${OMP_AGENT_DIR:-$HOME/.omp/agent}/models.yml"
 echo "sami-devbox-model-routes: openai: $(yq -r '[.providers.openai.models[].id] | join(" ")' "$out") at $url"
-yq -r '"review=" + (.modelRoles.review | join(",")) + " oracle=" + (.modelRoles.oracle | join(",")) + " sol=" + .task.agentModelOverrides.sol + " astra=" + .task.agentModelOverrides.astra + " slow=" + (.modelRoles.slow // "config.yml") + " deep=" + (.modelRoles.deep // "config.yml")' "$config"
+yq -r '"OpenAI roles, agents and chain keys config.local.yml still sets (want none): " + ([.modelRoles.slow, .modelRoles.deep, .modelRoles.review, .modelRoles.oracle, .task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .retry.fallbackChains["openai-codex/gpt-6.1-sol"], .retry.fallbackChains["openai-codex/gpt-6-astra"], .retry.fallbackChains["openai-codex/gpt-6.2-sol"], .retry.fallbackChains["openai-codex/gpt-6.3-astra"], .retry.fallbackChains["openai/gpt-6.2-sol-daybreak"], .retry.fallbackChains["openai/gpt-6.3-astra-daybreak"], .retry.fallbackChains["openai/gpt-6.1-sol"], .retry.fallbackChains["openai/gpt-6-astra"], .retry.fallbackChains["openai/gpt-5.6-terra"]] | map(select(. != null)) | length | tostring) + "; openai/gpt-6.1-sol-flex falls to " + (.retry.fallbackChains["openai/gpt-6.1-sol-flex"] | to_json(0))' "$config"

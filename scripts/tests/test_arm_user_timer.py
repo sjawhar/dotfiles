@@ -5,7 +5,8 @@ and leave alone a timer someone stopped on purpose.
 Technique: `systemctl` and `systemd-detect-virt` are stubs first on PATH. The systemctl stub logs
 each call, answers `list-timers` with $STUB_LISTED, so a test can make the timer register or not,
 and answers the unit's state from $STUB_ENABLED (an is-enabled word) and $STUB_ACTIVE (an is-active
-word) until an `enable --now` succeeds, then enabled and active. HOME is a scratch directory
+word) until an `enable --now` succeeds, then enabled and active. `enable --now` exits
+$STUB_ENABLE_EXIT and prints $STUB_ENABLE_STDERR on stderr. HOME is a scratch directory
 holding the ~/.dotfiles units.
 """
 
@@ -29,10 +30,15 @@ enabled="${STUB_ENABLED:-not-found}" active="${STUB_ACTIVE:-inactive}"
 if [[ -e "$STUB_LOG.armed" ]]; then enabled=enabled active=active; fi
 case "$*" in
     "--user enable --now "*)
+        [[ -z "${STUB_ENABLE_STDERR:-}" ]] || echo "$STUB_ENABLE_STDERR" >&2
         [[ "${STUB_ENABLE_EXIT:-0}" != 0 ]] || : >"$STUB_LOG.armed"
         exit "${STUB_ENABLE_EXIT:-0}" ;;
     "--user is-enabled "*) [[ "$*" == *--quiet* ]] || echo "$enabled"; [[ "$enabled" == enabled ]] ;;
-    "--user is-active "*) [[ "$*" == *--quiet* ]] || echo "$active"; [[ "$active" == active ]] ;;
+    "--user is-active "*)
+        # STUB_INACTIVE_UNITS: units that answer inactive whatever STUB_ACTIVE says (a timer active
+        # while its oneshot service is between runs).
+        [[ " ${STUB_INACTIVE_UNITS:-} " != *" ${*: -1} "* ]] || active=inactive
+        [[ "$*" == *--quiet* ]] || echo "$active"; [[ "$active" == active ]] ;;
     "--user list-timers --all "*) printf '%s' "$STUB_LISTED" ;;
     "--user show -p NextElapseUSecRealtime --value "*) echo "Thu 2026-10-01 00:00:00 UTC" ;;
     "--user show -p MainPID --value "*) echo 4242 ;;

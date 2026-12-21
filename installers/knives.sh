@@ -8,8 +8,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 #
 # repos.toml names repositories by their upstream remote, not by path, so one
 # registry serves every machine: knives finds each checkout by its remotes and
-# reports one that is absent here as `not on this machine`. `knives register`
-# prints a paste-ready entry for the checkout you stand in.
+# reports one that is absent here as `not on this machine`. `knives register`,
+# run in a checkout, adds its entry to knives/repos.toml, the file the copy below is rendered from.
 # scripts/knives-registry-render renders knives/repos.toml into ~/.config/knives/repos.toml;
 # scripts/dotfiles-follow and scripts/dotfiles-sync run it too, so a merge reaches the copy.
 "${DOTFILES_DIR}/scripts/knives-registry-render"

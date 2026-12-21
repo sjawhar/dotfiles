@@ -23,6 +23,10 @@ workspaces = "~/.worktrees/hawk"
 upstream = "https://github.com/jj-vcs/jj"
 origin = "https://github.com/sjawhar/jj"
 ledger = "sjawhar/.knives-ledger"
+# Without its own `workspaces`, the release claim on `sami` opens its workspace at ~/src/sami,
+# which is a clone of theorem-labs/sami, and `knives start sami` refuses (found 2026-12-19,
+# INFRA-759, as with cosmic-comp below). Existing claims keep their original location.
+workspaces = "~/.worktrees/jj"
 
 [repos.k8s-sandbox]
 upstream = "https://github.com/UKGovernmentBEIS/inspect_k8s_sandbox"
@@ -324,6 +328,21 @@ upstream = "https://github.com/FreeMixer/plugin-hostd"
 origin = "https://github.com/sjawhar/plugin-hostd"
 ledger = "sjawhar/.knives-ledger"
 
+[repos.pulumi]
+upstream = "https://github.com/pulumi/pulumi.git"
+# Work branches and upstream PR heads live on Sami's personal fork, so maintainers can push to them; releases are cut and consumed on theorem-labs/pulumi (Sami, dispatch://INFRA-5373/comment/f8ea60cf-e41e-46c9-893f-3c479c9ee2d2).
+origin = "https://github.com/sjawhar/pulumi.git"
+release = "https://github.com/theorem-labs/pulumi.git"
+base = "master"
+ledger = "sjawhar/.knives-ledger"
+# The consumer is theorem-labs/agent-infra: the replace lines of its go.mod files pin a release of this fork. It is no `consumers` entry, because knives reads no go.mod.
+forbidden = ["INFRA-"]
+
+# The v3.268.0 line, agent-infra's pin. Cuts are release/v3.268/YYYY-MM-DD[.N], selected with --series v3.268. The base is a branch at the v3.268.0 tag's commit 128d3f2e.
+[repos.pulumi.series."v3.268"]
+base = "base/v3.268.0"
+base_remote = "origin"
+
 [repos.pulumi-docker-build]
 upstream = "https://github.com/pulumi/pulumi-docker-build"
 origin = "https://github.com/sjawhar/pulumi-docker-build"
@@ -419,3 +438,25 @@ upstream = "https://github.com/CoqHott/univalent_parametricity"
 origin = "https://github.com/theorem-labs/univalent_parametricity"
 base = "master"
 ledger = "sjawhar/.knives-ledger"
+
+[repos.nats-server]
+upstream = "https://github.com/nats-io/nats-server"
+origin = "https://github.com/sjawhar/nats-server"
+
+# The v2.15.4 line, the Envoy hub's server (envoy-cluster natsImage). Cuts are release/v2.15/YYYY-MM-DD[.N], selected with --series v2.15. The base is a branch at the v2.15.4 tag's commit 0045630c.
+[repos.nats-server.series."v2.15"]
+base = "base/v2.15.4"
+base_remote = "origin"
+
+# Docker in Agent Substrate actors: an operator-set, cluster-wide list of extra allowed capabilities (INFRA-9380). Pull requests are off on the fork; upstream discussion is agent-substrate/substrate#4033.
+[repos.substrate]
+upstream = "https://github.com/agent-substrate/substrate.git"
+origin = "https://github.com/sjawhar/substrate.git"
+
+[repos.buck2]
+upstream = "https://github.com/meta/buck2"
+origin = "https://github.com/sjawhar/buck2"
+
+[repos.reclient]
+upstream = "https://github.com/bazelbuild/reclient"
+origin = "https://github.com/sjawhar/reclient"

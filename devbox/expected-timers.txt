@@ -1,15 +1,16 @@
-# The systemd user timers that must be enabled and running on this box.
+# The systemd timers that must be enabled and running on this box.
 #
 # A linked .service with no linked .timer does not fire and is absent from
 # `systemctl --user list-timers`. This list lets the box say which timers are missing.
 #
 # Two things read this file:
-#   - scripts/unit-health-watch, every 5 minutes. It alerts when a timer named here is missing
-#     from this user manager, is not enabled, or has not fired for more than three times its
-#     own interval.
-#   - installers/expected-timers.sh. It links and `enable --now`s every timer named here, which
+#   - scripts/unit-health-watch, every 5 minutes. It alerts when a listed timer is missing,
+#     disabled, has not fired or has not completed a run within its allowed periods.
+#   - installers/expected-timers.sh. It links and `enable --now`s user timers named here, which
 #     is idempotent: run it as often as you like, and after every reset of the box. A timer
-#     someone disabled and stopped it leaves alone, and names.
+#     someone disabled and stopped it leaves alone, and names. It also disarms every timer still
+#     linked to a unit file ~/.dotfiles/omp or ~/.dotfiles/devbox no longer has, and removes every
+#     service link left leading to such a file, unless that service still runs.
 #
 # How to add one: one timer name per line, with a comment saying who owns it. A name with no
 # `.timer` suffix gets one. `#` starts a comment anywhere in a line. Blank lines are ignored.
@@ -18,19 +19,21 @@
 # so). Nothing here names an absolute path.
 #
 # After the name a line may carry `key=value` fields. A value runs to the next `key=` or to
-# the end of the line, so a value may hold spaces. Two keys are read:
+# the end of the line, so a value may hold spaces. Four keys are read:
 #
 #   owner=<who>     Who the alert names. The comment after `#` may say it instead; the field
 #                   is what goes into the message.
-#   max_run=<span>  How long one run of this timer's service may take before unit-health-watch
-#                   says RUN NEVER ENDS: `3h`, `45m`, `90s`. Without it the watch uses its own
-#                   limit (two periods, or twice the unit's p99 run time), which knows nothing
-#                   about what the unit does. Only the unit's owner should set it.
+#   max_run=<span>  Allowed run time: `3h`, `45m`, `90s`. It sets the user service's RUN NEVER
+#                   ENDS limit and extends the completion window of either scope. Only the
+#                   unit's owner should set it.
+#   scope=system    Read this timer from the system manager and journal. Its own installer arms it.
+#   skip_ok=yes     An unmet condition is a normal outcome and counts in the completion check.
 #
-# Removing a name is how you retire a timer: disable it, then delete its line. A name left here
-# for a timer nobody wants makes an alert every 5 minutes.
+# To retire a user timer, delete its line and, when this repository has them, its unit files;
+# installers/expected-timers.sh then disarms it on each box at its next update. A system timer
+# is installed and retired separately. The watch says each remaining condition once.
 
-# --- box health: the watches the box-health lead (the SRE) owns ---
+# --- box health: the watches of the box's owner, the cloud fan (they post in #fleet-alerts) ---
 # disk-fill-watch.timer was retired on 2026-11-09, with the four below. Same decision as
 # load-swap-watch (dispatch://INFRA-2022/ask/b5ddab54-8ba0-40e8-b4ba-c2dcb291ca5c): dotfiles
 # presence is not authorization, and a dev box is monitored by the standard agent. Its owner,
@@ -49,7 +52,7 @@
 # system.load.1, system.swap.used and system.mem.used series for these hosts. earlyoom-kill-watch
 # went the same day for the same reason, replaced by "Process killed (earlyoom)" and
 # "Process killed (kernel OOM)"; it was a service rather than a timer, so it never had a line here.
-unit-health-watch.timer            # owner: box-health lead. This list, and every timer's runs.
+unit-health-watch.timer            # owner: the cloud fan (posts in #fleet-alerts). This list, and every timer's runs.
 # envoy-role-holder-watch.timer, omp-dup-watch.timer and omp-login-watch.timer were retired on
 # 2026-11-09 with disk-fill-watch, under the same decision of Sami's and the same owner's choice.
 # Two of them watched things that are not cgroup-shaped, so the standard agent will not cover
@@ -93,19 +96,13 @@ unit-health-watch.timer            # owner: box-health lead. This list, and ever
 # dispatch://INFRA-2022/ask/4badbed6-a78d-4405-adcb-cbe2679e12d3 for a timer that watches
 # nothing): no answer of Sami's approves it, and devbox/install.sh no longer arms it. ~/.dotfiles
 # moves onto main when scripts/dotfiles-publish runs from it, or by `scripts/dotfiles-sync local`.
-# box-cleanup folds docker-cap, gocache-cap, nvme-cache-cap, session-scratch-reap,
-# session-tmp-reap, tmp-empty-prune and tmp-stale-reap into two passes of one script, a timer each,
-# with one log: four timers on this box in all, with unit-health-watch above and
-# launchpadlib-cache-clean below, which is the "about 4"
-# dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b chose. The caps pass has its own
-# since 2026-12-16, when the one pass ran over an hour and gocache-cap waited from 03:37Z to 04:29Z
-# (devbox/box-cleanup.md). Each cleaner keeps its own script, caps, ages, refusals and
-# ConditionPath*.
-# max_run is each unit's own TimeoutStartSec: the daily pass's three steps, one after another, each
-# killed at 30 min (session-tmp-reap alone took 409-828 s on 2026-11-04); the caps pass's steps, all
-# at once, each killed at the end of its 14 minutes.
-box-cleanup.timer         max_run=2h     # owner: box-health lead. Daily: the temporary-file sweeps.
-box-cleanup-caps.timer    max_run=20m    # owner: box-health lead. Every 15 min: the cache caps, Docker hourly, dead sessions' scratch; judges the disks' floors.
+# box-cleanup runs the daily temporary-file sweeps (tmp-empty-prune, tmp-stale-reap and the
+# report-only session-tmp-reap) one after another, with one log. Caches, worktrees, build outputs
+# and Docker are an agent's to clean by hand (devbox/box-cleanup.md). max_run is the unit's own
+# TimeoutStartSec: three steps, one after another, each killed at 30 min.
+box-cleanup.timer         max_run=2h     # owner: the cloud fan (posts in #fleet-alerts). Daily: the temporary-file sweeps.
+# The 2026-12-20 condition hold skipped agent-clean runs for 19 hours without an alert.
+agent-clean.timer scope=system max_run=5h # owner: the cloud fan (posts in #fleet-alerts). Root disk cleanup.
 
 # --- model routes ---
 # No timer. Every gateway provider mints this machine's own Google identity token when omp asks
@@ -137,4 +134,4 @@ box-cleanup-caps.timer    max_run=20m    # owner: box-health lead. Every 15 min:
 #   service, not a timer on this box, so this line does not come back with it.
 
 # --- shipped by Ubuntu's python3-launchpadlib, not by any lane ---
-launchpadlib-cache-clean.timer     # owner: the distribution package. Listed so it is not lost.
+launchpadlib-cache-clean.timer skip_ok=yes # owner: the distribution package. Listed so it is not lost.

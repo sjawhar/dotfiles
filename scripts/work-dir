@@ -2,9 +2,10 @@
 # work-dir NAME: make a working directory that outlives this session's TMPDIR, owned by this
 # session. It creates /mnt/nvme/<user>/tmp/NAME with a file OWNER that holds the full id of the
 # omp session that runs it ($OMP_SESSION_ID, which omp gives each tool process), and prints the
-# path. devbox/session-scratch-reap reads OWNER: an owned entry is removed only when no process
-# holds it, its owner is no longer live and nothing in it was written for 7 days; an entry with
-# no OWNER is never removed and is listed for the box-health lead to chase (dispatch://INFRA-675).
+# path. The OWNER file keeps the directory: devbox/agent-clean, the box's cleanup
+# (devbox/box-cleanup.md), never removes an entry of a tmp root that holds one, and removes an entry
+# without one once nothing in it changed for 2 days, nothing holds it and no repository in it holds
+# work. devbox/session-scratch-reap --tmp only reports, by the older rule of dispatch://INFRA-675.
 #
 # Run again with the same NAME in the same session, it prints the same path. It refuses a NAME
 # that exists with no OWNER or with another session's OWNER: pick another name.

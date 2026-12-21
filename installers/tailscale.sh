@@ -18,9 +18,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # The .deb from Tailscale's own Ubuntu pool, pinned.
 # The sha256 is the one Tailscale's signed apt index (dists/noble/main/binary-amd64/Packages)
-# lists for this file, read on 2026-11-02.
-TAILSCALE_VERSION=1.104.4
-TAILSCALE_DEB_SHA256=8768973def76dd530b53a0fe74ca396252fff050f955aeebfabd33c77960625d
+# lists for this file, read on 2026-12-21.
+TAILSCALE_VERSION=1.106.4
+TAILSCALE_DEB_SHA256=12f8cf7b1da6537686f8c0019878d1b912c064e3974d22c6826dde3534bfa8d3
 
 ((EUID == 0)) || { echo "tailscale.sh: run as root (devbox/gce-host.sh)" >&2; exit 1; }
 

@@ -94,7 +94,8 @@
 // for a subagent transcript resumed on its own: that process commits as its
 // session but is not it, and naming it would take that session's broker identity
 // from the process that holds it. A refusal writes one line that says what to run
-// instead, and never fails the session start.
+// instead, and never fails the session start. In a pod of Sami's image the name is
+// the id with `.helper` after it (helperSessionName says why).
 //
 // omp binds this extension to every subagent too, and a subagent shares its
 // parent's process and environment. A session family deliberately shares one
@@ -146,7 +147,7 @@ const SESSION_DIRECTORY = new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[\\d-]+Z_(${UUID})$`
  *
  * Not the transcript's own header id: `omp --resume <header id>` of a subagent
  * transcript answers `Session "<id>" not found` (omp 18.16.0), and
- * `ls ~/.omp/agent/sessions/*\/*_<id>*.jsonl`, agentbox, omp-dup-watch and
+ * `ls ~/.omp/agent/sessions/*\/*_<id>*.jsonl`, agentbox and
  * agent-spend find only top-level ids. The owning session's id is the one a
  * reader of a commit can follow back, and the one that subagent's commits
  * carried before its parent died. Keep it so.
@@ -193,6 +194,19 @@ function isSocket(file: string): boolean {
 }
 
 /**
+ * The name a host session takes at the agent-secrets helper: its omp session id, except in a pod of
+ * Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR, scripts/agent-secrets-session). There the pod's own
+ * enrollment holds the omp id as its session name (the session watch registered the pod under it),
+ * and the broker refuses a second identity under a held name (403 SESSION_HELD), which leaves the
+ * helper's session with no enrollment at all. So the helper's session takes the id with `.helper`
+ * after it: a name of its own, the same at every start of the session, as a restart of the pod
+ * needs.
+ */
+export function helperSessionName(id: string, env: NodeJS.ProcessEnv = process.env): string {
+	return env.DOTFILES_AGENT_SECRETS_POD_DIR ? `${id}.helper` : id;
+}
+
+/**
  * Names a host session to the agent-secrets helper in the background, unless this process has
  * named one already. The rules are in the header above.
  */
@@ -204,16 +218,17 @@ function nameSessionToHelper(id: string, report: (message: string) => void): voi
 	if (!isSocket(sock)) return;
 	askedHelper.add(id);
 	const env = { ...process.env, AGENT_SECRETS_HELPER_SOCK: sock };
+	const name = helperSessionName(id);
 	helperName = helperName.then(async named => {
 		if (named) return named;
 		try {
-			await execFileAsync("agent-secrets", ["register", "--session-id", id], { env, timeout: AGENT_SECRETS_TIMEOUT_MS });
-			return id;
+			await execFileAsync("agent-secrets", ["register", "--session-id", name], { env, timeout: AGENT_SECRETS_TIMEOUT_MS });
+			return name;
 		} catch (error) {
 			const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
 			const why = stderr || String(error);
 			report(
-				`session-env: agent-secrets register --session-id ${id} failed, so this session may have no broker identity, and a helper restart ends any it has. Run that command again from this session's shell with --wait 10; if the helper refuses it again (it refuses a call with no omp above it), quit and run ~/.dotfiles/shims/omp --resume ${id}, which registers the session as it starts. Reason: ${why.split("\n").at(-1)}`,
+				`session-env: agent-secrets register --session-id ${name} failed, so this session may have no broker identity, and a helper restart ends any it has. Run that command again from this session's shell with --wait 10; if the helper refuses it again (it refuses a call with no omp above it), quit and run ~/.dotfiles/shims/omp --resume ${id}, which registers the session as it starts. Reason: ${why.split("\n").at(-1)}`,
 			);
 			return undefined;
 		}

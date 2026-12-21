@@ -1010,7 +1010,9 @@ class RegistryCopy:
 
     def assert_copy_renders(self, source: str, home: Path | None = None) -> None:
         """HOME's copy holds the render of SOURCE, and the record beside it what that render
-        depends on: SOURCE's sha256, the workspaces path and the sha256 of the render script."""
+        depends on (SOURCE's sha256, the workspaces path and the sha256 of the render script), the
+        sha256 of the bytes it wrote, which a later render checks the copy against, and the real
+        path of the file it rendered, where `knives register` tells a person to paste an entry."""
         home = home or self.home
         # SOURCE holds the line the render rewrites, and the oracle rewrote it.
         self.assertIn(OMP_WORKSPACES + "\n", source)
@@ -1018,9 +1020,12 @@ class RegistryCopy:
         self.assertEqual((home / REGISTRY_COPY).read_text(), self.rendered(source, home))
         sha = hashlib.sha256(source.encode()).hexdigest()
         rule = hashlib.sha256(self.render_script(home).read_bytes()).hexdigest()
+        copy = hashlib.sha256(self.rendered(source, home).encode()).hexdigest()
+        source_path = (self.render_script(home).parent.parent / "knives/repos.toml").resolve()
         self.assertEqual(
             (home / REGISTRY_RECORD).read_text(),
-            f"sha256 {sha}\nworkspaces {self.workspaces(home)}\nrender {rule}\n",
+            f"sha256 {sha}\nworkspaces {self.workspaces(home)}\nrender {rule}\ncopy {copy}\n"
+            f"source {source_path}\n",
         )
 
 
@@ -1172,13 +1177,24 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertEqual(self.head(), new)
         self.assertEqual((self.copy.read_text(), self.identity(self.copy)), edited)
 
-    def test_a_pull_that_changes_the_registry_replaces_a_hand_edited_copy(self) -> None:
+    def test_a_pull_that_changes_the_registry_refuses_to_replace_a_hand_edited_copy(self) -> None:
+        # The render that dropped [repos.pulumi] on 2026-12-19: a hand edit of the copy is kept,
+        # and the run says where the entry belongs instead of deleting it.
         self.first_render()
-        self.copy.write_text(self.rendered(REGISTRY_V1) + "# a hand edit\n")
+        edited = self.rendered(REGISTRY_V1) + "# a hand edit\n"
+        self.copy.write_text(edited)
         new = self.pull_registry_v2()
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(self.head(), new)
-        self.assert_copy_renders(REGISTRY_V2)
+        messages = self.run_follow(now=1_000_600.0)
+        self.assertEqual(self.head(), new, "the fast-forward went on")
+        self.assertEqual(self.copy.read_text(), edited)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("is on main, but a post-update step failed", messages[0].splitlines()[0])
+        self.assertIn("KNIVES REGISTRY NOT WRITTEN", messages[0])
+        self.assertIn("exited 3", messages[0])
+        self.assertIn("edited by hand", messages[0])
+        # The run's message indents each line the render printed by four spaces.
+        self.assertIn("\n    +# a hand edit\n", messages[0])
+        self.assertIn("~/.config/knives/repos.toml keeps what it held.", messages[0])
 
     def test_the_first_run_of_this_code_at_head_renders_once_and_skips_the_tools_step(self) -> None:
         # The timer run that pulled this change was the old dotfiles-follow: the checkout is at

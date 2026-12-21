@@ -1,6 +1,6 @@
 # Protected merge and literal evidence writes
 
-Read before you post evidence or merge. Write as the current approved identity, never with a reused personal token or `--admin`. Load the skill for each tool before you use it: `dispatch` before a Dispatch write, `agent-secrets` before you use a credential.
+Read before you post evidence, merge, or jump or remove a queued PR. Write as the current approved identity, never with a reused personal token or `--admin`. Load the skill for each tool before you use it: `dispatch` before a Dispatch write, `agent-secrets` before you use a credential.
 
 ## Gate, then merge pinned
 
@@ -20,6 +20,13 @@ gh pr merge N --repo O/R --squash --match-head-commit <verified-sha> \
 - An API merge sets `commit_title`, `commit_message`, head `sha` and the squash method.
 - If the head changes, GitHub must refuse. Refresh the packet and evidence; never retry unpinned.
 - Native stacks use their own protected path: [sequencing](sequencing.md).
+
+## Jumping or removing a queued PR
+
+A jump to the front of a merge queue, or the removal of a queued PR, makes GitHub rebuild every merge group behind it. A rebuilt PR waited a median 104 minutes against 34 for one that was not, and jumps and removals caused about 40% of one repository's rebuild wait.
+
+- **Jump only a P0 fix:** a fix for something broken for everyone now, such as production down or the default branch unable to deploy. Everything else waits its turn, about one merge group, CI fixes included. Do not revert to unblock: fix forward, and jump the fix (dispatch://INFRA-5373/ask/734982aa-a0ce-47fd-840b-e68d01cdf9d9).
+- **Remove a queued PR only when it must not merge at all.** Disabling its auto-merge or a push to its branch removes it too. Leave a PR whose group is going to fail in the queue: the queue removes it when the group fails, and its owner pushes the fix after that.
 
 ## Write the record literally
 

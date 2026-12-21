@@ -118,7 +118,14 @@
 # fails: enroll_failed removes its key.
 set -euo pipefail
 
-DOTFILES_DIR="${DOTFILES_DIR:-$HOME/.dotfiles}"
+# A caller's checkout, else the one this file is in, through any link to it: the pod image runs
+# it as /opt/sami/bin/agentbox and has no ~/.dotfiles. Exported, so that a private copy of this
+# file (AGENTBOX_SELF_COPY, below), which is in no checkout, works in the same one.
+if [[ -z "${DOTFILES_DIR:-}" ]]; then
+    DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
+    DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
+fi
+export DOTFILES_DIR
 SRC="${AGENTBOX_SRC:-$HOME/src}"
 # `agentbox new --no-host-writes`: the box gets no writable host path at all except the ones
 # its caller names with --dir. For a harness that runs untrusted or replayed sessions with
@@ -261,8 +268,6 @@ if [[ -n "$BOX_SCRATCH" ]]; then
 else
     BOX_DISKS="${AGENTBOX_DISKS:-$(dirname "$BOXES")/disks}"
 fi
-# scripts/disk-fill-watch (agentbox_storage_paths) resolves BOXES, BOX_DISKS and BOX_CACHE_ROOT
-# the same way, to measure them: change a default here and there together.
 # EVERY BOX LEAVES A RECORD OF ITS OWN, so a sweep over what a crash left behind can say whose
 # an image is without asking anybody. At 20:05Z on 2026-11-04 this host held 103 box images from
 # before the 18:06Z reboot, 416.2 GiB, each belonging to a session that was alive in a NEW box
@@ -432,6 +437,10 @@ SECRETSD_SOCK="/run/user/$UID_/secretsd.sock"
 # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
 # shellcheck disable=SC1091 # This runtime helper is outside ShellCheck's default source traversal.
 . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
+# This machine's broker route, which box_broker_route reads for a new box.
+# shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+# shellcheck disable=SC1091 # This runtime helper is outside ShellCheck's default source traversal.
+. "$DOTFILES_DIR/agent-secrets/machine-route.sh"
 # The operator agent-secrets-login recorded.
 LAUNCHER_DIR="$HOME/.config/agent-secrets"
 # Why broker_ready last said no, with the command that fixes it.
@@ -540,6 +549,26 @@ envoy_send_text() {
     envoy send ${opts[@]+"${opts[@]}"} --message-file - "$sid" <<<"$text"
 }
 
+# tell_box_owner KEY TEXT: TEXT to the box's owner in Slack's #fleet-alerts, through scripts/fleet-alert
+# of the checkout DOTFILES_DIR names (this file's own, found from BASH_SOURCE above, which a private
+# copy of this file inherits), as program agentbox under the key agentbox/<this machine>/KEY: the
+# alert sink posts one line per key and UTC day, and superfans/alert-areas.yaml in
+# theorem-labs/agent-infra gives the program its fan. dispatch://INFRA-7300's approved R2 has alerts
+# reach each fan through Slack, so nothing goes to an Envoy role or session. What came of it is said
+# on stderr: told, or COULD NOT POST with fleet-alert's last line. It never fails its caller.
+tell_box_owner() {
+    local key="$1" text="$2" err status=0 last host="${AGENTBOX_HOST:-$(hostname -s)}"
+    err="$("$DOTFILES_DIR/scripts/fleet-alert" --program agentbox --key "agentbox/${host%%.*}/$key" \
+        --message-file - <<<"$text" 2>&1 >/dev/null)" || status=$?
+    if (( status == 0 )); then
+        echo "agentbox: told #fleet-alerts: $text" >&2
+    else
+        last="${err##*$'\n'}"
+        echo "agentbox: COULD NOT POST to #fleet-alerts: fleet-alert exited $status${last:+: $last}: $text" >&2
+    fi
+    return 0
+}
+
 # A docker size (b/k/m/g, 1024-based; no suffix means bytes) in bytes; non-zero on anything else.
 size_bytes() {
     local value="${1,,}"
@@ -605,14 +634,15 @@ check_box_disk_space() {
         || die "box images at $BOX_DISKS have $((free / 1073741824)) GiB free; at least 500 GiB is required to create a box. No box was started."
 }
 
-# Cargo keeps its binaries and configuration in the mounted CARGO_HOME. Only its download
-# stores move. Never share CARGO_TARGET_DIR: concurrent builds would contend on its lock.
+# Cargo keeps its binaries and configuration in the image's CARGO_HOME, /opt/mise/cargo
+# (MISE_CARGO_HOME). Only its download stores move. Never share CARGO_TARGET_DIR: concurrent
+# builds would contend on its lock.
 box_cache_mounts() {
     local cache="$BOX_CACHE_ROOT/$1"
     mkdir -p "$cache"/{go-build,go-mod,npm,bun,uv,pip,cargo-registry,cargo-git} || return 1
     box_dir_have "$cache" || printf '%s\n' -v "$cache:$cache"
-    printf '%s\n' -v "$cache/cargo-registry:$HOME/.cargo/registry" \
-        -v "$cache/cargo-git:$HOME/.cargo/git"
+    printf '%s\n' -v "$cache/cargo-registry:/opt/mise/cargo/registry" \
+        -v "$cache/cargo-git:/opt/mise/cargo/git"
 }
 
 # A BOX'S ROOT LEAVES FILES THIS USER MAY NOT REMOVE: it writes, as root, into the host paths bound
@@ -1081,6 +1111,8 @@ wait_for_running() {
 ENROLLED_BOX="" ENROLLED_SID="" ENROLLED_RUNTIME="" ENROLLED_TP="" ENROLLED_SKD="" ENROLLED_ID=""
 ENROLL_ERROR=""
 ENROLL_OPEN=()
+# The session id cmd_new's `omp --resume` names, a full UUID or "" (box_run, enroll_when_up).
+BOX_RESUME_SID=""
 
 # enroll_key BOX SID: give the box the key it enrolls with, and set ENROLLED_SID,
 # ENROLLED_RUNTIME, ENROLLED_TP and ENROLLED_SKD for it. A box whose omp session id is known
@@ -1149,14 +1181,14 @@ enroll_open_settle() {
 # enroll_attempts BOX ATTEMPTS [fallback]: the broker call of an enrollment, for the key the box
 # holds, as ENROLLED_RUNTIME, ENROLLED_TP and ENROLLED_SID name it. The enrollment is made from the
 # host with the launcher credential, which no box can read, and the client writes the enrollment
-# id beside the key. Up to ATTEMPTS attempts 3 s apart, each one call (two with the 409 fallback
-# below), with the enrollment.pending marker renewed before each call: from the legion #1589
-# release a client in the box waits on a marker younger than 160 s, so it stays fresh for exactly
-# as long as the launcher is still working, however slow the broker. No retry starts once
-# cmd_new's HUP, TERM or INT trap has set `interrupted`. The 409 fallback call is not a retry: it
-# is part of its attempt. Success records the enrollment on the host, sets ENROLLED_BOX and
+# id beside the key. Up to ATTEMPTS attempts 3 s apart, each one call (up to three with the
+# fallbacks below), with the enrollment.pending marker renewed before each call: from the legion
+# #1589 release a client in the box waits on a marker younger than 160 s, so it stays fresh for
+# exactly as long as the launcher is still working, however slow the broker. No retry starts once
+# cmd_new's HUP, TERM or INT trap has set `interrupted`. A fallback call is not a retry: it is
+# part of its attempt. Success records the enrollment on the host, sets ENROLLED_BOX and
 # ENROLLED_ID, and removes the marker and every error file. A failure leaves the marker for its
-# caller to end, with the reason in ENROLL_ERROR. `fallback` allows the 409 fallback below.
+# caller to end, with the reason in ENROLL_ERROR. `fallback` allows the fallbacks below.
 # Each call also keeps ENROLL_OPEN up to date. A call that records an enrollment id removes the
 # entries of its runtime id and thumbprint: under one launcher credential and one runtime id the
 # broker gives a key the id of its live enrollment, so the id that the host recorded is that of
@@ -1201,6 +1233,18 @@ enroll_attempts() {
                 # enrollment to the session's waiter instead of revoking it at once.
                 rm -f "$RUN_BASE/$box/enrollment-session"
             fi
+            # The session whose name this enrollment holds at the broker, for the box's own
+            # scripts/agent-session. Each call made with --session-id (the 409 fallback's too)
+            # binds that name to the person whose machine login enrolled the box (namePrincipal,
+            # packages/envoy/internal/cipher/enroll/enroll.go in cybermonklabs/legion), and the
+            # broker then refuses the machine's own identity a trade under it ("belongs to another
+            # identity"), so a box session that finds its id here presents no broker credential.
+            # A failed re-enrollment keeps the file: the name stays the person's past the lease.
+            if [[ -n "$ENROLLED_SID" ]]; then
+                put_keyfile "$box" enrollment-session "$ENROLLED_SID"$'\n' || true
+            else
+                rm -f "$keydir/enrollment-session"
+            fi
             rm -f "$keydir/enrollment.pending" "$keydir/enrollment.error" "$errfile"
             enroll_open_settle
             ENROLLED_BOX="$box" ENROLLED_ID="$eid"
@@ -1222,6 +1266,20 @@ enroll_attempts() {
         if [[ -n "$fallback" && -n "$ENROLLED_SKD" && "$err" == *ALREADY_ENROLLED* ]]; then
             echo "agentbox: the broker still holds a live enrollment for session $ENROLLED_SID under a key this host does not have; $box enrolls under its own name and its pending broker cards will not follow the session" >&2
             ENROLLED_SKD="" ENROLLED_RUNTIME="$box"
+            continue
+        fi
+        # The broker holds the session's name for another identity, and refuses every enrollment
+        # under it 403 SESSION_HELD for as long as that identity keeps writing under it, so no
+        # retry can succeed. A session that first ran in a box enrolled under the box's own name
+        # has traded the machine's own identity under its session name since, which holds the name
+        # for the machine; the person whose machine login enrolls this box is another identity.
+        # Enroll under the box's own runtime id and no session name, as that first box did: its
+        # session keeps its Envoy trade under the machine's identity (scripts/agent-session finds
+        # no enrollment-session marker), and the box gets its secrets.
+        if [[ -n "$fallback" && -n "$ENROLLED_SID" \
+            && $'\n'"$err" == *$'\n''agent-secrets enroll: ENROLL_FAILED: broker 403 SESSION_HELD: '* ]]; then
+            echo "agentbox: the broker holds the name of session $ENROLLED_SID for another identity; $box enrolls under its own name, with no session name, and its pending broker cards will not follow the session" >&2
+            ENROLLED_SKD="" ENROLLED_RUNTIME="$box" ENROLLED_SID=""
             continue
         fi
         # No retry once cmd_new's HUP, TERM or INT trap has set `interrupted` (unset for any other
@@ -1562,14 +1620,24 @@ BOX_STOP_TRAP='interrupted=1; [[ -z "${child:-}" ]] || kill -USR1 "$child" 2>/de
 # every pass of both waits, so it stays inside the client's 160 s trust window however long the
 # box takes. A box that never runs, or ends first, ends in enroll_failed too. ENROLL_SESSION_WAIT
 # is those 120 s (the spec's figure; scripts/tests/test_agentbox_enroll.py pins it).
+# RESUME, the session id an `omp --resume` names (cmd_new's resume_sid, a full UUID or nothing),
+# enrolls the box under that session as soon as it is Running, with no wait for the session file:
+# a resumed omp whose old directory is gone asks whether to re-root before it writes that file,
+# and 01a27705's box (2026-12-18) passed the 120 s at that question and enrolled under its own
+# name, so its session's Envoy trade ran under a name the broker holds for the person.
 ENROLL_SESSION_WAIT=120
 enroll_when_up() {
-    local box="$1" child="$2" cmd="$3" sid="" deadline
+    local box="$1" child="$2" cmd="$3" resume="${4:-}" sid="" deadline
+    [[ "$cmd" == omp && "$resume" =~ $BOX_SID_RE ]] || resume=""
     wait_for_running "$box" "$child" || { enroll_failed "$box" "$box never reached Running; not enrolled"; return 1; }
     deadline=$(( SECONDS + ENROLL_SESSION_WAIT ))
     while kill -0 "$child" 2>/dev/null; do
         put_keyfile "$box" enrollment.pending ""
-        [[ "$cmd" == omp ]] && sid="$(box_session_id "$box")"
+        if [[ -n "$resume" ]]; then
+            sid="$resume"
+        elif [[ "$cmd" == omp ]]; then
+            sid="$(box_session_id "$box")"
+        fi
         if [[ "$cmd" != omp || -n "$sid" ]] || (( SECONDS >= deadline )); then
             enroll_box "$box" "$sid" || return 1
             start_renew "$box" || echo "agentbox: renew start for $box failed; its enrollment lapses within 15 min" >&2
@@ -2534,8 +2602,8 @@ mount_args() {
         # PATH can differ: a non-login launch on sami-devbox found snap's docker-credential-gcloud
         # first, which runs only as snap, so gcloud's helper failed in the box (2026-11-04).
         docker_box_has=false
-        for docker_box_dir in "$DOTFILES_DIR/shims" "$DOTFILES_DIR/bin" "$HOME/.dotfiles/bin" \
-            "$DOTFILES_DIR/scripts" "$HOME/.local/bin" "$HOME/.pulumi/bin"; do
+        for docker_box_dir in "$DOTFILES_DIR/shims" "$DOTFILES_DIR/scripts" "$HOME/.local/bin" \
+            "$HOME/.pulumi/bin"; do
             docker_invocation="$docker_box_dir/docker-credential-$docker_helper"
             [[ -x "$docker_invocation" ]] || continue
             docker_target="$(readlink -f "$docker_invocation")" || continue
@@ -2545,12 +2613,17 @@ mount_args() {
         docker_invocation="$(command -v "docker-credential-$docker_helper" 2>/dev/null)" || continue
         [[ "$docker_invocation" == /* ]] || docker_invocation="$PWD/$docker_invocation"
         docker_target="$(readlink -f "$docker_invocation")" || continue
+        # A helper in this host's mise shims dir is a link to mise, which runs the tool from this
+        # host's mise store, and no box has that store: the box gets the binary mise names instead.
+        if [[ "${docker_invocation%/*}" == "${MISE_DATA_DIR:-$HOME/.mise}/shims" ]]; then
+            docker_invocation="$("$docker_target" which -C / "docker-credential-$docker_helper" 2>/dev/null)" || continue
+            docker_target="$(readlink -f "$docker_invocation")" || continue
+        fi
         [[ -f "$docker_target" ]] || continue
         docker_logical="$(readlink -f "${docker_invocation%/*}")/${docker_invocation##*/}"
         if [[ -n "$docker_source_real" ]] && move_within "$docker_logical" "$docker_source_real"; then
             docker_exec="$HOME/.docker/${docker_logical#"$docker_source_real"/}"
         elif box_dir_have "$docker_invocation" && box_dir_have "$docker_target"; then
-            [[ "${docker_invocation%/*}" == "$HOME/.mise/shims" ]] && continue
             docker_exec="$docker_invocation"
         else
             docker_exec="/opt/agentbox/docker-helper-bin/$helper_index/${docker_invocation##*/}"
@@ -2694,36 +2767,28 @@ mount_args() {
     printf '%s\n' "${a[@]}"
 }
 
-# box_broker_route GOOGLE: read the machine identity and audience from ~/.config/agent-secrets/env.local.
-# Print them as `-e` and `NAME=VALUE` lines only with the metadata relay and a complete metadata route.
+# box_broker_route GOOGLE: read this machine's broker route (agent-secrets/machine-route.sh:
+# ~/.config/agent-secrets/env.local, else /etc/profile.d/agent-secrets.sh, which provisioning
+# writes and only a login shell reads) and print the machine identity and audience as `-e` and
+# `NAME=VALUE` lines, only with the metadata relay and a complete metadata route.
 # A host session gets its route through agent-secrets-helper, never here.
 # A box with no key finds its own machine identity through the relay. On a host that is not a Google VM,
 # it can find it through the external-account credential named by GOOGLE_APPLICATION_CREDENTIALS
 # (DetectMachineIdentity, packages/envoy/internal/cipherclient/detect.go, legion-envoy-v34.12.0).
 # A route of another kind could change or remove that identity.
 # The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, the box's own key.
+# Only these two: the sign-in client is the host's machine login, which never goes into a box
+# (agent-secrets/AGENTS.md), and the other kinds' variables name files a box does not have.
 box_broker_route() {
-    local google="$1" file="$HOME/.config/agent-secrets/env.local"
-    [[ "$google" == true && -f "$file" ]] || return 0
-    local names=(AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE) values=()
-    # Expand the two names in the clean shell, not this launcher.
-    # shellcheck disable=SC2016
-    mapfile -d '' -t values < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" \
-        LC_ALL=C.UTF-8 bash -c '
-        . "$1" >/dev/null 2>&1 || exit 0
-        shift
-        # Match JavaScript trim(); keep this set in sync with check_envoy_inbound.
-        printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-        for name; do
-            value=${!name-}
-            value=${value#"${value%%[!"$whitespace"]*}"}
-            value=${value%"${value##*[!"$whitespace"]}"}
-            [[ "$value" != *[[:cntrl:]]* ]] || exit 0
-            printf "%s\0" "$value"
-        done' _ "$file" "${names[@]}" 2>/dev/null)
-    [[ ${#values[@]} == "${#names[@]}" ]] || return 0
-
-    local identity="${values[0]}" audience="${values[1]}"
+    local google="$1"
+    [[ "$google" == true ]] || return 0
+    local line identity="" audience=""
+    while IFS= read -r line; do
+        case "$line" in
+            AGENT_SECRETS_MACHINE_IDENTITY=*) identity="${line#*=}" ;;
+            AGENT_SECRETS_MACHINE_AUDIENCE=*) audience="${line#*=}" ;;
+        esac
+    done < <(machine_broker_route)
     [[ "$identity" == metadata && -n "$audience" ]] || return 0
     printf '%s\n' -e "AGENT_SECRETS_MACHINE_IDENTITY=$identity" \
         -e "AGENT_SECRETS_MACHINE_AUDIENCE=$audience"
@@ -2752,16 +2817,28 @@ session_env() {
     # this variable, and only a box made after the change, so a host shell and a box started
     # before it behave exactly as before.
     e+=(-e "AGENTBOX_TMUX_GUARD_SOCK=/run/user/$UID_/tmux/tmux-$BOX_UID/default")
+    # DOTFILES_DIR is this checkout, bound at its own path (mount_args). The image's omp launcher
+    # sets it to the image's copy, /opt/sami/dotfiles, for the box's omp and what that omp starts, so
+    # shims/omp in a box takes the checkout it is in instead: the box shares the machine's ~/.omp,
+    # and the paths a launch writes there must be ones the machine has.
     e+=(-e "HOME=$HOME" -e USER=ubuntu -e "TERM=${TERM:-xterm-256color}" -e "DOTFILES_DIR=$DOTFILES_DIR")
-    e+=(-e "MISE_DATA_DIR=$HOME/.mise")
     local cache="$BOX_CACHE_ROOT/$box"
     e+=(-e "AGENTBOX_CACHE=$cache" -e "XDG_CACHE_HOME=$cache")
     e+=(-e "GOCACHE=$cache/go-build" -e "GOMODCACHE=$cache/go-mod")
     e+=(-e "npm_config_cache=$cache/npm" -e "BUN_INSTALL_CACHE_DIR=$cache/bun")
     e+=(-e "UV_CACHE_DIR=$cache/uv" -e "PIP_CACHE_DIR=$cache/pip")
-    # $HOME/.dotfiles/bin holds gitignored binaries (mise, a local jj) a
-    # checkout under test does not have.
-    e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/bin:$HOME/.dotfiles/bin:$DOTFILES_DIR/scripts:$HOME/.mise/shims:$HOME/.local/bin:$HOME/.pulumi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    # The image's PATH (agentbox/Dockerfile's base) after the dotfiles' shims and scripts, which lead
+    # as on the host; mise's variables are the image's too. /opt/sami/bin, which holds the image's
+    # copies of some of those shims, comes after the system directories: shims/secrets and
+    # shims/pulumi take any other `secrets` or `pulumi` past their own entry as the real one, so a
+    # copy ahead of mise's shims makes the two exec each other without end. ~/.local/bin and
+    # ~/.pulumi/bin, the host's own tools, come last, so none of them shadows one of the image's.
+    e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/scripts:/opt/legion/bin:/opt/omp/bin:/opt/codegraph/bin:/opt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/sami/bin:$HOME/.local/bin:$HOME/.pulumi/bin")
+    # The base sets OMP_PROFILE=legion for the Legion pods it runs. docker run gives a name with no
+    # value the value in its own environment, and removes the image's when it has none, so a box
+    # gets the launcher's profile or none, and its omp then takes the machine's, as a host session's
+    # does. A caller's -e comes later and wins.
+    e+=(-e OMP_PROFILE)
     e+=(-e "JJ_CONFIG=$HOME/.config/jj/config.toml:$DOTFILES_DIR/.jjconfig.toml")
     # ~/.cache/ms-playwright is mounted rw from the host; without this, a box's `playwright
     # install` deletes the browser builds of every checkout it cannot see.
@@ -2845,6 +2922,10 @@ session_env() {
     e+=(-e "AGENTBOX_FORWARD_CHANNELS=$(IFS=,; echo "${relays[*]}")")
     e+=(-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=include.path -e "GIT_CONFIG_VALUE_0=$DOTFILES_DIR/gh-app-routes.gitconfig")
     e+=(-e "AGENTBOX_BOX=$box" -e AGENTBOX_USER=ubuntu)
+    # The box's own directory, which holds the clones cmd_new makes ($BOXES/<box>/<repo>) at the
+    # same path in the box: the entrypoint adds it to mise's trusted paths, as the host's mise
+    # trusts ~/src (agentbox/entrypoint.sh).
+    e+=(-e "AGENTBOX_WORKSPACE=$BOXES/$box")
     # The machine the box runs on, since the box's own hostname is its name: what a marker of
     # `move --to` names as `from=`, which agentbox-run.ts and agent-session compare with it.
     e+=(-e "AGENTBOX_HOST=${AGENTBOX_HOST:-$(hostname -s)}")
@@ -3606,7 +3687,8 @@ collect_start() {
 # Docker client to its close, in the box's pane. box_client runs CLIENT… (`docker run` for `new`,
 # `docker attach` for `adopt`) and attaches to the box again whenever its client ends while the
 # container still runs (a dockerd restart under live-restore), so the child lives as long as the
-# box does. CMD is the box's command (omp, …), for enroll_when_up; USE_BROKER 1 enrolls the box.
+# box does. CMD is the box's command (omp, …), and BOX_RESUME_SID the session an omp --resume names
+# (cmd_new), for enroll_when_up; USE_BROKER 1 enrolls the box.
 # It never returns: it closes the box and exits with its status, or leaves it as it is and exits.
 # Not exec'd: close_box must run after the container exits, whatever the exit reason. The caller
 # has set its traps (EXIT closes the box; BOX_HUP_TRAP, BOX_STOP_TRAP) and declared `interrupted`
@@ -3620,7 +3702,7 @@ box_run() {
     box_client "$box" "$@" <&"$stdin_fd" &
     child=$!
     # The broker identity first (enroll_when_up), when the host can give one.
-    if (( use_broker )); then enroll_when_up "$box" "$child" "$cmd1" || true; fi
+    if (( use_broker )); then enroll_when_up "$box" "$child" "$cmd1" "${BOX_RESUME_SID:-}" || true; fi
     # An omp inside reveals its session id once up; close releases that session's knives claims.
     # Other commands have none, so for them this poll lasts the box's whole life. Each pass also
     # enrolls the box again when its renew loop has marked its enrollment not live
@@ -4094,13 +4176,14 @@ cmd_new() {
             case "$a" in --resume=*|--session=*) resume_target="${a#*=}" ;; esac
             prev="$a"
         done
-        # The session this box resumes, for its record.
+        # The session this box resumes, for its record and for its enrollment (BOX_RESUME_SID).
         if [[ -n "$resume_target" ]]; then
             resume_sid="$(basename "$resume_target")"
             resume_sid="${resume_sid%.jsonl}"
             resume_sid="${resume_sid##*_}"
             [[ "$resume_sid" =~ $BOX_SID_RE ]] || resume_sid=""
         fi
+        BOX_RESUME_SID="$resume_sid"
         if [[ -n "$resume_target" ]] \
             && live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$resume_target")"; then
             # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
@@ -4557,7 +4640,7 @@ PROC="${AGENTBOX_PROC:-/proc}"
 SEP=$'\x1f'
 
 # What free space a move must leave on the disk the box IMAGES go on: a hard reserve, 20 GiB on
-# /mnt/nvme or the local SSD and 10 GiB on the root disk. Not disk-fill-watch's alert floors (84 GB, 18 GiB): those
+# /mnt/nvme or the local SSD and 10 GiB on the root disk. Not the retired disk-fill-watch's alert floors (84 GB, 18 GiB): those
 # tell a person early, and a move refused at them stopped all 70 ready sessions at 17:32Z on
 # 2026-11-01 while a box claims about 0.3 GiB at launch (its sparse image). This bounds what the
 # moves claim at launch, not what the sessions can later grow into.
@@ -4932,7 +5015,7 @@ move_descendants() {
 # first version read the flags with `awk` per fd and the plan took 3 m 26 s over 66 movable
 # sessions on 2026-11-01. A directory the box has already (the home allow-list, $SRC, the
 # dotfiles) is dropped here rather than by the caller, because those are most of a session's
-# open files - the mise store, the language caches, ~/.omp - and dropping them first is what
+# open files - the language caches, ~/.omp - and dropping them first is what
 # makes the flags read rare.
 #
 # `move --to` needs the trees under $SRC too, since another machine has none of them: with
@@ -5565,16 +5648,15 @@ move_stat() {
 # PATH (2026-11-02), and its tmux 3.4 against this host's 3.8 server answered "server exited
 # unexpectedly" on the right socket. `tmux` from PATH when the binary cannot be read.
 # A tmux client in a BOX that can talk to the host's server through the relay: a client of another
-# version cannot ("server exited unexpectedly"), and the image's tmux is 3.4 while this host's
-# server is 3.8, so a boxed move could not start its relauncher (2026-11-03). Tries the caller's
-# choice, then PATH, then every tmux the host's mise install dir holds (it is mounted in the box),
-# then /usr/bin/tmux, and takes the first that the server answers. Prints it, or nothing.
+# version cannot ("server exited unexpectedly"), and the image's /usr/bin/tmux need not be the
+# host server's version. Tries the caller's choice, then PATH, then every tmux mise's install dir
+# holds, then /usr/bin/tmux, and takes the first that the server answers. Prints it, or nothing.
 MOVE_BOX_TMUX=""
 move_box_tmux() {
     local t
     if [[ -n "$MOVE_BOX_TMUX" ]]; then printf '%s\n' "$MOVE_BOX_TMUX"; return 0; fi
     for t in ${AGENTBOX_TMUX_CLIENT:+"$AGENTBOX_TMUX_CLIENT"} tmux \
-        "$HOME"/.mise/installs/*tmux*/*/bin/tmux "$HOME"/.local/share/mise/installs/*tmux*/*/bin/tmux \
+        "${MISE_DATA_DIR:-$HOME/.mise}"/installs/*tmux*/*/bin/tmux \
         /usr/bin/tmux; do
         command -v "$t" >/dev/null 2>&1 || [[ -x "$t" ]] || continue
         if "$t" list-sessions >/dev/null 2>&1; then
@@ -5984,7 +6066,7 @@ move_census_read() {
     # has a second source): 10 of this host's 83 host sessions were, at 16:30Z on 2026-11-01.
     # The argument is the id itself, or the session file, whose name carries the id in full. It
     # is this process's OWN argument, never inherited, unlike an OMP_SESSION_ID read from a
-    # descendant (scripts/disk-fill-watch's SOURCE_PHRASE: the environment is the weakest
+    # descendant (the retired disk-fill-watch's SOURCE_PHRASE: the environment is the weakest
     # source, and it named 39 unrelated processes as one session on 2026-10-30). Where both a
     # held transcript and a --resume argument existed, all 83 agreed.
     #
@@ -6338,7 +6420,7 @@ move_hand_off() {
         waited=$((waited + 1))
     done
     wait "$child" 2>/dev/null || true
-    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box-health lead"
+    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box's owner in #fleet-alerts (scripts/fleet-alert)"
 }
 # How long move_hand_off waits for its relauncher's first line.
 MOVE_HAND_OFF_WAIT="${AGENTBOX_HAND_OFF_WAIT:-30}"
@@ -6462,11 +6544,31 @@ move_wake_landed() {
 # box_registered SID SINCE: the one test for "the resumed session is up HERE" - an Envoy
 # registration of SID newer than SINCE (epoch milliseconds) and an omp of it on this machine.
 # The wake sends its notice on it; the predecessor reaper removes an old box only on it, so a
-# box that never comes up removes nothing.
+# box that never comes up removes nothing. A listing that could not be read at all leaves its
+# reason in BOX_REGISTERED_ERROR (empty otherwise): unread, the log called a refused credential a
+# slow box for two hours (agentbox-b329476e6638, 20:28Z to 22:19Z on 2026-12-18).
+BOX_REGISTERED_ERROR=""
 box_registered() {
-    local sid="$1" since="$2" seen
-    seen="$(envoy ps --json 2>/dev/null | jq -r --arg s "$sid" \
-        '[(if type == "array" then . else (.sessions // []) end)[] | select(.session_id == $s) | .updated_at // 0] | max // 0' 2>/dev/null || true)"
+    local sid="$1" since="$2" seen listing err why="" status=0
+    BOX_REGISTERED_ERROR=""
+    # With no file for its stderr the read still runs and only its reason is lost: a full or
+    # missing TMPDIR must not end the waker.
+    err="$(mktemp 2>/dev/null)" || err=""
+    listing="$(envoy ps --json 2>"${err:-/dev/null}")" || status=$?
+    if [[ -z "$err" ]]; then
+        why="no temporary file could be made to keep its stderr"
+    else
+        (( status == 0 )) || why="$(<"$err")"
+        rm -f -- "$err"
+    fi
+    if (( status != 0 )); then
+        BOX_REGISTERED_ERROR="envoy ps --json exited $status: ${why:-it wrote nothing on stderr}"
+        BOX_REGISTERED_ERROR="${BOX_REGISTERED_ERROR//$'\n'/ }"
+        return 1
+    fi
+    seen="$(jq -r --arg s "$sid" \
+        '[(if type == "array" then . else (.sessions // []) end)[] | select(.session_id == $s) | .updated_at // 0] | max // 0' \
+        <<<"$listing" 2>/dev/null || true)"
     # An Envoy registration says the session is up SOMEWHERE: R3A's rolled-back copy on its old
     # machine registered, and its move sent "the move is done" although nothing had been hung up
     # (01:39Z, 2026-11-04). So the registration must be this machine's.
@@ -6476,12 +6578,33 @@ move_wake() {
     # The notice is the move's unless the caller names its own (agentbox-run.ts: a restart's).
     local sid="$1" notice="${2:-$MOVE_WAKE_NOTICE}" since waited=0 step=5 slow_said=false
     notice="${notice//%HOST%/${AGENTBOX_HOST:-$(hostname -s)}}"
+    # In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
+    # OMP_SESSION_ID, and its notice goes --source envoy, so neither box_registered's `envoy ps`
+    # nor the notice names a session, and a box's broker trade that names none is refused: the
+    # credential command exits 1, `envoy ps` fails and the session is never woken (INFRA-7414).
+    # For a request that names no session, the Dispatch CLI trades the machine under
+    # AGENT_SECRETS_SESSION (tradeSession, packages/cipher-client/src/environment.ts in
+    # sjawhar/legion), so both calls trade under the session this wakes, the name the box's own
+    # session holds at the broker. The name is the credential's alone: the notice still carries
+    # no source_session. Set here and not in the runner, which a box keeps from its start, while
+    # this file is read again at each wake. A host's waker, and a value already set, are left.
+    if [[ -n "${AGENTBOX_BOX:-}" || -e "$AGENTBOX_IDENTITY_FILE" ]]; then
+        local AGENT_SECRETS_SESSION="${AGENT_SECRETS_SESSION:-$sid}"
+        export AGENT_SECRETS_SESSION
+    fi
     since="$(date +%s%3N)"
+    local said_why=""
     while (( waited < MOVE_WAKE_TOTAL )); do
         if box_registered "$sid" "$since" \
             && envoy_send_text --source envoy "$sid" "$notice" >/dev/null; then
             echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
             return 0
+        fi
+        # Why the listing could not be read, the first time and each time it changes: a refused
+        # credential is otherwise the same few lines as a box slow to come up.
+        if [[ -n "$BOX_REGISTERED_ERROR" && "$BOX_REGISTERED_ERROR" != "$said_why" ]]; then
+            said_why="$BOX_REGISTERED_ERROR"
+            echo "$(date -u +%FT%TZ) move $sid: Envoy's session list could not be read, so this waker cannot see the session register: $said_why"
         fi
         # The slow phase: the box is taking longer than a healthy one does, which is not a
         # reason to stop waiting for it. Said once, so a reader of the log sees the stall and
@@ -6756,7 +6879,7 @@ move_orphans_gate() {
     # publish; omp adopting the child as a subreaper) were each disproved, the second by the
     # omp lead reading the code and then by this experiment, in which no probe's ppid ever
     # became an omp's pid.
-    MOVE_ORPHANS_WHY="these processes of this session die with the hang-up of the move: $list. Plain \`setsid\` does NOT save them: omp's teardown signals what is reachable from it by parent link, and setsid changes session and process group but not the parent, so such a child is killed within about 2 s of the hang-up (measured 2026-11-05, 19 of 26). \`setsid --fork\` does save it, by making its parent init before it runs. What is safest is not a descendant of the session at all: a host service (a \`~/.config/stream-jobs/<name>.job\` file, \`scripts/stream-job.md\`) or a systemd user unit. Otherwise stop it, or move anyway with --accept-orphans, which ends exactly those pids"
+    MOVE_ORPHANS_WHY="these processes of this session die with the hang-up of the move: $list. Plain \`setsid\` does NOT save them: omp's teardown signals what is reachable from it by parent link, and setsid changes session and process group but not the parent, so such a child is killed within about 2 s of the hang-up (measured 2026-11-05, 19 of 26). \`setsid --fork\` does save it, by making its parent init before it runs. What is safest is not a descendant of the session at all: a systemd user unit. Otherwise stop it, or move anyway with --accept-orphans, which ends exactly those pids"
     if $MOVE_ACCEPT_ORPHANS; then
         echo "agentbox: --accept-orphans: the hang-up of the move ends $list" >&2
         return 0
@@ -7250,7 +7373,7 @@ cmd_move_notify() {
 # every marker is removed, and each session resumes here in a box (`agentbox new … -- omp
 # --resume <path>`, as `move --self` would), whose files the move never changed. Nothing is
 # moved while the target's provisioning has not written $MOVE_TO_READY, after two failed moves
-# in a row, or once a session id was found running on both machines, until the box-health lead
+# in a row, or once a session id was found running on both machines, until the box's owner
 # runs `agentbox move --to <machine> --clear-halt`.
 #
 # A session of a group of several only says it is at its safe point (a ready file); the last one
@@ -7414,8 +7537,8 @@ move_to_session_scopes() {
         | awk -v s="run-c$1" '$1 ~ "^" s { print $1 }'
 }
 # move_to_stop_services SID: stop what SID left running here, AFTER it is confirmed on the target.
-# Everything it finds is logged, stopped or not; what will not stop is said to the session and to
-# the box-health role, since a service that runs twice writes twice.
+# Everything it finds is logged, stopped or not; what will not stop is said to the session and in
+# #fleet-alerts, since a service that runs twice writes twice.
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
     local sid="$1" dir name scope left=() found=0
@@ -7444,7 +7567,7 @@ move_to_stop_services() {
     if (( ${#left[@]} )); then
         local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "services-left/$sid" "$text"
     fi
     return 0
 }
@@ -7464,13 +7587,15 @@ move_to_log() {
 
 # Why moves to TARGET are halted, from its move log, or nothing. One attempt is the lines that
 # share a time and a group; it failed when any of its lines is not `moved`. Halted: the last two
-# attempts failed, or any `both-machines` line - each since the last `halt-cleared` line.
+# attempts failed, or any `both-machines` line - each since the last `halt-cleared` line. Prints
+# one line, `<n>\t<why>`: n is the number of `halt-cleared` lines in the log, which names the halt
+# episode a refusal now belongs to (move_refused_key), and <why> is empty when nothing halts moves.
 move_to_halted() {
     local target="$1" log
     log="$(move_remote "$target" "cat $(printf '%q' "$MOVE_TO_LOG") 2>/dev/null || true" </dev/null)" || return 2
     awk -F'\t' '
         NF < 6 { next }
-        $6 == "halt-cleared" { n = 0; both = ""; split("", seen); split("", bad); next }
+        $6 == "halt-cleared" { clears++; n = 0; both = ""; split("", seen); split("", bad); next }
         $6 == "both-machines" { both = $2 " (" $1 ")" }
         {
             k = $1 SUBSEP $3
@@ -7478,9 +7603,11 @@ move_to_halted() {
             if ($6 != "moved") bad[k] = 1
         }
         END {
-            if (both != "") { print "session " both " was found running on both machines"; exit }
-            if (n >= 2 && (order[n] in bad) && (order[n - 1] in bad))
-                print "the last two moves failed (" label[order[n - 1]] ", " label[order[n]] ")"
+            why = ""
+            if (both != "") why = "session " both " was found running on both machines"
+            else if (n >= 2 && (order[n] in bad) && (order[n - 1] in bad))
+                why = "the last two moves failed (" label[order[n - 1]] ", " label[order[n]] ")"
+            printf "%d\t%s\n", clears, why
         }' <<<"$log"
 }
 
@@ -7488,6 +7615,43 @@ move_to_halted() {
 # MOVE_TO_WHY and returns 1 when it does not. A session the target already runs is running on
 # both machines, which halts every later move too.
 MOVE_TO_WHY=""
+# MOVE_TO_HALT: what kind of refusal move_to_preflight's last one was, when it is about every move
+# to the target: `halted` (the move log halts them until the box's owner runs --clear-halt) or
+# `both-machines` (a session was found running on both machines, which halts them from now on).
+# Empty for any other refusal, and when the preflight passed. MOVE_TO_HALT_EPISODE names the halt
+# either one belongs to: the number of `halt-cleared` lines in the target's move log when the
+# preflight read it (move_to_halted). It stays the same while one halt lasts, through every retry,
+# and each --clear-halt makes the next halt a new one.
+MOVE_TO_HALT=""
+MOVE_TO_HALT_EPISODE=""
+# move_sessions_key SID…: the sessions a notice is about, for its key: the one full id, or
+# `<n>-sessions-<digest of the sorted ids>`. Never a move's group, which is cut from the first
+# eight characters of one id and so is the same for distinct sessions.
+move_sessions_key() {
+    local ids n
+    ids="$(printf '%s\n' "$@" | sort -u)"
+    n="$(wc -l <<<"$ids")"
+    if (( n == 1 )); then
+        printf '%s\n' "$ids"
+    else
+        printf '%s-sessions-%s\n' "$n" "$(sha256sum <<<"$ids" | cut -c1-12)"
+    fi
+}
+# move_refused_key TARGET SID…: the key of a refused move's notice in #fleet-alerts, whose sink
+# posts one line per key and UTC day. A halt, whether a session found on both machines started it
+# or two failed moves did, is keyed by the target and its episode (MOVE_TO_HALT_EPISODE): its first
+# notice is posted at once, a retry while it lasts is the same notice, and one --clear-halt answers
+# it, so a halt after that clear is posted again. Any other refusal is keyed by the move's sessions
+# (SID…): each needs its own answer, and one earlier the same day must not hide a halt.
+move_refused_key() {
+    local target="$1"
+    shift
+    if [[ -n "$MOVE_TO_HALT" ]]; then
+        printf 'move-halted/%s/halt-%s\n' "$target" "$MOVE_TO_HALT_EPISODE"
+    else
+        printf 'move-refused/%s/%s\n' "$target" "$(move_sessions_key "$@")"
+    fi
+}
 # The state of the target's health check (devbox/sami-devbox-check), from its newest log
 # $MOVE_TO_CUTOVER/a2-<UTC stamp>.log there: it deletes target-ready when it starts and writes it
 # again only after a run with no failure, usually 8-13 minutes later.
@@ -7497,14 +7661,14 @@ move_to_check_state() {
     name="$(sed -n 1p <<<"$out")"
     rest="$(sed -n 2p <<<"$out")"
     if [[ -z "$name" ]]; then
-        echo "Its health check (devbox/sami-devbox-check) has written no log there; the box-health lead decides"
+        echo "Its health check (devbox/sami-devbox-check) has written no log there; the box's owner decides"
         return 0
     fi
     name="${name##*/a2-}"
     name="${name%.log}"
     local when="${name:0:4}-${name:4:2}-${name:6:2} ${name:9:2}:${name:11:2}:${name:13:2}Z"
     if [[ "${rest:-0}" != 0 ]]; then
-        echo "The last health check (devbox/sami-devbox-check, started $when) FAILED, so it is not written again until a check passes; the box-health lead decides"
+        echo "The last health check (devbox/sami-devbox-check, started $when) FAILED, so it is not written again until a check passes; the box's owner decides"
     else
         echo "A health check (devbox/sami-devbox-check) started at $when deletes it while it runs and writes it again when it passes, usually 8-13 min after its start. Run the move again then"
     fi
@@ -7513,7 +7677,7 @@ move_to_check_state() {
 move_to_preflight() {
     local target="$1" halted running me
     shift
-    MOVE_TO_WHY=""
+    MOVE_TO_WHY="" MOVE_TO_HALT="" MOVE_TO_HALT_EPISODE=""
     if ! move_remote "$target" true </dev/null >/dev/null 2>&1; then
         MOVE_TO_WHY="$target does not answer \`${MOVE_TO_SSH[*]} $MOVE_TO_USER@$target\`"
         return 1
@@ -7540,8 +7704,10 @@ move_to_preflight() {
         fi
     fi
     halted="$(move_to_halted "$target")" || { MOVE_TO_WHY="the move log on $target cannot be read"; return 1; }
+    # The halt episode this preflight is in, for a halt found now or one it starts below.
+    IFS=$'\t' read -r MOVE_TO_HALT_EPISODE halted <<<"$halted"
     if [[ -n "$halted" ]]; then
-        MOVE_TO_WHY="moves to $target are halted: $halted. The box-health lead decides, then runs \`agentbox move --to $target --clear-halt\`"
+        MOVE_TO_WHY="moves to $target are halted: $halted. The box's owner decides, then runs \`agentbox move --to $target --clear-halt\`" MOVE_TO_HALT=halted
         return 1
     fi
     running="$(move_to_running "$target" "$@")" || { MOVE_TO_WHY="the omp processes on $target cannot be listed"; return 1; }
@@ -7551,7 +7717,7 @@ move_to_preflight() {
         # A session that runs on the target and NOT here has already moved: this job is stale (a
         # relaunch job named LANE-E after it had landed on sami-devbox at 01:40Z, 2026-11-04).
         # That refuses this job alone. One that runs on BOTH machines is the dangerous one, and
-        # it halts every move to the target for the box-health lead.
+        # it halts every move to the target for the box's owner.
         while IFS=$'\t' read -r sid pid; do
             [[ -n "$sid" ]] || continue
             if [[ -n "$(move_to_running "" "$sid")" ]]; then
@@ -7563,7 +7729,7 @@ move_to_preflight() {
         done <<<"$running"
         if (( ${#both[@]} )); then
             move_to_log "$target" "${lines[@]}" || true
-            MOVE_TO_WHY="${both[*]} already runs on $target while it runs here: one session is running on both machines, so moves to $target are halted for the box-health lead"
+            MOVE_TO_WHY="${both[*]} already runs on $target while it runs here: one session is running on both machines, so moves to $target are halted for the box's owner" MOVE_TO_HALT=both-machines
             return 1
         fi
         MOVE_TO_WHY="${landed[*]} is on $target already and not here: this session has moved, and this job is stale. Nothing was hung up and no move is halted"
@@ -9956,27 +10122,27 @@ move_to_run() {
         [[ -n "$MOVE_TMUX_BIN" ]] || MOVE_TMUX_BIN=tmux
     }
     # A member that is DOWN: said in the log, and told at once to the session, to the lead that
-    # asked for the move (MOVE_LEAD_SESSION in the job) and to the box-health role. R3A was down
+    # asked for the move (MOVE_LEAD_SESSION in the job) and in #fleet-alerts. R3A was down
     # 15 min with no alert on 2026-11-03, and its line read "rolled back … resume here".
     move_down() {
         local sid="$1" why="$2" text lead
         text="agentbox: the move of session $sid to $target FAILED and the session is DOWN on $me: $why (An automated notice from agentbox.)"
         say "$sid: DOWN: $why"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "move-down/$sid" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }
 
     # A move that stops BEFORE the hang-up: every session goes on here, so none is DOWN, but the
     # move did not happen and nobody watches its log. The sessions, the lead that asked for the
-    # move and the box-health role are told; before this only the sessions were (2026-11-03).
+    # move and #fleet-alerts are told; before this only the sessions were (2026-11-03).
     move_refused() {
         local why="$1" text lead sid
         shift
         text="agentbox: the move to $target did NOT start and these sessions were not hung up ($*): $why (An automated notice from agentbox.)"
         for sid in "$@"; do envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true; done
-        envoy notify --message-file - notifications.role.lead-box-health <<<"$text" >/dev/null 2>&1 || true
+        tell_box_owner "$(move_refused_key "$target" "$@")" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
         [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
     }
@@ -10559,7 +10725,7 @@ MOVE_USAGE='usage:
   agentbox move --run-queue                        start the moves a box queued for this host
   agentbox move --go                               run by a session whose move to another machine is
                                                     holding before the hang-up: hang up now
-  agentbox move --to <machine> --clear-halt        the box-health lead lets moves to <machine> go
+  agentbox move --to <machine> --clear-halt        the box owner lets moves to <machine> go
                                                     on after a halt (two failed moves in a row, or
                                                     a session found running on both machines)
 Every move refuses before the hang-up while the session has a process still under its omp by
@@ -11068,9 +11234,13 @@ set -u
 fails=0
 ok() { echo "ok   box: $*"; }
 fail() { echo "FAIL box: $*"; fails=$((fails + 1)); }
-for t in omp jj gh knives aws gws kubectl pulumi docker socat google-chrome pip psql sqlite3 wget forward secrets agent-secrets; do
+for t in omp jj gh knives aws kubectl pulumi docker socat chromium psql sqlite3 wget forward secrets agent-secrets; do
     command -v "$t" >/dev/null 2>&1 && ok "tool $t" || fail "tool $t does not resolve"
 done
+# A pin the image leaves out installs at its first call through the not-found handler of mise,
+# which the bash tool of omp reads from ~/.bashrc alone: the handler comes before the guard there
+# for a shell that is not interactive.
+env -u BASH_ENV bash -c ". \"\$HOME/.bashrc\"; declare -F command_not_found_handle" >/dev/null 2>&1 && ok "~/.bashrc gives a non-interactive shell the not-found handler" || fail "~/.bashrc gives a non-interactive shell no not-found handler: a pin the image leaves out cannot install at its first call"
 for d in .config/agent-secrets; do
     [ -e "$HOME/$d" ] && fail "$d is present in the box" || ok "$d absent"
 done

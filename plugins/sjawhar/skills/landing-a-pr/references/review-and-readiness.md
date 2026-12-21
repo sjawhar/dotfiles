@@ -11,7 +11,7 @@ Read when you find and close findings, or request a head-bound review. The repo'
 - Converging reviewers locate a defect; they do not prove the remedy. Run a remedy the reviewer did not run against the contract before you adopt it. An executed counterexample justifies rejecting it.
 - Before you call a finding stale, check its definition, imports and live call sites at the head.
 - A follow-up PR schedules non-blocking fixes, with `fixed in <PR>` as their disposition. It never closes a finding that has no disposition.
-- Push before you reply, so each reply cites the commit, the current file and line from a file you reviewed, and proof. Then resolve bot threads; if you share the reviewer's GitHub identity, leave resolving to the thread's opener. Replying in a colleague's review thread on work you own needs no approval.
+- Reply to a fixed finding after the round's push that carries its fix, so each reply cites the commit, the current file and line from a file you reviewed, and proof; a decline with evidence needs no push. Then resolve bot threads; if you share the reviewer's GitHub identity, leave resolving to the thread's opener. Replying in a colleague's review thread on work you own needs no approval.
 
 ```sh
 gh api repos/<owner>/<repo>/pulls/<N>/comments/<comment-id>/replies -F body=@<reply-file>
@@ -46,7 +46,7 @@ gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<node
 ## Which verdicts count
 
 - Bind a verdict to a commit ID, never a branch. If posting failed, the reviewer says so and posts it before you cite it. In a repo another person maintains, verdicts go on the tracking issue, and the PR links them in one line.
-- The reviewer is a different agent, not a different account: dispatch your own fresh subagent to review the head, then post its verdict yourself, with an identity the repository's section of `repo-merge-rules.md` names or as the COMMENT below. Do not send your PR to another session for review, and do not review or place reviews for other sessions' PRs: a session that reviews for others becomes the queue every author waits on.
+- The reviewer is a different agent, not a different account: dispatch your own fresh subagent to review the head, then post its verdict yourself as the COMMENT below. Do not send your PR to another session for review, and do not review or place reviews for other sessions' PRs: a session that reviews for others becomes the queue every author waits on.
 - GitHub rejects APPROVE and REQUEST_CHANGES from a shared App identity on its own PR. Post a COMMENT review or issue comment with the head-bound verdict first, in the verdict-line format `pr-gate` parses. When the base branch requires an approving review, explain the COMMENT state in that comment: a COMMENT never changes `reviewDecision`, so that rule still needs an approval from another identity (`repo-merge-rules.md`).
 - A REST reply can create an empty COMMENTED review; check its reply link before you call it malformed.
 - A malformed verdict can hold a real defect: act on it, but do not cite it, and ask the reviewer to fix the form, with a link to the original. A valid approval in the wrong format needs one new comment in the format `pr-gate` parses, then a gate rerun. `pr-gate` reads the sha from the verdict line, not the first hex string.

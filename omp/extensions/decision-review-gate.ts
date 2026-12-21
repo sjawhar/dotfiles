@@ -19,8 +19,9 @@
 // path that resolves (through `..` and symlinks) to a regular file under the review directory,
 // modified within the last 3 hours, whose last line starting `VERDICT:` starts `VERDICT: PASS` (a
 // later FAIL outranks an earlier PASS). Otherwise the call is refused with a reason naming what is
-// missing and how to get it. `no-method-decision: <reason>` lets a message through as an escape,
-// for operational messages that only mention a method word.
+// missing and how to get it, and the refusal counts toward the no-progress cap (no-progress-cap.ts).
+// `no-method-decision: <reason>` lets a message through as an escape, for operational messages that
+// only mention a method word.
 //
 // The review directory is $TMPDIR/verified-linux/reviews, read once at load; the refusal names it
 // as this process resolved it.
@@ -38,6 +39,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { rootSessionId } from "./experiments/gates";
+import { noProgressCap } from "./no-progress-cap";
 
 /** The Verified Linux controller's omp session; the gate acts in it and its subagents only. */
 export const LEAD_SESSION_ID = "01a15f9c-6bee-7127-b4f1-907ec8d3176d";
@@ -238,6 +240,7 @@ const DEFAULT_DEPS: GateDeps = {
 export function createDecisionReviewGate(overrides: Partial<GateDeps> = {}): (pi: ExtensionAPI) => void {
 	const deps: GateDeps = { ...DEFAULT_DEPS, ...overrides };
 	return pi => {
+		const refuse = noProgressCap(pi, "decision-review gate");
 		const allowedWrites = new Set<string>();
 		const allow = (call: Call, toolCallId: string) => {
 			if (call.via !== "write") return;
@@ -270,7 +273,7 @@ export function createDecisionReviewGate(overrides: Partial<GateDeps> = {}): (pi
 					return undefined;
 				}
 				record({ ...result.entry, ...base });
-				if (result.refusal) return { block: true, reason: result.refusal };
+				if (result.refusal) return refuse(event, result.refusal);
 				allow(call, event.toolCallId);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);

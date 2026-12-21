@@ -6,7 +6,12 @@ description: |
   bounded implementation and debugging. Full tool access; finishes the task it is handed and
   reports with evidence.
 model:
-  - "openai-codex/gpt-6-astra:xhigh"
+  - "openai/gpt-6.3-astra-daybreak:xhigh"
+  - "openai-codex/gpt-6.3-astra:xhigh"
+  - "openai/gpt-6.3-astra:xhigh"
+  - "openai/gpt-6.2-sol-daybreak:xhigh"
+  - "openai-codex/gpt-6.2-sol:xhigh"
+  - "openai/gpt-6.2-sol:xhigh"
 color: green
 ---
 

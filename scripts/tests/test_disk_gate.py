@@ -129,6 +129,17 @@ class DiskGateAccountingTest(unittest.TestCase):
         self.assertIn("your 7 GiB would leave 77.8 GiB, under the 78 GiB floor", refused.stdout)
         self.assertNotIn("lanec-check", self.rows())
 
+    def test_the_default_mount_is_disk_gate_mount_where_it_is_set(self) -> None:
+        """A machine with no /mnt/nvme names its disk once, and every call with no --mount uses it."""
+        self.env["DISK_GATE_MOUNT"] = "/work"
+        self.assertEqual(
+            self.status_line(),
+            "/work: 156.8 GiB free, 0 GiB reserved, 20 GiB floor, 136.8 GiB available to reserve.",
+        )
+        self.assertEqual(self.gate("reserve", "7", "pod-build").returncode, 0)
+        self.assertTrue((self.state / "_work.tsv").is_file())
+        self.assertFalse(self.ledger.exists())
+
     def test_written_bytes_are_not_counted_twice(self) -> None:
         """LANE-C's 16:21Z case: the 40 GiB build has written 30 GiB, which df already shows."""
         self.seed(HOLDERS_1621)

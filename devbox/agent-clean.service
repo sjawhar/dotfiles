@@ -1,0 +1,36 @@
+[Unit]
+Description=Remove anonymous Docker volumes no container uses, old session-tmp folders, old mktemp folders on /mnt/scratch and stale temporary files that no process holds (devbox/box-cleanup.md)
+# A system unit: the steps read what every process holds, and each Docker volume's files, as root
+# (devbox/agent-clean). Copied, not linked, by installers/agent-clean-timer.sh to
+# /etc/systemd/system, with the script at /usr/local/sbin/agent-clean, so root runs a root-owned
+# copy and never a file in a user's checkout. The installer's drop-in, 50-user.conf, names the box
+# user (AGENT_CLEAN_USER).
+ConditionPathExists=/usr/local/sbin/agent-clean
+
+[Service]
+Type=oneshot
+# The lowest priority there is: every other process gets the CPU and the disk first.
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+# The walks fill the page cache and the slab (dentries, inodes), which this unit's cgroup is charged
+# for. Above MemoryHigh the kernel reclaims this cgroup's memory first and slows its allocations,
+# so the run's own caches give way before any other process's memory. The script holds a scan of
+# every process's paths and runs git on one checkout at a time, which needs well under 8G; the
+# rest of the 8G lets a walk keep a tree's dentries while it decides on that tree.
+MemoryHigh=8G
+StateDirectory=agent-clean
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1
+# docker-volumes first: a later step that pauses out on memory pressure, or runs out of its time
+# budget, would otherwise keep it from running at all.
+ExecStart=/usr/local/sbin/agent-clean docker-volumes session-tmp scratch-mktemp stale-tmp --apply
+# A run walks every folder and every temporary file, and fetches the remotes of each checkout that
+# looks unpushed; 5 h stays inside the timer's 6. The script stops itself at its 4 h budget
+# (AGENT_CLEAN_BUDGET_SECONDS), leaves the rest for the next run and exits 0: no walk, read of /proc,
+# chmod, rm or git call starts past it, and a walk, read or rm under way stops at it. What can still
+# run past it is a Docker call docker-volumes began (10 min at most each), moving back what was
+# staged, and the run's record and notice (2 min), well inside the hour left: on 2026-12-19 systemd
+# stopped a run at this limit, in the middle of a walk, with 14 folders staged.
+Environment=AGENT_CLEAN_BUDGET_SECONDS=14400
+TimeoutStartSec=5h

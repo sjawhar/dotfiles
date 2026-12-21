@@ -22,7 +22,8 @@
 // directory at load. A target is inside a directory when its path, as written or with its symlinks
 // resolved, is the directory or under it. Internal URLs (`local://`, `xd://`, `skill://`, …), web
 // URLs and the /dev/null-style devices always pass. The refusal names the targets and the allowed
-// directories, and nothing in the refused call runs.
+// directories, nothing in the refused call runs, and the refusal counts toward the no-progress cap
+// (no-progress-cap.ts), which ends the turn after 8 refused replies in a row.
 //
 // The lists are read once, when the extension loads. Edit targets come from omp's own edit parser,
 // through running-script-guard.ts's `targetsOf`; the bash lexer and the checks are in

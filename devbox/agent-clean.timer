@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 6 hours: agent-clean's docker-volumes, session-tmp, scratch-mktemp and stale-tmp steps, as root (agent-clean.service)
+
+[Timer]
+OnCalendar=00/6:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

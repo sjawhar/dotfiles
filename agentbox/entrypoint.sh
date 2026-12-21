@@ -154,10 +154,10 @@ done
 
 # Private agent-c images: keep any host route copied into the box. Only a
 # registry with no auth, helper, or credential store gets the broker pull login.
-# Commands run from / so mise reads the host tool store, not a workspace pin.
+# Commands run from / so mise reads the image's tool store and configuration, not a workspace pin.
 # shellcheck disable=SC2016  # the inner sh expands $GHCR_PULL_TOKEN; this shell must not
 if ! setpriv --reuid="$AGENTBOX_USER" --regid="$AGENTBOX_USER" --init-groups --reset-env \
-        env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" \
+        env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" MISE_GLOBAL_CONFIG_FILE="${MISE_GLOBAL_CONFIG_FILE:-}" \
         sh -c 'c="$HOME/.docker/config.json"; jq -e '\''.auths["ghcr.io"] != null or .credHelpers["ghcr.io"] != null or ((.credsStore // "") != "")'\'' "$c" >/dev/null 2>&1 && exit 0; secrets GHCR_PULL_TOKEN -- sh -c "printf %s \"\$GHCR_PULL_TOKEN\" | docker login ghcr.io -u trajectory-labs-pbc --password-stdin" >/dev/null 2>&1'; then
     echo "agentbox: ghcr.io login failed; private image pulls will fail until it is fixed" >&2
 fi
@@ -166,7 +166,7 @@ fi
 # snapshot has no auth, helper, or global credential store for that registry.
 # shellcheck disable=SC2016  # the inner sh expands $HOME and $HELPERS; this shell must not
 if ! setpriv --reuid="$AGENTBOX_USER" --regid="$AGENTBOX_USER" --init-groups --reset-env \
-        env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" \
+        env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" MISE_GLOBAL_CONFIG_FILE="${MISE_GLOBAL_CONFIG_FILE:-}" \
         HELPERS='{"dhi.io": "secretsd", "https://index.docker.io/v1/": "secretsd"}' \
         sh -c 'c="$HOME/.docker/config.json"; mkdir -p "$HOME/.docker" && { [ -s "$c" ] || echo "{}" > "$c"; } && jq --argjson h "$HELPERS" ". as \$c | .credHelpers = ((if (.credsStore // \"\") != \"\" then {} else \$h | with_entries(select(.key as \$k | ((\$c.auths // {}) | has(\$k) | not))) end) + (.credHelpers // {}))" "$c" > "$c.tmp" && mv "$c.tmp" "$c"'; then
     echo "agentbox: docker credHelpers not written; Docker Hub pulls stay anonymous" >&2
@@ -191,7 +191,7 @@ mkdir -p "$HOME/.docker" && { [ -s "$c" ] || echo "{}" > "$c"; } &&
 '
 if [ -n "${AGENTBOX_CRED_HELPERS:-}" ] && [ "$AGENTBOX_CRED_HELPERS" != "{}" ]; then
     if ! setpriv --reuid="$AGENTBOX_USER" --regid="$AGENTBOX_USER" --init-groups --reset-env \
-            env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" \
+            env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" MISE_GLOBAL_CONFIG_FILE="${MISE_GLOBAL_CONFIG_FILE:-}" \
             CRED_HELPERS="$AGENTBOX_CRED_HELPERS" \
             sh -c "$cred_helpers_merge"; then
         echo "agentbox: registry credHelpers not written; ECR and Artifact Registry pulls will fail unauthenticated" >&2
@@ -204,6 +204,27 @@ ssh_shared=0
 mountpoint -q "$HOME/.ssh" && ssh_shared=1
 AGENTBOX_SSH_SHARED="$ssh_shared" /usr/local/bin/box-ssh-config "$HOME" "$AGENTBOX_USER" || \
     echo "agentbox: no ssh config written; \`ssh sami-rocqperf\` from this box may be refused" >&2
+
+# mise trusts this box's own directory (AGENTBOX_WORKSPACE), which holds the clones `agentbox new
+# <repo>` makes, as the host's mise trusts ~/src. The image's global config
+# (MISE_GLOBAL_CONFIG_FILE) is paranoid and trusts only its own roots, so a clone's mise.toml read
+# "Config files in ... are not trusted", and shims/omp, which runs `mise env` in the clone, ended
+# the session at once (2026-12-17). MISE_TRUSTED_CONFIG_PATHS cannot carry the path: it replaces
+# the config's list instead of adding to it, and shims/omp unsets it. `mise settings add` appends
+# to this container's copy of the global config, which no other box reads; it runs as the session
+# user, who owns that file, from /, so it reads no workspace config. A failure is said, not fatal.
+if [[ -z "${AGENTBOX_WORKSPACE:-}" ]]; then
+    echo "agentbox: AGENTBOX_WORKSPACE is not set, so mise trusts no clone in this box" >&2
+elif ! mise_trust="$(setpriv --reuid="$AGENTBOX_USER" --regid="$AGENTBOX_USER" --init-groups --reset-env \
+        env -C / HOME="$HOME" PATH="$PATH" MISE_DATA_DIR="${MISE_DATA_DIR:-}" MISE_GLOBAL_CONFIG_FILE="${MISE_GLOBAL_CONFIG_FILE:-}" \
+        mise settings add trusted_config_paths "$AGENTBOX_WORKSPACE" 2>&1)"; then
+    echo "agentbox: mise does not trust $AGENTBOX_WORKSPACE, so a mise config in this box's clones reads 'not trusted' and an omp started there exits: $mise_trust" >&2
+fi
+
+# The session's HOME starts empty, and omp's bash tool reads its functions from ~/.bashrc alone:
+# the image user's .bashrc (agentbox/Dockerfile) gives a non-interactive shell mise's not-found
+# handler, which installs a pin the image leaves out at its first call.
+[[ -e "$HOME/.bashrc" ]] || install -m 0644 -o "$AGENTBOX_USER" -g "$AGENTBOX_USER" /opt/agentbox/bashrc "$HOME/.bashrc"
 
 # The session runs as the mounted directories' owner with the launcher's
 # environment intact (setpriv keeps env unless told otherwise).

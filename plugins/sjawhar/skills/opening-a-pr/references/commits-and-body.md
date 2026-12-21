@@ -19,6 +19,8 @@ after_tree=$(git diff $(git merge-base origin/<base> HEAD) HEAD | sha256sum)
 
 The fingerprints must match, except for an intended, explained content change: a reorder or squash can drop a hunk silently. Inspect with `git diff --stat <before-sha> HEAD`.
 
+Squash onto the merge base, never onto a base that moved: after a `git fetch`, `git reset --soft origin/<base>` gives the new commit the new base as its parent but keeps the old base's tree, so the PR's diff silently reverts everything merged in between. Squash with `git reset --soft $(git merge-base origin/<base> HEAD)`, then merge or rebase onto the new base. After each push, compare `gh pr view <PR> --json files` with the files you meant to change: an extra file is this fault, a bad merge, or scope you didn't intend.
+
 ## The body
 
 This section is for our own repositories. An upstream PR body follows "The upstream PR description" in [fork-and-upstream.md](fork-and-upstream.md) instead.
@@ -36,7 +38,6 @@ This section is for our own repositories. An upstream PR body follows "The upstr
 - Show material risks, migration order, rollout and test coverage. Leave out internal gate checklists, except the checklist evidence and affirmation line that the repository's checklists ask for (above), and any caveat that is not a material risk. Link docs only to make intent clear.
 - Name each downstream surface of a producer change, as the census rule in SKILL.md says.
 - A unify or dedupe PR shows a net loss of source lines in the unified files, or says why not.
-- A review verdict links the review comment posted at the current head SHA by a GitHub App, whose author login ends in `[bot]`, not by a human account: the repository's review App where it has one (`landing-a-pr`'s `repo-merge-rules.md`), else the App identity your `gh` posts as.
 - A repository someone else maintains: say what changes on their production, the benefit you measured on their setup (the figure and the command that produced it), and the rollback. Put `## Verification` and any census on the issue that already tracks this work, such as its Dispatch issue (open no new issue for them), and link it from the body in one line.
 - Last, give only the body, without the diff, to a fresh agent and ask it what failed, what changed, and which observation supports that. Add each part it cannot answer from the body.
 

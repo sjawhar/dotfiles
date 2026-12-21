@@ -46,16 +46,18 @@
 //     prompt twice, so Anthropic rewrote the whole cached context twice an hour per session: 649
 //     retries and about $950 of cache writes in six hours on 2026-10-24 (dispatch://INFRA-262).
 //     A depleted or reserve answer waits until the earliest reset the store reports, or another
-//     cooldown when it reports none; an unknown or failed answer restores as before.
+//     cooldown when it reports none; an unknown or failed answer restores as before. The store
+//     judges "reserve" by the session's own `retry.usageReservePct`, the margin omp's usage preflight
+//     falls back at (0 in omp/config.yml since 2026-12-20, dispatch://SAMI-12), so this waits exactly
+//     while the preflight would move the session off again.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { cfgRetryUsageReservePct } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { type FallbackCtx, newestModelChangeId, ownFallbackClaims } from "./fallback-event";
 
 /** The effort suffix omp writes on `retry_fallback_applied`'s `from` (`anthropic/claude-opus-5-5:xhigh`). */
 const EFFORT_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/;
 /** Matches the window Anthropic documents for its own post-refusal routing. */
 const COOLDOWN_MS = Number(process.env.OMP_REFUSAL_COOLDOWN_MS ?? 60 * 60 * 1000);
-/** omp's default `retry.usageReservePct`, the margin its usage preflight falls back at. */
-const RESERVE_FRACTION = 0.1;
 
 interface Armed {
 	/** The selector the fallback moved the session off, as `provider/id[:effort]`. */
@@ -93,6 +95,7 @@ async function nextUsableAt(
 	ctx: HealthCtx,
 	target: { provider: string; id: string; baseUrl?: string },
 	now: number,
+	reserveFraction: number,
 ): Promise<number> {
 	const health = ctx.modelRegistry?.authStorage?.health;
 	if (!health) return now;
@@ -102,7 +105,7 @@ async function nextUsableAt(
 			modelId: target.id,
 			sessionId: ctx.sessionManager?.getSessionId?.(),
 			baseUrl: target.baseUrl,
-			reserveFraction: RESERVE_FRACTION,
+			reserveFraction,
 		});
 	} catch {
 		return now;
@@ -167,7 +170,7 @@ export default function (pi: ExtensionAPI) {
 			armed.delete(ctx.agent.id);
 			return undefined;
 		}
-		const usableAt = await nextUsableAt(ctx as unknown as HealthCtx, target, now);
+		const usableAt = await nextUsableAt(ctx as unknown as HealthCtx, target, now, cfgRetryUsageReservePct.get(pi.pi.settings) / 100);
 		if (usableAt > now) {
 			pending.due = usableAt;
 			return undefined;

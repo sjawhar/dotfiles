@@ -589,6 +589,8 @@ def read_header(path: Path, sid: str) -> Session:
                     e = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(e, dict):
+                    continue  # a line that is valid JSON but not an entry, such as a list
                 if e.get("type") == "title" and e.get("title"):
                     s.title = str(e["title"])
                 elif e.get("type") == "session":
@@ -694,6 +696,8 @@ def scan_file(path: Path, sid: str, since: datetime, until: datetime, shakes: di
             try:
                 e = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(e, dict):
                 continue
             t = parse_ts(e.get("timestamp"))
             if t is None or t < since or t >= end or (session.forked is not None and t < session.forked):
@@ -867,6 +871,8 @@ def agent_typing_calls(roots: list[Path], start: datetime, end: datetime) -> lis
                 try:
                     e = json.loads(fh.read(length))
                 except ValueError:
+                    continue
+                if not isinstance(e, dict):
                     continue
                 t = parse_ts(e.get("timestamp"))
                 if t is None or t < start:

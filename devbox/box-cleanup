@@ -1,118 +1,69 @@
 #!/bin/bash
-# box-cleanup: the box's disk cleaners in two passes, one systemd timer each, with one log.
+# box-cleanup: the box's daily temporary-file sweeps, run one after another from one systemd timer
+# (box-cleanup.timer), with one log: tmp-empty-prune, tmp-stale-reap and session-tmp-reap (the
+# report-only --tmp run of devbox/session-scratch-reap). Caches, worktrees, build outputs and Docker
+# are an agent's to clean, by hand, as devbox/box-cleanup.md says.
 #
-# Each step of STEPS names its pass, and each pass has its own user unit and timer:
-#   caps    box-cleanup-caps.service, every 15 minutes: gocache-cap, nvme-cache-cap, docker-cap (in
-#           the first pass of each UTC hour) and session-scratch-reap, all at once
-#   daily   box-cleanup.service, daily: tmp-empty-prune, tmp-stale-reap, session-tmp-reap, in turn
-# systemd starts no run of a unit while one is active, so a long daily walk cannot hold back the caps,
-# which have a unit of their own. The caps pass keeps to its 15 minutes: its steps start together,
-# each is killed at the end of the pass's 14 minutes (PASS_SECONDS), and docker-cap and the reaper
-# stop themselves at a budget just before it. INFRA-993 folded the box's timers into about four
-# (dispatch://INFRA-993/ask/d44b73ba-3ac6-4307-9dd7-065cb035ec9b): these two, unit-health-watch and
-# the distribution's launchpadlib timer. Both passes are this script, write the journal as
-# box-cleanup, and append to one log.
+# THIS IS A SCHEDULE AND A LOG, NOT A DELETION POLICY. Each cleaner is run as it stands, with its own
+# ages and its own refusals. Nothing here decides what to delete; the only judgements are when the
+# cleaners run, what the run records, and when it speaks.
 #
-# THIS IS A SCHEDULE AND A LOG, NOT A NEW DELETION POLICY. Each cleaner is run as it stands,
-# unchanged, with its own caps, its own ages and its own refusals. Nothing here decides what to
-# delete; the only new judgements are when the cleaners run, what the run records, and when it
-# speaks.
-#
-# What one run of a pass does:
-#   1. reads the free bytes of every local filesystem;
-#   2. runs the cleaners of its pass: the daily pass one after another, re-reading those
-#      filesystems after each one, so the log says what each cleaner gave back; the caps pass all
-#      at once, reading them again once all have ended. It records as skipped, with the reason, a
-#      step whose target is not on this machine, docker-cap in a later pass of an hour a run of it
-#      worked in, and a budgeted step the pass has no minute left for;
-#   3. writes one human line to the journal and one JSON object, naming its pass, to the log;
-#   4. alerts the box-health lead over Envoy when a cleaner of its pass has failed three runs in a
-#      row, and in two more cases, each judged by one pass, and in no others:
-#        - a filesystem is under its floor AFTER the run (the floors disk-fill-watch alerts at:
-#          18 GiB on /, 84 GB on /mnt/nvme, 20 GiB elsewhere, each held to a tenth of its own
-#          filesystem as disk-fill-watch holds them, so a small partition is not floored at a
-#          size it never has): the caps pass, which runs every 15 minutes;
-#        - the run freed nothing at all on three days running, which is what a cleaner that has
-#          quietly stopped working looks like from outside: the daily pass. The caps pass frees
-#          nothing for days when that is right (caches under their caps, Docker under its mark,
-#          no session gone).
+# What one run does:
+#   1. reads the free bytes of the filesystems its cleaners work on;
+#   2. runs the cleaners one after another, re-reading those filesystems after each one, so the log
+#      says what each cleaner gave back. It records as skipped, with the reason, a step whose
+#      target is not on this machine;
+#   3. writes one human line to the journal and one JSON object to the log;
+#   4. posts in Slack's #fleet-alerts when a cleaner has failed three runs in a row, and when the
+#      run freed nothing at all on three days running, which is what a cleaner that has quietly
+#      stopped working looks like from outside; in no other case.
 #
 # A step that fails is counted, said, and does not stop the rest: a broken tmp-empty-prune must
-# not keep /tmp from being swept. unit-health-watch reports a unit itself if a run never ends.
+# not keep /tmp from being swept. unit-health-watch reports the unit itself if a run never ends.
 #
-# The free-bytes figures are what the filesystem gained across that step (across the whole pass in
-# the caps pass), not a measurement of what the cleaner deleted: 80 agent sessions write to these
-# disks throughout, the other passes among them. A step can therefore read as negative, which the
-# log prints as it is.
+# The free-bytes figures are what the filesystem gained across that step, not a measurement of what
+# the cleaner deleted: agent sessions write to these disks throughout. A step can therefore read as
+# negative, which the log prints as it is.
 #
-#   box-cleanup [--pass PASS]   run the pass (daily or caps; daily by default)
-#   box-cleanup --dry-run       print the pass's steps and the filesystems, run nothing
-#   box-cleanup --only NAME     select one cleaner of the pass (repeatable)
-#   box-cleanup --no-alert      run and log, send nothing
-#   box-cleanup --report        print the log's last runs and the pass's state, run nothing
+#   box-cleanup                 run the sweeps
+#   box-cleanup --dry-run       print the steps and the filesystems, run nothing
+#   box-cleanup --only NAME     select one cleaner (repeatable)
+#   box-cleanup --no-alert      run and log, post nothing
+#   box-cleanup --report        print the state and the log's last runs, run nothing
 #
-# Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the state file of the pass that
-# runs; by default state.json for the daily pass and caps-state.json for the caps pass, in
-# $XDG_STATE_HOME/box-cleanup), BOX_CLEANUP_LOG, BOX_CLEANUP_ENVOY_URL, BOX_CLEANUP_STEP_TIMEOUT,
-# BOX_CLEANUP_DF (a command printing df's output, so a test can feed it filesystems that are not
-# this machine's), BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can
-# run stand-in cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run
-# days apart), BOX_CLEANUP_PASS_SECONDS (PASS_SECONDS).
+# Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the state file, by default
+# $XDG_STATE_HOME/box-cleanup/state.json), BOX_CLEANUP_LOG, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF
+# (a command printing df's output, so a test can feed it filesystems that are not this machine's),
+# BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can run stand-in
+# cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run days apart).
+# scripts/fleet-alert reads its own: FLEET_ALERT_TOPIC, FLEET_ALERT_PUBLISHER and FLEET_ALERT_REFUSALS.
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup"
 log_file="${BOX_CLEANUP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/log.jsonl}"
-# Where Envoy actually is, read from the same file the `envoy` CLI reads, so the two cannot drift.
-# The old default, http://127.0.0.1:9020, has nothing listening on it: measured 2026-11-12, curl
-# to it failed with "Couldn't connect" from a user unit AND from a plain shell, while `envoy.url`
-# from this config answered 200 on /healthz from a user unit. So every alert this script tried to
-# send went nowhere, including "A CLEANER HAS STOPPED WORKING: docker-cap (7 runs, last exit 124)"
-# -- a real fault, found only because a person asked why the unit kept failing. A notifier that
-# cannot notify looks healthy until it is made to fire once (scripts/AGENTS.md); this one at least says
-# COULD NOT SEND on stderr, which is how it was caught.
-_envoy_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/legion/envoy.json"
-envoy_url="${BOX_CLEANUP_ENVOY_URL:-$([[ -r "$_envoy_cfg" ]] && python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("envoy",{}).get("url",""))' "$_envoy_cfg" 2>/dev/null)}"
-envoy_url="${envoy_url:-http://envoy-hub.tail12ec1c.ts.net:9020}"
-# A daily step is killed at this. The caps pass kills each of its steps at the pass's end instead
-# (PASS_SECONDS below): docker-cap, killed at the 30m default on seven consecutive runs in
-# 2026-11-11/12 (exit 124, reclaimed nothing), now has its own budget, which bounds each docker call
-# it makes.
+# Where a notice goes: Slack's #fleet-alerts, through scripts/fleet-alert beside this script, as
+# program box-cleanup (ALERT_PROGRAM), under a key that names what is wrong (tell's callers):
+# box-cleanup/<host>/step-<step> for a cleaner that has stopped working, and
+# box-cleanup/<host>/freed-nothing for the cleaning that freed nothing. The alert sink posts one
+# line per key and UTC day, and superfans/alert-areas.yaml in theorem-labs/agent-infra gives the
+# program its fan: dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack, and
+# no alert route names a fan's role. The helper publishes to its default route, the alert sink's
+# topic as the account the sink lets publish, the two values theorem-labs/agent-infra's
+# omp-session-sql/failed.sh names (FLEET_ALERT_TOPIC and FLEET_ALERT_PUBLISHER override them), and
+# counts each notice it could not post in this user's refusal log. A notice that cannot be posted is
+# said as COULD NOT POST on stderr: a notifier that cannot notify looks healthy until it is made to
+# fire once (scripts/AGENTS.md). Until this change the notices went over Envoy, to the retired
+# box-health lead's role and then to a fixed session, and reached nobody (dispatch://INFRA-2397).
+fleet_alert="$here/../scripts/fleet-alert"
+ALERT_PROGRAM="box-cleanup"
+# How long one run of it may take: its gcloud calls, 20 s each (the publisher's access token, the
+# Application Default Credentials' own when that mint fails, and the publish), and their start.
+ALERT_SECONDS=90
+# Each step is killed at this.
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
-# The caps pass's time, 14 minutes, so one pass ends before the timer's next one. Its steps run at
-# once (see "The caps pass runs its steps at once" below), and each is killed at what is left of
-# it; a step named in STEP_BUDGET_VAR also gets that, less BUDGET_GRACE_SECONDS, in the variable
-# named, as the budget it stops itself at. A budgeted step left less than MIN_STEP_SECONDS waits
-# for the next pass.
-PASS_SECONDS="${BOX_CLEANUP_PASS_SECONDS:-840}"
-if [[ ! "$PASS_SECONDS" =~ ^[1-9][0-9]{0,5}$ ]]; then
-    echo "box-cleanup: BOX_CLEANUP_PASS_SECONDS must be a whole number of seconds from 1 to 999999, not '$PASS_SECONDS'" >&2
-    exit 2
-fi
-MIN_STEP_SECONDS=120
-BUDGET_GRACE_SECONDS=30
-declare -A STEP_BUDGET_VAR=(
-    [docker-cap]=DOCKER_CAP_BUDGET_SECONDS
-    [session-scratch-reap]=SESSION_SCRATCH_RUN_SECONDS
-)
-# The steps that run once per UTC hour: in the first pass of the hour that reaches them, and in each
-# later pass of that hour until a run of them works, so a failed run is tried again 15 minutes on. A
-# calendar hour, not 3600 s since the last run, so the timer's minute of jitter skips no hour.
-declare -A STEP_HOURLY=(
-    [docker-cap]=1
-)
 
-# Where a box-health notice goes. `lead-box-health` is an Envoy TOPIC NAME, not a standing lead:
-# Sami ended standing leads on 2026-11-09 (dispatch://INFRA-2397). The name stays until the
-# INFRA-2397 tree renames it together with its callers - the agent-session watch (#2824),
-# unit-health-watch, load-swap-watch, disk-fill-watch and agentbox all publish here, so renaming
-# it alone silently drops their reports, which is how they were lost until 20:13Z that day.
-BOX_HEALTH_TOPIC="notifications.role.lead-box-health"
-# Fallback when nobody holds the topic. One specific session, not a role: it is whoever last
-# watched this box, and it may well be gone. A notice that reaches nobody is the expected
-# outcome here, not a fault to work around.
-BOX_HEALTH_FALLBACK_SESSION="01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
-# One Envoy notice, and the detail is in the log this names. The sibling watches use 600.
+# One notice, and the detail is in the log this names: the sink posts the first 600 characters.
 MESSAGE_LIMIT=600
 # Days of freeing nothing before the second rule speaks. Three, not one: a box whose temporary
 # directories are all young frees nothing on a quiet day, and that is not a fault. Three such
@@ -122,75 +73,27 @@ ZERO_DAYS=3
 # single failure is a busy box or a lock held, three is a cleaner that has stopped working.
 STEP_FAIL_RUNS=3
 
-GIB=1073741824
 GB=1000000000
-# The floors disk-fill-watch alerts at (scripts/disk-fill-watch, FLOORS), so one number means the
-# same thing to both. A mount it has no floor for takes its --default-floor, 20 GiB.
-floor_for() { # floor_for MOUNT TOTAL_BYTES
-    local mount="$1" total="$2" floor cap
-    case "$mount" in
-        /) floor=$((18 * GIB)) ;;
-        /mnt/nvme) floor=$((84 * GB)) ;;
-        *) floor=$((20 * GIB)) ;;
-    esac
-    # Held to a tenth of the filesystem, as disk-fill-watch holds its own (MAX_FLOOR_FRACTION):
-    # an 84 GB floor on a 100 GB disk would alert for as long as the machine existed.
-    cap=$((total / 10))
-    if ((total > 0 && floor > cap)); then floor=$cap; fi
-    echo "$floor"
-}
 
-# The cleaners, and the pass each runs in; the daily pass runs its cleaners in this order, and the
-# caps pass starts all of its at once.
+# The cleaners, run in this order:
 #
-#   <name>|<pass>|<paths one of which must exist>|<command>
+#   <name>|<paths one of which must exist>|<command>
 #
-# Each is run exactly as its own timer ran it, with the same environment and the same condition.
-# The paths are that unit's own `ConditionPathIsDirectory`/`ConditionPathExists` lines, which
-# systemd checked before each run and which nothing checks once the timers are gone: a step
-# whose target is not on this machine is recorded as skipped, not run and not failed.
-# devbox/session-scratch-reap is listed twice because it is two jobs: the reaper, and --tmp,
-# which only reports. tmp-stale-reap carries TMP_REAP_RUN_SECONDS from its own unit, which is
-# the budget it stops its walk at; the reaper's SESSION_SCRATCH_RUN_SECONDS, which the caps pass
-# sets, is the same thing.
+# The paths are what each cleaner works on: a step whose target is not on this machine is recorded
+# as skipped, not run and not failed. tmp-stale-reap carries TMP_REAP_RUN_SECONDS, the budget it
+# stops its walk at.
 user="$(id -un)"
 STEPS=(
-    # Walks over many temporary entries: keep the daily empty-directory sweep.
-    "tmp-empty-prune|daily|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|$here/tmp-empty-prune"
-    # A /tmp walk with a 1680-second budget is daily work, not a cheap usage check.
-    "tmp-stale-reap|daily|/tmp|TMP_REAP_RUN_SECONDS=1680 $here/tmp-stale-reap --apply"
-    # The report-only TMPDIR census took 409-828 seconds when that comment was written; on
-    # 2026-11-06 it ran past the 30-minute step timeout on every pass, so box-cleanup exited 1
-    # daily and unit-health-watch alarmed on a unit whose cleaners had all worked. Its own walk
-    # budget defaults to 7200s, longer than the step it runs inside. Give it one that fits, as
-    # tmp-stale-reap does: the script keeps every entry whose walk it could not finish, so a cut
-    # walk reports less and removes nothing extra, while a SIGKILL at 30m reports nothing.
-    "session-tmp-reap|daily|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|TMP_REAP_WALK_SECONDS=1500 $here/session-scratch-reap --tmp"
-    # The cache caps: cheap while their caches are under their caps, and they hold back a disk that
-    # fills by the hour. Running one beside another step or the daily pass is safe: each deletes
-    # only inside its own caches, behind its own guards (no entry a running go command may hold; no
-    # cache a process holds or one of its readers uses), and builds write those caches and lanes
-    # remove them all the time; gocache-cap and nvme-cache-cap take an entry gone under them as gone.
-    "gocache-cap|caps|/mnt/scratch/$user /mnt/nvme/$user $HOME/.cache|$here/gocache-cap"
-    "nvme-cache-cap|caps|/mnt/nvme/$user|$here/nvme-cache-cap"
-    # Docker checks its filesystem against DOCKER_CAP_HIGH_PCT (default 80%) before acting, so on
-    # a box UNDER that mark this costs one df. On a box over it, it does the whole job: measured
-    # 2026-11-05 at 439 s, freeing 30.0 GB, with /mnt/nvme at 92%. Every 15 minutes that would be
-    # a 50% duty cycle of pruning on a Docker daemon 74 agent boxes share, and a prune racing a
-    # lane's pull is how four digest pulls died that afternoon. Hourly (STEP_HOURLY) keeps the fix
-    # that matters -- the 388 GB that accumulated inside ONE daily window is now caught within an
-    # hour, 24x sooner -- at 12% duty instead of 50%.
-    "docker-cap|caps|/var/run/docker.sock|$here/docker-cap"
-    # Each agent session's own scratch directory, removed once the session is gone: every pass,
-    # with what is left of the pass as its deadline. Once a day it met a whole day of dead sessions
-    # at once (449 directories in the run that started 2026-11-20T23:36Z), and the first run of the
-    # day ran into the 30-minute step limit on 2026-11-18, 11-19 and 11-20 (log.jsonl), where a pass
-    # with little to remove took 3-15 s (every pass from 02:30Z to 06:01Z on 2026-11-21). Its deadline
-    # ends a long removal inside the pass, and the next pass carries it on. It removes only a dead
-    # session's directory; a Go build cache inside one, which gocache-cap may be walking, goes with it.
-    "session-scratch-reap|caps|/mnt/nvme/$user/session-tmp /mnt/scratch/$user/session-tmp|$here/session-scratch-reap"
+    # Empty tmp* directories at the top of the big disk's TMPDIR, unchanged for two days.
+    "tmp-empty-prune|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|$here/tmp-empty-prune"
+    # The root-resident /tmp, with a 1680-second budget.
+    "tmp-stale-reap|/tmp|TMP_REAP_RUN_SECONDS=1680 $here/tmp-stale-reap --apply"
+    # The report-only census of the hand-made working directories. Its own walk budget defaults to
+    # 7200s, longer than the step it runs inside, so it gets one that fits: the script keeps every
+    # entry whose walk it could not finish, so a cut walk reports less and removes nothing extra,
+    # while a kill at the step's limit reports nothing.
+    "session-tmp-reap|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|TMP_REAP_WALK_SECONDS=1500 $here/session-scratch-reap --tmp"
 )
-PASSES=(daily caps)
 
 # A test supplies its own cleaners; see the overrides above.
 if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
@@ -198,19 +101,14 @@ if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
 fi
 
 usage() {
-    echo "usage: box-cleanup [--pass daily|caps] [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
+    echo "usage: box-cleanup [--dry-run] [--only NAME]... [--no-alert] [--report]" >&2
     exit 2
 }
 
-dry_run=no no_alert=no report=no pass=daily
+dry_run=no no_alert=no report=no
 only=()
 while (($#)); do
     case "$1" in
-        --pass)
-            shift
-            [[ $# -gt 0 ]] || usage
-            pass="$1"
-            ;;
         --dry-run) dry_run=yes ;;
         --no-alert) no_alert=yes ;;
         --report) report=yes ;;
@@ -228,24 +126,7 @@ while (($#)); do
     shift
 done
 
-if [[ " ${PASSES[*]} " != *" $pass "* ]]; then
-    echo "box-cleanup: no pass '$pass'; the passes are ${PASSES[*]}" >&2
-    usage
-fi
-
-# The pass's own state: each pass keeps its own steps' streaks, so two passes running at once never
-# write over each other's. The daily pass keeps the file all seven cleaners shared before the
-# passes were split.
-if [[ "$pass" == daily ]]; then
-    state_file="${BOX_CLEANUP_STATE:-$state_dir/state.json}"
-else
-    state_file="${BOX_CLEANUP_STATE:-$state_dir/$pass-state.json}"
-fi
-pass_steps=()
-for entry in "${STEPS[@]}"; do
-    IFS='|' read -r _ step_pass _ <<<"$entry"
-    if [[ "$step_pass" == "$pass" ]]; then pass_steps+=("$entry"); fi
-done
+state_file="${BOX_CLEANUP_STATE:-$state_dir/state.json}"
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 say() { echo "$(stamp) box-cleanup: $*"; }
@@ -279,33 +160,24 @@ human() {
 # filesystems: one line per filesystem a cleaner here can free, "<mount> <avail> <total>".
 #
 # The filesystems are found from the cleaners' own paths, not from a list of every local
-# filesystem: this host had 216 agentbox loop mounts under /mnt/nvme/<user>/agentbox/boxes when
-# this was written (`df --local` on 2026-11-04 listed them all), and a box's own disk is neither
-# freed by anything here nor a disk whose floor means anything. Each path's filesystem is read
-# once, however many paths land on it.
-#
-# What each path is for: / is tmp-stale-reap's /tmp and the root disk everything else needs;
-# the scratch and nvme roots are nvme-cache-cap's caches and session-scratch-reap's per-session
-# directories; the two tmp roots are tmp-empty-prune's and session-tmp-reap's TMPDIR, which is
-# /mnt/scratch/<user>/tmp where devbox/gce-disks made it and /mnt/nvme/<user>/tmp otherwise;
-# and Docker's data root is what docker-cap frees, wherever Docker was configured to keep it.
+# filesystem: this host has hundreds of agentbox loop mounts under /mnt/nvme/<user>/agentbox/boxes,
+# and a box's own disk is not freed by anything here. Each path's filesystem is read once, however
+# many paths land on it: / is tmp-stale-reap's /tmp, and the two tmp roots are tmp-empty-prune's
+# and session-tmp-reap's TMPDIR, which is /mnt/scratch/<user>/tmp where devbox/gce-disks made it
+# and /mnt/nvme/<user>/tmp otherwise.
 cleaner_paths() {
-    local user docker_root
+    local user
     user="$(id -un)"
     echo /
-    echo "$HOME"
-    for path in "/mnt/nvme/$user" "/mnt/scratch/$user" "/mnt/nvme/$user/tmp" "/mnt/scratch/$user/tmp"; do
+    for path in "/mnt/nvme/$user/tmp" "/mnt/scratch/$user/tmp"; do
         [[ -d "$path" ]] && echo "$path"
     done
-    docker_root="$(timeout 10 docker info --format '{{.DockerRootDir}}' 2>/dev/null)"
-    [[ -d "${docker_root:-}" ]] && echo "$docker_root"
     return 0
 }
 
-# One disk, one line. On sami-devbox /home, /mnt/nvme and /var/lib/docker are three mount points
-# of the same device (/dev/nvme41n1, 17.6 TB), so a df by path counts that disk three times and
-# would treble every byte it frees. The lines are therefore keyed by device, and the name kept
-# is the one a floor is written for (/, /mnt/nvme), or the shortest otherwise.
+# One disk, one line. Two paths can be mount points of one device, so a df by path would count
+# that disk twice and double every byte it frees. The lines are therefore keyed by device, and the
+# name kept is / or /mnt/nvme where one of them is that device's, or the shortest otherwise.
 filesystems() {
     if [[ -n "${BOX_CLEANUP_DF:-}" ]]; then
         eval "$BOX_CLEANUP_DF"
@@ -355,25 +227,22 @@ json_string() { # minimal JSON escaping for the strings this writes
     printf '%s' "$text"
 }
 
-# The state each pass keeps between its runs, in one small JSON file:
+# The state kept between runs, in one small JSON file:
 #   zero_days          consecutive eligible daily observations that gained nothing anywhere
 #   zero_checked_at    epoch seconds of the last observation or gain; one observation per UTC day
 #   alerted_at_days    the zero_days the second alert last went out at, so it says it once
 #   step_fails         per step, how many attempted runs in a row it has failed
 #   step_last_exit     per step, the exit of its last attempted run, for the message
 #   step_alerted       per step, the streak its alert last went out at
-#   step_last_run      per step in STEP_HOURLY, epoch seconds of the pass of its last run that worked
-# No other step's last success: its timer says when it runs, so nothing here measures from it.
-declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED STEP_LAST_RUN
+declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED
 zero_days=0 alerted_at=0 zero_checked_at=0
 
 load_state() {
     [[ -r "$state_file" ]] || return 0
     local kind name value steps=()
-    # Only the steps of this pass keep their state: a step this script no longer has, or one
-    # another pass now runs, would stay in every failing-step alert with its old streak, and so
-    # keep the zero-reclaim alert from ever going out.
-    steps=("${pass_steps[@]%%|*}")
+    # Only the steps this script has keep their state: a step it no longer has would stay in every
+    # failing-step alert with its old streak, and so keep the zero-reclaim alert from ever going out.
+    steps=("${STEPS[@]%%|*}")
     while read -r kind name value; do
         case "$kind" in
             zero_days) zero_days="$name" ;;
@@ -382,7 +251,6 @@ load_state() {
             fail) STEP_FAILS["$name"]="$value" ;;
             exit) STEP_LAST_EXIT["$name"]="$value" ;;
             alerted) STEP_ALERTED["$name"]="$value" ;;
-            ran) STEP_LAST_RUN["$name"]="$value" ;;
         esac
     done < <(
         python3 - "$state_file" "${steps[@]}" <<'PY' 2>/dev/null
@@ -395,7 +263,7 @@ except Exception:
 steps = set(sys.argv[2:])
 print("zero_days", int(data.get("zero_days", 0)))
 print("alerted_at", int(data.get("alerted_at_days", 0)))
-# Older state was written by a daily pass; do not count that observation again today.
+# Older state may lack zero_checked_at; take its "at" so that observation is not counted again today.
 checked_at = data.get("zero_checked_at")
 if checked_at is None:
     try:
@@ -404,8 +272,7 @@ if checked_at is None:
     except (KeyError, TypeError, ValueError):
         checked_at = 0
 print("zero_checked_at", int(checked_at))
-for key, prefix in (("step_fails", "fail"), ("step_last_exit", "exit"), ("step_alerted", "alerted"),
-                    ("step_last_run", "ran")):
+for key, prefix in (("step_fails", "fail"), ("step_last_exit", "exit"), ("step_alerted", "alerted")):
     for name, value in (data.get(key) or {}).items():
         if name and " " not in name and name in steps:
             print(prefix, name, int(value))
@@ -413,19 +280,15 @@ PY
     )
 }
 
-# The steps go in a file, not down a pipe: `python3 -` takes its PROGRAM from stdin, so a
-# heredoc program and piped data cannot both be there. They were, and every step's streak was
-# silently dropped (caught by the harness run of 2026-11-04 21:38Z, which wrote "step_fails":{}
-# for a step that had just run).
+# The steps go in a file, not down a pipe: `python3 -` takes its PROGRAM from stdin, so a heredoc
+# program and piped data cannot both be there.
 write_state() {
     mkdir -p "$(dirname "$state_file")" 2>/dev/null
     local name steps
-    local -A names=()
-    for name in "${!STEP_FAILS[@]}" "${!STEP_LAST_RUN[@]}"; do names["$name"]=1; done
     steps="$(mktemp)" || return 1
-    for name in "${!names[@]}"; do
-        printf '%s\t%d\t%d\t%d\t%d\n' "$name" "${STEP_FAILS[$name]:-0}" \
-            "${STEP_LAST_EXIT[$name]:-0}" "${STEP_ALERTED[$name]:-0}" "${STEP_LAST_RUN[$name]:-0}"
+    for name in "${!STEP_FAILS[@]}"; do
+        printf '%s\t%d\t%d\t%d\n' "$name" "${STEP_FAILS[$name]:-0}" \
+            "${STEP_LAST_EXIT[$name]:-0}" "${STEP_ALERTED[$name]:-0}"
     done >"$steps"
     python3 -c "$WRITE_STATE_PY" "$state_file" "$(stamp)" "$zero_days" "$alerted_at" "$zero_checked_at" "$steps"
     rm -f "$steps"
@@ -434,15 +297,13 @@ write_state() {
 read -r -d '' WRITE_STATE_PY <<'PY' || true
 import json, sys
 path, at, zero_days, alerted_at, zero_checked_at, steps = sys.argv[1:7]
-fails, exits, alerted, ran = {}, {}, {}, {}
+fails, exits, alerted = {}, {}, {}
 for line in open(steps):
     parts = line.rstrip("\n").split("\t")
-    if len(parts) != 5:
+    if len(parts) != 4:
         continue
-    name, fail, code, said, last_run = parts
+    name, fail, code, said = parts
     fails[name], exits[name], alerted[name] = int(fail), int(code), int(said)
-    if int(last_run):
-        ran[name] = int(last_run)
 json.dump({
     "at": at,
     "zero_days": int(zero_days),
@@ -451,43 +312,45 @@ json.dump({
     "step_fails": fails,
     "step_last_exit": exits,
     "step_alerted": alerted,
-    "step_last_run": ran,
 }, open(path, "w"), indent=1, sort_keys=True)
 open(path, "a").write("\n")
 PY
 
-# posted PATH BODY: exit 0 only when the listener answers PATH with 200. A role publish that no
-# live session holds is answered 202, a 2xx that `curl -f` passes: the listener keeps the copy
-# for the role's next holder for one hour (cybermonklabs/legion#4079), so nobody has the alert
-# now, and the SRE's session must still be told, as on a 404.
-posted() {
-    local code
-    code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST \
-        -H 'Content-Type: application/json' -d "$2" "$envoy_url$1" 2>/dev/null) || true
-    [[ "$code" == 200 ]]
+# alerted MESSAGE ARG...: scripts/fleet-alert run with ARGs and MESSAGE on its stdin, under
+# `timeout`. Exit 0 only when the helper did, which it does only when Pub/Sub took the notice. On a
+# failure, alert_failure holds `fleet-alert exited <status>` and the last line of the helper's stderr
+# (its `fleet-alert: NOT POSTED: <why>`). The stderr of a run that posted (a note that it fell back to
+# the Application Default Credentials' token) is said. The helper never prints a token.
+alert_failure=""
+alerted() {
+    local message="$1" err line last="" status=0
+    shift
+    err=$(printf '%s' "$message" | timeout "$ALERT_SECONDS" "$fleet_alert" "$@" 2>&1 >/dev/null) || status=$?
+    while IFS= read -r line; do
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        last="$line"
+        ((status == 0)) && say "$line" >&2
+    done <<<"$err"
+    ((status == 0)) && return 0
+    alert_failure="fleet-alert exited $status"
+    ((status == 124)) && alert_failure+=" (past ${ALERT_SECONDS} s)"
+    [[ -n "$last" ]] && alert_failure+=": $last"
+    return 1
 }
 
-# tell MESSAGE: the role topic, and the SRE's session when nothing holds the role. Failing to
-# send is said in the journal and never swallowed: an alert nobody got is the thing this job
-# exists to prevent.
+# tell KEY MESSAGE: MESSAGE posted in #fleet-alerts as ALERT_PROGRAM under KEY, and nowhere else.
+# What came of it is said, and the status says it too: 0 when it was posted; 1 when it was not, said
+# as COULD NOT POST, which does not count as said, so a later run says it again: an alert nobody got
+# is the thing this job exists to prevent.
 tell() {
-    local message="$1" body sent=no
+    local key="$1" message="$2"
     message="${message:0:$MESSAGE_LIMIT}"
-    body="{\"topic\": \"$BOX_HEALTH_TOPIC\", \"message\": \"$(json_string "$message")\", \"source\": \"envoy\"}"
-    if posted /v1/messages/publish "$body"; then
-        sent=yes
-    else
-        body="{\"target_session\": \"$BOX_HEALTH_FALLBACK_SESSION\", \"message\": \"$(json_string "$message")\", \"source\": \"envoy\"}"
-        if posted /v1/messages/send "$body"; then
-            sent=yes
-        fi
+    if alerted "$message" --program "$ALERT_PROGRAM" --key "$key" --message-file -; then
+        say "told #fleet-alerts: $message"
+        return 0
     fi
-    if [[ "$sent" == yes ]]; then
-        say "told the box-health lead: $message"
-    else
-        say "COULD NOT SEND over Envoy at $envoy_url: $message" >&2
-    fi
-    [[ "$sent" == yes ]]
+    say "COULD NOT POST to #fleet-alerts: $alert_failure: $message" >&2
+    return 1
 }
 
 if [[ "$report" == yes ]]; then
@@ -498,55 +361,30 @@ if [[ "$report" == yes ]]; then
     exit 0
 fi
 
-# What runs this pass. A step named twice with --only runs once: two runs of one step would share
-# its output files and count its bytes twice.
+# What runs. A step named twice with --only runs once: two runs of one step would share its output
+# files and count its bytes twice.
 declare -A wanted_names=()
 for wanted in "${only[@]}"; do wanted_names["$wanted"]=1; done
 run_steps=()
-for entry in "${pass_steps[@]}"; do
+for entry in "${STEPS[@]}"; do
     name="${entry%%|*}"
     if ((${#only[@]} == 0)) || [[ -n "${wanted_names[$name]:-}" ]]; then
         run_steps+=("$entry")
     fi
 done
 if ((${#only[@]})) && ((${#run_steps[@]} != ${#wanted_names[@]})); then
-    echo "box-cleanup: --only named a step the $pass pass does not have; its steps are:" >&2
-    for entry in "${pass_steps[@]}"; do echo "  ${entry%%|*}" >&2; done
-    for wanted in "${only[@]}"; do
-        for entry in "${STEPS[@]}"; do
-            IFS='|' read -r name step_pass _ <<<"$entry"
-            if [[ "$name" == "$wanted" && "$step_pass" != "$pass" ]]; then
-                echo "box-cleanup: $name is the $step_pass pass's: add --pass $step_pass" >&2
-            fi
-        done
-    done
+    echo "box-cleanup: --only named a step this script does not have; its steps are:" >&2
+    for entry in "${STEPS[@]}"; do echo "  ${entry%%|*}" >&2; done
     exit 2
 fi
 
-# Same decision for a preview and a real run. A step runs whenever its pass runs, unless none of its
-# paths is on this machine, it is hourly and a run of it already worked in this UTC hour, or it
-# takes a budget and the pass has less than MIN_STEP_SECONDS left; step_budget is then what is left.
-step_skip_reason() { # NAME NEEDS; sets skip_reason and step_budget
-    local name="$1" needs="$2" path present=no last left
-    skip_reason="" step_budget=""
+# Same decision for a preview and a real run: a step runs unless none of its paths is on this machine.
+step_skip_reason() { # NEEDS; sets skip_reason
+    local needs="$1" path present=no
+    skip_reason=""
     for path in $needs; do [[ -e "$path" ]] && present=yes; done
     if [[ "$present" == no ]]; then
         skip_reason="none of its paths is on this machine ($needs)"
-        return
-    fi
-    last="${STEP_LAST_RUN[$name]:-0}"
-    if [[ -n "${STEP_HOURLY[$name]:-}" ]] && ((last > 0)) &&
-        [[ "$(date -u -d "@$last" +%FT%H)" == "$(date -u -d "@$started_epoch" +%FT%H)" ]]; then
-        skip_reason="hourly, and its run in the pass of $(date -u -d "@$last" +%H:%MZ) worked; the next hour's first pass runs it"
-        return
-    fi
-    if [[ -n "${STEP_BUDGET_VAR[$name]:-}" ]]; then
-        left=$((PASS_SECONDS - ($(date -u +%s) - pass_started)))
-        if ((left < MIN_STEP_SECONDS)); then
-            skip_reason="${left}s of the pass's ${PASS_SECONDS}s left, under ${MIN_STEP_SECONDS}s; the next pass runs it"
-            return
-        fi
-        step_budget="$left"
     fi
 }
 
@@ -558,15 +396,14 @@ if [[ ! "$started_epoch" =~ ^[0-9]{1,12}$ ]]; then
     exit 2
 fi
 started="$(date -u -d "@$started_epoch" +%Y-%m-%dT%H:%M:%SZ)"
-# The real clock at the pass's start, which PASS_SECONDS is counted from.
-pass_started="$(date -u +%s)"
+run_started="$(date -u +%s)"
 
 if [[ "$dry_run" == yes ]]; then
     echo "box-cleanup --dry-run: nothing is run."
-    echo "steps of the $pass pass:"
+    echo "steps:"
     for entry in "${run_steps[@]}"; do
-        IFS='|' read -r name _ needs command <<<"$entry"
-        step_skip_reason "$name" "$needs"
+        IFS='|' read -r name needs command <<<"$entry"
+        step_skip_reason "$needs"
         printf '  %-22s %s\n' "$name" "$command"
         if [[ -n "$skip_reason" ]]; then
             printf '  %-22s skipped: %s\n' "" "$skip_reason"
@@ -574,16 +411,10 @@ if [[ "$dry_run" == yes ]]; then
             printf '  %-22s runs; one of these exists: %s\n' "" "$needs"
         fi
     done
-    if [[ "$pass" == caps ]]; then
-        echo "filesystems, and the floor each is judged against after the run:"
-    else
-        echo "filesystems (the caps pass judges their floors):"
-    fi
+    echo "filesystems:"
     read_free
     for mount in $(mounts_sorted); do
-        printf '  %-16s %14s free of %14s, floor %s\n' "$mount" \
-            "$(human "${AVAIL[$mount]}")" "$(human "${TOTAL[$mount]}")" \
-            "$(human "$(floor_for "$mount" "${TOTAL[$mount]}")")"
+        printf '  %-16s %14s free of %14s\n' "$mount" "$(human "${AVAIL[$mount]}")" "$(human "${TOTAL[$mount]}")"
     done
     echo "state: $state_file"
     echo "log:   $log_file"
@@ -592,20 +423,9 @@ fi
 
 read_free
 
-# The caps pass runs its steps at once; the daily pass runs them one after another.
-#   caps   Each step starts with the pass and is killed at its end (a budgeted one stops itself
-#          BUDGET_GRACE_SECONDS before), so the pass lasts as long as its longest step and no step
-#          waits for another. They delete in different places: no two caps share a cache, the reaper
-#          removes only dead sessions' directories, and gocache-cap and nvme-cache-cap take a cache
-#          gone under them as gone. Each step writes its output to files of its own, and only this
-#          script, after every step has ended, reads those files and writes the journal, the state
-#          and the log. What the filesystems did can then only be said for the whole pass, so a
-#          step's "moved" and "gained" are null and the run's "gained" is the pass's.
-#   daily  The walks share the temporary directories and the disk's IO, and take up to 28 minutes
-#          each. Each is killed at BOX_CLEANUP_STEP_TIMEOUT, and the filesystems are read again
-#          after each one, so the log says what each gave back.
-concurrent=no
-if [[ "$pass" == caps ]]; then concurrent=yes; fi
+# The walks share the temporary directories and the disk's IO, and take up to 28 minutes each, so
+# they run one after another. Each is killed at BOX_CLEANUP_STEP_TIMEOUT, and the filesystems are
+# read again after each one, so the log says what each gave back.
 if ! step_dir="$(mktemp -d "${TMPDIR:-/tmp}/box-cleanup.XXXXXX")"; then
     echo "box-cleanup: could not make a directory for the steps' output" >&2
     exit 1
@@ -615,14 +435,14 @@ trap 'rm -rf "$step_dir"' EXIT
 # run_step NAME LIMIT COMMAND: COMMAND in a session of its own, killed at LIMIT (with KILL 10 s
 # later), its output to $step_dir/NAME.out, then "<exit> <seconds>" to $step_dir/NAME.rc. A cleaner
 # that runs its own `timeout` puts that command in a process group of its own, which a kill of the
-# step's group misses (nvme-cache-cap's timeout, xargs and grep went on under PID 1). So once the
-# step has ended, whatever is left of its session gets TERM, and KILL 10 s later (end_session).
+# step's group misses. So once the step has ended, whatever is left of its session gets TERM, and
+# KILL 10 s later (end_session).
 #
 # The session is named by its leader's pid, and a pid is free for reuse once its process is gone,
 # so the leader (STEP_LEADER) outlives the step: it runs the step as its child, writes the step's
-# exit status to NAME.exit, and waits on the FIFO NAME.release, starting no process, until the pass
+# exit status to NAME.exit, and waits on the FIFO NAME.release, starting no process, until the run
 # has ended the rest of its session and writes to it, so no other session can take its id
-# meanwhile. It leaves by itself 60 s after the step if the pass never releases it.
+# meanwhile. It leaves by itself 60 s after the step if the run never releases it.
 # shellcheck disable=SC2016 # the leader's own $$, $!, $? and arguments
 STEP_LEADER='
 exec 3<>"$3"
@@ -673,26 +493,23 @@ end_session() {
 }
 
 # collect_step NAME LIMIT MOVED GAINED WHERE: what step NAME did, from its files, into the journal,
-# the state, the run's totals, STEP_SUMMARY and STEP_JSON. MOVED and GAINED are the JSON the log
-# keeps for the filesystem's movement across the step (null in the caps pass); WHERE says it.
-declare -A STEP_SUMMARY=() STEP_JSON=() STEP_LIMIT=() STEP_PID=()
+# the state, the run's totals, STEP_SUMMARY and STEP_JSON. MOVED and GAINED are the filesystems'
+# movement across the step, which WHERE says.
+declare -A STEP_SUMMARY=() STEP_JSON=()
 collect_step() {
     local name="$1" limit="$2" moved="$3" gained="$4" where="$5"
-    local output rc step_seconds reclaimed state_word said_freed phases_json="" pair
-    local -a phase_pairs=()
+    local output rc step_seconds reclaimed state_word said_freed
     output="$(cat "$step_dir/$name.out" 2>/dev/null)"
     if ! read -r rc step_seconds 2>/dev/null <"$step_dir/$name.rc"; then
-        rc=1 step_seconds=$(($(date -u +%s) - pass_started))
+        rc=1 step_seconds=$(($(date -u +%s) - run_started))
     fi
     [[ -n "$output" ]] && printf '%s\n' "$output" | sed "s/^/  $name: /"
 
     # What this step REMOVED is what the step says it removed. A df delta measured around it is
-    # what the FILESYSTEM did while it ran, which on this box is seventy other lanes' writes:
-    # today it credited session-tmp-reap, which is report-only and deletes nothing, with 192.9
-    # GB, and charged docker-cap, which deleted 28 images, with -40.5 GB. A cleaner that prints
-    # `reclaimed-bytes: N` is believed about its own work; one that does not is reported as
-    # unmeasured rather than given the filesystem's number.
-    # Summed, not taken once: a cleaner that walks several roots reports one line per root.
+    # what the FILESYSTEM did while it ran, which on this box is every other lane's writes too. A
+    # cleaner that prints `reclaimed-bytes: N` is believed about its own work; one that does not is
+    # reported as unmeasured rather than given the filesystem's number. Summed, not taken once: a
+    # cleaner that walks several roots reports one line per root.
     reclaimed="$(printf '%s\n' "$output" |
         sed -n 's/.*reclaimed-bytes:[[:space:]]*\([0-9][0-9]*\).*/\1/p' |
         awk 'BEGIN { n = 0 } { n += $1; seen = 1 } END { if (seen) print n }')"
@@ -715,11 +532,9 @@ collect_step() {
         failed_steps+=("$name")
         STEP_FAILS["$name"]=$((${STEP_FAILS[$name]:-0} + 1))
     else
-        # The first run that works clears both the streak and the fact that it was said. An hourly
-        # step's hour is spent only by a run that works: a failed one runs again in the next pass.
+        # The first run that works clears both the streak and the fact that it was said.
         STEP_FAILS["$name"]=0
         STEP_ALERTED["$name"]=0
-        if [[ -n "${STEP_HOURLY[$name]:-}" ]]; then STEP_LAST_RUN["$name"]="$started_epoch"; fi
     fi
     if [[ -n "$reclaimed" ]]; then
         said_freed="removed $(human "$reclaimed")"
@@ -728,24 +543,15 @@ collect_step() {
     fi
     say "$name: ${said_freed}${where:+; the filesystem moved ${where} while it ran} in ${step_seconds}s, $state_word"
     if [[ -n "$reclaimed" ]]; then STEP_SUMMARY["$name"]="$name $(human "$reclaimed")"; else STEP_SUMMARY["$name"]="$name unreported"; fi
-    # A cleaner may also say what held those bytes, `reclaimed-by-phase: KEY=N ...` (docker-cap:
-    # build cache, images, volumes); the log keeps that as the step's "phases".
-    read -ra phase_pairs <<<"$(printf '%s\n' "$output" | sed -n 's/.*reclaimed-by-phase:[[:space:]]*//p' | tail -1)"
-    for pair in "${phase_pairs[@]}"; do
-        [[ "$pair" =~ ^([a-z][a-z-]*)=([0-9]+)$ ]] || continue
-        phases_json+="${phases_json:+, }\"${BASH_REMATCH[1]}\": ${BASH_REMATCH[2]}"
-    done
-    [[ -z "$phases_json" ]] || phases_json=", \"phases\": {$phases_json}"
-    STEP_JSON["$name"]="{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained, \"seconds\": $step_seconds, \"exit\": $rc$phases_json}"
+    STEP_JSON["$name"]="{\"step\": \"$name\", \"reclaimed\": ${reclaimed:-null}, \"moved\": $moved, \"gained\": $gained, \"seconds\": $step_seconds, \"exit\": $rc}"
 }
 
-declare -A BEFORE=() PASS_BEFORE=()
-for mount in "${!AVAIL[@]}"; do PASS_BEFORE["$mount"]="${AVAIL[$mount]}"; done
-failed_steps=() unmeasured=() launched=() failed=0 total_freed=0 total_gained=0 attempted=0
+failed_steps=() unmeasured=() failed=0 total_freed=0 total_gained=0 attempted=0
+declare -A BEFORE=()
 for entry in "${run_steps[@]}"; do
-    IFS='|' read -r name _ needs command <<<"$entry"
+    IFS='|' read -r name needs command <<<"$entry"
 
-    step_skip_reason "$name" "$needs"
+    step_skip_reason "$needs"
     if [[ -n "$skip_reason" ]]; then
         say "$name: skipped, $skip_reason"
         STEP_SUMMARY["$name"]="$name skipped"
@@ -754,28 +560,9 @@ for entry in "${run_steps[@]}"; do
     fi
     attempted=$((attempted + 1))
 
-    limit="$step_timeout"
-    if [[ "$concurrent" == yes ]]; then
-        left=$((PASS_SECONDS - ($(date -u +%s) - pass_started)))
-        ((left > 0)) || left=1
-        limit="${left}s"
-    fi
-    if [[ -n "$step_budget" ]]; then
-        say "$name: ${step_budget}s of the pass left: it stops itself at $((step_budget - BUDGET_GRACE_SECONDS))s (${STEP_BUDGET_VAR[$name]}) and is killed at ${step_budget}s"
-        command="export ${STEP_BUDGET_VAR[$name]}=$((step_budget - BUDGET_GRACE_SECONDS)); $command"
-        limit="${step_budget}s"
-    fi
-    STEP_LIMIT["$name"]="$limit"
-    if [[ "$concurrent" == yes ]]; then
-        run_step "$name" "$limit" "$command" &
-        STEP_PID["$name"]=$!
-        launched+=("$name")
-        continue
-    fi
-
     BEFORE=()
     for mount in "${!AVAIL[@]}"; do BEFORE["$mount"]="${AVAIL[$mount]}"; done
-    run_step "$name" "$limit" "$command"
+    run_step "$name" "$step_timeout" "$command"
     read_free
     moved=0 gained_here=0 where=""
     for mount in "${!AVAIL[@]}"; do
@@ -788,18 +575,9 @@ for entry in "${run_steps[@]}"; do
         fi
     done
     total_gained=$((total_gained + gained_here))
-    collect_step "$name" "$limit" "$moved" "$gained_here" "$where"
+    collect_step "$name" "$step_timeout" "$moved" "$gained_here" "$where"
 done
-if ((${#launched[@]})); then
-    for name in "${launched[@]}"; do wait "${STEP_PID[$name]}"; done
-    read_free
-    for mount in "${!AVAIL[@]}"; do
-        delta=$((AVAIL[$mount] - ${PASS_BEFORE[$mount]:-${AVAIL[$mount]}}))
-        ((delta > 0)) && total_gained=$((total_gained + delta))
-    done
-    for name in "${launched[@]}"; do collect_step "$name" "${STEP_LIMIT[$name]}" null null ""; done
-fi
-# The journal's summary and the log's steps in the pass's order, whatever order the steps ended in.
+# The journal's summary and the log's steps in the steps' order.
 summary=() json_steps=()
 for entry in "${run_steps[@]}"; do
     name="${entry%%|*}"
@@ -807,40 +585,24 @@ for entry in "${run_steps[@]}"; do
     json_steps+=("${STEP_JSON[$name]}")
 done
 
-# The floors, judged on what is left after the run.
-low=() json_fs=()
+json_fs=()
 for mount in $(mounts_sorted); do
-    avail="${AVAIL[$mount]}"
-    total="${TOTAL[$mount]}"
-    floor="$(floor_for "$mount" "$total")"
-    json_fs+=("{\"mount\": \"$(json_string "$mount")\", \"free\": $avail, \"total\": $total, \"floor\": $floor}")
-    if ((avail < floor)); then
-        low+=("$mount $(human "$avail") free, under its $(human "$floor") floor")
-    fi
+    json_fs+=("{\"mount\": \"$(json_string "$mount")\", \"free\": ${AVAIL[$mount]}, \"total\": ${TOTAL[$mount]}}")
 done
 
-# "Freed nothing" is judged on what the CLEANERS SAY they removed, never on what the disks did.
-# It used to be judged on the sum of the positive per-step df deltas, which is the same shared
-# mount every other lane writes to: on a busy box some step always coincides with space coming
-# back, so the streak reset on every run and this alert could never fire. It was written that
-# way because a NET df change was worse still -- the first run here (2026-11-04 21:20-21:34Z)
-# ended at -51.2 GB while every cleaner worked -- but both readings measure the box, not the
-# cleaners. Now that each cleaner reports `reclaimed-bytes`, the right figure is its own.
+# "Freed nothing" is judged on what the CLEANERS SAY they removed, never on what the disks did: the
+# disks are the same shared mounts every other lane writes to, so a df figure measures the box, not
+# the cleaners.
 #
-# A run where NOTHING reported is not evidence either way, so it does not count: that is a
-# gap in the cleaners' instrumentation, not a day the cleaning failed, and counting it would
-# alert about the wrong thing. Skipped steps are not evidence: a pass must attempt work.
-# Observations are counted once per UTC calendar day, not 86400 s apart: the daily timer's jitter
-# moves each run by up to ten minutes, and a 24-hour spacing then skipped every other day (runs at
-# 00:09 and then 00:01 counted 1, 1, 2, 2, 3 over five days). A second run on the same day, by hand,
-# does not count again. The first run that reclaims anything clears the streak. That errs towards
-# silence, so the failing-step rule below carries the sharper signal.
-# Only the daily pass counts: the others free nothing for days when that is right (caches under
-# their caps, Docker under its mark, no session gone).
+# A run where NOTHING reported is not evidence either way, so it does not count: that is a gap in
+# the cleaners' instrumentation, not a day the cleaning failed. Skipped steps are not evidence: a
+# run must attempt work. Observations are counted once per UTC calendar day, not 86400 s apart:
+# the timer's jitter moves each run by up to ten minutes, and a 24-hour spacing would skip every
+# other day. A second run on the same day, by hand, does not count again. The first run that
+# reclaims anything clears the streak. That errs towards silence, so the failing-step rule below
+# carries the sharper signal.
 zero_counted=no
-if [[ "$pass" != daily ]]; then
-    :
-elif ((total_freed > 0)); then
+if ((total_freed > 0)); then
     zero_days=0
     alerted_at=0
     zero_checked_at="$started_epoch"
@@ -855,7 +617,7 @@ fi
 # reset by the first run of that step that succeeds.
 #
 # Both rules below are said ONCE and repeated only when the streak has DOUBLED since it was
-# last said, which is load-swap-watch's rule and for its reason: a longer streak is time
+# last said, which was the retired load-swap-watch's rule, for its reason: a longer streak is time
 # passing, not a new fact, and an alert that repeats daily while nobody acts teaches the reader
 # to skip it. A run that works clears the count and the fact that it was said.
 streak_said=() said_now=()
@@ -880,14 +642,14 @@ done
 # little cannot read as a run that cleaned little.
 unmeasured_line=""
 ((${#unmeasured[@]})) && unmeasured_line="; no reclaim reported by $(join_with ', ' "${unmeasured[@]}")"
-say "$pass pass: $line; reclaimed $(human "$total_freed")${unmeasured_line}; $free_line; $failed failed; $(($(date -u +%s) - started_epoch))s"
+say "daily pass: $line; reclaimed $(human "$total_freed")${unmeasured_line}; $free_line; $failed failed; $(($(date -u +%s) - started_epoch))s"
 
-# One line per run, whichever pass: the two passes can end at once, so the line is appended under
-# a lock on the log itself and never interleaves with the other's.
+# One line per run, appended under a lock on the log itself, so a run by hand that ends with the
+# timer's never interleaves with it.
 mkdir -p "$(dirname "$log_file")" 2>/dev/null
 json_line="$(
-    printf '{"at": "%s", "pass": "%s", "seconds": %d, "freed": %d, "gained": %d, "failed": %d, "zero_days": %d, "steps": [' \
-        "$started" "$pass" "$(($(date -u +%s) - started_epoch))" "$total_freed" "$total_gained" "$failed" "$zero_days"
+    printf '{"at": "%s", "seconds": %d, "freed": %d, "gained": %d, "failed": %d, "zero_days": %d, "steps": [' \
+        "$started" "$(($(date -u +%s) - started_epoch))" "$total_freed" "$total_gained" "$failed" "$zero_days"
     (
         IFS=,
         printf '%s' "${json_steps[*]}"
@@ -904,34 +666,28 @@ json_line="$(
     printf '%s\n' "$json_line" >&9
 } 9>>"$log_file"
 
-# What it speaks about, and nothing else. The floors are the caps pass's to judge: it runs every 15
-# minutes, and judges them once its caps, which hold back the disks that fill fastest, have ended.
-if [[ "$no_alert" == no && "$pass" == caps ]] && ((${#low[@]})); then
-    tell "DISK UNDER ITS FLOOR AFTER THE CLEANUP on $(hostname -s): $(join_with '; ' "${low[@]}"). Due cleaners ran; $(human "$total_gained") came back. Read $log_file for skipped steps, and disk-fill-watch's report for the writers."
-fi
-
 # The cleaning has stopped working. A failing cleaner is named first and on its own: it also
 # makes the run gain nothing, and two messages for one fault is how a channel stops being read.
+# Each key names what is wrong on this host: a cleaner said now (step-<step>, joined with + when
+# several are), or the cleaning that freed nothing.
+short_host="$(hostname -s)"
 if [[ "$no_alert" == no ]] && ((${#said_now[@]})); then
-    if tell "A CLEANER HAS STOPPED WORKING on $(hostname -s): $(join_with '; ' "${streak_said[@]}"). The other steps still run; this one has failed at least three attempted runs, so whatever it holds under its cap is growing. Read $log_file and journalctl --user -t box-cleanup."; then
+    mapfile -t step_keys < <(printf 'step-%s\n' "${said_now[@]}" | sort)
+    if tell "$ALERT_PROGRAM/$short_host/$(join_with '+' "${step_keys[@]}")" "A CLEANER HAS STOPPED WORKING on $short_host: $(join_with '; ' "${streak_said[@]}"). The other steps still run; this one has failed at least three attempted runs. Read $log_file and journalctl --user -t box-cleanup."; then
         for name in "${said_now[@]}"; do STEP_ALERTED["$name"]="${STEP_FAILS[$name]}"; done
     fi
 elif [[ "$no_alert" == no && "$zero_counted" == yes ]] && ((${#streak_said[@]} == 0)) && ((zero_days >= ZERO_DAYS)) &&
     ((alerted_at == 0 || zero_days >= alerted_at * 2)); then
     # Name the filesystems the cleaners actually watch, with how full each is. Without this the
-    # alert reads as "the cleaning has stopped working" when every step is correct to free nothing:
-    # on sami-rocqperf, 2026-11-12, five of seven steps watch /mnt/nvme at 6% used while / sat at
-    # 90% and /mnt/durable at 93%, because the step paths were written for a box where /mnt/nvme is
-    # the durable disk and copied to one where it is the throwaway. A reader who sees "freed
-    # nothing from a 6% disk" asks the right question; one who sees only "freed nothing" goes
-    # looking for a broken cleaner.
+    # alert reads as "the cleaning has stopped working" when every step is right to free nothing,
+    # because the disk that fills is one these cleaners do not work on.
     watched=""
     for mount in $(mounts_sorted); do
         pct="?"
         ((TOTAL[$mount] > 0)) && pct="$(((TOTAL[$mount] - AVAIL[$mount]) * 100 / TOTAL[$mount]))%"
         watched+="${watched:+, }$mount $pct used"
     done
-    if tell "THE DAILY CLEANUP HAS FREED NOTHING FOR $zero_days RUNS on $(hostname -s): not one byte came back from any of its ${#run_steps[@]} cleaners, and none of them failed. Its cleaners watch ${watched:-no mount it could read}. A cleaner that caps a filesystem with room to spare is RIGHT to free nothing, so before reading this as a fault, check whether the disk that is filling is one of those. Read $log_file; run box-cleanup --only <step> by hand to see one."; then
+    if tell "$ALERT_PROGRAM/$short_host/freed-nothing" "THE DAILY CLEANUP HAS FREED NOTHING FOR $zero_days RUNS on $short_host: not one byte came back from any of its ${#run_steps[@]} cleaners, and none of them failed. Its cleaners watch ${watched:-no mount it could read}. A cleaner whose filesystem has room to spare is RIGHT to free nothing, so before reading this as a fault, check whether the disk that is filling is one of those. Read $log_file; run box-cleanup --only <step> by hand to see one."; then
         alerted_at=$zero_days
     fi
 fi

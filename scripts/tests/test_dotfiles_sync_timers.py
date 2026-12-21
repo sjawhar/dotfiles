@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""scripts/dotfiles-sync's tools step arms every timer a dev box declares, after any update.
+"""scripts/dotfiles-sync's tools step settles the timers a dev box declares, after any update.
 
 The dev box takes its updates through dotfiles-sync and dotfiles-publish, which both run the tools
-step, and through no dotfiles-follow: devbox/install.sh retires it there. A change that moves a cleaner
-to a new timer (box-cleanup's caps, hourly and reap passes, 2026-12-16) would otherwise stop that
-cleaner until someone ran devbox/install.sh again. So on a dev box, which the step knows by a systemd
-user unit linked into ~/.dotfiles/devbox, it runs installers/expected-timers.sh: it reloads the user
-manager and arms each timer devbox/expected-timers.txt names. A machine with no such link arms
-nothing.
+step, and through no dotfiles-follow: devbox/install.sh retires it there. A change that adds a timer
+would otherwise wait for someone to run devbox/install.sh again, and one that deletes a timer would
+leave it armed on the box. So on a dev box, which the step knows by a systemd user unit linked into
+~/.dotfiles/devbox, it runs installers/expected-timers.sh: it reloads the user manager, arms each timer
+devbox/expected-timers.txt names, and disarms each timer still linked to a unit file the update
+deleted, such as box-cleanup-caps.timer, the removed 15-minute cleaner. A machine with no such link
+arms nothing.
 
 Technique: a ~/.dotfiles under a HOME of its own, holding this checkout's installers/expected-timers.sh,
-installers/lib.sh and devbox/, as an update to this head leaves it, on a box that armed box-cleanup and
-unit-health-watch before; `dotfiles-sync --tools ~/.dotfiles`, the step alone, as dotfiles-publish
-runs it. `systemctl` is a stub that keeps each unit's state, `mise` one that installs nothing.
+installers/lib.sh and devbox/, as an update to this head leaves it, on a box that armed box-cleanup,
+box-cleanup-caps and unit-health-watch before; `dotfiles-sync --tools ~/.dotfiles`, the step alone, as
+dotfiles-publish runs it. `systemctl` is a stub that keeps each unit's state, `mise` one that installs
+nothing.
 """
 
 from __future__ import annotations
@@ -31,15 +33,17 @@ SYNC = DOTFILES / "scripts" / "dotfiles-sync"
 IN_AGENTBOX = Path("/.dockerenv").exists()
 
 # systemctl --user, for what installers/lib.sh and installers/expected-timers.sh ask: a unit is enabled
-# and active once `enable --now` named it, or when STUB_PRE_ARMED lists it.
+# and active once `enable --now` named it, or when STUB_PRE_ARMED lists it, until `stop` or
+# `disable --now` names it.
 SYSTEMCTL_STUB = r"""#!/bin/bash
 echo "$*" >>"$STUB_LOG"
 unit="${*: -1}"
-armed() { [[ -e "$STUB_STATE/$1" || " ${STUB_PRE_ARMED:-} " == *" $1 "* ]]; }
+armed() { [[ ! -e "$STUB_STATE/$1.off" ]] && [[ -e "$STUB_STATE/$1" || " ${STUB_PRE_ARMED:-} " == *" $1 "* ]]; }
 say() { [[ "$*" == *--quiet* ]] || echo "$1"; }
 case "$*" in
     "--user daemon-reload") ;;
-    "--user enable --now "*) : >"$STUB_STATE/$unit" ;;
+    "--user enable --now "*) rm -f "$STUB_STATE/$unit.off"; : >"$STUB_STATE/$unit" ;;
+    "--user stop "* | "--user disable --now "*) rm -f "$STUB_STATE/$unit"; : >"$STUB_STATE/$unit.off" ;;
     "--user is-enabled "*) if armed "$unit"; then say enabled; exit 0; fi; say not-found; exit 1 ;;
     "--user is-active "*) if armed "$unit"; then say active; exit 0; fi; say inactive; exit 3 ;;
     "--user list-timers --all "*) armed "$unit" && printf 'NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - %s x\n' "$unit" ;;
@@ -49,7 +53,22 @@ esac
 exit 0
 """
 
-NEW_TIMERS = ("box-cleanup-caps.timer",)
+# The timer this head deleted, armed on the box before the update.
+RETIRED = "box-cleanup-caps"
+PRE_ARMED = f"box-cleanup.timer {RETIRED}.timer unit-health-watch.timer launchpadlib-cache-clean.timer"
+
+
+def link_units(user_units: Path, devbox: Path, relative: bool = False) -> None:
+    """The links devbox/install.sh made before this update, the retired timer's included, which now point at
+    files the update deleted; RELATIVE makes each a relative link."""
+    user_units.mkdir(parents=True, exist_ok=True)
+    for unit in ("box-cleanup.service", "box-cleanup.timer", "unit-health-watch.service", "unit-health-watch.timer",
+                 f"{RETIRED}.service", f"{RETIRED}.timer"):
+        target = devbox / unit
+        (user_units / unit).symlink_to(os.path.relpath(target, user_units) if relative else target)
+    wants = user_units / "timers.target.wants"
+    wants.mkdir(exist_ok=True)
+    (wants / f"{RETIRED}.timer").symlink_to(user_units / f"{RETIRED}.timer")
 
 
 def write_stub(directory: Path, name: str, text: str) -> None:
@@ -91,17 +110,7 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
         write_stub(stubs, "mise", "#!/bin/sh\nexit 0\n")
         self.env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.home), "STUB_LOG": str(self.log),
                     "STUB_STATE": str(self.state), "MISE_DATA_DIR": str(self.root / "mise"),
-                    "DOTFILES_TOOLS_TIMEOUT": "60",
-                    # What the box ran before this update: devbox/install.sh's box-cleanup and
-                    # unit-health-watch, and the distribution's launchpadlib timer.
-                    "STUB_PRE_ARMED": "box-cleanup.timer unit-health-watch.timer launchpadlib-cache-clean.timer"}
-
-    def link_old_units(self, relative: bool = False) -> None:
-        """The links devbox/install.sh made before this update; RELATIVE makes each a relative link."""
-        self.user_units.mkdir(parents=True)
-        for unit in ("box-cleanup.service", "box-cleanup.timer", "unit-health-watch.service", "unit-health-watch.timer"):
-            target = self.checkout / "devbox" / unit
-            (self.user_units / unit).symlink_to(os.path.relpath(target, self.user_units) if relative else target)
+                    "DOTFILES_TOOLS_TIMEOUT": "60", "STUB_PRE_ARMED": PRE_ARMED}
 
     def sync_tools(self, checkout: Path | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(SYNC), "--tools", str(checkout or self.checkout)], env=self.env,
@@ -114,29 +123,30 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
     def calls(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
 
-    def test_an_update_alone_leaves_every_new_pass_timer_armed_and_running(self) -> None:
-        self.link_old_units()
+    def test_an_update_alone_disarms_the_timer_it_deleted(self) -> None:
+        link_units(self.user_units, self.checkout / "devbox")
         r = self.sync_tools()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("tools: `expected-timers.sh` passed", r.stdout)
         calls = self.calls()
         self.assertIn("--user daemon-reload", calls)
-        for timer in NEW_TIMERS:
-            self.assertIn(f"--user enable --now {timer}", calls)
-            self.assertEqual(self.systemctl("is-active", timer).stdout.strip(), "active", timer)
-            for unit in (timer, timer.replace(".timer", ".service")):
-                link = self.user_units / unit
-                self.assertTrue(link.is_symlink() and link.samefile(self.checkout / "devbox" / unit), unit)
-        # What was already armed is reloaded, not enabled again.
+        self.assertIn(f"--user stop {RETIRED}.timer", calls)
+        self.assertEqual(self.systemctl("is-active", f"{RETIRED}.timer").stdout.strip(), "inactive")
+        for link in (self.user_units / f"{RETIRED}.timer", self.user_units / f"{RETIRED}.service",
+                     self.user_units / "timers.target.wants" / f"{RETIRED}.timer"):
+            self.assertFalse(link.is_symlink(), link)
+        # What is still declared stays armed: reloaded, not enabled again.
+        self.assertEqual(self.systemctl("is-active", "box-cleanup.timer").stdout.strip(), "active")
         self.assertNotIn("--user enable --now box-cleanup.timer", calls)
 
-    def test_a_relative_unit_link_marks_a_dev_box(self) -> None:
-        self.link_old_units(relative=True)
+    def test_a_relative_unit_link_marks_a_dev_box_and_is_disarmed(self) -> None:
+        link_units(self.user_units, self.checkout / "devbox", relative=True)
         r = self.sync_tools()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("tools: `expected-timers.sh` passed", r.stdout)
-        for timer in NEW_TIMERS:
-            self.assertIn(f"--user enable --now {timer}", self.calls())
+        self.assertIn("--user daemon-reload", self.calls())
+        self.assertIn(f"--user stop {RETIRED}.timer", self.calls())
+        self.assertFalse((self.user_units / f"{RETIRED}.timer").is_symlink())
 
     def test_a_unit_link_through_another_name_of_the_checkout_marks_a_dev_box(self) -> None:
         # ~/.dotfiles is a symlink to the real checkout, and the units link to the real path. The step
@@ -149,18 +159,11 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
         for unit in ("box-cleanup.service", "box-cleanup.timer"):
             (self.user_units / unit).symlink_to(real / "devbox" / unit)
         for given in (self.checkout, real):
-            # Each run starts from the box before the update: no new timer armed or linked.
             self.log.unlink(missing_ok=True)
-            for armed in self.state.iterdir():
-                armed.unlink()
-            for timer in NEW_TIMERS:
-                for unit in (timer, timer.replace(".timer", ".service")):
-                    (self.user_units / unit).unlink(missing_ok=True)
             r = self.sync_tools(given)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("tools: `expected-timers.sh` passed", r.stdout, given)
-            for timer in NEW_TIMERS:
-                self.assertIn(f"--user enable --now {timer}", self.calls(), given)
+            self.assertIn("--user daemon-reload", self.calls(), given)
 
     def test_a_machine_with_no_dev_box_unit_arms_nothing(self) -> None:
         r = self.sync_tools()
@@ -184,8 +187,8 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
 
     Technique: a bare origin whose main is this checkout's dotfiles-sync, installers and devbox/ (commit B),
     one commit after the same files with a tools step that arms no timer (commit A); a plain git ~/.dotfiles
-    cloned from it, on A or on B, with box-cleanup linked and armed as devbox/install.sh left it. The
-    systemctl and mise stubs are the ones above.
+    cloned from it, on A or on B, with box-cleanup and the deleted box-cleanup-caps linked and armed as
+    devbox/install.sh left them. The systemctl and mise stubs are the ones above.
     """
 
     root: Path = Path()
@@ -220,7 +223,7 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
                     "DOTFILES_TOOLS_TIMEOUT": "60",
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
-                    "STUB_PRE_ARMED": "box-cleanup.timer unit-health-watch.timer launchpadlib-cache-clean.timer"}
+                    "STUB_PRE_ARMED": PRE_ARMED}
         origin = self.root / "origin.git"
         _ = self.git("init", "-q", "--bare", str(origin), cwd=self.root)
         work = self.root / "work"
@@ -254,10 +257,7 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
         """~/.dotfiles on COMMIT, its main tracking origin's, with the units devbox/install.sh linked."""
         _ = self.git("checkout", "-q", "-B", "main", commit, cwd=self.checkout)
         _ = self.git("branch", "-q", "--set-upstream-to=origin/main", "main", cwd=self.checkout)
-        units = self.home / ".config" / "systemd" / "user"
-        units.mkdir(parents=True)
-        for unit in ("box-cleanup.service", "box-cleanup.timer"):
-            (units / unit).symlink_to(self.checkout / "devbox" / unit)
+        link_units(self.home / ".config" / "systemd" / "user", self.checkout / "devbox")
 
     def sync_local(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run([str(self.checkout / "scripts" / "dotfiles-sync"), "local"], cwd=self.home, env=self.env,
@@ -267,25 +267,26 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
         return subprocess.run([str(self.root / "bin" / "systemctl"), "--user", "is-active", unit], env=self.env,
                               capture_output=True, text=True, check=False).stdout.strip()
 
-    def assert_both_timers_armed(self, r: subprocess.CompletedProcess[str], head: str = "") -> None:
+    def assert_timers_settled(self, r: subprocess.CompletedProcess[str], head: str = "") -> None:
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.checkout), head or self.new)
         self.assertIn("tools: `expected-timers.sh` passed", r.stdout)
         calls = self.log.read_text(encoding="utf-8").splitlines()
         self.assertIn("--user daemon-reload", calls)
-        self.assertIn("--user enable --now box-cleanup-caps.timer", calls)
-        for timer in ("box-cleanup.timer", "box-cleanup-caps.timer"):
-            self.assertEqual(self.is_active(timer), "active", timer)
+        self.assertIn(f"--user stop {RETIRED}.timer", calls)
+        self.assertEqual(self.is_active("box-cleanup.timer"), "active")
+        self.assertEqual(self.is_active(f"{RETIRED}.timer"), "inactive")
+        self.assertFalse((self.home / ".config" / "systemd" / "user" / f"{RETIRED}.timer").is_symlink())
 
-    def test_a_move_onto_a_step_that_arms_the_timers_arms_them_in_the_same_run(self) -> None:
+    def test_a_move_onto_a_step_that_settles_the_timers_settles_them_in_the_same_run(self) -> None:
         self.box_on(self.old)
         r = self.sync_local()
         self.assertNotIn("this step arms no timer", r.stdout)
-        self.assert_both_timers_armed(r)
+        self.assert_timers_settled(r)
 
-    def test_a_run_that_moves_nothing_arms_them_too(self) -> None:
+    def test_a_run_that_moves_nothing_settles_them_too(self) -> None:
         self.box_on(self.new)
-        self.assert_both_timers_armed(self.sync_local())
+        self.assert_timers_settled(self.sync_local())
 
     def test_a_move_onto_a_script_without_the_tools_mode_runs_the_running_scripts_step(self) -> None:
         # Main goes back to a dotfiles-sync from before its --tools mode (#56), which would take --tools for
@@ -299,7 +300,7 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
         _ = self.git("push", "-q", str(self.origin), "HEAD:refs/heads/main", cwd=self.work)
         r = self.sync_local()
         self.assertFalse(calls.exists(), r.stdout + r.stderr)
-        self.assert_both_timers_armed(r, head=older)
+        self.assert_timers_settled(r, head=older)
 
 
 if __name__ == "__main__":

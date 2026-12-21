@@ -183,6 +183,131 @@ describe("the Python eval kernel's environment", () => {
 		const unset = sessionVariables.filter(name => !new RegExp(`\\bexport\\b[^\\n]*\\b${name}=`).test(launchers));
 		expect(unset).toEqual([]);
 	});
+
+	test("admits the secrets-broker route the bash tool has, and no credential beside it", async () => {
+		// An Envoy or Dispatch call from an eval cell through `dispatch envoy-credential`, or any client
+		// that takes the broker route from its environment, carries a broker token only when it reaches
+		// the secrets broker, and these variables are the route: every variable BROKER_VARIABLES lists
+		// (legion packages/cipher-client/src/environment.ts), and the helper socket the agent-secrets CLI
+		// reads, except the GitHub Actions pair below and HOME and XDG_STATE_HOME, which omp passes on
+		// already. The client also reads GCE_METADATA_HOST, which the metadata relay test below covers.
+		// Each is a URL, a kind, an audience, a path, a client id, a name, an email,
+		// project keys or "off", not a secret. PERSON_SIGNIN_TRADE=off, which Legion sets on each pane and
+		// its controller, keeps a process from trading the sign-in of the person whose HOME it shares:
+		// without it an eval cell there would act in Dispatch as that person while the bash tool would not.
+		// On 2026-12-20 eight Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables
+		// their omp parent had, so those calls carried no credential.
+		const brokerRoute = [
+			"AGENT_SECRETS_URL",
+			"DOTFILES_AGENT_SECRETS_URL",
+			"AGENT_SECRETS_MACHINE_IDENTITY",
+			"AGENT_SECRETS_MACHINE_AUDIENCE",
+			"AGENT_SECRETS_MACHINE_TOKEN_FILE",
+			"AGENT_SECRETS_POOL_AUDIENCE",
+			"AGENT_SECRETS_POOL_ACCOUNT",
+			"AGENT_SECRETS_DEVICE_LOGIN_FILE",
+			"AGENT_SECRETS_SIGNIN_CLIENT_ID",
+			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
+			"AGENT_SECRETS_HELPER_SOCK",
+			"AGENT_SECRETS_KEY_DIR",
+			"AGENT_SECRETS_PROJECTS",
+			"AGENT_SECRETS_SESSION",
+			"AGENT_SECRETS_SIGNIN_DIR",
+			"AGENT_SECRETS_PERSON",
+			"AGENT_SECRETS_SIGNIN_ISSUER",
+			"PERSON_SIGNIN_TRADE",
+		];
+		// The control: this setting admits none of these credentials. It checks the setting, not omp's
+		// own denylist, which also refuses the provider keys but neither of the other two: for
+		// ACTIONS_ID_TOKEN_REQUEST_TOKEN, the GitHub Actions bearer token agent-secrets/machine-route.sh
+		// reads beside the route, and AGENT_SECRETS_SIGNIN_CLIENT_SECRET, the sign-in client's secret
+		// itself (legion packages/envoy/infra/aws/secretsbroker_service.go), this setting is the only gate.
+		const credentials = [
+			"ANTHROPIC_API_KEY",
+			"OPENAI_API_KEY",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+			"AGENT_SECRETS_SIGNIN_CLIENT_SECRET",
+		];
+		expect(await droppedByKernel(credentials)).toEqual(credentials);
+		expect(await droppedByKernel(brokerRoute)).toEqual([]);
+	});
+
+	test("admits DOTFILES_DIR, so a command run from an eval cell finds the dotfiles of its omp", async () => {
+		// A pod of Sami's image keeps its dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles; its omp
+		// gets DOTFILES_DIR from the image's launcher (devpods/omp-real in theorem-labs/sami). The broker
+		// credential commands of gws/accounts.json and mailbox.toml load
+		// "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh": from an eval cell with no
+		// DOTFILES_DIR, where there is no ~/.dotfiles, they would stop at that line and never ask the broker.
+		expect(await droppedByKernel(["DOTFILES_DIR"])).toEqual([]);
+	});
+
+	test("admits every variable the pinned broker client reads, or says why one stays out", async () => {
+		// The route test above names the broker variables by hand. This one reads them from the
+		// @sjawhar/pi-envoy release omp/plugins pins (its bundled dist/envoy.js; the package exports
+		// nothing else): the list the client keys on, BROKER_VARIABLES, and every constant that holds an
+		// AGENT_SECRETS_, GCE_METADATA_ or PERSON_ name. A release that reads a new such variable fails
+		// here until eval.envPassthrough names it or the exclusions below say why not.
+		// CI fetches that release into omp/plugins/node_modules (.github/workflows/omp-extensions-test.yml);
+		// elsewhere `bun install --frozen-lockfile` in omp/plugins puts it there.
+		const plugins = path.join(import.meta.dir, "..", "..", "plugins");
+		const pinned = (await Bun.file(path.join(plugins, "package.json")).json()).dependencies["@sjawhar/pi-envoy"];
+		const client = path.join(plugins, "node_modules", "@sjawhar", "pi-envoy");
+		if (!existsSync(path.join(client, "package.json")))
+			throw new Error(`${client} is missing: run \`bun install --frozen-lockfile\` in ${plugins}`);
+		expect((await Bun.file(path.join(client, "package.json")).json()).version).toBe(pinned);
+		const bundle = await Bun.file(path.join(client, "dist", "envoy.js")).text();
+		const list = bundle.match(/^var BROKER_VARIABLES = \[\n([\s\S]*?)\n\];$/m);
+		expect(list).not.toBeNull();
+		const unresolved: string[] = [];
+		const read = (list?.[1] ?? "")
+			.split(",")
+			.map(entry => entry.trim())
+			.filter(entry => entry !== "")
+			.map(entry => {
+				if (/^"[A-Z][A-Z0-9_]*"$/.test(entry)) return JSON.parse(entry) as string;
+				const constant = /^[A-Za-z_$][\w$]*$/.test(entry)
+					? bundle.match(new RegExp(`^var ${entry.replaceAll("$", "\\$")} = ("[A-Z][A-Z0-9_]*");$`, "m"))
+					: null;
+				if (constant === null) unresolved.push(entry);
+				return constant === null ? entry : (JSON.parse(constant[1]) as string);
+			});
+		expect(unresolved).toEqual([]);
+		// A list that parsed to nothing has checked nothing: 21 at pi-envoy 25.22.0.
+		expect(read.length).toBeGreaterThanOrEqual(21);
+		// The client also reads names the list leaves out, such as AGENT_SECRETS_TRADE_ATTEMPT_MS; and
+		// GCE_METADATA_HOST, the metadata identity's server (cipher-client's metadata-identity.ts), was
+		// one of them before pi-envoy 25.21.0 (cybermonklabs/legion#11060). So every constant in the
+		// bundle that holds such a name counts too.
+		const constants = Array.from(
+			bundle.matchAll(/^var [A-Za-z_$][\w$]* = "((?:AGENT_SECRETS_|GCE_METADATA_|PERSON_)[A-Z0-9_]*)";$/gm),
+			m => m[1],
+		);
+		expect(constants).toEqual(expect.arrayContaining(["GCE_METADATA_HOST", "AGENT_SECRETS_TRADE_ATTEMPT_MS"]));
+		const names = [...new Set([...read, ...constants])];
+		const staysOut: Record<string, string> = {
+			ACTIONS_ID_TOKEN_REQUEST_URL: "half of the github-actions identity; useless without the token",
+			ACTIONS_ID_TOKEN_REQUEST_TOKEN: "a GitHub Actions bearer credential",
+			HOME: "omp's own fixed allowlist passes it, which droppedByKernel does not model",
+			AGENT_SECRETS_TRADE_ATTEMPT_MS: "for tests only (legion cipher-client token-client.ts); no launcher sets it",
+			AGENT_SECRETS_RENEW_TEST_SECOND: "for tests only (legion cipher-client settings-file.ts); not a client route",
+		};
+		expect(await droppedByKernel(["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"])).toEqual([
+			"ACTIONS_ID_TOKEN_REQUEST_URL",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		]);
+		expect(await droppedByKernel(["AGENT_SECRETS_RENEW_TEST_SECOND"])).toEqual(["AGENT_SECRETS_RENEW_TEST_SECOND"]);
+		expect((await droppedByKernel(names)).filter(name => !Object.hasOwn(staysOut, name))).toEqual([]);
+	});
+
+	test("admits the metadata relay the bash tool has", async () => {
+		// On a Google VM an agent box gets GCE_METADATA_HOST, GCE_METADATA_ROOT and GCE_METADATA_IP
+		// naming the host's metadata relay (scripts/agentbox), and so does the host once
+		// installers/agent-identity.sh switches it. The broker client's metadata identity reads
+		// GCE_METADATA_HOST, gcloud GCE_METADATA_ROOT and google-auth all three. Without them a client
+		// in an eval cell asks metadata.google.internal directly, for the VM's attached account, while
+		// the bash tool gets the relay's account.
+		expect(await droppedByKernel(["GCE_METADATA_HOST", "GCE_METADATA_ROOT", "GCE_METADATA_IP"])).toEqual([]);
+	});
 });
 
 describe("the identity a session exports", () => {

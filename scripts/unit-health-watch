@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alert when a timer-driven systemd user unit on this box stops doing its job.
+"""Alert when a timer-driven systemd unit on this box stops doing its job.
 
 Why this exists: on sami-rocqperf, from 2026-11-01 16:00Z to 2026-11-02 13:49Z, systemd killed
 between 26% and 98% of each hour's runs of `envoy-role-holder-watch` at the unit's 25 s
@@ -32,22 +32,19 @@ What one run does:
          TimeoutStopSec (a run that never ends also stops the timer from starting the next).
      A unit with its own OnFailure= handler says its own failed runs, so the first two are not
      judged for it: one message per failure.
-  4. Compare the timers this box has with the list of the timers it must have
-     (devbox/expected-timers.txt, `--expected`), and say a name in that list that is missing,
-     that is present but not enabled, or that has not fired for more than three of its own
-     periods. Steps 1 to 3 are judged from a unit, so a timer that is simply gone is invisible
-     to them.
-  5. Read the streams' standing jobs (~/.config/stream-jobs/*.job and what scripts/stream-job
-     records for each) and say a job that has not finished within three of its own intervals,
-     naming the owner its job file gives.
-  6. Say each new condition once, all of one run's news in one message of at most 600
+  4. Compare the timers this box has with devbox/expected-timers.txt (`--expected`).
+     Say when an expected timer is missing, disabled, has not fired, or has no completed
+     run in three periods plus max_run. Lines marked scope=system use the system manager and
+     journal via sudo -n; a failed read is UNKNOWN, not healthy.
+  5. Say each new condition once, all of one run's news in one message of at most 600
      characters that ends with the report file holding the counts, the last error systemd
      logged, the last line the unit printed, and what to read. A condition that still holds is
      not said again; its clear is one line.
 
-Alerts go over Envoy to the box-health owner the same way every box watch here sends them:
-BOX_HEALTH_OWNER when it is set, else the `lead-box-health` role, else the SRE session. This
-watch only reports. It restarts nothing and changes no unit.
+Notices go to Slack's #fleet-alerts through scripts/fleet-alert beside this file, as program
+unit-health-watch, whose fan superfans/alert-areas.yaml in theorem-labs/agent-infra names; they go
+to no Envoy role and no session, and BOX_HEALTH_OWNER is not read. This watch only reports. It
+restarts nothing and changes no unit.
 """
 
 from __future__ import annotations
@@ -63,21 +60,29 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import time
 from pathlib import Path
 
-# scripts/ is this file's own directory; the shared Envoy client lives beside it.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import envoy_client  # noqa: E402
-
-# Box health on this machine belongs to the SRE session (dispatch://INFRA-6), as for
-# load-swap-watch and disk-fill-watch: it hears an alert when nobody holds the role.
-SRE = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
-BOX_HEALTH_ROLE_TOPIC = "notifications.role.lead-box-health"
-OWNER_RE = re.compile(
-    r"01[0-9a-f]{6}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
-)
+# Where a notice goes: Slack's #fleet-alerts, through scripts/fleet-alert, as program
+# unit-health-watch (dispatch://INFRA-7300's approved R2: alerts reach each fan through Slack, and no
+# alert route names a fan's role). The alert sink posts one line per key and UTC day.
+FLEET_ALERT = Path(__file__).resolve().parent / "fleet-alert"
+PROGRAM = "unit-health-watch"
+# fleet-alert gives each of its at most three gcloud calls 20 s, and 2 s more to die.
+POST_TIMEOUT = 70.0
+# Every notice of a run is delivered by DELIVERY_BUDGET seconds after the run starts, or not tried.
+# The unit's TimeoutStartSec is 180 s (devbox/unit-health-watch.service), and a run systemd kills
+# there saves no state: its next pass would post the same notices again and could die the same way.
+# The 30 s left are for the state file and the exit. A post is not started with less than
+# POST_MIN_SECONDS left; its notice waits for the next pass.
+DELIVERY_BUDGET = 150.0
+POST_MIN_SECONDS = 10.0
+# What came of one notice (tell_box_owner): said; tried and not taken; or not tried, because what
+# was left of the run's time could not hold it.
+TOLD, FAILED, NOT_TRIED = "told", "failed", "not tried"
+# How many times a run's message is tried before it is dropped: the pass that found it and up to
+# three more (run_once's `pending_alerts`).
+RUN_ALERT_TRIES = 4
 
 # Where the state file goes, as the sibling watches place theirs: the big disk on an agent box,
 # ~/.local/state on a machine without one.
@@ -96,6 +101,7 @@ UNIT_STARTING = (
 UNIT_STARTED = (
     "39f53479d3a045ac8e11786248231fbf"  # "Finished/Started X" JOB_RESULT=done
 )
+UNIT_STOPPED = "9d1aaa27d60140bd96365438aad20286"  # "Stopped X" JOB_TYPE=stop
 UNIT_FAILED = (
     "be02cf6855d2428ba40df7e9d022f03d"  # "Failed to start X"  JOB_RESULT=failed|...
 )
@@ -129,7 +135,7 @@ HEADLINE = {
     "timer-missing": "EXPECTED TIMER MISSING",
     "timer-disabled": "EXPECTED TIMER NOT ENABLED",
     "timer-stale": "EXPECTED TIMER HAS NOT RUN",
-    "job-stale": "STREAM JOB NOT FINISHING",
+    "timer-no-completion": "NO RUN COMPLETED IN 3 PERIODS",
 }
 # The conditions judged from a timer this user manager has, one set per loaded unit.
 KINDS = ("no-completion", "killed", "dead-timer", "stuck")
@@ -137,9 +143,7 @@ KINDS = ("no-completion", "killed", "dead-timer", "stuck")
 # all, which has no unit, no service and no journal, so none of the four above can see it: they
 # are judged from a unit, and what this list is for is the unit that is not there. Keyed by
 # timer name, not by service.
-EXPECTED_KINDS = ("timer-missing", "timer-disabled", "timer-stale")
-# The condition judged from a stream job's state files, keyed by `job:<name>`.
-JOB_KINDS = ("job-stale",)
+EXPECTED_KINDS = ("timer-missing", "timer-disabled", "timer-stale", "timer-no-completion")
 # What a unit's OnFailure= handler already says: a run that failed. A stopped timer and a run
 # that never ends fail nothing, so no handler hears of them.
 FAILURE_KINDS = ("no-completion", "killed")
@@ -155,17 +159,6 @@ DEFAULT_EXPECTED = (
 # and this is the coarse net for a timer that came back wrong after a reset.
 EXPECTED_PERIODS = 3.0
 
-# The streams' standing jobs (scripts/stream-job): the job files, and the state the runner
-# writes under one directory per job. A job that has not finished within EXPECTED_PERIODS of
-# its own interval is said, with the owner its job file names.
-DEFAULT_STREAM_JOBS = (
-    Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "stream-jobs"
-)
-DEFAULT_STREAM_JOB_STATE = (
-    Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
-    / "stream-jobs"
-)
-
 # RUN NEVER ENDS opened 13 times in a replay of this box's user journal (2026-11-01 10:50Z to
 # 11-03 03:34Z) at the old two-period floor, and every one of those runs ended by itself:
 # transcript-import (every 10 min, floor 22 min) ran 32-45 min, omp-transcript-offload (15 min,
@@ -178,7 +171,7 @@ DEFAULT_STREAM_JOB_STATE = (
 # the history, so most passes read nothing more.
 RUN_TIME_LOOKBACK = 2 * 86400.0
 RUN_TIME_REFRESH = 3600.0
-# Every message fits one Envoy notice; the detail goes to a report file kept a week.
+# Every message fits one #fleet-alerts summary; the detail goes to a report file kept a week.
 MESSAGE_LIMIT = 600
 REPORT_KEEP = 7 * 86400.0
 
@@ -208,10 +201,6 @@ DEFAULT_REBOOT_WINDOW = Path("/mnt/durable/sami/restart-registry/reboot-window")
 # 78 registry entries name a `.jsonl` in their resume line, so the id in a transcript's file
 # name is what finds the other 66.
 DEFAULT_TRANSCRIPTS = Path.home() / ".omp/agent/sessions"
-# Who hears a notice no entry routes: the SRE session, by id and not by role. The box-health
-# role may itself be held by one of the dead, and this is the one message that must not go to
-# a dead reader.
-DEAD_SESSION_TARGET = SRE
 
 
 def log(message: str) -> None:
@@ -238,41 +227,50 @@ def human_time(seconds: float | None) -> str:
     return f"{seconds / 86400:.1f}d"
 
 
-# ------------------------------------------------------------------------------- Envoy
+# ------------------------------------------------------------------------------- where notices go
 
 
-class Envoy(envoy_client.Envoy):
-    """scripts/envoy_client's client, logging through this watch's log()."""
-
-    def __init__(self, timeout: float = 8.0) -> None:
-        super().__init__(timeout=timeout, log=log)
-
-
-def box_health_owner() -> str:
-    """The session id BOX_HEALTH_OWNER names, or "" for the role-then-SRE default.
-
-    An unusable value is refused at start, not at the first alert: a watch that drops its
-    alerts quietly is the failure this watch exists to catch.
-    """
-    owner = (os.environ.get("BOX_HEALTH_OWNER") or "").strip()
-    if owner and not OWNER_RE.fullmatch(owner):
-        raise SystemExit(
-            f"BOX_HEALTH_OWNER={owner!r} is not an omp session id"
-            " (01xxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx); unset it for the box-health role"
+def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]:
+    """Post TEXT in #fleet-alerts through scripts/fleet-alert, under KEY, in at most TIMEOUT
+    seconds: (True, "") when Pub/Sub took it, else (False, why), which names fleet-alert's exit
+    status and its last line on stderr."""
+    try:
+        done = subprocess.run(
+            [str(FLEET_ALERT), "--program", PROGRAM, "--key", key, "--message-file", "-"],
+            input=text,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
         )
-    return owner
+    except subprocess.TimeoutExpired:
+        return False, f"fleet-alert did not finish within {timeout:.0f} s"
+    except OSError as error:
+        return False, f"fleet-alert could not run: {error}"
+    if done.returncode == 0:
+        return True, ""
+    last = next((line for line in reversed(done.stderr.splitlines()) if line.strip()), "")
+    return False, f"fleet-alert exited {done.returncode}" + (f": {last}" if last else "")
 
 
-def tell_box_health(envoy: Envoy, text: str) -> str:
-    """Tell this box's health owner, and say who heard it ("" when every route refused)."""
-    owner = box_health_owner()
-    if owner:
-        return owner if envoy.send(owner, text) else ""
-    if envoy.publish(BOX_HEALTH_ROLE_TOPIC, text):
-        return BOX_HEALTH_ROLE_TOPIC
-    if envoy.send(SRE, text):
-        return SRE
-    return ""
+def tell_box_owner(key: str, text: str, deliver_by: float) -> str:
+    """Tell this box's owner TEXT in #fleet-alerts under KEY, say in the log what came of it, and
+    return that: TOLD, FAILED or NOT_TRIED. The post gets what is left before DELIVER_BY
+    (time.monotonic()), and is not started with less than POST_MIN_SECONDS left."""
+    left = deliver_by - time.monotonic()
+    if left < POST_MIN_SECONDS:
+        log(
+            f"COULD NOT POST to #fleet-alerts: not tried, {max(left, 0.0):.0f} s are left of the"
+            f" run's {DELIVERY_BUDGET:.0f} s for its notices, under the {POST_MIN_SECONDS:.0f} s it"
+            f" needs, so the next pass says it: {text}"
+        )
+        return NOT_TRIED
+    posted, why = post(key, text, min(POST_TIMEOUT, left))
+    if posted:
+        log(f"told #fleet-alerts: {text}")
+        return TOLD
+    log(f"COULD NOT POST to #fleet-alerts: {why}: {text}")
+    return FAILED
 
 
 # ------------------------------------------------------------- sessions nobody will restart
@@ -444,9 +442,9 @@ def dead_sessions(
     one of Sami's measured reruns due at 18:00. `auto_restart` decides only whether anything
     would restart it, and the message says which it was.
 
-    One dict per gone session: its id, title, owner_note, the lead to tell, its transcript and
-    its last write. The cheap test (the file's mtime) runs before the `sudo fuser` call, so a
-    box with 78 registered sessions makes a handful of fuser calls, not 78.
+    One dict per gone session: its id, title, owner_note, its own role, the `lead=` its entry
+    names, its transcript and its last write. The cheap test (the file's mtime) runs before the
+    `sudo fuser` call, so a box with 78 registered sessions makes a handful of fuser calls, not 78.
     """
     found: list[dict] = []
     judged = 0
@@ -489,6 +487,11 @@ def dead_sessions(
 def dead_session_message(item: dict, registry: str, host: str) -> str:
     """One notice: who is gone, what they had promised, and that nothing will bring them back.
 
+    It names the session's own role and the `lead=` its entry names, when the entry has them, so
+    whoever reads it in #fleet-alerts can hand it on. Neither is where it goes: `role` reaches the
+    session that just died, and a `lead=` names a standing lead's role, and those leads are retired
+    (dispatch://INFRA-2397).
+
     The owner_note is the point of the message -- it is the promise that is about to be
     inherited by nobody -- so it gets whatever room is left after the facts, and the entry file
     is named for the rest of it and for the resume command.
@@ -506,9 +509,13 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
         else f"The registry says auto_restart={item['auto_restart']}, so nothing would have"
         " brought it back in any case"
     )
+    who = item["title"]
+    if item["role"]:
+        who += f", role {item['role']}"
+    if item["lead"]:
+        who += f", lead={item['lead']}"
     head = (
-        f"SESSION GONE AND NOT RESTARTED on {host}: {item['session']}"
-        f" ({item['title']}{', ' + item['role'] if item['role'] else ''})."
+        f"SESSION GONE AND NOT RESTARTED on {host}: {item['session']} ({who})."
         f" Last transcript write {iso(item['written'])}; no process holds it open."
         f" {restart} (dispatch://INFRA-993). It stays down until a person resumes it:"
         f" {registry}/{item['session']}.entry has the resume command. What it had promised: "
@@ -521,25 +528,12 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     return head + (note if len(note) <= room else note[: room - len(tail)] + tail)
 
 
-def dead_session_target(item: dict) -> tuple[str, str]:
-    """(kind, where) the notice goes: ("topic", <role topic>) or ("session", <id>).
-
-    The stream lead when the entry names one in `lead=`, and the SRE otherwise. Nothing else in
-    an entry says who a session's lead is: `role` is the dead session's OWN role, so sending
-    there reaches the session that just died. Rather than guess a lead from a role's prefix,
-    an entry with no `lead=` goes to the SRE, who is always live and always reads -- and the
-    message names the dead session's role, so the SRE can hand it on. Whoever owns the registry
-    adds `lead=<role>` to an entry to route it straight.
-    """
-    if item["lead"]:
-        return "topic", f"notifications.role.{item['lead']}"
-    return "session", DEAD_SESSION_TARGET
-
-
 def report_dead_sessions(
-    envoy: Envoy, state: "State", options: argparse.Namespace, now: float
+    state: "State", options: argparse.Namespace, now: float
 ) -> list[str]:
-    """Say each newly gone session once, to its stream lead. Returns the ids said.
+    """Say each newly gone session once, in #fleet-alerts, by options.deliver_by. Returns the ids
+    said. Each one said is saved in the state file at once, so a pass systemd kills later keeps it
+    as said; one not said, or not tried for lack of time, is said by a later pass.
 
     **It starts nothing.** The restart duty belongs to the off-box watcher's gate list and
     stays off until box-aware liveness is proved there on three ids (the SRE, 2026-11-04
@@ -571,30 +565,19 @@ def report_dead_sessions(
             log(f"session {item['session']} gone, not said: {options.reboot_window} exists")
             continue
         message = dead_session_message(item, str(options.registry), host)
-        kind, where = dead_session_target(item)
         if options.print_alert or options.dry_run:
-            print(f"to {where}:\n{message}\n")
+            print(f"to #fleet-alerts:\n{message}\n")
         if options.dry_run:
             said.append(item["session"])
             continue
-        sent = (
-            envoy.publish(where, message)
-            if kind == "topic"
-            else envoy.send(where, message)
-        )
-        # A lead's topic with no holder reaches nobody, and this notice must not be the one
-        # that is lost: the SRE hears it instead, and the log says so.
-        if not sent and kind == "topic":
-            log(f"{where} refused it; telling {DEAD_SESSION_TARGET} instead")
-            sent = envoy.send(DEAD_SESSION_TARGET, message)
-            where = DEAD_SESSION_TARGET
-        if not sent:
-            # Not recorded as said, so the next pass tries again.
-            log(f"NOBODY HEARD IT: session {item['session']} is gone and Envoy refused")
+        key = f"{PROGRAM}/{host.split('.')[0]}/session-gone/{item['session']}"
+        if tell_box_owner(key, message, options.deliver_by) != TOLD:
+            # Not recorded as said, so the next pass tells it again.
             continue
-        log(f"told {where}: session {item['session']} ({item['title']}) is gone")
         said.append(item["session"])
         known[item["session"]] = now
+        state.commit(options)
+    state.commit(options)
     log(
         f"restart registry: {judged} registered session(s) judged,"
         f" {len(found)} gone, {len(said)} newly said"
@@ -674,16 +657,31 @@ def run_command(argv: list[str], timeout: float = 60.0) -> str:
     return done.stdout
 
 
-def show(units: list[str], properties: list[str]) -> dict[str, dict[str, list[str]]]:
-    """`systemctl --user show` for many units at once: {Id: {property: [values...]}}.
+def system_command(argv: list[str], timeout: float = 60.0) -> str | None:
+    """Read system state with non-interactive sudo; failure is unknown, not an empty result."""
+    try:
+        done = subprocess.run(
+            ["sudo", "-n", *argv],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
 
-    A property can repeat (TimersMonotonic has one line per trigger), so each holds a list.
-    """
+
+def show(units: list[str], properties: list[str], system: bool = False) -> dict[str, dict[str, list[str]]] | None:
+    """Systemd properties by unit id; None means a privileged read failed."""
     if not units:
         return {}
-    out = run_command(
-        ["systemctl", "--user", "show", "-p", ",".join(properties), "--", *units]
-    )
+    argv = ["systemctl", *([] if system else ["--user"]), "show", "-p", ",".join(properties), "--", *units]
+    out = system_command(argv) if system else run_command(argv)
+    if out is None:
+        return None
     found: dict[str, dict[str, list[str]]] = {}
     for block in out.split("\n\n"):
         props: dict[str, list[str]] = {}
@@ -701,12 +699,35 @@ def first(props: dict[str, list[str]], key: str) -> str:
     return values[0]
 
 
+class PeriodUnknown(Exception):
+    """The calendar could not be evaluated."""
+
+
 def calendar_period(spec: str) -> float | None:
-    """The shortest gap between three consecutive elapses of an OnCalendar spec."""
-    out = run_command(
-        ["systemd-analyze", "calendar", "--iterations=3", spec], timeout=20
-    )
-    return calendar_period_from(out)
+    """The shortest gap between three consecutive elapses, or None for a one-shot calendar."""
+    try:
+        done = subprocess.run(
+            ["systemd-analyze", "calendar", "--iterations=3", spec],
+            capture_output=True, check=False, text=True, timeout=20,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, TZ="UTC", SYSTEMD_PAGER="", SYSTEMD_COLORS="0"),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PeriodUnknown(str(error)) from error
+    if done.returncode != 0 or not done.stdout.strip():
+        raise PeriodUnknown("systemd-analyze failed or returned no output")
+    out = done.stdout
+    period = calendar_period_from(out)
+    if period:
+        return period
+    next_lines = [line.split(":", 1)[1].strip() for line in out.splitlines()
+                  if line.strip().startswith("Next elapse:")]
+    iterations = [line for line in out.splitlines() if line.strip().startswith("Iteration #")]
+    if len(next_lines) == 1 and not iterations and (
+        next_lines[0] == "never" or parse_when(next_lines[0]) is not None
+    ):
+        return None
+    raise PeriodUnknown("systemd-analyze did not return usable calendar elapses")
 
 
 def calendar_period_from(out: str) -> float | None:
@@ -748,8 +769,14 @@ def timer_period(
                 )
                 best = (seconds, f"{name}={span.strip()}")
     for value in props.get("TimersCalendar") or []:
-        for spec in _CALENDAR_RE.findall(value):
-            seconds = calendar_lookup(spec.strip())
+        specs = _CALENDAR_RE.findall(value)
+        if "OnCalendar=" in value and not specs:
+            return None, "unknown period: unreadable OnCalendar schedule"
+        for spec in specs:
+            try:
+                seconds = calendar_lookup(spec.strip())
+            except PeriodUnknown:
+                return None, f"unknown period: OnCalendar={spec.strip()}"
             if seconds and (best[0] is None or seconds < best[0]):
                 best = (seconds, f"OnCalendar={spec.strip()}")
     return best
@@ -775,6 +802,7 @@ SERVICE_PROPS = [
     "LoadState",
     "ActiveState",
     "SubState",
+    "Result",
     "TimeoutStartUSec",
     "TimeoutStopUSec",
     "OnFailure",
@@ -783,6 +811,9 @@ SERVICE_PROPS = [
     "ExecMainStartTimestamp",
     "InactiveExitTimestamp",
     "InactiveEnterTimestamp",
+    "ConditionResult",
+    "ConditionTimestamp",
+    "Conditions",
 ]
 
 
@@ -820,13 +851,13 @@ def timer_names() -> list[str]:
 
 def discover() -> list[dict]:
     """Every timer on this user manager, with its service and its period."""
-    timers = show(timer_names(), TIMER_PROPS)
+    timers = show(timer_names(), TIMER_PROPS) or {}
     services = show(
         sorted(
             {first(props, "Unit") for props in timers.values() if first(props, "Unit")}
         ),
         SERVICE_PROPS,
-    )
+    ) or {}
     found = []
     for name, props in sorted(timers.items()):
         period, trigger = timer_period(props)
@@ -854,6 +885,7 @@ def discover() -> list[dict]:
                 + (parse_timespan(first(props, "AccuracyUSec")) or 0.0),
                 "service_type": first(service, "Type"),
                 "service_state": first(service, "ActiveState"),
+                "service_result": first(service, "Result"),
                 "service_substate": first(service, "SubState"),
                 "timeout_start": parse_timespan(first(service, "TimeoutStartUSec")),
                 "timeout_stop": parse_timespan(first(service, "TimeoutStopUSec")),
@@ -866,6 +898,9 @@ def discover() -> list[dict]:
                 "service_inactive_since": parse_when(
                     first(service, "InactiveEnterTimestamp")
                 ),
+                "condition_result": first(service, "ConditionResult"),
+                "condition_timestamp": parse_when(first(service, "ConditionTimestamp")),
+                "conditions": first(service, "Conditions"),
             }
         )
     return found
@@ -907,6 +942,30 @@ def journal_records(services: list[str], since: float, until: float) -> list[dic
     return records
 
 
+def system_journal_records(services: list[str], since: float, until: float) -> list[dict] | None:
+    """System manager records; None means the journal could not be read."""
+    if not services:
+        return []
+    out = system_command(
+        [
+            "journalctl", "--system", "--no-pager", "-o", "json",
+            "--output-fields=MESSAGE_ID,JOB_TYPE,JOB_RESULT,UNIT_RESULT,INVOCATION_ID,MESSAGE,UNIT,_SYSTEMD_UNIT",
+            f"--since=@{int(since)}", f"--until=@{int(until) + 1}",
+            *[f"UNIT={service}" for service in services],
+        ],
+        timeout=90,
+    )
+    if out is None:
+        return None
+    records = []
+    for line in out.splitlines():
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    return records
+
+
 def text_of(record: dict) -> str:
     message = record.get("MESSAGE")
     if isinstance(message, list):  # journald hands non-UTF-8 text as a byte list
@@ -920,12 +979,22 @@ def runs_from_records(records: list[dict]) -> dict[str, list[dict]]:
     """{service: [run, ...]}, one run per invocation, from systemd's records about the unit."""
     runs: dict[str, dict[str, dict]] = {}
     for record in records:
-        unit = record.get("USER_UNIT")
+        unit = record.get("USER_UNIT") or record.get("UNIT") or record.get("_SYSTEMD_UNIT")
         if not unit:
             continue
         when = int(record.get("__REALTIME_TIMESTAMP") or 0) / 1e6
-        invocation = record.get("USER_INVOCATION_ID") or f"t{when:.6f}"
         message_id = record.get("MESSAGE_ID") or ""
+        text = text_of(record)
+        skipped = (
+            message_id == UNIT_SKIPPED
+            or record.get("JOB_RESULT") == "skipped"
+            or "was skipped because of an unmet condition check" in text
+        )
+        # A skipped system service can retain the previous invocation ID.
+        invocation = (
+            f"skip-{when:.6f}" if skipped else
+            record.get("USER_INVOCATION_ID") or record.get("INVOCATION_ID") or f"t{when:.6f}"
+        )
         if message_id == UNIT_RESOURCES:
             continue
         run = runs.setdefault(unit, {}).setdefault(
@@ -941,11 +1010,18 @@ def runs_from_records(records: list[dict]) -> dict[str, list[dict]]:
         )
         if message_id == UNIT_STARTING:
             run["started"] = when
-        elif message_id == UNIT_SKIPPED or record.get("JOB_RESULT") == "skipped":
-            run["outcome"] = run["outcome"] or "skipped"
+        elif skipped:
+            run["outcome"] = "skipped"
             run["ended"] = when
+            run["lines"].append((when, text))
         elif message_id == UNIT_STARTED and record.get("JOB_RESULT") == "done":
             run["done"] = when
+            run["finished"] = text.startswith("Finished ")
+        elif (
+            message_id == UNIT_STOPPED and record.get("JOB_TYPE") == "stop"
+            and record.get("JOB_RESULT") == "done"
+        ) or text == f"{unit}: Deactivated successfully.":
+            run["completed_at"] = when
         elif message_id == UNIT_RESULT:
             run["outcome"] = (
                 "timeout"
@@ -958,6 +1034,8 @@ def runs_from_records(records: list[dict]) -> dict[str, list[dict]]:
             if not run["outcome"]:
                 run["outcome"] = record.get("JOB_RESULT") or "failed"
                 run["ended"] = when
+            if text and not run["lines"]:
+                run["lines"].append((when, text))
         elif message_id == UNIT_PROCESS_EXIT or not message_id:
             text = text_of(record)
             if text:
@@ -1209,7 +1287,7 @@ def stuck_limit(
 
 def judged(unit: dict, kind: str) -> bool:
     """Whether this watch says `kind` for this unit: not a failed run of a unit whose OnFailure=
-    handler says its failures itself (omp-session-sql-sweep, omp-login-watch), so each failure
+    handler says its failures itself (omp-session-sql-sweep, for one), so each failure
     has one message."""
     return not (unit.get("on_failure") and kind in FAILURE_KINDS)
 
@@ -1295,7 +1373,7 @@ def clears(
     return True
 
 
-# ------------------------------------------- the expected timers, and the streams' own jobs
+# ------------------------------------------------------------------------- the expected timers
 
 
 # A line of the expected list: a timer name, then optional `key=value` fields. A value runs to
@@ -1308,17 +1386,15 @@ def expected_timers(path: Path) -> tuple[dict[str, dict], str]:
     """({timer: its fields}, "" or why the list could not be read).
 
     One name per line, `#` starts a comment anywhere, a name without `.timer` gets one. After
-    the name a line may carry `key=value` fields; two are read, and an unknown one is kept so
-    a reader of --report sees it:
+    the name a line may carry `key=value` fields; unrecognized fields are retained.
 
-      owner=<who>     who to go to. The comment after `#` may say it instead; neither is read
-                      by any rule, both are printed in the alert.
-      max_run=<span>  how long one run of this unit's service may take before RUN NEVER ENDS
-                      (stuck_limit). Without it the limit is this watch's own, which knows
-                      nothing about what the unit does.
+      owner=<who>     who the alert names; comments are not read.
+      max_run=<span>  the owner's allowed run time, also added to the completion window.
+      scope=system    read the timer from the system manager and journal; default is user.
+      skip_ok=yes     count an unmet-condition skip in the expected completion check.
 
     A list that cannot be read is said in this run's log and in the report, and alerts nobody:
-    a watch that wakes the lead about its own configuration file is a watch people turn off.
+    a watch that wakes its reader about its own configuration file is a watch people turn off.
 
     The result is memoised on the file's path, mtime and size, because one pass reads the list
     twice (once for max_run, once for the expected conditions) and the file never changes
@@ -1344,7 +1420,12 @@ def expected_timers(path: Path) -> tuple[dict[str, dict], str]:
             match.group(1).lower(): match.group(2).strip()
             for match in _FIELD_RE.finditer(rest.strip())
         }
-        entry: dict = {"owner": fields.pop("owner", ""), "extra": fields}
+        entry: dict = {
+            "owner": fields.pop("owner", ""),
+            "scope": fields.pop("scope", "user"),
+            "skip_ok": fields.pop("skip_ok", "") == "yes",
+            "extra": fields,
+        }
         span = fields.pop("max_run", "")
         if span:
             seconds = parse_every(span)
@@ -1371,38 +1452,71 @@ EXPECTED_PROPS = [
 
 
 def expected_state(entries: dict[str, dict], units: list[dict]) -> dict[str, dict]:
-    """Each expected timer with what systemd says about it and what its line says: from `units`
-    where this box has the timer, and from one `systemctl show` for the rest.
+    """Read user timers from discovery and system timers from the system manager.
 
-    A timer whose unit file is there but not enabled is in neither half of `timer_names()`, so
-    telling MISSING from NOT ENABLED needs that one call: systemd answers LoadState=not-found
-    for a name with no unit file anywhere, and a loaded unit with UnitFileState=disabled for
-    one that is only unarmed. On a box where every expected timer is enabled there is nothing
-    to ask and no call is made.
+    A user timer not found by discovery gets a separate show call, so a disabled timer is
+    distinguishable from one whose unit file is missing. A failed system read is unknown.
     """
-    names = list(entries)
+    user_names = [name for name, entry in entries.items() if entry.get("scope") != "system"]
+    system_names = [name for name, entry in entries.items() if entry.get("scope") == "system"]
     found = {
-        unit["timer"]: dict(unit) for unit in units if unit["timer"] in entries
+        unit["timer"]: dict(unit) for unit in units if unit["timer"] in user_names
     }
-    unknown = [name for name in names if name not in found]
-    props = show(unknown, EXPECTED_PROPS) if unknown else {}
-    for name in unknown:
+    missing_user = [name for name in user_names if name not in found]
+    user_props = show(missing_user, EXPECTED_PROPS) or {}
+    system_props = show(system_names, TIMER_PROPS, system=True) if system_names else {}
+    service_names = sorted({
+        first(prop, "Unit") for prop in (system_props or {}).values() if first(prop, "Unit")
+    })
+    system_services = (
+        show(service_names, SERVICE_PROPS, system=True) if service_names else {}
+    ) if system_props is not None else None
+    for name in [*missing_user, *system_names]:
+        is_system = name in system_names
+        props = system_props if is_system else user_props
+        if props is None or (is_system and name not in props):
+            found[name] = {"timer": name, "unknown": "systemctl could not be read with sudo -n"}
+            continue
         prop = props.get(name, {})
+        service_name = first(prop, "Unit")
+        if is_system and service_name and system_services is None:
+            found[name] = {"timer": name, "unknown": "service state could not be read with sudo -n"}
+            continue
+        service = (system_services or {}).get(service_name, {}) if is_system else {}
+        if is_system and service_name and first(prop, "LoadState") == "loaded" and not service:
+            found[name] = {"timer": name, "unknown": "system service state was not returned"}
+            continue
         period, trigger = timer_period(prop) if prop else (None, "fires once")
         found[name] = {
             "timer": name,
-            "service": first(prop, "Unit"),
+            "service": service_name,
             "load_state": first(prop, "LoadState") or "not-found",
             "active_state": first(prop, "ActiveState"),
             "unit_file_state": first(prop, "UnitFileState"),
             "period": period,
             "trigger": trigger,
+            "inactive_trigger": trigger.startswith("OnUnitInactiveSec"),
             "last_trigger": parse_when(first(prop, "LastTriggerUSec")),
             "timer_since": parse_when(first(prop, "ActiveEnterTimestamp")),
-            "slack": 0.0,
+            "slack": (parse_timespan(first(prop, "RandomizedDelayUSec")) or 0.0)
+                     + (parse_timespan(first(prop, "AccuracyUSec")) or 0.0),
+            "service_type": first(service, "Type"),
+            "service_state": first(service, "ActiveState"),
+            "service_result": first(service, "Result"),
+            "invocation": first(service, "InvocationID"),
+            "run_started": parse_when(first(service, "ExecMainStartTimestamp"))
+            or parse_when(first(service, "InactiveExitTimestamp")),
+            "service_inactive_since": parse_when(first(service, "InactiveEnterTimestamp")),
+            "condition_result": first(service, "ConditionResult"),
+            "condition_timestamp": parse_when(first(service, "ConditionTimestamp")),
+            "conditions": first(service, "Conditions"),
         }
     for name, entry in entries.items():
         found[name]["owner"] = entry.get("owner") or ""
+        found[name]["scope"] = entry.get("scope") or "user"
+        found[name]["skip_ok"] = entry.get("skip_ok", False)
+        if found[name].get("trigger", "").startswith("unknown period:"):
+            found[name]["unknown"] = found[name]["trigger"]
         if entry.get("max_run"):
             found[name]["max_run"] = entry["max_run"]
     return found
@@ -1413,18 +1527,20 @@ def judge_expected(
 ) -> dict[str, dict[str, str]]:
     """{timer: {kind: why}} for every expected timer that is missing, unarmed or late.
 
-    The owner its line names, when it has one, goes in the text: the lead who reads the alert
+    The owner its line names, when it has one, goes in the text: whoever reads the alert
     should not have to open the list to learn whose timer it is.
     """
     found: dict[str, dict[str, str]] = {}
     for name, unit in sorted(states.items()):
+        if unit.get("unknown"):
+            continue
         kinds: dict[str, str] = {}
         load = unit.get("load_state") or "not-found"
         state = unit.get("unit_file_state") or ""
         owner = f" (owner {unit['owner']})" if unit.get("owner") else ""
         if load in {"not-found", "error", "bad-setting"} or (not state and not load):
             kinds["timer-missing"] = (
-                f"{name}{owner} is in {options.expected} but this user manager has no such"
+                f"{name}{owner} is in {options.expected} but the {unit.get('scope', 'user')} manager has no such"
                 f" timer ({load}); nothing starts its service, and nothing will say so"
             )
         elif load == "masked" or state == "masked":
@@ -1434,7 +1550,7 @@ def judge_expected(
         elif state not in ENABLED_STATES:
             kinds["timer-disabled"] = (
                 f"{name}{owner} is {state or 'not installed'}, not enabled, so the next reset"
-                " of this box loses it; `systemctl --user enable --now` arms it"
+                f" of this box loses it; `systemctl {'--user ' if unit.get('scope') != 'system' else ''}enable --now` arms it"
             )
         elif (
             live
@@ -1460,8 +1576,130 @@ def judge_expected(
     return found
 
 
+def assess_completion(
+    states: dict[str, dict], findings: dict[str, dict], now: float, live: bool,
+    first_seen: dict[str, float] | None = None,
+) -> None:
+    """Check expected timers against completions in three periods plus max_run."""
+    for scope in ("user", "system"):
+        candidates = [
+            unit for unit in states.values()
+            if unit.get("scope") == scope and not unit.get("unknown")
+            and unit.get("load_state") == "loaded"
+            and unit.get("unit_file_state") in ENABLED_STATES
+            and unit.get("period") and unit.get("service")
+        ]
+        if not candidates:
+            continue
+        lookback = 2 * max(EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0) for unit in candidates)
+        services = sorted({unit["service"] for unit in candidates})
+        records = (
+            system_journal_records(services, now - lookback, now)
+            if scope == "system" else journal_records(services, now - lookback, now)
+        )
+        if records is None:
+            for unit in candidates:
+                unit["unknown"] = "system journal could not be read with sudo -n"
+            continue
+        runs = runs_from_records(records)
+        for unit in candidates:
+            limit = EXPECTED_PERIODS * unit["period"] + unit.get("max_run", 0)
+            service_runs = runs.get(unit["service"], [])
+            armed = unit.get("timer_since")
+            if not armed or armed > now:
+                key = f"{scope}|{unit['timer']}"
+                known = [run["first_seen"] for run in service_runs if 0 < run["first_seen"] <= now]
+                cached = (first_seen or {}).get(key)
+                if isinstance(cached, (int, float)) and 0 < cached <= now:
+                    known.append(cached)
+                armed = min(known, default=now)
+                if first_seen is not None and live:
+                    first_seen[key] = armed
+            since = max(now - limit, armed)
+            oneshot = unit.get("service_type") in {"oneshot", ""}
+            completed = any(
+                not run.get("outcome")
+                and since <= (
+                    run.get("done", 0) if oneshot and run.get("finished")
+                    else run.get("completed_at", 0) if not oneshot else 0
+                ) <= now
+                for run in service_runs
+            )
+            if not completed and unit.get("skip_ok"):
+                completed = any(
+                    run.get("outcome") == "skipped"
+                    and since <= (run.get("ended") or 0) <= now
+                    and any("was skipped because of an unmet condition check" in text
+                            for _, text in run.get("lines", []))
+                    for run in service_runs
+                )
+                condition_at = unit.get("condition_timestamp")
+                if (
+                    not completed and unit.get("condition_result") == "no"
+                    and condition_at and since <= condition_at <= now
+                ):
+                    completed = True
+            if not completed and not oneshot and not service_runs:
+                unit["unknown"] = "journal has no evidence of a completed service run"
+                continue
+            if (
+                not completed and not oneshot and live
+                and unit.get("service_state") == "inactive"
+                and unit.get("service_result") == "success"
+                and not any(
+                    (not unit.get("invocation") or run["invocation"] == unit["invocation"])
+                    and run.get("outcome")
+                    for run in service_runs
+                )
+            ):
+                unit["unknown"] = "service state does not prove that its last run completed"
+                continue
+            if completed:
+                continue
+            if now - armed < limit:
+                unit["completion_pending"] = True
+                continue
+            started = unit.get("run_started")
+            if (
+                live and started and armed <= started <= now
+                and unit.get("service_state") in RUNNING_STATES
+                and now - started < unit.get("max_run", 0)
+                and not any(
+                    armed <= run["first_seen"] < started
+                    and run["invocation"] != unit.get("invocation")
+                    and run.get("outcome") != "skipped"
+                    for run in service_runs
+                )
+            ):
+                unit["completion_pending"] = True
+                continue
+            reasons: list[tuple[float, str]] = []
+            for run in service_runs:
+                when = run.get("ended")
+                if not when or not since <= when <= now or not run.get("outcome"):
+                    continue
+                lines = [text for _, text in run.get("lines", []) if text]
+                if run["outcome"] == "skipped":
+                    match = re.search(r"\((Condition[^)]*)\)", lines[-1] if lines else "")
+                    reason = f"skipped: {match.group(1)}" if match else "skipped by a condition check"
+                else:
+                    reason = lines[-1] if lines else f"failed with result {run['outcome']}"
+                reasons.append((when, reason))
+            condition_at = unit.get("condition_timestamp")
+            if unit.get("condition_result") == "no" and condition_at and condition_at <= now:
+                details = "ConditionResult=no"
+                if unit.get("conditions") and unit["conditions"] != "[unprintable]":
+                    details += f" ({unit['conditions']})"
+                reasons.append((condition_at, f"skipped: {details}"))
+            why = f"no completed run in {human_time(limit)}"
+            if reasons:
+                when, reason = max(reasons, key=lambda item: item[0])
+                why += f"; {iso(when)} {reason}"
+            findings.setdefault(unit["timer"], {})["timer-no-completion"] = why
+
+
 def parse_every(text: str) -> float | None:
-    """Seconds in a job file's `every`: `15m`, `1h`, `90s`, or a bare number of seconds.
+    """Seconds in a span a person writes by hand: `15m`, `1h`, `90s`, or a bare number of seconds.
 
     A bare number in a systemd property is microseconds (parse_timespan); in a file a person
     writes by hand it is seconds, which is the one difference.
@@ -1474,109 +1712,12 @@ def parse_every(text: str) -> float | None:
     return parse_timespan(text)
 
 
-def state_value(directory: Path, name: str) -> str:
-    try:
-        return (directory / name).read_text().strip()
-    except OSError:
-        return ""
-
-
-def state_when(directory: Path, name: str) -> float | None:
-    """The epoch seconds a stream-job state file opens with (`<epoch> <ISO stamp>`)."""
-    head = state_value(directory, name).split()
-    try:
-        return float(head[0]) if head else None
-    except ValueError:
-        return None
-
-
-def stream_jobs(options: argparse.Namespace) -> list[dict]:
-    """Every stream job this box has, with its owner, its interval and what the runner recorded.
-
-    The job files and the state are plain text that scripts/stream-job writes; this watch only
-    reads them, and a job directory it cannot read is a job with no last finish, which is
-    exactly the thing it says.
-    """
-    jobs: list[dict] = []
-    try:
-        files = sorted(Path(options.stream_jobs).glob("*.job"))
-    except OSError:
-        return jobs
-    for path in files:
-        try:
-            text = path.read_text()
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        fields: dict[str, str] = {}
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            key, sep, value = line.partition("=")
-            if sep:
-                fields[key.strip().lower()] = value.strip()
-        directory = Path(options.stream_job_state) / path.stem
-        jobs.append(
-            {
-                "name": path.stem,
-                "file": str(path),
-                "owner": fields.get("owner", "nobody named"),
-                "command": fields.get("command", ""),
-                "every": parse_every(fields.get("every", "")),
-                "file_mtime": mtime,
-                "last_start": state_when(directory, "last-start"),
-                "last_finish": state_when(directory, "last-finish"),
-                "last_exit": state_value(directory, "last-exit"),
-                "last_line": state_value(directory, "last-line"),
-                "state_dir": str(directory),
-            }
-        )
-    return jobs
-
-
-def judge_jobs(
-    jobs: list[dict], now: float, options: argparse.Namespace
-) -> dict[str, dict[str, str]]:
-    """{job name: {kind: why}} for every stream job that has not finished in three intervals."""
-    found: dict[str, dict[str, str]] = {}
-    for job in jobs:
-        if not job.get("every"):
-            continue
-        limit = EXPECTED_PERIODS * job["every"]
-        last, started = job.get("last_finish"), job.get("last_start")
-        if last is not None and now - last <= limit:
-            continue
-        if last is not None:
-            why = (
-                f"{job['name']} (owner {job['owner']}) last finished {human_time(now - last)}"
-                f" ago ({iso(last)}) and runs every {human_time(job['every'])}"
-            )
-            if started and started > last:
-                why += f"; a run started {human_time(now - started)} ago has not ended"
-            if job.get("last_exit") not in ("", "0"):
-                why += f"; its last exit was {job['last_exit']}"
-        else:
-            since = started or job.get("file_mtime")
-            if since and now - since <= limit:
-                continue
-            why = (
-                f"{job['name']} (owner {job['owner']}) has never finished since its job file"
-                f" was written {human_time(now - (since or now))} ago, and runs every"
-                f" {human_time(job['every'])}"
-            )
-        found[job["name"]] = {"job-stale": why}
-    return found
-
-
 def expected_text(
     states: dict[str, dict],
-    jobs: list[dict],
     timer_found: dict[str, dict[str, str]],
-    job_found: dict[str, dict[str, str]],
     missing_list: str,
 ) -> str:
-    """The expected list and the stream jobs as the report shows them."""
+    """The expected list as the report shows it."""
     lines = [
         f"{'expected timer':<36} {'state':<22} {'last fired':<20} {'owner':<20}  verdict"
     ]
@@ -1585,14 +1726,22 @@ def expected_text(
     for name, unit in sorted(states.items()):
         kinds = timer_found.get(name) or {}
         verdict = (
-            "; ".join(HEADLINE[kind] for kind in EXPECTED_KINDS if kind in kinds) or "ok"
+            f"UNKNOWN ({unit['unknown']})" if unit.get("unknown") else
+            "; ".join(
+                HEADLINE[kind] + (f" - {kinds[kind]}" if kind == "timer-no-completion" else "")
+                for kind in EXPECTED_KINDS if kind in kinds
+            ) or ("WAITING FOR FIRST COMPLETION" if unit.get("completion_pending") else
+                  "not periodic, not judged" if unit.get("trigger") == "fires once" else "ok")
         )
+        if unit.get("service_state") in RUNNING_STATES:
+            verdict += f" (service {unit['service_state']})"
         if unit.get("max_run"):
             verdict += f" (max_run {human_time(unit['max_run'])})"
         # A timer with no unit file reads ActiveState=inactive like a timer between runs, so
         # the column says its LoadState instead: that is the difference the reader needs.
         load = unit.get("load_state") or "not-found"
         state = (
+            "unknown" if unit.get("unknown") else
             f"{unit.get('active_state') or '-'}/{unit.get('unit_file_state') or '-'}"
             if load == "loaded"
             else f"{load}/{unit.get('unit_file_state') or '-'}"
@@ -1600,22 +1749,6 @@ def expected_text(
         lines.append(
             f"{name:<36} {state:<22} {iso(unit.get('last_trigger')):<20}"
             f" {(unit.get('owner') or '-')[:20]:<20}  {verdict}"
-        )
-    lines.append("")
-    lines.append(f"{'stream job':<28} {'owner':<28} {'every':>6} {'last finish':<20}  verdict")
-    if not jobs:
-        lines.append("  no job files; the streams have written none yet")
-    for job in sorted(jobs, key=lambda item: item["name"]):
-        kinds = job_found.get(job["name"]) or {}
-        verdict = (
-            "; ".join(HEADLINE[kind] for kind in JOB_KINDS if kind in kinds)
-            or ("ok" if job.get("every") else "no `every`, not judged")
-        )
-        if job.get("last_exit") not in ("", "0", None):
-            verdict += f" (last exit {job['last_exit']})"
-        lines.append(
-            f"{job['name']:<28} {job['owner'][:28]:<28} {human_time(job.get('every')) if job.get('every') else '-':>6}"
-            f" {iso(job.get('last_finish')):<20}  {verdict}"
         )
     return "\n".join(lines)
 
@@ -1678,7 +1811,8 @@ def report_text(
     for row in rows:
         found = verdicts.get(row["service"]) or {}
         verdict = "; ".join(HEADLINE[kind] for kind in KINDS if kind in found) or (
-            "ok" if row.get("period") else "not periodic, not judged"
+            "UNKNOWN (calendar period)" if str(row.get("trigger") or "").startswith("unknown period:")
+            else "ok" if row.get("period") else "not periodic, not judged"
         )
         if row.get("on_failure") and row.get("period"):
             verdict += f" (failed runs told by {' '.join(row['on_failure'])})"
@@ -1708,19 +1842,15 @@ ADVICE = {
     " `systemctl --user start <timer>` re-arms it once the reason it stopped is known.",
     "stuck": "A run that never ends holds the unit, so the timer cannot start the next one."
     " Read what the run is waiting on before stopping it.",
-    "timer-missing": "This box is meant to have this timer and does not. After the reset of"
-    " 2026-11-04 three watches came back as a linked .service with no .timer, so nothing fired"
-    " and nothing complained. `installers/expected-timers.sh` links and enables every timer in"
-    " the list and is safe to run again.",
+    "timer-missing": "This box is meant to have this timer and does not. Restore its unit file"
+    " or remove it from the expected list if it was retired.",
     "timer-disabled": "The timer exists but is not enabled, so it is gone at the next reset of"
     " this box even though it may be running now. Enable it, or take its name out of the list"
     " if it was retired on purpose.",
-    "timer-stale": "The timer is enabled and has not fired for three of its own periods. Either"
-    " its service never ends (see RUN NEVER ENDS for that unit) or the timer was stopped;"
-    " `systemctl --user list-timers <timer>` says which.",
-    "job-stale": "A stream's standing job stopped finishing. The owner named in the line owns"
-    " the job; the runner is scripts/stream-job and the job's own output is in its state"
-    " directory.",
+    "timer-stale": "The timer is enabled and has not fired for three of its own periods. Read"
+    " its timer and service state to find why.",
+    "timer-no-completion": "Read the service journal and its condition checks to find why"
+    " no run completed.",
 }
 
 
@@ -1737,32 +1867,11 @@ def expected_block(name: str, unit: dict, kinds: dict[str, str], path: Path) -> 
         f" every {human_time(unit.get('period'))}, last fired {iso(unit.get('last_trigger'))},"
         f" service {unit.get('service') or 'unknown'}."
     )
+    ctl = "systemctl" if unit.get("scope") == "system" else "systemctl --user"
+    journal = "sudo -n journalctl --system" if unit.get("scope") == "system" else "journalctl --user"
     lines.append(
-        f"  Read: systemctl --user status {name}; systemctl --user list-timers --all {name};"
-        f" the list is {path}."
-    )
-    for kind in kinds:
-        lines.append(f"  {ADVICE[kind]}")
-    return "\n".join(lines)
-
-
-def job_block(job: dict, kinds: dict[str, str]) -> str:
-    """One stream job's news: who owns it, what it runs, and what the runner last recorded."""
-    lines = [
-        f"stream job {job['name']}: "
-        + "; ".join(f"{HEADLINE[kind]} - {why}" for kind, why in kinds.items())
-        + "."
-    ]
-    lines.append(
-        f"  Owner {job['owner']}; every {human_time(job.get('every'))}; last start"
-        f" {iso(job.get('last_start'))}, last finish {iso(job.get('last_finish'))}, last exit"
-        f" {job.get('last_exit') or '-'}."
-    )
-    if job.get("last_line"):
-        lines.append(f"  Last line it printed: {job['last_line'][:200]}")
-    lines.append(f"  Command: {job.get('command') or '-'}")
-    lines.append(
-        f"  Read: {job['file']}; {job['state_dir']}; journalctl --user -u stream-job.service."
+        f"  Read: {ctl} status {name}; {ctl} list-timers --all {name};"
+        f" {journal} -u {unit.get('service')}; the list is {path}."
     )
     for kind in kinds:
         lines.append(f"  {ADVICE[kind]}")
@@ -1951,7 +2060,7 @@ def assess(
     entries, _ = expected_timers(Path(options.expected))
     for unit in units:
         entry = entries.get(unit["timer"]) or {}
-        if entry.get("max_run"):
+        if entry.get("scope") != "system" and entry.get("max_run"):
             unit["max_run"] = entry["max_run"]
     periodic = [unit for unit in units if unit.get("period")]
     windows = {unit["service"]: window_for(unit, options) for unit in periodic}
@@ -1997,20 +2106,22 @@ def assess(
 
 
 def assess_expected(
-    options: argparse.Namespace, now: float, units: list[dict], live: bool
-) -> tuple[dict, dict, list[dict], dict, str]:
-    """(expected timer states, their findings, the stream jobs, their findings, list error).
-
-    Cheap: the list is one small file, the stream jobs are a handful of small files, and the
-    only systemd call is the one `expected_state` makes for a name this box does not have
-    enabled.
-    """
+    options: argparse.Namespace, now: float, units: list[dict], live: bool,
+    first_seen: dict[str, float] | None = None,
+) -> tuple[dict, dict, str]:
+    """(expected timer states, their findings, list error)."""
     entries, error = expected_timers(Path(options.expected))
     states = expected_state(entries, units)
+    if first_seen is not None and live and not error:
+        keep = {
+            f"{unit.get('scope', 'user')}|{name}" for name, unit in states.items()
+            if unit.get("unknown") or unit.get("unit_file_state") in ENABLED_STATES
+        }
+        for key in set(first_seen) - keep:
+            first_seen.pop(key)
     timer_found = judge_expected(states, now, options, live=live)
-    jobs = stream_jobs(options)
-    job_found = judge_jobs(jobs, now, options) if live else {}
-    return states, timer_found, jobs, job_found, error
+    assess_completion(states, timer_found, now, live, first_seen)
+    return states, timer_found, error
 
 
 def run_once(options: argparse.Namespace) -> int:
@@ -2018,9 +2129,16 @@ def run_once(options: argparse.Namespace) -> int:
     live = options.at is None
 
     if options.report:
+        try:
+            saved_state = json.loads(Path(options.state).read_text() or "{}")
+            first_seen = saved_state.get("expected_first_seen", {}) if isinstance(saved_state, dict) else {}
+            if not isinstance(first_seen, dict):
+                first_seen = {}
+        except (OSError, ValueError):
+            first_seen = {}
         units, counts, findings, starts = assess(options, now, live)
-        states, timer_found, jobs, job_found, list_error = assess_expected(
-            options, now, units, live
+        states, timer_found, list_error = assess_expected(
+            options, now, units, live, first_seen
         )
         rows = [
             reading(unit, counts.get(unit["service"]), now, options) for unit in units
@@ -2038,7 +2156,6 @@ def run_once(options: argparse.Namespace) -> int:
                             "timers": states,
                             "findings": timer_found,
                         },
-                        "stream_jobs": {"jobs": jobs, "findings": job_found},
                     },
                     indent=1,
                     sort_keys=True,
@@ -2047,29 +2164,31 @@ def run_once(options: argparse.Namespace) -> int:
         else:
             print(report_text(rows, findings, now, live))
             print()
-            print(expected_text(states, jobs, timer_found, job_found, list_error))
+            print(expected_text(states, timer_found, list_error))
         return 0
 
-    envoy = Envoy(timeout=options.http_timeout)
     state = State(options.state)
     if not state.locked:
         log(f"another run holds {options.state}; skipping this period")
         return 0
     run_times: dict = state.data.setdefault("run_times", {})
+    first_seen = state.data.setdefault("expected_first_seen", {})
     units, counts, findings, starts = assess(options, now, live, run_times)
-    states, timer_found, jobs, job_found, list_error = assess_expected(
-        options, now, units, live
+    states, timer_found, list_error = assess_expected(
+        options, now, units, live, first_seen
     )
     if list_error:
         log(f"the expected timer list {options.expected} could not be read: {list_error}")
     incidents: dict = state.data.setdefault("incidents", {})
     by_service = {unit["service"]: unit for unit in units if unit.get("period")}
-    by_job = {job["name"]: job for job in jobs}
-    for service in [name for name in run_times if name not in by_service]:
+    unknown_services = {
+        unit["service"] for unit in units
+        if unit.get("trigger", "").startswith("unknown period:") and unit.get("service")
+    }
+    for service in [name for name in run_times if name not in by_service and name not in unknown_services]:
         run_times.pop(service)
     opened: dict[str, dict[str, str]] = {}
     opened_expected: dict[str, dict[str, str]] = {}
-    opened_jobs: dict[str, dict[str, str]] = {}
     cleared: list[str] = []
 
     for service, unit in sorted(by_service.items()):
@@ -2098,12 +2217,17 @@ def run_once(options: argparse.Namespace) -> int:
                     f"{service} {HEADLINE[kind]} cleared after {human_time(now - incident['opened_at'])}"
                 )
                 incidents.pop(key)
-    # An expected timer, and a stream job, keep their own conditions. Their keys are the timer
-    # name and `job:<name>`, never a service, so the two sets cannot collide.
+    # An expected timer keeps its own conditions. Its key is the timer name, never a service, so
+    # the two sets cannot collide.
     for name in sorted(states):
+        if states[name].get("unknown"):
+            log(f"  {name}: UNKNOWN ({states[name]['unknown']})")
+            continue
         for kind in EXPECTED_KINDS:
             key = f"{name}|{kind}"
             incident = incidents.get(key)
+            if kind == "timer-no-completion" and states[name].get("completion_pending"):
+                continue
             why = (timer_found.get(name) or {}).get(kind)
             if why:
                 if not incident:
@@ -2116,26 +2240,9 @@ def run_once(options: argparse.Namespace) -> int:
                     f"{name} {HEADLINE[kind]} cleared after {human_time(now - incident['opened_at'])}"
                 )
                 incidents.pop(key)
-    for name in sorted(by_job):
-        for kind in JOB_KINDS:
-            key = f"job:{name}|{kind}"
-            incident = incidents.get(key)
-            why = (job_found.get(name) or {}).get(kind)
-            if why:
-                if not incident:
-                    incidents[key] = {"opened_at": now, "why": why}
-                    opened_jobs.setdefault(name, {})[kind] = why
-                else:
-                    incident["why"] = why
-            elif incident:
-                cleared.append(
-                    f"stream job {name} {HEADLINE[kind]} cleared after"
-                    f" {human_time(now - incident['opened_at'])}"
-                )
-                incidents.pop(key)
     # A unit whose timer is gone cannot be judged; its conditions close with that said. A name
-    # taken out of the expected list, or a job file deleted, closes the same way: the lead who
-    # removed it decided it, and this watch says so once and forgets it.
+    # taken out of the expected list closes the same way: whoever removed it decided it, and this
+    # watch says so once and forgets it.
     for key in sorted(incidents):
         name, _, kind = key.partition("|")
         if kind in EXPECTED_KINDS:
@@ -2145,14 +2252,7 @@ def run_once(options: argparse.Namespace) -> int:
                 )
                 incidents.pop(key)
             continue
-        if kind in JOB_KINDS:
-            if name.removeprefix("job:") not in by_job:
-                cleared.append(
-                    f"{name} {HEADLINE.get(kind, kind)} closed: its job file is gone"
-                )
-                incidents.pop(key)
-            continue
-        if name not in by_service:
+        if name not in by_service and name not in unknown_services:
             cleared.append(
                 f"{name} {HEADLINE.get(kind, kind)} closed: no loaded timer starts this unit any more"
             )
@@ -2161,7 +2261,7 @@ def run_once(options: argparse.Namespace) -> int:
     host = socket.gethostname()
     message = ""
     report = ""
-    any_opened = bool(opened or opened_expected or opened_jobs)
+    any_opened = bool(opened or opened_expected)
     if any_opened or cleared:
         sections = [
             f"unit-health-watch on {host} at {iso(now)}. It only reports; it changed no unit."
@@ -2181,9 +2281,6 @@ def run_once(options: argparse.Namespace) -> int:
             expected_block(name, states[name], kinds, Path(options.expected))
             for name, kinds in sorted(opened_expected.items())
         ]
-        blocks += [
-            job_block(by_job[name], kinds) for name, kinds in sorted(opened_jobs.items())
-        ]
         if blocks:
             sections.append("Opened:\n\n" + "\n\n".join(blocks))
         if cleared:
@@ -2191,8 +2288,8 @@ def run_once(options: argparse.Namespace) -> int:
         rows = [reading(unit, counts.get(unit["service"]), now, options) for unit in units]
         sections.append("Every timer now:\n" + report_text(rows, findings, now, live))
         sections.append(
-            f"The expected list ({options.expected}) and the stream jobs now:\n"
-            + expected_text(states, jobs, timer_found, job_found, list_error)
+            f"The expected list ({options.expected}) now:\n"
+            + expected_text(states, timer_found, list_error)
         )
         sections.append(f"How it judges: {Path(os.path.realpath(__file__))}.md")
         report = "\n\n".join(sections)
@@ -2213,13 +2310,8 @@ def run_once(options: argparse.Namespace) -> int:
                 for name, kinds in sorted(opened_expected.items())
                 for kind, why in kinds.items()
             ]
-            items += [
-                f"stream job {name} {HEADLINE[kind]} - {why}"
-                for name, kinds in sorted(opened_jobs.items())
-                for kind, why in kinds.items()
-            ]
             # The headline names what this run found. A run that found only a missing timer
-            # must not open with UNIT RUNS NOT COMPLETING: the lead reads the first words and
+            # must not open with UNIT RUNS NOT COMPLETING: the reader reads the first words and
             # goes to the journal of a unit that is not there.
             first_kind = next(
                 (
@@ -2227,7 +2319,6 @@ def run_once(options: argparse.Namespace) -> int:
                     for kinds in (
                         *opened.values(),
                         *opened_expected.values(),
-                        *opened_jobs.values(),
                     )
                     for kind in kinds
                 ),
@@ -2238,21 +2329,48 @@ def run_once(options: argparse.Namespace) -> int:
             # above names the full one.
             short = host.split(".")[0]
             head = (
-                f"UNIT RUNS NOT COMPLETING on {short}, for the lead-box-health role: "
+                f"UNIT RUNS NOT COMPLETING on {short}, for the box's owner: "
                 if opened
-                else f"{HEADLINE[first_kind]} on {short}, for the lead-box-health role: "
+                else f"{HEADLINE[first_kind]} on {short}, for the box's owner: "
             )
             message = fit(head, items + [f"also {line}" for line in cleared], tail)
         else:
             message = fit(f"UNIT HEALTH CLEARED on {host.split('.')[0]}: ", cleared, tail)
     prune_reports(options)
 
-    # Sessions nobody will restart. Separate from everything above: its own reader, its own
-    # message per id, and its own reader -- one person, not the box-health role. It runs on a
-    # live pass only, since `--at` replays a past hour of the journal and the registry and the
-    # transcripts on disk are of now.
-    if live:
-        report_dead_sessions(envoy, state, options, now)
+    # The run's message, under a key of its own: this watch says each fact once by itself, so every
+    # message it decides to send is posted. It goes before the gone sessions, so a run whose posts
+    # are slow still says what it found, and the state is written right after it, with the news
+    # recorded as said. So a message not yet posted is kept in the state with its key
+    # (`pending_alerts`), and the next pass tries it before its own, oldest first, inside the same
+    # 150 s: nothing else would say it. One this run had no time to try waits as long as it takes.
+    # One that was tried and not taken (a failed gcloud or Pub/Sub call) counts the try (`failed`),
+    # and is tried on up to three more passes, then dropped with a log line that names its key. A
+    # retry under the same key is normally not posted twice: the alert sink claims each post as
+    # `agent-infra/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done
+    # (agent-infra's envoy-cluster/alertsink.go, programPost and own). It can post twice when a try
+    # fleet-alert called failed had reached Pub/Sub and the retry is published on another UTC day,
+    # or when the sink could not save a claim as done or lost Slack's answer.
+    if not options.dry_run:
+        pending = list(state.data.get("pending_alerts", []))
+        if message:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+            pending.append({"key": f"{PROGRAM}/{host.split('.')[0]}/{stamp}", "text": message})
+        kept = []
+        for alert in pending:
+            told = tell_box_owner(alert["key"], alert["text"], options.deliver_by)
+            if told == FAILED:
+                alert = {**alert, "failed": int(alert.get("failed", 0)) + 1}
+                if alert["failed"] >= RUN_ALERT_TRIES:
+                    log(f"dropped the run's message {alert['key']} after {alert['failed']} failed tries:"
+                        f" {alert['text']}")
+                    continue
+            if told != TOLD:
+                kept.append(alert)
+        if kept:
+            state.data["pending_alerts"] = kept
+        else:
+            state.data.pop("pending_alerts", None)
 
     state.data["last_run"] = now
     state.data["last_summary"] = {
@@ -2263,13 +2381,20 @@ def run_once(options: argparse.Namespace) -> int:
         for service in counts
     }
     state.commit(options)
+
+    # Sessions nobody will restart. Separate from everything above: its own message per id, each
+    # under its own key, in what is left of the run's time for its notices. It runs on a live pass
+    # only, since `--at` replays a past hour of the journal and the registry and the transcripts on
+    # disk are of now.
+    if live:
+        report_dead_sessions(state, options, now)
     state.close()
 
     log(
         f"checked {len(by_service)} periodic timer(s) of {len(units)},"
-        f" {len(states)} expected timer(s) and {len(jobs)} stream job(s);"
+        f" and {len(states)} expected timer(s);"
         f" open: {len(incidents)}; new:"
-        f" {sum(len(kinds) for kinds in (*opened.values(), *opened_expected.values(), *opened_jobs.values()))};"
+        f" {sum(len(kinds) for kinds in (*opened.values(), *opened_expected.values()))};"
         f" cleared: {len(cleared)}"
     )
     if not message:
@@ -2278,14 +2403,6 @@ def run_once(options: argparse.Namespace) -> int:
         print(message + "\n")
     if options.dry_run:
         print(report + "\n")
-        return 0
-    target = tell_box_health(envoy, message)
-    if target:
-        log(f"told {target}")
-    else:
-        # The state already records the news as said, so this line is the only trace that it
-        # reached nobody.
-        log("NOBODY HEARD IT: the message was refused by every Envoy route; see above")
     return 0
 
 
@@ -2349,18 +2466,6 @@ def main() -> int:
         help=f"the list of timers that must be enabled on this box (default {DEFAULT_EXPECTED})",
     )
     parser.add_argument(
-        "--stream-jobs",
-        type=Path,
-        default=DEFAULT_STREAM_JOBS,
-        help=f"the streams' job files, *.job (default {DEFAULT_STREAM_JOBS})",
-    )
-    parser.add_argument(
-        "--stream-job-state",
-        type=Path,
-        default=DEFAULT_STREAM_JOB_STATE,
-        help=f"what scripts/stream-job records per job (default {DEFAULT_STREAM_JOB_STATE})",
-    )
-    parser.add_argument(
         "--registry",
         type=Path,
         default=DEFAULT_RESTART_REGISTRY,
@@ -2387,12 +2492,6 @@ def main() -> int:
         default=DEFAULT_TRANSCRIPTS,
         help="where omp keeps this machine's transcripts, used to find a registered session's"
         f" own file by its id (default {DEFAULT_TRANSCRIPTS})",
-    )
-    parser.add_argument(
-        "--http-timeout",
-        type=float,
-        default=8.0,
-        help="Envoy request timeout (default 8 s)",
     )
     parser.add_argument(
         "--dry-run",
@@ -2424,9 +2523,10 @@ def main() -> int:
         help="with --report, count the window ending at this UTC time (2026-11-02T11:00Z); timer state is not judged",
     )
     options = parser.parse_args()
-    box_health_owner()  # refuse an unusable BOX_HEALTH_OWNER before any work
     if options.at is not None and not options.report:
         parser.error("--at reads the past and only works with --report")
+    # When every notice of this run must be delivered by (DELIVERY_BUDGET).
+    options.deliver_by = time.monotonic() + DELIVERY_BUDGET
     return run_once(options)
 
 

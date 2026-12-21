@@ -7,6 +7,8 @@ description: "Use when text goes to someone outside Theorem: a GitHub issue or p
 
 **Check the pull request's base repository.** Opening a pull request for authorized work in a repository Sami owns is part of the work, public or private. Do not ask for separate permission to open it. Keep branch protection. A pull request into someone else's upstream is still outside contact even if its head is on Sami's fork.
 
+**A push to our own pull request is not outside contact.** Push a commit to a pull request we already opened, in any repository, without an ask, when the push leaves its title and description unchanged. A new comment on it, or a new title or description, is a message, and the rest of this skill covers it.
+
 Sami approves outside contact by default. Public visibility alone does not make a message outside contact. A reply to a contributor is outside contact if that contributor is outside Theorem, even on a repository we own.
 
 A narrower decision of his, where one exists, is recorded in the project's AGENTS.md or goals document with the ask that made it; do not assume one without that record. `opening-a-pr` covers upstream pull requests.
@@ -15,24 +17,27 @@ A narrower decision of his, where one exists, is recorded in the project's AGENT
 
 Messages to Oh My Pi (`can1357/oh-my-pi`), on our pull requests and on contributors', need neither his approval nor the two steps below. A fresh cut by a session that did not write the text is recommended, not a gate.
 
-The pi-envoy plugin's own `outside-message` skill states this exception only generically ("a project the operator has excluded by name"); the project name lives here on purpose.
-
 ## Goes without his approval
 
-Skip a new ask only for an approved template in a flow we control: a pull request or maintainer comment for an enrolled project, or an enrollment thank-you or review-start note to someone who enrolled.
-Change only the names, links and numbers the template expects, and complete both steps below.
-Check the owning stream's enrollment record; a prior friendly reply does not establish enrollment.
+Complete both steps below, and skip the ask, for:
+
+- **A repository where we already have pull requests of our own**: our pull requests there, their descriptions, and our comments on them.
+  `gh pr list --repo <owner>/<repo> --author <account> --state all` lists ours, where `<account>` is the login they come from, usually `sjawhar`; one whose state is not `CLOSED` makes the repository count.
+  While our only pull request there is still open and no maintainer has answered it, the next one waits for Sami.
+- **An approved template in a flow we control**: a pull request or maintainer comment for a project the owning stream's enrollment record lists, or an enrollment thank-you or review-start note to someone who enrolled.
+  Change only the names, links and numbers the template expects.
+
+A maintainer's friendly reply is never the evidence: the pull-request history or the enrollment record is.
 
 ## Waits for him
 
 For outside contact, any one of these requires approval, except as specified above for Oh My Pi:
 
-- First contact or contribution to a project we do not run that has not enrolled.
-- No approved template, a departure from it, or doubt about whether the exception applies.
+- First contact or contribution to a project we do not run, where no pull request of ours counts (above) and no enrollment record lists it.
+- No approved template, a departure from it, or doubt about whether an exception applies, for anything the section above does not cover. A bug report, a new issue, or a comment on someone else's issue waits, in any repository.
 - A promise, deadline, disclosure or other statement that commits Sami or represents his position.
 - A program that posts to outsiders, including Oh My Pi: have Sami review its fixed text and model prompt before it posts, after checking both for promises nobody approved.
 
-Send no second pull request to an unenrolled project until Sami sees the first one's reception, even if nobody replied.
 Record a decision to exempt a project's captured routines in the owning stream's enrollment record.
 
 ## The two steps
@@ -49,6 +54,7 @@ The text he approves, or that goes out, is the text the reviewer cut, byte for b
 ## Ask for approval
 
 Give the reader and what they already know, the channel and sending account, the exact text, what the reviewer removed (or that they removed nothing), and what changes if Sami declines.
+Keep the ask to those parts, a line or two each besides the text; put anything more in the linked research.
 Link research, not a substitute for the message.
 Send only the approved text.
 

@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from functools import lru_cache
 from pathlib import Path
@@ -40,6 +41,19 @@ BOX_OOM_REPORT = re.compile(r"^shims/systemd-run: oom_kill=[1-9][0-9]* in ", re.
 # Each host scope launch makes is named test-shims-<pid>-<n>.
 SCOPE_NUMBERS = itertools.count()
 LAUNCH_TIMEOUT = 120
+# How long scope_result waits for the user manager to record how a host scope ended, once its command ended by a signal
+# or was killed at its timeout. The manager records Result=oom-kill when it handles the kernel's notice that the
+# cgroup's memory events changed or that the cgroup emptied, whichever it handles first, reading the cgroup's oom_kill
+# count on either (systemd 255, src/core/cgroup.c, on_cgroup_oom_event and on_cgroup_empty_event), and either notice can
+# reach it after the command ended. Until then a read shows the scope active with Result=success. A single read named
+# an OOM kill a plain SIGKILL in 5 of 320 shims-tests runs from 2026-11-23 to 2026-11-30 (INFRA-6922). The first read
+# that shows the scope ended (inactive or failed) ends the wait, so only a scope that does not end, or reads that keep
+# failing, wait this long; each read keeps its own 60 s timeout. On ubuntu-24.04 runners, with the timeout test before
+# the OOM test as the suite runs them, the first read showed an OOM-killed scope still active in 35 of 640 runs, and the
+# read that showed its end returned at most 0.103 s after the first read began; with 32 runs of the OOM test alone at a
+# time, at most 0.32 s (INFRA-2397). 30 s, as long as launch gives a killed command to close its pipes, leaves room for
+# a much busier box.
+SCOPE_RESULT_DEADLINE = 30
 
 
 def base_environment(*dropped: str) -> dict[str, str]:
@@ -101,6 +115,7 @@ class BoundedTestCase(unittest.TestCase):
         super().setUp()
         self.task_limit = TASK_LIMIT
         self.memory_limit = MEMORY_LIMIT
+        self.scope_result_deadline: float = SCOPE_RESULT_DEADLINE
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -126,7 +141,8 @@ class BoundedTestCase(unittest.TestCase):
         (MEMORY_LIMIT unless a test sets it), with OOMPolicy=kill, stdin /dev/null unless INPUT is given. A command
         that outlives TIMEOUT fails the test after its whole cgroup and process group are killed, descendants holding
         its pipes included. A command a signal ended fails the test as past the memory limit when its cgroup recorded
-        an OOM kill: on the host the scope's Result=oom-kill, in a box the shim's
+        an OOM kill: on the host the scope's Result=oom-kill, which the user manager may record only after the command
+        ended (scope_result waits for the scope's end), in a box the shim's
         BOX_OOM_REPORT line. Any signal, not only SIGKILL: on the host an OOM kill ends the command by the kernel's
         group kill (memory.oom.group, SIGKILL) or by the user manager's stop of the unit (OOMPolicy=kill, SIGTERM),
         whichever reaches it first. Under 8 parallel runs on sami-devbox on 2026-11-25 the SIGTERM came first in 6 of
@@ -137,6 +153,10 @@ class BoundedTestCase(unittest.TestCase):
         if "=" in os.fspath(argv[0]):
             raise ValueError(f"env would read {argv[0]!r} as a variable, not a command")
         environment = os.environ if env is None else env
+        # knives gh, which shims/gh hands an agent's call to, records each call under KNIVES_GH_CALL_LOG_DIR, else on
+        # the durable disk: a test's call goes to its own directory unless the test names the place itself ("" for the
+        # default places).
+        environment = {"KNIVES_GH_CALL_LOG_DIR": str(self.root / "gh-call-records"), **environment}
         # systemd-run runs with this process's environment, which reaches the user manager and, in a box, finds the
         # shim's tools; env -i then gives ARGV exactly ENVIRONMENT and finds ARGV[0] on its PATH, as Popen would.
         # The description replaces the unit's default one, the whole command line: with the environment in it each
@@ -187,14 +207,21 @@ class BoundedTestCase(unittest.TestCase):
                       f"kill: {stderr!r}")
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
-    @staticmethod
-    def scope_result(unit: str | None) -> str | None:
+    def scope_result(self, unit: str | None) -> str | None:
         """The Result systemd recorded for launch's host scope UNIT (`oom-kill` after an OOM kill), its failed state then
-        reset so the unit does not stay loaded; None in a box, where launch names no unit."""
+        reset so the unit does not stay loaded; None in a box, where launch names no unit. It reads until a read shows
+        the scope ended (inactive or failed), when its Result is final and a reset clears it for good, or until
+        self.scope_result_deadline s (SCOPE_RESULT_DEADLINE) have passed, and gives the Result of its last read."""
         if unit is None:
             return None
-        shown = subprocess.run(["systemctl", "--user", "show", f"{unit}.scope", "--property=Result", "--value"],
-                               capture_output=True, text=True, timeout=60, check=False)
+        deadline = time.monotonic() + self.scope_result_deadline
+        while True:
+            shown = subprocess.run(["systemctl", "--user", "show", f"{unit}.scope", "--property=ActiveState,Result"],
+                                   capture_output=True, text=True, timeout=60, check=False)
+            state = {name: value for name, _, value in (line.partition("=") for line in shown.stdout.splitlines())}
+            if state.get("ActiveState") in ("inactive", "failed") or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
         subprocess.run(["systemctl", "--user", "reset-failed", f"{unit}.scope"], capture_output=True, timeout=60,
                        check=False)
-        return shown.stdout.strip() or None
+        return state.get("Result") or None

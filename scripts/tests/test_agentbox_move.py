@@ -26,6 +26,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import stat
 import shlex
 import shutil
@@ -38,6 +39,8 @@ import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from gcloud_stub import gcloud_env, published
+
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 
@@ -48,6 +51,14 @@ ENVOY_RECORD = (
     'printf "%s\\n" "$@" >>"$STUB_ENVOY"; '
     'if [[ " $* " == *" --message-file - "* ]]; then cat >>"$STUB_ENVOY"; fi'
 )
+
+
+def envoy_targets(record: str) -> tuple[list[str], list[str]]:
+    """The session ids `envoy send` was given, and the topics `envoy notify` was given, in a
+    STUB_ENVOY record. A notice about the box goes to no topic: it is posted in #fleet-alerts."""
+    sends = re.findall(r"(?m)^send\n(?:--source\nenvoy\n)?--message-file\n-\n(.+)$", record)
+    topics = re.findall(r"(?m)^notify\n--message-file\n-\n(.+)$", record)
+    return sends, topics
 
 
 def bun_dirs() -> list[str]:
@@ -175,6 +186,10 @@ class AgentboxMove(unittest.TestCase):
             # not in this host's /tmp.
             "TMPDIR": str(self.tmpdir),
         }
+        # A notice about the box goes through this checkout's scripts/fleet-alert to a stand-in gcloud,
+        # which gcloud_env writes into self.root/bin: the stubs directory, already first on PATH. No
+        # test may reach the real gcloud, whose default route would post in #fleet-alerts.
+        self.env.update({name: value for name, value in gcloud_env(self.root).items() if name != "PATH"})
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -289,6 +304,41 @@ class AgentboxMove(unittest.TestCase):
     # sessions: at load 300 a move that takes 20 s idle takes minutes, and a cap that fits an
     # idle host fails tests for the load alone (AGENTBOX_TEST_TIMEOUT to change it).
     TIMEOUT = float(os.environ.get("AGENTBOX_TEST_TIMEOUT", "900"))
+
+    def test_a_notice_to_the_box_owner_is_posted_once_through_fleet_alert(self) -> None:
+        r = self.run_bash('tell_box_owner "move-down/S1" "a notice"', {"AGENTBOX_HOST": "oldbox"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agentbox: told #fleet-alerts: a notice", r.stderr)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"], notification["summary"]),
+                         ("agentbox", "agentbox/oldbox/move-down/S1", "a notice"))
+
+    def test_a_notice_fleet_alert_could_not_post_is_said_and_fails_nothing(self) -> None:
+        r = self.run_bash('tell_box_owner "move-down/S1" "a notice"; echo went-on',
+                          {"AGENTBOX_HOST": "oldbox", "STUB_GCLOUD_PUBLISH_EXIT": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "went-on")
+        self.assertIn("agentbox: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+                      "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
+                      "the stand-in refused the publish (refusal 1 on this machine, counted in ", r.stderr)
+        self.assertIn("refusals.log): a notice", r.stderr)
+        self.assertNotIn("told #fleet-alerts", r.stderr)
+        self.assertEqual(len(published(self.root)), 1)  # the one publish gcloud refused
+
+    def test_whatever_envoy_would_answer_a_notice_to_the_box_owner_goes_to_no_envoy_route(self) -> None:
+        # The control for the old route, `envoy notify` to the box owner's role: whether the CLI
+        # would take it, or say the hub kept it for a role nobody holds, nothing runs `envoy`.
+        kept = ("error: Envoy at http://127.0.0.1:1 answered POST /v1/messages/publish with HTTP 202, not 200, "
+                "so no session took the message: {}")
+        for answer in ("exit 0", f"echo '{kept}' >&2; exit 1"):
+            with self.subTest(answer=answer):
+                write_stub(self.stubs, "envoy", f"{ENVOY_RECORD}; {answer}")
+                r = self.run_bash('tell_box_owner "move-down/S1" "a notice"', {"AGENTBOX_HOST": "oldbox"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((self.root / "STUB_ENVOY").read_text(encoding="utf-8"), "")
+        self.assertEqual([post["notification"]["key"] for post in published(self.root)],
+                         ["agentbox/oldbox/move-down/S1"] * 2)
 
     def run_bash(self, script: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         with subprocess.Popen(
@@ -1484,8 +1534,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("under its 20.0 GiB reserve", refused.stderr)
         self.assertEqual(refused.stdout, "")
-        # 74.5 GiB free is under disk-fill-watch's 84 GB alert floor, but an alert floor is not a
-        # reason to refuse: the same box is allowed through to its dry run.
+        # 74.5 GiB free is under the retired disk-fill-watch's 84 GB alert floor, but an alert floor is
+        # not a reason to refuse: the same box is allowed through to its dry run.
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /mnt/nvme; else echo avail; echo 80000000000; fi')
         allowed = self.run_bash(
             'move_own_omp() { echo 801; }\nmove_image_bytes() { echo 280000000; }\ncmd_move_self --dry-run'
@@ -1760,6 +1810,96 @@ class AgentboxMove(unittest.TestCase):
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
         self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
         self.assertIn("not a person", sent[6])
+
+    def test_a_boxs_waker_trades_under_the_session_it_wakes(self) -> None:
+        """In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
+        OMP_SESSION_ID, and its notice goes `--source envoy`, so neither of its Envoy calls names a
+        session. A box's broker trade that names none is refused: envoy-credential exits 1, `envoy
+        ps` fails, and the session is never woken (dispatch://INFRA-7414). In a box both calls
+        carry AGENT_SECRETS_SESSION, the name the Dispatch CLI trades the machine under for a
+        request that acts as no session: the session the waker wakes. On the host, and where the
+        variable is already set, nothing changes."""
+        sid = "01a19700-0000-7000-8000-000000020005"
+        seen = self.root / "STUB_ENVOY_SESSION"
+        write_stub(
+            self.stubs,
+            "envoy",
+            'printf "%s %s\\n" "$1" "${AGENT_SECRETS_SESSION-<unset>}" >>"$STUB_ENVOY_SESSION"; '
+            f'if [[ "$1" == ps ]]; then echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; '
+            f'else {ENVOY_RECORD}; fi; exit 0',
+        )
+        write_stub(self.stubs, "sleep", "exit 0")
+        # The omp of the session runs here: the census of that is the test above's.
+        wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=10\nMOVE_WAKE_TOTAL=10\nmove_wake {sid}"
+        box = {"AGENTBOX_BOX": "agentbox-0123456789ab", "STUB_ENVOY_SESSION": str(seen)}
+        cases = [
+            ("in a box", box, sid),
+            ("on the host", {"STUB_ENVOY_SESSION": str(seen)}, "<unset>"),
+            ("in a box that names its own", {**box, "AGENT_SECRETS_SESSION": "box-own-name"}, "box-own-name"),
+        ]
+        for name, env, expected in cases:
+            with self.subTest(name):
+                seen.write_text("", encoding="utf-8")
+                (self.root / "STUB_ENVOY").write_text("", encoding="utf-8")
+                result = self.run_bash(wake, env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), [f"ps {expected}", f"send {expected}"])
+                # The name is the credential's alone: the notice still speaks for the platform.
+                sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
+
+    def test_the_waker_logs_why_it_could_not_read_the_session_list(self) -> None:
+        """`envoy ps --json` that fails is not a box slow to come up: agentbox-b329476e6638's
+        waker logged only "slow to come up" (20:28:05Z) and "did not register" (22:19:33Z) on
+        2026-12-18, while each read was refused for want of a credential. The waker logs the
+        reason the first time and again each time it changes; a read that works logs none. With
+        no temporary file for the reason (TMPDIR missing or full), the waker still polls."""
+        sid = "01a19700-0000-7000-8000-000000020006"
+        plan = self.root / "STUB_PS_PLAN"
+        count = self.root / "STUB_PS_COUNT"
+        # One line a poll: a reason makes `envoy ps` print it on stderr (printf %b, so \n is a
+        # second line) and exit 1; past the plan, `envoy ps` lists the session as registered.
+        write_stub(
+            self.stubs,
+            "envoy",
+            'if [[ "$1" == ps ]]; then '
+            'n=$(( $(cat "$STUB_PS_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$STUB_PS_COUNT"; '
+            'step="$(sed -n "${n}p" "$STUB_PS_PLAN")"; '
+            'if [[ -n "$step" ]]; then printf "%b\\n" "$step" >&2; exit 1; fi; '
+            f'echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; exit 0; fi; '
+            f'{ENVOY_RECORD}; exit 0',
+        )
+        write_stub(self.stubs, "sleep", "exit 0")
+        wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=100\nMOVE_WAKE_TOTAL=100\nmove_wake {sid}"
+        env = {"STUB_PS_PLAN": str(plan), "STUB_PS_COUNT": str(count)}
+        said = "Envoy's session list could not be read, so this waker cannot see the session register: "
+        cases: list[tuple[str, list[str], list[str], dict[str, str]]] = [
+            ("refused, refused again, then refused for another reason", [
+                "the broker refused the trade: reason A",
+                "the broker refused the trade: reason A",
+                "the broker refused the trade: reason B\\nits second line",
+            ], [
+                "envoy ps --json exited 1: the broker refused the trade: reason A",
+                "envoy ps --json exited 1: the broker refused the trade: reason B its second line",
+            ], {}),
+            ("read at once", [], [], {}),
+            ("refused, with no temporary file", ["the broker refused the trade: reason A"], [
+                "envoy ps --json exited 1: no temporary file could be made to keep its stderr",
+            ], {"TMPDIR": str(self.root / "no-such-dir")}),
+        ]
+        for name, steps, logged, extra in cases:
+            with self.subTest(name):
+                plan.write_text("".join(f"{step}\n" for step in steps), encoding="utf-8")
+                count.unlink(missing_ok=True)
+                (self.root / "STUB_ENVOY").write_text("", encoding="utf-8")
+                result = self.run_bash(wake, {**env, **extra})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                why = [line.split(said, 1)[1] for line in result.stdout.splitlines() if said in line]
+                self.assertEqual(why, logged, result.stdout)
+                # The session registered on the last poll, and the notice went.
+                self.assertEqual(count.read_text(encoding="utf-8").strip(), str(len(steps) + 1))
+                sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
 
     def test_the_waker_never_notifies_the_old_registration(self) -> None:
         # An Envoy row last updated before the waker started is the old process's; a notice to it
@@ -2856,7 +2996,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("your move goes on.", sent)
         self.assertIn(self.TO, sent)
 
-    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_box_health(self) -> None:
+    def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_the_boxs_owner(self) -> None:
         """A move that stops before the hang-up leaves every session running, so none is DOWN and
         nobody watches the log. Only the sessions were told before (2026-11-03)."""
         self.moving_session()
@@ -2871,9 +3011,142 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn("refused, nothing was hung up", run.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
-        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("did NOT start and these sessions were not hung up", sent)
-        self.assertIn(self.TO, sent)
+        sends, topics = envoy_targets(sent)
+        # The session itself over Envoy, the box's owner in #fleet-alerts, and no Envoy role.
+        self.assertEqual(topics, [], sent)
+        self.assertEqual(set(sends), {self.TO}, sent)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("agentbox", f"agentbox/oldbox/move-refused/devbox/{self.TO}"))
+        self.assertIn("did NOT start and these sessions were not hung up", notification["summary"])
+
+    def refused_job(self) -> Path:
+        """One session's move job whose first copy fails, so its move is refused before the hang-up."""
+        self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        write_stub(self.stubs, "rsync", 'printf "%s\\n" "$*" >>"$STUB_RSYNC"; echo "rsync: connection unexpectedly closed" >&2; exit 12')
+        self.assertEqual(self.move_to().returncode, 0)
+        [job] = self.jobs()
+        self.set_pids()
+        return job
+
+    def run_refused(self, job: Path, said: str) -> None:
+        run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(said, run.stdout)
+
+    def test_an_ordinary_refusal_and_a_halt_the_same_day_are_two_notices(self) -> None:
+        """The sink posts one line per key and UTC day, so an ordinary refusal that spent a key of
+        the target alone hid that day's halt from the box's owner. A halt has a key of its own."""
+        job = self.refused_job()
+        self.run_refused(job, "refused, nothing was hung up")
+        # Later that day the last two moves to the target have failed, so moves there are halted.
+        (self.cutover / "move-log.tsv").write_text(
+            "2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
+            "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n",
+            encoding="utf-8",
+        )
+        self.run_refused(job, "moves to devbox are halted")
+        refused, halted = [post["notification"]["key"] for post in published(self.root)]
+        self.assertEqual(refused, f"agentbox/oldbox/move-refused/devbox/{self.TO}")
+        self.assertTrue(halted.startswith("agentbox/oldbox/move-halted/devbox"), halted)
+
+    def test_two_sessions_whose_ids_share_their_first_eight_characters_are_two_notices(self) -> None:
+        """A move's group is cut from the first eight characters of a session id, and TO and TO2
+        share them (g-01a19700): a refusal keyed by the group hid the second session's refusal
+        that day behind the first's."""
+        job = self.refused_job()
+        other = self.root / "job-of-to2.json"
+        doc = json.loads(job.read_text(encoding="utf-8"))
+        doc["members"][0]["sid"] = self.TO2
+        other.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(doc["group"], "g-01a19700")
+        self.run_refused(job, "refused, nothing was hung up")
+        self.run_refused(other, "refused, nothing was hung up")
+        self.assertEqual([post["notification"]["key"] for post in published(self.root)],
+                         [f"agentbox/oldbox/move-refused/devbox/{self.TO}",
+                          f"agentbox/oldbox/move-refused/devbox/{self.TO2}"])
+
+    def test_a_halt_after_a_clear_the_same_day_is_a_notice_of_its_own(self) -> None:
+        """`--clear-halt` ends a halt; one that starts later that day needs the box's owner again,
+        so it must not share the first halt's key. While one halt lasts its key stays the same."""
+        job = self.refused_job()
+        log = self.cutover / "move-log.tsv"
+        log.write_text(
+            "2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
+            "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n",
+            encoding="utf-8",
+        )
+        self.run_refused(job, "moves to devbox are halted")
+        self.run_refused(job, "moves to devbox are halted")
+        with log.open("a", encoding="utf-8") as out:
+            out.write("2026-11-02T10:30:00Z\t-\t-\toldbox\tdevbox\thalt-cleared\t-\n"
+                      "2026-11-02T11:10:00Z\ts5\tg-4\toldbox\tdevbox\tfailed: the copy to devbox\t/t5\n"
+                      "2026-11-02T11:20:00Z\ts6\tg-5\toldbox\tdevbox\tfailed: not resumed on devbox\t/t6\n")
+        self.run_refused(job, "moves to devbox are halted")
+        first, same, second = [post["notification"]["key"] for post in published(self.root)]
+        self.assertNotEqual(first, second)
+        self.assertEqual(first, same)
+        for key in (first, second):
+            self.assertTrue(key.startswith("agentbox/oldbox/move-halted/devbox/"), key)
+
+    def test_a_both_machines_halt_after_a_clear_the_same_day_is_a_notice_of_its_own(self) -> None:
+        """A session found on both machines halts every move to the target. A retry while that halt
+        lasts is the same notice; once the box's owner clears it, the same session found on both
+        machines again that day is a new hazard, and a key without the halt's episode hid it."""
+        job = self.refused_job()
+        self.set_pids(999999901)  # the session runs here
+        proc = self.remote / "proc/4000000099"
+        (proc / "fd").mkdir(parents=True)
+        (proc / "cmdline").write_text(f"omp\0--resume\0{self.TO}\0", encoding="utf-8")
+        (self.remote / "PGREP").write_text("4000000099\n", encoding="utf-8")  # and on the target
+        self.run_refused(job, "one session is running on both machines")
+        self.assertEqual(self.move_log()[-1][5], "both-machines")
+        self.run_refused(job, f"moves to devbox are halted: session {self.TO}")
+        with (self.cutover / "move-log.tsv").open("a", encoding="utf-8") as out:
+            out.write("2026-11-02T10:30:00Z\t-\t-\toldbox\tdevbox\thalt-cleared\t-\n")
+        self.run_refused(job, "one session is running on both machines")
+        found, retry, again = [post["notification"]["key"] for post in published(self.root)]
+        self.assertNotEqual(again, found)
+        # The control: the retry in the same halt is the same notice.
+        self.assertEqual(retry, found)
+        self.assertEqual((found, again), ("agentbox/oldbox/move-halted/devbox/halt-0",
+                                          "agentbox/oldbox/move-halted/devbox/halt-1"))
+
+    def test_a_refused_move_is_keyed_by_its_condition_and_its_sessions(self) -> None:
+        def key(halt: str, *sids: str, episode: str = "") -> str:
+            r = self.run_bash(f'MOVE_TO_HALT="{halt}" MOVE_TO_HALT_EPISODE="{episode}"\n'
+                              f'move_refused_key devbox {" ".join(sids)}')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        self.assertEqual(key("", self.TO), f"move-refused/devbox/{self.TO}")
+        both = key("", self.TO, self.TO2)
+        self.assertTrue(both.startswith("move-refused/devbox/2-sessions-"), both)
+        self.assertEqual(key("", self.TO2, self.TO), both)
+        # A halt is one notice per episode, whichever way it started and whichever sessions retry.
+        self.assertEqual(key("halted", self.TO, episode="2"), "move-halted/devbox/halt-2")
+        self.assertEqual(key("both-machines", self.TO2, episode="2"), "move-halted/devbox/halt-2")
+        self.assertEqual(key("halted", self.TO, episode="3"), "move-halted/devbox/halt-3")
+
+    def test_the_move_log_names_the_halt_episode(self) -> None:
+        self.target()
+        log = self.cutover / "move-log.tsv"
+        failed = ("2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
+                  "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n")
+        cleared = "2026-11-02T10:30:00Z\t-\t-\toldbox\tdevbox\thalt-cleared\t-\n"
+        two_failed = "the last two moves failed (group g-2 at 2026-11-02T10:10:00Z, group g-3 at 2026-11-02T10:20:00Z)"
+        for text, want in (("", ["0", ""]), (failed, ["0", two_failed]), (failed + cleared, ["1", ""]),
+                           (failed + cleared + failed, ["1", two_failed])):
+            with self.subTest(want=want):
+                log.write_text(text, encoding="utf-8")
+                r = self.run_bash("move_to_halted devbox")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.rstrip("\n").split("\t"), want)
 
     def test_a_moved_session_keeps_the_name_of_the_window_it_came_from(self) -> None:
         """A stream's windows are named for the stream and pilot.py counts a stream's sessions by
@@ -3108,7 +3381,7 @@ class AgentboxMove(unittest.TestCase):
         services keep running on the source: the chief's six loops ran twice for five hours after
         its move (two sweeps, two ticks, two pilot schedulers, 2026-11-03). After the session is
         confirmed on the target, each service of its own and each of its scopes is stopped here,
-        and whatever will not stop is said to the session and to the box-health role."""
+        and whatever will not stop is said to the session and in #fleet-alerts."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -3153,7 +3426,15 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"{self.TO}: service Ticks ({self.lane}) would NOT stop here", run_out.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("these background services stay on oldbox", sent)
-        self.assertIn("notifications.role.lead-box-health", sent)
+        sends, topics = envoy_targets(sent)
+        # The session itself over Envoy, the box's owner in #fleet-alerts, and no Envoy role.
+        self.assertEqual(topics, [], sent)
+        self.assertEqual(set(sends), {self.TO}, sent)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("agentbox", f"agentbox/oldbox/services-left/{self.TO}"))
+        self.assertIn("these background services stay on oldbox", notification["summary"])
 
     def test_an_omp_is_the_session_only_when_it_holds_or_resumes_it(self) -> None:
         """A lane's prompt held another session's id, so an argv substring match hung up the wrong
@@ -3868,12 +4149,13 @@ class AgentboxMove(unittest.TestCase):
         """R3A, 2026-11-03: its rollback retried a gone pane 40 times over 10 minutes, never took
         the new-window path, logged "rolled back … resume here" while the session was down, and
         alerted nobody. A pane its server does not have is not retried; a member that did not come
-        back is logged DOWN and the session, the lead and the box-health role are told."""
+        back is logged DOWN and the session and the lead are told, and #fleet-alerts."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target(resume=False)
-        self.env["AGENTBOX_MOVE_LEAD"] = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
+        lead = "01a1aaaa-0000-7000-8000-00000000a001"
+        self.env["AGENTBOX_MOVE_LEAD"] = lead
         # The real budget, to show a gone pane is tried once and not 40 times.
         self.env["AGENTBOX_RESPAWN_TRIES"] = "40"
         self.assertEqual(self.move_to().returncode, 0)
@@ -3901,9 +4183,17 @@ class AgentboxMove(unittest.TestCase):
         [line] = self.move_log()
         self.assertTrue(line[5].startswith("DOWN after failed:"), line)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
-        self.assertIn("01a18385-f8c8-74a9-b6ff-694fb5fe87a7", sent)
-        self.assertIn("notifications.role.lead-box-health", sent)
         self.assertIn("the session is DOWN on", sent)
+        sends, topics = envoy_targets(sent)
+        # The session and the lead the job names over Envoy, the box's owner in #fleet-alerts, and
+        # no Envoy role.
+        self.assertEqual(topics, [], sent)
+        self.assertEqual(set(sends), {self.TO, lead}, sent)
+        [post] = published(self.root)
+        notification = post["notification"]
+        self.assertEqual((notification["program"], notification["key"]),
+                         ("agentbox", f"agentbox/oldbox/move-down/{self.TO}"))
+        self.assertIn("the session is DOWN on", notification["summary"])
 
     def test_a_rollback_cancels_the_target_s_pending_box_start(self) -> None:
         """PUB and PEER, 2026-11-03: a rollback killed the target's windows, and four `agentbox
@@ -4316,7 +4606,8 @@ class AgentboxMove(unittest.TestCase):
         # recommends the failing move is worse than no message.
         self.assertIn("Plain `setsid` does NOT save them", refused.stderr)
         self.assertNotIn("which outlives the pane", refused.stderr)
-        self.assertIn("stream-jobs", refused.stderr)
+        self.assertIn("a systemd user unit", refused.stderr)
+        self.assertNotIn("stream-jobs", refused.stderr)
         self.assertNotIn("systemd-run", refused.stderr)
         dry = self.run_bash(env + "cmd_move_self --dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)

@@ -12,12 +12,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { type CallEvent, noProgressCap } from "./no-progress-cap";
 
 export type Env = Record<string, string | undefined>;
 /** The raw targets a `write`, `edit` or `ast_edit` call names (running-script-guard.ts's `targetsOf`). */
 export type EditTargets = (toolName: string, input: Record<string, unknown>) => string[];
 
-type CallEvent = { toolName: string; input: Record<string, unknown> };
 type Ctx = { cwd: string };
 /** A list's directories as the refusal names them, and with each one's real path added, for matching. */
 type DirList = { shown: string[]; match: string[] };
@@ -521,11 +521,12 @@ export function createPathGuard(env: Env, editTargets: EditTargets, launchCwd: s
 	const read = readList && write ? { shown: unique([...readList.shown, ...write.shown]), match: unique([...readList.match, ...write.match]) } : readList;
 	return pi => {
 		if (!write && !read) return;
+		const refuse = noProgressCap(pi, "path guard");
 		const config: Config = { write, read, env };
 		pi.on("tool_call", (event: CallEvent, ctx: Ctx) => {
 			try {
 				const reason = evaluate(event, ctx.cwd, config, editTargets);
-				return reason === undefined ? undefined : { block: true, reason };
+				return reason === undefined ? undefined : refuse(event, reason);
 			} catch (error) {
 				pi.logger.debug("path-guard: check skipped", { tool: event.toolName, error: error instanceof Error ? error.message : String(error) });
 				return undefined;

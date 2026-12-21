@@ -5,9 +5,10 @@
 //   jj git push   (jj's global flags allowed before `git`) until skill://using-jj has been read.
 //
 // Either counts from a bash call's command or from eval code that shells out. The refusal names
-// the skill to read. It runs in top-level sessions and subagents alike, while the experiments
-// extension's `skill_gate` gate is on (index.ts). Deterministic: regexes over the tool call and a
-// scan of the session branch, no model call, no session entries of its own.
+// the skill to read, and counts toward the no-progress cap (../no-progress-cap.ts). It runs in
+// top-level sessions and subagents alike, while the experiments extension's `skill_gate` gate is on
+// (index.ts). Deterministic: regexes over the tool call and a scan of the session branch, no model
+// call, no session entries of its own.
 //
 // A skill is in context when, on the branch from its lower bound, a `skill-prompt` custom message
 // names it (a /skill: prompt or an autoloaded skill) or a `read skill://<name>` (or
@@ -31,10 +32,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { type CallEvent, noProgressCap } from "../no-progress-cap";
 
 type Input = Record<string, unknown>;
 type Entry = { type: string; id?: string; [key: string]: unknown };
-type CallEvent = { toolName: string; input: Input };
 type Ctx = { sessionManager: { getBranch: () => readonly Entry[] } };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
@@ -210,6 +211,7 @@ export function loadedSkills(branch: readonly Entry[]): Set<string> {
 }
 
 export default function skillGate(pi: ExtensionAPI): void {
+	const refuse = noProgressCap(pi, "skill gate");
 	pi.on("tool_call", (event: CallEvent, ctx: Ctx) => {
 		const needed = skillsNeeded(event.toolName, event.input);
 		if (needed.length === 0) return undefined;
@@ -222,9 +224,9 @@ export default function skillGate(pi: ExtensionAPI): void {
 				return file ? `skill://${skill} (if that answers "Unknown skill", read the file ${file})` : `skill://${skill}`;
 			})
 			.join(" and ");
-		return {
-			block: true,
-			reason: `Skill gate: nothing in this ${event.toolName} call ran. Read ${skills} in a step of its own (a read in the same batch does not count), then send the whole call again.`,
-		};
+		return refuse(
+			event,
+			`Skill gate: nothing in this ${event.toolName} call ran. Read ${skills} in a step of its own (a read in the same batch does not count), then send the whole call again.`,
+		);
 	});
 }

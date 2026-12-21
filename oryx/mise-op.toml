@@ -10,6 +10,6 @@ op = "aqua:1password/cli"
 [tools]
 # This pin was the newest stable release that was at least 14 days old when chosen. An exact pin
 # skips minimum_release_age, so check a new version's release date by hand before a bump.
-op = "2.41.1"
+op = "2.43.0"
 
 # `mise use -g op@<version>` on oryx writes this file through the conf.d link.

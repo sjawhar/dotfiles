@@ -163,6 +163,7 @@ esac
 #   draining  its DRAINING line, exit 1
 #   knownsecond  a warning line, then the ENROLL_FAILED line, exit 1
 #   conflict  a 409 refusal for a session's runtime id, enr-box for any other
+#   held      a 403 SESSION_HELD refusal for a call naming a session, enr-box for one naming none
 #   broker    the broker's answer (broker_enroll), as the real client prints and writes it
 # and nine words for a call whose outcome the client cannot tell, each of which makes the
 # enrollment at the broker as `broker` does: nofile (exit 0 with the id, and no enrollment file),
@@ -256,6 +257,13 @@ case "$1" in
                     session-*) echo "$ALREADY_ENROLLED" >&2; exit 1 ;;
                     *) echo enr-box >"$AGENT_SECRETS_KEY_DIR/enrollment"; echo enr-box ;;
                 esac ;;
+            held)
+                # The session's name is held for another identity (the machine's own).
+                if [[ -n "$sid" ]]; then
+                    echo "agent-secrets enroll: ENROLL_FAILED: broker 403 SESSION_HELD: another identity holds this session name: $sid. Enrol under a name of your own." >&2
+                    exit 1
+                fi
+                echo enr-box >"$AGENT_SECRETS_KEY_DIR/enrollment"; echo enr-box ;;
             broker)
                 id="$(broker_enroll "$rt" "$tp")" || { echo "$ALREADY_ENROLLED" >&2; exit 1; }
                 echo "$id" >"$AGENT_SECRETS_KEY_DIR/enrollment"; echo "$id" ;;
@@ -583,7 +591,10 @@ class AgentboxEnroll(EnrollFixture):
     def test_enrolled_leaves_the_key_and_the_enrollment(self) -> None:
         result = self.enroll()
         self.assertIn("rc=0", result.stdout, result.stderr)
-        self.assertEqual(self.files(), {"key.pem", "enrollment"})
+        # enrollment-session names the session whose name this enrollment holds at the broker,
+        # which the box's scripts/agent-session reads (it then presents no broker credential).
+        self.assertEqual(self.files(), {"key.pem", "enrollment", "enrollment-session"})
+        self.assertEqual((self.keydir / "enrollment-session").read_text(), "sid-1\n")
         self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-123\n")
         (enroll,) = self.calls_matching("enroll ")
         self.assertIn(f"--thumbprint {THUMBPRINT}", enroll)
@@ -661,7 +672,7 @@ class AgentboxEnroll(EnrollFixture):
         result = self.enroll()
         self.assertEqual(self.files(host), {"helper.sock"})
         self.assertIn("rc=0", result.stdout, result.stderr)
-        self.assertEqual(self.files(), {"key.pem", "enrollment"})
+        self.assertEqual(self.files(), {"key.pem", "enrollment", "enrollment-session"})
 
     def test_a_failed_first_enrollment_through_that_link_deletes_no_host_key(self) -> None:
         """The same link, aimed at a host dir that holds a host session's key.pem, and a first
@@ -950,6 +961,47 @@ class SessionIdentity(EnrollFixture):
         self.assertEqual(self.calls_matching("sleep "), [])
         self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-box\n")
         self.assertFalse((self.hostdir / "enrollment-session").exists())
+
+    def test_a_session_name_another_identity_holds_falls_back_to_the_box_with_no_session_name(self) -> None:
+        """The broker holds the session's name for another identity, the machine's own where the
+        session first ran in a box enrolled under its own name, and refuses every call naming it
+        403 SESSION_HELD. The box enrolls under its own runtime id and names no session, at once,
+        and leaves no enrollment-session marker for the box's scripts/agent-session."""
+        result = self.bash("enroll_box box1 sid-1", STUB_ENROLL="held")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("for another identity; box1 enrolls under its own name, with no session name", result.stderr)
+        calls = self.calls_matching("enroll ")
+        self.assertEqual([c.split("--runtime-id ")[1].split()[0] for c in calls], ["session-sid-1", "box1"])
+        self.assertIn("--session-id sid-1", calls[0])
+        self.assertNotIn("--session-id", calls[1])
+        self.assertEqual(self.calls_matching("sleep "), [])
+        self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-box\n")
+        self.assertFalse((self.hostdir / "enrollment-session").exists())
+        self.assertFalse((self.keydir / "enrollment-session").exists())
+
+    def test_a_held_session_name_after_the_409_fallback_falls_back_once_more(self) -> None:
+        """The 409 fallback keeps the session's name, which the broker can hold for another
+        identity too: the same attempt then enrolls once more with no session name, and stops."""
+        result = self.bash("enroll_box box1 sid-1", STUB_ENROLL="conflict held")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls_matching("enroll ")
+        self.assertEqual([c.split("--runtime-id ")[1].split()[0] for c in calls], ["session-sid-1", "box1", "box1"])
+        self.assertEqual(["--session-id" in c for c in calls], [True, True, False])
+        self.assertEqual(self.calls_matching("sleep "), [])
+        self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-box\n")
+        self.assertFalse((self.keydir / "enrollment-session").exists())
+
+    def test_a_held_session_name_without_the_fallback_is_a_failed_attempt(self) -> None:
+        """reenroll_box's one attempt on a key the box holds allows no fallback: it fails with the
+        broker's line, and enrolls under no other name."""
+        self.bash("enroll_box box1 sid-1", STUB_ENROLL="broker")
+        result = self.bash('ENROLLED_SID=sid-1 ENROLLED_RUNTIME=session-sid-1 ENROLLED_TP="$STUB_THUMBPRINT" '
+                           'ENROLLED_SKD="$RUN_BASE/session-keys/sid-1"; '
+                           'if enroll_attempts box1 1; then echo rc=0; else echo "rc=$?"; echo "$ENROLL_ERROR"; fi',
+                           STUB_ENROLL="held")
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertIn("SESSION_HELD", result.stdout)
+        self.assertEqual(len(self.calls_matching("enroll ")), 2)
 
     def unenroll_calls(self, deadline: float = 20.0) -> list[str]:
         """The waiter unenroll_box leaves behind is detached; wait for it to reach one of its
@@ -1834,6 +1886,39 @@ class EnrollWhenUp(EnrollFixture):
         (enroll,) = self.calls_matching("enroll ")
         self.assertIn(f"--session-id {self.SID}", enroll)
 
+    def test_a_resumed_omp_enrolls_with_the_session_it_resumes_before_its_session_file(self) -> None:
+        """`omp --resume <uuid>` (cmd_new's resume_sid) enrolls the box under that session as soon
+        as it runs, with no session file and no wait: a resumed omp whose old directory is gone
+        asks whether to re-root before it writes that file, and 01a27705's box (2026-12-18) passed
+        the 120 s at that question and enrolled under its own name."""
+        result = self.when_up(f"omp {self.SID}")
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        (enroll,) = self.calls_matching("enroll ")
+        self.assertIn(f"--session-id {self.SID}", enroll)
+        self.assertIn(f"--runtime-id session-{self.SID}", enroll)
+        self.assertEqual(self.calls_matching("sleep "), [], "the launcher waited for a session file")
+        self.assertEqual((self.keydir / "enrollment-session").read_text(), f"{self.SID}\n")
+
+    def test_a_resume_naming_no_full_session_id_waits_for_the_session_file(self) -> None:
+        """A short prefix or anything else that is no full UUID is no session to enroll under: the
+        box waits for its omp's session file as a fresh one does, and enrolls with that file's id."""
+        for name in ("0192f3a4", "not-a-session", ""):
+            with self.subTest(name or "empty"):
+                self.reset_box()
+                result = self.when_up(f"omp '{name}'", STUB_SESSION_AT="3", STUB_SESSION_ID=self.SID)
+                self.assertIn("rc=0", result.stdout, result.stderr)
+                calls = self.calls.read_text().splitlines()
+                sleeps = [i for i, c in enumerate(calls) if c.startswith("sleep ")]
+                (enroll,) = [i for i, c in enumerate(calls) if c.startswith("enroll ")]
+                self.assertGreater(enroll, sleeps[2], "the launcher enrolled before the session file came")
+                self.assertIn(f"--session-id {self.SID}", calls[enroll])
+
+    def test_a_resume_id_is_ignored_for_another_command(self) -> None:
+        result = self.when_up(f"bash {self.SID}")
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        (enroll,) = self.calls_matching("enroll ")
+        self.assertNotIn("--session-id", enroll)
+
     def test_enroll_uses_the_reported_session_within_120s(self) -> None:
         """A fresh `-- omp` box has no transcript until its first reply, so before
         dispatch://INFRA-1720 its launcher found no id and enrolled it under the box's name (two
@@ -1904,7 +1989,8 @@ class EnrollWhenUp(EnrollFixture):
             STUB_RUNNING_AFTER="400",
         )
         self.assertIn("rc=0", result.stdout, result.stderr)
-        self.assertEqual(self.files(), {"key.pem", "enrollment"})
+        self.assertEqual(self.files(), {"key.pem", "enrollment", "enrollment-session"})
+        self.assertEqual((self.keydir / "enrollment-session").read_text(), f"{self.SID}\n")
         self.assertGreaterEqual(len(self.calls_matching("docker inspect")), 400)
         (enroll,) = self.calls_matching("enroll ")
         self.assertIn(f"--session-id {self.SID}", enroll)
@@ -1936,6 +2022,12 @@ class Reenroll(EnrollFixture):
     REVOKE = 'agent-secrets unenroll --helper --enrollment "$(<"$RUN_BASE/box1/enrollment-id")"'
     PASS = "reenroll_if_not_live box1"
     ENROLLED_AGAIN = ["agentbox: box1 enrolled again: enrollment enr-1 -> enr-2"]
+
+    @staticmethod
+    def with_marker(names: set[str], sid: str) -> set[str]:
+        """NAMES, with the key dir's enrollment-session where the box enrolled under a session id:
+        the box's scripts/agent-session reads it, and it stays through a failed re-enrollment."""
+        return names | ({"enrollment-session"} if sid else set())
 
     def run_steps(self, sid: str, steps: str, timeout: float = PROCESS_TIMEOUT, **stubs: str) -> subprocess.CompletedProcess[str]:
         """enroll_box, a copy of the key it left (key-before) and that file's inode, then `steps`,
@@ -1995,7 +2087,7 @@ class Reenroll(EnrollFixture):
                 self.assertEqual((self.keydir / "enrollment").read_text(), "enr-2\n")
                 self.assertEqual(self.launcher_lines(), self.ENROLLED_AGAIN)
                 # The marker, enrollment.pending and enrollment.error are gone.
-                self.assertEqual(self.files(), {"key.pem", "enrollment", "renew.log"})
+                self.assertEqual(self.files(), self.with_marker({"key.pem", "enrollment", "renew.log"}, sid))
                 if sid:
                     session = self.run_base / "session-keys" / sid
                     self.assertEqual((self.hostdir / "enrollment-session").read_text(), f"{sid}\n")
@@ -2015,7 +2107,7 @@ class Reenroll(EnrollFixture):
                 self.assert_one_enroll_call_as_recorded(sid, runtime, ended=False)
                 self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-1\n")
                 self.assertEqual(self.launcher_lines(), ["agentbox: enrollment enr-1 is live; box1 not enrolled again"])
-                self.assertEqual(self.files(), {"key.pem", "enrollment", "renew.log"})
+                self.assertEqual(self.files(), self.with_marker({"key.pem", "enrollment", "renew.log"}, sid))
 
     def test_a_box_that_no_longer_holds_its_key_is_given_one_and_enrolled_again(self) -> None:
         """The broker revoked the enrollment, and the box removed key.pem before the launcher
@@ -2032,7 +2124,7 @@ class Reenroll(EnrollFixture):
                 self.assertEqual(result.stderr, "")
                 self.assertEqual(self.launcher_lines(), self.ENROLLED_AGAIN)
                 self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-2\n")
-                self.assertEqual(self.files(), {"key.pem", "enrollment", "renew.log"})
+                self.assertEqual(self.files(), self.with_marker({"key.pem", "enrollment", "renew.log"}, sid))
                 in_box = [c for c in self.calls_matching("docker ") if " keygen " in c]
                 if sid:
                     self.assert_enrolled_again_as_recorded(sid, runtime)
@@ -2083,7 +2175,10 @@ class Reenroll(EnrollFixture):
         self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-2\n")
         self.assertFalse((self.hostdir / "enrollment-session").exists())
         self.assertEqual(self.launcher_lines(), self.ENROLLED_AGAIN)
-        self.assertEqual(self.files(), {"key.pem", "enrollment", "renew.log"})
+        # The fallback's call still names the session (--session-id sid-1), so the broker holds the
+        # session's name for the person, and the box keeps the marker.
+        self.assertEqual(self.files(), {"key.pem", "enrollment", "enrollment-session", "renew.log"})
+        self.assertEqual((self.keydir / "enrollment-session").read_text(), "sid-1\n")
 
     # snap NAME: the key dir as it is, and the count of enroll calls so far, beside the box.
     SNAP = (
@@ -2129,12 +2224,12 @@ class Reenroll(EnrollFixture):
                 ):
                     keydir = self.run_base / f"snap-{snap}"
                     self.assertEqual((self.run_base / f"snap-{snap}.enrolls").read_text(), "2\n", snap)
-                    self.assertEqual(self.files(keydir), failed, snap)
+                    self.assertEqual(self.files(keydir), self.with_marker(failed, sid), snap)
                     self.assertEqual((keydir / "enrollment.error").read_text(), f"{reason}\n", snap)
                     self.assert_key_kept(keydir)
                 enrolled = self.run_base / "snap-enrolled"
                 self.assertEqual((self.run_base / "snap-enrolled.enrolls").read_text(), "3\n")
-                self.assertEqual(self.files(enrolled), {"key.pem", "enrollment", "renew.log"})
+                self.assertEqual(self.files(enrolled), self.with_marker({"key.pem", "enrollment", "renew.log"}, sid))
                 self.assertEqual((enrolled / "enrollment").read_text(), "enr-2\n")
                 self.assert_key_kept(enrolled)
                 # enrollment.pending was there for each attempt that reached the broker.
@@ -2362,6 +2457,15 @@ class CmdNew(EnrollFixture):
         self.assertEqual(list(keydir.iterdir()), [])
         self.assertEqual(self.calls_matching("enroll "), [])
         self.assertEqual([c for c in self.calls_matching("docker ") if " keygen " in c], [])
+
+    def test_a_box_resuming_a_session_enrolls_under_it_before_its_omp_reports_it(self) -> None:
+        """`agentbox new … -- omp --resume <uuid>` enrolls the box under the session it resumes,
+        though the box's omp never writes its session file here (as one waiting at its re-root
+        question has not): cmd_new hands the id it read for omp-session-live to the enrollment."""
+        keydir = self.new_box(f"omp --resume {self.SID}", STUB_LOGIN_STATUS="0")
+        (enroll,) = self.calls_matching("enroll ")
+        self.assertIn(f"--session-id {self.SID}", enroll)
+        self.assertEqual((keydir / "enrollment-session").read_text(), f"{self.SID}\n")
 
     def test_the_suite_writes_no_box_outside_its_temp_dir(self) -> None:
         """Each place the script writes a box to is this fixture's temp dir, and a launch's exit row

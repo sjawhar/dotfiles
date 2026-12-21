@@ -35,17 +35,26 @@ change in the source's objects directory, not changes to refs or worktree regist
 reports that directory's disk use for a full clone. Alternates are pointers, not followed stores.
 The sizes include object-store metadata such as pack indexes, but not other repository metadata.
 Other processes can change the source while `new` runs, so the growth is not attributed to it.
+A file another process removes while `du` walks an objects directory is left out of the size
+rather than failing the command (`object_bytes`).
 
 BRANCH AND BASE. Every shape honors --branch and --base or refuses them; none drops one. A
 worktree and --separate-repo resolve --base in the source, --independent in the new clone (a full
-sha origin did not send is fetched). A jj workspace takes --base as its revision and refuses
---branch, since it has no current branch. On 2026-12-13 --independent dropped both without a word
-and a worker built on origin's default branch until it noticed.
+sha origin did not send is fetched). Without --base, a worktree checks out a local branch of that
+name as it is, else origin's, fetched and tracked, else starts a new one at origin's default
+branch; --independent does the same in its clone. A worktree asks origin itself, since a
+remote-tracking ref can be stale, and refuses when it cannot read origin rather than guess. A jj
+workspace takes --base as its revision and refuses --branch, since it has no current branch. On
+2026-12-13 --independent dropped both without a word and a worker built on origin's default branch
+until it noticed; until 2026-12-18 a worktree started every new local branch there, and two
+landers who asked for a pull request's branch got a tree on main.
 
 THE HAZARD. A worktree and a `--shared` clone both die with their source.
 
   - Remove or move `~/src/<repo>` and every worktree of it, and every `--shared` clone of it,
-    loses its objects. `list` names such a tree as BROKEN and says what to do.
+    loses its objects. `list` names such a tree as BROKEN and says what to do. `rm` refuses that
+    checkout while any worktree, jj workspace or recorded `--shared` clone is cut from it, and
+    names them (`trees_cut_from`); `--force` does not change that.
   - A `--shared` clone is NOT registered with the source: the source's `git gc` can prune an
     object the borrower alone still needs. So `--separate-repo` turns automatic maintenance off
     in the source (`gc.auto 0`, `maintenance.auto false`) before it clones, records the borrower
@@ -55,19 +64,32 @@ THE HAZARD. A worktree and a `--shared` clone both die with their source.
 
 REMOVING. A directory deletion is not enough for a worktree: the source keeps a registration in
 `.git/worktrees/<name>` until it is cleared, and jj keeps the workspace in its op log until
-`jj workspace forget`. `rm` does the right one for the shape it finds. It refuses a tree holding
-work no remote has unless `--force` says otherwise; it removes a worktree together with either
-agent add-lock (`ADD_LOCKS`: shims/git's or shims/jj's, the two shims/git lets past in a session),
-wherever `rm` runs, and leaves a tree locked for any other reason standing; it clears a
-registration an earlier plain deletion left behind, by removing that one entry rather than
-running a prune (shims/git refuses a bare `git worktree prune` in an agent session, because from
-inside a box every other box's worktree looks missing and a prune deletes live registrations);
-and it deletes the workspace's branch from the shared source when a remote already holds every
-commit on it, which loses nothing, and keeps a branch with any commit no remote has. A
-remote-tracking ref that holds the branch is confirmed against the remote's own refs first, since a
-stale one would otherwise pass. It keeps the branch too when it cannot read a remote, and refuses to
-remove a tree whose HEAD only a stale tracking ref holds, as unpushed work. `--keep-branch` leaves
-the branch alone.
+`jj workspace forget`. A jj workspace of a colocated source has both, and `rm` clears both: jj's
+first, by the name jj recorded for that folder, which is not the folder's name when `new --path`
+chose it (`jj_workspaces_at`), then git's. It refuses a tree holding work no remote has unless
+`--force` says otherwise; it removes a worktree together with either agent add-lock (`ADD_LOCKS`:
+shims/git's or shims/jj's, the two shims/git lets past in a session), wherever `rm` runs, and
+leaves a tree locked for any other reason standing, jj workspace included; it clears a
+registration an earlier plain deletion left behind, by removing that one entry (`git worktree
+remove` of the vanished path) rather than running a prune (shims/git refuses a bare `git worktree
+prune` in an agent session, because from inside a box every other box's worktree looks missing and
+a prune deletes live registrations); and it deletes the workspace's branch from the shared source
+when a remote already holds every commit on it, which loses nothing, and keeps a branch with any
+commit no remote has. A remote-tracking ref that holds the branch is confirmed against the remote's
+own refs first, since a stale one would otherwise pass. It keeps the branch too when it cannot read
+a remote, and refuses to remove a tree whose HEAD only a stale tracking ref holds, as unpushed work.
+`--keep-branch` leaves the branch alone.
+
+A removal cut short is finished by the same `rm` again. `rm` renames the tree to
+`.agent-workspace-rm.<name>` beside it before anything else changes, then forgets the jj workspace,
+removes the registration and the branch, and deletes the files last (`remove_worktree`), so a
+caller's time limit that kills it while it deletes leaves only files nothing registers; `list`
+names them. A tree an older `rm` left half deleted, without its .git file (or its .jj/repo) but
+still registered and locked, is found by its registration or its jj workspace and finished the same
+way, and so is a folder already deleted, named by its path even outside the workspaces roots while
+git still registers it (`registering_source`). A jj workspace folder that is not where jj records
+it (moved by hand, or copied) is refused with what to run, since a deletion would leave its
+workspace and registration.
 
 WHERE THEY GO. `/mnt/nvme/<user>/worktrees` on a machine with that disk, else `~/.worktrees`
 (`ws_roots`). Trees already under `~/.worktrees` stay there and keep working: `list`, `rm` and
@@ -80,15 +102,17 @@ AGENT_WORKSPACE_ROOT (`ws_root`).
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 BORROWERS = "agent-workspace-borrowers"
@@ -103,6 +127,14 @@ ADD_LOCKS = ("agent session: locked on add (AGENTC-431)", "jj shim: locked on ad
 # A full commit id, sha-1 or sha-256: the only form of --base `new --independent` can fetch from
 # origin when the new clone did not receive it.
 FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# The name `rm` gives a tree, beside it, before it deletes the tree's files (`set_aside`). Deleting
+# a large tree can take minutes, and a caller's time limit can kill rm anywhere in that, so the
+# files go last and under this name, after the registration and the branch: a kill then leaves
+# only files nothing registers, and the next `rm` of the same workspace finds them and finishes.
+TRASH = ".agent-workspace-rm."
+# How GNU `du` ends each line about a path it listed and then found gone: `cannot access '…'` for
+# a file, `cannot read directory '…'` for a directory (`object_bytes`).
+VANISHED = ": No such file or directory"
 
 
 def run(
@@ -133,9 +165,25 @@ def human(n: int) -> str:
 
 
 def object_bytes(gitdir: Path) -> int:
-    """Disk usage of this repository's object directory, not its alternates."""
+    """Disk usage of this repository's object directory, not its alternates.
+
+    A size report, approximate by nature, so a file that vanishes while `du` walks is left out of
+    it rather than failing the caller. Other sessions' git writes each loose object as
+    `objects/<xx>/tmp_obj_*` and renames it, and GNU `du` exits 1 for each one it listed and then
+    could not find, after printing the total. In the shared legion clone on 2026-12-19, 2 of 12
+    runs of this `du` exited so, and `new` died on it in two sessions, once after it had made the
+    worktree. So exit 1 counts when `du` printed a total and every line of its stderr names a
+    vanished path; any other failure raises with `du`'s stderr.
+    """
     objects = (gitdir / "objects").absolute()
-    return int(out(["du", "-sk", str(objects) + "/"]).split()[0]) * 1024
+    du = run(["du", "-sk", str(objects) + "/"], check=False)
+    total = du.stdout.split()[:1]
+    errors = du.stderr.splitlines()
+    vanished = bool(errors) and all(line.endswith(VANISHED) for line in errors)
+    if total and total[0].isdigit() and (du.returncode == 0 or (du.returncode == 1 and vanished)):
+        return int(total[0]) * 1024
+    said = f":\n{du.stderr.strip()}" if du.stderr.strip() else f" and printed {du.stdout.strip()!r}"
+    raise subprocess.SubprocessError(f"du -sk {objects}/ exited {du.returncode}{said}")
 
 
 
@@ -291,55 +339,142 @@ def git_dir(source: Path) -> Path:
     return source / ".git"
 
 
-def not_on_a_remote(cwd: Path, rev: str) -> str:
+class RemoteRefs:
+    """What the remotes of one repository advertise now, read once, and the answers given from it.
+
+    `rm` asks about the tree's HEAD, then about the branch it deletes in the source checkout: one
+    repository and, as a rule, one commit, so the second answer is the first. A reading lives only
+    as long as the command that made it, since a remote moves on.
+    """
+
+    def __init__(self) -> None:
+        self.loaded: bool = False
+        self.shas: set[str] = set()
+        self.origin_head: str | None = None
+        self.unread: list[str] = []
+        self.answers: dict[str, str] = {}
+
+    def load(self, cwd: Path) -> None:
+        if self.loaded:
+            return
+        self.loaded = True
+        for remote in run(["git", "remote"], cwd=cwd, check=False).stdout.split():
+            listed = run(["git", "ls-remote", remote], cwd=cwd, check=False)
+            if listed.returncode != 0:
+                self.unread.append(f"{remote}: {(listed.stderr.strip().splitlines() or ['git ls-remote failed'])[0]}")
+                continue
+            for line in listed.stdout.splitlines():
+                sha, tab, ref = line.partition("\t")
+                if not tab:
+                    continue
+                self.shas.add(sha)
+                if remote == "origin" and ref == "HEAD":
+                    self.origin_head = sha
+
+
+def held_by_a_fresh_tracking_ref(cwd: Path, rev: str, tip: str, remotes: RemoteRefs) -> bool:
+    """True when a likely remote-tracking ref holds `tip` and a remote still advertises its commit.
+
+    The likely refs: the upstream of the branch `rev` names (HEAD's branch, for HEAD), each tracking
+    ref of that branch's name, each remote's HEAD, and each tracking ref at `tip`. One such ref is
+    the whole proof `not_on_a_remote` asks for: a tracking ref holds `tip`, and a commit a remote
+    advertises holds it. The walk reads only the commits between `tip` and those few refs. False is
+    no answer; the caller then makes the full check.
+    """
+    head = rev
+    if rev == "HEAD":
+        head = run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=cwd, check=False).stdout.strip()
+    branch = head.removeprefix("refs/heads/") if head.startswith("refs/heads/") else ""
+    listed = run(
+        ["git", "for-each-ref", "--format=%(objectname) %(refname) %(upstream)", "refs/remotes/",
+         *([f"refs/heads/{branch}"] if branch else [])],
+        cwd=cwd, check=False,
+    )
+    tracking: dict[str, str] = {}
+    upstream = ""
+    for line in listed.stdout.splitlines():
+        sha, ref, up = (line.split(" ") + ["", ""])[:3]
+        if branch and ref == f"refs/heads/{branch}":
+            upstream = up
+        elif ref.startswith("refs/remotes/"):
+            tracking[ref] = sha
+    likely = {
+        sha for ref, sha in tracking.items()
+        if sha == tip or ref == upstream or ref.endswith("/HEAD") or (branch and ref.endswith(f"/{branch}"))
+    }
+    proofs = sorted(likely & remotes.shas)
+    if tip in proofs:
+        return True
+    if not proofs:
+        return False
+    walk = run(["git", "rev-list", "-1", tip, "--not", *proofs], cwd=cwd, check=False)
+    return walk.returncode == 0 and not walk.stdout.strip()
+
+
+def not_on_a_remote(cwd: Path, rev: str, remotes: RemoteRefs | None = None) -> str:
     """Why no remote may hold every commit of `rev`, as one line; empty when a remote does.
 
-    A fresh advertised origin HEAD equal to `rev` proves the remote holds it without an ancestry
-    walk. Otherwise check the local remote-tracking refs first, then confirm against live remote
-    refs: tracking refs can be stale after a remote branch is deleted. Never use them alone as
-    proof that a commit is safe to remove.
+    A remote holds `rev` when a remote-tracking ref holds it and a commit some remote advertises
+    now holds it too. The tracking refs are this checkout's memory of each remote, and one can be
+    stale after the remote deletes a branch, so a tracking ref is never the proof alone. An origin
+    HEAD advertised at `rev` itself is proof as well.
+
+    The question touches as few commits as answer it. On legion on 2026-12-18 origin advertised
+    23,241 commits and no ref of the shared checkout named 5,993 of them. For each such commit the
+    checkout lacks, git searches all 15,892 packs, lists the pack directory again, and searches
+    again: one check took 385 s, rm made it twice, and a lane's rm took 830 s. So a likely tracking
+    ref is tried first (`held_by_a_fresh_tracking_ref`), then the full check: every tracking ref,
+    then the advertised commits a local ref names, which the checkout has, and only then the rest.
     """
+    remotes = remotes or RemoteRefs()
     tip = commit_of(cwd, rev)
-    if tip:
-        head = run(["git", "ls-remote", "origin", "HEAD"], cwd=cwd, check=False)
-        if head.returncode == 0 and any(
-            line.split("\t", 1) == [tip, "HEAD"] for line in head.stdout.splitlines()
-        ):
+    if tip is None:
+        return why_not_held(cwd, rev, None, remotes)
+    if tip not in remotes.answers:
+        remotes.answers[tip] = why_not_held(cwd, rev, tip, remotes)
+    return remotes.answers[tip]
+
+
+def why_not_held(cwd: Path, rev: str, tip: str | None, remotes: RemoteRefs) -> str:
+    """`not_on_a_remote`'s answer, computed; `tip` is the commit `rev` names, None when none."""
+    if tip is not None:
+        remotes.load(cwd)
+        if remotes.origin_head == tip or held_by_a_fresh_tracking_ref(cwd, rev, tip, remotes):
             return ""
     local = run(["git", "rev-list", "-1", rev, "--not", "--remotes"], cwd=cwd, check=False)
     if local.returncode != 0:
         return (local.stderr.strip().splitlines() or ["git rev-list failed"])[0]
     if local.stdout.strip():
         return "a commit on it is on no remote"
-    advertised: set[str] = set()
-    unread: list[str] = []
-    for remote in run(["git", "remote"], cwd=cwd, check=False).stdout.split():
-        listed = run(["git", "ls-remote", remote], cwd=cwd, check=False)
-        if listed.returncode != 0:
-            unread.append(f"{remote}: {(listed.stderr.strip().splitlines() or ['git ls-remote failed'])[0]}")
-            continue
-        advertised.update(line.split("\t", 1)[0] for line in listed.stdout.splitlines() if "\t" in line)
+    remotes.load(cwd)
+    if tip in remotes.shas:
+        return ""
+    named = set(run(["git", "for-each-ref", "--format=%(objectname)"], cwd=cwd, check=False).stdout.split())
     # Only a commit this checkout holds can bound the walk; a tip it lacks cannot contain `rev`'s
     # commits as far as this checkout can tell, so --ignore-missing drops it. Asking about a tip the
     # checkout lacks must not fetch it: in a partial clone each such question starts a lazy `git
     # fetch`, and --missing turns that off. A shared checkout was a blob:none clone whose origin
     # advertised 17,690 refs, and on 2026-12-07 a `git cat-file` over them started one fetch about
     # every 40 s and rm ran 16 min without ending. `--not` does not reach revisions read from
-    # --stdin, so each one carries its own `^`.
-    beyond = run(
-        ["git", "rev-list", "-1", "--missing=allow-promisor", "--ignore-missing", rev, "--stdin"],
-        cwd=cwd, check=False, input="".join(f"^{sha}\n" for sha in sorted(advertised)),
-    )
-    if beyond.returncode != 0:
-        return (beyond.stderr.strip().splitlines() or ["git rev-list failed"])[0]
-    if not beyond.stdout.strip():
-        return ""
-    if unread:
-        return "cannot read " + "; ".join(unread)
+    # --stdin, so each one carries its own `^`. The commits a local ref names go first: the
+    # checkout has each one, so no lookup misses, and one of them holds `rev` as a rule.
+    for advertised in (remotes.shas & named, remotes.shas - named):
+        if not advertised:
+            continue
+        beyond = run(
+            ["git", "rev-list", "-1", "--missing=allow-promisor", "--ignore-missing", tip or rev, "--stdin"],
+            cwd=cwd, check=False, input="".join(f"^{sha}\n" for sha in sorted(advertised)),
+        )
+        if beyond.returncode != 0:
+            return (beyond.stderr.strip().splitlines() or ["git rev-list failed"])[0]
+        if not beyond.stdout.strip():
+            return ""
+    if remotes.unread:
+        return "cannot read " + "; ".join(remotes.unread)
     return "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
 
 
-def unpushed_work(ws: Path) -> str:
+def unpushed_work(ws: Path, remotes: RemoteRefs | None = None) -> str:
     """What THIS tree holds that no remote has, as one line; empty when nothing.
 
     Scoped to the tree's own HEAD on purpose. A worktree shares the source's refs, and the
@@ -355,7 +490,7 @@ def unpushed_work(ws: Path) -> str:
     found: list[str] = []
     if status.stdout.strip():
         found.append(f"{len(status.stdout.strip().splitlines())} uncommitted paths")
-    why = not_on_a_remote(ws, "HEAD")
+    why = not_on_a_remote(ws, "HEAD", remotes)
     if why:
         branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ws, check=False).stdout.strip()
         found.append(f"commits on {branch or 'a detached HEAD'}: {why}")
@@ -427,7 +562,11 @@ def classify(child: Path) -> dict[str, Any]:
         # <src>/.git/worktrees/<id> -> <src>
         info["source"] = gitdir.parents[2] if gitdir and len(gitdir.parents) > 2 else gitdir
         if gitdir is None or not gitdir.exists():
-            info["broken"] = f"its source checkout {info['source']} is gone"
+            gone = info["source"] is None or not info["source"].exists()
+            info["broken"] = (
+                f"its source checkout {info['source']} is gone" if gone
+                else f"its registration {gitdir} in {info['source']} is gone"
+            )
         return info
     if dot.is_dir():
         info["kind"] = "shared-clone" if alt.is_file() else "clone"
@@ -482,6 +621,38 @@ def commit_of(cwd: Path, rev: str) -> str | None:
         ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"], cwd=cwd, check=False
     )
     return res.stdout.strip() if res.returncode == 0 else None
+
+
+def origin_branch(source: Path, branch: str) -> str | None:
+    """Origin's BRANCH fetched into the source, as its remote-tracking ref; None when origin lacks it.
+
+    Asked of origin itself: the source's `refs/remotes/origin/<branch>` is its memory of origin,
+    absent for a branch pushed since its last fetch and stale for one origin has deleted. A
+    source with no origin has no branch there. An origin that cannot be read is refused: a new
+    branch from the default base would then be a guess, and the one this replaced.
+    """
+    if run(["git", "remote", "get-url", "origin"], cwd=source, check=False).returncode != 0:
+        return None
+    ref, tracking = f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"
+    # ls-remote matches a pattern against the end of each ref name, so the match is made exact below.
+    listed = run(["git", "ls-remote", "origin", ref], cwd=source, check=False)
+    if listed.returncode != 0:
+        why = (listed.stderr.strip().splitlines() or ["git ls-remote failed"])[0]
+    elif not any(line.split("\t", 1)[-1] == ref for line in listed.stdout.splitlines()):
+        return None
+    else:
+        # A full ref name as the refspec's source: under fetch.prune git deletes the destination of
+        # a short-named one instead of updating it (shims/git).
+        fetched = run(["git", "fetch", "--quiet", "origin", f"+{ref}:{tracking}"], cwd=source, check=False)
+        if fetched.returncode == 0:
+            return tracking
+        why = (fetched.stderr.strip().splitlines() or ["git fetch failed"])[0]
+    die(
+        f"cannot read branch {branch!r} from origin: {why}\n"
+        f"  A new branch would start at origin's default branch even if origin has {branch!r}.\n"
+        f"  Pass --base to say where it starts, or try again when origin can be read."
+    )
+    raise AssertionError("die() does not return")
 
 
 def start_branch(checkout: Path, dest: Path, branch: str, start: list[str]) -> None:
@@ -624,7 +795,6 @@ def cmd_new(args: argparse.Namespace) -> int:
             die(f"jj workspace add failed in {source}:\n{res.stderr.strip()}")
         made = "jj workspace" if args.base is None else f"jj workspace on {args.base}"
     else:
-        base = args.base or default_base(source, jj)
         branch = args.branch or name
         tip = commit_of(source, f"refs/heads/{branch}")
         # An existing branch is checked out as it is, so an explicit base it is not at would be dropped.
@@ -637,12 +807,21 @@ def cmd_new(args: argparse.Namespace) -> int:
                     f"branch {branch!r} already exists in {source} at {tip[:12]}, not at --base {args.base}.\n"
                     f"  Drop --base to check that branch out as it is, or name a new branch with --branch."
                 )
+        # Without --base, a branch origin has is checked out as origin has it, as --independent does.
+        tracking = origin_branch(source, branch) if tip is None and args.base is None else None
         add = ["git", "worktree", "add"]
-        add += [str(dest), branch] if tip is not None else ["-b", branch, str(dest), base]
+        if tip is not None:
+            add += [str(dest), branch]
+        elif tracking is not None:
+            add += ["--track", "-b", branch, str(dest), tracking]
+        else:
+            add += ["-b", branch, str(dest), args.base or default_base(source, jj)]
         res = run(add, cwd=source, check=False)
         if res.returncode != 0:
             die(f"git worktree add failed:\n{res.stderr.strip()}")
         made = f"worktree on branch {branch}"
+        if tracking is not None:
+            made += f", tracking origin/{branch} at {(commit_of(dest, 'HEAD') or '?')[:12]}"
 
     files = tree_size(dest)
     after_source = object_bytes(git_dir(source))
@@ -654,10 +833,12 @@ def cmd_new(args: argparse.Namespace) -> int:
         print(f"  its objects are its own: {human(object_bytes(dest / '.git'))}; nothing is shared,")
         print("  and nothing breaks if the source goes.")
     else:
+        # `rm <repo> <name>` looks under the workspaces roots only, where a --path tree need not be.
+        rm = shlex.quote(str(dest.absolute())) if args.path else f"{Path(args.repo).name} {name}"
         print(
             f"  objects stay in {git_dir(source)} ({human(after_source)} of objects); this tree holds none of them.\n"
             f"  Remove or move that checkout and this tree stops working — `agent-workspace list` says so.\n"
-            f"  When the work ends: agent-workspace rm {Path(args.repo).name} {name}"
+            f"  When the work ends: agent-workspace rm {rm}"
         )
     print(str(dest))
     return 0
@@ -684,6 +865,12 @@ def cmd_list(args: argparse.Namespace) -> int:
         mark = "" if repo_dir.parent == default else f"   [legacy root; new trees go under {default}]"
         print(f"{repo_dir}{mark}")
         for child in children:
+            if child.name.startswith(TRASH):
+                print(
+                    f"  {'unfinished-rm':<17} {child.name}  an rm stopped while it deleted these files;\n"
+                    f"    `agent-workspace rm {repo_dir.name} {child.name.removeprefix(TRASH)}` finishes it"
+                )
+                continue
             info = classify(child)
             extra = ""
             if info["kind"] in ("clone", "jj-clone"):
@@ -721,70 +908,436 @@ def cmd_list(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- rm
 
 
-def registered_worktrees(source: Path) -> set[str]:
-    listing = run(["git", "worktree", "list", "--porcelain"], cwd=source, check=False).stdout
-    return {line.removeprefix("worktree ").strip() for line in listing.splitlines() if line.startswith("worktree ")}
+def trash_path(dest: Path) -> Path:
+    """Where `rm` moves the tree at DEST before it deletes the files; DEST when it is that already."""
+    return dest if dest.name.startswith(TRASH) else dest.with_name(TRASH + dest.name)
 
 
-def lock_reason(source: Path, dest: Path) -> str | None:
-    """Why git holds THIS worktree locked: "" for a lock without a reason, None when unlocked.
+def delete_files(trash: Path, again: str) -> None:
+    """Delete the tree `rm` moved to TRASH; nothing there is nothing to do."""
+    if not os.path.lexists(trash):
+        return
+    print(f"agent-workspace: deleting {trash}; if this stops before it ends, `{again}` finishes it", flush=True)
+    try:
+        # The .git entry goes last. In a directory without one, git walks up to whatever repository
+        # holds it, so a command a session still runs in this tree would act on that repository.
+        if trash.is_dir() and not trash.is_symlink():
+            for child in trash.iterdir():
+                if child.name == ".git":
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        shutil.rmtree(trash)
+    except OSError as error:
+        # A second rm of the same workspace can have deleted the same files first.
+        if os.path.lexists(trash):
+            die(f"could not delete {trash}: {error}\n  Fix the reason above, then `{again}` finishes it.")
 
-    Matched by real path, as `git worktree remove` finds the tree, so this is the lock on the
-    registration git would remove.
+
+def set_aside(dest: Path, again: str) -> Path:
+    """Rename the tree at DEST to its trash path, and return that path.
+
+    A rename is one step, so the workspace's path holds the whole tree or nothing. Files an earlier
+    rm left at the trash path are deleted first, before anything of this tree changes.
     """
-    listing = run(["git", "worktree", "list", "--porcelain"], cwd=source, check=False).stdout
+    if dest.is_symlink() or not dest.is_dir():
+        die(f"could not remove {dest}: it is not a directory")
+    trash = trash_path(dest)
+    if trash != dest:
+        delete_files(trash, again)
+        try:
+            dest.rename(trash)
+        except OSError as error:
+            die(f"could not move {dest} aside to {trash} to delete it: {error}\n  Nothing was removed.")
+    return trash
+
+
+def registration(source: Path, dest: Path) -> dict[str, str] | None:
+    """SOURCE's registration of the tree at DEST, as `git worktree list --porcelain` gives it; None
+    when SOURCE registers no tree there.
+
+    Each key is a porcelain attribute (`HEAD`, `branch`, `detached`, `locked`, `prunable`), and its
+    value the rest of the line: "" for a lock without a reason. Matched by real path, as `git
+    worktree remove` finds the tree, so this is the registration git would remove, also once the
+    directory is gone. A listing git cannot give stops rm: no entry in it would then be no answer.
+    """
+    listed = run(["git", "worktree", "list", "--porcelain"], cwd=source, check=False)
+    if listed.returncode != 0:
+        why = (listed.stderr.strip().splitlines() or ["git worktree list failed"])[0]
+        die(f"cannot read the worktrees {source} registers: {why}")
     want = os.path.realpath(dest)
-    for block in listing.split("\n\n"):
+    for block in listed.stdout.split("\n\n"):
         lines = block.splitlines()
-        if not lines or not lines[0].startswith("worktree "):
-            continue
-        if os.path.realpath(lines[0].removeprefix("worktree ")) != want:
-            continue
-        for line in lines[1:]:
-            if line == "locked" or line.startswith("locked "):
-                return line.removeprefix("locked").removeprefix(" ")
-        return None
+        if lines and lines[0].startswith("worktree ") and os.path.realpath(lines[0][len("worktree "):]) == want:
+            return {key: value for key, _, value in (line.partition(" ") for line in lines[1:])}
     return None
 
 
-def forget_registration(source: Path, dest: Path) -> bool:
-    """Remove the source's registration of THIS worktree, and no other.
+def registration_dirs(source: Path, dest: Path) -> list[Path]:
+    """The directories under SOURCE's `.git/worktrees/` whose `gitdir` file names the tree at DEST.
+
+    One registration is one such directory. Matched by real path, as `registration` matches git's
+    listing, so a tree already deleted is found too. An entry another session removes while this
+    reads is skipped.
+    """
+    root = git_dir(source) / "worktrees"
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    want = os.path.realpath(dest)
+    found: list[Path] = []
+    for entry in entries:
+        try:
+            named = Path((entry / "gitdir").read_text().strip())
+        except OSError:
+            continue
+        # Relative to the entry when git writes relative paths (worktree.useRelativePaths).
+        if os.path.realpath((named if named.is_absolute() else entry / named).parent) == want:
+            found.append(entry)
+    return found
+
+
+def forget_registration(source: Path, dest: Path) -> None:
+    """Remove the source's registration of THIS worktree, and no other, by hand.
 
     `git worktree prune` is what git offers here, and it is refused in an agent session
     (shims/git, AGENTC-431) because from inside a box every other box's worktree looks missing
-    and a prune deletes live registrations — it did so 17 times on 2026-09-26. One registration
-    is one directory under `.git/worktrees/` whose `gitdir` file names this tree, so removing
-    that directory clears this entry and touches nobody else's.
+    and a prune deletes live registrations — it did so 17 times on 2026-09-26. Removing the
+    directory `registration_dirs` finds clears this entry and touches nobody else's.
+    `remove_worktree` falls back to it only when `git worktree remove` reports success and the
+    entry is still there.
     """
-    root = git_dir(source) / "worktrees"
-    if not root.is_dir():
-        return False
-    gone = False
-    for entry in root.iterdir():
-        f = entry / "gitdir"
-        if not f.is_file():
+    for entry in registration_dirs(source, dest):
+        shutil.rmtree(entry, ignore_errors=True)
+
+
+def registering_source(dest: Path) -> Path | None:
+    """The canonical checkout under the source root that registers a git worktree at DEST; None when
+    none does.
+
+    `rm <path>` of a folder already deleted finds its source by the path's parent, `<root>/<repo>/`,
+    and a folder `new --path` made is not there: `~/src/<repo>-<name>` names no repository. Its git
+    registration still names it, so each checkout's `.git/worktrees/` is read, files only: 2.9 s for
+    the 230 checkouts under ~/src on sami-devbox on 2026-12-19. The jj stores are not asked: one
+    `jj workspace list` per store ran past three minutes there the same day, held up by one store. A
+    jj workspace whose git registration is gone too is found by `rm <repo> <name>` under a
+    workspaces root, or removed with `jj workspace forget`.
+    """
+    try:
+        children = sorted(src_root().iterdir())
+    except OSError:
+        return None
+    for checkout in children:
+        if registration_dirs(checkout, dest):
+            return checkout.resolve()
+    return None
+
+
+def jj_workspaces_at(source: Path, dest: Path, *, required: bool) -> list[str]:
+    """The names of the jj workspaces SOURCE's jj store has at DEST; [] for a source without one.
+
+    A workspace's name is not its folder's: `new <repo> <name> --path ~/src/<repo>-<name>` makes the
+    workspace <name> in the folder <repo>-<name>, and `jj workspace forget` of a name jj does not
+    have warns and exits 0. On 2026-12-19 rm forgot the folder's name so, deleted three such folders
+    under ~/src/, and left each workspace and its locked git worktree registered. So the names come
+    from jj, by the root it recorded for each workspace, matched by real path as `registration`
+    matches git's; that finds the workspace of a folder already deleted too. jj records a root for
+    every workspace made since jj 0.38: none of the 236 workspaces of the 36 jj checkouts under ~/src
+    on sami-devbox that jj could list lacked one on 2026-12-19.
+
+    A listing jj cannot give is no answer, and neither is one with a line jj could not render: jj
+    prints `<Error: ...>` in place of a root it cannot read and still exits 0, as jj 0.46.0-sami did
+    for every workspace of a store whose index did not decode, on 2026-12-19. Where the answer
+    decides what rm does to jj (REQUIRED: the folder is a jj workspace, or a forget is being
+    confirmed) that stops rm; for any other tree rm says so and leaves jj as it is.
+    """
+    if not is_jj(source):
+        return []
+    rows, why = jj_roots(source)
+    if not why:
+        want = os.path.realpath(dest)
+        # Only a recorded path can match; a root jj did not record matches nothing.
+        return [name for name, root in rows if root and os.path.realpath(root) == want]
+    if required:
+        die(f"cannot read the jj workspaces {source} has, so rm cannot tell which of them is at {dest}: {why}")
+    print(f"agent-workspace: cannot read the jj workspaces {source} has ({why}); jj is left as it is.")
+    return []
+
+
+def jj_roots(source: Path) -> tuple[list[tuple[str, str]], str]:
+    """Each workspace SOURCE's jj store has, with the root jj recorded for it ("" when jj recorded
+    none), and why jj gave no answer ("" when it did; `jj_workspaces_at` says what counts as none)."""
+    try:
+        listed = run(
+            ["jj", "-R", str(source), "--ignore-working-copy", "workspace", "list",
+             "-T", 'json(name) ++ "\\t" ++ json(root) ++ "\\n"'],
+            check=False,
+        )
+    except OSError as error:  # no jj to run
+        listed = subprocess.CompletedProcess([], 127, "", f"Error: {error}")
+    if listed.returncode != 0:
+        said = listed.stderr.strip().splitlines() or ["jj workspace list failed"]
+        return [], next((line for line in said if line.startswith("Error")), said[0])
+    rows: list[tuple[str, str]] = []
+    for line in listed.stdout.splitlines():
+        name, tab, root = line.partition("\t")
+        if not tab:
             continue
-        if Path(f.read_text().strip()).parent == dest:
-            shutil.rmtree(entry, ignore_errors=True)
-            gone = True
-    return gone
+        try:
+            # json.loads answers Any; as object, only the isinstance checks below let a value in.
+            title, recorded = cast(object, json.loads(name)), cast(object, json.loads(root))
+        except json.JSONDecodeError:
+            return [], f"jj printed {name} {root}"
+        if isinstance(title, str):
+            rows.append((title, recorded if isinstance(recorded, str) else ""))
+    return rows, ""
 
 
-def clear_stale_registration(dests: list[Path], repo_name: str) -> int:
-    """The directory is already gone. Clear the registration it left behind, if any.
+def trees_cut_from(checkout: Path) -> list[str]:
+    """The trees that need CHECKOUT, their source, to keep working: the git worktrees it registers,
+    the jj workspaces its store has at other paths, and the shared clones that borrow its objects
+    (`read_borrowers`). [] for a tree that is no source: in a worktree or a jj workspace, .git and
+    .jj/repo are files.
 
-    `dests` is every path the workspace could be at — one per workspaces root — since a tree
-    deleted by hand under the legacy root left its registration under that path.
+    rm takes a tree away by its path, and `scripts/agent-new` and devbox/sami-devbox.md name one
+    `~/src/<repo>-<N>`. Without its `-<N>` that path is the main checkout, which rm deleted once it
+    was clean and pushed, and with it the objects of every tree cut from it (a reviewer reproduced it
+    for INFRA-9309 on 2026-12-19). A listing git or jj cannot give stops rm as well: an empty one
+    would then be no answer. A jj workspace jj recorded no root for counts as one elsewhere, unless
+    it is `default`, the store's own.
     """
-    source = resolve_source(repo_name) if (src_root() / repo_name).exists() else None
-    for dest in dests:
-        if source is not None and forget_registration(source, dest):
-            print(
-                f"agent-workspace: {dest} was already deleted, and {source} still registered it.\n"
-                f"  That registration is now gone; no other worktree of that checkout was touched."
+    found: dict[str, str] = {}
+    if git_dir(checkout).is_dir():
+        listed = run(["git", "worktree", "list", "--porcelain"], cwd=checkout, check=False)
+        if listed.returncode != 0:
+            why = (listed.stderr.strip().splitlines() or ["git worktree list failed"])[0]
+            die(f"cannot read the worktrees {checkout} registers, so rm cannot tell whether other trees need it: {why}")
+        worktrees = [line[len("worktree "):] for line in listed.stdout.splitlines() if line.startswith("worktree ")]
+        for path in worktrees[1:] + read_borrowers(checkout):  # the first is the checkout itself
+            found[os.path.realpath(path)] = path
+    if (checkout / ".jj" / "repo").is_dir():
+        rows, why = jj_roots(checkout)
+        if why:
+            die(f"cannot read the jj workspaces {checkout} has, so rm cannot tell whether other workspaces need it: {why}")
+        own = os.path.realpath(checkout)
+        for name, root in rows:
+            if root and os.path.realpath(root) != own:
+                found[os.path.realpath(root)] = root  # a colocated workspace's git worktree, listed once
+            elif not root and name != "default":
+                found[f"jj:{name}"] = f"the jj workspace {name}, whose path jj did not record"
+    return sorted(found.values())
+
+
+def jj_folder_workspace(dest: Path) -> list[str]:
+    """The jj workspace the folder at DEST is, by the name its own working copy records, while jj
+    still has that workspace; [] once jj has forgotten it.
+
+    `jj_workspaces_at` finds a workspace by the root jj recorded, and a folder moved by hand, or
+    made before jj 0.38 recorded roots, is not at it. In a scratch repository on 2026-12-19 rm took
+    a moved jj workspace folder for one jj had forgotten, deleted it, and left the workspace and its
+    locked git worktree registered. So the folder is asked: `@` is its working-copy commit, and
+    `present(@)` is empty once jj has forgotten the workspace. Two names are two workspaces on one
+    commit. A folder jj cannot read (a deletion cut short can take its working copy) is no
+    workspace jj can use; its store, which already listed none at DEST, has the last word, and rm
+    says so.
+    """
+    shown = run(
+        ["jj", "-R", str(dest), "--ignore-working-copy", "log", "--no-graph", "-r", "present(@)",
+         "-T", "json(working_copies.map(|w| w.name()))"],
+        check=False,
+    )
+    held: object = None
+    if shown.returncode != 0:
+        said = shown.stderr.strip().splitlines() or ["jj log failed"]
+        why = next((line for line in said if line.startswith("Error")), said[0])
+    else:
+        try:
+            # json.loads answers Any; as object, only the isinstance checks below let a value in.
+            held = cast(object, json.loads(shown.stdout.strip() or "[]"))
+        except json.JSONDecodeError:
+            pass
+        why = "" if isinstance(held, list) else f"jj printed {shown.stdout.strip()!r}"
+    if why or not isinstance(held, list):
+        print(f"agent-workspace: jj cannot say which workspace the folder {dest} is ({why}).")
+        return []
+    return [name for name in cast(list[object], held) if isinstance(name, str)]
+
+
+def put_back(moved: Path | None, dest: Path) -> str:
+    """Move the tree `set_aside` moved to MOVED back to DEST, and say where it is now."""
+    if moved is None:
+        return "Nothing was at its path."
+    try:
+        moved.rename(dest)
+        return f"The tree is back at {dest}."
+    except OSError as error:
+        return f"The tree is at {moved} and could not go back to {dest}: {error}."
+
+
+def drop_branch(source: Path, branch: str) -> str:
+    """Delete BRANCH in SOURCE; why it stays, as one line, when git refuses."""
+    gone = run(["git", "branch", "-D", branch], cwd=source, check=False)
+    return "" if gone.returncode == 0 else (gone.stderr.strip().splitlines() or ["git branch -D failed"])[0]
+
+
+def remove_worktree(
+    source: Path,
+    dest: Path,
+    reg: dict[str, str] | None,
+    names: list[str],
+    args: argparse.Namespace,
+    remotes: RemoteRefs,
+    again: str,
+) -> int:
+    """Take away the tree at DEST: the jj workspaces SOURCE's jj store has there (NAMES, from
+    `jj_workspaces_at`), the git worktree SOURCE registers there (REG, None when none), the branch it
+    held and its files, in an order that leaves, wherever a run is cut short, what the next `rm`
+    finishes.
+
+    1. What can take long and changes nothing: the remote check for the branch. The check of the
+       tree's HEAD that `unpushed_work` made is the same answer as a rule, and is reused.
+    2. The tree is renamed aside (`set_aside`).
+    3. jj forgets each workspace, by the name jj gave it. With the folder aside, jj has no git
+       worktree to take away and leaves it to step 4. jj is asked again afterwards: a forget that
+       leaves the workspace stops rm, and so does a listing jj cannot give. A forget is not undone
+       when step 4 fails, so a git lock that is no agent add-lock, which step 4 would refuse, stops
+       rm before step 1.
+    4. The registration goes, by `git worktree remove` of the path that is now empty, which then
+       removes only the registration; then at once the branch, which git refuses to delete while a
+       registration holds it. An agent add-lock goes with the registration: two --force are git's
+       way past a lock, and a refusal leaves the lock where it was.
+    5. The files go last. On 2026-12-19 an rm killed at its caller's 300 s limit while `git worktree
+       remove` deleted a 161 MB tree left the directory without its .git file and the registration,
+       add-lock included, in the source. The next rm deleted the directory as a plain one, and `git
+       branch -D` refused the branch the registration still held. A kill in this step now leaves
+       only files nothing registers, under the trash path, and the next rm deletes them.
+
+    DEST may be gone already, or half deleted by an older rm: `finish_removal` and a registered tree
+    without its .git file come here too. When jj refuses in step 3, or git in step 4 for a tree jj
+    has no workspace at, the tree goes back to DEST. Once jj has forgotten the workspace, the tree
+    stays aside, as a run cut short leaves it, for the same rm to finish: back at DEST it would be a
+    folder of a workspace jj no longer has.
+    """
+    lock = reg.get("locked") if reg is not None else None
+    if lock is not None and lock not in ADD_LOCKS:
+        die(
+            f"{source} holds {dest} locked" + (f": {lock}" if lock else "") + ".\n"
+            f"  rm takes off only an agent add-lock; any other lock is someone's claim on the tree, so the\n"
+            f"  tree and its registration stay. If it is yours to remove: git -C {source} worktree unlock {dest}"
+        )
+    # The branch this workspace carried is litter in a checkout every session shares. Delete it only
+    # when a remote already holds every commit on it, which loses nothing. The remotes answer that
+    # (`not_on_a_remote`), not `git branch -d`: -d asks whether the branch is merged into its
+    # upstream or, with none, into the source checkout's HEAD, and the shared checkout sits on a
+    # branch of its own, so -d kept every pushed workspace branch (two on 2026-11-21). git still
+    # refuses -D for a branch checked out in any other worktree, and says so.
+    branch = "" if args.keep_branch or reg is None else reg.get("branch", "").removeprefix("refs/heads/")
+    if branch and commit_of(source, f"refs/heads/{branch}") is None:
+        branch = ""  # unborn, or deleted since: nothing to delete
+    why = not_on_a_remote(source, f"refs/heads/{branch}", remotes) if branch else ""
+    pending = bool(branch) and not why
+
+    moved = set_aside(dest, again) if os.path.lexists(dest) else None
+    if names:
+        forgot = run(["jj", "-R", str(source), "--ignore-working-copy", "workspace", "forget", *names], check=False)
+        kept = names if forgot.returncode != 0 else jj_workspaces_at(source, dest, required=True)
+        if kept:
+            die(
+                f"jj workspace forget {shlex.join(kept)} failed in {source}:\n"
+                f"  {forgot.stderr.strip() or 'jj still has the workspace'}\n"
+                f"  {put_back(moved, dest)} Fix the reason above, then run `{again}` again."
             )
+        print(f"agent-workspace: forgot the jj workspace {', '.join(names)} in {source}")
+    if reg is not None:
+        remove = ["git", "worktree", "remove", "--force", *(["--force"] if lock is not None else []), str(dest)]
+        res = run(remove, cwd=source, check=False)
+        # At once, so a kill here cannot leave a branch that no registration names for a later rm to
+        # find. git refuses while the registration stands, so a refusal is tried again once it is
+        # surely gone.
+        if res.returncode == 0 and pending:
+            why = drop_branch(source, branch)
+            pending = bool(why)
+        left = registration(source, dest)
+        if left is not None and res.returncode == 0:
+            forget_registration(source, dest)
+            left = registration(source, dest)
+        if left is not None:
+            state = (f"jj has forgotten its workspace, so the tree stays at {trash_path(dest)}." if names
+                     else put_back(moved, dest))
+            die(
+                f"git worktree remove failed in {source}:\n"
+                f"  {res.stderr.strip() or res.stdout.strip() or 'it left the registration in place'}\n"
+                f"  {state} {source} still registers it. Fix the reason above, then run\n"
+                f"  `{again}` again."
+            )
+        if pending:
+            why = drop_branch(source, branch)
+        print(
+            f"agent-workspace: removed the registration of {dest} in {source};\n"
+            f"  no other worktree of that checkout was touched."
+        )
+        if branch and why:
+            print(f"agent-workspace: branch {branch} is kept in {source}: {why}")
+        elif branch:
+            print(f"agent-workspace: deleted branch {branch} in {source} (a remote has all of it)")
+    delete_files(trash_path(dest), again)
+    print(f"agent-workspace: removed {dest}")
+    return 0
+
+
+def source_of(repo_name: str) -> Path | None:
+    """The canonical checkout of REPO_NAME under the source root; None when there is none."""
+    checkout = src_root() / repo_name
+    return checkout.resolve() if (checkout / ".git").is_dir() else None
+
+
+def left_at(source: Path | None, dest: Path) -> tuple[dict[str, str] | None, list[str]]:
+    """What SOURCE still has at DEST: its git registration (None when none) and its jj workspaces."""
+    if source is None:
+        return None, []
+    return registration(source, dest), jj_workspaces_at(source, dest, required=False)
+
+
+def registered_at(
+    dest: Path, repo_name: str, whole_path: bool
+) -> tuple[Path | None, dict[str, str] | None, list[str]]:
+    """The checkout that still has a workspace at DEST, with what it has there (`left_at`); None for
+    the checkout when none has one.
+
+    It is `<src>/<REPO_NAME>` for a workspace under a workspaces root. A path given whole
+    (WHOLE_PATH: `rm <path>`) names its source so only there; elsewhere the source is the checkout
+    `registering_source` finds.
+    """
+    source = source_of(repo_name)
+    reg, names = left_at(source, dest)
+    if reg is None and not names and whole_path:
+        source = registering_source(dest)
+        reg, names = left_at(source, dest)
+    return (source if reg is not None or names else None), reg, names
+
+
+def finish_removal(candidates: list[Path], repo_name: str, args: argparse.Namespace, again: str) -> int:
+    """Nothing is at the workspace's path. Finish what an earlier rm, or a plain deletion, left
+    behind: the source's jj workspace and git registration of the tree, the branch it held, and the
+    files an rm moved aside (`set_aside`).
+
+    `candidates` is every path the workspace could be at, one per workspaces root, since a tree
+    deleted by hand under the legacy root left its registration under that path. The source is the
+    checkout `registered_at` finds.
+    """
+    for dest in candidates:
+        source, reg, names = registered_at(dest, repo_name, args.name is None)
+        if source is not None:
+            print(f"agent-workspace: {dest} was already deleted, and {source} still registered it.")
+            return remove_worktree(source, dest, reg, names, args, RemoteRefs(), again)
+        if os.path.lexists(trash_path(dest)):
+            delete_files(trash_path(dest), again)
+            print(f"agent-workspace: finished removing {dest}")
             return 0
-    die(f"no such workspace: {dests[0]}")
+    die(f"no such workspace: {candidates[0]}")
     return 1
 
 
@@ -795,99 +1348,115 @@ def cmd_rm(args: argparse.Namespace) -> int:
         dest = Path(args.repo).expanduser().absolute()
         repo_name = dest.parent.name
         candidates = [dest]
+        named = [str(dest)]
     else:
         # The default root first, then the legacy one: a tree made before the move is still
         # where it was made, and nothing moves it.
         repo_name = Path(args.repo).name
         candidates = [(root / repo_name / args.name).absolute() for root in ws_roots()]
-        dest = next((c for c in candidates if c.exists()), candidates[0])
-    if not dest.exists():
-        return clear_stale_registration(candidates, repo_name)
+        dest = next((c for c in candidates if os.path.lexists(c)), candidates[0])
+        named = [repo_name, args.name]
+    # The command that finishes this removal when it is cut short: the same one.
+    flags = [*(["--force"] if args.force else []), *(["--keep-branch"] if args.keep_branch else [])]
+    again = shlex.join(["agent-workspace", "rm", *named, *flags])
+    if not os.path.lexists(dest):
+        return finish_removal(candidates, repo_name, args, again)
+    if dest.name.startswith(TRASH):
+        # Named itself: what an earlier rm moved aside and did not finish deleting.
+        delete_files(dest, again)
+        print(f"agent-workspace: finished removing {dest}")
+        return 0
+    needed_by = trees_cut_from(dest)
+    if needed_by:
+        shown = "\n".join(f"    {p}" for p in needed_by[:20])
+        if len(needed_by) > 20:
+            shown += f"\n    and {len(needed_by) - 20} more: git -C {dest} worktree list"
+        die(
+            f"{dest} is the checkout {len(needed_by)} other tree(s) are cut from, so nothing was removed:\n"
+            f"  without it each of them breaks. --force does not change this.\n{shown}\n"
+            f"  Name the tree you meant to remove, or remove each of these first (agent-workspace rm <path>)."
+        )
     info = classify(dest)
+    # One reading of the remotes serves both checks: the tree's HEAD, then its branch.
+    remotes = RemoteRefs()
 
     if not args.force:
-        work = unpushed_work(dest) if info["kind"] != "not-a-repository" else ""
+        work = unpushed_work(dest, remotes) if info["kind"] != "not-a-repository" else ""
         if work:
             die(
                 f"{dest} holds work its remote does not have ({work}).\n"
                 f"  Push it, or pass --force to remove it anyway."
             )
 
-    # `git worktree prune` is refused in an agent session (shims/git, AGENTC-431): from inside a
-    # box every other box's worktree looks missing, so a prune deletes live registrations. So a
-    # worktree is taken away by `git worktree remove`, which removes its own registration, and
-    # the result is read back rather than assumed.
     if info["kind"] == "worktree" and info["source"] and info["source"].exists():
         source = info["source"]
-        branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=dest, check=False).stdout.strip()
-        remove = ["git", "worktree", "remove", "--force", str(dest)]
-        # An agent add-lock on this tree is this tool's to take off, in a session or outside one,
-        # where the shim sees no session and git would refuse. A second --force is git's way past a
-        # lock: the lock goes with the registration, and stays on when git refuses the removal for
-        # another reason. Any other lock stands; git's refusal names it.
-        if lock_reason(source, dest) in ADD_LOCKS:
-            remove.insert(-1, "--force")
-        res = run(remove, cwd=source, check=False)
-        if res.returncode != 0:
+        reg = registration(source, dest)
+        if reg is not None:
+            return remove_worktree(source, dest, reg, jj_workspaces_at(source, dest, required=False), args, remotes, again)
+        if info["store"] is not None and info["store"].exists():
             die(
-                f"git worktree remove failed in {source}:\n"
-                f"  {res.stderr.strip() or res.stdout.strip()}\n"
-                f"  The tree is still there. Do not just delete the directory: the registration in\n"
-                f"  {source}/.git/worktrees would stay behind. Fix the reason above and run this again."
+                f"{source} registers no worktree at {dest}: its registration {info['store']} names another\n"
+                f"  path, so the tree was moved without `git worktree move`. `git -C {dest} worktree repair`\n"
+                f"  points it here; then run `{again}` again."
             )
-        if str(dest) in registered_worktrees(source):
-            forget_registration(source, dest)
-        if str(dest) in registered_worktrees(source):
-            die(f"{source} still registers {dest} after the remove; look in {git_dir(source)}/worktrees")
-        print(f"agent-workspace: removed the worktree and its registration in {source}")
-        # The branch this workspace carried is litter in a checkout every session shares. Delete
-        # it only when a remote already holds every commit on it, which loses nothing. The remotes
-        # answer that (`not_on_a_remote`), not `git branch -d`: -d asks whether the branch is merged
-        # into its upstream or, with none, into the source checkout's HEAD, and the shared checkout
-        # sits on a branch of its own, so -d kept every pushed workspace branch (two on 2026-11-21).
-        # git still refuses -D for a branch checked out in any worktree, and says so.
-        if branch and not args.keep_branch:
-            why = not_on_a_remote(source, f"refs/heads/{branch}")
-            if not why:
-                gone = run(["git", "branch", "-D", branch], cwd=source, check=False)
-                why = "" if gone.returncode == 0 else (gone.stderr.strip().splitlines() or ["git branch -D failed"])[0]
-            if why:
-                print(f"agent-workspace: branch {branch} is kept in {source}: {why}")
-            else:
-                print(f"agent-workspace: deleted branch {branch} in {source} (a remote has all of it)")
-        return 0
+        # Its registration is gone, so git cannot read the tree, and `unpushed_work` saw nothing.
+        if not args.force:
+            die(
+                f"{dest} is a worktree {source} no longer registers ({info['store']} is gone), so git cannot\n"
+                f"  read it and rm cannot tell whether it holds work no remote has. Look at its files, then\n"
+                f"  pass --force to delete it."
+            )
 
     if info["kind"] == "jj-workspace" and info["source"] and info["source"].exists():
         source = info["source"]
-        res = run(["jj", "-R", str(source), "workspace", "forget", dest.name], check=False)
-        if res.returncode != 0:
+        names = jj_workspaces_at(source, dest, required=True)
+        # A folder whose store is gone (`classify` calls it broken) is no workspace jj can still have.
+        held = [] if names or info["broken"] else jj_folder_workspace(dest)
+        if held:
+            name = shlex.quote(held[0]) if len(held) == 1 else f"<whichever of {', '.join(held)} it is>"
+            repair = f" and `git -C {dest} worktree repair`" if (dest / ".git").is_file() else ""
             die(
-                f"jj workspace forget {dest.name} failed in {source}:\n"
-                f"  {res.stderr.strip()}\n"
-                f"  The directory is left in place; a plain deletion would leave the workspace in\n"
-                f"  that store's op log and its git worktree registered."
+                f"{dest} is the jj workspace {' or '.join(held)} of {source}, which jj records at another path\n"
+                f"  or at none: the folder was moved, or copied. rm forgets a jj workspace only at the path jj\n"
+                f"  records, so nothing was removed. If no other folder is that workspace, run\n"
+                f"  `jj -R {source} workspace forget {name}`{repair}, then `{again}`.\n"
+                f"  If another folder is it, this one is a copy: delete it by hand."
             )
-        shutil.rmtree(dest, ignore_errors=True)
-        print(f"agent-workspace: forgot the jj workspace in {source} and removed {dest}")
-        return 0
+        if not names:
+            print(f"agent-workspace: {source} has no jj workspace at {dest} any more; jj has nothing to forget.")
+        reg = registration(source, dest) if git_dir(source).is_dir() else None
+        return remove_worktree(source, dest, reg, names, args, remotes, again)
+
+    if info["kind"] not in ("clone", "shared-clone"):
+        # What a removal or a deletion cut short leaves, and `classify` names otherwise: a worktree
+        # without its .git file (`git worktree remove`, which deletes the files before the
+        # registration, killed), a jj workspace without its .jj/repo pointer (a "jj-clone" to
+        # `classify`), or one whose pointer no longer reaches its store. In a scratch repository on
+        # 2026-12-19 rm deleted a jj workspace folder whose .jj/repo was gone as a plain directory and
+        # left its jj workspace and its locked git worktree registered.
+        home, reg, names = registered_at(dest, repo_name, args.name is None)
+        if home is not None:
+            print(
+                f"agent-workspace: {dest} is not a whole workspace any more, and {home} still registers it:\n"
+                f"  a removal stopped part way."
+            )
+            return remove_worktree(home, dest, reg, names, args, remotes, again)
 
     if info["broken"] and info["kind"] == "worktree":
         print(
-            f"agent-workspace: {dest} is a worktree whose source checkout is gone, so no source\n"
-            f"  holds a registration to clear; removing the directory is the whole job."
+            f"agent-workspace: {dest} is a worktree nothing registers ({info['broken']}),\n"
+            f"  so removing the directory is the whole job."
         )
     source = info["source"] if info["kind"] == "shared-clone" else None
     removed = os.path.realpath(dest) if source is not None else None
-    try:
-        shutil.rmtree(dest)
-    except OSError as error:
-        die(f"could not remove {dest}: {error}")
+    trash = set_aside(dest, again)
     if source is not None:
         borrowers = read_borrowers(source)
         kept = [p for p in borrowers if os.path.realpath(p) != removed]
         if kept != borrowers:
             write_borrowers(source, kept)
             print(f"agent-workspace: dropped {dest} from {borrowers_file(source)}")
+    delete_files(trash, again)
     print(f"agent-workspace: removed {dest}")
     return 0
 
@@ -907,14 +1476,16 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument(
         "--branch",
         help="branch to check out or create (default: the workspace name). Honored by a Git worktree, "
-        "--separate-repo and --independent, which checks out origin's branch of that name, tracking it, "
-        "when no --base is given. Refused for a jj workspace, which has no current branch: set a bookmark "
-        "in it after",
+        "--separate-repo and --independent. Without --base, a Git worktree checks out a local branch of "
+        "that name as it is, else origin's, tracking it (it asks origin, and refuses when it cannot read "
+        "it); --independent checks out origin's, tracking it; a branch origin lacks starts at the default "
+        "--base. Refused for a jj workspace, which has no current branch: set a bookmark in it after",
     )
     n.add_argument(
         "--base",
         help="commit a new branch starts at. Git worktree: resolved in the source (default: origin's "
-        "default branch); refused when the branch already exists and is not at it. "
+        "default branch, or origin's tip of a branch origin has); refused when the branch already exists "
+        "and is not at it. "
         "--separate-repo: resolved in the source (default: source HEAD). --independent: resolved in the "
         "new clone as a commit (a full sha the clone lacks is fetched from origin), a tag, origin/<x> or a "
         "branch on origin (default: origin's default branch). jj workspace: a jj revision, the parent of "
@@ -936,7 +1507,9 @@ def main(argv: list[str] | None = None) -> int:
     ls.add_argument("repo", nargs="?", help="only this repository's children")
     ls.set_defaults(func=cmd_list)
 
-    r = sub.add_parser("rm", help="remove a workspace, and its registration in the source")
+    r = sub.add_parser(
+        "rm", help="remove a workspace and its registration in the source; run it again to finish one cut short"
+    )
     r.add_argument("repo", help="repository name, or the workspace path when name is omitted")
     r.add_argument("name", nargs="?", help="workspace name")
     r.add_argument("--force", action="store_true", help="remove it even when it holds unpushed work")

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Arm the 5-minute off-box watch of sami-devbox (scripts/devbox-offbox-watch).
 #
-# Standalone installer (like omp-root-hang-watch.sh) — not sourced by install.sh. Run it on a
+# Standalone installer — not sourced by install.sh. Run it on a
 # machine that is NOT the one being watched; today that is sami-rocqperf.
 #
 # Why this exists: on 2026-11-04 sami-devbox stalled from about 16:40Z and needed a cloud reset at

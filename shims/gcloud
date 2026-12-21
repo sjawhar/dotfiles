@@ -508,7 +508,7 @@ agent_context() {
 # processes blocked on that disk (46 at 08:50Z), and this shim logged 2,000-4,200 `database is
 # locked` lines an hour. So an agent session's gcloud runs with CLOUDSDK_CONFIG at
 # $AGENT_SESSION_SCRATCH/gcloud: the session's own scratch directory (scripts/agent-session;
-# devbox/session-scratch-reap removes it when the session ends), seeded from ~/.config/gcloud at the
+# devbox/session-scratch-reap removes it once the session is gone), seeded from ~/.config/gcloud at the
 # session's first call by scripts/gcloud-session-config. An agentbox session has no such scratch;
 # its copy is at $XDG_RUNTIME_DIR/gcloud-session/<the session its marker names>/gcloud, seeded from
 # the host's ~/.config/gcloud that the box binds: boxes were 76 of about 120 processes still writing

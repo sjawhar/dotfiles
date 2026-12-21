@@ -236,6 +236,102 @@ if [[ -f "$session_env" && -O "$session_env" ]]; then
     fi
 fi
 
+# The secrets-broker route (AGENTC-393), where the shell that started this session lacks it.
+# A session proves the machine's identity to the broker and trades it for the token its Envoy
+# hub and Dispatch requests carry; without AGENT_SECRETS_MACHINE_IDENTITY the client trades
+# nothing and says nothing about it (`brokerRouteConfigured`,
+# packages/envoy-client/src/broker-credential.ts in sjawhar/legion), so every such request goes
+# unauthenticated. The route is in /etc/profile.d/agent-secrets.sh, which ONLY A LOGIN SHELL
+# reads: on 2026-12-16 two sessions launched from the tmux server of 2026-11-25, whose shells
+# never sourced it, had sent 149 credential-less messages to the hub in a day, while the ~30
+# sessions launched from login shells on the same machine all carried tokens
+# (dispatch://INFRA-7414). So the route is read from the file here
+# (agent-secrets/machine-route.sh: the machine's env.local, else that profile file), for every
+# launcher, whatever shell is above it.
+#
+# Each setting is filled on its own, and never over a value the session already has: the
+# caller's, or one the machine-local env file above set. The two sign-in client settings are one
+# setting here, filled together only where both are missing: a client id with another client's
+# secret file would be refused at the issuer, where a session given one of the two is told at
+# once that it needs both. Before, this step ran only for a session with no identity, and the env
+# file sets the identity and its audience: on 2026-12-18 two sessions launched from a shell that
+# never read the profile file got no sign-in client, and a client that finds a person signed in
+# here but no sign-in client refuses the trade, so the session's Envoy connection had no token
+# and the session received nothing.
+#
+# A session that proves another identity than the file's gets nothing from it, the sign-in client
+# included: a box or a pod (AGENT_SECRETS_KEY_DIR names its own key, and the host's sign-in client
+# never goes into one, agent-secrets/AGENTS.md), a test, a caller trading as another machine, or
+# one of another identity kind. AGENT_SECRETS_URL is left out on purpose: on a machine with the
+# agent-secrets helper, scripts/agent-secrets-session sources agent-secrets/broker-url.sh, which
+# owns that rule and records DOTFILES_AGENT_SECRETS_URL, so a changed broker.env still reaches the
+# session. session_env in scripts/agentbox passes a box its own route (box_broker_route), from the
+# same reader.
+route_reader="$DOTFILES_DIR/agent-secrets/machine-route.sh"
+if [[ -n "${AGENT_SECRETS_KEY_DIR:-}" ]]; then
+    : # A box or a pod: its key directory is its identity, and it takes none of the host's route.
+elif [[ ! -r "$route_reader" ]]; then
+    # A checkout always has it; a tree that does not, or holds it unreadable, is a fixture or a
+    # broken install, and the session starts with the route it was handed, as it did before this
+    # step existed. Only a session with no identity at all is told: it has no broker identity.
+    if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ]]; then
+        printf 'agent-session: %s is missing or unreadable; this session gets no secrets-broker identity\n' "$route_reader" >&2
+    fi
+else
+    # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+    . "$route_reader"
+    declare -A route=()
+    while IFS= read -r route_line; do
+        route["${route_line%%=*}"]="${route_line#*=}"
+    done < <(machine_broker_route)
+    unset -f machine_broker_route
+    route_signin=""
+    [[ -n "${AGENT_SECRETS_SIGNIN_CLIENT_ID:-}${AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE:-}" ]] || route_signin=1
+    if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" \
+        || "$AGENT_SECRETS_MACHINE_IDENTITY" == "${route[AGENT_SECRETS_MACHINE_IDENTITY]:-}" ]]; then
+        for route_name in "${!route[@]}"; do
+            case "$route_name" in
+                AGENT_SECRETS_URL) continue ;;
+                AGENT_SECRETS_SIGNIN_CLIENT_ID | AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE)
+                    [[ -n "$route_signin" ]] || continue ;;
+            esac
+            if [[ -z "${!route_name:-}" ]]; then
+                export "${route_name}=${route[$route_name]}"
+            fi
+        done
+    fi
+    unset route route_line route_name route_signin
+fi
+unset route_reader
+
+# A box enrolled as this session cannot trade the machine's identity under the session's name.
+# agentbox enrolls a box whose omp session it knows with that session's id (enroll_key, `enroll
+# --session-id`), and the broker then holds the name for the person whose machine login enrolled
+# the box ("a person's own box": namePrincipal in packages/envoy/internal/cipher/enroll/enroll.go,
+# cybermonklabs/legion). The route above trades the VM's own Google identity, a principal of the
+# machine, so the broker refuses every such trade under that name invalid_grant ("The session
+# name '<id>' belongs to another identity"); with NATS_AUTH=broker the session then opens no relay
+# subject and is gone from Envoy. Sessions 01a24c64 and 01a27705 dropped out that way on
+# 2026-12-18, when their boxes' in-place restarts first gave their omp this route (the machine's
+# agent-session/env added it on 2026-12-17). A box has no credential of the person, so such a
+# session presents no broker credential, as every box session did before the route reached boxes.
+# agentbox writes the session's id to the key dir's enrollment-session when it enrolls the box
+# under that id (enroll_attempts). A box can write that file itself, and doing so only takes its
+# own session's credential away.
+if [[ -n "${AGENTBOX_BOX:-}" && -n "${AGENT_SECRETS_KEY_DIR:-}" && -n "${DISPATCH_SESSION_ID:-}" ]]; then
+    enrolled_session_file="$AGENT_SECRETS_KEY_DIR/enrollment-session"
+    enrolled_session=""
+    if [[ -f "$enrolled_session_file" && ! -L "$enrolled_session_file" ]]; then
+        IFS= read -r enrolled_session <"$enrolled_session_file" 2>/dev/null || true
+    fi
+    if [[ -n "$enrolled_session" && "$enrolled_session" == "$DISPATCH_SESSION_ID" ]]; then
+        unset AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE \
+            AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT
+        export NATS_AUTH=none
+    fi
+    unset enrolled_session_file enrolled_session
+fi
+
 # Scratch and language caches on the big disk, where this machine has one (dispatch://INFRA-613).
 # Root holds every session's transcript, so a root that fills wedges the whole box, and on
 # 2026-10-27 it filled in 5h41m - not from one writer, but from thousands of tool runs writing
@@ -248,10 +344,10 @@ fi
 # has the directory only as the root-owned parent of a path it was given under it, so this block runs
 # there but every mkdir in it fails, and CARGO_HOME, TMPDIR and GOTMPDIR stay as the box had them.
 #
-# TMPDIR is per session and removed when the session ends: the directory is named for this
-# shell's pid, which is the agent's own pid (every hop from here is an exec), and
-# devbox/session-scratch-reap.service removes a directory no live process holds. A nested launch
-# inherits the session's directory rather than making one that outlives it.
+# TMPDIR is per session: the directory is named for this shell's pid, which is the agent's own pid
+# (every hop from here is an exec), and devbox/session-scratch-reap, which an agent runs by hand,
+# removes a directory no live process holds once the session is gone. A nested launch inherits the
+# session's directory rather than making one that outlives it.
 #
 # On sami-devbox TMPDIR, GOTMPDIR, the session's TMPDIR and the Go build and uv caches go to the
 # local-SSD scratch, /mnt/scratch/<user>, which devbox/gce-disks makes at every boot with the same

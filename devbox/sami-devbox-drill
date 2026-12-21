@@ -53,15 +53,16 @@ note() { echo "$(stamp) note $*"; }
 status() { gcloud compute instances describe "$VM" --zone "$ZONE" --project "$PROJECT" --format='value(status)' 2>&1; }
 
 # ddpup: Datadog through pup with the service token and nothing else (agent-infra
-# monitoring/README.md, "Applying", says why), the token read as dev-sjawhar@, never a person's
-# login, and kept out of every command line.
+# monitoring/README.md, "Applying", says why), the token taken from the secrets broker's
+# DATADOG_SERVICE_ACCESS_TOKEN on Sami's approval, since dev-sjawhar@ is no intended reader of the
+# Secret Manager copy (agent-infra dispatch://INFRA-9214), and kept out of every command line.
 ddpup() (
-    t=$(gcloud secrets versions access latest --secret datadog-service-access-token --project "$PROJECT") || exit 1
-    [ -n "$t" ] || exit 1
     d=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$d"' EXIT
     unset DD_API_KEY DD_APP_KEY PUP_MOCK_SERVER
-    PUP_CONFIG_DIR=$d DD_ACCESS_TOKEN=$t DD_SITE=us3.datadoghq.com pup --no-agent "$@"
+    agent-secrets DATADOG_SERVICE_ACCESS_TOKEN --reason "sami-devbox-drill: the drill's Datadog reads (dispatch://INFRA-993)" -- \
+        env PUP_CONFIG_DIR="$d" DD_SITE=us3.datadoghq.com sh -c \
+        '[ -n "$DATADOG_SERVICE_ACCESS_TOKEN" ] || exit 1; DD_ACCESS_TOKEN=$DATADOG_SERVICE_ACCESS_TOKEN exec pup --no-agent "$@"' ddpup "$@"
 )
 monitor_json() { ddpup monitors search --query "\"$MONITOR_NAME\"" 2>/dev/null | jq -c --arg n "$MONITOR_NAME" '[.. | objects | select(.name? == $n)] | first // empty'; }
 
@@ -217,12 +218,12 @@ drill_silence() {
     # The downtime mutes the production monitor for the drill only: its state still moves, which
     # is what A6 reads, but it makes no event and posts nothing to #fleet-alerts.
     body="$(jq -nc --argjson id "$id" --arg end "$(date -u -d '+75 minutes' +%FT%TZ)" \
-        '{data: {type: "downtime", attributes: {scope: "*", monitor_identifier: {monitor_id: $id}, schedule: {end: $end}, message: "INFRA-993 step 2 drill: box-monitor suspended on purpose; the box-health lead reads the result from the drill log."}}}')"
+        '{data: {type: "downtime", attributes: {scope: "*", monitor_identifier: {monitor_id: $id}, schedule: {end: $end}, message: "INFRA-993 step 2 drill: box-monitor suspended on purpose; the box owner (the cloud fan, in #fleet-alerts) reads the result from the drill log."}}}')"
     # stdout only: pup's warnings on stderr are not JSON.
     if dt="$(ddpup downtime create --file <(printf %s "$body") 2>/dev/null | jq -r '.data.id // empty')" && [[ -n "$dt" ]]; then
         ok "Datadog downtime $dt on monitor $id for 75 minutes"
     else
-        fail "could not create a downtime on monitor $id: the alert will post to #fleet-alerts; stop and tell the box-health lead first"
+        fail "could not create a downtime on monitor $id: the alert will post to #fleet-alerts; stop and say so in #fleet-alerts for the box's owner (the cloud fan) first"
         ddpup monitors delete "$twin" -y >/dev/null 2>&1
         return
     fi

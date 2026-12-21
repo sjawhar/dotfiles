@@ -206,7 +206,7 @@ describe("read list", () => {
 	});
 
 	test("URLs pass", async () => {
-		expect(await g().fire("read", { path: "skill://dispatch" })).toBeUndefined();
+		expect(await g().fire("read", { path: "skill://using-dispatch" })).toBeUndefined();
 		expect(await g().fire("read", { path: "https://example.com/" })).toBeUndefined();
 	});
 

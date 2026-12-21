@@ -84,6 +84,32 @@ ensure_json() {
     jq "$transform" "$file" > "$tmp" && mv "$tmp" "$real"
 }
 
+# Write $3 and a newline, as root, with mode $2, to a new file in $1's directory, and print its
+# path. The caller moves it over $1 (one rename, so no reader sees half a file) or removes it.
+stage_root_file() {
+    local path="$1" mode="$2" content="$3" dir staged
+    dir="${path%/*}"
+    if [[ ! -d "$dir" ]]; then
+        sudo install -d -m 0755 "$dir" || return 1
+    fi
+    staged="$(sudo mktemp "$dir/.${path##*/}.XXXXXX")" || return 1
+    if ! printf '%s\n' "$content" | sudo tee "$staged" >/dev/null || ! sudo chmod "$mode" "$staged"; then
+        sudo rm -f -- "$staged"
+        return 1
+    fi
+    printf '%s\n' "$staged"
+}
+
+# Replace $1 with $3 and a newline, mode $2, as root, in one rename.
+write_root_file() {
+    local staged
+    staged="$(stage_root_file "$@")" || return 1
+    if ! sudo mv -f -- "$staged" "$1"; then
+        sudo rm -f -- "$staged"
+        return 1
+    fi
+}
+
 # Installs the sysctl.d file $1 at $2 and applies it, for a role installer that sets kernel values
 # (installers/docker.sh's conntrack step, devbox/gce-host.sh's pipe limit); $3 is the key $1 must
 # set. $2 is replaced unless it holds $1 byte for byte, so a file written there by hand is replaced
@@ -279,13 +305,30 @@ user_unit_stopped_on_purpose() {
         "$remedy arms it again."
 }
 
+# Run `systemctl ARGS`, saying on stderr what it said there. On failure that is one line: LABEL, the
+# command, its exit status, and its stderr (lines joined with "; "), so a caller that keeps the line
+# can tell which command failed and why. Returns systemctl's exit status. Its stdout is not kept.
+systemctl_reporting() {
+    local label="$1" err status=0
+    shift
+    err="$(systemctl "$@" 2>&1 >/dev/null)" || status=$?
+    if ((status)); then
+        echo "$label: systemctl $* exited $status${err:+: ${err//$'\n'/; }}" >&2
+    elif [[ -n "$err" ]]; then
+        printf '%s\n' "$err" >&2
+    fi
+    return "$status"
+}
+
 # Arm the systemd user timer <name> whose units are <unit-dir>/<name>.service and
 # <unit-dir>/<name>.timer in ~/.dotfiles: link both into ~/.config/systemd/user,
 # enable and start the timer, and prove systemd scheduled it. The links come from
 # ~/.dotfiles, not DOTFILES_DIR, so a unit armed from a workspace checkout does
 # not point into a directory that will be removed. A timer someone stopped on purpose
-# stays stopped, and the run says so (user_unit_stopped_on_purpose). Returns 1 on any
-# refusal or failure; an installer keeps its own preconditions (its script, its tools).
+# stays stopped, and the run says so (user_unit_stopped_on_purpose). Returns non-zero on any
+# refusal or failure: a systemctl step that fails returns its exit status, after one stderr line
+# naming the command, that status and its stderr (systemctl_reporting); anything else returns 1.
+# An installer keeps its own preconditions (its script, its tools).
 arm_user_timer() {
     local dir="$1" name="$2" suffix listed
     local units="$HOME/.dotfiles/$dir"
@@ -317,14 +360,18 @@ arm_user_timer() {
     for suffix in service timer; do
         ensure_link "$units/$name.$suffix" "$HOME/.config/systemd/user/$name.$suffix" || return 1
     done
-    systemctl --user daemon-reload || return 1
-    systemctl --user enable --now "$name.timer" || return 1
+    systemctl_reporting "$name" --user daemon-reload || return
+    systemctl_reporting "$name" --user enable --now "$name.timer" || return
     # Prove the timer is actually scheduled. `enable --now` on a timer whose unit
     # fails to load still exits 0 on some systemd versions, which would leave the
     # installer claiming an armed timer that never runs. Captured before the grep:
     # under pipefail, `grep -q` quitting at the row can SIGPIPE systemctl's footer
     # write and fail a timer that did register (seen 2026-09-30).
-    listed="$(systemctl --user list-timers --all "$name.timer")" || return 1
+    listed="$(systemctl --user list-timers --all "$name.timer")" || {
+        local status=$?
+        echo "$name: systemctl --user list-timers --all $name.timer exited $status" >&2
+        return "$status"
+    }
     grep -q -- "$name" <<<"$listed" || {
         echo "$name: timer did not register; see systemctl --user status $name.timer" >&2
         return 1
@@ -368,32 +415,100 @@ arm_user_service() {
     echo "$name: armed (running, $(systemctl --user show -p MainPID --value "$name.service"))"
 }
 
+# links_to LINK TARGET: status 0 when LINK is a symlink that leads to TARGET: both resolved as far
+# as they go (a relative link from its own directory, every alias on the way), whether or not TARGET
+# is still there; 1 when it does not; 2, said, when either cannot be resolved, which keeps the link
+# and fails the caller.
+links_to() {
+    local link target
+    [[ -L "$1" ]] || return 1
+    if ! link="$(realpath -m -- "$1")" || ! target="$(realpath -m -- "$2")" || [[ -z "$link" || -z "$target" ]]; then
+        echo "links_to: cannot resolve $1 or $2; the link stays" >&2
+        return 2
+    fi
+    [[ "$link" == "$target" ]]
+}
+
 # Disarm the systemd user timer <name> that arm_user_timer armed from <unit-dir> in ~/.dotfiles:
 # disable and stop the timer (a run under way ends by itself), remove the timer's and the
-# service's links from ~/.config/systemd/user, and reload. Only a link that points at this
-# repository's unit is touched: a unit of the same name from anywhere else is not this one. A
-# machine that never armed the timer changes nothing and prints nothing. Same refusal as
-# arm_user_timer inside an agentbox, for the same reason. Returns 1 on any failure.
+# service's links from ~/.config/systemd/user, and reload. Only a link that leads to this
+# repository's unit is touched (links_to): a unit of the same name from anywhere else is not this
+# one. A timer whose unit file this repository has since removed is taken back too: `disable` needs
+# the file's [Install] section, so the timer is stopped and the links `enable` made in the .wants
+# directories, those that lead to this unit, are removed by hand. The service's .wants links go
+# before its own link, since one made through that link leads to this unit only while it stands. A
+# service whose unit file this repository has removed keeps its links while it still runs, and this
+# returns 1 naming it: stopping it is a person's call. A machine that never armed the
+# timer changes nothing and prints nothing. Same refusal as arm_user_timer inside an agentbox, for
+# the same reason. Returns 1 on any failure.
 disarm_user_timer() {
-    local dir="$1" name="$2" suffix link removed=0
-    local links="$HOME/.config/systemd/user"
+    local dir="$1" name="$2" link wants state removed=0 hit
+    local -a service_links=()
+    local links="$HOME/.config/systemd/user" unit="$HOME/.dotfiles/$1/$2"
     if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
         echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
         echo "  Run $0 from a host shell instead." >&2
         return 1
     fi
     link="$links/$name.timer"
-    if [[ -L "$link" && "$(readlink -- "$link")" == "$HOME/.dotfiles/$dir/$name.timer" ]]; then
+    hit=0
+    links_to "$link" "$unit.timer" || hit=$?
+    ((hit != 2)) || return 1
+    if ((hit == 0)); then
         echo "$name: timer was $(systemctl --user is-enabled "$name.timer" 2>&1 || true)/$(systemctl --user is-active "$name.timer" 2>&1 || true); disarming it"
-        systemctl --user disable --now "$name.timer" || return 1
-    fi
-    for suffix in timer service; do
-        link="$links/$name.$suffix"
-        if [[ -L "$link" && "$(readlink -- "$link")" == "$HOME/.dotfiles/$dir/$name.$suffix" ]]; then
-            rm -- "$link" || return 1
-            echo "$name: removed $link"
-            removed=1
+        if [[ -e "$link" ]]; then
+            systemctl --user disable --now "$name.timer" || return 1
+        else
+            # An answer that is none of systemd's states (the manager unreachable, say) keeps every
+            # link, so a later run still finds this timer and tries again.
+            state="$(systemctl --user is-active "$name.timer" 2>/dev/null)" || true
+            case "$state" in
+                active | activating | deactivating | reloading | refreshing)
+                    systemctl --user stop "$name.timer" || return 1 ;;
+                inactive | failed) ;;
+                *)
+                    echo "$name: cannot tell whether $name.timer runs (is-active said '$state'); leaving its links" >&2
+                    return 1 ;;
+            esac
+            for wants in "$links"/*.wants/"$name.timer"; do
+                hit=0
+                links_to "$wants" "$unit.timer" || hit=$?
+                ((hit != 2)) || return 1
+                ((hit == 0)) || continue
+                rm -- "$wants" || return 1
+                echo "$name: removed $wants"
+            done
         fi
+    fi
+    link="$links/$name.timer"
+    hit=0
+    links_to "$link" "$unit.timer" || hit=$?
+    ((hit != 2)) || return 1
+    if ((hit == 0)); then
+        rm -- "$link" || return 1
+        echo "$name: removed $link"
+        removed=1
+    fi
+    for link in "$links"/*.wants/"$name.service" "$links/$name.service"; do
+        hit=0
+        links_to "$link" "$unit.service" || hit=$?
+        ((hit != 2)) || return 1
+        if ((hit == 0)); then service_links+=("$link"); fi
+    done
+    if ((${#service_links[@]})) && [[ ! -e "$unit.service" ]]; then
+        # An answer that is none of systemd's states (the manager unreachable, say) keeps the
+        # links too, so a later run still finds them and tries again.
+        state="$(systemctl --user is-active "$name.service" 2>/dev/null)" || true
+        if [[ "$state" != inactive && "$state" != failed ]]; then
+            echo "$name.service: is ${state:-unknown}, but ~/.dotfiles/$dir no longer has its unit; its links stay until it is stopped" >&2
+            if ((removed)); then systemctl --user daemon-reload || true; fi
+            return 1
+        fi
+    fi
+    for link in "${service_links[@]}"; do
+        rm -- "$link" || return 1
+        echo "$name: removed $link"
+        removed=1
     done
     if ((removed)); then
         systemctl --user daemon-reload || return 1

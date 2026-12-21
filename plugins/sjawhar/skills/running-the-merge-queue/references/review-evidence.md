@@ -30,7 +30,7 @@ Read before you verify READY, and again when a new review artifact appears.
 - Other valid finding: fixed, or a named destination (follow-up PR, existing backlog item, next task of that session) in the thread reply and merge record, thread resolved. "Later" is not a destination.
 - Refuted: the owner's evidence plus independent confirmation, never a silently resolved thread.
 - Human thread: blocking until the human resolves it.
-- One push per review round, not per finding. Never tell an owner to stop pushing a correctness fix. Do not turn a wording change in text that nothing executes, or a change to a finding's disposition reply, into a new review round.
+- Never tell an owner to stop pushing a correctness fix. Do not turn a wording change in text that nothing executes, or a change to a finding's disposition reply, into a new review round.
 
 ## Simplify and the thermonuclear pair
 
@@ -38,7 +38,7 @@ For runtime code, CI configuration, scripts, Dockerfiles and infrastructure, in 
 
 1. Finish the ordinary review rounds.
 2. The owner (under `sdd`, the coordinator) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
-3. The owner (under `sdd`, the coordinator) runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head, as the last review before merge. Both verdicts and dispositions go on the PR.
+3. The owner (under `sdd`, the coordinator) runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head; other reviews of that head, such as the `sdd` final reviewer, may run at the same time. Both verdicts and dispositions go on the PR.
 
 Not per push, not after merge. The only exceptions, none of them a waiver for runtime code:
 

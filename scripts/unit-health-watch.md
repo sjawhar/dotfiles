@@ -1,8 +1,9 @@
 # unit-health-watch
 
-Says when a timer-driven systemd user unit on this box stops doing its job: its runs do not
+Says when a timer-driven systemd unit on this box stops doing its job: its runs do not
 complete, they are killed at their time limit, its timer stopped firing, or one run never ends.
-It only reports. It restarts nothing and changes no unit.
+It discovers user timers and also checks system timers named in the expected list. It only reports;
+it restarts nothing and changes no unit.
 
 Armed by `devbox/install.sh` as the `unit-health-watch` user timer
 (`devbox/unit-health-watch.{service,timer}`), every 5 minutes.
@@ -11,7 +12,7 @@ Armed by `devbox/install.sh` as the `unit-health-watch` user timer
 unit-health-watch --report                          # every timer's reading now
 unit-health-watch --report --at 2026-11-02T11:00Z   # the hour that ended then, from the journal
 unit-health-watch --report --json
-unit-health-watch --dry-run --print-alert           # decide and print; send nothing, write no state
+unit-health-watch --dry-run --print-alert           # decide and print; post nothing, write no state
 ```
 
 ## The incident it is built from
@@ -35,19 +36,22 @@ envoy-role-holder-watch.service         30s  60min   118     0   115     2    1 
 running. By systemd's timestamps of the kill, the hour holds 116 killed runs and 2 that failed on
 their exit code.)
 
+On 2026-12-20 a condition on `agent-clean.service` skipped its runs for 19 hours without an alert,
+even after the hold was ready to be removed. The system timer still fired, and skipped jobs
+produced no start or failure for the old checks to count.
+
 ## What one run does
 
 1. **The list comes from the timers**: `systemctl --user list-timers --all`, plus every enabled
-   timer unit file (which catches an enabled timer that was stopped or never loaded). No unit is
-   named in this script, so a new timer is covered the moment it is loaded.
+   timer unit file (which catches an enabled timer that was stopped or never loaded). The expected
+   list adds its named system timers.
 2. **The period comes from the timer**: `OnUnitActiveSec` or `OnUnitInactiveSec`, or the shortest
-   gap between three elapses of `OnCalendar` (`systemd-analyze calendar --iterations=3`). A timer
-   with only `OnActiveSec`, `OnBootSec` or `OnStartupSec` fires once; it is listed and not judged.
-3. **The counts come from systemd's own records about the unit** (`USER_UNIT=`), never from what
-   the unit prints, in one `journalctl` read for every unit: one hour of them is about a thousand
-   records and 0.1 s here. The units' own output over the same two days is 200,000 records and
-   44 s, so the unit's own line is read only for a unit being reported. One run is one invocation
-   id:
+   gap between three elapses of `OnCalendar` (`systemd-analyze calendar --iterations=3`). A failed
+   calendar calculation is UNKNOWN and does not clear an open condition. A timer with only
+   `OnActiveSec`, `OnBootSec` or `OnStartupSec` fires once; it is listed and not judged.
+3. **The counts come from systemd's own records about the unit**, never from what the unit prints.
+   User-manager records have `USER_UNIT=`; expected system timers use the system journal's
+   `UNIT=` records. Runs are grouped by invocation id; a skipped job can retain an older id:
 
    | Count | journal record |
    | --- | --- |
@@ -63,7 +67,7 @@ their exit code.)
    period, so a unit whose owner says a run may take that long is not read as NO RUN COMPLETED
    while a run is legitimately still inside its `max_run` (box-cleanup, `max_run=4h`, caught 17.6 min in).
 
-## The four conditions judged from a unit
+## The four conditions judged from a discovered user unit
 
 Each is judged on its own, opens and clears on its own, and is said once.
 
@@ -117,40 +121,45 @@ Each is judged on its own, opens and clears on its own, and is said once.
 The four conditions above are judged from a unit, so a timer that is simply **gone** is
 invisible to all of them.
 
-So one plain list, `~/.dotfiles/devbox/expected-timers.txt` (`--expected`), holds the timers
-this box must have: one name per line, a `#` comment saying who owns it, and optional
-`key=value` fields after the name (`owner=`, `max_run=`). Three conditions come from it, each
-said once and cleared on its own:
+The expected list, `devbox/expected-timers.txt` (`--expected`), holds timers this box must have:
+one name per line, a `#` owner comment, and optional `owner=`, `max_run=`, `scope=system`, and `skip_ok=yes`
+fields. The default scope is user; `scope=system` reads the system manager and system journal
+with `sudo -n`. A failed privileged read is **UNKNOWN**, not healthy. Four conditions come from
+the list, each said once and cleared on its own:
 
-- **EXPECTED TIMER MISSING**: the user manager has no such timer (`LoadState=not-found`), or
+- **EXPECTED TIMER MISSING**: the appropriate manager has no such timer (`LoadState=not-found`), or
   it is masked. Nothing starts its service and nothing else would ever say so.
 - **EXPECTED TIMER NOT ENABLED**: the unit file is there but it is not enabled, so the next
   reset of the box loses it, even if it happens to be running now.
 - **EXPECTED TIMER HAS NOT RUN**: it is enabled and has not fired for more than three of its
   own periods. Three, not the two of TIMER STOPPED FIRING, because this is the coarse net for
   a timer that came back wrong, not the fine one for a timer that stops.
+- **NO RUN COMPLETED IN 3 PERIODS**: an enabled, periodic expected timer has no completed run in
+  three periods plus its `max_run` (zero when not specified). Failures do not count as completions.
+  A condition skip counts only when that timer has `skip_ok=yes`, for example the distribution's
+  cache cleaner, which skips when there is no cache to clean. The notice gives the newest skip
+  condition or failure; if no skip line is present, `ConditionResult=no` and its timestamp can
+  supply the reason. This condition is also judged for a service with an `OnFailure=` handler,
+  because a skipped job does not start that handler.
+  The window starts no earlier than the timer's activation, or its first observation when
+  activation is unavailable; the watch remembers that observation in its state. It waits for
+  the full window, and gives a first running service its `max_run`, before opening this condition.
+  An open condition is not cleared while waiting. For a non-oneshot service, `Started` or a
+  reset inactive state alone does not prove completion; an ambiguous state is UNKNOWN.
 
-The cost is one small file read and, only for a name this box does not have enabled, one extra
-`systemctl show`; on a healthy box that call is never made.
+The watch reads a journal window twice as long to find an earlier observation; it counts
+completions only inside the allowed window. A `--report --at` replay uses the journal up to
+that time, but the timer's enabled state and service state are current, not reconstructed.
 
-`installers/expected-timers.sh` is the other half: it links and `enable --now`s every timer in
-the same list, and is safe to run again at any time. A link is not an armed timer, which is
-the whole of what went wrong on 2026-11-04. `installers/expected-timers.sh --check` says what
-is unarmed and changes nothing.
-
-## The streams' standing jobs
-
-`scripts/stream-job` runs each stream's own standing job from a job file the stream owns
-(`scripts/stream-job.md`). This watch reads the same state, `~/.local/state/stream-jobs/<name>/`,
-and says **STREAM JOB NOT FINISHING** when a job has not finished within three times its own
-`every`, naming the owner its job file gives, when it last started and finished, its last exit
-and the last line it printed. It clears on the first run that finishes. The runner itself
-alerts nobody: one voice for a quiet job, and it is this one.
+`installers/expected-timers.sh` links and `enable --now`s user timers in the list; it skips
+system-scope lines and says so. `installers/agent-clean-timer.sh` installs and arms
+`agent-clean.timer`. The expected-timers installer's `--check` reports what is unarmed and changes
+nothing.
 
 ## Units with their own failure handler
 
-A unit whose `OnFailure=` names a handler (omp-session-sql-sweep, omp-login-watch,
-transcript-mirror here) says its own failed runs, so NO RUN COMPLETED and RUNS KILLED are not
+A unit whose `OnFailure=` names a handler (omp-session-sql-sweep and transcript-mirror here)
+says its own failed runs, so NO RUN COMPLETED and RUNS KILLED are not
 judged for it: each failure gets one message, from the handler. Its timer stopping and a run
 that never ends fail nothing and start no handler, so those two are still said. The list comes
 from each service's `OnFailure=` property, not from a list in this script; `--report` marks these
@@ -163,14 +172,14 @@ nobody.
 
 All of one run's news is one message of at most 600 characters:
 
-- `UNIT RUNS NOT COMPLETING on <host>, for the lead-box-health role:` and one item per new condition,
+- `UNIT RUNS NOT COMPLETING on <host>, for the box's owner:` and one item per new condition,
   `<service> <CONDITION> - <why>`; items that do not fit are counted (`N more in the report.`);
   conditions that cleared in the same run follow as `also <service> <CONDITION> cleared after
   <time>`;
-- when the run found nothing about a unit's runs and only something about the expected list or
-  a stream job, the first words are that condition instead, so the reader is not sent to the
-  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box-health
-  lead: <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
+- when the run found nothing about a unit's runs and only something about the expected list,
+  the first words are that condition instead, so the reader is not sent to the
+  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box's owner:
+  <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
   manager has no such timer (not-found); nothing starts its service, and nothing will say so.
   Full report: <path>`;
 - or, when the run only clears, one line: `UNIT HEALTH CLEARED on <host>: <name> <CONDITION>
@@ -189,10 +198,10 @@ A condition that still holds is no new fact and is not said again; a new unit or
 of a unit already open is. A unit whose timer is gone (removed, or a transient timer stopped) has
 its conditions closed with that said.
 
-Volume, replayed: every 5 min over the user journal (2026-11-01 10:50Z to 11-03 03:46Z, 41 h;
-timers' run starts, ends and stops rebuilt from it, a stopped timer taken as disabled), the
-previous version sends 81 messages, 48 a day, and this one 45, 26 a day: 13 → 5 RUN NEVER ENDS,
-17 → 8 NO RUN COMPLETED and 7 → 6 RUNS KILLED (units with an `OnFailure=` handler:
+An earlier version was replayed every 5 min over the user journal (2026-11-01 10:50Z to
+11-03 03:46Z, 41 h; timers' run starts, ends and stops rebuilt from it, a stopped timer taken
+as disabled). It sent 45 messages, 26 a day, against the version before it sending 81, 48 a day:
+13 → 5 RUN NEVER ENDS, 17 → 8 NO RUN COMPLETED and 7 → 6 RUNS KILLED (units with an `OnFailure=` handler:
 omp-session-sql-sweep, transcript-mirror), no repeat after 2 h (7 before), and every message at
 most 600 characters (the previous longest 5,020). In 2026-11-02 14:29Z to 11-03 01:50Z, while
 the previous version ran on the box, the replay gives it 33 messages against the 34 the SRE
@@ -204,10 +213,55 @@ days is said once.
 
 ## Where notices go
 
-The same route as every box watch here (`load-swap-watch.md`, "Where alerts go"):
-`BOX_HEALTH_OWNER` when the service's environment sets it, else the `lead-box-health` role
-(`notifications.role.lead-box-health`), else the SRE session
-(`01a18385-f8c8-74a9-b6ff-694fb5fe87a7`). Agent sessions only, never a person.
+Slack's #fleet-alerts, through `scripts/fleet-alert` beside the script, as program
+`unit-health-watch`: dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack,
+and no alert route names a fan's role. `superfans/alert-areas.yaml` in theorem-labs/agent-infra
+gives the program its fan. The alert sink posts `agent-infra alert from unit-health-watch: <the
+message>`, one line per key and UTC day. A run's message has the key
+`unit-health-watch/<short host>/<UTC run stamp>`, so every message the watch decides to send is
+posted: it says each fact once by itself. A gone session's has
+`unit-health-watch/<short host>/session-gone/<id>`.
+
+The route is fleet-alert's own default, so a machine needs nothing installed for it;
+`FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the service's environment override it.
+fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`; its at most three `gcloud`
+calls have 20 s each, so one post has at most 70 s here.
+
+**Every notice of a run is delivered by 150 s after the run starts**, 30 s inside the unit's 180 s
+`TimeoutStartSec`: a run that systemd kills there writes no state, so its next pass would post the
+same notices again and could be killed the same way. The run's message goes first, and the state is
+written right after it. The gone sessions follow, each in what is left of the 150 s, and each is
+written to the state file the moment it is posted, so a later kill does not post it again. A post
+gets at most what is left, and is not started with less than 10 s left: the log says `COULD NOT
+POST to #fleet-alerts: not tried, <n> s are left of the run's 150 s for its notices, under the 10 s
+it needs, so the next pass says it: <message>`.
+
+A notice that was not tried waits for a later pass: a gone session is not recorded as said, and a
+run's message is kept in the state file with its key (`pending_alerts`), since its news is already
+recorded, and the next pass tries it before its own message, oldest first, inside its own 150 s.
+A clear is a run's message like any other.
+
+The log says what came of each notice that was tried: `told #fleet-alerts: <message>`, or `COULD
+NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
+counts the refusal in its own log. A run's message that was tried and not posted (a failed `gcloud`
+or Pub/Sub call) stays in `pending_alerts` under its own key with a count of failed tries, and is
+tried again on up to three more passes, as one not tried is; a pass that has no time to try it
+counts no try. After its fourth failed try it is dropped, and the log says `dropped the run's
+message <key> after 4 failed tries: <message>`. A post that is taken removes it. A retry under the
+same key is normally not posted twice: the alert sink claims each post as
+`agent-infra/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done
+(agent-infra's `envoy-cluster/alertsink.go`, `programPost` and `own`). It can post twice when a try
+fleet-alert called failed had reached Pub/Sub and the retry is published on another UTC day, or when
+the sink could not save a claim as done or lost Slack's answer. A gone session's
+notice is not counted as said, so the next pass tells it again.
+
+There is no other route. `BOX_HEALTH_OWNER` is no longer read by this watch: a session it named got
+every notice over Envoy, whose send could not be bounded by the run's 150 s, and a box notice goes
+to no Envoy role and no session (dispatch://INFRA-7300's R2). A drop-in that still sets it changes
+nothing, and the watch makes no Envoy request at all.
+
+Until this change the notices went to the Envoy role of the retired box-health lead, which no
+session held, and then to that lead's own session, which had ended (dispatch://INFRA-2397).
 
 ## What it will not catch
 
@@ -218,8 +272,13 @@ The same route as every box watch here (`load-swap-watch.md`, "Where alerts go")
 - **A unit with no timer**: a long-running service, or work started by hand or by another unit.
 - **A run that completes and does nothing useful.** It counts what systemd recorded, not what
   the unit was for; that is each unit's own business.
-- **The journal's horizon.** A daily unit's two-day window is cut short where the user journal
-  starts (about 30 hours back on sami-rocqperf on 2026-11-02).
+- **Repeated condition skips on a timer marked `skip_ok=yes`.** Those skips count as expected
+  outcomes even if the underlying condition later becomes a problem.
+- **System timers not in the expected list.** Only user timers are discovered automatically.
+- **System state without passwordless sudo.** A failed system read is UNKNOWN; the watch cannot
+  determine whether that timer is healthy until access is restored.
+- **The journal's horizon.** If old records have expired, the watch cannot establish an older
+  completion; a timer can be reported as having no recent completion when its journal is incomplete.
 
 ## Sessions nobody will restart
 
@@ -250,14 +309,16 @@ A registered session is gone when both hold:
 `auto_restart` decides nothing here; it decides only whether anything would restart the
 session, and the message says which it was.
 
-Each newly gone id is **one Envoy message naming its id, title, role, last transcript write
-and its `owner_note`** — the promise about to be inherited by nobody, which gets whatever room
-is left of the 600 characters, with the entry file named for the rest and for the resume
-command. It goes to the stream lead the entry names in `lead=` (`notifications.role.<lead>`),
-and to the SRE's session id when it names none: nothing else in an entry says who a session's
-lead is, since `role` is the dead session's *own* role and sending there reaches the session
-that just died. A lead topic nobody holds falls back to the SRE, logged. Whoever owns the
-registry adds `lead=<role>` to an entry to route it straight.
+Each newly gone id is **one notice naming its id, title, its own role and the `lead=` its entry
+names, its last transcript write and its `owner_note`** — the promise about to be inherited by
+nobody, which gets whatever room is left of the 600 characters, with the entry file named for the
+rest and for the resume command. It is posted in #fleet-alerts like every notice here, under its
+own key. The role and the `lead=` are named so that whoever reads it can hand it on, and neither
+is where it goes: `role` is the dead session's *own* role, so sending there reaches the session
+that just died, and a `lead=` names a standing lead's role, and those leads are retired
+(dispatch://INFRA-2397). A notice that could not be posted is not counted as said, so the next pass
+tells it again. The sink posts one line per key and UTC day, so a session that dies twice in one
+day is posted once.
 
 An id that comes back — written again, or held again — clears, so a later death is said again.
 A `fuser` that cannot run (no passwordless sudo, no binary, a timeout) answers nothing and no

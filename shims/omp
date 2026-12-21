@@ -87,6 +87,17 @@ mise_paths() {
 # may give omp a HOME of its own (shims/tests/test_shim_moved_home.py).
 _omp_self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
 DOTFILES_DIR="${DOTFILES_DIR:-${_omp_self%/shims/*}}"
+# An agent box shares its machine's ~/.omp (scripts/agentbox binds it), so the paths a launch there
+# writes into it below, SAMI-RULES.md's link and the skill directories of config.scopes.<context>.yml,
+# must be paths the machine has. In a box (AGENTBOX_BOX, which session_env in scripts/agentbox sets)
+# a launch therefore takes the checkout this file is in, which scripts/agentbox binds at the machine's
+# own path and puts first on PATH, whatever DOTFILES_DIR says. The box image's omp launcher (devpods/
+# in theorem-labs/sami) sets DOTFILES_DIR to the image's copy, /opt/sami/dotfiles, for the box's omp
+# and every process it starts. At 22:00:57Z on 2026-12-20 an omp started there pointed both files at
+# that copy, which only boxes have, and every session on sami-devbox lost Sami's rules and its skills
+# until a host launch wrote them back at 22:03:15Z. To try another checkout's shim in a box, run that
+# checkout's shims/omp.
+[[ -z "${AGENTBOX_BOX:-}" ]] || DOTFILES_DIR="${_omp_self%/shims/*}"
 
 # mise's environment for this directory. A session keeps the PATH it started with, so a PATH can
 # still name the install dir of an older pin; mise puts the current pin's dir in its place. A pin
@@ -137,16 +148,6 @@ overlay="$DOTFILES_DIR/omp/config.yml"
 case ":${PI_CONFIG_FILES:-}:" in
     *":$overlay:"*) ;;
     *) export PI_CONFIG_FILES="$overlay${PI_CONFIG_FILES:+:$PI_CONFIG_FILES}" ;;
-esac
-
-# omp/config.transcript.yml turns the full transcript back on for each new launch, which runs the
-# pinned omp. It is not in config.yml because every running session watches config.yml and
-# rebuilds its transcript when that key changes; one on an older release would rebuild its whole
-# history with the old code. The file's header says when it goes.
-transcript_overlay="$DOTFILES_DIR/omp/config.transcript.yml"
-case ":$PI_CONFIG_FILES:" in
-    *":$transcript_overlay:"*) ;;
-    *) export PI_CONFIG_FILES="${PI_CONFIG_FILES/"$overlay"/"$overlay:$transcript_overlay"}" ;;
 esac
 
 # installers/omp-embed.sh runs one embedding server per machine and records its URL. Pointed at
@@ -539,6 +540,7 @@ scope_build() { # scope_build AGENT_DIR CONTEXT HOST OVERLAY
         dirs="(load(strenv(SCOPE_LOCAL)).skills.customDirectories // []) + $dirs"
     fi
     [[ -f "$SCOPE_PROFILE" ]] && dirs+=' + (load(strenv(SCOPE_PROFILE)).skills.customDirectories // [])'
+    # shellcheck disable=SC2016 # a yq expression: $m is yq's, not the shell's
     [[ -f "$SCOPE_POOLS" ]] && dirs+=' + [load(strenv(SCOPE_POOLS)).sources[] | select(.omp != false)
             | select(((" " + (.marketplace // "-none-") + " ") as $m | strenv(SCOPE_SKIPPED) | contains($m)) | not)
             | (.ompSkillsDir // (strenv(SCOPE_DOTFILES) + "/" + .root + "/skills"))]'

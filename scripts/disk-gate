@@ -16,6 +16,8 @@
 #
 # A reservation expires after RESERVE_TTL_S (default 2 h), so a lane that dies
 # does not hold space for ever. `reserve` prints why it refused, with numbers.
+# With no --mount the mount is DISK_GATE_MOUNT, else /mnt/nvme; the ledgers are in
+# DISK_GATE_STATE. A machine whose disk is elsewhere sets both (Sami's pods: /work).
 #
 # What a reservation costs. `df` already shows the bytes a lane has written, so
 # the gate counts only the part of a reservation not yet written: <gib> minus
@@ -28,15 +30,14 @@
 # each process in the caller's tree from /proc/<pid>/io (write_bytes minus
 # cancelled_write_bytes). Each later call adds up the growth over the tree as it
 # is then. /proc/<pid>/io counts writes to every file system, so a process
-# counts only when its writes are bound to this mount, by the st_dev test of
-# disk-fill-watch's mount_evidence(), made strict: its cwd is on the mount, and
-# it holds no directory and no file open for writing on another disk-backed file
-# system. That test sees only what a process has open when it is read, so the
-# measured figure is also capped by how far free space on the mount has fallen:
-# one holder's by the fall since it reserved, all holders' together by the fall
-# since the oldest of them reserved. A holder whose process is gone, or that the
-# gate cannot read, is counted at its full size, so a wrong guess makes the gate
-# stricter, never looser.
+# counts only when its writes are bound to this mount, by a strict st_dev test:
+# its cwd is on the mount, and it holds no directory and no file open for
+# writing on another disk-backed file system. That test sees only what a
+# process has open when it is read, so the measured figure is also capped by how
+# far free space on the mount has fallen: one holder's by the fall since it
+# reserved, all holders' together by the fall since the oldest of them reserved.
+# A holder whose process is gone, or that the gate cannot read, is counted at
+# its full size, so a wrong guess makes the gate stricter, never looser.
 #
 # `--written <gib>` overrides the measurement with the bytes the reserved work
 # now holds on this mount (for example `du -s --block-size=1G` of its output
@@ -53,17 +54,17 @@
 # renewal keeps measuring the process it first recorded while that one lives.
 set -uo pipefail
 
-MOUNT=/mnt/nvme
+MOUNT="${DISK_GATE_MOUNT:-/mnt/nvme}"
 MOUNT_GIVEN=0
 WRITTEN=
 STATE_DIR="${DISK_GATE_STATE:-/mnt/nvme/sami/scratch/disk-gate}"
 RESERVE_TTL_S="${DISK_GATE_TTL:-7200}"
 
 # The floor each mount keeps free after every reservation is honoured. These are
-# the fleet's own numbers: /mnt/nvme's 78 GiB floor is what disk-fill-watch
-# alerts on, and / needs more headroom than its 18 GiB floor because a full root
-# stops every session on the box at once (2026-10-27T00:00:31Z: rsyslog,
-# journald and dockerd's exec went together).
+# the fleet's own numbers: /mnt/nvme's 78 GiB floor is the one disk-fill-watch
+# alerted on until it was retired on 2026-11-09, and / needs more headroom than
+# its 18 GiB floor because a full root stops every session on the box at once
+# (2026-10-27T00:00:31Z: rsyslog, journald and dockerd's exec went together).
 #
 # The floor is room for the writes no reservation covers: every session's
 # transcripts, worktrees and caches on the disk. Those grow with what the disk
@@ -114,8 +115,7 @@ read -r -d '' PROBE_PY <<'PY'
 import math, os, stat, sys
 
 GIB = 1 << 30
-# As disk-fill-watch: a process with more open files than this is not read through, so it
-# does not count.
+# A process with more open files than this is not read through, so it does not count.
 FD_SCAN_LIMIT = 256
 # File systems that hold no disk bytes: a file open there does not take writes off the mount.
 VIRTUAL = {
@@ -202,10 +202,11 @@ def writable(pid, fd):
 def bound(pid, device, kinds):
     """Whether what this process writes lands on `device`, by st_dev through /proc/<pid>/{cwd,fd}.
 
-    disk-fill-watch's mount_evidence() places a writer on a mount when its cwd, a file it has
-    open for writing or a directory it holds is there. Here that is not enough, because a
-    discount for bytes that went to another disk lets the gate pass the floor: the cwd must be
-    on the mount, and no directory or file open for writing may be on another disk.
+    A looser test (the retired disk-fill-watch's mount_evidence()) places a writer on a mount
+    when its cwd, a file it has open for writing or a directory it holds is there. Here that is
+    not enough, because a discount for bytes that went to another disk lets the gate pass the
+    floor: the cwd must be on the mount, and no directory or file open for writing may be on
+    another disk.
     """
     try:
         if os.stat(f"/proc/{pid}/cwd").st_dev != device:

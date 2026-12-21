@@ -17,7 +17,7 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 INSTALLER = DOTFILES / "installers" / "cloudflared.sh"
 LIBRARY = DOTFILES / "installers" / "lib.sh"
-VERSION = "2026.10.7"
+VERSION = "2026.12.0"
 FINGERPRINT = "CC94B39C77AE7342A68B89628A682D308D4E5E73"
 PIN_TEXT = (
     "# Pinned by installers/cloudflared.sh; to upgrade, change VERSION, SHA256_AMD64 and SHA256_ARM64 there.\n"
@@ -102,7 +102,7 @@ if [[ "${CURL_FAILS:-}" == 1 || -z "$output" || -z "$url" ]]; then
     exit 22
 fi
 
-release_url="https://github.com/cloudflare/cloudflared/releases/download/2026.10.7/cloudflared-linux-${FAKE_ARCH}.deb"
+release_url="https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-linux-${FAKE_ARCH}.deb"
 if [[ "$url" == "$release_url" ]]; then
     cp "$CURL_PAYLOAD" "$output"
 elif [[ "$url" == "https://pkg.cloudflare.com/cloudflare-main.gpg" ]]; then
@@ -127,7 +127,7 @@ elif [[ "${1:-}" == -i ]]; then
     if [[ "${DPKG_FAILS:-}" == 1 ]]; then
         exit 1
     fi
-    printf '%s\n' "${DPKG_INSTALLS_VERSION:-2026.10.7}" > "$CF_VERSION_FILE"
+    printf '%s\n' "${DPKG_INSTALLS_VERSION:-2026.12.0}" > "$CF_VERSION_FILE"
 else
     exit 2
 fi''',
@@ -168,7 +168,7 @@ for argument in "$@"; do
         update=1
     elif [[ "$argument" == install ]]; then
         install=1
-    elif [[ "$argument" == cloudflared=2026.10.7 ]]; then
+    elif [[ "$argument" == cloudflared=2026.12.0 ]]; then
         pinned_version=1
     fi
 done
@@ -177,7 +177,7 @@ if (( update )); then
     exit 0
 fi
 if (( install && pinned_version )); then
-    printf "E: Version '2026.10.7' for 'cloudflared' was not found\n" >&2
+    printf "E: Version '2026.12.0' for 'cloudflared' was not found\n" >&2
     exit 100
 fi
 printf 'fake apt-get: unexpected call\n' >&2
@@ -376,7 +376,7 @@ class CloudflaredInstaller(InstallerHarness, unittest.TestCase):
         self.serve_payload(payload)
         self.use_digest("amd64", payload)
 
-        result = self.install(DPKG_INSTALLS_VERSION="2026.11.0")
+        result = self.install(DPKG_INSTALLS_VERSION="2027.1.0")
 
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(f"cloudflared: installed version is not {VERSION}", result.stderr)
@@ -554,10 +554,10 @@ class RealAptKeepsThePin(InstallerHarness, unittest.TestCase):
         # repository. A hostile repository would pad its file to that size.
         (self.repo / "Packages").write_text(
             "Package: cloudflared\n"
-            "Version: 2026.11.0\n"
+            "Version: 2027.1.0\n"
             "Architecture: amd64\n"
             "Maintainer: Cloudflared installer test <test@example.invalid>\n"
-            "Filename: cloudflared_2026.11.0_amd64.deb\n"
+            "Filename: cloudflared_2027.1.0_amd64.deb\n"
             "Size: 1\n"
             "Description: Newer package offered by the local repository\n"
             "\n"
@@ -713,7 +713,7 @@ elif [[ "${1:-}" == -i ]]; then
             "$REAL_DPKG" --force-not-root --root="$REAL_INSTALL_TREE" --log=/dev/null --unpack "$argument"
         fi
     done
-    printf '%s\n' "2026.10.7" > "$CF_VERSION_FILE"
+    printf '%s\n' "2026.12.0" > "$CF_VERSION_FILE"
 else
     exit 2
 fi''',
@@ -763,7 +763,7 @@ if [[ -z "$uri" ]]; then
 fi
 
 "$REAL_DPKG" --force-not-root --root="$REAL_INSTALL_TREE" --log=/dev/null --unpack "${uri#file:}"
-printf '%s\n' "2026.10.7" > "$CF_VERSION_FILE"''',
+printf '%s\n' "2026.12.0" > "$CF_VERSION_FILE"''',
         )
 
     def test_real_apt_fake_passes_apt_failure_status_through(self) -> None:
@@ -810,7 +810,7 @@ printf '%s\n' "2026.10.7" > "$CF_VERSION_FILE"''',
             ["policy", "cloudflared"], self.empty_status, self.empty_preferences
         )
         self.assertEqual(unpinned_policy.returncode, 0, self.output(unpinned_policy))
-        self.assertIn("2026.11.0", unpinned_policy.stdout, self.output(unpinned_policy))
+        self.assertIn("2027.1.0", unpinned_policy.stdout, self.output(unpinned_policy))
 
         self.write_installed_status()
         upgrade_without_pin = self.run_apt(
@@ -818,7 +818,7 @@ printf '%s\n' "2026.10.7" > "$CF_VERSION_FILE"''',
         )
         self.assertEqual(upgrade_without_pin.returncode, 0, self.output(upgrade_without_pin))
         self.assertIn(
-            "Inst cloudflared [2026.10.7] (2026.11.0",
+            "Inst cloudflared [2026.12.0] (2027.1.0",
             upgrade_without_pin.stdout,
             self.output(upgrade_without_pin),
         )

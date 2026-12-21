@@ -30,6 +30,8 @@ from pathlib import Path
 
 import pytest
 
+from gcloud_stub import gcloud_env, published
+
 WATCH_PATH = Path(__file__).resolve().parent.parent / "devbox-offbox-watch"
 SESSION = "01a1a7fc-a94f-72f8-9651-bd5ecd335709"
 RESUME = f"agentbox new --dir /srv/work -- omp --resume {SESSION}"
@@ -103,10 +105,10 @@ class FakeBox:
 
 @pytest.fixture
 def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Run one pass against a stand-in box and collect every Envoy message it sent."""
+    """Run one pass against a stand-in box and collect every notice it sent."""
     sent: list[tuple[str, str]] = []
     monkeypatch.setattr(watch.Reporter, "send",
-                        lambda self, targets, kind, text: sent.append((kind, text)))
+                        lambda self, targets, kind, text, about="": sent.append((kind, text)))
     state_path = tmp_path / "state.json"
 
     def run(live: str, probe: str | None = None, state: dict | None = None,
@@ -115,7 +117,7 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             state_path.write_text(json.dumps(state))
         box = FakeBox(probe if probe is not None else probe_text(), live)
         monkeypatch.setattr(watch, "Remote", lambda *a, **k: box)
-        code = watch.main(["--state", str(state_path), "--sre", "SRE",
+        code = watch.main(["--state", str(state_path), "--owner", "OWNER",
                            "--chief", "CHIEF", *(extra or [])])
         assert code == 0, f"the pass exited {code}"
         return box, sent, json.loads(state_path.read_text())
@@ -266,21 +268,332 @@ def test_every_refusal_prints_one_structured_line_for_a_log_monitor(
     """In the dispatch cluster there is no Envoy client in the pod and its state directory dies
     with the pass, so a refusal that is only an Envoy message reaches nobody. Every message is
     therefore also one `OFFBOX-ALERT <json>` line on stdout, which a log monitor matches and posts
-    to #fleet-alerts and the box-health role (the INFRA lead's call on agent-infra#2194).
+    to #fleet-alerts and the box-health role (the INFRA lead's call on agent-infra#2194). That
+    monitor, agent-infra's monitoring/offboxwatch.go, today sends a notification for each kind of
+    line it matches, at most one per 300 s, to #fleet-alerts and, through the alert sink's
+    box-health route, to INFRA's Legion controller, with the whole line in the pod's log; this
+    script does not change it.
 
     Reporter.send is NOT stubbed here: this is the line itself, not what the refusal decided.
     """
     box = FakeBox(probe_text(), live_text(f"live {SESSION} 0", f"restarting {SESSION} 11"))
     monkeypatch.setattr(watch, "Remote", lambda *a, **k: box)
-    assert watch.main(["--state", str(tmp_path / "state.json"), "--sre", "SRE", "--chief", "CHIEF",
+    assert watch.main(["--state", str(tmp_path / "state.json"), "--owner", "OWNER", "--chief", "CHIEF",
                        "--dry-run"]) == 0
     lines = [line for line in capsys.readouterr().out.splitlines()
              if line.startswith(watch.ALERT_MARKER + " ")]
     assert len(lines) == 1, lines
     alert = json.loads(lines[0][len(watch.ALERT_MARKER) + 1:])
     assert alert["kind"] == "refuse-box-restart"
-    assert alert["targets"] == ["SRE"]
+    assert alert["targets"] == ["OWNER"]
     assert alert["host"] == "sami-devbox"
     assert SESSION in alert["text"] and "11 s into its relaunch" in alert["text"]
     assert alert["iso"].endswith("Z") and alert["dry_run"] is True
     assert box.restarted == []
+
+
+# --- where its notices go -----------------------------------------------------------------------
+
+# The merge train's alarms: LINUX's Legion controller (dispatch://INFRA-2700/spec, R2).
+TRAIN_TOPIC = "notifications.role.legion-linux-controller"
+STALL_REFUSAL_KEY = f"devbox-offbox-watch/sami-devbox/refuse-stall/{SESSION}"
+# A second registered session, for a refusal that is about other sessions.
+OTHER = "01a1b0b0-0000-7000-8000-000000000002"
+# An envoy that records each call and answers as the CLI does. `role --json <role>` reads Envoy's
+# role record: STUB_ENVOY_ROLES holds one `<role> <holder> <holder_state>` line for each role that
+# has a holder, and every other role is refused as the listener refuses it, 404 unclaimed, or with
+# STUB_ENVOY_ROLE_REFUSAL's status. `send` answers with a confirmed receipt.
+ENVOY_STUB = r"""#!/bin/bash
+printf '%s\n' "$*" >>"$STUB_ENVOY_RECORD"
+case "$1" in
+  role)
+    read -r _ holder state < <(grep -- "^$3 " <<<"${STUB_ENVOY_ROLES:-}")
+    if [ -n "$holder" ]; then
+      printf '{\n  "role": "%s",\n  "holder": "%s",\n  "state": "%s",\n  "holder_state": "%s"\n}\n' \
+        "$3" "$holder" "$state" "$state"
+      exit 0
+    fi
+    status="${STUB_ENVOY_ROLE_REFUSAL:-404}"
+    body='{"error":"upstream unavailable"}'
+    [ "$status" = 404 ] && body='{"error":"no holder","reason":"unclaimed"}'
+    printf 'envoy: Envoy at http://127.0.0.1:9020 failed GET /v1/roles/%s: %s\ncurl: (22) The requested URL returned error: %s\n' \
+      "$3" "$body" "$status" >&2
+    exit 1 ;;
+  send) cat >/dev/null; printf '{"event_id": "e1", "topic": "notifications.agent.%s"}\n' "${!#}" ;;
+esac
+"""
+
+
+def unset_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("BOX_HEALTH_OWNER", "OFFBOX_VL_LEAD", "OFFBOX_MERGE_TRAIN_OWNER"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def stand_ins(directory: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """The real Reporter and the real scripts/fleet-alert, with a stand-in gcloud under it and a
+    stand-in envoy: (the gcloud directory gcloud_stub reads, the file the envoy records into)."""
+    unset_targets(monkeypatch)
+    gcloud = directory / "gcloud"
+    for name, value in gcloud_env(gcloud).items():
+        monkeypatch.setenv(name, value)
+    envoy = directory / "envoy"
+    envoy.write_text(ENVOY_STUB)
+    envoy.chmod(0o755)
+    record = directory / "envoy.calls"
+    monkeypatch.setenv("STUB_ENVOY_RECORD", str(record))
+    monkeypatch.setattr(watch, "ENVOY", envoy)
+    return gcloud, record
+
+
+def stalled_pass(directory: Path, monkeypatch: pytest.MonkeyPatch, state: dict | None = None,
+                 probe: str | None = None, live: str | None = None, extra: list[str] | None = None) -> None:
+    """One pass with no chief, whose one notice is the box owner's: by default the refusal of a
+    dead session while the box is in a writeback stall."""
+    if state is not None:
+        (directory / "state.json").write_text(json.dumps(state))
+    box = FakeBox(probe if probe is not None else probe_text(pressure_io_full_avg10="9.4"),
+                  live if live is not None else live_text(f"live {SESSION} 0"))
+    monkeypatch.setattr(watch, "Remote", lambda *a, **k: box)
+    assert watch.main(["--state", str(directory / "state.json"), "--chief", "", *(extra or [])]) == 0
+
+
+def test_the_defaults_post_box_notices_to_fleet_alerts_and_name_no_role_of_a_fan_or_a_lead(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no flag and no environment, the box's notices go to #fleet-alerts and the merge
+    train's to LINUX's controller. No default names a fan's role (dispatch://INFRA-7300's R2) or a
+    standing lead's, which nobody holds since those roles ended (dispatch://INFRA-2397)."""
+    unset_targets(monkeypatch)
+    captured: list[dict] = []
+    monkeypatch.setattr(watch, "run", lambda args: captured.append(vars(args)) or 0)
+    assert watch.main(["--state", str(tmp_path / "state.json")]) == 0
+    [args] = captured
+    assert args["owner"] == "fleet-alerts", args
+    assert args["merge_train_owner"] == TRAIN_TOPIC, args
+    values = [value for value in args.values() if isinstance(value, str)]
+    assert [value for value in values if value.startswith("notifications.role.superfan-")] == [], args
+    assert [value for value in values if "notifications.role." in value and "lead-" in value] == [], args
+
+
+def test_a_box_notice_is_posted_once_to_fleet_alerts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    stalled_pass(tmp_path, monkeypatch)
+    [post] = published(gcloud)
+    notification = post["notification"]
+    assert (notification["program"], notification["key"]) == ("devbox-offbox-watch", STALL_REFUSAL_KEY)
+    assert notification["summary"].startswith("NOT RESTARTED, 1 dead session(s) on sami-devbox: UTIL"), notification
+    assert f"told #fleet-alerts: {notification['summary']}" in capsys.readouterr().out
+    assert not record.exists(), record.read_text()
+    assert not (tmp_path / "undelivered").exists()
+
+
+def test_a_box_notice_that_could_not_be_posted_is_kept_and_logged(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    monkeypatch.setenv("STUB_GCLOUD_PUBLISH_EXIT", "1")
+    stalled_pass(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    refused = ("fleet-alert exited 1: fleet-alert: NOT POSTED: gcloud pubsub topics publish exited 1: ERROR:"
+               " (gcloud.pubsub.topics.publish) PERMISSION_DENIED: the stand-in refused the publish"
+               " (refusal 1 on this machine, counted in ")
+    assert f"COULD NOT POST to #fleet-alerts: {refused}" in out
+    assert "refusals.log): NOT RESTARTED, 1 dead session(s) on sami-devbox" in out
+    assert "told #fleet-alerts" not in out
+    # Handled as an undelivered message: kept under undelivered/, with why, and logged.
+    [kept] = (tmp_path / "undelivered").glob("*-refuse-stall.txt")
+    text = kept.read_text()
+    assert f"#fleet-alerts: {refused}" in text
+    assert "NOT RESTARTED, 1 dead session(s) on sami-devbox" in text
+    assert f"kept at {kept}" in out
+    assert len(published(gcloud)) == 1  # the one publish gcloud refused
+    assert not record.exists(), record.read_text()
+
+
+def test_whatever_becomes_of_the_post_no_box_notice_goes_to_envoy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The control for the old route, the box owner's role over Envoy: whether the post is taken or
+    refused, the stand-in envoy never runs for a box notice."""
+    for code in ("0", "1"):
+        directory = tmp_path / f"publish-exit-{code}"
+        directory.mkdir()
+        gcloud, record = stand_ins(directory, monkeypatch)
+        monkeypatch.setenv("STUB_GCLOUD_PUBLISH_EXIT", code)
+        stalled_pass(directory, monkeypatch)
+        assert [post["notification"]["key"] for post in published(gcloud)] == [STALL_REFUSAL_KEY], code
+        assert not record.exists(), record.read_text()
+
+
+def test_a_notice_about_one_session_is_posted_under_a_key_that_names_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sink posts one line per key and UTC day, so a key of the kind alone would post one
+    session's refusal and drop the next session's that day."""
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    stalled_pass(tmp_path, monkeypatch, probe=probe_text(),
+                 state={"restarts": [], "sessions": {SESSION: {"last_restart": time.time() - 300}}})
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
+    assert not record.exists(), record.read_text()
+
+
+def test_an_owner_given_as_a_session_id_hears_box_notices_over_envoy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    owner = "01a19999-0000-7000-8000-000000000001"
+    monkeypatch.setenv("BOX_HEALTH_OWNER", owner)
+    stalled_pass(tmp_path, monkeypatch)
+    assert published(gcloud) == []
+    assert record.read_text().splitlines() == [f"send --source envoy --message-file - {owner}"]
+    assert not (tmp_path / "undelivered").exists()
+
+
+def test_a_refusal_for_other_sessions_the_same_day_is_a_post_of_its_own(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A notice about several sessions keyed by its kind alone let the sink drop a later episode
+    for other sessions that UTC day. Three episodes of the restart limit: one session, another,
+    then the first again."""
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    for name, session in (("first", SESSION), ("other", OTHER), ("first-again", SESSION)):
+        directory = tmp_path / name
+        directory.mkdir()
+        limited = {"restarts": [{"at": time.time() - 60, "session": f"other-{i}"} for i in range(3)]}
+        stalled_pass(directory, monkeypatch, state=limited, probe=probe_text().replace(SESSION, session),
+                     live=live_text(f"live {session} 0"))
+    limit = "devbox-offbox-watch/sami-devbox/refuse-limit"
+    # Another set is another key; the same set is the same key, which the sink posts once a day.
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"{limit}/{SESSION}", f"{limit}/{OTHER}", f"{limit}/{SESSION}"]
+    assert not record.exists(), record.read_text()
+
+
+def test_a_notice_about_several_sessions_names_their_set_in_any_order() -> None:
+    third = "01a1b0b0-0000-7000-8000-000000000003"
+    both = watch.session_set([SESSION, OTHER])
+    assert both.startswith("2-sessions-"), both
+    assert watch.session_set([OTHER, SESSION, OTHER]) == both
+    assert watch.session_set([SESSION, third]) != both
+    assert watch.session_set([SESSION]) == SESSION
+
+
+@pytest.mark.parametrize("kind", ["report-only", "defer-budget"])
+def test_a_notice_meant_for_every_pass_is_posted_every_pass(
+        kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """report-only and defer-budget name what they hold back on every pass, by design; a key of the
+    kind, or of the same sessions, would let the sink post only the first of the day."""
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    if kind == "defer-budget":
+        monkeypatch.setattr(watch, "budget_left", lambda run_started: 0)
+    passes = (1798000000.0, 1798000300.0)
+    for at in passes:
+        monkeypatch.setattr(watch.time, "time", lambda at=at: at)
+        stalled_pass(tmp_path, monkeypatch, probe=probe_text(),
+                     extra=["--report-only"] if kind == "report-only" else [])
+    stamps = [time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(at)) for at in passes]
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"devbox-offbox-watch/sami-devbox/{kind}/run-{stamp}" for stamp in stamps]
+    assert not record.exists(), record.read_text()
+
+
+# --- a role that nobody holds --------------------------------------------------------------------
+
+# The cloud fan, which owns this watch and sami-devbox's health (dispatch://INFRA-2397), and a
+# session that holds another role.
+FAN = "01a263d1-aa38-73ee-b58a-08e23149d24b"
+HOLDER = "01a23eca-35ba-70ea-88ae-91658b449b9e"
+UNHELD = "role lead-infra has no live holder (unclaimed); its notice goes to superfan-cloud instead"
+
+
+def roles(monkeypatch: pytest.MonkeyPatch, *records: str) -> None:
+    """Envoy's role records, one `<role> <holder> <holder_state>` each; every other role is unclaimed."""
+    monkeypatch.setenv("STUB_ENVOY_ROLES", "\n".join(records))
+
+
+def flap_pass(directory: Path, monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+    """One pass that will not restart SESSION, whose entry names ROLE, because it died again within
+    30 minutes of its restart: a refusal that goes to the box's owner and to the entry's role."""
+    entry = probe_text().replace("title=UTIL\n", f"title=UTIL\nrole={role}\n")
+    stalled_pass(directory, monkeypatch, probe=entry,
+                 state={"restarts": [], "sessions": {SESSION: {"last_restart": time.time() - 300}}})
+
+
+def test_a_role_with_a_live_holder_hears_the_notice_itself(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"linux-baseline {HOLDER} live", f"superfan-cloud {FAN} live")
+    flap_pass(tmp_path, monkeypatch, "linux-baseline")
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
+    assert record.read_text().splitlines() == [
+        "role --json linux-baseline", f"send --source envoy --message-file - {HOLDER}"]
+    out = capsys.readouterr().out
+    assert f"send to notifications.role.linux-baseline confirmed: e1 to notifications.agent.{HOLDER}" in out
+    assert "has no live holder" not in out
+    assert not (tmp_path / "undelivered").exists()
+
+
+def test_a_role_nobody_holds_sends_the_notice_to_superfan_cloud_and_says_so_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """On 2026-12-20 the registry's entries named 24 roles and no session held any of them, so the
+    hub kept nothing of each notice for them. Now the cloud fan hears it, and the log names the
+    unheld role, in one line, so its entry can be corrected."""
+    gcloud, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"superfan-cloud {FAN} live")
+    flap_pass(tmp_path, monkeypatch, "lead-infra")
+    assert [post["notification"]["key"] for post in published(gcloud)] == [
+        f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
+    assert record.read_text().splitlines() == [
+        "role --json lead-infra", "role --json superfan-cloud", f"send --source envoy --message-file - {FAN}"]
+    out = capsys.readouterr().out
+    assert [line.strip() for line in out.splitlines() if "has no live holder" in line] == [UNHELD]
+    assert f"send to notifications.role.lead-infra confirmed: e1 to notifications.agent.{FAN}" in out
+    assert not (tmp_path / "undelivered").exists()
+
+
+def test_a_holder_that_is_not_live_is_no_holder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """The fan watch's rule: a 200 names a live holder only when its holder_state is live."""
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"lead-infra {OTHER} unresponsive", f"superfan-cloud {FAN} live")
+    assert watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
+    assert record.read_text().splitlines()[-1] == f"send --source envoy --message-file - {FAN}"
+    assert (f"role lead-infra has no live holder (its holder {OTHER} is unresponsive); its notice goes to"
+            f" superfan-cloud instead") in capsys.readouterr().out
+
+
+def test_with_superfan_cloud_unheld_too_the_notice_is_kept_and_sent_to_nobody(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch)
+    assert not watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
+    assert record.read_text().splitlines() == ["role --json lead-infra", "role --json superfan-cloud"]
+    [kept] = (tmp_path / "undelivered").glob("*-restart.txt")
+    assert ("notifications.role.lead-infra: role lead-infra has no live holder (unclaimed), and neither"
+            " has superfan-cloud (unclaimed)") in kept.read_text()
+
+
+def test_a_role_read_that_failed_is_no_absence_and_sends_to_nobody(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """A read the listener did not answer about the role says nothing of its holder, so the notice
+    is not moved to the fallback: it is kept, as any undelivered notice is."""
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"superfan-cloud {FAN} live")
+    monkeypatch.setenv("STUB_ENVOY_ROLE_REFUSAL", "500")
+    assert not watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
+    assert record.read_text().splitlines() == ["role --json lead-infra"]
+    out = capsys.readouterr().out
+    assert "has no live holder" not in out
+    assert "send to notifications.role.lead-infra failed: role lead-infra could not be read: exit 1:" in out
+    assert len(list((tmp_path / "undelivered").glob("*-restart.txt"))) == 1
+
+
+def test_a_session_that_two_targets_resolve_to_hears_the_notice_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, record = stand_ins(tmp_path, monkeypatch)
+    roles(monkeypatch, f"superfan-cloud {FAN} live")
+    assert watch.Reporter(tmp_path, False, "sami-devbox").send(
+        ["notifications.role.lead-infra", "notifications.role.superfan-cloud"], "restart", "RESTARTED UTIL")
+    assert [line for line in record.read_text().splitlines() if line.startswith("send ")] == [
+        f"send --source envoy --message-file - {FAN}"]
+    assert not (tmp_path / "undelivered").exists()

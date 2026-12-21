@@ -21,8 +21,7 @@ You make the PR ready; auto-merge (`gh pr merge --auto`) merges it. `ce-babysit-
 - Legion, the daemon that runs Dispatch issues labelled `legion` through phase sessions, merges the PRs it produces (branch `legion/<KEY>`): its merger session merges the head it read. The session that asked Legion for the issue watches and does not merge.
 - After the required checks and review pass, merge instead of pushing more: each push restarts every check. Push first only a fix for a defect that would do harm once merged (wrong behavior, a security hole, bad data), with the other fixes folded in; with no such fix, they go in one follow-up PR.
 
-Read `references/repo-merge-rules.md` before you change an enabled auto-merge, merge in `trajectory-labs-pbc/agent-c`, `cybermonklabs/legion`, `theorem-labs/*` or a repo another person maintains, when GitHub refuses an admin action or an approval, and for a PR that adds or changes a database migration.
-In other repos, their own required checks and reviews decide.
+Read `references/repo-merge-rules.md` before you change an enabled auto-merge, jump or remove a queued PR, merge in a repo another person maintains, when GitHub refuses an admin action or an approval, and for a PR that adds or changes a database migration.
 
 ## 1. Before the watch starts
 
@@ -39,7 +38,7 @@ Invoke `ce-babysit-pr` with posture `target`, and give it "The babysitter's brie
 
 ## 3. One fix round
 
-Fix conflicts, then findings, then CI, and batch the known fixes into one push per round. While the previous head's checks run, push only to fix a red. While a reviewer that must approve this head (a review `pr-gate` tracks) judges it, push nothing; stage on an unpushed child or a scratch copy (`references/history-and-pushes.md`).
+Fix conflicts, then findings, then CI, and push the round as `opening-a-pr`'s step 10 says. While the previous head's checks run, push only to fix a red. While a reviewer that must approve this head (a review `pr-gate` tracks) judges it, push nothing; stage on an unpushed child or a scratch copy (`references/history-and-pushes.md`).
 
 Review findings:
 
@@ -53,7 +52,7 @@ CI:
 
 - Read a red check's log before you act on it. Call a test flaky only when you can name the mechanism. Reproduce a suspected regression and fix real defects. Fix a test that fails at random at its cause; do not rerun, quarantine or narrow lanes past it, or ask the owner which tests to run, since the skipped flake fails the next PR. Rerun only a failure outside every test (a lost runner, a failed download), once, as failed jobs on a run of the current head.
 - At a trajectory trigger (item 6 of "The babysitter's brief" in `references/watchers.md`), name the invariant the next fix restores, or return `needs-human`.
-- Read `references/ci-observation.md` to choose the tests to run before a push, and before you start a CI run by hand.
+- Read `references/ci-observation.md` before you start a CI run by hand.
 
 ## 4. After every push
 

@@ -5,7 +5,7 @@
 // leaves a `compaction-marker` entry recording the context size before and
 // after it.
 //
-// A coordinating session loses its project's goals and Sami's standing rules to a summary
+// A coordinating session loses its project's goals and what Sami asked for to a summary
 // the same way: they arrive over hours as messages, and the summary paraphrases
 // or drops them. Each project keeps them in ONE document (a Dispatch artifact such
 // as dispatch://OSSV/artifact/goals-md, or a file). A session names it in one of
@@ -189,7 +189,7 @@ const GOALS_INLINE_MAX_BYTES = 16 * 1024;
 /** The stream-goals reminder: the goals document itself when it is a small local file, else where to read it. */
 function streamGoalsReminder(goals: string): string {
 	const rules =
-		"It holds this stream's goals and Sami's standing rules. The summary may have dropped or reworded them; " +
+		"It holds this stream's goals and what Sami asked for. The summary may have dropped or reworded them; " +
 		"where the summary and the document differ, the document wins.";
 	const file = goalsFile(goals);
 	if (!file) {

@@ -30,10 +30,12 @@ What one run does:
      any fast-forward or jj move: `scripts/knives-registry-render --if-changed`. It renders
      knives/repos.toml into ~/.config/knives/repos.toml unless the copy is a plain file and the
      record the step wrote at its last render holds the file's sha256, the oh-my-pi workspaces
-     path this run would write and the render script's own sha256, so a merged change to the
-     registry reaches this machine with no person's command, a copy rendered while the big local
-     disk's directory was absent is rendered again once it is there, and a merged change to the
-     render script renders again. A failed render is a condition and stops nothing: the tools
+     path this run would write, the render script's own sha256, the sha256 of the bytes it wrote
+     and the real path of the file it rendered, so a merged change to the registry reaches this
+     machine with no person's command, a copy rendered while the big local disk's directory was
+     absent is rendered again once it is there, and a merged change to the render script renders
+     again. A copy edited by hand since the render last wrote it is never replaced: the render
+     exits 3 with the edit as a diff. A failed render is a condition and stops nothing: the tools
      step still runs. ~/.dotfiles with no scripts/knives-registry-render (a main older than the
      step) or no knives/repos.toml skips it, and an open condition clears. Only ~/.dotfiles
      renders (rule A, below), since every knives on the machine reads the copy: another --repo logs
@@ -1309,10 +1311,13 @@ def run_registry_step(
 
     The render writes the copy when the copy is missing or not a plain file, or when the record it
     wrote beside the copy at its last render does not hold the file's sha256, the oh-my-pi
-    workspaces path this run would write (the big local disk's directory where it exists) and the
-    render script's own sha256. So every run at HEAD runs it, whatever the tools step does: a copy
-    with no record (one only an install wrote) is rendered once, and after that a run renders when
-    the file changed, by any route, or the workspaces path or the render script did. A ~/.dotfiles
+    workspaces path this run would write (the big local disk's directory where it exists), the
+    render script's own sha256, the sha256 of the bytes it wrote and the real path of the file it
+    rendered. So every run at HEAD runs it,
+    whatever the tools step does: a copy with no record (one only an install wrote) is rendered
+    once, and after that a run renders when the file changed, by any route, or the workspaces path
+    or the render script did. A copy edited by hand since that render is never replaced: the render
+    exits 3, which this step judges as the condition, with the edit in its output. A ~/.dotfiles
     with no render script or no knives/repos.toml has nothing to render, so it judges the condition
     and an open one clears. The run's footer names a write of the copy, judged by the copy's inode
     and mtime before and after the render."""

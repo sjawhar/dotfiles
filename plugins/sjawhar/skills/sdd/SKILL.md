@@ -18,7 +18,7 @@ You do not implement, hand the plan to another session, or serialize disjoint wo
 
 ## 1. Adopt the existing work
 
-1. Find the tracker that answers with a command that exits 0, such as `dispatch issue --help` or `gh issue list`. On Dispatch, search for related work first (`dispatch` skill). None reachable: say what failed in one line, work from the repo (checked-in plans and specs, `git log`, the branch diff) and the conversation, and do not skip this step or restart approval.
+1. Find the tracker that answers with a command that exits 0, such as `dispatch issue --help` or `gh issue list`. On Dispatch, search for related work first (`skill://using-dispatch`). None reachable: say what failed in one line, work from the repo (checked-in plans and specs, `git log`, the branch diff) and the conversation, and do not skip this step or restart approval.
 2. Read what is settled and what is really built, and keep an approved design approved: read `references/adopting.md` before you plan.
 3. Carry the decisions and rejections into the plan and every brief they apply to, each with its reason and where it was decided: a worker without them re-proposes what was rejected, and one without the reason cannot tell where a decision stops applying.
 
@@ -52,7 +52,9 @@ Once a slice's tasks are merged into its branch, dispatch `deep` acceptance for 
 
 ## 7. Review, then merge
 
-Run each on the branch tip the one before it left: the final `reviewer`; `ce-simplify-code` once for a runtime change, scoped to the PR's diff (a change it applies is the new head for CI, review and proof); then `thermonuclear-deep-review` and `thermonuclear-code-quality` once at that commit, which you dispatch, and whose findings the final reviewer weighs. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
+Run `ce-simplify-code` once for a runtime change, scoped to the PR's diff, before the reviews (a change it applies is the new head for CI, review and proof); then run the final `reviewer`, `thermonuclear-deep-review` and `thermonuclear-code-quality` at that one head, in parallel. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
+
+The reviewers and the implementer talk to each other; you relay nothing between them. Each review brief names the implementer's agent and the other two reviewers' agents (`write agent://<name>`), and the implementer's brief names the reviewers. The other two send their findings to the final reviewer, which weighs them before it posts its verdict or approves. Each reviewer sends what must change straight to the implementer, as an exact change where it can. The implementer sends each new head straight to the reviewers whose findings it answers, and they judge it themselves. Only the final verdict at the final head, and the gate ledger, come back to you.
 
 Judge the result against the issue's goal and every requirement, not only the plan's scenarios, and say so in each review brief. What passes, and what the `reviewer`'s verdict must hold: `references/review-and-merge.md`, "Judging the result".
 

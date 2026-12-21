@@ -19,9 +19,8 @@
 #     the ssh-agent and gpg-agent directories, and whatever TMP_REAP_KEEP adds);
 #   - no process this script can see holds it: not as cwd, exe or root, not an open fd, not a
 #     mapped file, not a command-line argument, and not named in TMPDIR or AGENT_SESSION_SCRATCH
-#     (devbox/proc-holds.sh, the rule devbox/nvme-cache-cap uses too). One pass over /proc
-#     answers that for every candidate at once - never an lsof per candidate, which walks the
-#     whole tree (skill://disk-hygiene);
+#     (devbox/proc-holds.sh). One pass over /proc answers that for every candidate at once -
+#     never an lsof per candidate, which walks the whole tree (skill://disk-hygiene);
 #   - nothing in it, at any depth, is a unix socket, because a daemon may still be serving it;
 #   - nothing in it, at any depth, belongs to another user. A container that runs as root writes
 #     root-owned files into a directory this user made (/tmp/r22651/.coq-native on 2026-10-30),

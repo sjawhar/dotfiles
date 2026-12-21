@@ -1,0 +1,62 @@
+# The commit identity, for git and through shims/jj for jj. .gitconfig includes this file on every
+# machine (as ~/.dotfiles/identities.gitconfig), and so does a pod of Sami's image, whose dotfiles
+# are at another path (theorem-labs/sami devpods/). The include paths below are relative: git
+# resolves them against this file's own directory, so they work wherever the checkout is.
+#
+# Default identity. Matches jj's user.email so the two tools agree out of the
+# box; per-repo overrides go through `git-identity cm|th`. Tools that commit with
+# plain git (agent worktrees, scripts) inherit this, which is what keeps their
+# commits signed and keeps jj from dropping the signature when it rewrites them.
+# A machine sets its own default in ~/.config/git/identity.gitconfig (below), and
+# in ~/.config/jj/config.toml for jj, so the two tools still agree there.
+[user]
+	email = sami@trajectorylabs.net
+	name = Sami Jawhar
+# This machine's own default identity, if it has one. git reads it after [user]
+# above, so its user.email wins; the includeIf rules below come after it, so
+# they still win; a repository's own config still wins; git skips the file where
+# it is missing, so a machine without it keeps the default above. oryx sets
+# sami@thecybermonk.com there (HOME-216).
+[include]
+	path = ~/.config/git/identity.gitconfig
+# A repository's identity by rule: every clone of it, on every machine, is
+# matched by its remote URL (`hasconfig:`, git 2.36+), and `/**` matches the rest
+# of the URL, `.git` included. jj takes the identity these rules give git:
+# shims/jj passes it on (.jjconfig.toml), and the two must agree, for the
+# reason scripts/git-identity gives.
+# A repo's own `git-identity` still wins.
+#
+# Every theorem-labs repository commits as sami@theorem.dev.
+[includeIf "hasconfig:remote.*.url:https://github.com/theorem-labs/**"]
+	path = theorem-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:https://*@github.com/theorem-labs/**"]
+	path = theorem-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:git@github.com:theorem-labs/**"]
+	path = theorem-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:ssh://git@github.com/theorem-labs/**"]
+	path = theorem-identity.gitconfig
+# Every cybermonklabs and sjawhar repository without a local identity override
+# commits as sami@thecybermonk.com. The bracket classes match the owner in any case,
+# and the second https rule matches a URL with a user part.
+# These come after the theorem-labs rules: where two includes set user.email the
+# later one wins, so a checkout with a remote in both organizations commits as
+# cybermonk. git has no condition on a remote's pushurl, so a checkout that
+# fetches from theorem-labs and pushes to cybermonklabs commits as
+# sami@theorem.dev; on a machine with the leak check installed, its scan of
+# author and committer lines is what refuses that push.
+[includeIf "hasconfig:remote.*.url:https://github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
+	path = cybermonk-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:https://*@github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
+	path = cybermonk-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:git@github.com:[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
+	path = cybermonk-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:ssh://git@github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
+	path = cybermonk-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:https://github.com/[Ss][Jj][Aa][Ww][Hh][Aa][Rr]/**"]
+	path = cybermonk-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:https://*@github.com/[Ss][Jj][Aa][Ww][Hh][Aa][Rr]/**"]
+	path = cybermonk-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:git@github.com:[Ss][Jj][Aa][Ww][Hh][Aa][Rr]/**"]
+	path = cybermonk-identity.gitconfig
+[includeIf "hasconfig:remote.*.url:ssh://git@github.com/[Ss][Jj][Aa][Ww][Hh][Aa][Rr]/**"]
+	path = cybermonk-identity.gitconfig
