@@ -297,7 +297,8 @@ class AgentboxMove(unittest.TestCase):
         self.git("config", "user.name", "T", cwd=path)
         (path / "file").write_text("x\n", encoding="utf-8")
         self.git("add", "file", cwd=path)
-        self.git("commit", "-qm", "one", cwd=path)
+        # The fixture moves this object store as soon as commit returns.
+        self.git("-c", "maintenance.auto=false", "commit", "-qm", "one", cwd=path)
         return path
 
     # A run of the script under test. The cap is generous because this host carries ~100 agent

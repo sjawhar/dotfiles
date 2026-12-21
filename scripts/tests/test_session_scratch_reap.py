@@ -32,13 +32,16 @@ import time
 import unittest
 from pathlib import Path
 
+from shims.tests.bounded_launch import BoundedTestCase
+
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "session-scratch-reap"
 # Above any pid_max (at most 2**22), so no process can have it: the directory's session is gone.
 DEAD_PID = 999999990
 HOUR = 3600
 BUDGET = 15  # the deadline a test run gets, in seconds
-SLACK = 12  # what a loaded box may add: the census, the /proc walk, process starts
+SLACK = 12  # allowance for the reaper's census and subprocesses, not its test runner's setup
 STALL = 60  # how long a stalled rm takes when nothing stops it
+PRIVATE_PROC = ("unshare", "-Urmpf", "--kill-child", "--mount-proc")
 
 STALLING_RM = """#!/bin/sh
 # An rm that stalls on the path in REAP_TEST_STALL_RM, as one deep in a huge tree does.
@@ -89,16 +92,15 @@ def tree_bytes(path):
     return total
 
 
-class SessionRootTest(unittest.TestCase):
+class SessionRootTest(BoundedTestCase):
     def setUp(self):
-        self.work = Path(tempfile.mkdtemp(prefix="session-scratch-reap-test."))
-        self.addCleanup(shutil.rmtree, self.work, ignore_errors=True)
-        self.root = self.work / "session-tmp"
-        self.root.mkdir()
+        super().setUp()
+        self.session_root = self.root / "session-tmp"
+        self.session_root.mkdir()
 
     def session(self, name, files):
         """A session's scratch directory holding FILES ({relative path: bytes}), an hour old."""
-        path = self.root / name
+        path = self.session_root / name
         path.mkdir()
         for rel, data in files.items():
             (path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -109,7 +111,19 @@ class SessionRootTest(unittest.TestCase):
         when = time.time() - HOUR
         os.utime(path, (when, when))
 
-    def run_reaper(self, *args, **env):
+    def run_reaper(self, *args, private_proc=False, **env):
+        environment = {
+            "SESSION_SCRATCH_ROOT": str(self.session_root),
+            "SESSION_SCRATCH_GRACE_SECONDS": "600",
+            # This box's own IO pressure must not decide a test.
+            "SESSION_SCRATCH_IO_PRESSURE_MAX": "100",
+            **{key: str(value) for key, value in env.items()},
+        }
+        if private_proc:
+            command = [*PRIVATE_PROC, "/bin/bash", "-c", 'TIMEFORMAT="fixture-reaper-seconds: %3R"; time "$@"',
+                       "reaper-fixture", str(SCRIPT), *args]
+            isolated_env = {"HOME": str(self.root), "PATH": os.environ["PATH"], "LC_ALL": "C", **environment}
+            return self.launch(command, env=isolated_env)
         return subprocess.run(
             [str(SCRIPT), *args],
             capture_output=True,
@@ -117,19 +131,12 @@ class SessionRootTest(unittest.TestCase):
             timeout=300,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
-            env={
-                **os.environ,
-                "SESSION_SCRATCH_ROOT": str(self.root),
-                "SESSION_SCRATCH_GRACE_SECONDS": "600",
-                # This box's own IO pressure must not decide a test.
-                "SESSION_SCRATCH_IO_PRESSURE_MAX": "100",
-                **{key: str(value) for key, value in env.items()},
-            },
+            env={**os.environ, **environment},
         )
 
     def summary(self, out):
         for line in out.splitlines():
-            if line.startswith(f"session-scratch-reap: {self.root}: ") and " made by hand, " in line:
+            if line.startswith(f"session-scratch-reap: {self.session_root}: ") and " made by hand, " in line:
                 return line
         self.fail(f"no summary line in:\n{out}")
 
@@ -187,7 +194,15 @@ class SessionRootTest(unittest.TestCase):
         self.assertEqual(self.reclaimed(done.stdout), expected, "only the removed directory counts")
 
     def test_a_run_stops_at_its_deadline_and_the_next_finishes(self):
-        shims = self.work / "shims"
+        # Exercise the removal deadline, not how many processes this host runs.
+        if shutil.which("unshare") is None:
+            self.skipTest("needs unshare to give the reaper a private process table")
+        probe = self.launch([*PRIVATE_PROC, "/usr/bin/true"], env={"PATH": os.defpath, "LC_ALL": "C"})
+        if probe.stderr.startswith("unshare:") and "Operation not permitted" in probe.stderr:
+            self.skipTest(f"cannot isolate the reaper's process table: {probe.stderr.strip()}")
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        shims = self.root / "shims"
         shims.mkdir()
         rm = shims / "rm"
         rm.write_text(STALLING_RM.format(stall=STALL, real=shutil.which("rm")))
@@ -195,24 +210,25 @@ class SessionRootTest(unittest.TestCase):
         dead = self.session(f"{DEAD_PID}-huge0001", {"data": b"x" * 100})
         self.age(dead)
 
-        start = time.monotonic()
-        try:
-            done = self.run_reaper(
-                PATH=f"{shims}:{os.environ['PATH']}",
-                REAP_TEST_STALL_RM=dead,
-                SESSION_SCRATCH_RUN_SECONDS=BUDGET,
-            )
-        finally:
-            elapsed = time.monotonic() - start
+        done = self.run_reaper(
+            private_proc=True,
+            PATH=f"{shims}:{os.environ['PATH']}",
+            REAP_TEST_STALL_RM=dead,
+            SESSION_SCRATCH_RUN_SECONDS=BUDGET,
+        )
         out = done.stdout + done.stderr
-        self.assertLess(elapsed, BUDGET + SLACK, f"the run went {elapsed:.0f}s past a {BUDGET}s deadline:\n{out}")
         self.assertEqual(done.returncode, 0, out)
+        timer = "fixture-reaper-seconds: "
+        measurements = [line.removeprefix(timer) for line in done.stderr.splitlines() if line.startswith(timer)]
+        self.assertEqual(len(measurements), 1, out)
+        elapsed = float(measurements[0])
+        self.assertLess(elapsed, BUDGET + SLACK, f"the reaper took {elapsed:.1f}s with a {BUDGET}s deadline:\n{out}")
         self.assertIn(f"stopped at its deadline during the removal of {dead}", done.stdout)
         self.assertNotIn(f"removed {dead}", done.stdout)
         self.assertEqual(self.reclaimed(done.stdout), 0)
         self.assertIn("0 failed", self.summary(done.stdout))
 
-        again = self.run_reaper(SESSION_SCRATCH_RUN_SECONDS=BUDGET)
+        again = self.run_reaper(private_proc=True, SESSION_SCRATCH_RUN_SECONDS=BUDGET)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn(f"removed {dead} (", again.stdout)
         self.assertFalse(dead.exists())
@@ -221,7 +237,7 @@ class SessionRootTest(unittest.TestCase):
         return subprocess.run(
             ["unshare", "-rm", "sh", "-c", IN_NAMESPACE],
             capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, start_new_session=True,
-            env={**os.environ, "SESSION_SCRATCH_ROOT": str(self.root), "SESSION_SCRATCH_GRACE_SECONDS": "600",
+            env={**os.environ, "SESSION_SCRATCH_ROOT": str(self.session_root), "SESSION_SCRATCH_GRACE_SECONDS": "600",
                  "SESSION_SCRATCH_IO_PRESSURE_MAX": "100", "REAPER": str(SCRIPT), "MOUNT_SETUP": setup,
                  "MOUNTED_FILE": str(mounted_file)},
         )
@@ -251,7 +267,7 @@ class SessionRootTest(unittest.TestCase):
     def test_a_bind_mount_of_the_same_filesystem_keeps_it(self):
         # A bind mount of a directory on the same disk has the same device, so rm's
         # --one-file-system goes through it; only the mount table shows it.
-        precious = self.work / "precious"
+        precious = self.root / "precious"
         precious.mkdir()
         (precious / "data").write_text("precious\n")
         dead = self.session(f"{DEAD_PID}-bind0001", {"bound/.keep": b""})

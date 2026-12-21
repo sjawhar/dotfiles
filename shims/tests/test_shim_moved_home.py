@@ -279,7 +279,7 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("gh", mise_which("gh"), "--version")
 
     def test_knives(self) -> None:
-        self.assert_runs_the_real("knives", mise_which("knives"), "--version")
+        self.assert_runs_the_real("knives", machine_install("github:sjawhar/knives", "knives"), "--version")
 
     def test_az(self) -> None:
         self.assert_runs_the_real("az", mise_which("az"), "--version")
