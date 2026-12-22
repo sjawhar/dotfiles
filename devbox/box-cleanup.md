@@ -265,11 +265,16 @@ into `.agent-clean-staging` at its filesystem's root mount, root's and mode 0700
 root can enter it by any path after the move, only through a handle a process already held. A real
 host root process (systemd services, dockerd, a command run with sudo) could still enter it between
 the judging read and the `rm` and lose its working directory; the owner accepts that, since agents
-run as the box user and a Sysbox box's root is not the host's. A step stages its
-candidates in batches of up to 20, under names that carry their whole old paths, and one read of
-`/proc` begun after the batch's last move decides each: removed, or moved back. Each staged directory
-is walked once in a run, after that read, for an object a process holds by its inode; every later
-read is checked against the inodes that walk kept, with no new walk. A walk that passes 10 minutes
+run as the box user and a Sysbox box's root is not the host's. `scratch-mktemp` stages up to 200
+directories per batch; `session-tmp` and the other directory steps stage up to 20.
+`AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path.
+One `/proc` read begins after the last move and decides the whole batch: which directories to
+remove and which to move back. The read per batch limits `scratch-mktemp` throughput, so the larger
+batch shares that cost across more directories without increasing the run's time budget or the
+guard age. `stale-tmp` unlinks files in place; its 5,000-file batches count removals for logging,
+not for `/proc` reads. Each staged directory is walked once in a run, after the judging read, for
+an object a process holds by its inode. Later reads are checked against the inodes that walk kept,
+with no new walk. A walk that passes 10 minutes
 (`AGENT_CLEAN_WALK_SECONDS`) leaves its directory staged, its walk where it stopped, and the step
 decides the rest of the batch and goes on; at the step's end that walk goes on from where it
 stopped, with what is left of the budget (it holds no handle in the folder while it waits: the
