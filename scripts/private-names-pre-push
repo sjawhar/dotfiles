@@ -8,9 +8,16 @@
 # rules file a push to that repository is refused: a check that cannot see its rules does not pass.
 #
 # `gitleaks git` reads commit patches with their file paths. `gitleaks stdin` reads ref names,
-# every tag object in a pushed tag chain (name, tagger and annotation), and for each scanned commit
-# its message, its raw headers (author, committer, encoding, any mergetag with its embedded tag,
-# and any other header) and its changed paths. Signatures are scanned with the rest.
+# every tag object in a pushed tag chain, and for each scanned commit its message, its whole raw
+# object (author, committer, encoding, any mergetag with its embedded tag, any other header,
+# signatures, and the message as stored) and its changed paths. Objects reach gitleaks byte for
+# byte: they pass through files, never through Bash variables, which drop NUL bytes.
+# Gitleaks 8.30.1 reads stdin in chunks and cuts a chunk at an empty line when one comes within
+# 25,000 bytes; otherwise it cuts mid-line, and a name across that cut is never matched. So each
+# metadata source ends with an empty line, and a push whose metadata has a longer run of text
+# without an empty line is refused. `gitleaks git` reads each added hunk whole and does not cut.
+# The stdin input also starts with 100,000 newlines, so gitleaks' file-type check sees no pushed
+# byte and cannot take the input for a binary file and skip it.
 # A merge only needs a patch for paths whose entries differ from every parent. Compare those
 # paths with the first parent's entries. A matching line from another parent still refuses the merge, even if public.
 # The scan excludes commits reachable from the destination's old tip or default branch.
@@ -550,15 +557,16 @@ scan_patches() {
 
 # Follow the pushed object through its tags. Keep each whole tag object, with its name, tagger,
 # annotation and any signature, for the metadata scan, and set the type of the object the last
-# tag names.
+# tag names. The tag's bytes stay in a file: a Bash variable would drop NUL bytes and trailing
+# newlines, and gitleaks must read exactly what the push sends.
 peel_tags() {
-  local oid=$local_oid tag field
+  local oid=$local_oid field
   target_type=$local_type
   : > "$scratch/tags" || return
   while [[ $target_type == tag ]]; do
-    tag=$(GIT_NO_LAZY_FETCH=1 git cat-file tag "$oid") || return
-    printf '%s\n' "$tag" >> "$scratch/tags" || return
-    read -r field oid <<< "$tag" || return
+    GIT_NO_LAZY_FETCH=1 git cat-file tag "$oid" > "$scratch/tag" || return
+    { cat "$scratch/tag" && printf '\n\n'; } >> "$scratch/tags" || return
+    read -r field oid < "$scratch/tag" || return
     [[ $field == object && -n $oid ]] || return 1
     target_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$oid") || return
   done
@@ -566,18 +574,19 @@ peel_tags() {
 
 scan_ref_metadata() {
   cat "$scratch/tags" || return
-  printf '%s\n%s\n' "$local_ref" "$remote_ref"
+  printf '%s\n%s\n\n' "$local_ref" "$remote_ref"
 }
 
 # Record the line range of each message or path in the exact input sent to Gitleaks.
 # A rule can span lines, so the whole match must fit within a single range.
+# The empty line after each source gives Gitleaks a place to cut the input between sources.
 emit_metadata_source() {
   local commit=$1 text=$2 newlines end
   newlines=${text//[!$'\n']/}
   end=$((metadata_line + ${#newlines}))
-  printf '%s\n' "$text" || return
+  printf '%s\n\n' "$text" || return
   printf '%s %s %s\n' "$metadata_line" "$end" "$commit" >&3 || return
-  metadata_line=$((end + 1))
+  metadata_line=$((end + 2))
 }
 
 scan_commit_messages() {
@@ -596,28 +605,41 @@ scan_commit_messages() {
   ((stream_ended))
 }
 
-# Each commit's raw headers, signatures included: tree, parents, author, committer, encoding, any
-# mergetag with its embedded tag, and any other header. The message reader above shows none.
-scan_commit_headers() {
-  local LC_ALL=C
-  local line oid kind size rest object n=0
-  local -a expected=("$@")
+# Each commit's whole raw object as the push sends it, signatures included: tree, parents, author,
+# committer, encoding, any mergetag with its embedded tag, any other header, and the stored
+# message. The message reader above shows none of the headers. Awk copies the bytes, which a Bash
+# variable cannot hold, ends each object with an empty line, and records its line range.
+scan_commit_objects() {
   (($#)) || return 0
-  {
-    printf '%s\n' "$@" | in_view git --no-replace-objects cat-file --batch &&
-      printf '%s\n' "$eos"
-  } |
-  while IFS= next_record $'\n' line; do
-    read -r oid kind size rest <<< "$line" || return
-    [[ $oid == "${expected[n]-}" && $kind == commit && $size =~ ^[0-9]+$ && -z $rest ]] || return 1
-    ((n += 1))
-    IFS= read -r -N "$size" object || return
-    # cat-file ends each object with a newline of its own.
-    IFS= read -r rest || return
-    [[ -z $rest ]] || return 1
-    emit_metadata_source "$oid" "${object%%$'\n\n'*}" || return
-  done || return
-  ((stream_ended && n == $#))
+  printf '%s\n' "$@" > "$scratch/commit-list" || return
+  in_view git --no-replace-objects cat-file --batch < "$scratch/commit-list" > "$scratch/commit-objects" || return
+  LC_ALL=C awk -v line="$metadata_line" -v ranges="$scratch/object-ranges" -v next_line="$scratch/object-next-line" '
+    FILENAME == ARGV[1] { want[++wanted] = $0; next }
+    need == 0 {
+      # "<oid> commit <size>": the object follows, then the newline cat-file adds.
+      if (NF != 3 || $1 != want[++seen] || $2 != "commit" || $3 !~ /^[0-9]+$/) { bad = 1; exit 1 }
+      need = $3 + 1
+      first = line
+      next
+    }
+    {
+      need -= length($0) + 1
+      if (need < 0) { bad = 1; exit 1 }
+      if (need > 0) { print; line++; next }
+      # The last line: an empty one is the newline after an object that ends with a newline.
+      if ($0 == "") last = line - 1
+      else { print; last = line; line++ }
+      print ""
+      line++
+      printf "%d %d %s\n", first, last, want[seen] > ranges
+    }
+    END {
+      if (bad || need || seen != wanted) exit 1
+      print line > next_line
+    }
+  ' "$scratch/commit-list" "$scratch/commit-objects" || return
+  cat "$scratch/object-ranges" >&3 || return
+  metadata_line=$(< "$scratch/object-next-line")
 }
 
 scan_commit_paths() {
@@ -647,16 +669,22 @@ scan_commit_paths() {
   ((stream_ended))
 }
 
+# Gitleaks 8.30.1 checks the file type of its first 100,000-byte read and skips the whole input
+# when that looks like an application file: a tar header's "ustar" at byte 257 is enough
+# (sources/file.go, fileFragments). So the input starts with 100,000 newlines, the only bytes
+# that check sees, and the pushed text begins after them.
+type_guard=100000
 scan_stdin_input() {
   local metadata_line
+  printf "%${type_guard}s" '' | tr ' ' '\n' || return
   # The prefix contains tags and ref names. Its lines do not belong to any commit.
   scan_ref_metadata > "$scratch/metadata-prefix" || return
   metadata_line=$(wc -l < "$scratch/metadata-prefix") || return
-  ((metadata_line+=1))
+  ((metadata_line += type_guard + 1))
   cat "$scratch/metadata-prefix" || return
   {
     scan_commit_messages "${commits[@]}" || return
-    scan_commit_headers "${commits[@]}" || return
+    scan_commit_objects "${commits[@]}" || return
     scan_commit_paths "${patches[@]}"
   } 3> "$scratch/metadata-sources"
 }
@@ -695,11 +723,40 @@ classify_metadata_findings() {
   ((stream_ended))
 }
 
+# Gitleaks 8.30.1 cuts its stdin into chunks. At a chunk's end it reads on for at most 25,000 bytes
+# to reach an empty line, and cuts mid-text when none comes (maxPeekSize and readUntilSafeBoundary
+# in sources/common.go). A name across that cut is never matched. Every metadata source ends with
+# an empty line, so only a run of text inside one source can be that long. Print the commit that
+# holds the first run over the limit, "-" when a tag holds it, or nothing when there is none.
+# A line of only spaces is not empty here: gitleaks does not always cut at one.
+max_unbroken=24000
+long_metadata_run() {
+  LC_ALL=C awk -v limit="$max_unbroken" '
+    FILENAME == ARGV[1] { first[++n] = $1; last[n] = $2; commit[n] = $3; next }
+    $0 == "" { run = 0; next }
+    { run += length($0) + 1 }
+    run > limit { at = FNR; exit }
+    END {
+      if (!at) exit
+      owner = "-"
+      for (i = 1; i <= n; i++) if (first[i] <= at && at <= last[i]) owner = commit[i]
+      print owner
+    }
+  ' "$scratch/metadata-sources" "$scratch/metadata"
+}
+
 scan_metadata() {
-  local log status=0
+  local log status=0 long where
   # A pipe can give Gitleaks short reads that split a multiline match between sources.
-  if ! scan_stdin_input > "$scratch/metadata"; then
+  if ! scan_stdin_input > "$scratch/metadata" || ! long=$(long_metadata_run); then
     echo "private-names: could not read metadata for $local_ref." >&2
+    failed=1
+    return
+  fi
+  if [[ -n $long ]]; then
+    if [[ $long == - ]]; then where="a tag that $local_ref points through"; else where="commit $long"; fi
+    echo "private-names: $where has more than $max_unbroken bytes of text without an empty line, which Gitleaks could cut mid-name." >&2
+    echo "private-names: break that commit message or tag annotation into paragraphs separated by empty lines, then push again." >&2
     failed=1
     return
   fi

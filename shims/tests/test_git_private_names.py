@@ -530,6 +530,182 @@ fi
             self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
             self.assert_remote_absent("notes-merge")
 
+    def capture_metadata_input(self) -> Path:
+        """Copy each metadata input the hook gives `gitleaks stdin` to the returned path. With FIXTURE_PROBE=yes
+        the copy is all that happens, and the scan fails."""
+        self.intercept_scan_command("gitleaks", '''
+if [ "$1" = stdin ]; then
+    cat > "$TMPDIR/metadata-input" || exit 70
+    [ "$FIXTURE_PROBE" != yes ] || exit 70
+    exec "$real" "$@" < "$TMPDIR/metadata-input"
+fi
+''')
+        return self.tmpdir / "metadata-input"
+
+    def raw_tag(self, name: str) -> bytes:
+        result: subprocess.CompletedProcess[bytes] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=False returns bytes.
+            ["git", "cat-file", "tag", name], cwd=self.repo, env=self.env, text=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_a_tag_reaches_gitleaks_byte_for_byte(self) -> None:
+        self.rules.parent.mkdir()
+        _ = self.rules.write_text('[[rules]]\nid = "fixture-word"\nregex = \'\\bzebracorn-fixture\\b\'\n', encoding="utf-8")
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        # A NUL byte just before the name, and empty lines at the end: a Bash variable drops both.
+        annotation = self.tmpdir / "annotation"
+        _ = annotation.write_bytes(b"Release notes x\0zebracorn-fixture end\n\n\n")
+        _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "--cleanup=verbatim", "-F", str(annotation), "verbatim", base)
+        raw = self.raw_tag("verbatim")
+        self.assertTrue(raw.endswith(b"\n\nRelease notes x\0zebracorn-fixture end\n\n\n"), raw)
+        captured = self.capture_metadata_input()
+        refused = self.run_command("git", "push", "origin", "refs/tags/verbatim")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-word", refused.stdout + refused.stderr)
+        self.assertIn(raw, captured.read_bytes())
+        absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/verbatim")
+        self.assertEqual(absent.returncode, 2, absent.stderr)
+
+    def test_a_name_where_gitleaks_cuts_commit_headers_refuses_the_push(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        captured = self.capture_metadata_input()
+        commits = 700
+
+        def build(authors: list[str]) -> None:
+            # Empty commits on base, all dated alike, so that only the author names change the layout.
+            stream = f"reset refs/heads/headers\nfrom {base}\n\n"
+            for n, author in enumerate(authors):
+                message = f"Commit {n}\n"
+                stream += (f"commit refs/heads/headers\nauthor {author} <author@example.com> 1700000000 +0000\n"
+                           + f"committer Fixture <fixture@example.com> 1700000000 +0000\ndata {len(message)}\n{message}\n")
+            built: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+                ["git", "fast-import", "--quiet", "--force"], cwd=self.repo, env=self.env, input=stream,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+
+        # Each author name is a marker as long as the name. Find where each lands in the metadata input.
+        markers = [f"marker-{n:010d}" for n in range(commits)]
+        build(markers)
+        self.env["FIXTURE_PROBE"] = "yes"
+        probe = self.run_command("git", "push", "origin", "headers")
+        del self.env["FIXTURE_PROBE"]
+        self.assertNotEqual(probe.returncode, 0, probe.stderr)
+        layout = captured.read_bytes()
+        offsets = [layout.find(marker.encode()) for marker in markers]
+        self.assertTrue(all(layout.count(marker.encode()) == 1 for marker in markers))
+        # Padding the first author in the input moves every later marker by the padding's length.
+        padded = min(range(commits), key=offsets.__getitem__)
+        named = max((n for n in range(commits) if n != padded and offsets[n] <= 124_983), key=offsets.__getitem__)
+        # Gitleaks 8.30.1 reads 100,000 bytes, then at most 25,000 more looking for an empty line. When the
+        # headers there have none, a name that ends at byte 125,000 is read whole; one 9 bytes later is cut.
+        for case, start in (("inside", 124_983), ("across", 124_992)):
+            with self.subTest(case=case):
+                authors = list(markers)
+                authors[padded] += "x" * (start - offsets[named])
+                authors[named] = "zebracorn-fixture"
+                build(authors)
+                refused = self.run_command("git", "push", "origin", "headers")
+                self.assertEqual(captured.read_bytes().find(b"zebracorn-fixture"), start)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+                self.assert_remote_absent("headers")
+
+    def test_a_tag_annotation_gitleaks_could_cut_refuses_the_push(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        annotation = self.tmpdir / "annotation"
+        make_tag = 'GIT_COMMITTER_DATE="1700000000 +0000" git -c tag.gpgSign=false tag -f -F "$1" "$2" "$3"'
+        # The name starts at byte START of the tag object, after 99-byte lines with no empty line among them.
+        # Without a lead-in, a single pushed tag starts the metadata input, so these are the bytes Gitleaks counts.
+        for case, tag, start in (("inside", "chunk-in", 124_973), ("across", "chunk-at", 124_998)):
+            with self.subTest(case=case):
+                _ = annotation.write_text("probe\n", encoding="utf-8")
+                _ = self.ok("bash", "-ec", make_tag, "chunk-tag", str(annotation), tag, base)
+                header = self.raw_tag(tag).index(b"\n\nprobe\n") + 2
+                pad = start - header
+                _ = annotation.write_text(("p" * 98 + "\n") * (pad // 99) + "p" * (pad % 99) + "zebracorn-fixture\n",
+                                          encoding="utf-8")
+                _ = self.ok("bash", "-ec", make_tag, "chunk-tag", str(annotation), tag, base)
+                self.assertEqual(self.raw_tag(tag).find(b"zebracorn-fixture"), start)
+                refused = self.run_command("git", "push", "origin", f"refs/tags/{tag}")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", f"refs/tags/{tag}")
+                self.assertEqual(absent.returncode, 2, absent.stderr)
+                if case == "across":
+                    self.assertIn(f"a tag that refs/tags/{tag} points through has more than 24000 bytes of text"
+                                  + " without an empty line", refused.stderr)
+
+    def test_a_commit_message_longer_than_gitleaks_can_keep_whole_refuses_the_push(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        message = self.tmpdir / "message"
+        # 24,000 bytes without an empty line is the most the hook lets through; 24,100 is refused.
+        for lines in (240, 241):
+            with self.subTest(bytes=lines * 100):
+                _ = message.write_text(("a" * 99 + "\n") * lines, encoding="utf-8")
+                tip = self.ok("bash", "-ec", 'git -c commit.gpgSign=false commit -q --allow-empty -F "$1"\ngit rev-parse HEAD',
+                              "long-message", str(message))
+                pushed = self.run_command("git", "push", "origin", f"HEAD:refs/heads/long-{lines}")
+                if lines == 240:
+                    self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                    self.assert_remote_tip(tip, "long-240")
+                else:
+                    self.assertNotEqual(pushed.returncode, 0, pushed.stderr)
+                    self.assertIn(f"commit {tip} has more than 24000 bytes of text without an empty line", pushed.stderr)
+                    self.assert_remote_absent("long-241")
+
+    def test_a_file_type_signature_in_pushed_text_does_not_hide_a_name(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        captured = self.capture_metadata_input()
+        message = self.tmpdir / "message"
+
+        def commit_on(branch: str, text: str) -> None:
+            _ = message.write_text(text, encoding="utf-8")
+            _ = self.ok("bash", "-ec", 'git switch -qC "$1" "$2"\ngit -c commit.gpgSign=false commit -q --allow-empty -F "$3"',
+                        "type-commit", branch, base, str(message))
+
+        # Where the commit message starts in the metadata input. Branch names are all 13 bytes long.
+        commit_on("sniff-probe00", "Probe\n")
+        self.env["FIXTURE_PROBE"] = "yes"
+        _ = self.run_command("git", "push", "origin", "sniff-probe00")
+        del self.env["FIXTURE_PROBE"]
+        start = captured.read_bytes().find(b"Probe\n")
+        self.assertGreaterEqual(start, 0)
+        # Gitleaks takes "ustar" at byte 257 for a tar header and skips the whole input. Put the signature
+        # there when pushed text can reach that byte; "ketchup" is the control.
+        pad = max(256 - start, 0)
+        for n, word in enumerate(("ketchup", "mustard"), start=1):
+            with self.subTest(word=word):
+                branch = f"sniff-probe{n:02d}"
+                commit_on(branch, "P" * pad + f"{word}\n\nzebracorn-fixture\n")
+                refused = self.run_command("git", "push", "origin", branch)
+                self.assertEqual(captured.read_bytes().find(word.encode()), start + pad)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+                self.assert_remote_absent(branch)
+
+    def test_a_name_past_125000_bytes_of_one_added_line_refuses_the_push(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        # Minified files are one long line. `gitleaks git` reads each added hunk whole.
+        _ = (self.repo / "bundle.min.js").write_text("p" * 124_992 + "zebracorn-fixture" + "p" * 5_000 + "\n",
+                                                     encoding="utf-8")
+        _ = self.ok("git", "add", "bundle.min.js")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-qm", "Add a bundle")
+        refused = self.run_command("git", "push", "origin", "main")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assert_remote_tip(base)
+
     def test_a_local_replace_ref_cannot_hide_the_pushed_history(self) -> None:
         self.install_rules()
         base = self.commit("public base")
@@ -1130,9 +1306,8 @@ read() {
         _ = self.ok("git", "push", "origin", "main")
         _ = self.commit("clean change")
         self.use_hook_environment('''
-# Keep git's update list open for three seconds. The update loop's first read waits one second,
-# long enough for the list to be copied, then fails, so the loop stops reading before anything
-# that would still be written after the list.
+# Hold git's update list open for three seconds, and make the update loop's first read fail after
+# one second, once the hook has saved the list. The hook must still say that nothing was sent.
 exec < <(command cat; sleep 3)
 read() {
     if [[ ${@: -1} == update ]]; then
