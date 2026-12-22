@@ -69,6 +69,10 @@ DOTFILES_DIR="${DOTFILES_DIR:-${_agent_session_self%/scripts/*}}"
 (( $# )) || { echo "usage: agent-session <agent> [args…]" >&2; exit 2; }
 agent="$1"
 shift
+omp_retry_context=()
+if [[ "${agent##*/}" == omp && -v OMP_CONTEXT ]]; then
+    omp_retry_context=("OMP_CONTEXT=$OMP_CONTEXT")
+fi
 
 # A session `agentbox move --to <machine>` moved to another machine runs THERE now, and one
 # session id must never run on two machines at once (dispatch://INFRA-993, R4). The move writes
@@ -301,7 +305,31 @@ if [[ "${agent##*/}" == omp ]]; then
             if "$boxed"; then adopt_args+=(--verify-only); fi
             [[ -z "$session_dir" ]] || adopt_args+=(--session-dir "$session_dir")
             [[ -z "$profile" ]] || adopt_args+=(--profile "$profile")
-            prepared_dir="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" prepare "${adopt_args[@]}" -- "$session_cwd")" || exit "$?"
+            prepared_dir="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" prepare "${adopt_args[@]}" -- "$session_cwd")" || {
+                prepare_rc=$?
+                if [[ "${AGENT_SESSION_PREPARE_ONLY:-}" != 1 ]]; then
+                    printf 'agent-session: session was not started. Retry with:\ncd -- %q &&' "$PWD" >&2
+                    # Copy configuration selectors, not the session's credentials or whole environment.
+                    retry_env=("${omp_retry_context[@]}")
+                    for key in HOME DOTFILES_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR \
+                        TMPDIR TEMP TMP OMP_PROFILE PI_PROFILE OMP_IN_DEFAULT_PROFILE PI_CONFIG_DIR \
+                        PI_CODING_AGENT_SESSION_DIR PI_CONFIG_FILES; do
+                        [[ ! -v "$key" ]] || retry_env+=("$key=${!key}")
+                    done
+                    # A private shim launch substitutes a scratch config root; replay its source instead.
+                    if [[ -v DOTFILES_OMP_ADOPTION_ROOT ]]; then
+                        retry_env+=("OMP_CONFIG_ROOT=$DOTFILES_OMP_ADOPTION_ROOT"
+                                   "PI_CODING_AGENT_DIR=${DOTFILES_OMP_ADOPTION_AGENT_DIR:-}")
+                    else
+                        [[ ! -v OMP_CONFIG_ROOT ]] || retry_env+=("OMP_CONFIG_ROOT=$OMP_CONFIG_ROOT")
+                        [[ ! -v PI_CODING_AGENT_DIR ]] || retry_env+=("PI_CODING_AGENT_DIR=$PI_CODING_AGENT_DIR")
+                    fi
+                    if (( ${#retry_env[@]} )); then printf ' %q' env "${retry_env[@]}" >&2; fi
+                    printf ' %q' "$agent" "$@" >&2
+                    printf '\n' >&2
+                fi
+                exit "$prepare_rc"
+            }
             if ! "$boxed" && [[ -v DOTFILES_OMP_ADOPTION_ROOT && -z "$session_dir" ]]; then
                 export PI_CODING_AGENT_SESSION_DIR="$prepared_dir"
             fi

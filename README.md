@@ -92,9 +92,14 @@ OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql
 ```
 
 The import never overwrites a stored row. It prepares the transcript in a
-temporary file with no directory entry before opening the database transaction. The importer
-runs in a transient systemd user scope with `CPUWeight=1000`; the omp session
-does not inherit that scope.
+temporary file with no directory entry before opening the database transaction.
+The launcher announces the host liveness checks and gives them one shared,
+load-scaled deadline of 60 to 300 seconds. The checks and importer share a
+systemd user scope with `CPUWeight=1000`; if it cannot start after two attempts,
+both run without it. The omp session does not inherit the scope.
+Transient database read errors are retried. If preparation still fails, the
+launcher does not start the session and prints a retry command with the launch
+arguments and session configuration settings.
 If the import reports a database lock timeout, retry after the competing
 transaction ends.
 
