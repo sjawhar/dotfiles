@@ -533,6 +533,35 @@ class PodHelper(unittest.TestCase):
                 self.assertEqual(self.lines("calls"), [])
                 self.assertEqual(self.lines("serves"), [])
 
+    def test_a_box_enrolled_as_its_agent_starts_keeps_its_key_dir(self) -> None:
+        """The launcher's enrollment completes as the session reads the marker: the enroll writes
+        key.pem and enrollment, then the launcher removes the marker (scripts/agentbox,
+        enroll_attempts). A stat first on PATH does both just before the session's stat of the
+        marker, so the marker is gone when it is read; the agent still keeps the key dir."""
+        write_stub(
+            self.root / "bin",
+            "stat",
+            r"""for arg; do
+    case "$arg" in
+        */enrollment.pending)
+            echo "$arg" >>"$STUB_ROOT/stats"
+            printf 'key\n' >"${arg%/*}/key.pem"
+            printf 'enr_box\n' >"${arg%/*}/enrollment"
+            rm -f "$arg"
+            ;;
+    esac
+done
+exec /usr/bin/stat "$@"
+""",
+        )
+        keys = self.key_dir_holding("handoff", self.ENROLLING)
+        result, pid = self.session(AGENTBOX_BOX=self.BOX, AGENT_SECRETS_KEY_DIR=str(keys))
+        self.assertEqual(self.lines("stats"), [str(keys / "enrollment.pending")])
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"], result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.lines("serves"), [])
+
     def test_a_pod_with_an_enrolled_key_dir_keeps_its_helper(self) -> None:
         """With no AGENTBOX_BOX the same key dir is a Legion pod's own enrollment, and the pod
         registers with its helper with the key dir unset, as before."""
