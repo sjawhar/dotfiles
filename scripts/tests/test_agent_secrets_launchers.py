@@ -8,9 +8,11 @@ machine login-status` prints `issued`. It registers nothing when `login-status` 
 (AGENT_SECRETS_KEY_DIR) or on a machine without the helper; the agent starts either way. In a role
 pod of Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR), whose projected token names the account
 agent-session of the role namespace engineering or research, it enrolls the pod with `agent-secrets
-enroll --pod` and keeps the pod's key dir; in any other pod, a pod of the legacy namespace
-agent-sessions among them, it starts the pod's own helper first, files no machine login (it prints
-the command that starts one), and registers with the pod's key dir unset.
+enroll --pod` and keeps the pod's key dir; in an agent box of that image (AGENTBOX_BOX) whose key
+dir holds its enrollment or the launcher's enrollment.pending, it keeps the key dir and registers
+nothing; in any other pod, a pod of the legacy namespace agent-sessions among them, it starts the
+pod's own helper first, files no machine login (it prints the command that starts one), and
+registers with the pod's key dir unset.
 
 scripts/agent-secrets-login names the operator by the email they sign in to Dispatch with: a GitHub
 login is refused (exit 2) before the operator file is written.
@@ -448,10 +450,12 @@ class PodHelper(unittest.TestCase):
     """A pod of Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR, with a broker in AGENT_SECRETS_URL).
     When its projected token names a role pod's account, agent-session of the role namespace
     engineering or research, the session enrolls the pod with `enroll --pod` and the agent keeps the
-    pod's key dir. Otherwise, with one line on stderr that says why, it starts the pod's own helper
-    unless it answers and registers with the pod's key dir unset. It files no machine login: while
-    the helper holds none and none is pending, one more line names the command that starts one on
-    purpose. A helper that never answers leaves the agent the pod's identity."""
+    pod's key dir. In an agent box (AGENTBOX_BOX) whose key dir holds its enrollment, or the
+    launcher's marker that it is on its way, the agent keeps the key dir and nothing registers.
+    Otherwise, with one line on stderr that says why, it starts the pod's own helper unless it
+    answers and registers with the pod's key dir unset. It files no machine login: while the helper
+    holds none and none is pending, one more line names the command that starts one on purpose. A
+    helper that never answers leaves the agent the pod's identity."""
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
