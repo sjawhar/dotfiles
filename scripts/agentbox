@@ -6674,12 +6674,15 @@ MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
 # 0, 5, 15, 35 and 75 s), past the one minute the clients wait at most after a broker's 503; a box
 # whose trade is refused for good makes five trades, where it made 230 in 7200 s.
 MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
-# A request whose credential could not be minted, as `envoy ps` and `envoy send` report it:
-# scripts/envoy's listener_curl writes its line for each exit of the credential command but 0 and 3
-# and sends nothing, and the command writes it straight after its own "error: Envoy at <url> failed
-# <method> <path>: ", as its last line. A listener's error answer that quotes the line is another
-# failure, and never stands there: curl's own error comes with the answer, before it or after it.
-MOVE_WAKE_UNMINTED='(^|[[:space:]])error: Envoy at [^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: [^[:space:]]+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
+# A request whose credential could not be minted, as `envoy ps` and `envoy send` report it. After
+# the credential command's own reason, the command writes "error: Envoy at <url> failed <method>
+# <path>: " and then scripts/envoy's listener_curl line for each exit of the credential command
+# but 0 and 3, and nothing more: nothing was sent. The waker matches this from the first "error:
+# Envoy at " in the text to the end. A listener's error answer stands only after that first one
+# and comes with curl's own error, before it or after it, so an answer that quotes the line, with
+# its "error: Envoy at" start or without, is another failure. The credential command's file name
+# may hold any character.
+MOVE_WAKE_UNMINTED='^[^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: .+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
 # move_wake_landed SID: true when the session really is running HERE - an omp of its own on this
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying
 # it left this machine.
@@ -6746,19 +6749,21 @@ move_wake() {
         export AGENT_SECRETS_SESSION
     fi
     since="$(date +%s%3N)"
-    local said_why="" why limit nap refused=0
+    local said_why="" why limit nap refused=0 status
     while (( waited < MOVE_WAKE_TOTAL )); do
         why=""
         if box_registered "$sid" "$since"; then
             # The read's credential minted, so the count starts again; the notice's own trade
             # comes next.
             refused=0
-            if why="$(envoy_send_text --source envoy "$sid" "$notice" 2>&1 >/dev/null)"; then
+            status=0
+            why="$(envoy_send_text --source envoy "$sid" "$notice" 2>&1 >/dev/null)" || status=$?
+            # What the notice wrote on stderr goes to the log, as it did before it was read here.
+            [[ -z "$why" ]] || printf '%s\n' "$why" >&2
+            if (( status == 0 )); then
                 echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
                 return 0
             fi
-            # Why the notice failed goes to the log, as it did before it was read here.
-            [[ -z "$why" ]] || printf '%s\n' "$why" >&2
         else
             why="$BOX_REGISTERED_ERROR"
         fi
@@ -6766,7 +6771,7 @@ move_wake() {
         # notice. After MOVE_WAKE_REFUSALS in a row, in either phase, the waker stops: each further
         # poll would be one more trade the broker refuses. Where box_registered could keep no stderr
         # (no temporary file), a refusal cannot be told from another failure; the backoff bounds it.
-        if [[ "$why" =~ $MOVE_WAKE_UNMINTED ]]; then
+        if [[ "$why" == *"error: Envoy at "* && "${why#*error: Envoy at }" =~ $MOVE_WAKE_UNMINTED ]]; then
             refused=$((refused + 1))
         else
             refused=0

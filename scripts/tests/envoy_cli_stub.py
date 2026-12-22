@@ -12,7 +12,7 @@ session name the trade goes under (AGENT_SECRETS_SESSION), and STUB_CREDENTIAL_P
 exits one word a call, picks the exit of each of the first calls; each later call exits as
 STUB_CREDENTIAL_EXIT says. Nothing here is a credential.
 
-As a library: `envoy_cli_env(directory, url)` writes the credential command into DIRECTORY and
+As a library: `envoy_cli_env(directory, url, name)` writes the credential command into DIRECTORY and
 returns the settings that send scripts/envoy's requests to the listener at URL with its credential;
 `Listener(codes, sessions)` is such a listener.
 """
@@ -50,13 +50,13 @@ exit "$code"
 """
 
 
-def envoy_cli_env(directory: Path, url: str) -> dict[str, str]:
-    """The credential command written into DIRECTORY as `dispatch`, and the settings that send
-    scripts/envoy's requests to URL with its credential. No envoy.json, bearer or broker route of this
-    machine's is read: ENVOY_CONFIG_FILE and the two route files (agent-secrets/machine-route.sh) name
-    paths that do not exist, and ENVOY_TOKEN and ENVOY_TOKEN_FILE are empty, which the CLI takes as
+def envoy_cli_env(directory: Path, url: str, name: str = "dispatch") -> dict[str, str]:
+    """The credential command written into DIRECTORY as NAME (`dispatch` by default), and the settings
+    that send scripts/envoy's requests to URL with its credential. No envoy.json, bearer or broker route
+    of this machine's is read: ENVOY_CONFIG_FILE and the two route files (agent-secrets/machine-route.sh)
+    name paths that do not exist, and ENVOY_TOKEN and ENVOY_TOKEN_FILE are empty, which the CLI takes as
     unset."""
-    stub = directory / "dispatch"
+    stub = directory / name
     _ = stub.write_text(STUB, encoding="utf-8")
     stub.chmod(0o755)
     return {
