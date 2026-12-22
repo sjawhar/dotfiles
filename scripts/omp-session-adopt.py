@@ -271,10 +271,9 @@ def resolve_imports(dsn: str, dsn_file: str, root: Path, dirs: list[Path],
             prefix = key.lower()
             matches = [(path, sid) for path, sid in index.items() if sid.startswith(prefix)]
             if len(matches) > 1:
-                names = ", ".join(str(path) for path, _ in matches)
-                print(f"omp-session-adopt: ambiguous local prefix {key}: {names}; "
-                      + f"to import a specific copy use {import_hint(dsn_file, '<transcript-path>')}", file=sys.stderr)
-                continue
+                names = ", ".join(shlex.quote(str(path)) for path, _ in sorted(matches))
+                raise Refusal(f"ambiguous local session selector {key}: {names}; "
+                              + "use omp --resume <id-or-transcript-path> to select one transcript")
             if matches:
                 path, sid = matches[0]
                 selected[path] = sid

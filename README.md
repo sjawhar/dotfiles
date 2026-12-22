@@ -63,6 +63,9 @@ sessions from the last 14 days. Name an older session with
 `omp --resume <id-or-prefix>` to import it on demand. If an explicitly named
 session already has a stored copy that differs from the local files, the
 launcher refuses and leaves both copies unchanged.
+A full session ID passed as a standalone argument is checked, even if it is
+prompt text.
+If an ID or prefix matches more than one local transcript, use the exact path.
 
 Implicit resume has two limits:
 
@@ -72,6 +75,10 @@ Implicit resume has two limits:
 - If the only prior session is a file older than 14 days, bare `-c` starts a
   new ID. The old transcript stays on disk. Use `omp --resume <id-or-prefix>`
   to import and resume it.
+
+If tmux cannot identify the session for a saved unnamed resume that it would
+otherwise replay, it restores only the shell. Run `omp --resume <id-or-prefix>`
+when you have the session ID.
 
 To import an idle local transcript explicitly, run this on the host:
 

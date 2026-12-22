@@ -252,16 +252,17 @@ def test_newer_sql_row_is_not_overwritten_when_launching(launch: Fixture) -> Non
         assert contents[str(transcript)] == stored
 
 
-@pytest.mark.parametrize("selector", ["prefix", "id", "path"])
+@pytest.mark.parametrize("selector", ["prefix", "id", "path", "separated-id"])
 def test_explicit_selector_adopts_an_old_tree_across_buckets(launch: Fixture, selector: str) -> None:
     run, _, transcript, child, rows, _ = launch
     old = transcript.stat().st_mtime_ns - 30 * 86_400 * 1_000_000_000
     os.utime(transcript, ns=(old, old))
-    target = {"prefix": SID[:8], "id": SID, "path": str(transcript)}[selector]
-    got = run("--resume", target, PI_CODING_AGENT_SESSION_DIR="")
+    target = {"prefix": SID[:8], "id": SID, "path": str(transcript), "separated-id": SID}[selector]
+    args = ("--continue", "--model", "anthropic/claude-opus-5-5", target) if selector == "separated-id" else ("--resume", target)
+    got = run(*args, PI_CODING_AGENT_SESSION_DIR="")
     assert got.returncode == 0, got.stderr
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
-    assert rows.with_suffix(".json.argv").read_bytes().split(b"\0")[:-1] == [b"--resume", target.encode()]
+    assert rows.with_suffix(".json.argv").read_bytes().split(b"\0")[:-1] == [arg.encode() for arg in args]
 
 
 def test_background_adoption_only_imports_recent_trees(launch: Fixture) -> None:
@@ -284,7 +285,7 @@ def test_missing_explicit_tree_reports_the_import_command(launch: Fixture) -> No
     assert "not found" in got.stderr and f"omp-session-adopt.py adopt {target}" in got.stderr
 
 
-@pytest.mark.parametrize("args", [("-p", "--", SID), ("--no-session",), ("--fresh",)])
+@pytest.mark.parametrize("args", [("-p", "--", "write a summary"), ("--no-session",), ("--fresh",)])
 def test_fresh_launch_does_not_adopt_or_block_on_legacy_conflict(launch: Fixture, args: tuple[str, ...]) -> None:
     run, _, transcript, _, rows, _ = launch
     original = json.dumps({str(transcript): 1})
@@ -356,6 +357,40 @@ def test_named_resume_requires_identical_stored_tree(launch: Fixture, selector: 
         # An unnamed launch still leaves all choices to omp.
         assert run("--continue").returncode == 0
     assert rows.read_text() == original
+
+
+@pytest.mark.parametrize("args", [
+    ("--continue", "--model", "anthropic/claude-opus-5-5", SID),
+    ("-p", "--", SID),
+])
+def test_full_id_token_checks_its_local_tree(launch: Fixture, args: tuple[str, ...]) -> None:
+    run, _, transcript, child, rows, _ = launch
+    files = (transcript, child)
+    original = json.dumps({str(path): path.stat().st_mtime_ns // 1_000_000 + 1_000 for path in files})
+    _ = rows.write_text(original)
+    contents = {str(transcript): transcript.read_text().replace('"session"', '"Session"'),
+                str(child): child.read_text()}
+    got = run(*args, PI_CODING_AGENT_SESSION_DIR="", ROW_CONTENTS=json.dumps(contents))
+    assert got.returncode == 3 and "stored copy is older" in got.stderr, got
+    assert str(transcript) in got.stderr and got.stdout == ""
+    assert rows.read_text() == original and not rows.with_suffix(".json.argv").exists()
+
+
+@pytest.mark.parametrize("target", [SID, SID[:8]])
+def test_named_resume_refuses_every_local_duplicate_even_with_a_sql_row(launch: Fixture, target: str) -> None:
+    run, _, transcript, _, rows, _ = launch
+    duplicate = transcript.with_name(transcript.name.replace("00-00-00-000Z", "00-00-01-000Z"))
+    stored = transcript.read_text()
+    newer = stored + '{"type":"message","content":"unimported local turn"}\n'
+    _ = transcript.write_text(newer)
+    _ = duplicate.write_text(newer)
+    original = json.dumps({str(transcript): 1})
+    _ = rows.write_text(original)
+    got = run("--resume", target, ROW_CONTENTS=json.dumps({str(transcript): stored}),
+              ROW_LENGTHS=json.dumps({str(transcript): len(stored.encode())}))
+    assert got.returncode == 3 and "ambiguous local" in got.stderr, got
+    assert str(transcript) in got.stderr and str(duplicate) in got.stderr and got.stdout == ""
+    assert rows.read_text() == original and not rows.with_suffix(".json.argv").exists()
 
 
 @pytest.mark.parametrize("indexed", [True, False])

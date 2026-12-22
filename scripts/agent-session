@@ -267,6 +267,13 @@ if [[ "${agent##*/}" == omp ]]; then
         # Pass hints for on-demand import; leave omp's argv and resume decision alone.
         session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" prev=""
         adopt_args=()
+        # A standalone full ID can name a session even after intervening options.
+        # Check every such token, including prompt arguments, without changing argv.
+        for arg in "$@"; do
+            if [[ "${arg,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+                adopt_args+=("--include=$arg")
+            fi
+        done
         for arg in "$@"; do
             [[ "$arg" != -- ]] || break
             case "$prev" in

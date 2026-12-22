@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -61,8 +61,18 @@ def stored_rows(dsn: Path, transcript: Path) -> int:
     return int(result)
 
 
-@pytest.mark.parametrize("case", ["live-continue", "live-autoResume", "old-continue"])
-def test_implicit_resume_leaves_skipped_transcript_recoverable(tmp_path: Path, case: str) -> None:
+class Runtime(NamedTuple):
+    launch: list[str]
+    work: Path
+    env: dict[str, str]
+    dsn: Path
+    transcript: Path
+    sid: str
+    turn: str
+
+
+@pytest.fixture
+def runtime(tmp_path: Path) -> Runtime:
     assert BINARY is not None and DSN_FILE is not None and IMPORTER is not None
     binary = Path(BINARY).resolve()
     home = tmp_path / "home"
@@ -86,6 +96,13 @@ def test_implicit_resume_leaves_skipped_transcript_recoverable(tmp_path: Path, c
     models:
       - id: fixture
         name: Offline fixture; no model requests
+  anthropic:
+    api: openai-completions
+    baseUrl: http://127.0.0.1:1/v1
+    auth: none
+    models:
+      - id: claude-opus-5-5
+        name: Offline Opus fixture; no model requests
 """)
     dot = tmp_path / "dotfiles"
     (dot / "scripts").mkdir(parents=True)
@@ -113,17 +130,24 @@ def test_implicit_resume_leaves_skipped_transcript_recoverable(tmp_path: Path, c
     ]
     original = "".join(json.dumps(record) + "\n" for record in records).encode()
     _ = transcript.write_bytes(original)
+    env = {"HOME": str(home), "PATH": f"{binary.parent}:/usr/bin:/bin", "DOTFILES_DIR": str(dot),
+           "XDG_RUNTIME_DIR": str(runtime), "AGENT_SESSION_NVME_HOME": str(tmp_path / "nvme")}
+    launch = [str(DOTFILES / "scripts/agent-session"), "omp", "--mode", "rpc", "--no-ui",
+              "--no-extensions", "--no-rules", "--no-context-files", "--no-skills", "--no-tools", "--no-lsp"]
+    return Runtime(launch, work, env, dsn, transcript, sid, turn)
+
+
+@pytest.mark.parametrize("case", ["live-continue", "live-autoResume", "old-continue"])
+def test_implicit_resume_leaves_skipped_transcript_recoverable(runtime: Runtime, case: str) -> None:
+    launch, work, env, dsn, transcript, sid, turn = runtime
+    launch = [*launch, "--model", "fixture/fixture"]
+    original = transcript.read_bytes()
     if case == "old-continue":
         past = transcript.stat().st_mtime_ns - 30 * 86_400 * 1_000_000_000
         os.utime(transcript, ns=(past, past))
     before = transcript.stat().st_mtime_ns
-    env = {"HOME": str(home), "PATH": f"{binary.parent}:/usr/bin:/bin", "DOTFILES_DIR": str(dot),
-           "XDG_RUNTIME_DIR": str(runtime), "AGENT_SESSION_NVME_HOME": str(tmp_path / "nvme")}
-    launch = [str(DOTFILES / "scripts/agent-session"), "omp", "--mode", "rpc", "--no-ui",
-              "--no-extensions", "--no-rules", "--no-context-files", "--no-skills", "--no-tools", "--no-lsp",
-              "--model", "fixture/fixture"]
     if case == "live-autoResume":
-        _ = (agent / "config.yml").write_text("autoResume: true\n")
+        _ = (transcript.parents[2] / "config.yml").write_text("autoResume: true\n")
     implicit = [] if case == "live-autoResume" else ["--continue"]
     live = {"LIVE_ID": sid} if case.startswith("live-") else {}
     new_id, empty_history = asyncio.run(rpc_snapshot(launch + implicit, work, env | live))
@@ -134,3 +158,39 @@ def test_implicit_resume_leaves_skipped_transcript_recoverable(tmp_path: Path, c
     assert resumed == sid and turn in json.dumps(history)
     assert transcript.read_bytes() == original
     assert stored_rows(dsn, transcript) == 1
+
+
+@pytest.mark.parametrize("case", ["separated-id", "duplicate-id"])
+def test_named_resume_never_opens_an_older_sql_copy(runtime: Runtime, case: str) -> None:
+    launch, work, env, dsn, transcript, sid, turn = runtime
+    explicit_resume = launch + ["--model", "fixture/fixture", "--resume", sid]
+    # Seed PostgreSQL through the real adopter. A byte-identical named resume
+    # is the positive control for both the launcher and the pinned runtime.
+    assert asyncio.run(rpc_snapshot(explicit_resume, work, env))[0] == sid
+    stored_id, history = asyncio.run(rpc_snapshot(explicit_resume, work, env))
+    assert stored_id == sid and turn in json.dumps(history)
+    assert stored_rows(dsn, transcript) == 1
+
+    now = datetime.now(timezone.utc)
+    omitted = {"type": "message", "id": "1357abcd", "parentId": "2468abcd", "timestamp": now.isoformat(),
+               "message": {"role": "user", "content": [{"type": "text", "text": "local-only turn"}],
+                           "timestamp": int(now.timestamp() * 1_000)}}
+    newer = transcript.read_bytes() + (json.dumps(omitted) + "\n").encode()
+    _ = transcript.write_bytes(newer)
+    duplicate = None
+    if case == "separated-id":
+        command = launch + ["--continue", "--model", "anthropic/claude-opus-5-5", sid]
+        message = "stored copy is older"
+    else:
+        duplicate = transcript.with_name("copy_" + transcript.name)
+        _ = duplicate.write_bytes(newer)
+        command = explicit_resume
+        message = "ambiguous local"
+
+    proc = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, timeout=65, check=False)
+    assert proc.returncode == 3 and message in proc.stderr, (proc.returncode, proc.stdout, proc.stderr)
+    assert str(transcript) in proc.stderr and not proc.stdout
+    if duplicate is not None:
+        assert str(duplicate) in proc.stderr and duplicate.read_bytes() == newer
+    assert transcript.read_bytes() == newer and stored_rows(dsn, transcript) == 1
