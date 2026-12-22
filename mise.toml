@@ -124,8 +124,8 @@ credential_command = "gh-app-token agent --owner sjawhar"
 _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims']
 
 [tools]
-"github:sjawhar/jj" = "0.48.0-sami.20261222-110855"  # match the jj-lib tag in Knives. The fork keeps bounded pack mapping and merge semantics; this release avoids unrelated Git object reads during ref export and rebase selection. Legion's worker and CI pins move separately.
-"github:sjawhar/knives" = "7.5.4"  # match the plugin tag in omp/plugins/package.json and the Knives marketplace ref in .claude/settings.json: both plugins run this binary
+"github:sjawhar/jj" = "0.48.0-sami.20261222-222557"  # match Knives' jj-lib tag; this release reports conflict contributions under every distinct first base. Legion's worker and CI pins move separately.
+"github:sjawhar/knives" = "7.5.5"  # match the plugin tag in omp/plugins/package.json and the Knives marketplace ref in .claude/settings.json: both plugins run this binary
 "github:cybermonklabs/legion" = "legion-v30.26.0"  # the Go `legion` CLI on an agent session's PATH outside a Legion pane (a pane puts its daemon's own <state_dir>/bin/legion first); it shares the Go daemons' registry, ~/.local/state/legion/legions.json, which a TypeScript cli-v* `legion` would rewrite as an object no Go daemon can read. Speaks daemon API contract 364 (`legion version --contracts`), as @sjawhar/pi-legion 27.17.0 in omp/plugins/package.json does (both from cybermonklabs/legion 055ea888): `legion controller start` refuses a daemon or a pi-legion of another contract. Move it with the project daemons' release (daemonImage, or image where an entry sets none, in agent-infra's legion/projects/*.yaml). The owner is cybermonklabs because the release's build attestation names it: as "github:sjawhar/legion", mise refuses the install with no GitHub token ("the attestations mise-versions has for sjawhar/legion were made by cybermonklabs/legion", 2026-12-21)
 # omp daily driver: fork releases built from the sami branch; the wrapper execs this.
 # upgrade.auto_prune=false below keeps replaced versions installed - live sessions still exec
