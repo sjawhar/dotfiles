@@ -57,7 +57,9 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
                     f"and the report {report} is {'there' if report.is_file() else 'missing'}"]
 
     def entry(node: str) -> str | None:
-        return next((e for e in listed if node == e or node.startswith((e + "::", e + "["))), None)
+        # `[` starts a parameter id only after a test's name: after a file's path it would be another path's name.
+        return next((e for e in listed if node == e or node.startswith(e + "::")
+                     or ("::" in e and node.startswith(e + "["))), None)
 
     ran, skipped, errors = dict.fromkeys(files, 0), {}, []
     cases = list(ET.parse(report).iter("testcase"))

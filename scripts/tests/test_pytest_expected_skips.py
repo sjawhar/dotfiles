@@ -87,11 +87,20 @@ def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path):
     assert "10 collected, 4 ran, 6 skipped, in 4 files" in r.stdout
 
 
-def test_a_whole_file_entry_for_a_file_that_collected_none_fails(tmp_path):
-    r = run(tmp_path, {**SUITE, "test_needs.py": "x = 1\n"}, LISTED + WHOLE)
+# A whole-file entry still needs a skip in that very file. A path that only starts with the file's path, as a directory
+# `test_needs.py[x]` does, is another file, and its skip neither meets the entry nor hides under it.
+@pytest.mark.parametrize("files,failures", [
+    ({"test_needs.py": "x = 1\n"}, ["FAIL: the skip list names t/test_needs.py, which did not skip"]),
+    ({"test_needs.py": "x = 1\n",
+      "test_needs.py[x]/test_other.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('elsewhere')\n"},
+     ["FAIL: t/test_needs.py[x]/test_other.py::test_y skipped, and the skip list does not name it: elsewhere",
+      "FAIL: t/test_needs.py[x]/test_other.py ran no test: it collected none, or skipped every one",
+      "FAIL: the skip list names t/test_needs.py, which did not skip"]),
+])
+def test_a_whole_file_entry_for_a_file_that_collected_none_fails(tmp_path, files, failures):
+    r = run(tmp_path, {**SUITE, **files}, LISTED + WHOLE)
     assert r.returncode == 1
-    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [
-        "FAIL: the skip list names t/test_needs.py, which did not skip"]
+    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == failures
 
 
 # The control: another file that skips every test still fails beside the whole-file entry. Listed test by test, its
