@@ -8,7 +8,9 @@ that moved to another machine.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 import sys
 import tempfile
@@ -16,6 +18,8 @@ import time
 import unittest
 from pathlib import Path
 from subprocess import Popen
+from typing import Callable, cast
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from non_utf8_name import READ_AS, process_named  # noqa: E402 - found through the path above
@@ -126,20 +130,19 @@ class ProfileSurvivesRestore(unittest.TestCase):
     def test_a_host_session_comes_back_in_the_context_it_ran_in(self) -> None:
         """A restored pane runs in the tmux server's environment, not the session's, so without the
         variable an agent's `theorem` session on oryx, whose file says `personal`, would come back
-        `personal` and load Sami's personal MCP servers. Read the context overlay from
-        PI_CONFIG_FILES in either the committed or legacy form.
-        """
+        `personal` and load Sami's personal MCP servers. The context is the scope overlay its
+        PI_CONFIG_FILES names (shims/omp); Sami's own `personal` session keeps its own."""
         for context in ("theorem", "personal"):
-            for dirname, name in ((".dotfiles/omp", "config"), (".omp/agent", "config.scopes")):
-                with self.subTest(context=context, name=name):
-                    overlays = f"/home/u/.dotfiles/omp/config.yml:/home/u/{dirname}/{name}.{context}.yml"
-                    pid = self.pane_running_omp(f"{context}-{name}/.omp/agent/sessions/-src", overlays)
-                    restored = self.restored_command(pid, "omp", "omp")
-                    self.assertEqual(restored, f"OMP_CONTEXT={context} omp --resume {self.SID}")
-                    self.assertIn(self.RESTORE_LIST, restored)
+            with self.subTest(context=context):
+                overlays = f"/home/u/.dotfiles/omp/config.yml:/home/u/.omp/agent/config.scopes.{context}.yml"
+                pid = self.pane_running_omp(f"{context}/.omp/agent/sessions/-src", overlays)
+                restored = self.restored_command(pid, "omp", "omp")
+                self.assertEqual(restored, f"OMP_CONTEXT={context} omp --resume {self.SID}")
+                self.assertIn(self.RESTORE_LIST, restored)
 
     def test_a_session_with_no_readable_context_gets_no_variable(self) -> None:
-        """Legacy overlays without a context name do not set OMP_CONTEXT."""
+        """An omp an older shim started names config.scopes.yml, and one whose context was unknown
+        names config.scopes.unknown.yml: the profile or the machine's file decides, as at its start."""
         for index, overlays in enumerate((None, "/home/u/.omp/agent/config.scopes.yml",
                                           "/home/u/.omp/agent/config.scopes.unknown.yml")):
             with self.subTest(overlays=overlays):
@@ -150,6 +153,51 @@ class ProfileSurvivesRestore(unittest.TestCase):
         """session_env in scripts/agentbox gives a box's session its context."""
         self.assertEqual(resurrect.resume_command("--dir /src", self.SID, None, "theorem"),
                          f"agentbox new --drop-gone-dirs --dir /src -- omp --resume {self.SID}")
+
+
+class UnresolvedRestore(unittest.TestCase):
+    SID: str = NamedSession.SID
+    BOX: str = "agentbox new --dir /work -- omp"
+
+    def rewrite(self, command: str, *, recovered: bool = False) -> tuple[str, str]:
+        notices = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            save = Path(directory) / "save.txt"
+            fields = ["pane", "dev", "2", "1", ":*", "1", "title", ":/work", "1", "bash", ":" + command]
+            _ = save.write_text("\t".join(fields) + "\n")
+            boxes = {"%9": (None, self.SID, None)} if recovered else {}
+            with (patch.object(resurrect, "panes", return_value={("dev", "2", "1"): (100, "%9")}),
+                  patch.object(resurrect, "box_sessions", return_value=boxes),
+                  patch.object(resurrect, "host_session_for", return_value=None),
+                  patch.object(resurrect, "moved_away", return_value=False),
+                  contextlib.redirect_stderr(notices)):
+                rewrite = cast(Callable[[Path], tuple[int, int]], vars(resurrect)["rewrite"])
+                _ = rewrite(save)
+            result = save.read_text().rstrip("\n").split("\t")
+            self.assertEqual(result[:-1], fields[:-1])
+            return result[-1], notices.getvalue()
+
+    def test_unresolved_resume_that_tmux_would_replay_is_removed(self) -> None:
+        for command in (f"{self.BOX} -c", f"{self.BOX} --continue --model demo", f"{self.BOX} --resume",
+                        f"{self.BOX} --session=", "omp --resume", f"{self.BOX} --continue={self.SID}",
+                        f"{self.BOX} -c={self.SID}"):
+            with self.subTest(command=command):
+                saved, notice = self.rewrite(command)
+                self.assertEqual(saved, ":", "tmux-resurrect skips process replay for an empty command field")
+                self.assertEqual(len(notice.splitlines()), 1)
+                self.assertIn("dev:2.1", notice)
+                self.assertIn("omp --resume <id-or-prefix>", notice)
+
+    def test_unresolved_host_control_and_explicit_or_fresh_box_commands_are_unchanged(self) -> None:
+        for command in ("omp -c", f"{self.BOX} --resume {self.SID}", f"{self.BOX} -c {self.SID}",
+                        f"{self.BOX} --session={self.SID}", self.BOX, f"{self.BOX} -- -c"):
+            with self.subTest(command=command):
+                self.assertEqual(self.rewrite(command), (":" + command, ""))
+
+    def test_resolved_box_keeps_its_session_by_id(self) -> None:
+        saved, notice = self.rewrite(f"{self.BOX} -c", recovered=True)
+        self.assertEqual(saved, f":agentbox new --drop-gone-dirs --dir /work -- omp --resume {self.SID}")
+        self.assertEqual(notice, "")
 
 
 class MovedAway(unittest.TestCase):
