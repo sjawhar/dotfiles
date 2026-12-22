@@ -453,7 +453,7 @@ class PrivateNamesPushTest(BoundedTestCase):
                 absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", ref)
                 self.assertEqual(absent.returncode, 2, absent.stderr)
 
-    def test_signature_blocks_are_left_out_of_the_metadata_scan(self) -> None:
+    def test_signed_commits_tags_and_merges_with_clean_text_push_with_their_signatures_scanned(self) -> None:
         self.install_rules()
         _ = self.commit("public base")
         _ = self.ok("git", "push", "origin", "main")
@@ -478,10 +478,57 @@ fi
 ''')
         _ = self.ok("git", "push", "origin", "main", "refs/tags/signed-tag")
         inputs = "".join(path.read_text(encoding="utf-8") for path in self.tmpdir.glob("metadata-input.*"))
-        for kept in ("\ntag signed-tag\ntagger ", "\nmergetag object ", "\n tag signed-tag\n tagger ", "\nauthor "):
+        # Whole objects reach Gitleaks: the tag with its annotation and signature, the merge's
+        # mergetag header with the same, and each commit's own signature header.
+        for kept in ("\ntag signed-tag\ntagger ", "\n\nSigned annotation\n-----BEGIN SSH SIGNATURE-----\n",
+                     "\nmergetag object ", "\n \n Signed annotation\n -----BEGIN SSH SIGNATURE-----\n",
+                     "\ngpgsig -----BEGIN SSH SIGNATURE-----\n", "\nauthor "):
             self.assertIn(kept, inputs)
-        self.assertNotIn("SIGNATURE-----", inputs)
-        self.assertNotIn("\ngpgsig", inputs)
+
+    def test_signature_like_annotation_lines_do_not_hide_a_private_name(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        # Ordinary annotations: a line that starts like a commit's signature header, and signature
+        # openers with no closing line, at the start of a line and indented.
+        annotations = {
+            "gpgsig line": "Release notes\ngpgsig zebracorn-fixture\n",
+            "opener": "Release notes\n-----BEGIN PGP SIGNATURE-----\nzebracorn-fixture\n",
+            "indented opener": "Release notes\n -----BEGIN PGP SIGNATURE-----\nzebracorn-fixture\n",
+        }
+        annotation_file = self.tmpdir / "annotation"
+        for n, (shape, annotation) in enumerate(annotations.items()):
+            with self.subTest(shape=shape):
+                _ = annotation_file.write_text(annotation, encoding="utf-8")
+                tag = f"annotated-{n}"
+                _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "-a", "-F", str(annotation_file), tag, base)
+                self.assertIn(annotation, self.ok("git", "cat-file", "tag", tag) + "\n")
+                refused = self.run_command("git", "push", "origin", f"refs/tags/{tag}")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+                absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", f"refs/tags/{tag}")
+                self.assertEqual(absent.returncode, 2, absent.stderr)
+        # The opener inside a signed tag, which a merge copies into its mergetag header.
+        with self.subTest(shape="mergetag"):
+            _ = annotation_file.write_text(annotations["opener"], encoding="utf-8")
+            _ = self.ok(
+                "bash", "-ec",
+                'key="$TMPDIR/annotation-key"\n'
+                + 'ssh-keygen -q -t ed25519 -N "" -f "$key"\n'
+                + 'git switch -qc notes-side "$1"\n'
+                + 'git -c commit.gpgSign=false commit -q --allow-empty -m "Side change"\n'
+                + 'git -c gpg.format=ssh -c "user.signingkey=$key" tag -s -F "$2" signed-notes\n'
+                + 'git switch -qc notes-merge "$1"\n'
+                + 'git -c commit.gpgSign=false merge -q --no-ff -m "Clean merge" signed-notes\n'
+                + 'git tag -d signed-notes > /dev/null',
+                "signed-notes", base, str(annotation_file),
+            )
+            self.assertIn("\n -----BEGIN PGP SIGNATURE-----\n zebracorn-fixture\n",
+                          self.ok("git", "cat-file", "commit", "notes-merge"))
+            refused = self.run_command("git", "push", "origin", "notes-merge")
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+            self.assert_remote_absent("notes-merge")
 
     def test_a_local_replace_ref_cannot_hide_the_pushed_history(self) -> None:
         self.install_rules()
