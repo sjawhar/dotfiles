@@ -11,7 +11,7 @@
         "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v27.27.0/sjawhar-pi-legion-27.27.0.tgz",
         "ctx-memory": "github:sjawhar/ctx-memory#v0.4.26",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.1.12",
-        "secretsd": "github:sjawhar/forward#v3.8.6",
+        "secretsd": "github:sjawhar/forward#v3.8.7",
         "superpowers": "github:obra/superpowers#v7.1.0",
       },
     },
@@ -311,7 +311,7 @@
 
     "safe-buffer": ["safe-buffer@5.2.1", "", {}, "sha512-rp3So07KcdmmKbGvgaNxQSJr7bGVSVk5S9Eq1F+ppbRo70+YeaDxkw5Dd8NPN+GD6bjnYm2VuPuCXmpuYvmCXQ=="],
 
-    "secretsd": ["secretsd@github:sjawhar/forward#d7b4ed8", { "dependencies": { "@opencode-ai/plugin": "^1.3.0" } }, "sjawhar-forward-d7b4ed8", "sha512-7Fq60nTGkNHzzJhMTBEmxmW561Y1hD7UumbMub427QdBBXlhdDH9dnaxcMZd/4INtpUiUo1FBl++zQim3ztwVg=="],
+    "secretsd": ["secretsd@github:sjawhar/forward#ffa6b4a", { "dependencies": { "@opencode-ai/plugin": "^1.3.0" } }, "sjawhar-forward-ffa6b4a", "sha512-cyKWpU3dMKj5lxSyJDRKoNZZ0s6YCgVFxebyGvfONyUHLEk4GRMjXpV7yZmTGZ6A36J7oizIS0+KpmAcesLHVA=="],
 
     "semver": ["semver@7.8.0", "", { "bin": { "semver": "bin/semver.js" } }, "sha512-AcM7dV/5ul4EekoQ29Agm5vri8JNqRyj39o0qpX6vDF2GZrtutZl5RwgD1XnZjiTAfncsJhMI48QQH3sN87YNA=="],
 
