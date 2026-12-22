@@ -1,0 +1,81 @@
+#!/bin/bash
+# theorem-session wrapper: a session launched from Sami's box runs in a microVM pod on
+# theorem-us-central1, not on dispatch. theorem-session's own default target is dispatch
+# (us-west1), and no setting of it turns on --microvm, which every session pod on
+# theorem-us-central1 needs (microVMClusterRefusal in sessions/cmd/theorem-session/launch.go).
+# On 2026-12-22 a box session launched 7 sessions with no --cluster, and all 7 landed on
+# dispatch (dispatch://INFRA-9191, task 7).
+#
+# Only `launch --type session` gets the target, and only when it runs outside a pod, names none
+# of --cluster, --region and --project, sets none of THEOREM_SESSION_CLUSTER, _REGION and
+# _PROJECT, and launches no --test-fan (a test fan runs on dispatch alone). It then gets
+# `--cluster theorem-us-central1 --region us-central1`, and `--microvm` unless the call names
+# --microvm itself. Every other call reaches the real binary unchanged: a job and a schedule,
+# which theorem-us-central1 refuses, stay on dispatch. Inside a pod theorem-session reaches the
+# pod's own cluster whatever the target says, so the shim adds nothing there.
+#
+# Resolution: the first theorem-session past this shim's own PATH entry, else from the top,
+# skipping this file (shims/bq's lookup). It never execs itself.
+set -u
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+self_dir="$(dirname "$self")"
+
+real=""
+past_self=false
+IFS=: read -ra path_dirs <<< "${PATH:-}"
+for pass in after-self from-top; do
+	for d in "${path_dirs[@]}"; do
+		[[ -n "$d" ]] || continue
+		if [[ "$(readlink -f "$d" 2>/dev/null)" == "$self_dir" ]]; then
+			past_self=true
+			continue
+		fi
+		[[ "$pass" == from-top ]] || $past_self || continue
+		if [[ -x "$d/theorem-session" && ! -d "$d/theorem-session" \
+			&& "$(readlink -f "$d/theorem-session")" != "$self" ]]; then
+			real="$d/theorem-session"
+			break 2
+		fi
+	done
+	$past_self && break
+done
+if [[ -z "$real" ]]; then
+	echo "theorem-session shim: no theorem-session on PATH ($PATH) other than this shim" >&2
+	exit 127
+fi
+
+central_session() {
+	[[ "${1:-}" == launch ]] || return 1
+	shift
+	[[ -z "${KUBERNETES_SERVICE_HOST:-}" && -z "${THEOREM_SESSION_CLUSTER:-}" \
+		&& -z "${THEOREM_SESSION_REGION:-}" && -z "${THEOREM_SESSION_PROJECT:-}" ]] || return 1
+	local session=false expect_type=false arg
+	microvm=false
+	for arg in "$@"; do
+		[[ "$arg" == -- ]] && break
+		if $expect_type; then
+			[[ "$arg" == session ]] && session=true
+			expect_type=false
+			continue
+		fi
+		case "$arg" in
+		--type) expect_type=true ;;
+		--type=session) session=true ;;
+		--cluster | --cluster=* | --region | --region=* | --project | --project=*) return 1 ;;
+		--test-fan | --test-fan=*) return 1 ;;
+		-h | --help) return 1 ;;
+		--microvm | --microvm=*) microvm=true ;;
+		esac
+	done
+	$session
+}
+
+if central_session "$@"; then
+	shift
+	added=(--cluster theorem-us-central1 --region us-central1)
+	$microvm || added+=(--microvm)
+	echo "theorem-session shim: launching on theorem-us-central1 with ${added[*]}; name --cluster to launch elsewhere" >&2
+	exec "$real" launch "${added[@]}" "$@"
+fi
+exec "$real" "$@"
