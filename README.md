@@ -92,7 +92,7 @@ OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql
 ```
 
 The import never overwrites a stored row. It prepares the transcript in a
-private temporary file before opening the database transaction. The importer
+temporary file with no directory entry before opening the database transaction. The importer
 runs in a transient systemd user scope with `CPUWeight=1000`; the omp session
 does not inherit that scope.
 

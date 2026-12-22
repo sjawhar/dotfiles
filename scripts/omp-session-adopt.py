@@ -9,12 +9,15 @@ import json
 import os
 import re
 import shlex
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Protocol, TextIO, cast
 from urllib.parse import urlsplit
@@ -481,13 +484,11 @@ def host_resume(path: Path) -> Refusal:
 class CopyRows:
     """Extract the installed importer's COPY text, not its per-file SQL."""
 
-    def __init__(self, output: TextIO, deadline: float):
+    def __init__(self, output: TextIO):
         self.output: TextIO = output
-        self.deadline: float = deadline
         self.copying: bool = False
 
     def write(self, text: str) -> int:
-        _ = remaining_time(self.deadline)
         if self.copying:
             if text == "\\.\n":
                 self.copying = False
@@ -501,6 +502,26 @@ class CopyRows:
 def import_timeout(size: int) -> float:
     # Allow fixed connection/setup overhead plus one second per MiB of source.
     return 60 + size / (1 << 20)
+
+
+@contextmanager
+def import_signals(timeout: float) -> Generator[None]:
+    def interrupt(signum: int, _frame: object) -> None:
+        if signum == signal.SIGALRM:
+            raise Refusal("session import exceeded its size-scaled deadline")
+        # Unwind subprocess.run too, so a signal during SQL closes the connection.
+        raise SystemExit(128 + signum)
+
+    signals = (signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, interrupt) for signum in signals}
+    timer = signal.setitimer(signal.ITIMER_REAL, timeout)
+    try:
+        yield
+    finally:
+        _ = signal.setitimer(signal.ITIMER_REAL, 0)
+        for signum, handler in previous.items():
+            _ = signal.signal(signum, handler)
+        _ = signal.setitimer(signal.ITIMER_REAL, *timer)
 
 
 def remaining_time(deadline: float) -> float:
@@ -553,15 +574,19 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
     match = NAME.fullmatch(root.name)
     if match and match[1] != sid:
         raise Refusal(f"{root} has session ID {sid} in its header, not {match[1]}; check the original transcript before resuming")
-    deadline = time.monotonic() + import_timeout(sum(st.st_size for path, st in stats.items() if path not in stored))
+    timeout = import_timeout(sum(st.st_size for path, st in stats.items() if path not in stored))
+    deadline = time.monotonic() + timeout
     key = quote(sid)
-    with tempfile.TemporaryDirectory(prefix="omp-session-import-") as directory:
-        stage = Path(directory)
-        with (stage / "copy.sql").open("w+", encoding="utf-8", buffering=1 << 20) as payload:
+    with import_signals(timeout):
+        # TemporaryFile uses an unnamed inode (or unlinks it on open). No path
+        # can retain transcript data even if this process cannot run cleanup.
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", buffering=1 << 20) as payload,
+              tempfile.TemporaryFile(mode="w+", encoding="utf-8") as begin,
+              tempfile.TemporaryFile(mode="w+", encoding="utf-8") as verify):
             # A regular file feeds psql directly. The transaction cannot begin while
             # Python reads, hashes or escapes a transcript.
             _ = payload.write("COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\n")
-            stream = CopyRows(payload, deadline)
+            stream = CopyRows(payload)
             manifest: list[str] = []
             for path, before in stats.items():
                 quoted = quote(str(path))
@@ -582,7 +607,7 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 if snapshot(path.stat()) != snapshot(before):
                     raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
             values = ",\n".join(manifest)
-            _ = (stage / "begin.sql").write_text(importer.PINNED_BEGIN + f"""
+            _ = begin.write(importer.PINNED_BEGIN + f"""
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL standard_conforming_strings = on;
 {lock_sql(key)}
@@ -606,8 +631,8 @@ FROM pg_temp.omp_import_manifest WHERE NOT existing ORDER BY path;
 -- Check the target with ordinary DML before COPY, which would accept a view.
 INSERT INTO public.omp_session_files_parts (path, start_offset, content)
 SELECT '', 0, '' WHERE false;
-""", encoding="utf-8")
-            _ = (stage / "verify.sql").write_text(f"""
+""")
+            _ = verify.write(f"""
 DO $$ BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_temp.omp_import_manifest m LEFT JOIN public.omp_session_files f USING (path)
@@ -619,11 +644,14 @@ ON CONFLICT (path) DO NOTHING;
 SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM public.omp_session_files_ids
   WHERE path = {quote(str(root))} AND session_id = {key}) THEN 1 ELSE 0 END;
 COMMIT;
-""", encoding="utf-8")
+""")
+            _ = begin.seek(0)
+            _ = verify.seek(0)
+            before_fd, after_fd = begin.fileno(), verify.fileno()
             result = subprocess.run(
-                ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", dsn, "-f", str(stage / "begin.sql"),
-                 "-f", "-", "-f", str(stage / "verify.sql")],
-                stdin=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", dsn, "-f", f"/dev/fd/{before_fd}",
+                 "-f", "-", "-f", f"/dev/fd/{after_fd}"],
+                pass_fds=(before_fd, after_fd), stdin=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=remaining_time(deadline), env={**os.environ, "PGCONNECT_TIMEOUT": "5"}, check=False,
             )
     if result.returncode != 0:
