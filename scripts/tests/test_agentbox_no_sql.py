@@ -229,6 +229,8 @@ trap before_new DEBUG
         got = self.run_bash(f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new repo1 -- omp --resume {SID}")
         self.assertEqual(got.returncode, 3, got.stderr)
         self.assertIn("writer visible on the host", got.stderr)
+        self.assertIn("session was not started", got.stderr)
+        self.assertIn(f"agentbox new repo1 -- omp --resume {SID}", got.stderr)
         self.assertFalse(self.run_args.exists())
 
     def test_no_dsn_leaves_box_on_file_storage(self) -> None:

@@ -4041,6 +4041,7 @@ prepare_box_session() (
 cmd_new() {
     local usage="usage: agentbox new [-e NAME[=VALUE]]… [--memory SIZE] [--cpus N] [--pids N] [--disk SIZE] [--dir PATH]… [--no-host-writes] [--drop-gone-dirs] [<repo>…] -- <cmd> [args…]"
     local user_env=() box_repos=() repo a drop_gone=false dirs_seen=0
+    local launch_argv=("$@") prepare_rc
     # --drop-gone-dirs: this launch RESUMES a session (move_pane_command, tmux-resurrect-omp),
     # so its --dir paths were right when they were recorded, and
     # the session is already hung up: a refusal here leaves its pane a shell until a person runs
@@ -4290,7 +4291,13 @@ cmd_new() {
     if (( ${#box_repos[@]} )); then workdir="$BOXES/$box/${box_repos[0]}"; fi
     # Re-boxes also start here, after the old writer has exited.
     if [[ "$1" == omp && -s "$SESSION_SQL_DSN" ]]; then
-        prepare_box_session "$workdir" "${user_env[@]}" "$@" || exit "$?"
+        prepare_box_session "$workdir" "${user_env[@]}" "$@" || {
+            prepare_rc=$?
+            printf 'agentbox: session was not started. Retry with:\ncd -- %q && agentbox new' "$PWD" >&2
+            printf ' %q' "${launch_argv[@]}" >&2
+            printf '\n' >&2
+            exit "$prepare_rc"
+        }
     fi
     local mounts=() env=()
     # Not `mapfile < <(mount_args …)`: a refusal inside a process substitution does not stop the
@@ -4579,7 +4586,16 @@ restart_box() {
             echo "agentbox: $box has not reported its transcript; nothing was restarted" >&2
             return 1
         fi
-        prepare_box_session "$PWD" omp --session-dir "${BOX_SESSION_FILE%/*}" || return "$?"
+        prepare_box_session "$PWD" omp --session-dir "${BOX_SESSION_FILE%/*}" || {
+            local prepare_rc=$?
+            local retry=(agentbox restart)
+            [[ "$now" != true ]] || retry+=(--now)
+            retry+=("$box")
+            printf 'agentbox: session was not restarted. Retry with:\n' >&2
+            printf '%q ' "${retry[@]}" >&2
+            printf '\n' >&2
+            return "$prepare_rc"
+        }
     fi
     if [[ "$now" == true ]]; then
         answers="$run_user/agentbox-restart"

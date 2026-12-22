@@ -301,7 +301,15 @@ if [[ "${agent##*/}" == omp ]]; then
             if "$boxed"; then adopt_args+=(--verify-only); fi
             [[ -z "$session_dir" ]] || adopt_args+=(--session-dir "$session_dir")
             [[ -z "$profile" ]] || adopt_args+=(--profile "$profile")
-            prepared_dir="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" prepare "${adopt_args[@]}" -- "$session_cwd")" || exit "$?"
+            prepared_dir="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" prepare "${adopt_args[@]}" -- "$session_cwd")" || {
+                prepare_rc=$?
+                if [[ "${AGENT_SESSION_PREPARE_ONLY:-}" != 1 ]]; then
+                    printf 'agent-session: session was not started. Retry with:\ncd -- %q &&' "$PWD" >&2
+                    printf ' %q' "$agent" "$@" >&2
+                    printf '\n' >&2
+                fi
+                exit "$prepare_rc"
+            }
             if ! "$boxed" && [[ -v DOTFILES_OMP_ADOPTION_ROOT && -z "$session_dir" ]]; then
                 export PI_CODING_AGENT_SESSION_DIR="$prepared_dir"
             fi

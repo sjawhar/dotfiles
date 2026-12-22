@@ -109,19 +109,37 @@ def lock_sql(key: str) -> str:
 
 
 
+def transient_read_failure(stderr: str) -> bool:
+    # Startup failures from libpq or the pooler do not always carry a SQLSTATE.
+    if re.search(r"(?m)\b(?:ERROR|FATAL):[ \t]+(?:08[A-Z0-9]{3}|53300|57P0[123])[ \t]*$", stderr):
+        return True
+    text = stderr.lower()
+    return any(reason in text for reason in (
+        "instance closed the connection", "server closed the connection unexpectedly",
+        "connection refused", "connection reset by peer", "ssl syscall error: eof detected",
+        "no more connections allowed", "too many clients already", "too many connections",
+        "query_wait_timeout", "server_login_retry",
+    ))
+
+
 def sql(dsn: str, query: str) -> list[str]:
-    result = subprocess.run(
-        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", dsn, "-f", "-"],
-        input=("BEGIN READ ONLY;\nSET LOCAL search_path = pg_catalog, pg_temp;\n"
-               + "SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';\n"
-               + "SET LOCAL standard_conforming_strings = on;\nSET LOCAL row_security = off;\n"
-               + query + "\nCOMMIT;\n"),
-        env={**os.environ, "PGCONNECT_TIMEOUT": "5"},
-        capture_output=True, text=True, timeout=15, check=False,
-    )
-    if result.returncode != 0:
-        raise Refusal("cannot read omp_sessions; run systemctl --user status cloud-sql-proxy-agents-postgres.service on the host")
-    return [line for line in result.stdout.splitlines() if line]
+    script = ("BEGIN READ ONLY;\nSET LOCAL search_path = pg_catalog, pg_temp;\n"
+              + "SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';\n"
+              + "SET LOCAL standard_conforming_strings = on;\nSET LOCAL row_security = off;\n"
+              + query + "\nCOMMIT;\n")
+    for delay in (0.0, 0.5, 1.0):
+        if delay:
+            time.sleep(delay)
+        result = subprocess.run(
+            ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-d", dsn, "-f", "-"],
+            input=script, env={**os.environ, "PGCONNECT_TIMEOUT": "5", "LC_ALL": "C"},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if result.returncode == 0:
+            return [line for line in result.stdout.splitlines() if line]
+        if not transient_read_failure(result.stderr):
+            break
+    raise Refusal("cannot read omp_sessions; run systemctl --user status cloud-sql-proxy-agents-postgres.service on the host")
 
 
 def indexed_paths(dsn: str, sid: str, *, prefix: bool = False) -> list[Path]:
@@ -359,6 +377,12 @@ def check_named_trees(dsn: str, named: dict[Path, str]) -> None:
             require_identical_tree(dsn, local, remote, rows)
 
 
+def census_timeout() -> float:
+    # Load includes blocked as well as runnable tasks. Keep the grace period bounded.
+    cpus = len(os.sched_getaffinity(0))
+    return min(300, 60 * max(1, os.getloadavg()[0] / max(1, cpus)))
+
+
 def refuse_live_named_resume(selectors: list[str], named: dict[Path, str]) -> None:
     # A legacy writer has no SQL lease, even when a sweep already stored its row.
     targets = set(named.values())
@@ -371,7 +395,7 @@ def refuse_live_named_resume(selectors: list[str], named: dict[Path, str]) -> No
     census = Path(__file__).with_name("omp-session-live")
     for target in sorted(targets):
         result = subprocess.run([str(census), target], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=35, check=False)
+                                capture_output=True, text=True, timeout=census_timeout(), check=False)
         if result.returncode == 0:
             owners = "; ".join(line.replace("\t", ": ", 1) for line in result.stdout.splitlines())
             raise Refusal(f"session {target} is running already ({owners}); resume it after it exits")
@@ -382,10 +406,13 @@ def refuse_live_named_resume(selectors: list[str], named: dict[Path, str]) -> No
 def live_ids(candidates: set[str]) -> set[str]:
     if not candidates:
         return set()
-    env = os.environ.copy()
-    result = subprocess.run([str(Path(__file__).with_name("omp-session-live")), "--list", "--stdin"],
-                            input="\n".join(candidates) + "\n",
-                            env=env, capture_output=True, text=True, timeout=60, check=False)
+    timeout = census_timeout()
+    try:
+        result = subprocess.run([str(Path(__file__).with_name("omp-session-live")), "--list", "--stdin"],
+                                input="\n".join(candidates) + "\n", capture_output=True, text=True,
+                                timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise Refusal(f"cannot enumerate live sessions: the host census timed out after {timeout:.0f} seconds") from error
     ids = set(result.stdout.splitlines())
     if result.returncode != 0 or any(not re.fullmatch(UUID, sid) for sid in ids):
         raise Refusal("cannot enumerate live sessions; run omp-session-live --list on the host before retrying")
@@ -683,6 +710,39 @@ class Arguments(argparse.Namespace):
     verify_only: bool = False
 
 
+def try_import_scope() -> int | None:
+    """Return the adopter status, or None if systemd never started it."""
+    ready, worker = socket.socketpair()
+    with ready, worker:
+        fd = worker.fileno()
+        try:
+            proc = subprocess.Popen(
+                ["systemd-run", "--user", "--scope", "--quiet", "-p", "CPUWeight=1000",
+                 "--expand-environment=no", "--", sys.executable, *sys.argv],
+                env={**os.environ, "OMP_SESSION_IMPORT_SCOPE": "1", "OMP_SESSION_SCOPE_READY_FD": str(fd)},
+                pass_fds=(fd,),
+            )
+        except OSError:
+            return None
+        with proc:
+            worker.close()
+            ready.settimeout(3)
+            # Until the parent acknowledges readiness, the worker cannot read
+            # or write the store. A timed-out scope can be replaced safely.
+            try:
+                if ready.recv(1) == b"1":
+                    ready.sendall(b"1")
+                else:
+                    proc.kill()
+                    return None
+            except OSError:
+                proc.kill()
+                return None
+            status = proc.wait()
+            return status if status >= 0 else 128 - status
+
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("mode", choices=("adopt", "stored", "stored-id", "locate", "prepare", "all"))
@@ -696,14 +756,18 @@ def main() -> int:
     _ = parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_intermixed_args(namespace=Arguments())
     try:
+        if (ready_fd := os.environ.pop("OMP_SESSION_SCOPE_READY_FD", None)) is not None:
+            with socket.socket(fileno=int(ready_fd)) as notify:
+                notify.sendall(b"1")
+                if notify.recv(1) != b"1":
+                    return 1
         if (args.mode in ("adopt", "prepare") and not (args.dry_run or args.verify_only or in_box())
                 and os.environ.get("OMP_SESSION_IMPORT_SCOPE") != "1"):
-            result = subprocess.run(
-                ["systemd-run", "--user", "--scope", "--quiet", "-p", "CPUWeight=1000", "--",
-                 "/usr/bin/env", "OMP_SESSION_IMPORT_SCOPE=1", sys.executable, *sys.argv],
-                check=False,
-            )
-            return result.returncode
+            for _attempt in range(2):
+                status = try_import_scope()
+                if status is not None:
+                    return status
+            print("omp-session-adopt: CPUWeight scope unavailable; continuing without it", file=sys.stderr)
         if args.mode == "locate":
             path = find_local(args.target, args.session_dir, args.profile)
             if path:
