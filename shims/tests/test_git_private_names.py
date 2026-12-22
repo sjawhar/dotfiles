@@ -1071,7 +1071,9 @@ fi
         self.intercept_scan_command("gitleaks", 'if [ "$1" = version ]; then echo 8.31.0; exit 0; fi')
         refused = self.run_command("git", "push", "origin", "main")
         self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
-        self.assertIn("needs Gitleaks 8.30.1, the version pinned in mise.toml, and found 8.31.0", refused.stderr)
+        self.assertIn("needs Gitleaks 8.30.1 and found 8.31.0", refused.stderr)
+        self.assertIn("install gitleaks 8.30.1, then push again.", refused.stderr)
+        self.assertNotIn("mise.toml", refused.stderr)
         self.assert_remote_tip(base)
 
     def test_a_merge_of_a_long_signed_tag_with_paragraphs_pushes(self) -> None:
@@ -2258,34 +2260,93 @@ read() {
         self.assertEqual(self.patch_scan_commits(events), expected)
         self.assertEqual(self.wide_remote_queries(events), 1)
 
+    def test_a_failed_live_lookup_refuses_a_wide_push_without_scanning(self) -> None:
+        self.install_rules()
+        _ = self.merge_with_published_side_history()
+        planted = self.commit("zebracorn-fixture")
+        self.assertGreaterEqual(int(self.ok("git", "rev-list", "--count", "topic")), 33)
+        # The live lookup fails as GitHub's anonymous reads sometimes do, with a 401, or times out.
+        _ = write_executable(
+            self.root / "bin" / "timeout",
+            '#!/bin/sh\n'
+            + 'case " $* " in\n'
+            + '  *" git ls-remote "*) : > "$LOOKUP_USED"\n'
+            + '    if [ "$LOOKUP_FAILURE" = refused ]; then\n'
+            + '      echo "remote: Invalid username or token." >&2\n'
+            + '      echo "fatal: Authentication failed" >&2\n'
+            + '      exit 128\n'
+            + '    fi\n'
+            + '    exit 124 ;;\n'
+            + 'esac\n'
+            + f'exec {shlex.quote(str(real_binary("timeout")))} "$@"\n',
+        )
+        scans = self.tmpdir / "gitleaks-scans"
+        self.intercept_scan_command("gitleaks", f'[ "$1" = version ] || printf "%s\\n" "$1" >> {shlex.quote(str(scans))}')
+        for failure in ("refused", "timed-out"):
+            with self.subTest(failure=failure):
+                used = self.tmpdir / f"lookup-{failure}"
+                trace = self.tmpdir / f"lookup-{failure}-trace.json"
+                scans.unlink(missing_ok=True)
+                self.env.update(LOOKUP_FAILURE=failure, LOOKUP_USED=str(used), GIT_TRACE2_EVENT=str(trace))
+                refused = self.run_command("git", "push", "origin", "topic")
+                output = refused.stdout + refused.stderr
+                self.assertNotEqual(refused.returncode, 0, output)
+                self.assertIn(f"could not read the live branches of {self.remote}: git ls-remote {self.remote} failed.",
+                              refused.stderr)
+                self.assertIn("would send 33 or more commits", refused.stderr)
+                self.assertIn("Try the push again.", refused.stderr)
+                self.assert_remote_absent("topic")
+                self.assertTrue(used.is_file(), "the hook did not make the live lookup")
+                # Refused before any scan: gitleaks never ran, and git never listed a patch.
+                self.assertFalse(scans.exists(), scans.read_text(encoding="utf-8") if scans.exists() else "")
+                self.assertNotIn("fixture-private-name", output)
+                self.assertNotIn(planted, output)
+                patch_scans = [line for line in trace.read_text(encoding="utf-8").splitlines()
+                               if '"event":"start"' in line and ',"log","-p",' in line]
+                self.assertEqual(patch_scans, [])
+        # Control: a small push with the same failing lookup is still scanned, and its finding, which
+        # nothing can prove public, refuses it.
+        _ = self.ok("git", "switch", "-qc", "small", "origin/main")
+        small = self.commit("zebracorn-fixture small")
+        self.assertEqual(self.ok("git", "rev-list", "--count", "small", "^origin/main"), "1")
+        scans.unlink(missing_ok=True)
+        self.env.update(LOOKUP_FAILURE="refused", LOOKUP_USED=str(self.tmpdir / "lookup-small"))
+        refused = self.run_command("git", "push", "origin", "small")
+        output = refused.stdout + refused.stderr
+        self.assertNotEqual(refused.returncode, 0, output)
+        self.assertTrue(scans.exists(), "the small push was not scanned")
+        self.assertIn("fixture-private-name", output)
+        self.assertIn(small, output)
+        self.assertIn(f"could not verify that the findings were already public at {self.remote}", refused.stderr)
+        self.assertNotIn("would send 33 or more commits", refused.stderr)
+        self.assert_remote_absent("small")
+
     def test_a_timed_out_wide_walk_cannot_hide_a_new_commit(self) -> None:
         self.install_rules()
         merge = self.merge_with_published_side_history()
         planted = self.commit("zebracorn-fixture")
         everything = set(self.ok("git", "rev-list", "topic").splitlines())
         self.assertIn(planted, everything)
+        # The live lookup succeeds, but the walk that narrows the range times out with a short answer.
         timeout = write_executable(
             self.root / "bin" / "timeout",
             '#!/bin/sh\n'
             + 'case " $* " in\n'
-            + '  *" git $TIMEOUT_COMMAND "*) : > "$WIDE_TIMEOUT_USED"; printf "%s\\n" "$INCOMPLETE_RANGE"; exit 124 ;;\n'
+            + '  *" git rev-list "*) : > "$WIDE_TIMEOUT_USED"; printf "%s\\n" "$INCOMPLETE_RANGE"; exit 124 ;;\n'
             + 'esac\n'
             + f'exec {shlex.quote(str(real_binary("timeout")))} "$@"\n',
         )
-        self.env["INCOMPLETE_RANGE"] = merge
-        self.env["PATH"] = f"{timeout.parent}{os.pathsep}{self.env['PATH']}"
-        for command in ("ls-remote", "rev-list"):
-            with self.subTest(command=command):
-                used = self.tmpdir / f"{command}-timeout-used"
-                trace = self.tmpdir / f"{command}-trace.json"
-                self.env.update(TIMEOUT_COMMAND=command, WIDE_TIMEOUT_USED=str(used), GIT_TRACE2_EVENT=str(trace))
-                refused = self.run_command("git", "push", "origin", "topic")
-                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
-                self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
-                self.assert_remote_absent("topic")
-                self.assertTrue(used.is_file(), f"the wide walk did not reach {command}")
-                # Without the live tips, only git's update lines exclude anything: none, for a new branch.
-                self.assertEqual(self.patch_scan_commits(trace.read_text(encoding="utf-8")), everything)
+        used = self.tmpdir / "rev-list-timeout-used"
+        trace = self.tmpdir / "rev-list-trace.json"
+        self.env.update(INCOMPLETE_RANGE=merge, PATH=f"{timeout.parent}{os.pathsep}{self.env['PATH']}",
+                        WIDE_TIMEOUT_USED=str(used), GIT_TRACE2_EVENT=str(trace))
+        refused = self.run_command("git", "push", "origin", "topic")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+        self.assert_remote_absent("topic")
+        self.assertTrue(used.is_file(), "the wide walk did not reach rev-list")
+        # A walk that did not finish narrows nothing: the original range is scanned whole.
+        self.assertEqual(self.patch_scan_commits(trace.read_text(encoding="utf-8")), everything)
 
     def test_a_push_does_not_walk_thousands_of_other_remote_tracking_refs(self) -> None:
         self.install_rules()
