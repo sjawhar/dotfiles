@@ -623,21 +623,19 @@ platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz
 # It retains the sign-in approve scope added by legion#6279. Box login and the
 # helper protocol are unchanged from v40.30.1; v40.37.0's whoami and machine
 # login-status also succeeded on this host.
-# v40.40.3 changes broker and Dispatch code only: the agent-secrets client's
-# import closure (identity.go, machine.go, login.go, internal/cipherclient,
-# cipher-helper, internal/cipher/helper) is the same as at v40.37.0, so its
-# identity exit codes and machine login-status states do not change.
+# v40.52.0 includes bounded retries for POLICY_STALE on grant requests and
+# releases (cybermonklabs/legion#11616).
 # On a later bump, check identity exit codes and machine login-status states;
 # shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
 # treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
 # The previous pin's detailed compatibility notes and four rollback checksums
 # are in this file at 6f1e11a0fd88006d82f154e3824510dab07e288f (v35.99.0).
-# Rollback: legion-envoy-v40.37.0, with its checksums from git history.
-version = "legion-envoy-v40.40.3"
-platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:51660573c51828424de3189982a39acf59e7f0a3e17c05059036748d90bfe900" }
-platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:dd927358a78d29e6a31ed34cdd78ccf9b24076682036cbf8c6e6988a5ff8b83b" }
-platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:e04a0d0cb646e398aee2ad6d8353744146971edd6d139f3a04dddd6e4364f0ab" }
-platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:63cdb900184787389523042af117c343fe78973cae016fa14d82157de07f0cb4" }
+# Rollback: legion-envoy-v40.40.3, with its checksums from git history.
+version = "legion-envoy-v40.52.0"
+platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:5d15fe738ef6910228c9d89253daf10382102d8cf068219adc6e1e0bc4596425" }
+platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:4a1afdb3b0cfc1039c0a7755fb16181d4f808b818eb6f474bb5c0eb0d9c61a96" }
+platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:aa3572ac5cb044706bc12ceebb031dc7e7cba717d75feb327d2ef3ee20874845" }
+platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:90daae9600dd227f91f236d66c6b0a6cf18d2b135c624305c2206e2903b7371d" }
 
 # Gmail triage CLI + TUI (agents use --json; humans get the bubbletea TUI).
 [tools."github:sjawhar/mailbox"]
