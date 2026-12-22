@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Protocol, cast
@@ -489,10 +490,45 @@ def test_opted_in_host_never_uses_files_after_runtime_reset(launch: Fixture, tmp
         assert "systemctl --user start omp-session-dsn.service" in got.stderr
 
 
-def test_pre_rollout_box_cannot_fall_back_to_file_storage(launch: Fixture, tmp_path: Path) -> None:
-    run, dsn, _, _, rows, _ = launch
+def test_pre_rollout_box_prints_host_command_that_resumes_same_session(launch: Fixture, tmp_path: Path) -> None:
+    run, dsn, transcript, _, rows, _ = launch
+    route = dsn.read_bytes()
     dsn.unlink()
-    (tmp_path / "home/.omp/session-sql-enabled").touch()
-    got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234")
-    assert got.returncode == 3 and "agentbox restart agentbox-1234" in got.stderr
-    assert not dsn.exists() and got.stdout == "" and rows.read_text() == "{}"
+    home = tmp_path / "home"
+    (home / ".omp/session-sql-enabled").touch()
+    _ = (dsn.parents[1] / "agentbox-session").write_text(f"version=1\nsession={SID}\nfile={transcript}\n")
+    work = tmp_path / "work tree"
+    work.mkdir()
+    got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(work))
+    assert got.returncode == 3 and got.stdout == ""
+    assert not dsn.exists() and rows.read_text() == "{}"
+    hint = next(line.partition("on the host run ")[2] for line in got.stderr.splitlines()
+                if line.startswith("omp-session-dsn:"))
+    assert shlex.split(hint) == [
+        "agentbox", "new", "--drop-gone-dirs", "--dir", str(work), "--", "omp", "--resume", str(transcript),
+    ]
+    # Continue at the container boundary with the route that agentbox new mounts.
+    _ = dsn.write_bytes(route)
+    resumed = run("--resume", str(transcript))
+    assert resumed.returncode == 0 and resumed.stdout.splitlines()[0] == "sql", resumed.stderr
+    assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
+
+
+def test_old_repo_box_recovery_names_clone_before_the_host_command(launch: Fixture, tmp_path: Path) -> None:
+    _, dsn, transcript, _, _, _ = launch
+    dsn.unlink()
+    home = tmp_path / "home"
+    (home / ".omp/session-sql-enabled").touch()
+    _ = (dsn.parents[1] / "agentbox-session").write_text(f"version=1\nsession={SID}\nfile={transcript}\n")
+    clone = tmp_path / "boxes/agentbox-1234/legion"
+    clone.mkdir(parents=True)
+    got = subprocess.run([str(DOTFILES / "scripts/omp-session-dsn"), "--ensure", str(dsn)], cwd=clone,
+                         env={"PATH": "/usr/bin:/bin", "HOME": str(home), "AGENTBOX_BOX": "agentbox-1234",
+                              "XDG_RUNTIME_DIR": str(dsn.parents[1])},
+                         capture_output=True, text=True, timeout=12, check=False)
+    assert got.returncode == 3, got.stderr
+    notice, command = got.stderr.split("on the host run ")
+    assert f"Save or push the clone at {clone} before the old box exits." in notice
+    assert shlex.split(command) == [
+        "agentbox", "new", "--drop-gone-dirs", "legion", "--", "omp", "--resume", str(transcript), "--resume-in-cwd",
+    ]

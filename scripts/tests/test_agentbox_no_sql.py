@@ -9,6 +9,7 @@ argument builders, with a stand-in for Docker and the host listeners.
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -174,6 +175,33 @@ trap before_new DEBUG
         channels = next(a for a in args if a.startswith("AGENTBOX_FORWARD_CHANNELS="))
         self.assertIn("127.0.0.1:5005", channels)
         self.assertIn("127.0.0.1:5432", channels)
+
+    def test_host_command_printed_by_old_box_starts_sql_for_same_transcript(self) -> None:
+        transcript = self.home / ".omp/agent/sessions" / f"2026-12-21T00-00-00-000Z_{SID}.jsonl"
+        _ = transcript.write_text('{"type":"session","id":"' + SID + '"}\n')
+        old_runtime = self.root / "old-box-runtime"
+        old_runtime.mkdir()
+        _ = (old_runtime / "agentbox-session").write_text(f"version=1\nsession={SID}\nfile={transcript}\n")
+        (self.home / ".omp/session-sql-enabled").touch()
+        work = self.root / "src/repo1"
+        result = subprocess.run(
+            [str(DOTFILES / "scripts/omp-session-dsn"), "--ensure", str(old_runtime / "omp-session-sql/dsn")],
+            env={**self.env, "XDG_RUNTIME_DIR": str(old_runtime), "AGENTBOX_BOX": "agentbox-1234",
+                 "AGENTBOX_DIRS": str(work)},
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(result.returncode, 3, result.stderr)
+        argv = shlex.split(result.stderr.partition("on the host run ")[2])
+        self.assertEqual(argv[:2], ["agentbox", "new"])
+        self.dsn.parent.mkdir(parents=True)
+        _ = self.dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
+        # Run the printed command's actual host launcher through its Docker boundary.
+        launch = self.run_bash(f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new {shlex.join(argv[2:])}")
+        self.assertEqual(launch.returncode, 0, launch.stderr)
+        docker_argv = self.run_args.read_text().splitlines()
+        self.assertIn("OMP_SESSION_STORAGE=sql", docker_argv)
+        self.assertIn("127.0.0.1:5432", next(arg for arg in docker_argv if arg.startswith("AGENTBOX_FORWARD_CHANNELS=")))
+        self.assertEqual(docker_argv[-3:], ["omp", "--resume", str(transcript)])
 
     def test_box_creation_stops_when_host_session_preparation_refuses(self) -> None:
         self.dsn.parent.mkdir(parents=True)

@@ -23,6 +23,49 @@ f="$d/dsn"
 marker="$HOME/.omp/session-sql-enabled"
 boxed=false
 if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
+
+box_sql_recovery() {
+    local box="${AGENTBOX_BOX:-$(hostname -s)}" sid="" file="" line repo="" dir
+    local report="${d%/*}/agentbox-session"
+    local dirs=() command=(agentbox new --drop-gone-dirs)
+    if [[ -f "$report" && ! -L "$report" ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                session=*) sid="${line#session=}" ;;
+                file=*) file="${line#file=}" ;;
+            esac
+        done < <(timeout 5 head -c 65536 -- "$report")
+    fi
+    if [[ ! "$sid" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+        printf 'omp-session-dsn: %s has no SQL route and no recorded session to recover\n' "$box" >&2
+        return
+    fi
+    [[ "$file" == /*_"$sid".jsonl ]] || file="$sid"
+    if [[ "$PWD" == */boxes/"$box"/* ]]; then
+        # The old clone is removed with the box. A repo argument makes a new one.
+        repo="${PWD#*/boxes/"$box"/}"
+        repo="${repo%%/*}"
+    fi
+    IFS=: read -r -a dirs <<<"${AGENTBOX_DIRS:-}"
+    if [[ -z "$repo" ]] && (( ! ${#dirs[@]} )); then
+        dirs=("$PWD")
+    fi
+    for dir in "${dirs[@]}"; do
+        [[ "$dir" == /* ]] && command+=(--dir "$dir")
+    done
+    [[ -z "$repo" ]] || command+=("$repo")
+    command+=(-- omp --resume "$file")
+    [[ -z "$repo" ]] || command+=(--resume-in-cwd)
+    [[ -z "${OMP_PROFILE:-}" ]] || command+=(--profile "$OMP_PROFILE")
+    printf 'omp-session-dsn: %s has no SQL route. ' "$box" >&2
+    if [[ -n "$repo" ]]; then
+        printf 'Save or push the clone at %q before the old box exits. ' "${PWD%%/boxes/"$box"/*}/boxes/$box/$repo" >&2
+    fi
+    printf 'After it exits, on the host run ' >&2
+    printf '%q ' "${command[@]:0:${#command[@]}-1}" >&2
+    printf '%q\n' "${command[-1]}" >&2
+}
+
 if [[ "${1:-}" == --ensure ]]; then
     requested="${2:-}"
     [[ -f "$requested" && -s "$requested" ]] && exit 0
@@ -36,7 +79,7 @@ if [[ "${1:-}" == --ensure ]]; then
     if [[ "$requested" == "$f" ]] && ! "$boxed"; then "$0" || :; fi
     if [[ ! -f "$requested" || ! -s "$requested" ]]; then
         if "$boxed"; then
-            printf 'omp-session-dsn: this box has no SQL route; on the host run agentbox restart %q\n' "${AGENTBOX_BOX:-$(hostname -s)}" >&2
+            box_sql_recovery
         else
             echo "omp-session-dsn: this machine uses SQL, but its runtime connection file is missing; run systemctl --user start omp-session-dsn.service on the host" >&2
         fi
