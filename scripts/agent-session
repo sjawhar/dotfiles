@@ -263,7 +263,31 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
         if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then runtime_dir="/run/user/$UID"; fi
     fi
     dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
-    if [[ ! -s "$dsn" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
+    # A session named in this list keeps file storage: the SQL import cannot yet take a root
+    # transcript over PostgreSQL's 1 GB value limit. Sami approved it for his owner proxy alone
+    # (dispatch://INFRA-2897/ask/d913021f-da3c-445c-9ff4-9e7f99652132); the store fix removes it.
+    file_storage=false
+    file_storage_list="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/file-storage-sessions"
+    if [[ -s "$file_storage_list" ]]; then
+        if [[ ! -O "$file_storage_list" || -n "$(find "$file_storage_list" -perm /022 -print -quit 2>/dev/null)" ]]; then
+            printf 'agent-session: ignoring %s: not owned by this user, or group- or world-writable\n' "$file_storage_list" >&2
+        else
+            for arg in "$@"; do
+                listed_id="${arg#*=}"
+                if [[ "${listed_id,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
+                    && grep -qixF -- "$listed_id" "$file_storage_list"; then
+                    file_storage=true
+                    printf 'agent-session: %s keeps file storage: it is listed in %s\n' "$listed_id" "$file_storage_list" >&2
+                    break
+                fi
+            done
+        fi
+    fi
+    if "$file_storage"; then
+        # A self-restart runs inside an omp that already exported the SQL settings.
+        unset OMP_SESSION_STORAGE OMP_SESSION_SQL_DSN_FILE OMP_SESSION_SQL_CREATE_TABLE
+        dsn=""
+    elif [[ ! -s "$dsn" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
         "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$dsn" "$@" || exit "$?"
     fi
     export OMP_SESSION_EXCLUSIVE=1
