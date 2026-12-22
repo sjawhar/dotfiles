@@ -26,6 +26,10 @@
 # git runs it as: <hook> <remote> <url>, with one "<local ref> <local oid> <remote ref> <remote oid>"
 # line per ref on standard input.
 set -euo pipefail
+# A checked producer distinguishes a file read error from EOF. Keep the
+# parsing loop (the last pipeline stage) in this shell so its state survives.
+set +m
+shopt -s lastpipe
 
 # The guarded repository, github.com/cybermonklabs/legion, also under its former name sjawhar/legion,
 # which GitHub redirects to it; in any case, with or without .git: over https, ssh (also through
@@ -60,14 +64,41 @@ fi
 
 # Trust tracking refs only when their fetch URL is the guarded repository. A different fetch
 # remote can hold commits the guarded repository has never seen.
-fetch_url=$(git config --get "remote.$remote.url" || true)
+# On lookup failure do not exclude anything based on unverified tracking refs.
+fetch_url=$(git config --get "remote.$remote.url") || fetch_url=
 tracks_destination=0
 if [[ -n $fetch_url ]] && guarded "$fetch_url"; then tracks_destination=1; fi
 
+ref_exists() {
+  local diagnostic status=0
+  diagnostic=$(git show-ref --exists "$1" 2>&1) || status=$?
+  # Git reports normal absence (2) on stderr too; keep actual errors visible.
+  if ((status != 2)) && [[ -n $diagnostic ]]; then printf '%s\n' "$diagnostic" >&2; fi
+  return "$status"
+}
+
 destination_default() {
+  local tip status head="refs/remotes/$remote/HEAD"
   if ((tracks_destination)); then
-    GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet "refs/remotes/$remote/HEAD^{commit}" ||
-      printf 'refs/remotes/%s/main\n' "$remote"
+    if tip=$(GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet "$head^{commit}"); then
+      printf '%s\n' "$tip"
+      return
+    fi
+    # Only an absent HEAD allows the fallback. An unreadable HEAD could name
+    # a different branch, so substituting main on error is not safe.
+    status=0
+    ref_exists "$head" || status=$?
+    case $status in
+      2) printf 'refs/remotes/%s/main\n' "$remote" ;;
+      0)
+        # A dangling symbolic HEAD proves no default tip. A present but
+        # unreadable target is a scan error, not a missing exclusion.
+        tip=$(git symbolic-ref --quiet --no-recurse "$head") || return
+        ref_exists "$tip" || status=$?
+        ((status == 2))
+        ;;
+      *) return 1 ;;
+    esac
   else
     git ls-remote "$url" HEAD | awk '$2 == "HEAD" { print $1 }'
   fi
@@ -146,22 +177,38 @@ in_view() {
     -u GIT_CONFIG -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u GIT_NO_REPLACE_OBJECTS -u GIT_REPLACE_REF_BASE \
     GIT_DIR="$view" GIT_NO_LAZY_FETCH=1 "$@"
 }
-in_view git init -q --bare --template= --initial-branch=view \
-  --object-format="$(git rev-parse --show-object-format)"
+object_format=$(git rev-parse --show-object-format) || {
+  echo "private-names: could not read the repository object format." >&2
+  exit 1
+}
+in_view git init -q --bare --template= --initial-branch=view --object-format="$object_format"
 in_view git config --local core.useReplaceRefs true
 git rev-parse --path-format=absolute --git-path objects > "$view/objects/info/alternates"
 shallow=$(git rev-parse --path-format=absolute --git-path shallow)
-if [[ -f $shallow ]]; then cp "$shallow" "$view/shallow"; fi
+if [[ -f $shallow ]]; then
+  cp "$shallow" "$view/shallow"
+else
+  # The file test also fails on I/O errors. Check the parent directory to
+  # establish absence before letting the scan proceed without a boundary.
+  if ! shallow_entry=$(find "${shallow%/*}/." ! -name . -prune -name "${shallow##*/}" -print) ||
+    [[ -n $shallow_entry ]]; then
+    echo "private-names: could not read the shallow history boundary." >&2
+    exit 1
+  fi
+fi
 
 # The promisor remotes in the order git asks them for a missing object.
+# A failed lookup only removes fetch candidates; the scan still requires
+# every object it reads and refuses if it cannot get one.
+promisor_config=$(git config --type=bool --get-regexp '^remote\..*\.promisor$') || promisor_config=
 promisors=()
 while read -r key value; do
   if [[ $value == true ]]; then
     key=${key#remote.}
     promisors+=("${key%.promisor}")
   fi
-done <<< "$(git config --type=bool --get-regexp '^remote\..*\.promisor$' || true)"
-partial_clone=$(git config --get extensions.partialClone || true)
+done <<< "$promisor_config"
+partial_clone=$(git config --get extensions.partialClone) || partial_clone=
 if [[ -n $partial_clone && " ${promisors[*]} " != *" $partial_clone "* ]]; then
   promisors+=("$partial_clone")
 fi
@@ -197,21 +244,25 @@ fetch_changed_blobs() {
 # Combined raw diff gives the exact paths plus each parent's and the result's entries.
 # --always emits a commit separator even when a merge has no selected paths.
 inventory_merges() (
-  local commit='' header path colons count first_mode result_mode first_oid result_oid quoted seen=0
+  local commit='' header path colons count first_mode result_mode first_oid result_oid quoted seen=0 selected=0
   local -a fields
   printf '%s\n' "$@" |
-    GIT_NO_LAZY_FETCH=1 git diff-tree --stdin -c --always --raw -r -z --no-renames --no-abbrev \
-      > "$scratch/combined" || return
+    GIT_NO_LAZY_FETCH=1 git diff-tree --stdin -c --always --raw -r -z --no-renames --no-abbrev |
   while IFS= read -r -d '' header; do
     if [[ $header != :* ]]; then
       [[ $header =~ ^[0-9a-f]+$ && ${#header} == "${#zero}" ]] || return 1
       commit=$header
       ((seen+=1))
+      selected=0
       exec 3> "$scratch/$commit.remove" 4> "$scratch/$commit.first" 6> "$scratch/$commit.result" || return
       continue
     fi
     [[ -n $commit ]] && IFS= read -r -d '' path || return
-    read -r -a fields <<< "$header"
+    if ((!selected)); then
+      printf '%s\n' "$commit" || return
+      selected=1
+    fi
+    read -r -a fields <<< "$header" || return
     colons=${fields[0]%%[!:]*}
     count=${#colons}
     ((count >= 2 && ${#fields[@]} == 2 * count + 3)) || return 1
@@ -231,7 +282,7 @@ inventory_merges() (
       printf 'M %s %s "%s"\n' "$result_mode" "$result_oid" "$quoted" >&6 || return
       if [[ $result_mode != 160000 ]]; then printf '%s\n' "$result_oid" >&5 || return; fi
     fi
-  done < "$scratch/combined" 5> "$scratch/merge-blobs"
+  done 5> "$scratch/merge-blobs" || return
   ((seen == $#))
 )
 
@@ -241,10 +292,9 @@ emit_scan_commits() {
   # fast-import's data lengths are in bytes.
   local LC_ALL=C
   local commit tree message branch mark=0 base_mark
-  printf '%s\n' "$@" |
-    in_view git --no-replace-objects log --stdin --no-walk=unsorted --no-color -z --format='tformat:%H%x00%T%x00%B' \
-      > "$scratch/messages" || return
   printf 'feature done\n' || return
+  printf '%s\n' "$@" |
+    in_view git --no-replace-objects log --stdin --no-walk=unsorted --no-color -z --format='tformat:%H%x00%T%x00%B' |
   while IFS= read -r -d '' commit; do
     IFS= read -r -d '' tree || return
     IFS= read -r -d '' message || return
@@ -261,7 +311,7 @@ emit_scan_commits() {
     cat "$scratch/$commit.remove" "$scratch/$commit.result" || return
     printf '\n' || return
     printf ':%s %s\n' "$mark" "$commit" >&3 || return
-  done < "$scratch/messages" 3> "$scratch/targets"
+  done 3> "$scratch/targets" || return
   ((mark == 2 * $#)) || return
   printf 'done\n'
 }
@@ -272,22 +322,22 @@ create_replacements() {
   # These plain temporary commits leave all signed source objects unchanged.
   emit_scan_commits "$@" |
     in_view git fast-import --quiet --date-format=now --export-marks="$scratch/marks" || return
-  while read -r mark commit; do targets[$mark]=$commit; done < "$scratch/targets"
+  cat "$scratch/targets" | while read -r mark commit; do targets[$mark]=$commit; done || return
   {
-    while read -r mark oid; do
+    cat "$scratch/marks" | while read -r mark oid; do
       commit=${targets[$mark]-}
       if [[ -n $commit ]]; then
         printf 'update refs/replace/%s %s\n' "$commit" "$oid" || return
         ((written+=1))
       fi
-    done < "$scratch/marks"
+    done || return
     ((written == $#)) || return
-  } > "$scratch/replacements"
-  in_view git update-ref --stdin < "$scratch/replacements"
+  } > "$scratch/replacements" || return
+  cat "$scratch/replacements" | in_view git update-ref --stdin
 }
 
 prepare_scan() {
-  local commit
+  local commit selected
   local -a todo=() pending=()
   : > "$scratch/merge-blobs" || return
   for commit in "${merges[@]}"; do
@@ -297,15 +347,15 @@ prepare_scan() {
       *) todo+=("$commit") ;;
     esac
   done
-  if ((${#todo[@]})); then inventory_merges "${todo[@]}" || return; fi
-  for commit in "${todo[@]}"; do
-    if [[ -s $scratch/$commit.remove ]]; then
-      pending+=("$commit")
-    else
-      prepared_merges[$commit]=empty
-    fi
-  done
-  if ((${#promisors[@]})) && { ((${#pairs[@]})) || [[ -s $scratch/merge-blobs ]]; }; then
+  if ((${#todo[@]})); then
+    selected=$(inventory_merges "${todo[@]}") || return
+    # The inventory emits only hexadecimal IDs, one per line. Split those
+    # directly so a second file read cannot turn a selected merge into an
+    # empty one. The patch reader still has to open each selected input.
+    for commit in $selected; do pending+=("$commit"); done
+    for commit in "${todo[@]}"; do prepared_merges[$commit]=empty; done
+  fi
+  if ((${#promisors[@]} && (${#pairs[@]} || ${#pending[@]}))); then
     fetch_changed_blobs "${pairs[@]}" || return
   fi
   if ((${#pending[@]})); then
@@ -333,41 +383,41 @@ verify_commit_findings() {
       rows=$(GIT_NO_LAZY_FETCH=1 git for-each-ref --contains "$commit" \
         --format='%(objectname) %(refname)' "refs/remotes/$remote/") || return
       if [[ -z $rows ]]; then finding=1; continue; fi
-      while read -r oid tracking; do
+      printf '%s\n' "$rows" | while read -r oid tracking; do
         ref=${tracking#"refs/remotes/$remote/"}
         if [[ $ref != HEAD ]]; then ref=refs/heads/$ref; fi
         wanted[$ref]=1
         printf '%s %s %s %s\n' "$commit" "$oid" "$tracking" "$ref" || return
-      done <<< "$rows"
+      done || return
     done
-  } > "$scratch/finding-candidates"
+  } > "$scratch/finding-candidates" || return
   ((${#wanted[@]})) || return 0
   case $wide_refs in
     ready) advertised=$(cat "$scratch/wide-refs") || return ;;
     failed) return 1 ;;
     *) advertised=$(read_live_refs "" "${!wanted[@]}") || return ;;
   esac
-  while read -r oid ref; do
+  printf '%s\n' "$advertised" | while read -r oid ref; do
     [[ -n $ref && ${wanted[$ref]-} && $oid =~ ^[0-9a-f]+$ && ${#oid} == "${#zero}" ]] || continue
     advertised_tips[$ref]=$oid
-  done <<< "$advertised"
-  while read -r commit oid tracking ref; do
+  done || return
+  cat "$scratch/finding-candidates" | while read -r commit oid tracking ref; do
     live=${advertised_tips[$ref]-}
     if [[ -n $live && $live == "$oid" && ! ${proven[$commit]-} ]]; then proven[$commit]=$tracking; fi
-  done < "$scratch/finding-candidates"
+  done || return
 
   # Try ancestry only for findings without an exact live match and tips already held here.
-  while read -r commit oid tracking ref; do
+  cat "$scratch/finding-candidates" | while read -r commit oid tracking ref; do
     live=${advertised_tips[$ref]-}
     if [[ ! ${proven[$commit]-} && -n $live ]]; then needed[$live]=1; fi
-  done < "$scratch/finding-candidates"
+  done || return
   if ((${#needed[@]})); then
     present=$(printf '%s\n' "${!needed[@]}" |
       GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)') || return
-    while read -r oid kind; do
+    printf '%s\n' "$present" | while read -r oid kind; do
       if [[ $kind == commit ]]; then available[$oid]=1; fi
-    done <<< "$present"
-    while read -r commit oid tracking ref; do
+    done || return
+    cat "$scratch/finding-candidates" | while read -r commit oid tracking ref; do
       live=${advertised_tips[$ref]-}
       [[ ! ${proven[$commit]-} && -n $live && ${available[$live]-} ]] || continue
       pair="$commit $live"
@@ -376,7 +426,7 @@ verify_commit_findings() {
       if GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "$commit" "$live" 2> /dev/null; then
         proven[$commit]=$tracking
       fi
-    done < "$scratch/finding-candidates"
+    done || return
   fi
 
   for commit in "${!commits_with_findings[@]}"; do
@@ -391,12 +441,14 @@ verify_commit_findings() {
 classify_patch_findings() {
   local commit
   [[ -s $scratch/findings ]] || return 1
-  while IFS= read -r commit; do
+  cat "$scratch/findings" | while IFS= read -r commit; do
     [[ $commit =~ ^[0-9a-f]+$ && ${#commit} == "${#zero}" ]] || return 1
     commit_finding "$commit" || return
-  done < "$scratch/findings"
+  done
 }
 
+# Gitleaks can report an input or Git error without a nonzero exit status.
+scan_error=$'(^|\n)[^ \n]* (ERR|FTL) '
 scan_patches() {
   local i log scan_status
   for ((i = 1; i <= $#; i += 500)); do
@@ -408,7 +460,7 @@ scan_patches() {
       --log-opts="${diff_opts[*]} --no-walk ${*:i:500}" . \
       2>&1 >&3 < /dev/null) || scan_status=$?
     if [[ -n $log ]]; then printf '%s\n' "$log" >&2; fi
-    if grep -qE '^[^ ]* (ERR|FTL) ' <<< "$log"; then
+    if [[ $log =~ $scan_error ]]; then
       failed=1
     elif ((scan_status == finding_exit)); then
       if ! classify_patch_findings; then
@@ -452,21 +504,19 @@ scan_commit_messages() {
   local commit message
   (($#)) || return 0
   printf '%s\n' "$@" |
-    in_view git --no-replace-objects log --stdin --no-walk --no-color -z --format='tformat:%H%x00%B' \
-    > "$scratch/metadata-messages" || return
+    in_view git --no-replace-objects log --stdin --no-walk --no-color -z --format='tformat:%H%x00%B' |
   while IFS= read -r -d '' commit; do
     [[ $commit =~ ^[0-9a-f]+$ && ${#commit} == "${#zero}" ]] || return 1
     IFS= read -r -d '' message || return
     emit_metadata_source "$commit" "$message" || return
-  done < "$scratch/metadata-messages"
+  done
 }
 
 scan_commit_paths() {
   local commit='' path first=0
   (($#)) || return 0
   printf '%s\n' "$@" |
-    in_view git diff-tree --stdin --root -r --name-only --no-color -z --format='tformat:%x00%H' \
-    > "$scratch/metadata-paths" || return
+    in_view git diff-tree --stdin --root -r --name-only --no-color -z --format='tformat:%x00%H' |
   while IFS= read -r -d '' path; do
     if [[ -z $path ]]; then
       IFS= read -r -d '' commit || return
@@ -482,7 +532,7 @@ scan_commit_paths() {
       first=0
     fi
     emit_metadata_source "$commit" "$path" || return
-  done < "$scratch/metadata-paths"
+  done
 }
 
 scan_stdin_input() {
@@ -524,15 +574,15 @@ classify_metadata_findings() {
     }
   ' "$scratch/metadata-sources" "$scratch/metadata-findings") || return
   [[ -n $owners ]] || return 1
-  while IFS= read -r owner; do
+  printf '%s\n' "$owners" | while IFS= read -r owner; do
     if [[ $owner == - ]]; then finding=1
     else commit_finding "$owner" || return
     fi
-  done <<< "$owners"
+  done
 }
 
 scan_metadata() {
-  local status=0
+  local log status=0
   # A pipe can give Gitleaks short reads that split a multiline match between sources.
   if ! scan_stdin_input > "$scratch/metadata"; then
     echo "private-names: could not read metadata for $local_ref." >&2
@@ -540,10 +590,13 @@ scan_metadata() {
     return
   fi
   : > "$scratch/metadata-findings"
-  gitleaks stdin "${gitleaks_flags[@]}" --report-format=template \
+  log=$(gitleaks stdin "${gitleaks_flags[@]}" --report-format=template \
     --report-template="$scratch/metadata-report" --report-path="$scratch/metadata-findings" \
-    < "$scratch/metadata" || status=$?
-  if ((status == finding_exit)); then
+    2>&1 >&3 < "$scratch/metadata") || status=$?
+  if [[ -n $log ]]; then printf '%s\n' "$log" >&2; fi
+  if [[ $log =~ $scan_error ]]; then
+    failed=1
+  elif ((status == finding_exit)); then
     if ! classify_metadata_findings; then
       echo "private-names: could not classify the metadata findings." >&2
       failed=1
@@ -551,12 +604,17 @@ scan_metadata() {
   elif ((status)); then
     failed=1
   fi
-}
+} 3>&1
 
 zero=$(git hash-object --stdin < /dev/null | tr '[:xdigit:]' 0)
 finding=0 failed=0
 default_loaded=0 default_tip=
-while read -r local_ref local_oid remote_ref remote_oid; do
+{
+  cat || {
+    echo "private-names: could not read the push updates for $shown, so nothing was sent." >&2
+    exit 1
+  }
+} | while read -r local_ref local_oid remote_ref remote_oid; do
   [[ $local_oid == "$zero" ]] && continue
   if ((!default_loaded)); then
     default_tip=$(destination_default) || {
@@ -570,6 +628,7 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     exit 1
   }
   exclude=()
+  # Fewer exclusions only widen the scan if the read stops early.
   if [[ -n $known ]]; then mapfile -t exclude <<< "$known"; fi
   sent=$(GIT_NO_LAZY_FETCH=1 git rev-list --parents "$local_oid" "${exclude[@]}") || {
     echo "private-names: could not list the commits $local_ref would send, so nothing was sent to $shown." >&2
@@ -580,7 +639,11 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     mapfile -t -n 33 head_lines <<< "$sent"
     if ((${#head_lines[@]} >= 33)) &&
       narrow_with_live_refs "$local_oid" "${exclude[@]}" > "$scratch/narrowed" 2> /dev/null; then
-      sent=$(< "$scratch/narrowed")
+      if narrowed=$(cat "$scratch/narrowed"); then
+        sent=$narrowed
+      else
+        echo "private-names: could not read the narrowed range for $local_ref; scanning the original range." >&2
+      fi
     fi
   fi
   local_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$local_oid") || {
@@ -588,7 +651,7 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     exit 1
   }
   commits=() patches=() pairs=() merges=()
-  while read -r commit first second _; do
+  printf '%s\n' "$sent" | while read -r commit first second _; do
     [[ -n $commit ]] || continue
     commits+=("$commit")
     if [[ -n $second ]]; then
@@ -597,7 +660,7 @@ while read -r local_ref local_oid remote_ref remote_oid; do
       patches+=("$commit")
       pairs+=("$commit${first:+ $first}")
     fi
-  done <<< "$sent"
+  done || exit 1
   if ! prepare_scan 2> "$scratch/fetch.log"; then
     cat "$scratch/fetch.log" >&2
     echo "private-names: could not prepare the scan for $local_ref." >&2
