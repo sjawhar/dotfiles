@@ -90,12 +90,12 @@ if 'SELECT json_build_array' in query and 'sha256(' not in query:
         log.write('read\\n')
 if 'INSERT INTO public.omp_session_files' in query:
     inserts = [(path.replace("''", "'"), mtime) for path, mtime in re.findall(
-        r"\\('((?:[^']|'')+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest'\\)", query
+        r"\\('((?:[^']|'')+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest', NULL\\)", query
     )]
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
     assert query.count('COPY public.omp_session_files_parts') == 1
     assert query.count('INSERT INTO public.omp_session_files (') == 1
-    assert query.count('sha256(') == 1
+    assert query.count('sha256(') == 2
     if os.environ.get('LOCKED_IMPORT'):
         before_dml = query[:query.index('INSERT INTO')]
         limits = {name: int(ms) for name, ms in re.findall(
@@ -103,7 +103,8 @@ if 'INSERT INTO public.omp_session_files' in query:
         )}
         if (limits.keys() != {'statement_timeout', 'idle_in_transaction_session_timeout', 'lock_timeout'}
                 or limits['statement_timeout'] != limits['idle_in_transaction_session_timeout']
-                or not 0 < limits['lock_timeout'] <= min(3000, limits['statement_timeout']) <= 60_001):
+                or not 0 < limits['lock_timeout'] <= min(3000, limits['statement_timeout'])
+                or not 0 < limits['statement_timeout'] <= 300_001):
             sys.exit(4)
         print('psql:/dev/fd/4:12: ERROR:  55P03', file=sys.stderr)
         sys.exit(3)
@@ -139,10 +140,12 @@ elif match := re.search(r"WHERE i.session_id (LIKE|=) '([0-9a-f-]+)%?'", query):
             print(json.dumps(path))
 elif "sha256(" in query:
     contents = json.loads(os.environ.get("ROW_CONTENTS", "{}"))
-    for path in rows:
-        if "'" + path + "'" in query:
+    for path, prefix, size in re.findall(r"\\('((?:[^']|'')+)', (\\d+)::bigint, (\\d+)::bigint\\)", query):
+        path = path.replace("''", "'")
+        if path in rows:
             data = contents[path].encode() if path in contents else Path(path).read_bytes()
-            print(json.dumps([path, hashlib.sha256(data).hexdigest()]))
+            if len(data) == int(size):
+                print(json.dumps([path, hashlib.sha256(data[:int(prefix)]).hexdigest()]))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
@@ -234,6 +237,31 @@ def test_startup_retries_transient_reads(launch: Fixture, message: str) -> None:
     assert int(rows.with_suffix(".attempts").read_text()) >= 3
 
 
+def test_sql_retries_timed_out_read_with_load_scaled_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    adopter = runpy.run_path(str(DOTFILES / "scripts/omp-session-adopt.py"))
+    read = cast("Callable[[str, str], list[str]]", adopter["sql"])
+
+    def affinity(_pid: int) -> set[int]:
+        return set(range(8))
+
+    monkeypatch.setattr(os, "sched_getaffinity", affinity)
+    monkeypatch.setattr(os, "getloadavg", lambda: (16, 16, 16))
+    budgets: list[tuple[object, object]] = []
+
+    def run(args: list[str], *, timeout: float, env: dict[str, str],
+            **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        budgets.append((timeout, env["PGCONNECT_TIMEOUT"]))
+        if len(budgets) == 1:
+            raise subprocess.TimeoutExpired(args, timeout)
+        if len(budgets) == 2:
+            return subprocess.CompletedProcess(args, 2, "", "psql: timeout expired")
+        return subprocess.CompletedProcess(args, 0, "ready\n", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert read("fixture", "SELECT 'ready';") == ["ready"]
+    assert budgets == [(120, "120")] * 3
+
+
 @pytest.mark.parametrize(("failure", "attempts"), [("closed", 3), ("auth", 1), ("census", 0)])
 def test_startup_refusal_prints_exact_retry_command(
     launch: Fixture, tmp_path: Path, failure: str, attempts: int,
@@ -300,7 +328,7 @@ def test_named_and_candidate_censuses_share_one_budget(
                                     "--include", str(transcript), "--include", str(other), str(tmp_path)])
     adopter = runpy.run_path(str(tmp_path / "dotfiles/scripts/omp-session-adopt.py"))
     main = cast("Callable[[], int]", adopter["main"])
-    main.__globals__["census_timeout"] = lambda: 300
+    main.__globals__["host_check_timeout"] = lambda: 300
     clock = 0.0
     budgets: list[float] = []
     progress: list[str] = []
@@ -333,9 +361,9 @@ def test_named_and_candidate_censuses_share_one_budget(
 
 
 
-def test_census_timeout_scales_with_load_and_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_host_check_timeout_scales_with_load_and_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     adopter = runpy.run_path(str(DOTFILES / "scripts/omp-session-adopt.py"))
-    timeout = cast("Callable[[], float]", adopter["census_timeout"])
+    timeout = cast("Callable[[], float]", adopter["host_check_timeout"])
 
     def affinity(_pid: int) -> set[int]:
         return set(range(8))
@@ -597,8 +625,9 @@ def test_equal_size_requires_identical_contents(launch: Fixture, same_content: b
 
 
 @pytest.mark.parametrize("selector", ["id", "prefix", "path"])
-@pytest.mark.parametrize("change", ["root", "child", "stored-only-child", "identical"])
-def test_named_resume_requires_identical_stored_tree(launch: Fixture, selector: str, change: str) -> None:
+@pytest.mark.parametrize("change", ["root", "child", "stored-only-child", "identical", "prefix", "tree-prefixes",
+                                    "divergent-prefix", "local-longer"])
+def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: str, change: str) -> None:
     run, _, transcript, child, rows, _ = launch
     sql_contents = {str(path): path.read_text() for path in (transcript, child)}
     times = {str(path): path.stat().st_mtime_ns // 1_000_000 + 1_000 for path in (transcript, child)}
@@ -610,19 +639,34 @@ def test_named_resume_requires_identical_stored_tree(launch: Fixture, selector: 
         missing = str(child.with_name("other.jsonl"))
         times[missing] = times[str(child)]
         sql_contents[missing] = sql_contents[str(child)]
+    elif change in {"prefix", "tree-prefixes", "divergent-prefix"}:
+        sql_contents[str(transcript)] += '{"type":"message","content":"SQL-only turn"}\n'
+        if change == "tree-prefixes":
+            sql_contents[str(child)] += '{"type":"message","content":"SQL-only child turn"}\n'
+        elif change == "divergent-prefix":
+            sql_contents[str(transcript)] = sql_contents[str(transcript)].replace('"session"', '"Session"')
+    elif change == "local-longer":
+        _ = transcript.write_text(transcript.read_text() + '{"type":"message","content":"local-only turn"}\n')
+    local = {path: path.read_bytes() for path in (transcript, child)}
     original = json.dumps(times)
     _ = rows.write_text(original)
     target = {"id": SID, "prefix": SID[:8], "path": str(transcript)}[selector]
     got = run("--resume", target, ROW_CONTENTS=json.dumps(sql_contents),
               ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql_contents.items()}))
-    if change == "identical":
+    if change in {"identical", "prefix", "tree-prefixes"}:
         assert got.returncode == 0, got.stderr
     else:
         assert got.returncode == 3 and str(transcript) in got.stderr
         assert "stored copy is older" in got.stderr and got.stdout == ""
+        if change == "divergent-prefix":
+            assert "content differs" in got.stderr
+        elif change == "local-longer":
+            assert "larger than" in got.stderr
         # An unnamed launch still leaves all choices to omp.
         assert run("--continue").returncode == 0
     assert rows.read_text() == original
+    assert {path: path.read_bytes() for path in local} == local
+    assert not rows.with_name("spool-events").exists()
 
 
 @pytest.mark.parametrize("args", [

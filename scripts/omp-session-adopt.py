@@ -119,6 +119,7 @@ def transient_read_failure(stderr: str) -> bool:
         "connection refused", "connection reset by peer", "ssl syscall error: eof detected",
         "no more connections allowed", "too many clients already", "too many connections",
         "query_wait_timeout", "server_login_retry",
+        "timeout expired",
     ))
 
 
@@ -127,14 +128,18 @@ def sql(dsn: str, query: str) -> list[str]:
               + "SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';\n"
               + "SET LOCAL standard_conforming_strings = on;\nSET LOCAL row_security = off;\n"
               + query + "\nCOMMIT;\n")
+    budget = host_check_timeout()
     for delay in (0.0, 0.5, 1.0):
         if delay:
             time.sleep(delay)
-        result = subprocess.run(
-            ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-d", dsn, "-f", "-"],
-            input=script, env={**os.environ, "PGCONNECT_TIMEOUT": "5", "LC_ALL": "C"},
-            capture_output=True, text=True, timeout=15, check=False,
-        )
+        try:
+            result = subprocess.run(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-d", dsn, "-f", "-"],
+                input=script, env={**os.environ, "PGCONNECT_TIMEOUT": str(int(budget)), "LC_ALL": "C"},
+                capture_output=True, text=True, timeout=budget, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            continue  # These transactions are read-only; a lost response can be retried.
         if result.returncode == 0:
             return [line for line in result.stdout.splitlines() if line]
         if not transient_read_failure(result.stderr):
@@ -193,14 +198,39 @@ STORED_DIGEST = (
 )
 
 
-def store_digests(dsn: str, same: dict[Path, tuple[int, int]]) -> dict[Path, str]:
-    if not same:
+def stored_prefix_digest(length: str) -> str:
+    # Validate offsets against the concatenation, including parts past the prefix.
+    # Only the prefix is converted to bytea and fed to the digest.
+    return f"""(
+        SELECT CASE WHEN bool_and(start_offset = end_offset - size)
+                         AND max(end_offset) = coalesce(f.byte_len, octet_length(f.content))
+            THEN encode(sha256(coalesce(string_agg(
+                substr(convert_to(content, 'UTF8'), 1,
+                       least({length} - (end_offset - size), 2147483647)::int),
+                ''::bytea ORDER BY kind, start_offset
+            ) FILTER (WHERE end_offset - size < {length}), ''::bytea)), 'hex')
+            ELSE '' END
+        FROM (
+            SELECT *, sum(size) OVER (ORDER BY kind, start_offset) AS end_offset
+            FROM (
+                SELECT 0 AS kind, 0 AS start_offset, coalesce(f.content, '') AS content,
+                       coalesce(octet_length(f.content), 0) AS size
+                UNION ALL
+                SELECT 1, p.start_offset, p.content, octet_length(p.content)
+                FROM public.omp_session_files_parts p WHERE p.path = f.path
+            ) AS pieces
+        ) AS ordered
+    )"""
+
+
+def store_prefix_digests(dsn: str, lengths: dict[Path, tuple[int, int]]) -> dict[Path, str]:
+    if not lengths:
         return {}
-    # Read the importer's byte stream: inline content, then ordered UTF-8 parts.
-    values = ", ".join(f"({quote(str(path))}, {size}::bigint)" for path, (_, size) in same.items())
+    values = ", ".join(f"({quote(str(path))}, {local}::bigint, {stored}::bigint)"
+                       for path, (local, stored) in lengths.items())
     query = (
-        f"SELECT json_build_array(f.path, {STORED_DIGEST}) "
-        + f"FROM (VALUES {values}) AS wanted(path, byte_len) "
+        f"SELECT json_build_array(f.path, {stored_prefix_digest('wanted.prefix_len')}) "
+        + f"FROM (VALUES {values}) AS wanted(path, prefix_len, byte_len) "
         + "JOIN public.omp_session_files f USING (path) "
         + "WHERE coalesce(f.byte_len, octet_length(f.content)) = wanted.byte_len;"
     )
@@ -208,20 +238,17 @@ def store_digests(dsn: str, same: dict[Path, tuple[int, int]]) -> dict[Path, str
             (cast(tuple[str, str], json.loads(line)) for line in sql(dsn, query))}
 
 
-def ensure_unchanged(path: Path, st: os.stat_result, stored: tuple[int, int], digest: str | None) -> None:
-    stored_bytes = stored[1]
-    if st.st_size != stored_bytes:
-        reason = "larger than" if st.st_size > stored_bytes else "shorter than"
-        raise Refusal(f"{path} is {reason} its SQL row; reconcile the transcripts before running omp --resume")
+def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int], digest: str | None) -> None:
+    if st.st_size > stored[1]:
+        raise Refusal(f"{path} is larger than its SQL row; reconcile the transcripts before running omp --resume")
     if digest is None:
         raise Refusal(f"could not verify {path} against its SQL row; retry after its writer exits")
+    if not digest:
+        raise Refusal(f"{path} has noncontiguous SQL transcript parts; reconcile them before running omp --resume")
     with path.open("rb") as local:
         before = os.fstat(local.fileno())
         local_digest = hashlib.file_digest(local, "sha256").hexdigest()
         after = os.fstat(local.fileno())
-
-    def snapshot(info: os.stat_result) -> tuple[int, int, int, int]:
-        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
     if snapshot(st) != snapshot(before) or snapshot(st) != snapshot(after):
         raise Refusal(f"{path} changed during the content check; retry after its writer exits")
@@ -340,7 +367,7 @@ def tree_stats(root: Path) -> dict[Path, os.stat_result]:
     return stats
 
 
-def require_identical_tree(dsn: str, local: Path, remote: Path, rows: dict[Path, tuple[int, int]]) -> None:
+def require_matching_tree(dsn: str, local: Path, remote: Path, rows: dict[Path, tuple[int, int]]) -> None:
     try:
         stats = tree_stats(local)
         local_to_remote = {
@@ -349,12 +376,12 @@ def require_identical_tree(dsn: str, local: Path, remote: Path, rows: dict[Path,
         }
         if set(local_to_remote.values()) != rows.keys():
             raise Refusal("the local and stored trees contain different transcript paths")
-        digests = store_digests(dsn, {
-            stored: rows[stored] for path, stored in local_to_remote.items()
-            if stats[path].st_size == rows[stored][1]
+        digests = store_prefix_digests(dsn, {
+            stored: (stats[path].st_size, rows[stored][1]) for path, stored in local_to_remote.items()
+            if stats[path].st_size <= rows[stored][1]
         })
         for path, stored in local_to_remote.items():
-            ensure_unchanged(path, stats[path], rows[stored], digests.get(stored))
+            ensure_local_prefix(path, stats[path], rows[stored], digests.get(stored))
     except (Refusal, OSError) as error:
         raise Refusal(f"{local}: the stored copy is older or different ({error}); "
                       + "reconcile the transcripts before resuming; nothing was overwritten") from error
@@ -374,10 +401,10 @@ def check_named_trees(dsn: str, named: dict[Path, str]) -> None:
             rows = exact if remote == local else store_rows(
                 dsn, [remote], descendants=remote.with_suffix(""),
             )
-            require_identical_tree(dsn, local, remote, rows)
+            require_matching_tree(dsn, local, remote, rows)
 
 
-def census_timeout() -> float:
+def host_check_timeout() -> float:
     # Load includes blocked as well as runnable tasks. Keep the grace period bounded.
     cpus = len(os.sched_getaffinity(0))
     return min(300, 60 * max(1, os.getloadavg()[0] / max(1, cpus)))
@@ -391,7 +418,7 @@ class Census:
     def run(self, *args: str, input_text: str = "") -> subprocess.CompletedProcess[str]:
         now = time.monotonic()
         if self.deadline is None:
-            self.budget = census_timeout()
+            self.budget = host_check_timeout()
             print(f"omp-session-adopt: checking live sessions (up to {self.budget:.0f} s)…",
                   file=sys.stderr, flush=True)
             self.deadline = now + self.budget
@@ -499,8 +526,10 @@ def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool,
     children = [path for root, stats in trees.items() for path in stats if path != root]
     counts["files"] = len(trees) + len(children)
     stored = store_rows(dsn, children) if children else {}
-    digests = store_digests(dsn, {path: stored[path] for tree in trees.values() for path, st in tree.items()
-                                  if path in stored and st.st_size == stored[path][1]})
+    digests = store_prefix_digests(dsn, {
+        path: (st.st_size, stored[path][1]) for tree in trees.values() for path, st in tree.items()
+        if path in stored and st.st_size <= stored[path][1]
+    })
     importer = load_importer() if trees and not dry_run else None
     for root, stats in trees.items():
         try:
@@ -544,8 +573,8 @@ class CopyRows:
 
 
 def import_timeout(size: int) -> float:
-    # Allow fixed connection/setup overhead plus one second per MiB of source.
-    return 60 + size / (1 << 20)
+    # Allow load-sensitive connection/setup overhead plus one second per MiB of source.
+    return host_check_timeout() + size / (1 << 20)
 
 
 @contextmanager
@@ -587,7 +616,7 @@ def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path,
                digests: dict[Path, str]) -> None:
     for path in stats:
         if path in stored:
-            ensure_unchanged(path, stats[path], stored[path], digests.get(path))
+            ensure_local_prefix(path, stats[path], stored[path], digests.get(path))
         elif root in stored:
             raise Refusal(f"{path} is missing from the stored session tree; reconcile it with SQL before running omp --resume again")
         elif stats[path].st_size == 0:
@@ -597,8 +626,10 @@ def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path,
 def adopt(dsn: str, root: Path) -> None:
     stats = tree_stats(root)
     stored = store_rows(dsn, list(stats), root)
-    digests = store_digests(dsn, {path: stored[path] for path, st in stats.items()
-                                  if path in stored and st.st_size == stored[path][1]})
+    digests = store_prefix_digests(dsn, {
+        path: (st.st_size, stored[path][1]) for path, st in stats.items()
+        if path in stored and st.st_size <= stored[path][1]
+    })
     check_tree(root, stats, stored, digests)
     if root not in stored:
         if in_box():
@@ -635,7 +666,8 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
             for path, before in stats.items():
                 quoted = quote(str(path))
                 if path in stored:
-                    manifest.append(f"({quoted}, true, 0, NULL, NULL, {stored[path][1]}, {quote(digests[path])})")
+                    manifest.append(f"({quoted}, true, 0, NULL, NULL, {stored[path][1]}, "
+                                    + f"{quote(digests[path])}, {before.st_size})")
                     continue
                 if not stat.S_ISREG(before.st_mode) or before.st_size == 0:
                     raise Refusal(f"{path} is empty or not a transcript; check it before running omp --resume again")
@@ -644,7 +676,7 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 digest, size, _ = importer.write_import_script(stream, str(path), before.st_size,
                                                                 before.st_mtime_ns // 1_000_000)
                 manifest.append(f"({quoted}, false, {before.st_mtime_ns // 1_000_000}, "
-                                + f"{nullable(title)}, {nullable(updated)}, {size}, {quote(digest)})")
+                                + f"{nullable(title)}, {nullable(updated)}, {size}, {quote(digest)}, NULL)")
             _ = payload.write("\\.\n")
             _ = payload.seek(0)
             for path, before in stats.items():
@@ -667,7 +699,7 @@ DO $$ BEGIN
   THEN RAISE EXCEPTION 'session ID already stored'; END IF;
 END $$;
 CREATE TEMP TABLE omp_import_manifest (path text PRIMARY KEY, existing boolean, mtime_ms bigint,
-  title text, title_updated_at text, byte_len bigint, digest text) ON COMMIT DROP;
+  title text, title_updated_at text, byte_len bigint, digest text, prefix_len bigint) ON COMMIT DROP;
 INSERT INTO pg_temp.omp_import_manifest VALUES
 {values};
 DO $$ BEGIN
@@ -686,7 +718,10 @@ SELECT '', 0, '' WHERE false;
 DO $$ BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_temp.omp_import_manifest m LEFT JOIN public.omp_session_files f USING (path)
-    WHERE f.byte_len IS DISTINCT FROM m.byte_len OR {STORED_DIGEST} IS DISTINCT FROM m.digest
+    WHERE CASE WHEN m.existing THEN
+      coalesce(f.byte_len, octet_length(f.content)) IS DISTINCT FROM m.byte_len
+      OR {stored_prefix_digest('m.prefix_len')} IS DISTINCT FROM m.digest
+    ELSE f.byte_len IS DISTINCT FROM m.byte_len OR {STORED_DIGEST} IS DISTINCT FROM m.digest END
   ) THEN RAISE EXCEPTION 'stored transcript bytes or digest mismatch'; END IF;
 END $$;
 INSERT INTO public.omp_session_files_ids (path, session_id) VALUES ({quote(str(root))}, {key})
@@ -703,7 +738,8 @@ COMMIT;
                  "-f", f"/dev/fd/{before_fd}", "-f", "-", "-f", f"/dev/fd/{after_fd}"],
                 pass_fds=(before_fd, after_fd), stdin=payload, stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE, text=True, errors="replace",
-                timeout=remaining_time(deadline), env={**os.environ, "PGCONNECT_TIMEOUT": "5"}, check=False,
+                timeout=remaining_time(deadline),
+                env={**os.environ, "PGCONNECT_TIMEOUT": str(int(host_check_timeout()))}, check=False,
             )
     if result.returncode != 0:
         # Never print server error text: PostgreSQL can quote transcript bytes.
@@ -838,7 +874,7 @@ def main() -> int:
             if path not in rows:
                 return 1
             if path.is_file():
-                require_identical_tree(dsn, path, path, rows)
+                require_matching_tree(dsn, path, path, rows)
             return 0
         path = find_local(args.target, args.session_dir, args.profile)
         if path:
