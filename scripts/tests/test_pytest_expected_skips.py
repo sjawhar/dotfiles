@@ -87,16 +87,22 @@ NEEDS = {"test_needs.py": "import pytest\n\npytestmark = pytest.mark.skip(reason
 WHOLE = "# A resource the run lacks:\nt/test_needs.py\n"
 
 
-@pytest.mark.parametrize("needs,counts", [
-    (NEEDS, "10 collected, 4 ran, 6 skipped, in 4 files"),
-    # A module-level skip: pytest collects no test from the file, and its report holds the module's own record.
-    ({"test_needs.py": "import pytest\n\npytest.skip('needs a resource', allow_module_level=True)\n\n\n"
-                       "def test_one():\n    pass\n"}, "8 collected, 4 ran, 4 skipped, in 4 files"),
+MODULE_SKIP = "import pytest\n\npytest.skip('needs a resource', allow_module_level=True)\n\n\ndef test_one():\n    pass\n"
+
+
+@pytest.mark.parametrize("needs,listed,ran_none,counts", [
+    (NEEDS, WHOLE, "t/test_needs.py", "10 collected, 4 ran, 6 skipped, in 4 files"),
+    # A module-level skip: pytest collects no test from the file, and its report holds the module's own record, which
+    # carries no node id. The second case gives that record a file whose path holds `::`, which pytest's class name
+    # for it leaves out.
+    ({"test_needs.py": MODULE_SKIP}, WHOLE, "t/test_needs.py", "8 collected, 4 ran, 4 skipped, in 4 files"),
+    ({"d::x/test_needs.py": MODULE_SKIP}, "# A resource the run lacks:\nt/d::x/test_needs.py\n", "t/d::x/test_needs.py",
+     "8 collected, 4 ran, 4 skipped, in 4 files"),
 ])
-def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path, needs, counts):
-    r = run(tmp_path, {**SUITE, **needs}, LISTED + WHOLE)
+def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path, needs, listed, ran_none, counts):
+    r = run(tmp_path, {**SUITE, **needs}, LISTED + listed)
     assert r.returncode == 0, r.stdout
-    assert "    0 ran  t/test_needs.py" in r.stdout.splitlines()
+    assert f"    0 ran  {ran_none}" in r.stdout.splitlines()
     assert counts in r.stdout
 
 

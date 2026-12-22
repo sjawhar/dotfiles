@@ -16,8 +16,8 @@ It prints each file's count of tests that ran, then a count line, then each fail
 - a listed test that ran;
 - a list entry that names no test that skipped (a test renamed or gone, or one that now runs);
 - a test file under TEST_DIR that ran no test: it collected none, or skipped every one. The one exception is a file
-  the list names as a whole, and only when a test collected from that very file skipped: its entry says that no test
-  in it runs here;
+  the list names as a whole, and only when pytest reports a skip from that very file, a module-level skip included:
+  its entry says that no test in it runs here;
 - no report, no test file, or a test the report does not say where pytest collected: what ran cannot be told, which
   is no pass.
 
@@ -60,19 +60,20 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         return [], [f"FAIL: cannot tell what ran: {len(files)} test files under {test_dir}, "
                     f"and the report {report} is {'there' if report.is_file() else 'missing'}"]
 
-    # Each test's collected file and node id. A record with no class name is a module's own (a module-level skip, or an
-    # error collecting it): no test was collected, and its node id is its file.
+    # Each test's collected file and node id. A record that pytest wrote for a whole module, because a module-level
+    # skip or an error stopped it collecting any test, carries no test of its own: it stands for its file.
     cases: list[tuple[str, str, ET.Element | None]] = []
     for case in ET.parse(report).iter("testcase"):
         ids = {prop.get("name"): prop.get("value") or "" for prop in case.iter("property")}
+        skip = case.find("skipped")
         if "collected-path" in ids and "collected-nodeid" in ids:
             path, node = ids["collected-path"], ids["collected-nodeid"]
-        elif not case.get("classname"):
+        elif (skip is not None and skip.get("message") == "collection skipped") or case.find("error") is not None:
             path = node = case.get("file") or ""
         else:
             return [], [f"FAIL: cannot tell where pytest collected {case.get('classname')}.{case.get('name')}: the "
                         "report has no collected-path for it (run pytest with -p pytest_collected_ids)"]
-        cases.append((path, node, case.find("skipped")))
+        cases.append((path, node, skip))
     # An entry that is a test file's path names that whole file, and is never read as a class or a test of another.
     paths = set(files) | {path for path, _, _ in cases}
 
