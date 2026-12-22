@@ -6674,15 +6674,16 @@ MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
 # 0, 5, 15, 35 and 75 s), past the one minute the clients wait at most after a broker's 503; a box
 # whose trade is refused for good makes five trades, where it made 230 in 7200 s.
 MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
-# A request whose credential could not be minted, as `envoy ps` and `envoy send` report it. After
-# the credential command's own reason, the command writes "error: Envoy at <url> failed <method>
-# <path>: " and then scripts/envoy's listener_curl line for each exit of the credential command
-# but 0 and 3, and nothing more: nothing was sent. The waker matches this from the first "error:
-# Envoy at " in the text to the end. A listener's error answer stands only after that first one
-# and comes with curl's own error, before it or after it, so an answer that quotes the line, with
-# its "error: Envoy at" start or without, is another failure. The credential command's file name
-# may hold any character.
-MOVE_WAKE_UNMINTED='^[^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: .+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
+# A request whose credential could not be minted is the one failure in which curl never ran:
+# after the credential command's own reason, `envoy ps` and `envoy send` write "error: Envoy at
+# <url> failed <method> <path>: " and scripts/envoy's listener_curl line for each exit of the
+# credential command but 0 and 3, last, and nothing was sent. A listener's error answer reaches
+# this text only through curl, and curl's own error ("curl: (22) ...") comes with it wherever curl
+# writes it: before a short answer, inside a long one. So the waker counts the line where it ends
+# the text, and only in a text with no curl error: an answer that quotes the line, "error: Envoy
+# at" and all, is another failure. The credential command's file name may hold any character, and
+# its reason any text but a curl error.
+MOVE_WAKE_UNMINTED='(^|[[:space:]])error: Envoy at [^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: .+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
 # move_wake_landed SID: true when the session really is running HERE - an omp of its own on this
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying
 # it left this machine.
@@ -6771,7 +6772,7 @@ move_wake() {
         # notice. After MOVE_WAKE_REFUSALS in a row, in either phase, the waker stops: each further
         # poll would be one more trade the broker refuses. Where box_registered could keep no stderr
         # (no temporary file), a refusal cannot be told from another failure; the backoff bounds it.
-        if [[ "$why" == *"error: Envoy at "* && "${why#*error: Envoy at }" =~ $MOVE_WAKE_UNMINTED ]]; then
+        if [[ "$why" != *"curl: ("* && "$why" =~ $MOVE_WAKE_UNMINTED ]]; then
             refused=$((refused + 1))
         else
             refused=0

@@ -5,12 +5,13 @@ and a listener that records what each request carried.
 The credential command answers as the contract in scripts/envoy says: exit 0 with the request's
 header lines (`Authorization: DPoP <token>` and `DPoP: <proof>`), exit 3 for a machine that holds no
 credential at all, and any other exit for a credential that exists and could not be minted, each
-with a reason on stderr. STUB_CREDENTIAL_EXIT picks the exit (0 by default) and
-STUB_CREDENTIAL_TOKEN the token (MINTED by default). Each call is one broker trade: where
-STUB_CREDENTIAL_LOG names a file, each call adds a line to it with the request's method and the
-session name the trade goes under (AGENT_SECRETS_SESSION), and STUB_CREDENTIAL_PLAN, a list of
-exits one word a call, picks the exit of each of the first calls; each later call exits as
-STUB_CREDENTIAL_EXIT says. Nothing here is a credential.
+with a reason on stderr. STUB_CREDENTIAL_EXIT picks the exit (0 by default), STUB_CREDENTIAL_TOKEN
+the token (MINTED by default) and STUB_CREDENTIAL_REASON the reason a call that could not mint gives
+(NOT_MINTED by default). Each call is one broker trade: where STUB_CREDENTIAL_LOG names a file, each
+call adds a line to it with the request's method and the session name the trade goes under
+(AGENT_SECRETS_SESSION), and STUB_CREDENTIAL_PLAN, a list of exits one word a call, picks the exit of
+each of the first calls; each later call exits as STUB_CREDENTIAL_EXIT says. Nothing here is a
+credential.
 
 As a library: `envoy_cli_env(directory, url, name)` writes the credential command into DIRECTORY and
 returns the settings that send scripts/envoy's requests to the listener at URL with its credential;
@@ -44,7 +45,7 @@ fi
 case "$code" in
     0) printf 'Authorization: DPoP %s\\nDPoP: {PROOF}\\n' "${{STUB_CREDENTIAL_TOKEN:-{MINTED}}}" ;;
     3) echo "dispatch envoy-credential: {NO_CREDENTIAL}" >&2 ;;
-    *) echo "dispatch envoy-credential: {NOT_MINTED}" >&2 ;;
+    *) echo "dispatch envoy-credential: ${{STUB_CREDENTIAL_REASON:-{NOT_MINTED}}}" >&2 ;;
 esac
 exit "$code"
 """
