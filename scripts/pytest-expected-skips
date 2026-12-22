@@ -96,8 +96,11 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
             else:
                 met.add(listed_as)
             continue
-        # A module's own record stands for its file, which a node id names with the test after it: no test ran.
-        if path in ran and node != path:
+        # A collector's record stands for its file, where a test's node id names the test after it: no test ran, and
+        # nothing the list names ran either.
+        if node == path:
+            continue
+        if path in ran:
             ran[path] += 1
         if listed_as is not None:
             errors.append(f"FAIL: {node} ran, and the skip list names it ({listed_as})")

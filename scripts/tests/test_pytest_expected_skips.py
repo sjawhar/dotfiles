@@ -69,18 +69,20 @@ def test_an_entry_that_names_no_skip_fails(tmp_path):
     assert "FAIL: the skip list names t/test_a.py::A::test_renamed, which did not skip" in r.stdout
 
 
-@pytest.mark.parametrize("files,args", [
-    ({**SUITE, "test_empty.py": "x = 1\n"}, ()),
-    (SUITE, ("--ignore=t/sub/test_c.py",)),
-    (SUITE, ("-k", "no_test_has_this_name")),
-    ({**SUITE, "late_test.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('late')\n"}, ()),
-    # A file pytest could not collect: its record stands for the file, and no test of it ran.
-    ({**SUITE, "test_broken.py": "import no_such_module\n\n\ndef test_x():\n    pass\n"}, ()),
+@pytest.mark.parametrize("files,args,named", [
+    ({**SUITE, "test_empty.py": "x = 1\n"}, (), "t/test_empty.py"),
+    (SUITE, ("--ignore=t/sub/test_c.py",), "t/sub/test_c.py"),
+    (SUITE, ("-k", "no_test_has_this_name"), "t/test_a.py"),
+    ({**SUITE, "late_test.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('late')\n"}, (), "t/late_test.py"),
+    # A file pytest could not collect: its record stands for the file, and no test of it ran. The run stops there, so
+    # every other file is reported too.
+    ({**SUITE, "test_broken.py": "import no_such_module\n\n\ndef test_x():\n    pass\n"}, (), "t/test_broken.py"),
 ])
-def test_a_file_that_ran_no_test_fails(tmp_path, files, args):
+def test_a_file_that_ran_no_test_fails(tmp_path, files, args, named):
     r = run(tmp_path, files, LISTED, *args)
     assert r.returncode == 1
-    assert "ran no test: it collected none, or skipped every one" in r.stdout
+    assert f"    0 ran  {named}" in r.stdout.splitlines(), r.stdout
+    assert f"FAIL: {named} ran no test: it collected none, or skipped every one" in r.stdout
 
 
 NEEDS = {"test_needs.py": "import pytest\n\npytestmark = pytest.mark.skip(reason='needs a resource')\n\n\n"
@@ -109,6 +111,19 @@ def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path, needs, listed
 
 
 RAN_NONE = "ran no test: it collected none, or skipped every one"
+
+
+def test_a_listed_file_that_could_not_be_collected_ran_nothing(tmp_path):
+    # The record pytest writes for the file names no test, so nothing the list names ran.
+    files = {**SUITE, "test_needs.py": "import no_such_module\n\n\ndef test_x():\n    pass\n"}
+    r = run(tmp_path, files, LISTED + WHOLE)
+    assert r.returncode == 1
+    assert "    0 ran  t/test_needs.py" in r.stdout.splitlines(), r.stdout
+    assert f"FAIL: t/test_needs.py {RAN_NONE}" in r.stdout
+    assert "FAIL: the skip list names t/test_needs.py, which did not skip" in r.stdout
+    assert "ran, and the skip list names it" not in r.stdout
+
+
 ELSEWHERE = "import pytest\n\n\ndef test_y():\n    pytest.skip('elsewhere')\n"
 REAL = ("import pytest\n\n\ndef test_ok():\n    pass\n\n\n@pytest.mark.parametrize('q', ['p/test_shadow.py[evil'])\n"
         "def test_x(q):\n    pytest.skip('shadowed')\n")
