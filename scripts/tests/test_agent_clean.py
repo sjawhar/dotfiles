@@ -10110,9 +10110,10 @@ class ParallelProcScan(unittest.TestCase):
                 self.assertTrue(step.ok)
 
     def test_map_exhaustion_reads_environment_and_fails_closed_on_other_errors(self) -> None:
-        for failure in ("stable", "", "environ", "cmdline", "walk"):
+        for failure, extra_root_device in (("stable", False), ("", False), ("environ", False),
+                                           ("cmdline", False), ("walk", False), ("walk", True)):
             for workers in (1, 4):
-                with self.subTest(failure=failure, workers=workers):
+                with self.subTest(failure=failure, workers=workers, extra_root_device=extra_root_device):
                     f = ParallelProcScan()
                     f.setUp()
                     try:
@@ -10128,7 +10129,17 @@ class ParallelProcScan(unittest.TestCase):
                         (f.proc / "self").mkdir()
                         _ = shutil.copyfile("/proc/self/mountinfo", f.proc / "self" / "mountinfo")
                         real_read, real_open, real_os_open, real_stat = m.read_whole, open, os.open, os.stat
+                        real_spaces = m.MountSpaces
+                        root_device = os.stat("/").st_dev
                         attempts, looks, faulted = [0], [], []
+                        mount_before_walk: list[bool] = []
+
+                        def spaces(cleanup_root: str = "") -> Any:
+                            found = real_spaces(cleanup_root)
+                            # A cleaned root can share the cwd's device, requiring a mount lookup.
+                            if extra_root_device:
+                                found.cleaned.add(f"{os.major(root_device)}:{os.minor(root_device)}")
+                            return found
 
                         def read(*args: Any, **kwargs: Any) -> Any:
                             if args[3] == "10001":
@@ -10144,8 +10155,12 @@ class ParallelProcScan(unittest.TestCase):
 
                         def open_path(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
                             if failure == "walk" and str(path) == str(process / "cwd") and attempts[0] == 3:
-                                faulted.append(True)
-                                raise OSError(errno.EIO, "third path walk unavailable", str(path))
+                                if flags == os.O_PATH:
+                                    mount_before_walk.append(not faulted)
+                                walk_flags = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
+                                if flags & walk_flags == walk_flags:
+                                    faulted.append(True)
+                                    raise OSError(errno.EIO, "third path walk unavailable", str(path))
                             return real_os_open(path, flags, *args, **kwargs)
 
                         def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
@@ -10157,6 +10172,7 @@ class ParallelProcScan(unittest.TestCase):
 
                         scan = m.Scan()
                         with mock.patch.object(m, "read_whole", side_effect=read), \
+                                mock.patch.object(m, "MountSpaces", side_effect=spaces), \
                                 mock.patch.object(m, "open", side_effect=read_file, create=True), \
                                 mock.patch.object(m.os, "open", side_effect=open_path), \
                                 mock.patch.object(m.os, "stat", side_effect=stat_path), \
@@ -10180,6 +10196,11 @@ class ParallelProcScan(unittest.TestCase):
                             self.assertEqual(len(looks), 3 if failure == "walk" else 2)
                             expected = "third path walk unavailable" if failure == "walk" else f"third {failure} read unavailable"
                             self.assertTrue(any(expected in problem for problem in scan.problems), scan.problems)
+                            if failure == "walk":
+                                self.assertTrue(any("cannot read where" in problem and expected in problem
+                                                    for problem in scan.problems), scan.problems)
+                                if extra_root_device:
+                                    self.assertIn(True, mount_before_walk, "the mount lookup must precede the walk")
                             self.assertEqual(scan.unsettled, [])
                             self.assertEqual(scan.map_unsettled, set())
                     finally:
