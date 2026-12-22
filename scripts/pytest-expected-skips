@@ -56,33 +56,36 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         return [], [f"FAIL: cannot tell what ran: {len(files)} test files under {test_dir}, "
                     f"and the report {report} is {'there' if report.is_file() else 'missing'}"]
 
-    def entry(node: str) -> str | None:
-        # `[` starts a parameter id only after a test's name: after a file's path it would be another path's name.
-        return next((e for e in listed if node == e or node.startswith(e + "::")
-                     or ("::" in e and node.startswith(e + "["))), None)
+    def entry(file: str, node: str) -> str | None:
+        # An entry names a whole file, or a class or a test in one. It is held against the report's own `file`, whole,
+        # so no other path that starts with the file's name meets it; `[` after a test starts a parameter id.
+        return next((e for e in listed if e == file or (e.startswith(file + "::") and (
+            node == e or node.startswith((e + "::", e + "["))))), None)
 
-    ran, skipped, errors = dict.fromkeys(files, 0), {}, []
+    ran, skipped, met, errors = dict.fromkeys(files, 0), {}, set(), []
     cases = list(ET.parse(report).iter("testcase"))
     for case in cases:
         file = case.get("file") or ""
         module = file.removesuffix(".py").replace("/", ".")
         cls = (case.get("classname") or "").removeprefix(module).lstrip(".")
         node = "::".join(part for part in (file, cls, case.get("name") or "") if part)
+        listed_as = entry(file, node)
         skip = case.find("skipped")
         if skip is not None and skip.get("type") != "pytest.xfail":
             skipped[node] = skip.get("message") or ""
-            if entry(node) is None:
+            if listed_as is None:
                 errors.append(f"FAIL: {node} skipped, and the skip list does not name it: {skipped[node]}")
+            else:
+                met.add(listed_as)
             continue
         if file in ran:
             ran[file] += 1
-        if entry(node) is not None:
-            errors.append(f"FAIL: {node} ran, and the skip list names it ({entry(node)})")
+        if listed_as is not None:
+            errors.append(f"FAIL: {node} ran, and the skip list names it ({listed_as})")
     lines = [f"{ran[file]:5d} ran  {file}" for file in files]
     errors += [f"FAIL: {file} ran no test: it collected none, or skipped every one" for file in files
                if not ran[file] and file not in listed]
-    errors += [f"FAIL: the skip list names {e}, which did not skip" for e in listed
-               if not any(entry(node) == e for node in skipped)]
+    errors += [f"FAIL: the skip list names {e}, which did not skip" for e in listed if e not in met]
     lines.append(f"{len(cases)} collected, {sum(ran.values())} ran, {len(skipped)} skipped, in {len(files)} files")
     return lines, errors
 

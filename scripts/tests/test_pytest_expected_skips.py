@@ -88,13 +88,20 @@ def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path):
 
 
 # A whole-file entry still needs a skip in that very file. A path that only starts with the file's path, as a directory
-# `test_needs.py[x]` does, is another file, and its skip neither meets the entry nor hides under it.
+# `test_needs.py[x]` or `test_needs.py::x` does, is another file, and its skip neither meets the entry nor hides under
+# it. The guard looks for test_*.py files only, so it sees no file in the second directory: only the entry can fail.
 @pytest.mark.parametrize("files,failures", [
     ({"test_needs.py": "x = 1\n"}, ["FAIL: the skip list names t/test_needs.py, which did not skip"]),
     ({"test_needs.py": "x = 1\n",
       "test_needs.py[x]/test_other.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('elsewhere')\n"},
      ["FAIL: t/test_needs.py[x]/test_other.py::test_y skipped, and the skip list does not name it: elsewhere",
       "FAIL: t/test_needs.py[x]/test_other.py ran no test: it collected none, or skipped every one",
+      "FAIL: the skip list names t/test_needs.py, which did not skip"]),
+    ({"test_needs.py": "x = 1\n",
+      "test_needs.py::x/other_test.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('elsewhere')\n"},
+     # pytest's report gives this path a class name of its own making, which the node below shows as it is.
+     ["FAIL: t/test_needs.py::x/other_test.py::t.test_needs.x/other_test.py::test_y skipped, and the skip list does not"
+      " name it: elsewhere",
       "FAIL: the skip list names t/test_needs.py, which did not skip"]),
 ])
 def test_a_whole_file_entry_for_a_file_that_collected_none_fails(tmp_path, files, failures):
