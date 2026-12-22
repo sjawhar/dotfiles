@@ -239,6 +239,8 @@ a bind mount of the same filesystem is caught before, by the mount check, which 
 
 A directory marked as possibly partially removed stays quarantined. On the next run, a fresh process
 scan and the usual hold and mount checks must clear it before removal resumes.
+Only directories under the configured Bazel roots also get a Bazel server check. An invalid
+server PID file leaves that directory quarantined without blocking recovery of other directories.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
@@ -286,6 +288,7 @@ directory the worker refuses before removal. The workers share the run's lock an
 deadline expires, the cleaner sends `SIGKILL` to each worker group and waits at most one second for
 the workers to exit. It leaves partial removals quarantined. A command still in the kernel keeps the
 lock until it exits.
+If the cleaner cannot track a worker, it stops without running later cleanup steps.
 When using these options, the cleaner reports how many directories it staged or resumed and removed
 in each batch. Neither option changes the dry run.
 

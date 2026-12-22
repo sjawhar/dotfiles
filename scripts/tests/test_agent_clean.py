@@ -7687,6 +7687,74 @@ class InProcess(unittest.TestCase):
         self.assertTrue(self.m.restore_leftovers())
         self.assertEqual(self.staged(), [])
 
+    def test_bazel_registration_failure_stops_later_cleanup_steps(self) -> None:
+        base = self.root / "bazel" / "out"
+        q = self.quarantined(base)
+        staged = Path(self.m.removing_name(str(q)))
+        staged.mkdir()
+        payload = staged / "payload"
+        payload.touch()
+        steps_run: list[str] = []
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True) as child:
+            def bazel(step: Any) -> None:
+                steps_run.append("bazel")
+                step.bazel_removals.start(step, str(staged), mock.Mock(path=str(base), q=str(q), writable=False),
+                                          time.monotonic() + 60)
+
+            def stale_tmp(_: Any) -> None:
+                steps_run.append("stale-tmp")
+
+            try:
+                with open(os.devnull, "rb") as lock, \
+                        mock.patch.dict(self.m.STEPS, {"bazel": bazel, "stale-tmp": stale_tmp}), \
+                        mock.patch.object(self.m.subprocess, "Popen", return_value=child), \
+                        mock.patch.object(self.m.os, "pidfd_open", side_effect=OSError(errno.EMFILE, "PID fd exhausted")), \
+                        mock.patch.object(self.m.os, "killpg") as kill, \
+                        contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                    code = self.m.run_steps(["bazel", "stale-tmp"], True, [], True, time.time(), {},
+                                            bazel_workers=2, lock_fd=lock.fileno())
+                kill.assert_called_once_with(child.pid, signal.SIGKILL)
+                self.assertIsNone(child.poll(), "the fixture did not simulate an unreapable worker")
+                self.assertEqual(code, 1, out.getvalue())
+                self.assertEqual(steps_run, ["bazel"], out.getvalue())
+                self.assertTrue(payload.is_file(), out.getvalue())
+                self.assertFalse(base.exists(), out.getvalue())
+                self.assertIn(f"cannot reap Bazel removal worker pid {child.pid}", out.getvalue())
+            finally:
+                child.kill()
+
+    def test_bazel_recovery_server_checks_are_limited_to_bazel_roots(self) -> None:
+        sessions, bazel = self.root / "sessions", self.root / "bazel"
+        for root in (sessions, bazel):
+            root.mkdir()
+        session_cache, session_with_pid, bazel_cache = (Path(self.m.removing_name(str(self.quarantined(base))))
+                                                       for base in (sessions / "cache", sessions / "session-1", bazel / "cache"))
+        for staged in (session_cache, session_with_pid, bazel_cache):
+            (staged / "server").mkdir(parents=True)
+            _ = (staged / "server" / "server.pid.txt").write_text("not a PID", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(sessions), "AGENT_CLEAN_BAZEL_ROOTS": str(bazel)}), \
+                mock.patch.object(self.m, "running", return_value=(["live-bazel-server"], [])), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = self.m.restore_leftovers()
+        self.assertFalse(session_cache.exists(), out.getvalue())
+        self.assertFalse(session_with_pid.exists(), out.getvalue())
+        self.assertTrue(bazel_cache.is_dir(), out.getvalue())
+        self.assertTrue(ok, out.getvalue())
+        self.assertIn("a Bazel server runs (live-bazel-server)", out.getvalue())
+
+    def test_bazel_recovery_keeps_an_invalid_server_pid_without_failing(self) -> None:
+        root = self.root / "bazel"
+        root.mkdir()
+        for name, contents in (("bad-text", b"not a PID"), ("bad-encoding", b"\xff")):
+            staged = Path(self.m.removing_name(str(self.quarantined(root / name))))
+            (staged / "server").mkdir(parents=True)
+            _ = (staged / "server" / "server.pid.txt").write_bytes(contents)
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertEqual(len(self.staged()), 2, out.getvalue())
+        self.assertIn("holds no pid", out.getvalue())
+        self.assertIn("server's pid cannot be read", out.getvalue())
+
     def test_bazel_parent_kills_stalled_workers_at_the_run_deadline(self) -> None:
         step = self.m.Step("bazel", True)
         workers = self.m.BazelRemovals(2, -1)

@@ -3976,7 +3976,7 @@ def root_part(name: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(name, pattern)
 
 
-def under_a_root(path: str) -> bool:
+def under_a_root(path: str, root_setting: str | None = None) -> bool:
     """True when PATH is where a step that stages directories could have chosen it, judged as roots()
     expands its setting: a directory the expansion of a word reaches now, at any depth of it (globs
     as glob.glob matches them), is on the way from / to PATH's nearest existing ancestor by its device
@@ -4022,7 +4022,7 @@ def under_a_root(path: str) -> bool:
                 return False  # there in the expansion, and not what is on PATH's way (a mount over it)
             d, k, n = child, k + 1, n + 1
 
-    for name in ROOT_SETTINGS:
+    for name in ROOT_SETTINGS if root_setting is None else (root_setting,):
         if name == "AGENT_CLEAN_STALE_ROOTS":
             continue  # stale-tmp removes files, never stages a directory
         for word in root_words(name):
@@ -4252,13 +4252,13 @@ class RemovalRefused(Exception):
         self.why = why
 
 
-def check_removal_guard(path: str, staged: str, expires: float) -> None:
-    """Check the deadline and live Bazel server at the point of removal."""
+def check_removal_guard(expires: float, server_check: Callable[[], Keep | None] | None) -> None:
+    """Check the deadline and, for Bazel, the server at the point of removal."""
     if BUDGET.spent():
         raise RemovalRefused(BUDGET_KEEP)
     if time.monotonic() >= expires:
         raise RemovalRefused(("unknown", "the removal guard expired"))
-    if why := bazel_running(path, staged):
+    if server_check is not None and (why := server_check()):
         raise RemovalRefused(why)
     if BUDGET.spent():
         raise RemovalRefused(BUDGET_KEEP)
@@ -4272,6 +4272,8 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None) -> 
         waited = PACER.waited
         if not PACER.check():
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
+        server_check = (partial(bazel_running, path, staged, invalid_pid_kind="invalid pid")
+                        if under_a_root(path, "AGENT_CLEAN_BAZEL_ROOTS") else None)
         fresh = step.scan
         if fresh is None or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck:
             step.scan = fresh = live_read(step, quiet=fresh is not None)
@@ -4296,7 +4298,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None) -> 
                 raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "the new process scan failed"))
             if why := step.guarded(path, fresh) or step.guarded(staged, fresh) or walk.held(fresh.inodes):
                 raise RemovalRefused(why)
-        check = partial(check_removal_guard, path, staged, fresh.taken + step.recheck)
+        check = partial(check_removal_guard, fresh.taken + step.recheck, server_check)
         check()
         cause = remove(staged, True, writable=True, name=f"{path} (its rm began in an earlier run)", lock_fd=lock_fd,
                        before_rm=check)
@@ -4359,7 +4361,7 @@ def remove_guarded_bazel(ends: str, expires: str, staged: str, name: str, writab
     fd = int(priority_fd)
     unlink_started = False
 
-    check = partial(check_removal_guard, name, staged, float(expires))
+    check = partial(check_removal_guard, float(expires), partial(bazel_running, name, staged))
 
     def before_rm() -> None:
         nonlocal unlink_started
@@ -4421,6 +4423,7 @@ class BazelRemovals:
             try:
                 fd = os.pidfd_open(child.pid)
             except BaseException:
+                self.failed = True  # no later step may run after losing track of a removal worker
                 self.kill(child)
                 try:
                     _ = child.wait(timeout=BAZEL_WORKER_REAP_SECONDS)
@@ -5110,7 +5113,7 @@ def step_go_caches(step: Step) -> None:
     step.flush()
 
 
-def bazel_running(base: str, at: str | None = None) -> Keep | None:
+def bazel_running(base: str, at: str | None = None, *, invalid_pid_kind: str = "unknown") -> Keep | None:
     """Why the Bazel directory BASE stays for a server: for the repository cache and the unpacked
     releases, any Bazel server running; for an output base, its own (a pid file it cannot read keeps
     it), read at AT, where BASE is staged, when given."""
@@ -5131,10 +5134,12 @@ def bazel_running(base: str, at: str | None = None) -> Keep | None:
     try:
         with open(pid_file, encoding="utf-8") as f:
             pid = f.read().strip()
+    except UnicodeDecodeError as e:
+        return (invalid_pid_kind, f"its server's pid cannot be read: {e}")
     except OSError as e:
         return ("unknown", f"its server's pid cannot be read: {e}")
-    if not pid.isdigit():
-        return ("unknown", f"its server.pid.txt holds no pid ({pid!r})")
+    if not pid.isascii() or not pid.isdecimal():
+        return (invalid_pid_kind, f"its server.pid.txt holds no pid ({pid!r})")
     return ("running", f"its server, pid {pid}, runs") if not exited(os.path.join(PROC, pid)) else None
 
 
