@@ -165,6 +165,14 @@ def test_an_entry_with_a_parameter_id_names_that_parameter_only(tmp_path):
         "FAIL: t/test_p.py::test_case[okay]::unlisted] skipped, and the skip list does not name it: param"]
 
 
+def test_a_bracket_in_a_files_own_path_is_part_of_its_name(tmp_path):
+    files = {**SUITE, "v[2]/test_q.py": "import pytest\n\n\n@pytest.mark.parametrize('n', [1, 2])\ndef test_case(n):\n"
+                                        "    pytest.skip('both')\n\n\ndef test_runs():\n    pass\n"}
+    r = run(tmp_path, files, LISTED + "# Both parameters:\nt/v[2]/test_q.py::test_case\n")
+    assert r.returncode == 0, r.stdout
+    assert "    1 ran  t/v[2]/test_q.py" in r.stdout.splitlines()
+
+
 # The control: another file that skips every test still fails beside the whole-file entry. Listed test by test, its
 # skip passes every check but the file's own, so the file's check is the one that must catch it.
 @pytest.mark.parametrize("listed,failures", [

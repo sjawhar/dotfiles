@@ -78,10 +78,10 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
 
     def entry(path: str, node: str) -> str | None:
         # An entry names a whole file, or a class or a test in one: held against the file pytest collected the test
-        # from, whole, and then its node id. `[` after a test starts a parameter id, and an entry with a parameter id
-        # names that one parameter only.
+        # from, whole, and then its node id. `[` in what the entry says after that file starts a parameter id, and an
+        # entry with a parameter id names that one parameter only. A `[` in the file's own path is part of its name.
         return next((e for e in listed if e == path or (e not in paths and e.startswith(path + "::") and (
-            node == e or ("[" not in e and node.startswith((e + "::", e + "[")))))), None)
+            node == e or ("[" not in e[len(path):] and node.startswith((e + "::", e + "[")))))), None)
 
     ran, skipped, met, errors = dict.fromkeys(files, 0), {}, set(), []
     for path, node, skip in cases:
