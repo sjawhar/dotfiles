@@ -513,9 +513,11 @@ def api_payload(argv: list[str], command: list[str]) -> Payload | None:
 
 
 GRAPHQL_TOKEN = re.compile(
-    r'#[^\r\n]*|"""(?:\\"""|(?:(?!""")[\s\S]))*"""|"(?:\\.|[^"\\])*"|\.\.\.|[A-Za-z_]\w*|'
+    r'#[^\r\n]*|"""|"(?:\\.|[^"\\])*"|"|\.\.\.|[A-Za-z_]\w*|'
     + r'-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}()[\]:$!=@]'
 )
+BLOCK_QUOTE_RUN = re.compile(r'"{3,5}')
+COMMENT_CR_TAIL = re.compile(r"[\r \t,\ufeff]*(?:\n|\Z)")
 NODE_QUERY = """query PrivateNamesRepositories($ids:[ID!]!) {
   nodes(ids:$ids) {
     ... on Repository { nameWithOwner }
@@ -534,9 +536,51 @@ NODE_QUERY = """query PrivateNamesRepositories($ids:[ID!]!) {
 }"""
 
 
+def graphql_tokens(query: str) -> Iterator[str]:
+    end = 0
+    while token := GRAPHQL_TOKEN.search(query, end):
+        end = token.end()
+        if token[0].startswith("#"):
+            # GitHub and newer graphql-ruby versions can disagree about a lone CR.
+            if query.startswith("\r", end):
+                tail = COMMENT_CR_TAIL.match(query, end)
+                if tail is None:
+                    raise Refusal("Ambiguous GraphQL comment after a carriage return. Use a line feed.")
+                end = tail.end()
+            continue
+        if token[0] == '"""':
+            # GitHub closes on the first three quotes of a run of three or four,
+            # or on quotes 3 to 5 of a longer run. A backslash escapes exactly three.
+            escaped_end = None
+            while closing := BLOCK_QUOTE_RUN.search(query, end):
+                start = closing.start()
+                run = closing.end() - start
+                if run == 3 and query[start - 1] == "\\":
+                    end = closing.end()
+                    escaped_end = end
+                    continue
+                end = start + (5 if run == 5 else 3)
+                break
+            else:
+                if escaped_end is not None:
+                    # Without a later close, GitHub closes on the last escaped triple.
+                    end = escaped_end
+                else:
+                    # GitHub tries ordinary quoted strings when no block matches.
+                    end = token.start() + 2
+                    quoted = GRAPHQL_TOKEN.match(query, end)
+                    if quoted is None or quoted[0] == '"':
+                        raise Refusal("Could not read the GraphQL block string.")
+            yield query[token.start():end]
+        elif token[0] == '"':
+            raise Refusal("Could not read the GraphQL quoted string.")
+        else:
+            yield token[0]
+
+
 def graphql_definitions(query: str) -> list[list[str]]:
     """Split definitions at closing selection sets, not at names in strings or comments."""
-    tokens = [token for match in GRAPHQL_TOKEN.finditer(query) if not (token := match[0]).startswith("#")]
+    tokens = graphql_tokens(query)
     current: list[str] = []
     definitions: list[list[str]] = []
     depth = parens = 0
@@ -571,9 +615,26 @@ def reachable_definitions(defs: list[list[str]], roots: list[list[str]]) -> list
     return active
 
 
+def graphql_block_value(raw: str) -> str:
+    # graphql-ruby splits on LF and counts only spaces toward common indent.
+    if "\n" not in raw and not raw.startswith(" "):
+        return raw
+    lines = raw.split("\n")
+    common = min((len(line) - len(line.lstrip(" ")) for line in lines[1:] if line.strip(" ")), default=0)
+    if common:
+        for i in range(1, len(lines)):
+            lines[i] = lines[i][common:]
+    start, end = 0, len(lines)
+    while start < end and not lines[start].strip(" \t\r\v\f"):
+        start += 1
+    while end > start and not lines[end - 1].strip(" \t\r\v\f"):
+        end -= 1
+    return "\n".join(lines[start:end])
+
+
 def graphql_string(token: str) -> str:
     if token.startswith('"""'):
-        return token[3:-3].replace(r'\"""', '"""')
+        return graphql_block_value(token[3:-3])
     token = re.sub(r"(?<!\\)\\u\{([0-9a-fA-F]{1,6})\}", lambda match: json.dumps(chr(int(match[1], 16)))[1:-1], token)
     value = cast(object, json.loads(token))
     return value if isinstance(value, str) else ""
