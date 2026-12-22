@@ -5,11 +5,9 @@
 # fetches cannot mix two layouts in one brief.
 #
 # Legion keeps its role prompts in packages/daemon/internal/prompts/roles/ in one of two layouts:
-# - core/: core/common.md and core/<role>.md hold no daemon mechanics, and
-#   mechanics/interactive.md says how an sdd worker runs.
-# - whole role files: common.md, and <role>.md, whose "## Working with Legion" section is the
-#   daemon's. The script prints common.md, the text of <role>.md above that section, then this
-#   skill's references/worker-mechanics.md.
+# - core/: core/common.md and core/<role>.md hold no daemon mechanics.
+# - whole role files: common.md and the text of <role>.md above "## Working with Legion".
+# This skill adds its own references/worker-mechanics.md in both layouts.
 # The layout is read from the listing of roles/ at that commit, so no part a layout lacks is
 # fetched. In either layout the whole brief, every part, then passes the marker filter Legion
 # applies to every part for a project at `review_on_github: approve`: a line marked `approve` is
@@ -125,15 +123,14 @@ parts=()
 if grep -qx core <<<"$listing"; then
   part fetch_part "$raw/core/common.md"
   if [ -n "$role" ]; then part fetch_part "$raw/core/$role.md"; fi
-  part fetch_part "$raw/mechanics/interactive.md"
 else
   part fetch_part "$raw/common.md"
   if [ -n "$role" ]; then
     whole=$(fetch_part "$raw/$role.md")
     part cut_role <<<"$whole"
   fi
-  part cat "$here/../references/worker-mechanics.md"
 fi
+part cat "$here/../references/worker-mechanics.md"
 # join prints parts separated by blank lines, ending with one newline.
 join() {
   local first=1 text
