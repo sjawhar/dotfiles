@@ -2,11 +2,13 @@
 
 import json
 import os
+import runpy
 import select
 import shlex
 import signal
 import subprocess
 from pathlib import Path
+from collections.abc import Callable
 from typing import Protocol, cast
 
 import pytest
@@ -41,6 +43,11 @@ def launch(tmp_path: Path) -> Fixture:
     executable(tmp_path / "bin/systemctl", "#!/bin/sh\nexit 1\n")
     executable(tmp_path / "bin/systemd-run", '''#!/bin/bash
 printf '%s\\n' "$@" >"$ROWS.scope"
+printf '.\\n' >>"$ROWS.scope-attempts"
+case "${FAIL_SCOPE:-}" in
+    exit) echo 'Failed to request invocation ID for unit: Connection timed out' >&2; exit 1 ;;
+    hang) exec sleep 30 ;;
+esac
 while [[ "$1" != -- ]]; do shift; done
 shift
 exec "$@"
@@ -48,6 +55,8 @@ exec "$@"
     executable(tmp_path / "bin/curl", '#!/bin/sh\n[ -n "$DSN_ACCOUNT" ] && printf "%s\\n" "$DSN_ACCOUNT"\n')
     executable(scripts / "omp-session-live", '''#!/bin/bash
 if [[ "${1:-}" == --list ]]; then
+    [[ -z ${CENSUS_FAIL:-} ]] || exit 3
+    [[ "${OMP_SESSION_IMPORT_SCOPE:-}" == 1 ]] && printf '%s\\n' in-scope >"$ROWS.census"
     [[ -z ${LIVE_IDS:-} ]] || printf '%s\\n' "$LIVE_IDS"
     exit 0
 fi
@@ -67,16 +76,26 @@ if '-Xq' in sys.argv:
         events.write(f"database input is a regular file: {stat.S_ISREG(os.fstat(0).st_mode)}\\n")
 scripts = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == '-f']
 query = ''.join(sys.stdin.read() if name == '-' else Path(name).read_text() for name in scripts)
+if '-XqAt' in sys.argv and os.environ.get('STARTUP_FAILURE'):
+    attempts = table.with_suffix('.attempts')
+    count = 1 + (int(attempts.read_text()) if attempts.exists() else 0)
+    attempts.write_text(str(count))
+    if count <= int(os.environ['STARTUP_FAILURE']):
+        message = os.environ.get('FAILURE_TEXT', 'instance closed the connection')
+        print('psql: error: ' + message, file=sys.stderr)
+        sys.exit(2)
 rows = json.loads(table.read_text())
 if 'SELECT json_build_array' in query and 'sha256(' not in query:
     with table.with_name('reads.log').open('a') as log:
         log.write('read\\n')
 if 'INSERT INTO public.omp_session_files' in query:
-    inserts = re.findall(r"\\('([^']+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest'\\)", query)
+    inserts = [(path.replace("''", "'"), mtime) for path, mtime in re.findall(
+        r"\\('((?:[^']|'')+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest', NULL\\)", query
+    )]
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
     assert query.count('COPY public.omp_session_files_parts') == 1
     assert query.count('INSERT INTO public.omp_session_files (') == 1
-    assert query.count('sha256(') == 1
+    assert query.count('sha256(') == 2
     if os.environ.get('LOCKED_IMPORT'):
         before_dml = query[:query.index('INSERT INTO')]
         limits = {name: int(ms) for name, ms in re.findall(
@@ -84,7 +103,8 @@ if 'INSERT INTO public.omp_session_files' in query:
         )}
         if (limits.keys() != {'statement_timeout', 'idle_in_transaction_session_timeout', 'lock_timeout'}
                 or limits['statement_timeout'] != limits['idle_in_transaction_session_timeout']
-                or not 0 < limits['lock_timeout'] <= min(3000, limits['statement_timeout']) <= 60_001):
+                or not 0 < limits['lock_timeout'] <= min(3000, limits['statement_timeout'])
+                or not 0 < limits['statement_timeout'] <= 300_001):
             sys.exit(4)
         print('psql:/dev/fd/4:12: ERROR:  55P03', file=sys.stderr)
         sys.exit(3)
@@ -120,10 +140,12 @@ elif match := re.search(r"WHERE i.session_id (LIKE|=) '([0-9a-f-]+)%?'", query):
             print(json.dumps(path))
 elif "sha256(" in query:
     contents = json.loads(os.environ.get("ROW_CONTENTS", "{}"))
-    for path in rows:
-        if "'" + path + "'" in query:
+    for path, prefix, size in re.findall(r"\\('((?:[^']|'')+)', (\\d+)::bigint, (\\d+)::bigint\\)", query):
+        path = path.replace("''", "'")
+        if path in rows:
             data = contents[path].encode() if path in contents else Path(path).read_bytes()
-            print(json.dumps([path, hashlib.sha256(data).hexdigest()]))
+            if len(data) == int(size):
+                print(json.dumps([path, hashlib.sha256(data[:int(prefix)]).hexdigest()]))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
@@ -204,6 +226,162 @@ def test_import_uses_a_weighted_user_scope(launch: Fixture) -> None:
     scope = rows.with_suffix(".json.scope")
     assert scope.is_file(), "import did not start a transient user scope"
     assert scope.read_text().splitlines()[:5] == ["--user", "--scope", "--quiet", "-p", "CPUWeight=1000"]
+    assert rows.with_suffix(".json.census").read_text().strip() == "in-scope"
+
+
+@pytest.mark.parametrize("message", ["instance closed the connection", "FATAL: no more connections allowed"])
+def test_startup_retries_transient_reads(launch: Fixture, message: str) -> None:
+    run, _, _, _, rows, _ = launch
+    got = run(FAILURE_TEXT=message, STARTUP_FAILURE="2")
+    assert got.returncode == 0, got.stderr
+    assert int(rows.with_suffix(".attempts").read_text()) >= 3
+
+
+def test_sql_retries_timed_out_read_with_load_scaled_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    adopter = runpy.run_path(str(DOTFILES / "scripts/omp-session-adopt.py"))
+    read = cast("Callable[[str, str], list[str]]", adopter["sql"])
+
+    def affinity(_pid: int) -> set[int]:
+        return set(range(8))
+
+    monkeypatch.setattr(os, "sched_getaffinity", affinity)
+    monkeypatch.setattr(os, "getloadavg", lambda: (16, 16, 16))
+    budgets: list[tuple[object, object]] = []
+
+    def run(args: list[str], *, timeout: float, env: dict[str, str],
+            **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        budgets.append((timeout, env["PGCONNECT_TIMEOUT"]))
+        if len(budgets) == 1:
+            raise subprocess.TimeoutExpired(args, timeout)
+        if len(budgets) == 2:
+            return subprocess.CompletedProcess(args, 2, "", "psql: timeout expired")
+        return subprocess.CompletedProcess(args, 0, "ready\n", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert read("fixture", "SELECT 'ready';") == ["ready"]
+    assert budgets == [(120, "120")] * 3
+
+
+@pytest.mark.parametrize(("failure", "attempts"), [("closed", 3), ("auth", 1), ("census", 0)])
+def test_startup_refusal_prints_exact_retry_command(
+    launch: Fixture, tmp_path: Path, failure: str, attempts: int,
+) -> None:
+    run, _, transcript, _, rows, _ = launch
+    args = ("--resume", str(transcript), "--model", "fixture model")
+    env = {
+        "closed": {"STARTUP_FAILURE": "9"},
+        "auth": {"STARTUP_FAILURE": "9", "FAILURE_TEXT": "FATAL: password authentication failed"},
+        "census": {"CENSUS_FAIL": "1"},
+    }[failure]
+    got = run(*args, **env)
+    calls = rows.with_suffix(".attempts")
+    assert (int(calls.read_text()) if calls.exists() else 0) == attempts
+    assert got.returncode == 3 and not rows.with_suffix(".json.argv").exists()
+    assert "session was not started" in got.stderr
+    retry = shlex.split(got.stderr.partition("Retry with:\n")[2])
+    assert retry[:5] == ["cd", "--", str(tmp_path), "&&", "env"]
+    assert retry[-(len(args) + 1):] == ["omp", *args]
+    assert f"PI_CODING_AGENT_SESSION_DIR={transcript.parent}" in retry
+    assert rows.with_suffix(".json.scope-attempts").read_text().splitlines() == ["."]
+    assert "CPUWeight scope unavailable" not in got.stderr
+
+
+def test_retry_replays_command_local_session_directory(launch: Fixture, tmp_path: Path) -> None:
+    run, dsn, transcript, child, rows, _ = launch
+    custom = tmp_path / "outside 'default buckets'"
+    _ = transcript.parent.rename(custom)
+    config = "first overlay:second 'overlay'"
+    refused = run("--resume", SID, PI_CODING_AGENT_SESSION_DIR=str(custom), OMP_CONTEXT="personal",
+                  PI_CONFIG_FILES=config, CENSUS_FAIL="1")
+    assert refused.returncode == 3 and not rows.with_suffix(".json.argv").exists()
+    retry = refused.stderr.partition("Retry with:\n")[2]
+    shim = tmp_path / "shims/omp"
+    executable(shim, f'#!/bin/bash\nexec {shlex.quote(str(DOTFILES / "scripts/agent-session"))} omp "$@"\n')
+    replay = subprocess.run(
+        ["/bin/bash", "-c", retry], cwd=tmp_path.parent, capture_output=True, text=True, timeout=10,
+        env={"PATH": f"{shim.parent}:{tmp_path}/bin:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+             "DOTFILES_DIR": str(tmp_path / "dotfiles"), "XDG_RUNTIME_DIR": str(dsn.parents[1]),
+             "ROWS": str(rows)},
+    )
+    assert replay.returncode == 0, replay.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {
+        str(custom / transcript.name), str(custom / child.relative_to(transcript.parent)),
+    }
+    assert {"env", f"PI_CODING_AGENT_SESSION_DIR={custom}", "OMP_CONTEXT=personal",
+            f"PI_CONFIG_FILES={config}"} <= set(shlex.split(retry))
+
+
+@pytest.mark.parametrize("scan_cost", [100, 150])
+def test_named_and_candidate_censuses_share_one_budget(
+    launch: Fixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], scan_cost: int,
+) -> None:
+    _, dsn, transcript, _, rows, _ = launch
+    tmp_path = rows.parent
+    other = transcript.with_name(transcript.name.replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
+    _ = other.write_text(transcript.read_text().replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
+    for key, value in {
+        "PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+        "ROWS": str(rows), "OMP_SESSION_SQL_DSN_FILE": str(dsn), "OMP_SESSION_IMPORT_SCOPE": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr("sys.argv", ["omp-session-adopt.py", "prepare", "--session-dir", str(transcript.parent),
+                                    "--include", str(transcript), "--include", str(other), str(tmp_path)])
+    adopter = runpy.run_path(str(tmp_path / "dotfiles/scripts/omp-session-adopt.py"))
+    main = cast("Callable[[], int]", adopter["main"])
+    main.__globals__["host_check_timeout"] = lambda: 300
+    clock = 0.0
+    budgets: list[float] = []
+    progress: list[str] = []
+    real_run = cast("Callable[..., subprocess.CompletedProcess[str]]", subprocess.run)
+
+    def monotonic() -> float:
+        return clock
+
+    def run_census(argv: list[str], *, timeout: float, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal clock
+        if Path(argv[0]).name != "omp-session-live":
+            return real_run(argv, timeout=timeout, **kwargs)
+        progress.append(capsys.readouterr().err)
+        budgets.append(timeout)
+        clock += scan_cost
+        return subprocess.CompletedProcess(argv, 0 if argv[1] == "--list" else 1, "", "")
+
+    monkeypatch.setattr("time.monotonic", monotonic)
+    monkeypatch.setattr(subprocess, "run", run_census)
+    status = main()
+    if scan_cost == 150:
+        assert status == 3 and rows.read_text() == "{}"
+        assert budgets == [300, 150]
+        assert "host census timed out" in capsys.readouterr().err
+    else:
+        assert status == 0
+        assert budgets == [300, 200, 100]
+    assert "checking live sessions (up to 300 s)" in progress[0]
+    assert "checking live sessions" not in "".join(progress[1:])
+
+
+
+def test_host_check_timeout_scales_with_load_and_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    adopter = runpy.run_path(str(DOTFILES / "scripts/omp-session-adopt.py"))
+    timeout = cast("Callable[[], float]", adopter["host_check_timeout"])
+
+    def affinity(_pid: int) -> set[int]:
+        return set(range(8))
+
+    monkeypatch.setattr(os, "sched_getaffinity", affinity)
+    for load, expected in ((1, 60), (16, 120), (80, 300)):
+        monkeypatch.setattr(os, "getloadavg", lambda value=load: (value, value, value))
+        assert timeout() == expected
+
+
+@pytest.mark.parametrize("failure", ["exit", "hang"])
+def test_scope_startup_failure_retries_then_imports_without_scope(launch: Fixture, failure: str) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run(FAIL_SCOPE=failure)
+    assert got.returncode == 0, got.stderr
+    assert rows.with_suffix(".json.scope-attempts").read_text().splitlines() == [".", "."]
+    assert "CPUWeight scope unavailable" in got.stderr
+    assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
 
 
 @pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP, None])
@@ -447,8 +625,9 @@ def test_equal_size_requires_identical_contents(launch: Fixture, same_content: b
 
 
 @pytest.mark.parametrize("selector", ["id", "prefix", "path"])
-@pytest.mark.parametrize("change", ["root", "child", "stored-only-child", "identical"])
-def test_named_resume_requires_identical_stored_tree(launch: Fixture, selector: str, change: str) -> None:
+@pytest.mark.parametrize("change", ["root", "child", "stored-only-child", "identical", "prefix", "tree-prefixes",
+                                    "divergent-prefix", "local-longer"])
+def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: str, change: str) -> None:
     run, _, transcript, child, rows, _ = launch
     sql_contents = {str(path): path.read_text() for path in (transcript, child)}
     times = {str(path): path.stat().st_mtime_ns // 1_000_000 + 1_000 for path in (transcript, child)}
@@ -460,19 +639,34 @@ def test_named_resume_requires_identical_stored_tree(launch: Fixture, selector: 
         missing = str(child.with_name("other.jsonl"))
         times[missing] = times[str(child)]
         sql_contents[missing] = sql_contents[str(child)]
+    elif change in {"prefix", "tree-prefixes", "divergent-prefix"}:
+        sql_contents[str(transcript)] += '{"type":"message","content":"SQL-only turn"}\n'
+        if change == "tree-prefixes":
+            sql_contents[str(child)] += '{"type":"message","content":"SQL-only child turn"}\n'
+        elif change == "divergent-prefix":
+            sql_contents[str(transcript)] = sql_contents[str(transcript)].replace('"session"', '"Session"')
+    elif change == "local-longer":
+        _ = transcript.write_text(transcript.read_text() + '{"type":"message","content":"local-only turn"}\n')
+    local = {path: path.read_bytes() for path in (transcript, child)}
     original = json.dumps(times)
     _ = rows.write_text(original)
     target = {"id": SID, "prefix": SID[:8], "path": str(transcript)}[selector]
     got = run("--resume", target, ROW_CONTENTS=json.dumps(sql_contents),
               ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql_contents.items()}))
-    if change == "identical":
+    if change in {"identical", "prefix", "tree-prefixes"}:
         assert got.returncode == 0, got.stderr
     else:
         assert got.returncode == 3 and str(transcript) in got.stderr
         assert "stored copy is older" in got.stderr and got.stdout == ""
+        if change == "divergent-prefix":
+            assert "content differs" in got.stderr
+        elif change == "local-longer":
+            assert "larger than" in got.stderr
         # An unnamed launch still leaves all choices to omp.
         assert run("--continue").returncode == 0
     assert rows.read_text() == original
+    assert {path: path.read_bytes() for path in local} == local
+    assert not rows.with_name("spool-events").exists()
 
 
 @pytest.mark.parametrize("args", [

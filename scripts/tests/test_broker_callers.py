@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The gws tier commands (gws/accounts.json), the mailbox credential commands (mailbox.toml) and the
-Retell MCP server (omp/mcp.json) that ask the secrets broker run its client, agent-secrets, after
+Retell MCP server (omp/mcp.personal.json) that ask the secrets broker run its client, agent-secrets, after
 agent-secrets/broker-url.sh.
 
 The client exits 2 ("AGENT_SECRETS_URL is required") when the process has no broker URL. On a
@@ -46,7 +46,7 @@ def broker_commands() -> dict[str, list[str]]:
         for key, value in entry.items():
             if key.endswith("_credential_cmd") and "agent-secrets" in " ".join(value):
                 commands[f"mailbox {account} {key}"] = list(value)
-    for name, server in json.loads((DOTFILES / "omp" / "mcp.json").read_text())["mcpServers"].items():
+    for name, server in json.loads((DOTFILES / "omp" / "mcp.personal.json").read_text())["mcpServers"].items():
         argv = [server.get("command", ""), *server.get("args", [])]
         if "agent-secrets" in " ".join(argv):
             commands[f"omp mcp {name}"] = argv

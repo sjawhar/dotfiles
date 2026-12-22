@@ -340,14 +340,14 @@ draw() {
     # The pane border shows #{pane_title}, so the border itself reads the count.
     if [ -s "$VISITING" ]; then
         title=$(jq -r '.title' "$VISITING")
-        printf '\033]2;attention · visiting\033\\'
+        printf '\033]2;attention · visiting\033\134'
         printf '\n  %s%s%s%s\n' "$C_YELLOW" "$C_BOLD" "$(fit "$title" $((cols - 4)))" "$C_OFF"
         printf '  %sis at the cockpit%s   %sC-b a%s %sreturns it%s\n\n' "$C_FG" "$C_OFF" "$C_GREEN" "$C_OFF" "$C_DIM" "$C_OFF"
     elif [ "$n" -gt 0 ]; then
-        printf '\033]2;attention · %s waiting\033\\' "$n"
+        printf '\033]2;attention · %s waiting\033\134' "$n"
         printf '\n  %s%s⧗ %s waiting%s   %sC-b a%s %sbrings the next%s\n\n' "$C_YELLOW" "$C_BOLD" "$n" "$C_OFF" "$C_GREEN" "$C_OFF" "$C_DIM" "$C_OFF"
     else
-        printf '\033]2;attention\033\\'
+        printf '\033]2;attention\033\134'
         printf '\n  %snobody waiting%s\n\n' "$C_DIM" "$C_OFF"
     fi
     # Columns: title, repo (the working directory's name), age. Title takes what is left.
@@ -411,6 +411,16 @@ push)
     stamp_arg "${3:-}"
     parse_push "$2" "$STAMP"
     LOCK_WAIT=$PUSH_DROP_LOCK_WAIT locked apply "$PUSH_SERVER" "$PUSH_PANE" "$STAMP" "$PUSH_LINE"
+    # Old extensions send the same push for an ask and an idle turn. The
+    # relaunch worker checks the transcript and live pane before acting.
+    request_dir="${XDG_RUNTIME_DIR:-/run/user/$UID}/omp-relaunch"
+    if [[ -d "$request_dir" ]]; then
+        sid=$(jq -r '.session // ""' <<<"$PUSH_LINE")
+        if [[ "$sid" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ && -f "$request_dir/$sid" ]]; then
+            scripts_dir=$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")
+            /usr/bin/python3 "$scripts_dir/agentbox-relaunch.py" --attention "$PUSH_LINE" >>"$request_dir/relaunch.log" 2>&1 || true
+        fi
+    fi
     ;;
 drop)
     [ -n "${2:-}" ] || { echo "usage: tmux-attention drop <pane-id> [<stamp> [<server>]]" >&2; exit 2; }

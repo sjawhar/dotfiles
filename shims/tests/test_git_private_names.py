@@ -12,7 +12,7 @@ from json import dumps
 from pathlib import Path
 from typing import override
 
-from bounded_launch import ROOT, BoundedTestCase, write_executable
+from bounded_launch import LAUNCH_TIMEOUT, ROOT, BoundedTestCase, write_executable
 from test_jj_lock_shim import real_binary, real_jj
 
 # Every spelling of the guarded repository's URL the scanner guards.
@@ -95,9 +95,9 @@ class PrivateNamesPushTest(BoundedTestCase):
         )
         self.rules = self.xdg / "gitleaks" / "private-names.toml"
 
-    def run_command(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def run_command(self, *args: str, timeout: float = LAUNCH_TIMEOUT) -> subprocess.CompletedProcess[str]:
         result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
-            list(args), cwd=self.repo if self.repo.exists() else self.root, env=self.env, text=True
+            list(args), cwd=self.repo if self.repo.exists() else self.root, env=self.env, text=True, timeout=timeout
         )
         return result
 
@@ -817,6 +817,43 @@ class PrivateNamesPushTest(BoundedTestCase):
             + 'done; } | git fast-import --date-format=now --quiet',
             "append-wide-history", branch, str(commits),
         )
+
+    def test_a_push_with_ten_thousand_commits_reaches_narrowing_promptly(self) -> None:
+        self.install_rules()
+        _ = self.commit("base")
+        self.append_wide_history("side", 9_999)
+        _ = self.ok("git", "push", "--no-verify", "origin", "main", "side")
+        _ = self.ok("git", "switch", "-qc", "topic", "side")
+        tip = self.commit("new work")
+        self.assertEqual(self.ok("git", "rev-list", "--count", "topic", "^origin/main"), "10000")
+        trace = self.tmpdir / "git-trace.json"
+        # Use a UTF-8 locale, where Bash's old full-list substitution was slow.
+        self.env.update(GIT_TRACE2_EVENT=str(trace), LC_ALL="C.UTF-8")
+        # The destination already holds the side branch, so only one commit needs scanning.
+        # Allow 30 seconds for the entire local push, including the hook and pack transfer.
+        result = self.run_command("git", "push", "origin", "topic", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_remote_tip(tip, "topic")
+        events = trace.read_text(encoding="utf-8")
+        self.assertEqual(self.wide_remote_queries(events), 1)
+        self.assertEqual(self.patch_scan_commits(events), {tip})
+
+    def test_a_tracking_push_queries_live_refs_starting_at_thirty_three_commits(self) -> None:
+        self.install_rules()
+        _ = self.commit("base")
+        _ = self.ok("git", "push", "--no-verify", "origin", "main")
+        for commits, queries in ((32, 0), (33, 1)):
+            with self.subTest(commits=commits):
+                branch = f"push-{commits}"
+                self.append_wide_history(branch, commits)
+                self.assertEqual(self.ok("git", "rev-list", "--count", branch, "^origin/main"), str(commits))
+                trace = self.tmpdir / f"git-trace-{commits}.json"
+                self.env["GIT_TRACE2_EVENT"] = str(trace)
+                _ = self.ok("git", "push", "origin", branch)
+                self.assert_remote_tip(self.ok("git", "rev-parse", branch), branch)
+                events = trace.read_text(encoding="utf-8")
+                self.assertTrue(self.patch_scan_commits(events))
+                self.assertEqual(self.wide_remote_queries(events), queries)
 
     def assert_a_wide_push_still_refuses(self, branch: str, commits: int, planted: str) -> None:
         self.append_wide_history(branch, commits)

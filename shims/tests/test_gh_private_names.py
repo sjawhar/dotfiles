@@ -393,6 +393,113 @@ cat "$PUBLIC_LEAK_CHECK_STDIN" > "$CALLS.shared"
         self.assertIn(b"ids[]=R_target", self.calls.with_suffix(".lookup").read_bytes())
         self.assertNotIn(CANARY.encode(), self.calls.with_suffix(".lookup").read_bytes())
 
+    def test_graphql_block_string_quote_runs_do_not_hide_a_mutation(self) -> None:
+        args = ("api", "graphql", "--input=-")
+        lookup = self.calls.with_suffix(".lookup")
+        response = json.dumps({"data": {"nodes": [{"nameWithOwner": REPO}]}})
+        for closing in ('\\""""y"', '\\"""""', '""""""y"', '\\""""""y"'):
+            with self.subTest(closing=closing):
+                lookup.unlink(missing_ok=True)
+                fragment = 'fragment F on Repository { issues(labels: ["""a' + closing + ']) { totalCount } }\n'
+                mutation = (f'mutation Write {{ createIssue(input:{{repositoryId:"R_legion",title:"{CANARY}"}})'
+                            ' { issue { repository { ...F } } } }\n')
+                read = 'query Read { viewer { login } }'
+                query = fragment + mutation + '# """]) { totalCount } query { viewer { login } }\n' + read
+                self.found(self.gh(*args, stdin=json.dumps({"query": query, "operationName": "Write"}),
+                                   GRAPHQL_LOOKUP=response))
+                self.assertIn(b"ids[]=R_legion", lookup.read_bytes())
+
+                lookup.unlink()
+                body = json.dumps({"query": query, "operationName": "Read"}) + "\n"
+                result = self.gh(*args, stdin=body)
+                self.sent(result, *args)
+                self.assertEqual(result.stdout, body)
+                self.assertFalse(lookup.exists())
+
+    def test_graphql_block_string_can_close_at_a_final_escaped_triple(self) -> None:
+        args = ("api", "graphql", "--input=-")
+        for default in (r'"""example\"""', r'"""example\""" suffix"""'):
+            with self.subTest(default=default):
+                query = f'query Read($name:String = {default}) {{ repository(owner:"cybermonklabs",name:$name) {{ id }} }}'
+                body = json.dumps({"query": query}) + "\n"
+                result = self.gh(*args, stdin=body)
+                self.sent(result, *args)
+                self.assertEqual(result.stdout, body)
+                self.assertFalse(self.calls.with_suffix(".lookup").exists())
+
+        body = json.dumps({"query": f'mutation {{ createIssue(input:{{title:"""{CANARY}'})
+        result = self.gh(*args, stdin=body)
+        self.refused(result)
+        self.assertIn("Could not read the GraphQL block string", result.stderr)
+
+    def test_graphql_without_a_block_delimiter_reads_two_quoted_values(self) -> None:
+        args = ("api", "graphql", "--input=-")
+        query = 'query Read { nodes(ids:["""I_fixture"]) @skip(if:true) { id } }'
+        body = json.dumps({"query": query}) + "\n"
+        result = self.gh(*args, stdin=body)
+        self.sent(result, *args)
+        self.assertEqual(result.stdout, body)
+        self.assertFalse(self.calls.with_suffix(".lookup").exists())
+
+    def test_graphql_mutation_with_an_unmatched_trailing_quote_is_refused(self) -> None:
+        query = ('query Read { viewer { login } } mutation Write { '
+                 'createIssue(input:{repositoryId:"R_fixture",title:"Clean text"}) { issue { id } } } "')
+        body = json.dumps({"query": query, "operationName": "Write"})
+        result = self.gh("api", "graphql", "--input=-", stdin=body)
+        self.refused(result)
+        self.assertIn("Could not read the GraphQL quoted string", result.stderr)
+        self.assertFalse(self.calls.with_suffix(".lookup").exists())
+
+    def test_graphql_refuses_comment_boundaries_that_github_may_read_differently(self) -> None:
+        args = ("api", "graphql", "--input=-")
+        lookup = self.calls.with_suffix(".lookup")
+        mutation = (f'mutation Write {{ createIssue(input:{{repositoryId:"R_legion",title:"{CANARY}"}})'
+                    ' { issue { id } } }')
+        for query in ('#\r"""\n' + mutation + '\n# """', "#\r" + mutation):
+            with self.subTest(query=query):
+                lookup.unlink(missing_ok=True)
+                result = self.gh(*args, stdin=json.dumps({"query": query}))
+                self.refused(result)
+                self.assertIn("Ambiguous GraphQL comment", result.stderr)
+                self.assertFalse(lookup.exists())
+
+        for tail in ("", " \t,\ufeff"):
+            with self.subTest(tail=tail):
+                lookup.unlink(missing_ok=True)
+                body = json.dumps({"query": "# comment\r" + tail + "\nquery Read { viewer { login } }"}) + "\n"
+                result = self.gh(*args, stdin=body)
+                self.sent(result, *args)
+                self.assertEqual(result.stdout, body)
+                self.assertFalse(lookup.exists())
+
+    def test_graphql_scans_the_block_value_with_both_backslashes(self) -> None:
+        pattern = r'(?m)^one\\"""two\\$'
+        _ = self.rules.write_text(f"[[rules]]\nid = \"fixture-private-name\"\nregex = '''{pattern}'''\n")
+        query = (r'mutation { createIssue(input:{repositoryId:"R_legion",title:"""one\"""two\"""})'
+                 ' { issue { id } } }')
+        response = json.dumps({"data": {"nodes": [{"nameWithOwner": REPO}]}})
+        self.found(self.gh("api", "graphql", "--input=-", stdin=json.dumps({"query": query}), GRAPHQL_LOOKUP=response))
+        self.assertIn(b"ids[]=R_legion", self.calls.with_suffix(".lookup").read_bytes())
+
+    def test_graphql_scans_block_whitespace_as_github_stores_it(self) -> None:
+        response = json.dumps({"data": {"nodes": [{"nameWithOwner": REPO}]}})
+        lookup = self.calls.with_suffix(".lookup")
+        cases = (
+            ("alpha\r\nbeta", r"alpha\r\nbeta"),
+            ("alpha\n\tbeta", r"alpha\n\tbeta"),
+            ("\r\n  alpha\r\n", r"alpha\r"),
+            ("indented\n  fixture", r"indented\nfixture"),
+        )
+        for value, pattern in cases:
+            with self.subTest(value=value):
+                _ = self.rules.write_text(f"[[rules]]\nid = \"fixture-private-name\"\nregex = '''(?m)^{pattern}$'''\n")
+                lookup.unlink(missing_ok=True)
+                query = (f'mutation {{ createIssue(input:{{repositoryId:"R_legion",title:"""{value}"""}})'
+                         ' { issue { id } } }')
+                self.found(self.gh("api", "graphql", "--input=-", stdin=json.dumps({"query": query}),
+                                   GRAPHQL_LOOKUP=response))
+                self.assertIn(b"ids[]=R_legion", lookup.read_bytes())
+
     def test_graphql_mutation_includes_ids_from_fragments_in_its_read(self) -> None:
         query = ('mutation Outside { addComment(input:{subjectId:"I_other",body:"Clean"}) { clientMutationId } ...Outer } '
                  'fragment Outer on Mutation { ...More } fragment More on Mutation { reply: addPullRequestReviewThreadReply('

@@ -177,7 +177,7 @@ class AgentClean(BoundedTestCase):
         return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **extra}, capture_output=True,
                               text=True, timeout=300, check=False)
 
-    def clean_fixture(self, *args: str, proc: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
+    def clean_fixture(self, *args: str, proc: Path | str | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
         """Run the CLI with the fixture census and an explicit bound on its reader."""
         if proc is not None:
             extra["AGENT_CLEAN_PROC"] = str(proc)
@@ -1184,6 +1184,225 @@ class AgentClean(BoundedTestCase):
         self.assertFalse(no_pid.exists(), r.stdout)
         self.assertIn(f"keep {running}: its server, pid {os.getpid()}, runs", r.stdout)
         self.assertIn(f"keep {garbled}: its server.pid.txt holds no pid", r.stdout)
+
+    def bazel_with_unstatable_path(self, mount: str, kind: str = "fd", *,
+                                   step: str = "bazel") -> tuple[Path, str, subprocess.CompletedProcess[str]]:
+        """Run a cleanup step as root and inject EACCES at one path lookup."""
+        if step == "scratch-mktemp":
+            scratch = self.root / "scratch"
+            base = scratch / "idle.abcD12"
+            (base / "execroot" / "ro").mkdir(parents=True)
+            (base / "execroot" / "ro" / "f").touch()
+            self.env["AGENT_CLEAN_SCRATCH_ROOTS"] = str(scratch)
+            self.env["AGENT_CLEAN_TEMP_AGE"] = "0"
+        else:
+            base = self.bazel_base("unused", None)
+        alias = self.root / "alias"
+        alias.mkdir()
+        held = alias / "entry"
+        if mount == "bind":
+            held.symlink_to(base / "execroot" / "ro" / "f")
+        else:
+            _ = held.write_text("open", encoding="utf-8")
+        if kind != "fd":
+            require_capability(self, ("test", "-w", "/dev/shm"), "needs writable /dev/shm")
+            external = tempfile.TemporaryDirectory(dir="/dev/shm")
+            self.addCleanup(external.cleanup)
+            alias = Path(external.name)
+            if step == "scratch-mktemp" and mount == "other":
+                # The unrelated filesystem can be a root of another step in this same run.
+                self.env["AGENT_CLEAN_BAZEL_ROOTS"] = str(alias)
+            held = alias / "entry" if kind in ("map", "view") else alias
+            if kind == "view" and mount == "symlink":
+                held.symlink_to(base / "execroot" / "ro" / "f")
+            elif kind == "map" or (kind == "view" and mount != "missing"):
+                _ = held.write_text("entry", encoding="utf-8")
+        proc = self.fake_proc(4242, files=(held if kind == "fd" else self.root / "pressure",), cmdline=b"",
+                              cwd=held if kind == "cwd" else Path("/"))
+        d = proc / "4242"
+        own = proc / "self"
+        own.mkdir()
+        dev = os.stat(base).st_dev
+        root_dev = f"{os.major(dev)}:{os.minor(dev)}"
+        link = d / "fd" / "3"
+        if kind == "fd":
+            root_row = f"1 0 {root_dev} / / rw - ext4 /dev/fixture rw\n"
+            _ = (own / "mountinfo").write_text(root_row, encoding="utf-8")
+            if mount != "unreadable":
+                row = (f"2 1 {root_dev} {base} {alias} rw - ext4 /dev/fixture rw\n" if mount == "bind" else
+                       f"2 1 0:12345 / {alias} rw - tmpfs tmpfs rw\n")
+                _ = (d / "mountinfo").write_text(root_row + row, encoding="utf-8")
+            else:
+                (d / "mountinfo").mkdir()  # even root cannot read it as a mount table
+            (d / "fdinfo").mkdir()
+            _ = (d / "fdinfo" / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
+            if mount == "vanishes":
+                (d / "fd" / "4").symlink_to(self.root / "pressure")
+                _ = (d / "fdinfo" / "4").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t12\n", encoding="utf-8")
+        else:
+            self.assertNotEqual(dev, alias.stat().st_dev, "the fixture needs a distinct filesystem")
+            mount_rows = Path("/proc/self/mountinfo").read_bytes()
+            if kind == "view":
+                # Model a separate namespace using the real mount IDs for the test files. Its
+                # fixture table has no overlay backing paths for the scanner to inspect.
+                mount_rows = b"".join(
+                    row.partition(b" - ")[0] + b" - ext4 fixture rw\n" if b" - overlay " in row else row
+                    for row in mount_rows.splitlines(keepends=True)
+                )
+                (d / "ns").mkdir()
+                (d / "ns" / "mnt").symlink_to("mnt:[4242]")
+                _ = (d / "environ").write_bytes(os.fsencode(f"FIXTURE_PATH={held}\0"))
+            _ = (own / "mountinfo").write_bytes(mount_rows)
+            _ = (d / "mountinfo").write_bytes(mount_rows)
+            (d / "fdinfo").mkdir()
+            fd = os.open(self.root / "pressure", os.O_PATH | os.O_CLOEXEC)
+            try:
+                _ = (d / "fdinfo" / "3").write_bytes(Path(f"/proc/self/fdinfo/{fd}").read_bytes())
+            finally:
+                os.close(fd)
+            if kind in ("cwd", "root"):
+                link = d / kind
+                if kind == "root":
+                    (d / "root").unlink()
+                    (d / "root").symlink_to(held)
+            elif kind == "map":
+                st = held.stat()
+                device = f"{os.major(st.st_dev):x}:{os.minor(st.st_dev):x}"
+                _ = (d / "maps").write_text(f"1000-2000 r--p 00000000 {device} {st.st_ino} {held}\n", encoding="utf-8")
+                link = d / "map_files" / "1000-2000"
+                link.parent.mkdir()
+                link.symlink_to(held)
+        log = self.root / "run.jsonl"
+        cmd = self.root_command("--apply", step, AGENT_CLEAN_PROC=str(proc), AGENT_CLEAN_PROC_LINKS="1",
+                                AGENT_CLEAN_LOG=str(log))
+        # The fault must survive both the initial and post-staging scans; only replace spawning
+        # the child, then use its real scan and the same round trip through the scan record.
+        code = """
+import errno, json, os, runpy, sys
+from unittest import mock
+
+script, link, path, kind, mount, *args = sys.argv[1:]
+m = runpy.run_path(script)
+main = m["main"]
+m = main.__globals__
+real_stat, real_open = os.stat, os.open
+real_stat_in_root = m["stat_in_root"]
+
+def stat_in_root(root, text):
+    if kind == "view" and text == path:
+        raise PermissionError(errno.EACCES, "Permission denied", text.lstrip("/"))
+    return real_stat_in_root(root, text)
+
+def stat(name, *args, **kwargs):
+    if name == link and kind not in ("root", "view"):
+        if mount == "vanishes":
+            os.unlink(name)
+        raise PermissionError(errno.EACCES, "Permission denied", name)
+    return real_stat(name, *args, **kwargs)
+
+def open_path(name, *args, **kwargs):
+    if name == path and kind != "view":
+        raise PermissionError(errno.EACCES, "Permission denied", name)
+    return real_open(name, *args, **kwargs)
+
+def reader(scan):
+    if mount == "legacy":
+        scan.cleanup_root = ""
+    m["scan_host"](scan, workers=2)
+    state = json.loads(json.dumps(m["scan_state"](scan)))
+    m["load_state"](scan, state)
+
+with mock.patch.dict(m, read_in_child=reader, stat_in_root=stat_in_root):
+    with mock.patch.object(os, "stat", stat), mock.patch.object(os, "open", open_path):
+        sys.exit(main(args))
+"""
+        pos = cmd.index(sys.executable)
+        cmd[pos + 1:pos + 1] = ["-c", code]
+        cmd[pos + 4:pos + 4] = [str(link), str(held), kind, mount]
+        return base, str(held), subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+
+    def test_bazel_passes_over_a_denied_fd_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertIn("passed over", r.stdout)
+        self.assertIn(held, r.stdout)
+        line = json.loads((self.root / "run.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(line["steps"][0]["removed"], 1)
+        self.assertTrue(any(held in saved for saved in line["steps"][0]["passed_over"]), line)
+
+    def test_bazel_passes_over_a_denied_cwd_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "cwd")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_passes_over_a_denied_map_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "map")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_passes_over_a_denied_root_name_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "root")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_fd_on_a_bind_of_its_device(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("bind")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("the read of /proc is not complete", r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_fd_without_mountinfo(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("unreadable")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("the read of /proc is not complete", r.stdout)
+
+    def test_bazel_rereads_a_process_when_a_denied_fd_closes_during_the_lookup(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("vanishes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertNotIn("passed over", r.stdout)
+
+    def test_bazel_passes_over_a_denied_view_lookup_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "view")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_view_lookup_through_a_symlink_to_its_device(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("symlink", "view")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("cannot be looked up in its view", r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_view_lookup_that_does_not_reach_the_file(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("missing", "view")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("cannot be looked up in its view", r.stdout)
+
+    def test_scratch_mktemp_passes_over_a_denied_view_lookup_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "view", step="scratch-mktemp")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("scratch-mktemp: passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+        self.assertIn("is outside the roots for this step", r.stdout)
+
+    def test_scratch_mktemp_keeps_a_denied_view_lookup_through_a_symlink_to_its_device(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("symlink", "view", step="scratch-mktemp")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("cannot be looked up in its view", r.stdout)
+
+    def test_scratch_mktemp_legacy_reader_does_not_pass_over_a_denied_view_lookup(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("legacy", "view", step="scratch-mktemp")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("cannot be looked up in its view", r.stdout)
 
     @unittest.skipIf(IS_ROOT, "root reads every file")
     def test_bazel_keeps_an_output_base_whose_pid_file_cannot_be_read(self) -> None:
@@ -4339,10 +4558,11 @@ class HostScan(unittest.TestCase):
                 path.symlink_to(second)
                 add(str(path), "file")
 
-            def resolve(scan: Any, spelling: str) -> Any:
+            def resolve(scan: Any, spelling: str, through: str,
+                        link: str | None, info: str | None) -> Any:
                 if spelling in (str(path), str(alias)):
                     resolved.append(spelling)
-                return names_of(scan, spelling)
+                return names_of(scan, spelling, through, link, info)
 
             scan = m.Scan()
             with mock.patch.object(m, "read_whole", side_effect=observe), \
@@ -4932,6 +5152,7 @@ class InProcess(unittest.TestCase):
                                            **{name: "" for name in ROOT_SETTINGS}})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("AGENT_CLEAN_QUARANTINE_BATCH", None)
         self.pressure(0.0)
         self.m = load_agent_clean()
         self.assertFalse(self.m.ROOT, "these tests run as this user")
@@ -5043,6 +5264,22 @@ class InProcess(unittest.TestCase):
         self.assertEqual(reads, [], "the read was not refreshed after the wait")
         self.assertTrue(f.exists())
         self.assertEqual(step.removed, 0)
+
+    def test_stale_tmp_keeps_files_on_a_device_the_scan_passed_over(self) -> None:
+        base = self.root / "stale"
+        base.mkdir()
+        candidate = base / "old"
+        candidate.touch()
+        dev = base.stat().st_dev
+        self.guard.passed_over["a path on a device passed over before this root appeared"] = f"{os.major(dev)}:{os.minor(dev)}"
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base),
+                                          "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("stale-tmp", True)
+            self.m.step_stale_tmp(step)
+        self.assertTrue(candidate.exists())
+        self.assertEqual(step.removed, 0)
+        self.assertFalse(step.ok)
 
     # Sol's check of 34d5b189: two more checks took an error for "not so".
 
@@ -5416,40 +5653,49 @@ class InProcess(unittest.TestCase):
         self.assertEqual((step.removed, step.kept["held"]), (0, 2))
 
     def test_no_walk_stands_for_another_processs(self) -> None:
-        # Sol's check of 1f9fd878: two live processes with the same working directory name reference;
-        # the first walked reference -> a/active, the link was retargeted to b/active before the
-        # second was read, and the shared walk stood for the second's: b/active went while both
-        # holders lived. No walk is shared now.
-        here = self.root / "here"
-        here.mkdir()
-        actives = [self.root / "a" / "active", self.root / "b" / "active"]
-        for active in actives:
-            (active / "work").mkdir(parents=True)
-        reference = here / "reference"
-        reference.symlink_to(actives[0])
-        pids = [self.live_process([WAITS, "reference"], here) for _ in range(2)]
-        retargeted: list[bool] = []
-        real_walk = self.m.walk_from
+        # The first process walks reference -> a/active. The link then changes to b/active:
+        # a walk reused for the other process would leave b/active unheld.
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                base = self.root / str(workers)
+                here = base / "here"
+                here.mkdir(parents=True)
+                actives = [base / "a" / "active", base / "b" / "active"]
+                for active in actives:
+                    (active / "work").mkdir(parents=True)
+                reference = here / "reference"
+                reference.symlink_to(actives[0])
+                pids = [self.live_process([WAITS, "reference"], here) for _ in range(2)]
+                retargeted: list[bool] = []
+                walk_lock = threading.Lock()
+                real_walk = self.m.walk_from
+                real_scan_host = self.m.scan_host
 
-        def walk(*args: Any, **kwargs: Any) -> Any:
-            done = real_walk(*args, **kwargs)
-            if args[2] == "reference" and not retargeted:  # after the first walk of it, before the second
-                reference.unlink()
-                reference.symlink_to(actives[1])
-                retargeted.append(True)
-            return done
+                def walk(*args: Any, **kwargs: Any) -> Any:
+                    if args[2] != "reference":
+                        return real_walk(*args, **kwargs)
+                    # Keep the first walk's fd while changing the link, before the other walk.
+                    with walk_lock:
+                        done = real_walk(*args, **kwargs)
+                        if not retargeted:
+                            reference.unlink()
+                            reference.symlink_to(actives[1])
+                            retargeted.append(True)
+                        return done
 
-        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            reference.unlink()
-            reference.symlink_to(actives[0])
-            retargeted.clear()
-            return fixture_scan(self.m, *pids)
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    reference.unlink()
+                    reference.symlink_to(actives[0])
+                    retargeted.clear()
+                    return fixture_scan(self.m, *pids)
 
-        with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
-                contextlib.redirect_stdout(io.StringIO()):
-            step = self.folders(*actives)
-        self.assertTrue(all((a / "work").is_dir() for a in actives))
-        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+                with mock.patch.object(self.m, "walk_from", side_effect=walk), \
+                        mock.patch.object(self.m, "scan_host", side_effect=lambda scan: real_scan_host(scan, workers=workers)), \
+                        mock.patch.object(self.m, "live_read", side_effect=read), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    step = self.folders(*actives)
+                self.assertTrue(all((a / "work").is_dir() for a in actives))
+                self.assertEqual((step.removed, step.kept["held"]), (0, 2))
 
     def test_no_resolution_stands_for_another_processs(self) -> None:
         # Sol's check of 6475b51a: two live processes with the same LOOKUP=<tmp>/here/reference in
@@ -5465,15 +5711,19 @@ class InProcess(unittest.TestCase):
         reference.symlink_to(actives[0])
         pids = [self.live_process([WAITS], self.root, {"LOOKUP": str(reference)}) for _ in range(2)]
         retargeted: list[bool] = []
+        retarget_lock = threading.Lock()  # serialize the fixture's symlink change, not the scan
         real_names_of = self.m.Scan.names_of
 
-        def names_of(scan: Any, path: str) -> Any:
-            names = real_names_of(scan, path)
-            if path == str(reference) and not retargeted:  # after the first resolution, before the second
-                reference.unlink()
-                reference.symlink_to(actives[1])
-                retargeted.append(True)
-            return names
+        def names_of(scan: Any, path: str, through: str, link: str | None, info: str | None) -> Any:
+            if path != str(reference):
+                return real_names_of(scan, path, through, link, info)
+            with retarget_lock:
+                names = real_names_of(scan, path, through, link, info)
+                if not retargeted:  # after the first resolution, before the second
+                    reference.unlink()
+                    reference.symlink_to(actives[1])
+                    retargeted.append(True)
+                return names
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             reference.unlink()
@@ -5770,7 +6020,7 @@ class InProcess(unittest.TestCase):
         loaded = load_agent_clean()
         quiet_reads: list[bool] = []
 
-        def processes() -> Any:
+        def processes(cleanup_root: str = "") -> Any:
             scan = loaded.Scan()
             if len(quiet_reads) == 1:  # b's read
                 scan.problems.append("process 4242 could not be read whole")
@@ -6049,24 +6299,21 @@ class InProcess(unittest.TestCase):
         self.assertTrue(q.exists())
         self.assertIn(f"FAILED to rename {q} back to {name}", out.getvalue())
 
-    def test_a_batch_of_candidates_is_judged_by_one_read(self) -> None:
-        # Main's batching: all of a step's candidates are quarantined first (renames are cheap), then
-        # one read of /proc, begun after the last rename, judges them all.
-        candidates = [self.root / f"c{n}" for n in range(5)]
+    def test_session_tmp_judges_each_batch_of_up_to_20_with_one_read(self) -> None:
+        candidates = [self.root / f"c{n}" for n in range(21)]
         for c in candidates:
             (c / "x").mkdir(parents=True)
-        quiet: list[list[str]] = []
+        staged_counts: list[int] = []
 
-        def read(step: Any, quiet_read: bool = False, dry_as_user: bool = False) -> Any:
-            if quiet_read:  # every candidate is staged when the read begins
-                quiet.append([e.name for e in self.staged()])
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:
+                staged_counts.append(len(self.staged()))
             return self.guard
 
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: read(step, quiet)):
+        with mock.patch.object(self.m, "live_read", side_effect=read):
             step = self.folders(*candidates)
-        self.assertEqual(len(quiet), 1, quiet)
-        self.assertEqual(len(quiet[0]), 5, quiet)
-        self.assertEqual(step.removed, 5)
+        self.assertEqual(staged_counts, [20, 1])
+        self.assertEqual(step.removed, 21)
         self.assertFalse(any(c.exists() for c in candidates))
 
     def test_a_held_file_moved_in_after_the_walk_keeps_the_candidate(self) -> None:
@@ -6282,7 +6529,7 @@ class InProcess(unittest.TestCase):
         def scandir(path: Any = ".") -> Any:
             where = self.origin(path) if not isinstance(path, int) else ""
             counts[where] += 1
-            if fail is not None and where == str(fail) and Path(os.fsdecode(path)) != fail:
+            if fail is not None and not isinstance(path, int) and where == str(fail) and Path(os.fsdecode(path)) != fail:
                 raise self.m.Terminated("SIGTERM from a test")
             if (slow is not None and (where == str(slow) or where.startswith(f"{slow}/"))) or (slow_fds and isinstance(path, int)):
                 time.sleep(delay)
@@ -7121,7 +7368,7 @@ class InProcess(unittest.TestCase):
         root, (x,) = self.session_folders("x")
         self.m = load_agent_clean()  # its own live_read, not this class's stand-in
 
-        def processes() -> Any:
+        def processes(cleanup_root: str = "") -> Any:
             time.sleep(1.5)  # the 1 s budget runs out during the read
             scan = self.m.Scan()
             scan.problems.append("process 4242 could not be read whole: Permission denied")
@@ -8479,6 +8726,58 @@ class InProcess(unittest.TestCase):
             self.assertFalse((scratch / name).exists(), name)
         self.assertEqual(step.kept["named"], len(named))
 
+    def scratch_mktemp_batch(self, read_staged: Callable[[Any, dict[str, Path]], Any]) -> tuple[Any, list[Path]]:
+        scratch = self.root / "scratch"
+        folders = [scratch / f"job.aB{n:04d}" for n in range(200)]
+        for folder in folders:
+            folder.mkdir(parents=True)
+            _ = (folder / "payload").write_text(folder.name, encoding="utf-8")
+        originals = {str(folder) for folder in folders}
+        reads = 0
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            nonlocal reads
+            if not quiet:
+                return self.guard
+            staged = {self.m.quarantined_from(str(path)): path for path in self.staged()}
+            self.assertEqual(len(staged), 200, "folders staged at the post-quarantine read")
+            self.assertEqual(set(staged), originals)
+            self.assertEqual(list(scratch.iterdir()), [])
+            reads += 1
+            return read_staged(step, staged)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), \
+                mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("scratch-mktemp", True)
+            self.m.step_scratch_mktemp(step)
+        self.assertEqual(reads, 1)
+        self.assertEqual(self.staged(), [])
+        return step, folders
+
+    def test_scratch_mktemp_batch_of_200_restores_only_the_held_folder(self) -> None:
+        def hold_one(step: Any, staged: dict[str, Path]) -> Any:
+            held = next(path for original, path in staged.items() if original.endswith("/job.aB0199"))
+            pid = self.live_process(["import threading; print('in', flush=True); threading.Event().wait()"], held)
+            return fixture_scan(self.m, pid)
+
+        step, folders = self.scratch_mktemp_batch(hold_one)
+        self.assertTrue(step.ok)
+        self.assertEqual((step.removed, step.kept["held"]), (199, 1))
+        self.assertEqual(list(folders[-1].parent.iterdir()), [folders[-1]])
+        self.assertEqual((folders[-1] / "payload").read_text(encoding="utf-8"), folders[-1].name)
+
+    def test_scratch_mktemp_batch_of_200_restores_every_folder_when_the_guard_fails(self) -> None:
+        def fail_read(step: Any, staged: dict[str, Path]) -> None:
+            step.fail("the read of /proc is not complete")
+            step.stopped = True
+            return None
+
+        step, folders = self.scratch_mktemp_batch(fail_read)
+        self.assertFalse(step.ok)
+        self.assertEqual((step.removed, step.kept["unknown"]), (0, 200))
+        for folder in folders:
+            self.assertEqual((folder / "payload").read_text(encoding="utf-8"), folder.name)
+
     def test_stale_tmp_keeps_a_directory_moved_after_the_walk_opened_it(self) -> None:
         # Sol's review of 7792a501: a directory moved under a held working directory after fwalk
         # opened it was judged at its old path, and its file unlinked at the new one.
@@ -8524,7 +8823,7 @@ class InProcess(unittest.TestCase):
             # a real one would fail on other users' processes (the CI runner's /proc/1/cwd).
             with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 0), \
                     mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "scan_host", box_holds), \
-                    mock.patch.object(loaded, "scan_processes", side_effect=lambda: read_here(loaded)):
+                    mock.patch.object(loaded, "scan_processes", side_effect=lambda cleanup_root="": read_here(loaded)):
                 return loaded.live_read(step, quiet=True)
 
         with mock.patch.object(self.m, "live_read", side_effect=reads), mock.patch.object(self.m, "RECHECK_SECONDS", 0):
@@ -8586,7 +8885,7 @@ class InProcess(unittest.TestCase):
             with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "MIN_PROCESSES", 0), \
                     mock.patch.object(loaded, "MIN_FDS", 0), mock.patch.object(loaded, "box_uid", return_value=os.getuid()), \
                     mock.patch.object(loaded, "scan_host", side_effect=scan_host), \
-                    mock.patch.object(loaded, "scan_processes", side_effect=lambda: read_here(loaded)):
+                    mock.patch.object(loaded, "scan_processes", side_effect=lambda cleanup_root="": read_here(loaded)):
                 return loaded.live_read(step, quiet=quiet)
 
         folder = self.root / "sessions" / "dead"

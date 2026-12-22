@@ -139,8 +139,14 @@ when workers are still running (`test_a_short_process_batch_makes_the_guard_refu
 The kernel does not let this user inspect some processes: another user's outside a container, and
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
 paths in their arguments are read and held. The run names each such process of this user, so you
-can stop it or leave what it may hold. Run as root, `agent-clean` reads every process whole, and
-any error on a live one, a permission error too, makes the scan incomplete.
+can stop it or leave what it may hold. Run as root, `agent-clean` reads every process whole.
+For an unreadable kernel-held path, `bazel` can pass over the error if the object's mount ID
+appears in that thread's `/proc/<tid>/mountinfo` on a filesystem outside the Bazel roots. If
+looking up an argument or environment path through the thread's root gets a permission error,
+any root scan can pass it over after walking the whole path from that root, following symlinks,
+and finding the resolved object's mount ID on a filesystem outside that step's roots. A bind
+mount of a root's filesystem, an overlay, an unknown device, or an unreadable table still makes
+the scan incomplete. Failures reading whole processes or file descriptor tables are not covered.
 
 ## What it removes, biggest first
 
@@ -259,11 +265,16 @@ into `.agent-clean-staging` at its filesystem's root mount, root's and mode 0700
 root can enter it by any path after the move, only through a handle a process already held. A real
 host root process (systemd services, dockerd, a command run with sudo) could still enter it between
 the judging read and the `rm` and lose its working directory; the owner accepts that, since agents
-run as the box user and a Sysbox box's root is not the host's. A step stages its
-candidates in batches of up to 20, under names that carry their whole old paths, and one read of
-`/proc` begun after the batch's last move decides each: removed, or moved back. Each staged directory
-is walked once in a run, after that read, for an object a process holds by its inode; every later
-read is checked against the inodes that walk kept, with no new walk. A walk that passes 10 minutes
+run as the box user and a Sysbox box's root is not the host's. `scratch-mktemp` stages up to 200
+directories per batch; `session-tmp` and the other directory steps stage up to 20.
+`AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path.
+One `/proc` read begins after the last move and decides the whole batch: which directories to
+remove and which to move back. The read per batch limits `scratch-mktemp` throughput, so the larger
+batch shares that cost across more directories without increasing the run's time budget or the
+guard age. `stale-tmp` unlinks files in place; its 5,000-file batches count removals for logging,
+not for `/proc` reads. Each staged directory is walked once in a run, after the judging read, for
+an object a process holds by its inode. Later reads are checked against the inodes that walk kept,
+with no new walk. A walk that passes 10 minutes
 (`AGENT_CLEAN_WALK_SECONDS`) leaves its directory staged, its walk where it stopped, and the step
 decides the rest of the batch and goes on; at the step's end that walk goes on from where it
 stopped, with what is left of the budget (it holds no handle in the folder while it waits: the
@@ -278,9 +289,10 @@ uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if
-there was none). The line also records which directories `stale-tmp` did not enter and why, the free
-and total bytes of `/mnt/scratch` and `/mnt/nvme` before and after, what came of the run's notice
-(`told`), and whether the run reached its time budget (`budget_reached`).
+there was none). For `bazel`, `passed_over` lists the unreadable paths the scan proved were on
+other filesystems; the run prints them too. The line also records which directories `stale-tmp`
+did not enter and why, the free and total bytes of `/mnt/scratch` and `/mnt/nvme` before and after,
+what came of the run's notice (`told`), and whether the run reached its time budget (`budget_reached`).
 `journalctl -u agent-clean` has every line it printed.
 
 A step that raises, or a run systemd stops at its time limit, moves back what it staged and had not decided, still writes its line, with the error, and still speaks; the run then exits 1.

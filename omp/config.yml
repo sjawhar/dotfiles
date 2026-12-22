@@ -519,68 +519,25 @@ contextFiles:
   extra:
     - SAMI-RULES.md
 skills:
-  ignoredSkills:
-    - ce-commit-push-pr
-    - ce-work
-    - ce-worktree
-    - lfg
-    # writing-agent-skills (plugins/sjawhar) is the one skill-writing skill.
-    # These three give other rules for the same work, so an agent that loads
-    # one beside it gets two procedures. writing-skills is superpowers'.
-    # skill-creator matches the dotfiles copy and Anthropic's plugin by name.
-    # The dotfiles copies of skill-creator and skill-evals also set
-    # disable-model-invocation, which hides them in Claude Code too.
-    - writing-skills
-    - skill-creator
-    - skill-evals
-    # Sami, 2026-11-02: he no longer uses the time-tracker tool this skill is
-    # built on, and its recaps were the ones he called garbage. Its replacement
-    # is plugins/sjawhar/skills/writing-a-standup-recap, which drafts from
-    # pull requests, Dispatch records and his own past feedback. The two load
-    # on the same words, so both cannot stay. time-tracker's other two skills
-    # (todo, weekly-review) are untouched.
-    - daily-standup
-    # Dropped because their live (shortened) descriptions, what a session
-    # actually sees in its skills list, trigger on work that doesn't need
-    # Pulumi: pulumi-overview fires on any cloud/SaaS task and can silently
-    # provision a Pulumi Cloud account (CLAUDE.md requires asking before
-    # creating an account on an outside platform); pulumi-esc leads with
-    # generic secrets/environments/OIDC triggers that overlap using-secrets,
-    # even though it also names Pulumi stack config; package-usage and
-    # pulumi-context-api fire on generic cross-stack/package-audit questions
-    # with no Pulumi mention at all.
-    - package-usage
-    - pulumi-context-api
-    - pulumi-esc
-    - pulumi-overview
-    - sentry-android-sdk
-    - sentry-browser-sdk
-    - sentry-cocoa-sdk
-    - sentry-code-review
-    - sentry-create-alert
-    - sentry-dotnet-sdk
-    - sentry-feature-setup
-    - sentry-fix-issues
-    - sentry-go-sdk
-    - sentry-nestjs-sdk
-    - sentry-nextjs-sdk
-    - sentry-node-sdk
-    - sentry-otel-exporter-setup
-    - sentry-php-sdk
-    - sentry-pr-code-review
-    - sentry-react-native-sdk
-    - sentry-react-sdk
-    - sentry-ruby-sdk
-    - sentry-sdk-setup
-    - sentry-sdk-skill-creator
-    - sentry-sdk-upgrade
-    - sentry-setup-ai-monitoring
-    - sentry-svelte-sdk
-    - sentry-workflow
-    # The ctx-memory plugin (omp/plugins/package.json) ships the ingest cycle's
-    # procedure beside the reading skill. Only the scheduled cycle runs it, in
-    # its own image; a session here reads the graph with ctx-memory.
-    - ctx-memory-ingest
+  # Keep checkout-relative launches on the same installed pools; omp skips missing directories.
+  # Load core-ops only through its plugin so skip-marketplaces governs it (dispatch://HOME-406).
+  customDirectories:
+    - ~/src/dojo/skills
+    - ~/.dotfiles/plugins/sjawhar/skills
+    - ~/.dotfiles/.secrets/dotfiles/skills
+    - ~/.dotfiles/vendor/gh-stack/skills
+    - ~/.dotfiles/vendor/pup/skills
+    - ~/.dotfiles/plugins/cursor-harvest/skills
+    - ~/.dotfiles/vendor/sentry-for-ai/skills
+    - ~/.dotfiles/vendor/sentry-cli/plugins/sentry-cli/skills
+    - ~/src/core-context/skills
+    - ~/.omp/skill-farms/agent-c
+    - ~/.dotfiles/vendor/compound-engineering/skills
+    - ~/.dotfiles/vendor/compound-writing/skills
+    - ~/.dotfiles/vendor/typesafe-ai/skills
+    - ~/.dotfiles/vendor/pulumi-agent-skills/pulumi/skills
+    - ~/.dotfiles/vendor/pulumi-agent-skills/migration/skills
+    - ~/.dotfiles/vendor/pulumi-agent-skills/delegation/skills
 # 1-hour prompt-cache entries (dispatch://INFRA-1058). Without it omp writes 5-minute entries on an API key, so a
 # session idle 5-60 minutes (waiting on a reviewer, a job, a subagent) writes its whole context again. Here, not in
 # the machine-local config.local.yml: shims/omp loads that file for the default profile only, so `--profile pbc`
@@ -742,3 +699,6 @@ eval:
     prefixes:
       - DISPATCH_
       - ENVOY_
+
+session:
+  captureProviderRequests: true

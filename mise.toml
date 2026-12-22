@@ -124,8 +124,8 @@ credential_command = "gh-app-token agent --owner sjawhar"
 _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims']
 
 [tools]
-"github:sjawhar/jj" = "0.46.0-sami.20261221-031841"  # keep equal to the sjawhar/jj tag of jj-lib in sjawhar/knives' Cargo.toml (sjawhar/knives#222): knives computes merges with that jj-lib, and since sjawhar/jj#4 the fork's merge results differ from upstream's, so a jj bump here needs that tag moved in knives, a knives release, and the knives pin below moved to it. Upstream 0.46.0 + gitattr filter drivers (jj-vcs/jj#8719, LFS) + #10097 + #10130 + #10159 + #10160 + #10163 + #10164 + #10166 + sparse paths skip-worktree in colocated Git indexes + chunked pack mapping (sjawhar/jj#3: gix-pack maps packs in 8 MiB chunks under a 512 MiB budget, JJ_PACK_MAPPED_LIMIT) + sjawhar/jj#4 (a merge of two commits with more than one merge base keeps what both sides hold; 20261120-120102 silently dropped it, jj-vcs/jj#6369) + sjawhar/jj#5 (`jj git import` of many octopus merges takes under a second again, with #4's merge results unchanged; 20261125-112159 took minutes on the oh-my-pi fork) + sjawhar/jj#7, #8, #9 (new files checked out in one create and across threads, hardened against symlink, Unicode, AccessDenied and Windows-aliasing paths) + sjawhar/jj#13 (serde_json 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650) + sjawhar/jj#14 (a merge of many terms simplifies in time linear in its terms; the store caches the files merges read and writes no empty tree) + sjawhar/jj#15 (`jj git push` shows the git stderr it kept after the first error line, so a pre-push hook's last lines show) + sjawhar/jj#17 (a checkout or merge in a partial clone fetches the objects it lacks from the promisor remote, in batches, instead of stopping) + a build-provenance attestation on each release archive (sjawhar/jj#11) + sjawhar/jj#18 (keyed sami-build dispatches) + sjawhar/jj#19 and #20 (a merge reports which members contribute each side of its conflicts, and reads a conflict's regions in a canonical term order) + INFRA-759's index exact queries and pure git object codec + fix/colocated-worktree-absolute-paths-0.46 (a colocated `jj workspace add` no longer forces relative Git worktree paths, which set extensions.relativeWorktrees and made git 2.47.3 refuse the whole clone; 11 shared clones, 2026-12-17 to 21); #10129 and #10127 dropped. cybermonklabs/legion's CI and worker image pin this fork's releases too (cybermonklabs/legion#8382, .github/ci-tools.yaml) and move in Legion's own pull requests
-"github:sjawhar/knives" = "7.5.3"  # keep equal to the plugin tag in omp/plugins/package.json and the knives marketplace ref in .claude/settings.json: each plugin runs whichever binary this installs
+"github:sjawhar/jj" = "0.48.0-sami.20261222-110855"  # match the jj-lib tag in Knives. The fork keeps bounded pack mapping and merge semantics; this release avoids unrelated Git object reads during ref export and rebase selection. Legion's worker and CI pins move separately.
+"github:sjawhar/knives" = "7.5.4"  # match the plugin tag in omp/plugins/package.json and the Knives marketplace ref in .claude/settings.json: both plugins run this binary
 "github:cybermonklabs/legion" = "legion-v30.26.0"  # the Go `legion` CLI on an agent session's PATH outside a Legion pane (a pane puts its daemon's own <state_dir>/bin/legion first); it shares the Go daemons' registry, ~/.local/state/legion/legions.json, which a TypeScript cli-v* `legion` would rewrite as an object no Go daemon can read. Speaks daemon API contract 364 (`legion version --contracts`), as @sjawhar/pi-legion 27.17.0 in omp/plugins/package.json does (both from cybermonklabs/legion 055ea888): `legion controller start` refuses a daemon or a pi-legion of another contract. Move it with the project daemons' release (daemonImage, or image where an entry sets none, in agent-infra's legion/projects/*.yaml). The owner is cybermonklabs because the release's build attestation names it: as "github:sjawhar/legion", mise refuses the install with no GitHub token ("the attestations mise-versions has for sjawhar/legion were made by cybermonklabs/legion", 2026-12-21)
 # omp daily driver: fork releases built from the sami branch; the wrapper execs this.
 # upgrade.auto_prune=false below keeps replaced versions installed - live sessions still exec
@@ -393,7 +393,8 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # Roll back this pin to 18.18.6-sami.20261219-064046 with the live trial configuration unset.
 # Roll back the capture lifecycle fixes to 18.18.6-sami.20261221-131505 with capture off.
 # Roll back the roster-wait fix to 18.18.6-sami.20261221-153502.
-# Roll back to 18.18.6-sami.20261221-171620. Capture stays off.
+# Roll back to 18.18.6-sami.20261221-171620 after setting
+# session.captureProviderRequests: false in omp/config.yml.
 "github:sjawhar/oh-my-pi" = "18.18.6-sami.20261222-071131"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
@@ -623,21 +624,19 @@ platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz
 # It retains the sign-in approve scope added by legion#6279. Box login and the
 # helper protocol are unchanged from v40.30.1; v40.37.0's whoami and machine
 # login-status also succeeded on this host.
-# v40.40.3 changes broker and Dispatch code only: the agent-secrets client's
-# import closure (identity.go, machine.go, login.go, internal/cipherclient,
-# cipher-helper, internal/cipher/helper) is the same as at v40.37.0, so its
-# identity exit codes and machine login-status states do not change.
+# v40.52.0 includes bounded retries for POLICY_STALE on grant requests and
+# releases (cybermonklabs/legion#11616).
 # On a later bump, check identity exit codes and machine login-status states;
 # shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
 # treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
 # The previous pin's detailed compatibility notes and four rollback checksums
 # are in this file at 6f1e11a0fd88006d82f154e3824510dab07e288f (v35.99.0).
-# Rollback: legion-envoy-v40.37.0, with its checksums from git history.
-version = "legion-envoy-v40.40.3"
-platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:51660573c51828424de3189982a39acf59e7f0a3e17c05059036748d90bfe900" }
-platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:dd927358a78d29e6a31ed34cdd78ccf9b24076682036cbf8c6e6988a5ff8b83b" }
-platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:e04a0d0cb646e398aee2ad6d8353744146971edd6d139f3a04dddd6e4364f0ab" }
-platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:63cdb900184787389523042af117c343fe78973cae016fa14d82157de07f0cb4" }
+# Rollback: legion-envoy-v40.40.3, with its checksums from git history.
+version = "legion-envoy-v40.52.0"
+platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:5d15fe738ef6910228c9d89253daf10382102d8cf068219adc6e1e0bc4596425" }
+platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:4a1afdb3b0cfc1039c0a7755fb16181d4f808b818eb6f474bb5c0eb0d9c61a96" }
+platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:aa3572ac5cb044706bc12ceebb031dc7e7cba717d75feb327d2ef3ee20874845" }
+platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:90daae9600dd227f91f236d66c6b0a6cf18d2b135c624305c2206e2903b7371d" }
 
 # Gmail triage CLI + TUI (agents use --json; humans get the bubbletea TUI).
 [tools."github:sjawhar/mailbox"]
@@ -649,7 +648,7 @@ platforms.macos-arm64 = { asset_pattern = "mailbox-darwin-arm64.tar.gz" }
 # CTX_SERVER names (.bashrc, scripts/agentbox, shims/ctx). Static musl builds, so one archive
 # serves every Linux machine; a bump is the version line alone.
 [tools."github:sjawhar/ctx-memory"]
-version = "0.4.22"
+version = "0.4.26"
 platforms.linux-x64   = { asset_pattern = "ctx-x86_64-unknown-linux-musl.tar.gz" }
 platforms.linux-arm64 = { asset_pattern = "ctx-aarch64-unknown-linux-musl.tar.gz" }
 platforms.macos-arm64 = { asset_pattern = "ctx-aarch64-apple-darwin.tar.gz" }
