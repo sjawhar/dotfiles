@@ -1,0 +1,46 @@
+skills:
+  # See config.theorem.yml for the shared ignored skills and why they are hidden.
+  ignoredSkills:
+    - ce-commit-push-pr
+    - ce-work
+    - ce-worktree
+    - lfg
+    - writing-skills
+    - skill-creator
+    - skill-evals
+    - daily-standup
+    - package-usage
+    - pulumi-context-api
+    - pulumi-esc
+    - pulumi-overview
+    - sentry-android-sdk
+    - sentry-browser-sdk
+    - sentry-cocoa-sdk
+    - sentry-code-review
+    - sentry-create-alert
+    - sentry-dotnet-sdk
+    - sentry-feature-setup
+    - sentry-fix-issues
+    - sentry-go-sdk
+    - sentry-nestjs-sdk
+    - sentry-nextjs-sdk
+    - sentry-node-sdk
+    - sentry-otel-exporter-setup
+    - sentry-php-sdk
+    - sentry-pr-code-review
+    - sentry-react-native-sdk
+    - sentry-react-sdk
+    - sentry-ruby-sdk
+    - sentry-sdk-setup
+    - sentry-sdk-skill-creator
+    - sentry-sdk-upgrade
+    - sentry-setup-ai-monitoring
+    - sentry-svelte-sdk
+    - sentry-workflow
+    - ctx-memory-ingest
+    # Theorem skills
+    - disk-hygiene
+    - making-explainer-videos
+    - outside-message
+    - skill-librarian
+    - writing-a-standup-recap

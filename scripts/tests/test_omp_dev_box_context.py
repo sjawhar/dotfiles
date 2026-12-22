@@ -2,9 +2,8 @@
 """installers/omp.sh gives a dev box the omp context `theorem`.
 
 On a machine with /etc/dev-box and no ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context, the installer
-writes `theorem` there, so a session that starts outside the launchers (a person's terminal, an ssh
-command) loads the `theorem` entries of omp/scopes.yml, Slack among them, rather than none. A file
-or a link that is there stays as it is, and a machine without the marker gets no file.
+writes `theorem` there, matching the launcher's default. A file or a link that is there stays as it
+is, and a machine without the marker gets no file.
 
 As test_omp_marketplace_installer.py does, the test extracts the installer's function and runs it
 with a marker of its own, so it runs none of the installer's other steps.
