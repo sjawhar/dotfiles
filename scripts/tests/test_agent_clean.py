@@ -5152,6 +5152,7 @@ class InProcess(unittest.TestCase):
                                            **{name: "" for name in ROOT_SETTINGS}})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("AGENT_CLEAN_QUARANTINE_BATCH", None)
         self.pressure(0.0)
         self.m = load_agent_clean()
         self.assertFalse(self.m.ROOT, "these tests run as this user")
@@ -6298,24 +6299,21 @@ class InProcess(unittest.TestCase):
         self.assertTrue(q.exists())
         self.assertIn(f"FAILED to rename {q} back to {name}", out.getvalue())
 
-    def test_a_batch_of_candidates_is_judged_by_one_read(self) -> None:
-        # Main's batching: all of a step's candidates are quarantined first (renames are cheap), then
-        # one read of /proc, begun after the last rename, judges them all.
-        candidates = [self.root / f"c{n}" for n in range(5)]
+    def test_session_tmp_judges_each_batch_of_up_to_20_with_one_read(self) -> None:
+        candidates = [self.root / f"c{n}" for n in range(21)]
         for c in candidates:
             (c / "x").mkdir(parents=True)
-        quiet: list[list[str]] = []
+        staged_counts: list[int] = []
 
-        def read(step: Any, quiet_read: bool = False, dry_as_user: bool = False) -> Any:
-            if quiet_read:  # every candidate is staged when the read begins
-                quiet.append([e.name for e in self.staged()])
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            if quiet:
+                staged_counts.append(len(self.staged()))
             return self.guard
 
-        with mock.patch.object(self.m, "live_read", side_effect=lambda step, quiet=False, dry_as_user=False: read(step, quiet)):
+        with mock.patch.object(self.m, "live_read", side_effect=read):
             step = self.folders(*candidates)
-        self.assertEqual(len(quiet), 1, quiet)
-        self.assertEqual(len(quiet[0]), 5, quiet)
-        self.assertEqual(step.removed, 5)
+        self.assertEqual(staged_counts, [20, 1])
+        self.assertEqual(step.removed, 21)
         self.assertFalse(any(c.exists() for c in candidates))
 
     def test_a_held_file_moved_in_after_the_walk_keeps_the_candidate(self) -> None:
@@ -8727,6 +8725,58 @@ class InProcess(unittest.TestCase):
         for name in made:
             self.assertFalse((scratch / name).exists(), name)
         self.assertEqual(step.kept["named"], len(named))
+
+    def scratch_mktemp_batch(self, read_staged: Callable[[Any, dict[str, Path]], Any]) -> tuple[Any, list[Path]]:
+        scratch = self.root / "scratch"
+        folders = [scratch / f"job.aB{n:04d}" for n in range(200)]
+        for folder in folders:
+            folder.mkdir(parents=True)
+            _ = (folder / "payload").write_text(folder.name, encoding="utf-8")
+        originals = {str(folder) for folder in folders}
+        reads = 0
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            nonlocal reads
+            if not quiet:
+                return self.guard
+            staged = {self.m.quarantined_from(str(path)): path for path in self.staged()}
+            self.assertEqual(len(staged), 200, "folders staged at the post-quarantine read")
+            self.assertEqual(set(staged), originals)
+            self.assertEqual(list(scratch.iterdir()), [])
+            reads += 1
+            return read_staged(step, staged)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), \
+                mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()):
+            step = self.m.Step("scratch-mktemp", True)
+            self.m.step_scratch_mktemp(step)
+        self.assertEqual(reads, 1)
+        self.assertEqual(self.staged(), [])
+        return step, folders
+
+    def test_scratch_mktemp_batch_of_200_restores_only_the_held_folder(self) -> None:
+        def hold_one(step: Any, staged: dict[str, Path]) -> Any:
+            held = next(path for original, path in staged.items() if original.endswith("/job.aB0199"))
+            pid = self.live_process(["import threading; print('in', flush=True); threading.Event().wait()"], held)
+            return fixture_scan(self.m, pid)
+
+        step, folders = self.scratch_mktemp_batch(hold_one)
+        self.assertTrue(step.ok)
+        self.assertEqual((step.removed, step.kept["held"]), (199, 1))
+        self.assertEqual(list(folders[-1].parent.iterdir()), [folders[-1]])
+        self.assertEqual((folders[-1] / "payload").read_text(encoding="utf-8"), folders[-1].name)
+
+    def test_scratch_mktemp_batch_of_200_restores_every_folder_when_the_guard_fails(self) -> None:
+        def fail_read(step: Any, staged: dict[str, Path]) -> None:
+            step.fail("the read of /proc is not complete")
+            step.stopped = True
+            return None
+
+        step, folders = self.scratch_mktemp_batch(fail_read)
+        self.assertFalse(step.ok)
+        self.assertEqual((step.removed, step.kept["unknown"]), (0, 200))
+        for folder in folders:
+            self.assertEqual((folder / "payload").read_text(encoding="utf-8"), folder.name)
 
     def test_stale_tmp_keeps_a_directory_moved_after_the_walk_opened_it(self) -> None:
         # Sol's review of 7792a501: a directory moved under a held working directory after fwalk
