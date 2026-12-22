@@ -198,6 +198,17 @@ class OmpScopes(unittest.TestCase):
             self.assertTrue((scope.parent / "mcp.json").is_file())
             self.assertTrue((scope.parent / "SAMI-RULES.md").is_file())
 
+    def run_bound_omp(self, checkout: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        # Run with the same PATH ordering as agentbox, without a shared Docker daemon.
+        shim = checkout / "shims/omp"
+        command = [str(shim)]
+        if bun := shutil.which("bun"):
+            command = [bun, str(checkout / "scripts/agentbox-run.ts"), "omp"]
+            run_dir = self.root / "box-runtime"
+            run_dir.mkdir(exist_ok=True)
+            env = {**env, "PATH": f"{shim.parent}:{env['PATH']}", "XDG_RUNTIME_DIR": str(run_dir)}
+        return subprocess.run(command, capture_output=True, text=True, env=env, check=False, timeout=60)
+
     def test_a_box_bound_worktree_cannot_rewrite_shared_state(self) -> None:
         self.context_file("theorem\n")
         self.assert_scoped(None, self.omp(), "theorem")
@@ -206,12 +217,14 @@ class OmpScopes(unittest.TestCase):
         (other / "shims").unlink()
         (other / "shims").mkdir()
         _ = shutil.copy2(DOTFILES / "shims/omp", other / "shims/omp")
-        env = {**self.scratch.env, "AGENTBOX_BOX": "agentbox-guard-test", "TMPDIR": str(self.root)}
-        result = subprocess.run([str(other / "shims/omp")], capture_output=True, text=True,
-                                env=env, check=False, timeout=60)
+        env = {**self.scratch.env, "DOTFILES_DIR": str(other), "AGENTBOX_BOX": "agentbox-guard-test",
+               "TMPDIR": str(self.root)}
+        result = self.run_bound_omp(other, env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(links.record(self.scratch.omp), before)
         self.assertIn("private", result.stderr)
+        if shutil.which("bun"):
+            self.assertRegex(result.stderr, r"agentbox-run \S+ agentbox-guard-test: omp ")
 
     def test_non_live_shim_cannot_write_even_with_inherited_live_checkout(self) -> None:
         self.context_file("theorem\n")
@@ -348,8 +361,11 @@ class OmpScopes(unittest.TestCase):
         def launch(**extra: str) -> dict[str, str]:
             env = {**self.scratch.env, "DOTFILES_DIR": str(host), "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
                    **extra}
-            result = subprocess.run([str(host / "shims" / "omp")], capture_output=True, text=True, env=env,
-                                    check=False, timeout=60)
+            if env.get("AGENTBOX_BOX"):
+                result = self.run_bound_omp(host, env)
+            else:
+                result = subprocess.run([str(host / "shims" / "omp")], capture_output=True, text=True, env=env,
+                                        check=False, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             return fields_of(result.stdout)
 

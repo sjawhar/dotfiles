@@ -76,6 +76,10 @@ Implicit resume has two limits:
   new ID. The old transcript stays on disk. Use `omp --resume <id-or-prefix>`
   to import and resume it.
 
+Use `--resume` to select an ID. `--continue=<id>` does not select it: omp
+ignores the attached value, even though the launcher can use it to import or
+check the local transcript.
+
 If tmux cannot identify the session for a saved unnamed resume that it would
 otherwise replay, it restores only the shell. Run `omp --resume <id-or-prefix>`
 when you have the session ID.

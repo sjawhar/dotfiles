@@ -252,13 +252,16 @@ def test_newer_sql_row_is_not_overwritten_when_launching(launch: Fixture) -> Non
         assert contents[str(transcript)] == stored
 
 
-@pytest.mark.parametrize("selector", ["prefix", "id", "path", "separated-id"])
+@pytest.mark.parametrize("selector", ["prefix", "id", "path", "separated-id", "attached-continue"])
 def test_explicit_selector_adopts_an_old_tree_across_buckets(launch: Fixture, selector: str) -> None:
     run, _, transcript, child, rows, _ = launch
     old = transcript.stat().st_mtime_ns - 30 * 86_400 * 1_000_000_000
     os.utime(transcript, ns=(old, old))
-    target = {"prefix": SID[:8], "id": SID, "path": str(transcript), "separated-id": SID}[selector]
-    args = ("--continue", "--model", "anthropic/claude-opus-5-5", target) if selector == "separated-id" else ("--resume", target)
+    target = SID[:8] if selector == "prefix" else str(transcript) if selector == "path" else SID
+    args = {
+        "separated-id": ("--continue", "--model", "anthropic/claude-opus-5-5", target),
+        "attached-continue": (f"--continue={target}",),
+    }.get(selector, ("--resume", target))
     got = run(*args, PI_CODING_AGENT_SESSION_DIR="")
     assert got.returncode == 0, got.stderr
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
@@ -361,6 +364,7 @@ def test_named_resume_requires_identical_stored_tree(launch: Fixture, selector: 
 
 @pytest.mark.parametrize("args", [
     ("--continue", "--model", "anthropic/claude-opus-5-5", SID),
+    (f"--continue={SID}",),
     ("-p", "--", SID),
 ])
 def test_full_id_token_checks_its_local_tree(launch: Fixture, args: tuple[str, ...]) -> None:

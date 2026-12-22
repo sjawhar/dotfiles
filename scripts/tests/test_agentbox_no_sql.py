@@ -9,6 +9,7 @@ argument builders, with a stand-in for Docker and the host listeners.
 from __future__ import annotations
 
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -106,6 +107,57 @@ class SessionStoreInAgentbox(unittest.TestCase):
     def run_bash(self, body: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", "-c", f'source "{AGENTBOX}"\n{body}'], capture_output=True, text=True,
                               check=False, timeout=120, env={**self.env, **(env or {})})
+
+    def test_box_new_rejects_a_non_live_checkout_before_launching_omp(self) -> None:
+        dot = Path(self.env["DOTFILES_DIR"])
+        live = self.home / ".dotfiles"
+        (live / "scripts").mkdir(parents=True)
+        _ = shutil.copy2(AGENTBOX, live / "scripts/agentbox")
+        for item in (dot / "scripts").iterdir():
+            (live / "scripts" / item.name).symlink_to(item)
+        for name in ("agent-secrets", "agentbox"):
+            (live / name).symlink_to(dot / name)
+        checkout_script = dot / "scripts/agentbox"
+        _ = checkout_script.write_bytes(AGENTBOX.read_bytes())
+        checkout_script.chmod(0o755)
+        agent = self.home / ".omp/agent"
+        overlay = agent / "config.scopes.theorem.yml"
+        rules = agent / "SAMI-RULES.md"
+        _ = overlay.write_text("skills: {customDirectories: [installed]}\n")
+        rules.symlink_to(live / ".claude/CLAUDE.md")
+        before = (overlay.read_bytes(), rules.readlink())
+        # Use the executable's real dispatch and self-copy; keep the actual launch
+        # off the machine by replacing only the image/host and container boundary.
+        bootstrap = self.root / "bootstrap"
+        _ = bootstrap.write_text(
+            f"""before_new() {{
+    [[ "$BASH_COMMAND" == 'cmd_new "$@"' ]] || return 0
+    trap - DEBUG
+    SECRETSD_SOCK='{self.secretsd}'
+{NO_HOST}}}
+trap before_new DEBUG
+"""
+        )
+
+        def launch(checkout: Path, script: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(script), "new", "--dir", str(self.root / "src/repo1"), "--", "omp", "--resume",
+                 str(agent / f"2026-12-21T00-00-00-000Z_{SID}.jsonl")],
+                env={**self.env, "DOTFILES_DIR": str(checkout), "BASH_ENV": str(bootstrap), "TMPDIR": str(self.root)},
+                capture_output=True, text=True, check=False, timeout=60,
+            )
+
+        result = launch(dot, checkout_script)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("use the installed agentbox", result.stderr)
+        self.assertFalse(self.run_args.exists(), "must refuse before starting the container's omp runner")
+        self.assertEqual((overlay.read_bytes(), rules.readlink()), before)
+        installed = launch(live, live / "scripts/agentbox")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        runner_argv = self.run_args.read_text().splitlines()
+        self.assertIn(str(live / "scripts/agentbox-run.ts"), runner_argv)
+        self.assertIn(f"{live}:{live}", runner_argv)
+
 
     def test_sql_route_in_agentbox(self) -> None:
         self.dsn.parent.mkdir(parents=True)

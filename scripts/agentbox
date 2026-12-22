@@ -2778,10 +2778,9 @@ session_env() {
     # this variable, and only a box made after the change, so a host shell and a box started
     # before it behave exactly as before.
     e+=(-e "AGENTBOX_TMUX_GUARD_SOCK=/run/user/$UID_/tmux/tmux-$BOX_UID/default")
-    # DOTFILES_DIR is this checkout, bound at its own path (mount_args). The image's omp launcher
-    # sets it to the image's copy, /opt/sami/dotfiles, for the box's omp and what that omp starts, so
-    # shims/omp in a box takes the checkout it is in instead: the box shares the machine's ~/.omp,
-    # and the paths a launch writes there must be ones the machine has.
+    # The installed checkout is bound at its own path (mount_args). If the image
+    # supplies a different DOTFILES_DIR for omp, its shim uses its own checkout.
+    # The shim allows only the live bind to write the shared ~/.omp configuration.
     e+=(-e "HOME=$HOME" -e USER=ubuntu -e "TERM=${TERM:-xterm-256color}" -e "DOTFILES_DIR=$DOTFILES_DIR")
     local cache="$BOX_CACHE_ROOT/$box"
     e+=(-e "AGENTBOX_CACHE=$cache" -e "XDG_CACHE_HOME=$cache")
@@ -11611,6 +11610,15 @@ cmd_doctor_here() {
 
 # Sourced (scripts/tests/test_agentbox_enroll.py), it defines its functions and runs nothing.
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+# Boxes share the installed checkout's writable ~/.omp. Refuse an alternate
+# launcher before it can select its own runner, PATH, or bind mounts.
+if [[ "${1:-}" == new && -d "$HOME/.dotfiles" ]] \
+    && { [[ ! "$DOTFILES_DIR" -ef "$HOME/.dotfiles" ]] \
+        || [[ -z "${AGENTBOX_SELF_COPY:-}" && ! "${BASH_SOURCE[0]}" -ef "$HOME/.dotfiles/scripts/agentbox" ]]; }; then
+    echo "agentbox: use the installed agentbox at $HOME/.dotfiles/scripts/agentbox with DOTFILES_DIR unset to start a box with this HOME" >&2
+    exit 3
+fi
 
 # `agentbox new` RE-EXECS FROM A PRIVATE COPY OF THIS FILE.
 #

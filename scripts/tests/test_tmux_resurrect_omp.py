@@ -179,7 +179,8 @@ class UnresolvedRestore(unittest.TestCase):
 
     def test_unresolved_resume_that_tmux_would_replay_is_removed(self) -> None:
         for command in (f"{self.BOX} -c", f"{self.BOX} --continue --model demo", f"{self.BOX} --resume",
-                        f"{self.BOX} --session=", "omp --resume"):
+                        f"{self.BOX} --session=", "omp --resume", f"{self.BOX} --continue={self.SID}",
+                        f"{self.BOX} -c={self.SID}"):
             with self.subTest(command=command):
                 saved, notice = self.rewrite(command)
                 self.assertEqual(saved, ":", "tmux-resurrect skips process replay for an empty command field")

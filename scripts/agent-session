@@ -287,7 +287,10 @@ if [[ "${agent##*/}" == omp ]]; then
                 --session-dir=*) session_dir="${arg#*=}" ;;
                 --profile=*) profile="${arg#*=}" ;;
                 --cwd=*) session_cwd="${arg#*=}" ;;
-                --resume=*|-r=*|--restore=*|--session=*|--session-id=*|--continue=*|-c=*|--fork=*)
+                # omp cli/args.ts:395–396 makes continue a boolean; :471–472 drops
+                # the attached value. Forward it only as an import/check hint.
+                --continue=*|-c=*) adopt_args+=("--include=${arg#*=}") ;;
+                --resume=*|-r=*|--restore=*|--session=*|--session-id=*|--fork=*)
                     adopt_args+=("--include=${arg#*=}") ;;
             esac
             prev="$arg"
