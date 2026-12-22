@@ -699,3 +699,6 @@ eval:
     prefixes:
       - DISPATCH_
       - ENVOY_
+
+session:
+  captureProviderRequests: true
