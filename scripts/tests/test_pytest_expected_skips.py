@@ -74,6 +74,8 @@ def test_an_entry_that_names_no_skip_fails(tmp_path):
     (SUITE, ("--ignore=t/sub/test_c.py",)),
     (SUITE, ("-k", "no_test_has_this_name")),
     ({**SUITE, "late_test.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('late')\n"}, ()),
+    # A file pytest could not collect: its record stands for the file, and no test of it ran.
+    ({**SUITE, "test_broken.py": "import no_such_module\n\n\ndef test_x():\n    pass\n"}, ()),
 ])
 def test_a_file_that_ran_no_test_fails(tmp_path, files, args):
     r = run(tmp_path, files, LISTED, *args)
