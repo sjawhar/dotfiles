@@ -1,8 +1,9 @@
 """pytest-expected-skips fails a run that ran less than it should, on reports pytest itself writes.
 
 Each case writes a small test directory, runs pytest on it (the interpreter running this file, with the pytest it
-imports) to get a real junit report, and runs the script on that report with a skip list. A report written by hand
-would show only what its author believed the report holds.
+imports, and the pytest_collected_ids plugin the pytest-guarded action loads) to get a real junit report, and runs the
+script on that report with a skip list. A report written by hand would show only what its author believed the report
+holds.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "pytest-expected-skips"
+PLUGINS = Path(__file__).resolve().parents[2] / ".github/actions/pytest-guarded"
 
 SUITE = {
     "test_a.py": "import unittest\n\n\nclass A(unittest.TestCase):\n    def test_runs(self):\n        pass\n\n"
@@ -27,12 +29,16 @@ SUITE = {
 LISTED = "# A reason:\nt/test_a.py::A::test_skips\n# Another reason:\nt/test_b.py::test_p\n"
 
 
-def run(tmp: Path, files: dict[str, str], listed: str, *pytest_args: str) -> subprocess.CompletedProcess[str]:
+def run(tmp: Path, files: dict[str, str], listed: str, *pytest_args: str,
+        ids: bool = True) -> subprocess.CompletedProcess[str]:
     for name, text in files.items():
         (tmp / "t" / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp / "t" / name).write_text(text, encoding="utf-8")
-    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit1",
-                    "--junitxml=report.xml", "t", *pytest_args], cwd=tmp, capture_output=True, text=True)
+    plugin = ("-p", "pytest_collected_ids") if ids else ()
+    path = os.pathsep.join(filter(None, (str(PLUGINS), os.environ.get("PYTHONPATH"))))
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *plugin, "-o", "junit_family=xunit1",
+                    "--junitxml=report.xml", "t", *pytest_args], cwd=tmp, capture_output=True, text=True,
+                   env={**os.environ, "PYTHONPATH": path})
     return subprocess.run([sys.executable, str(SCRIPT), "report.xml", "t"], cwd=tmp, capture_output=True, text=True,
                           env={**os.environ, "EXPECTED_SKIPS": listed})
 
@@ -81,11 +87,17 @@ NEEDS = {"test_needs.py": "import pytest\n\npytestmark = pytest.mark.skip(reason
 WHOLE = "# A resource the run lacks:\nt/test_needs.py\n"
 
 
-def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path):
-    r = run(tmp_path, {**SUITE, **NEEDS}, LISTED + WHOLE)
+@pytest.mark.parametrize("needs,counts", [
+    (NEEDS, "10 collected, 4 ran, 6 skipped, in 4 files"),
+    # A module-level skip: pytest collects no test from the file, and its report holds the module's own record.
+    ({"test_needs.py": "import pytest\n\npytest.skip('needs a resource', allow_module_level=True)\n\n\n"
+                       "def test_one():\n    pass\n"}, "8 collected, 4 ran, 4 skipped, in 4 files"),
+])
+def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path, needs, counts):
+    r = run(tmp_path, {**SUITE, **needs}, LISTED + WHOLE)
     assert r.returncode == 0, r.stdout
     assert "    0 ran  t/test_needs.py" in r.stdout.splitlines()
-    assert "10 collected, 4 ran, 6 skipped, in 4 files" in r.stdout
+    assert counts in r.stdout
 
 
 RAN_NONE = "ran no test: it collected none, or skipped every one"
@@ -95,12 +107,11 @@ REAL = ("import pytest\n\n\ndef test_ok():\n    pass\n\n\n@pytest.mark.parametri
 SHADOW = "# A shadow:\nt/test_real.py::test_x[p/test_shadow.py\n"
 
 
-# A whole-file entry lets a file run no test only when one of that very file's own tests skipped, and it names no other
-# test. Each case is a skip elsewhere that once met such an entry: under a path that only starts with the file's path
-# (a directory `test_needs.py[x]` or `test_needs.py::x`); in another file whose test id the entry spells out, with the
-# listed file empty or skipping a test of its own; or in a test imported from the listed file into another module, which
-# junit files under the listed file. pytest gives the `::` path a class name of its own making, so only the two ends of
-# that line are checked. Each case checks the failures that matter, not every line.
+# A whole-file entry lets a file run no test only when a test collected from that very file skipped, and it names no
+# other test. Each case is a skip elsewhere that once met such an entry: under a path that only starts with the file's
+# path (a directory `test_needs.py[x]` or `test_needs.py::x`); in another file whose test id the entry spells out, with
+# the listed file empty or skipping a test of its own; or in a test imported from the listed file into another module,
+# which junit files under the listed file. Each case checks the failures that matter, not every line.
 @pytest.mark.parametrize("files,listed,args,failures", [
     ({"test_needs.py": "x = 1\n"}, LISTED + WHOLE, (),
      [f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
@@ -108,7 +119,7 @@ SHADOW = "# A shadow:\nt/test_real.py::test_x[p/test_shadow.py\n"
      ["FAIL: t/test_needs.py[x]/test_other.py::test_y skipped, and the skip list does not name it: elsewhere",
       f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
     ({"test_needs.py": "x = 1\n", "test_needs.py::x/other_test.py": ELSEWHERE}, LISTED + WHOLE, (),
-     [("FAIL: t/test_needs.py::x/other_test.py::", "::test_y skipped, and the skip list does not name it: elsewhere"),
+     ["FAIL: t/test_needs.py::x/other_test.py::test_y skipped, and the skip list does not name it: elsewhere",
       f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
     ({"test_real.py": REAL, "test_real.py::test_x[p/test_shadow.py": "x = 1\n"}, LISTED + SHADOW, (),
      [f"FAIL: t/test_real.py::test_x[p/test_shadow.py {RAN_NONE}"]),
@@ -118,16 +129,31 @@ SHADOW = "# A shadow:\nt/test_real.py::test_x[p/test_shadow.py\n"
                                   "test_imported = pytest.mark.skip(reason='outside')(test_needs.test_one)\n\n\n"
                                   "def test_runs():\n    pass\n"},
      LISTED + WHOLE, ("--ignore=t/test_needs.py",),
-     ["FAIL: t/test_needs.py::t.test_outside::test_imported skipped, and the skip list does not name it: outside",
+     ["FAIL: t/test_outside.py::test_imported skipped, and the skip list does not name it: outside",
       f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
 ])
 def test_a_whole_file_entry_needs_a_skip_of_that_very_file(tmp_path, files, listed, args, failures):
     r = run(tmp_path, {**SUITE, **files}, listed, *args)
     assert r.returncode == 1
     fails = [line for line in r.stdout.splitlines() if line.startswith("FAIL")]
-    for want in failures:
-        assert any(line == want or (isinstance(want, tuple) and line.startswith(want[0]) and line.endswith(want[1]))
-                   for line in fails), (want, fails)
+    assert set(failures) <= set(fails), fails
+
+
+def test_a_test_counts_for_the_file_pytest_collected_it_from(tmp_path):
+    files = {**SUITE, "test_base.py": "class Mixin:\n    def test_m(self):\n        pass\n",
+             "test_child.py": "import unittest\n\nfrom test_base import Mixin\n\n\nclass C(Mixin, unittest.TestCase):\n"
+                              "    pass\n"}
+    r = run(tmp_path, files, LISTED)
+    assert r.returncode == 1
+    assert {"    0 ran  t/test_base.py", "    1 ran  t/test_child.py"} <= set(r.stdout.splitlines()), r.stdout
+    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [f"FAIL: t/test_base.py {RAN_NONE}"]
+
+
+def test_a_report_that_does_not_say_where_tests_were_collected_is_no_pass(tmp_path):
+    r = run(tmp_path, SUITE, LISTED, ids=False)
+    assert r.returncode == 1
+    assert r.stdout.startswith("FAIL: cannot tell where pytest collected t."), r.stdout
+    assert r.stdout.strip().endswith(": the report has no collected-path for it (run pytest with -p pytest_collected_ids)")
 
 
 def test_an_entry_with_a_parameter_id_names_that_parameter_only(tmp_path):

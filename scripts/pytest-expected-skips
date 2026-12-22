@@ -3,20 +3,23 @@
 
 Usage: EXPECTED_SKIPS=<list> pytest-expected-skips JUNIT_XML TEST_DIR
 
-JUNIT_XML is the run's report (`pytest --junitxml=... -o junit_family=xunit1`); TEST_DIR is the directory the run
-collected, whose test_*.py and *_test.py files (pytest's default file patterns), at any depth, are the files it expects
-to run. EXPECTED_SKIPS lists the tests that may skip, one node id a line (`<file>::<class>::<test>`; a class or a file
-names every test in it, and a test with no parameter id names each of its parameters), each under a `# ` line giving
-the reason; the reason line before an entry is its reason.
+JUNIT_XML is the run's report (`pytest -p pytest_collected_ids --junitxml=... -o junit_family=xunit1`, with
+.github/actions/pytest-guarded on PYTHONPATH): the plugin records the node id and the file pytest collected each test
+under, which junit alone does not give. TEST_DIR is the directory the run collected, whose test_*.py and *_test.py
+files (pytest's default file patterns), at any depth, are the files it expects to run. EXPECTED_SKIPS lists the tests
+that may skip, one node id a line (`<file>::<class>::<test>`; a class or a file names every test in it, and a test with
+no parameter id names each of its parameters), each under a `# ` line giving the reason; the reason line before an
+entry is its reason.
 
 It prints each file's count of tests that ran, then a count line, then each failure, and exits 1 on any of:
 - a test that skipped and that the list does not name;
 - a listed test that ran;
 - a list entry that names no test that skipped (a test renamed or gone, or one that now runs);
 - a test file under TEST_DIR that ran no test: it collected none, or skipped every one. The one exception is a file
-  the list names as a whole, and only when the report holds a test of that very file that skipped: its entry says
-  that no test in it runs here;
-- no report, or no test file: what ran cannot be told, which is no pass.
+  the list names as a whole, and only when a test collected from that very file skipped: its entry says that no test
+  in it runs here;
+- no report, no test file, or a test the report does not say where pytest collected: what ran cannot be told, which
+  is no pass.
 
 An expected failure (xfail) ran: junit records it as a skip of type pytest.xfail, and it counts as a test that ran.
 A failing test is the run's own exit code's to report, not this script's.
@@ -57,45 +60,47 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         return [], [f"FAIL: cannot tell what ran: {len(files)} test files under {test_dir}, "
                     f"and the report {report} is {'there' if report.is_file() else 'missing'}"]
 
-    cases = list(ET.parse(report).iter("testcase"))
+    # Each test's collected file and node id. A record with no class name is a module's own (a module-level skip, or an
+    # error collecting it): no test was collected, and its node id is its file.
+    cases: list[tuple[str, str, ET.Element | None]] = []
+    for case in ET.parse(report).iter("testcase"):
+        ids = {prop.get("name"): prop.get("value") or "" for prop in case.iter("property")}
+        if "collected-path" in ids and "collected-nodeid" in ids:
+            path, node = ids["collected-path"], ids["collected-nodeid"]
+        elif not case.get("classname"):
+            path = node = case.get("file") or ""
+        else:
+            return [], [f"FAIL: cannot tell where pytest collected {case.get('classname')}.{case.get('name')}: the "
+                        "report has no collected-path for it (run pytest with -p pytest_collected_ids)"]
+        cases.append((path, node, case.find("skipped")))
     # An entry that is a test file's path names that whole file, and is never read as a class or a test of another.
-    paths = set(files) | {case.get("file") or "" for case in cases}
+    paths = set(files) | {path for path, _, _ in cases}
 
-    def entry(file: str, node: str, own: bool) -> str | None:
-        # An entry names a whole file, or a class or a test in one. It is held against the report's own `file`, whole,
-        # so no other path that starts with the file's name meets it. `[` after a test starts a parameter id, and an
-        # entry with a parameter id names that one parameter only.
-        return next((e for e in listed if (e == file and own) or (e not in paths and e.startswith(file + "::") and (
+    def entry(path: str, node: str) -> str | None:
+        # An entry names a whole file, or a class or a test in one: held against the file pytest collected the test
+        # from, whole, and then its node id. `[` after a test starts a parameter id, and an entry with a parameter id
+        # names that one parameter only.
+        return next((e for e in listed if e == path or (e not in paths and e.startswith(path + "::") and (
             node == e or ("[" not in e and node.startswith((e + "::", e + "[")))))), None)
 
-    ran, skipped, met, skipped_in, errors = dict.fromkeys(files, 0), {}, set(), set(), []
-    for case in cases:
-        file = case.get("file") or ""
-        module = file.removesuffix(".py").replace("/", ".")
-        classname = case.get("classname") or ""
-        # junit's `file` is where a test is defined, and its class name says which module collected it. A test collected
-        # from another module (imported there, or inherited) is not the file's own: the file's entry does not name it.
-        own = classname == module or classname.startswith(module + ".")
-        cls = classname.removeprefix(module).lstrip(".")
-        node = "::".join(part for part in (file, cls, case.get("name") or "") if part)
-        listed_as = entry(file, node, own)
-        skip = case.find("skipped")
+    ran, skipped, met, errors = dict.fromkeys(files, 0), {}, set(), []
+    for path, node, skip in cases:
+        listed_as = entry(path, node)
         if skip is not None and skip.get("type") != "pytest.xfail":
             skipped[node] = skip.get("message") or ""
-            if own:
-                skipped_in.add(file)
             if listed_as is None:
                 errors.append(f"FAIL: {node} skipped, and the skip list does not name it: {skipped[node]}")
             else:
                 met.add(listed_as)
             continue
-        if file in ran:
-            ran[file] += 1
+        if path in ran:
+            ran[path] += 1
         if listed_as is not None:
             errors.append(f"FAIL: {node} ran, and the skip list names it ({listed_as})")
     lines = [f"{ran[file]:5d} ran  {file}" for file in files]
+    # A whole-file entry is met only by a skip collected from that file, so a file whose entry was met skipped a test.
     errors += [f"FAIL: {file} ran no test: it collected none, or skipped every one" for file in files
-               if not ran[file] and not (file in listed and file in skipped_in)]
+               if not ran[file] and file not in met]
     errors += [f"FAIL: the skip list names {e}, which did not skip" for e in listed if e not in met]
     lines.append(f"{len(cases)} collected, {sum(ran.values())} ran, {len(skipped)} skipped, in {len(files)} files")
     return lines, errors

@@ -11,7 +11,7 @@ inputs:
     description: >-
       The tests that may skip, one pytest node id a line, each under a `# ` line giving the reason
       (EXPECTED_SKIPS, as scripts/pytest-expected-skips reads it). An entry that names a whole file
-      lets every test in it skip, so it runs none; that file must still collect a test that skips.
+      lets every test in it skip, so it runs none; a test collected from that file must still skip.
     required: false
     default: ""
   path-after:
@@ -28,19 +28,23 @@ runs:
     # (pytest's exit code) and, through scripts/pytest-expected-skips, on a skip the list does not
     # name, a listed test that ran, a list entry that names no test that skipped, and a test file
     # that ran no test (it collected none, or skipped every one), unless the list names that whole
-    # file and a test in it skipped.
-    # scripts/tests/test_pytest_expected_skips.py tests each failure the guard reports.
+    # file and a test collected from it skipped. pytest_collected_ids, beside this file, records in
+    # the report the node id and the file pytest collected each test under: junit files a test under
+    # the file that defines it. scripts/tests/test_pytest_expected_skips.py tests each failure the
+    # guard reports.
     - name: pytest, then the skip-list guard
       shell: bash
       env:
         TESTS: ${{ inputs.tests }}
         EXPECTED_SKIPS: ${{ inputs.skips }}
         PATH_AFTER: ${{ inputs.path-after }}
+        PLUGINS: ${{ github.action_path }}
         REPORT: ${{ runner.temp }}/pytest-junit.xml
       run: |
         rc=0
         [[ -z "$PATH_AFTER" ]] || PATH="$PATH:$PATH_AFTER"
-        uvx pytest@9.2.0 -p no:cacheprovider -rs -o junit_family=xunit1 --junitxml="$REPORT" "$TESTS" || rc=$?
+        PYTHONPATH="$PLUGINS${PYTHONPATH:+:$PYTHONPATH}" uvx pytest@9.2.0 -p no:cacheprovider -p pytest_collected_ids \
+          -rs -o junit_family=xunit1 --junitxml="$REPORT" "$TESTS" || rc=$?
         scripts/pytest-expected-skips "$REPORT" "$TESTS" || rc=1
         exit "$rc"
     # The report names each test and its result, for reading what a run collected and ran.
