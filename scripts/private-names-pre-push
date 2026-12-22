@@ -25,7 +25,10 @@
 # for a range of 33 commits or more, from the destination's branch tips as the one live lookup
 # reports them. A tip held here counts; when this clone lacks the tip of the branch the
 # destination's HEAD names, that branch is fetched by name (commits only) into a repository of the
-# scan's own, the tip the fetch returns counts instead, and a failed fetch refuses the push.
+# scan's own, the tip the fetch returns counts instead, and a failed fetch refuses the push. When
+# the lookup itself fails, a range of 33 commits or more is refused at once, unscanned: nothing
+# could narrow it, and a finding in history the destination already holds could not be proven
+# public, so a full scan would cost every blob of that history and still refuse.
 # Local tracking refs and the default ref are never read: they can be stale after a remote branch
 # was deleted, or forged. A finding is exempt only in a commit that one of those live tips reaches.
 # A push by URL gets the same live evidence.
@@ -126,7 +129,8 @@ fi
 gitleaks_version=8.30.1
 found_version=$(gitleaks version 2> /dev/null) || found_version=
 if [[ $found_version != "$gitleaks_version" ]]; then
-  echo "private-names: this hook needs Gitleaks $gitleaks_version, the version pinned in mise.toml, and found ${found_version:-none}, so nothing was sent to $shown." >&2
+  echo "private-names: this hook needs Gitleaks $gitleaks_version and found ${found_version:-none}, so nothing was sent to $shown." >&2
+  echo "private-names: install gitleaks $gitleaks_version, then push again." >&2
   exit 1
 fi
 
@@ -179,15 +183,15 @@ fetch_live_branch() {
 # lists "<oid> <branch>" for each live branch tip held here as a commit, the fetched default
 # branch included, and live-excludes the same tips as "^<oid>". Walks over them run in live.git,
 # which reads this clone's objects and the fetched ones. A failed or malformed lookup leaves no
-# live tip, so a large range is scanned whole and a finding is not exempt; a failed fetch refuses
-# the push.
-live=untried
+# live tip and names its failure in live_failure: a large range is refused, and a finding is not
+# exempt. A failed fetch refuses the push.
+live=untried live_failure=''
 load_live_tips() {
   local default_branch default_tip
   if [[ $live == untried ]]; then
-    live=failed
+    live=failed live_failure='the live lookup could not be prepared'
     : > "$scratch/live-refs" && : > "$scratch/live-head-branch" || return
-    read_live_refs > "$scratch/live-lookup" || return
+    read_live_refs > "$scratch/live-lookup" || { live_failure="git ls-remote $proof_url failed"; return 1; }
     # Each line must be "<oid><TAB><ref>" with a full object ID, or "ref: <target><TAB><ref>";
     # anything else rejects the lookup. Kept: the refs/heads/ rows, and the target HEAD's symref
     # names. Ignored: HEAD's own row and every other ref the patterns match, such as a tag named
@@ -197,7 +201,7 @@ load_live_tips() {
       $1 ~ /^ref: / { if ($2 == "HEAD") print substr($1, 6) > (dir "/live-head-branch"); next }
       $1 !~ /^[0-9a-f]+$/ || length($1) != width { exit 1 }
       $2 ~ /^refs\/heads\// { print $1, $2 > (dir "/live-refs") }
-    ' "$scratch/live-lookup" || return
+    ' "$scratch/live-lookup" || { live_failure="git ls-remote $proof_url gave an answer this hook cannot read"; return 1; }
     awk '{ print $1 }' "$scratch/live-refs" |
       GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' > "$scratch/live-types" || return
     awk '
@@ -869,6 +873,11 @@ for update in "${records[@]}"; do
     load_live_tips || :
     if [[ $live == fetch-failed ]]; then
       echo "private-names: nothing was sent to $shown." >&2
+      exit 1
+    fi
+    if [[ $live != ready ]]; then
+      echo "private-names: could not read the live branches of $shown: $live_failure." >&2
+      echo "private-names: $local_ref would send 33 or more commits, and without those branches nothing shows which of them $shown already holds, so nothing was sent. Try the push again." >&2
       exit 1
     fi
     if narrow_with_live_refs "$local_oid" "${exclude[@]}" > "$scratch/narrowed" 2> /dev/null; then
