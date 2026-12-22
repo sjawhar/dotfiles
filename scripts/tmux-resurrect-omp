@@ -25,15 +25,16 @@ was running, in the profile and the omp context it ran in:
   because `@resurrect-processes` matches `omp --resume`; omp reads `--profile`
   anywhere before a subcommand. Without the profile, a named profile's session
   came back in the default profile as a fork of a stale copy (2026-11-25).
-  A session that ran in the `personal` or `theorem` context
+  A session that ran in the `personal` or `theorem` context (omp/scopes.yml)
   comes back with `OMP_CONTEXT=<context>` in front. The context is read from
-  the name of the context overlay that the omp's PI_CONFIG_FILES names,
-  `omp/config.<context>.yml` or the older `agent/config.scopes.<context>.yml`.
-  A restored pane runs in the tmux server's environment, so without the variable each session would
+  the name of the scope overlay that the omp's PI_CONFIG_FILES names,
+  <agent dir>/config.scopes.<context>.yml (shims/omp). A restored pane runs in
+  the tmux server's environment, so without the variable each session would
   come back in the machine's own context: an agent's `theorem` session on oryx
   would come back `personal`, and load Sami's personal MCP servers. A session
-  whose omp names no such overlay gets no variable; the shim selects the context
-  as it does for a new session.
+  whose omp names no such overlay (an omp started by an older shim, or one whose
+  context was unknown) gets no variable, and its profile or the machine's file
+  decides.
   A pane whose omp runs under a memory ceiling shows the shim as its command
   (`bash …/shims/omp …`, which waits on the scope), not `omp`;
 - a pane running `agentbox new … -- …` (scripts/agentbox) shows the launcher
@@ -48,10 +49,9 @@ was running, in the profile and the omp context it ran in:
   makes a fresh box and workspaces on resume, and omp relocates the session
   file into its bucket.
 
-`@resurrect-processes` in .tmux.conf lists both shapes. Invoked by resurrect
-with the save file path; panes whose session cannot be determined (omp still
-starting, process gone) are left as written and come back as a shell in the
-same directory.
+`@resurrect-processes` in .tmux.conf lists both shapes. When the hook cannot
+identify a session, it clears an unnamed resume that would otherwise replay.
+The pane comes back as a shell in the same directory.
 """
 
 from __future__ import annotations
@@ -79,6 +79,7 @@ SESSION_FILE = re.compile(
 # unless it is a path, whose id is read out of it.
 RESUME_ARG = re.compile(r"(?:^|\s)(?:--resume|--restore|-r)[=\s]+(?P<value>\S+)")
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:[0-9a-f-]*[0-9a-f])?$")
+FULL_SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 # A pane whose foreground process is a box session. resurrect records the pane
 # leader's argv: the launcher itself (`bash /…/scripts/agentbox new …`, since
 # it waits on `docker run` to run the close phase rather than exec-ing it), a
@@ -278,12 +279,14 @@ def cmdline(pid: int) -> str:
         return ""
 
 
-# Match the committed context overlay or the one named by an older shim.
-SCOPE_OVERLAY = re.compile(r"(?:/omp/config|/agent/config\.scopes)\.(?P<context>personal|theorem)\.yml$")
+# The scope overlay shims/omp names in each omp's PI_CONFIG_FILES: <agent dir>/config.scopes.<context>.yml.
+SCOPE_OVERLAY = re.compile(r"/agent/config\.scopes\.(?P<context>personal|theorem)\.yml$")
 
 
 def session_context(pid: int) -> str | None:
-    """`personal` or `theorem` from the context overlay in PI_CONFIG_FILES, or None."""
+    """`personal` or `theorem`, the omp context the omp PID runs in, by the scope overlay its
+    PI_CONFIG_FILES names; None when it names neither (an omp an older shim started, an unknown
+    context, a profile the shim does not set up)."""
     try:
         environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
     except OSError:
@@ -387,6 +390,43 @@ def resume_command(spec: str | None, sid: str, profile: str | None = None, conte
     return f"agentbox new {drop}{spec} -- {resume}"
 
 
+def would_replay_unnamed_resume(command: str, is_box: bool) -> bool:
+    # .tmux.conf allows "omp --resume" and "agentbox new", but not host "omp -c".
+    if not is_box and "omp --resume" not in command:
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    if is_box:
+        if "--" not in words:
+            return False
+        words = words[words.index("--") + 1:]
+    if words and os.path.basename(words[0]) in SCRIPT_RUNNERS:
+        words = words[1:]
+    if not words or os.path.basename(words[0]) != "omp":
+        return False
+    implicit = False
+    for i in range(1, len(words)):
+        if words[i] == "--":
+            break
+        flag, equals, value = words[i].partition("=")
+        if flag not in ("-c", "--continue", "-r", "--resume", "--session", "--restore", "--session-id"):
+            continue
+        if not equals and i + 1 < len(words):
+            value = words[i + 1]
+        if flag in ("-c", "--continue"):
+            # omp's cli/args.ts:395–396 and :471–472 discard the boolean's attached value.
+            if not equals and FULL_SESSION_ID.fullmatch(value):
+                return False
+            implicit = True
+        elif value and not value.startswith("-"):
+            return False
+        elif flag not in ("--restore", "--session-id"):
+            implicit = True
+    return implicit
+
+
 def rewrite(save_file: Path) -> tuple[int, int]:
     pane_map = panes()
     boxed: dict[str, tuple[str | None, str, str | None]] | None = None
@@ -404,37 +444,36 @@ def rewrite(save_file: Path) -> tuple[int, int]:
         if command != "omp" and not is_box and not launches_omp(full_command):
             continue
         omp_panes += 1
-        located = pane_map.get((fields[1], fields[2], fields[5]))
-        if located is None:
-            continue
-        pane_pid, pane_id = located
-        spec: str | None = None
-        context: str | None = None
-        if is_box:
-            if boxed is None:
-                boxed = box_sessions()
-            found = boxed.get(pane_id)
-            if found is None:
-                continue
-            repo, sid, profile = found
-            launch = LAUNCH_SPEC.search(full_command)
-            spec = launch.group("spec") if launch else repo
-            if spec is None:
-                # Neither the launcher line nor the session's bucket names the
-                # box's repo; a host `omp --resume` would resume a boxed session
-                # outside its box, so the pane is left as saved.
-                continue
+        pane = (fields[1], fields[2], fields[5])
+        located = pane_map.get(pane)
+        restored: str | None = None
+        if located is not None:
+            pane_pid, pane_id = located
+            if is_box:
+                if boxed is None:
+                    boxed = box_sessions()
+                if found_box := boxed.get(pane_id):
+                    repo, sid, profile = found_box
+                    launch = LAUNCH_SPEC.search(full_command)
+                    spec = launch.group("spec") if launch else repo
+                    # Do not resume a boxed session on the host when its repo is unknown.
+                    if spec is not None and not moved_away(sid):
+                        restored = resume_command(spec, sid, profile)
+            elif found_host := host_session_for(pane_pid, full_command):
+                sid, profile, context = found_host
+                if not moved_away(sid):
+                    restored = resume_command(None, sid, profile, context)
+        if restored is not None:
+            fields[10] = ":" + restored
+            rewritten += 1
+        elif would_replay_unnamed_resume(full_command, is_box):
+            fields[10] = ":"  # An empty full-command field skips tmux-resurrect's replay.
+            session, window, index = pane
+            print(f"tmux-resurrect-omp: {session}:{window}.{index}: left at a shell; "
+                  + "find the session ID and run omp --resume <id-or-prefix>", file=sys.stderr)
         else:
-            found = host_session_for(pane_pid, full_command)
-            if found is None:
-                continue
-            sid, profile, context = found
-        if moved_away(sid):
-            # It runs on another machine now; the pane is left as saved.
             continue
-        fields[10] = ":" + resume_command(spec, sid, profile, context)
         lines[i] = FIELD_SEP.join(fields)
-        rewritten += 1
     tmp = save_file.with_suffix(save_file.suffix + ".tmp")
     tmp.write_text("\n".join(lines))
     os.replace(tmp, save_file)
