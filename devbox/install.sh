@@ -91,6 +91,9 @@ if "${DOTFILES_DIR}/scripts/on-google-vm"; then
     bash "${DOTFILES_DIR}/installers/devbox-mask-networkd-dispatcher.sh"
 
     disarm_user_timer devbox dotfiles-follow
+
+    # Keep the unused NFS client from generating udev events as sandboxes create network namespaces.
+    bash "${DOTFILES_DIR}/installers/devbox-no-nfs.sh"
 fi
 
 # Scratch on the big disk for the box's systemd --user services, which read environment.d and

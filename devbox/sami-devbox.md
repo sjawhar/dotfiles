@@ -65,6 +65,10 @@ answers yes for any name. Run it as
 account, so it stops working once the box's clients act as dev-box@theorem-agent-infra
 (`installers/agent-identity.sh`), which holds no patch on `cronjobs/box-monitor`.
 
+`/etc/modprobe.d/devbox-no-nfs.conf` blocks the unused Network File System (NFS) client modules so
+sandbox network namespaces do not wake udev workers through NFS events; to undo it, delete the file
+and run `sudo modprobe nfs`.
+
 ## The account its clients act as
 
 The VM runs as `dev-sjawhar@theorem-agent-infra` until its account changes, which Google allows
