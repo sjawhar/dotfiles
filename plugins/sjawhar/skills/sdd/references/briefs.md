@@ -7,7 +7,7 @@ Each brief is Legion's role prompt parts, then a `# Task` section, joined with b
 - review (`reviewer`): `review`
 - research (`deep`): `research`. Its `# Task` says that the worker changes nothing.
 
-It prints no planner part: you write the plan. Where Legion's role files carry the daemon's own section and `review_on_github` variants, it keeps the text above that section with the `approve` variants, then adds this skill's `references/worker-mechanics.md`; its header says what it keeps.
+It prints no planner part: you write the plan. Where Legion's role files carry the daemon's own section, it keeps the text above that section. In either layout it keeps the `approve` variants and adds this skill's `references/worker-mechanics.md`.
 
 - Keep its output verbatim. A non-zero exit blocks the dispatch, with no fallback. Change the prompts only through review in Legion.
 - The task names the absolute workspace, the step brief, the acceptance criteria, the branch or jj bookmark for delivery, the absolute report path, and the skill-catalog entries. Leave recovery to the worker mechanics. Do not tell the worker to update any existing ref for recovery or grant permissions the task does not hold.
