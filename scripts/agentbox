@@ -6668,11 +6668,12 @@ MOVE_WAKE_WAIT="${AGENTBOX_WAKE_WAIT:-600}"
 MOVE_WAKE_SLOW="${AGENTBOX_WAKE_SLOW:-60}"
 MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
 # The waker stops after MOVE_WAKE_REFUSALS requests in a row whose credential could not be minted.
-# One is not final: the Dispatch CLI fails fast, so a broker's 429 or 503, a dropped connection or
-# no answer ends the credential command at once with the exit a refusal has, and a relaunch is when
-# the box's new omp and its waker trade together. Five in a row on the backoff span 75 s (polls at
-# 0, 5, 15, 35 and 75 s), past the one minute the clients wait at most after a broker's 503; a box
-# whose trade is refused for good makes five trades, where it made 230 in 7200 s.
+# One is not final: the Dispatch CLI fails fast, so a broker's 429 or 503 or a dropped connection
+# ends the credential command at once, and no answer ends it at its 20 s deadline, with the exit a
+# refusal has; and a relaunch is when the box's new omp and its waker trade together. Five in a row
+# on the backoff span 75 s of sleep (polls at 0, 5, 15, 35 and 75 s), past the one minute the
+# clients wait at most after a broker's 503; a box whose trade is refused for good makes five
+# trades, where it made 230 in 7200 s.
 MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
 # What the waker counts as a request whose credential could not be minted: after the credential
 # command's own reason, `envoy ps` or `envoy send` writes "error: Envoy at <url> failed <method>
@@ -6681,11 +6682,11 @@ MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
 # the text, and only in a text with no curl error ("curl: (22) ..."). A listener's error answer
 # comes through a curl that failed, so curl's error comes with it, before a short answer or inside
 # a long one, and an answer that quotes the line, "error: Envoy at" and all, is another failure.
-# One answer passes curl without an error: a 2xx other than 200 to the notice's POST, which
-# `envoy send` reports as "answered POST ...: <body>". A body that ended with the line would count
-# once, but a notice goes only right after a read that minted, which starts the count again. The
-# credential command's file name and its reason may hold any text but "curl: (", which `dispatch`
-# and its reasons never hold.
+# One kind of answer passes curl without an error: an answer other than 200 that curl does not
+# fail (a 2xx, or a 3xx it does not follow) to the notice's POST, which `envoy send` reports as
+# "answered POST ...: <body>". A body that ended with the line would count once, but a notice goes
+# only right after a read that minted, which starts the count again. The credential command's file
+# name and its reason may hold any text but "curl: (", which `dispatch` and its reasons never hold.
 MOVE_WAKE_UNMINTED='(^|[[:space:]])error: Envoy at [^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: .+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
 # move_wake_landed SID: true when the session really is running HERE - an omp of its own on this
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying

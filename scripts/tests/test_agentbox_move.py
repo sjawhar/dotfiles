@@ -2071,23 +2071,28 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_credential_that_mints_again_within_five_trades_still_wakes_the_session(self) -> None:
         """A credential that could not be minted once is not refused for good: the Dispatch CLI
-        fails fast, so a broker's 429 or 503, a dropped connection, or no answer exits 1 at once,
-        as a refusal does, and a relaunch is when the box's new omp and its waker trade together.
-        Up to four such trades in a row, the waker polls on and wakes the session. A read whose
-        credential minted starts the count again, so five notices that could not be minted, each
-        after a read that minted, are not five in a row."""
+        fails fast, so a broker's 429 or 503 or a dropped connection exits 1 at once, and no answer
+        at the command's 20 s deadline, as a refusal does; and a relaunch is when the box's new omp
+        and its waker trade together. Up to four such trades in a row, the waker polls on and
+        wakes the session. A read whose credential minted starts the count again, whether or not
+        it finds the session: so five notices that could not be minted, each after a read that
+        minted, are not five in a row, and nor are four refused reads, one that minted and found
+        nothing, and four more."""
         sid = "01a19700-0000-7000-8000-000000020009"
         get, post = f"GET {sid}", f"POST {sid}"
-        # Each case: the credential plan, the trades the waker makes, the reads that reach the
-        # listener, and the sleeps.
+        # Each case: the reads that list no session, the credential plan, the trades the waker
+        # makes, the reads that reach the listener, and the sleeps.
         cases = (
-            ("could not mint once", "1", [get] * 2 + [post], 1, 1),
-            ("could not mint four times", "1 1 1 1", [get] * 5 + [post], 1, 4),
-            ("the notice could not mint five times, each after a read that minted", "0 1 " * 5, [get, post] * 6, 6, 5),
+            ("could not mint once", 0, "1", [get] * 2 + [post], 1, 1),
+            ("could not mint four times", 0, "1 1 1 1", [get] * 5 + [post], 1, 4),
+            ("the notice could not mint five times, each after a read that minted", 0, "0 1 " * 5,
+             [get, post] * 6, 6, 5),
+            ("four refused, a read that minted and found nothing, four refused", 1, "1 1 1 1 0 1 1 1 1",
+             [get] * 10 + [post], 2, 9),
         )
-        for name, plan, methods, reads, slept in cases:
+        for name, unregistered, plan, methods, reads, slept in cases:
             with self.subTest(name):
-                result, listener, trades, sleeps = self.wake_through_real_envoy(sid, 0, plan, "0")
+                result, listener, trades, sleeps = self.wake_through_real_envoy(sid, unregistered, plan, "0")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("wake notice sent", result.stdout)
                 self.assertEqual(trades, methods)
