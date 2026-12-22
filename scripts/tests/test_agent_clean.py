@@ -10818,18 +10818,20 @@ class ParallelProcScan(unittest.TestCase):
         _ = info.write_text("mnt_id:\t0\n", encoding="utf-8")
         host_mountinfo = self.proc / "self" / "mountinfo"
         overlay = self.root / "overlay-layer"
+        workspace = self.root / "namespace-workspace"
+        overlay_mount = self.root / "namespace-overlay"
         (overlay / "child").mkdir(parents=True)
-        old_mountinfo = ("10 9 8:1 / / rw - ext4 /dev/sda1 rw\n"
-                         "11 10 259:3 /candidate /workspace rw - ext4 /dev/test rw\n"
-                         f"12 10 0:77 / /overlay rw - overlay overlay rw,lowerdir={overlay}\n")
-        new_mountinfo = "10 9 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        workspace.mkdir()
+        overlay_mount.mkdir()
+        old_mountinfo = ("10 9 8:1 / / rw - ext4 fixture rw\n"
+                         f"11 10 259:3 /candidate {workspace} rw - ext4 fixture rw\n"
+                         f"12 10 0:77 / {overlay_mount} rw - overlay overlay rw,lowerdir={overlay}\n")
+        new_mountinfo = "10 9 8:1 / / rw - ext4 fixture rw\n"
         real_stat = os.stat
         for switched in (False, True):
             for workers in (1, 4):
                 with self.subTest(switched=switched, workers=workers):
-                    _ = shutil.copyfile("/proc/self/mountinfo", host_mountinfo)
-                    with host_mountinfo.open("a", encoding="utf-8") as f:
-                        _ = f.write(f"90001 1 259:3 / {self.root} rw - ext4 /dev/test rw\n")
+                    _ = host_mountinfo.write_text(f"90001 1 259:3 / {self.root} rw - ext4 fixture rw\n", encoding="utf-8")
                     namespace.unlink(missing_ok=True)
                     namespace.symlink_to("mnt:[7]")
                     mountfd.unlink(missing_ok=True)
