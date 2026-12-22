@@ -1223,6 +1223,56 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         self.assertTrue(held.is_dir(), r.stdout)
         self.assertTrue(running.is_dir(), r.stdout)
 
+    def test_bazel_removal_workers_run_at_nice_19_and_idle_io(self) -> None:
+        require_capability(self, ("ionice", "-c3", "true"), "needs idle I/O scheduling")
+        bases = [self.bazel_base(f"idle-{i}", None) for i in range(2)]
+        rm = self.root / "bin" / "rm"
+        priorities = self.root / "worker-priorities"
+        _ = rm.write_text(f"""#!/usr/bin/python3
+import os, subprocess, sys
+worker = os.getppid()
+nice = os.getpriority(os.PRIO_PROCESS, worker)
+io_class = subprocess.check_output(["ionice", "-p", str(worker)], text=True).strip()
+with open({str(priorities)!r}, "a") as f:
+    f.write(f"{{nice}} {{io_class}}\\n")
+os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
+""", encoding="utf-8")
+        rm.chmod(0o755)
+        r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(priorities.read_text(encoding="utf-8").splitlines(), ["19 idle", "19 idle"])
+        self.assertTrue(all(not p.exists() for p in bases), r.stdout)
+
+    def test_bazel_removals_continue_and_log_once_when_setting_idle_io_fails(self) -> None:
+        bases = [self.bazel_base(f"idle-{i}", None) for i in range(2)]
+        ionice = self.root / "bin" / "ionice"
+        _ = ionice.write_text("#!/bin/sh\necho 'Operation not permitted' >&2\nexit 1\n", encoding="utf-8")
+        ionice.chmod(0o755)
+        log = self.root / "clean.jsonl"
+        r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2", AGENT_CLEAN_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(all(not p.exists() for p in bases), r.stdout)
+        warning = "cannot set idle I/O scheduling for Bazel removal workers"
+        self.assertEqual(r.stdout.count(warning), 1, r.stdout + r.stderr)
+        self.assertEqual(log.read_text(encoding="utf-8").count(warning), 1)
+
+    def test_bazel_worker_checks_server_again_after_chmod_before_rm(self) -> None:
+        base = self.bazel_base("idle", None)
+        chmod = self.root / "bin" / "chmod"
+        _ = chmod.write_text(f"""#!/usr/bin/python3
+import os, pathlib, sys
+staged = pathlib.Path(sys.argv[-1])
+(staged / "server" / "server.pid.txt").write_text({str(os.getpid())!r})
+os.execv("/usr/bin/chmod", ["/usr/bin/chmod", *sys.argv[1:]])
+""", encoding="utf-8")
+        chmod.chmod(0o755)
+        proc = self.fake_proc(os.getpid(), files=(self.root / "pressure",))
+        r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2", proc=proc)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((base / "execroot" / "ro" / "f").is_file(), r.stdout)
+        self.assertTrue((base / "server" / "server.pid.txt").is_file(), r.stdout)
+        self.assertIn(f"its server, pid {os.getpid()}, runs", r.stdout)
+
     def test_interrupted_bazel_workers_stop_and_undecided_bases_go_back(self) -> None:
         bases = [self.bazel_base(f"idle-{i}", None) for i in range(3)]
         rm = self.root / "bin" / "rm"
@@ -1256,6 +1306,39 @@ sys.exit("the interrupted cleaner did not stop its removals")
         self.assertEqual(len(leftovers), 2)
         self.assertTrue(all(".removing-" in name for name in leftovers), leftovers)
         self.assertTrue(bases[2].is_dir(), r.stdout)
+
+    def test_bazel_parent_kills_rm_if_its_worker_dies(self) -> None:
+        base = self.bazel_base("idle", None)
+        rm = self.root / "bin" / "rm"
+        started = self.root / "rm-started"
+        continued = self.root / "rm-continued"
+        _ = rm.write_text(f"""#!/usr/bin/python3
+import os, pathlib, signal, time
+pathlib.Path({str(started)!r}).write_text(str(os.getpid()))
+os.kill(os.getppid(), signal.SIGKILL)
+time.sleep(3)
+pathlib.Path({str(continued)!r}).touch()
+""", encoding="utf-8")
+        rm.chmod(0o755)
+        r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        pid = int(started.read_text(encoding="utf-8"))
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            pass
+        else:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    _ = selector.register(fd, selectors.EVENT_READ)
+                    stopped = selector.select(0.5)
+                    if not stopped:
+                        _ = selector.select(4)  # let the control finish before fixture cleanup
+                    self.assertTrue(stopped, "rm is still running after its worker exited")
+            finally:
+                os.close(fd)
+        self.assertFalse(continued.exists())
+        self.assertFalse(base.exists(), r.stdout)
 
     def test_the_public_cli_cannot_bypass_the_bazel_removal_guards(self) -> None:
         base = self.bazel_base("held", str(os.getpid()))
@@ -6834,7 +6917,7 @@ class InProcess(unittest.TestCase):
     def test_a_folder_whose_rm_began_is_finished_by_the_next_run_and_never_moved_back(self) -> None:
         # A SIGTERM during x's rm: x is part removed. Right before its rm a staged folder takes a name
         # that says its rm began, and the run moves back only what it has not decided (y). The next run
-        # removes x, with no walk and no read of /proc, and moves an undecided leftover back.
+        # rechecks the partially removed tree before removing it, and moves an undecided leftover back.
         root, (a, x, y) = self.session_folders("a", "x", "y")  # the step takes them in name order
         real_remove = self.m.remove
 
@@ -6858,15 +6941,16 @@ class InProcess(unittest.TestCase):
         (self.quarantined(undecided) / "sub").mkdir(parents=True)
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), \
-                mock.patch.object(self.m, "live_read", side_effect=AssertionError("read /proc")), \
+                mock.patch.object(self.m, "live_read", return_value=self.guard) as read, \
                 self.listings() as counts, contextlib.redirect_stdout(out):
             self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        read.assert_called_once()
         self.assertEqual(self.staged(), [])
         self.assertFalse(x.exists(), "a tree whose rm began was moved back")
         self.assertTrue((undecided / "sub").is_dir())
         self.assertIn(f"removed {x} (its rm began in an earlier run)", out.getvalue())
         self.assertIn(f"restored {undecided}, left staged by an earlier run", out.getvalue())
-        self.assertFalse(any(where == str(x) or where.startswith(f"{x}/") for where in counts), counts)
+        self.assertEqual((counts[str(x)], counts[str(x / "sub")]), (1, 1), counts)
 
     def test_a_silent_stretch_says_what_the_run_is_doing(self) -> None:
         # While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS, a line says what it is doing and
@@ -7524,13 +7608,135 @@ class InProcess(unittest.TestCase):
         self.assertIn("not complete (process 4242 could not be read whole", said)
         self.assertTrue((x / "sub" / "f").exists(), said)
 
+    def run_bazel_with_worker_start(self, base: Path, start: Callable[[Path], None], age: float) -> tuple[int, str]:
+        real_popen = subprocess.Popen
+        dispatched = False
+
+        def fresh_scan(*_: Any, **__: Any) -> Any:
+            scan = self.m.Scan()
+            scan.finish()
+            return scan
+
+        def popen(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+            nonlocal dispatched
+            if argv[1:3] == ["-I", "-c"] and "remove_guarded_bazel" in argv[3]:
+                [staged] = self.staged()
+                dispatched = True
+                start(staged)
+            return real_popen(argv, *args, **kwargs)
+
+        code, said = self.run_main(["--apply", "bazel", "--bazel-workers=2"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}),
+                                   mock.patch.object(self.m, "live_read", side_effect=fresh_scan),
+                                   mock.patch.object(self.m.subprocess, "Popen", side_effect=popen),
+                                   LOCK=str(self.root / f"{base.name}.lock"), RECHECK_SECONDS=age, RECHECK_SET=True)
+        self.assertTrue(dispatched, said)
+        return code, said
+
+    def test_bazel_worker_rechecks_its_guard_age_and_server_after_launch(self) -> None:
+        for name, age in (("expired", 0.25), ("live-server", 60.0)):
+            with self.subTest(name=name), contextlib.ExitStack() as handles:
+                base = self.root / "bazel" / name
+                (base / "server").mkdir(parents=True)
+                payload = base / "server" / "payload"
+                _ = payload.write_bytes(b"held")
+
+                def after_guard(staged: Path) -> None:
+                    _ = handles.enter_context((staged / "server" / "payload").open("rb"))
+                    if name == "live-server":
+                        _ = (staged / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
+                    else:
+                        time.sleep(0.35)
+
+                _, said = self.run_bazel_with_worker_start(base, after_guard, age)
+                self.assertTrue(payload.is_file(), said)
+                self.assertEqual(self.staged(), [], said)
+                self.assertIn("guard expired" if name == "expired" else "its server, pid", said)
+                shutil.rmtree(base)
+
+    def test_bazel_worker_spawn_failure_restores_the_base_immediately(self) -> None:
+        base = self.root / "bazel" / "out"
+        (base / "execroot").mkdir(parents=True)
+        payload = base / "execroot" / "payload"
+        _ = payload.write_bytes(b"whole")
+
+        def fail(_: Path) -> None:
+            raise OSError(errno.EAGAIN, "could not spawn test worker")
+
+        code, said = self.run_bazel_with_worker_start(base, fail, 60)
+        self.assertEqual(code, 1, said)
+        self.assertIn("could not spawn test worker", said)
+        self.assertTrue(payload.is_file(), said)
+        self.assertEqual(self.staged(), [], said)
+
+    def test_bazel_recovery_checks_new_holds_before_resuming_removal(self) -> None:
+        base = self.root / "bazel" / "out"
+        staged = Path(self.m.removing_name(str(self.quarantined(base))))
+        payload = staged / "execroot" / "payload"
+        payload.parent.mkdir(parents=True)
+        _ = payload.write_bytes(b"held")
+        with payload.open("rb") as f:
+            st = os.fstat(f.fileno())
+            self.guard.inodes[(st.st_dev, st.st_ino)] = "a new hold in a previously marked base"
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                _ = self.m.restore_leftovers()
+            self.assertTrue(payload.is_file(), out.getvalue())
+            self.assertFalse(base.exists(), out.getvalue())
+            self.assertIn("a process holds", out.getvalue())
+        self.guard.inodes.clear()
+        self.assertTrue(self.m.restore_leftovers())
+        self.assertEqual(self.staged(), [])
+
+    def test_bazel_parent_kills_stalled_workers_at_the_run_deadline(self) -> None:
+        step = self.m.Step("bazel", True)
+        workers = self.m.BazelRemovals(2, -1)
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"], start_new_session=True) as child:
+            fd = os.pidfd_open(child.pid)
+            report = os.open(os.devnull, os.O_RDONLY)
+            base = self.root / "stalled-output-base"
+            workers.active[fd] = (child, mock.Mock(path=str(base), q=str(self.quarantined(base))), report)
+            with mock.patch.object(self.m.BUDGET, "ends", time.monotonic() + 0.1), contextlib.redirect_stdout(io.StringIO()):
+                workers.reap(step)
+            self.assertEqual(child.returncode, -signal.SIGKILL)
+        self.assertFalse(workers.active)
+        self.assertTrue(step.ok)
+
+    def test_bazel_parent_leaves_an_unreapable_worker_quarantined_and_logs_it(self) -> None:
+        step = self.m.Step("bazel", True)
+        workers = self.m.BazelRemovals(2, -1)
+        base = self.root / "bazel" / "out"
+        staged = Path(self.m.removing_name(str(self.quarantined(base))))
+        staged.mkdir()
+        (staged / "partial").touch()
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2.5)"], start_new_session=True) as child:
+            fd = os.pidfd_open(child.pid)
+            report = os.open(os.devnull, os.O_RDONLY)
+            workers.active[fd] = (child, mock.Mock(path=str(base), q=str(self.quarantined(base))), report)
+            try:
+                # A task in uninterruptible I/O does not exit as soon as SIGKILL is sent.
+                with mock.patch.object(workers, "kill"), mock.patch.object(self.m.BUDGET, "ends", time.monotonic() + 0.1), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    workers.reap(step)
+                self.assertIsNone(child.poll(), out.getvalue())
+                self.assertIn(f"pid {child.pid}", out.getvalue())
+                self.assertIn(str(base), out.getvalue())
+                self.assertFalse(step.ok)
+            finally:
+                child.kill()
+        self.assertFalse(workers.active)
+        self.assertTrue((staged / "partial").is_file())
+        self.assertFalse(base.exists())
+
     def test_a_failed_bazel_worker_is_not_hidden_by_the_parents_expired_budget(self) -> None:
         step = self.m.Step("bazel", True)
         workers = self.m.BazelRemovals(2, -1)
-        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"]) as child:
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"], start_new_session=True) as child:
             fd = os.pidfd_open(child.pid)
-            _ = child.wait()
-            workers.active[fd] = (child, mock.Mock(path="failed-output-base"))
+            with selectors.DefaultSelector() as selector:
+                _ = selector.register(fd, selectors.EVENT_READ)
+                self.assertTrue(selector.select(CHILD_SECONDS), "the test worker did not exit")
+            base = self.root / "failed-output-base"
+            workers.active[fd] = (child, mock.Mock(path=str(base), q=str(self.quarantined(base))), os.open(os.devnull, os.O_RDONLY))
             with mock.patch.object(self.m.BUDGET, "ends", time.monotonic() - 1), contextlib.redirect_stdout(io.StringIO()):
                 workers.finish(step, fd)
         self.assertFalse(step.ok)

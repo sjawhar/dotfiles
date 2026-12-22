@@ -237,6 +237,9 @@ fails its floors or freshness stops the step; a root setting that is not an abso
 directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
 a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
 
+A directory marked as possibly partially removed stays quarantined. On the next run, a fresh process
+scan and the usual hold and mount checks must clear it before removal resumes.
+
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
 `docker builder prune` walks every build record and takes tens of seconds even when it frees nothing.
@@ -274,11 +277,17 @@ A `--disk_cache` directory a repository's `.bazelrc` names, or an output base it
 at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header names the settings).
 
 Use `--bazel-workers=N` with `--apply bazel` to set how many separate Bazel directories can be
-removed at the same time (1–16, default 1). Use `--bazel-batch=N` to set how many are staged before
-each batch's first process scan (1–200; the default is the shared batch setting). The cleaner
-still rechecks each directory before removal. When using the options, it reports how many
-directories it staged or resumed and removed in each batch. All workers share the run's lock and deadline. Neither
-option changes the dry run or other steps.
+removed at the same time (1–16, default 1). Bazel removal workers run at nice 19 and I/O scheduling
+class idle; if either priority cannot be set, the run logs it once and continues. Use
+`--bazel-batch=N` to set how many directories are staged before each batch's first process scan
+(1–200; the default is the shared batch setting). Workers check the process scan's age and the
+Bazel server again before changing permissions or removing a directory. The cleaner puts back a
+directory the worker refuses before removal. The workers share the run's lock and deadline. If the
+deadline expires, the cleaner sends `SIGKILL` to each worker group and waits at most one second for
+the workers to exit. It leaves partial removals quarantined. A command still in the kernel keeps the
+lock until it exits.
+When using these options, the cleaner reports how many directories it staged or resumed and removed
+in each batch. Neither option changes the dry run.
 
 ## Every 6 hours, as root (`agent-clean.timer`)
 
