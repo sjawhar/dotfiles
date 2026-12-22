@@ -7,9 +7,11 @@
 - A key never goes in a committed file, in a session's environment, or on an MCP server's command line, where any user on the machine can read it. `omp/mcp.json` starts a server that needs a key through `agent-secrets` or `secrets`, which put the key in that server's environment.
 - A plugin pin (`package.json`, `bun.lock` or `omp-plugins.lock.json` in `omp/plugins/`) changes only by a commit. Edit `~/.dotfiles` in place, as the root `AGENTS.md` says: change the pin, install, then `jj commit` those files by name and run `scripts/dotfiles-publish`. Never leave a rewritten pin uncommitted: a plain `bun install` or `bun add` in a machine's `~/.dotfiles` rewrites the pins, and on 2026-11-03 such a rewrite, never committed, stopped `scripts/dotfiles-follow` from moving that checkout.
 - A pin bump redoes each patch in `omp/plugins/patches/` (`bun patch <name>`, then `bun patch --commit node_modules/<name>`): Bun only warns about a patch whose key no longer matches, installs the package unpatched and exits 0. Drop a patch only once the pinned version carries its fix.
+- A dev box configured for SQL uses `$XDG_RUNTIME_DIR/omp-session-sql/dsn`. The host adopts idle file-only trees whose root transcript was written in the last 14 days. A named resume can also import an older tree; if it already has a SQL row, the local and stored trees must match. omp still chooses what to resume implicitly. A box missing the route refuses and prints the host command to run. Keep `omp-session-sql-sweep.timer` disabled. See [omp session store](../README.md#omp-session-store) for the explicit import command and the limits of implicit resume.
 
 ## Where MCP servers and skills load
 
 - `omp/scopes.yml`'s header says how an entry scopes an MCP server or a skill, and `shims/omp`'s comment "Where each MCP server and skill loads" says what each launch builds from it. A profile that wrote its own `mcp.json`, or changed the built one, keeps that file and gets no more scoping; delete the file to go back.
+- Only the installed `~/.dotfiles` checkout or its live bind in an agentbox refreshes shared omp rules, profile mirrors, MCP configuration and skill overlays. A launch from any other checkout writes those files to a private configuration root and prints its path.
 
 Where this file and the code disagree, the code is right: follow the code and correct this file.

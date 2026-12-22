@@ -102,6 +102,37 @@ class OmpSessionLive(unittest.TestCase):
             env["PATH"] = f"{path}:{env['PATH']}"
         return subprocess.run([str(LIVE), target], env=env, capture_output=True, text=True, timeout=60, check=False)
 
+    def test_list_names_all_live_ids_in_one_pass(self) -> None:
+        self.omp(100, ["omp", "--continue", SID])
+        self.omp(101, ["omp"], holds=self.other)
+        self.omp(102, ["omp", "__omp_worker_daemon_broker", "01a19336-0000-7000-8000-000000000003"])
+        self.omp(103, ["bash", "--resume", "01a19336-0000-7000-8000-000000000004"], comm="bash")
+        result = self.live("--list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
+
+    def test_bulk_host_census_finds_a_writer_in_a_second_proc(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        result = self.live("--list", stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [SID])
+        dsn = self.root / "dsn"
+        dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
+        executable(stubs / "psql", 'cat >"$HOME/sql-read"')
+        result = subprocess.run(
+            ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
+             "--session-dir", str(self.transcript.parent), "--dry-run"],
+            env={"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.root),
+                 "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENTBOX_RUN_BASE": str(self.root / "run"),
+                 "OMP_SESSION_SQL_DSN_FILE": str(dsn)},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"live": 1', result.stdout)
+        self.assertIn('"adopted": 0', result.stdout)
+        self.assertIn("BEGIN READ ONLY", (self.root / "sql-read").read_text())
+
     def test_a_session_is_live_by_its_resume_argument_its_path_or_the_file_it_holds(self) -> None:
         self.omp(100, ["omp", "--resume", SID])
         self.assertEqual(self.live(SID).returncode, 0)
@@ -118,6 +149,23 @@ class OmpSessionLive(unittest.TestCase):
         result = self.live(SID)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(result.stdout, "")
+
+    def test_adoption_census_uses_writers_not_uuid_arguments(self) -> None:
+        self.omp(203, ["omp", "--resume", OTHER, "--append-system-prompt", SID], holds=self.other)
+
+        def writers() -> list[str]:
+            result = subprocess.run(
+                [str(LIVE), "--list", "--stdin"], input=f"{SID}\n{OTHER}\n",
+                env={**os.environ, "OMP_SESSION_LIVE_PROC": str(self.proc),
+                     "AGENTBOX_RUN_BASE": str(self.root / "run")},
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.splitlines()
+
+        self.assertEqual(writers(), [OTHER])
+        self.omp(204, ["omp", f"--resume={SID}"], holds=self.transcript)
+        self.assertCountEqual(writers(), [SID, OTHER])
 
     def test_an_omp_that_only_reads_another_sessions_transcript_does_not_make_it_live(self) -> None:
         """An omp opens ANOTHER session's transcript read-only when a tool reads it: at
@@ -241,7 +289,7 @@ class OmpSessionLive(unittest.TestCase):
         # The box is asked for the descriptors of pid 884 AND for their access mode.
         asked = (self.root / "DOCKER").read_text(encoding="utf-8")
         self.assertIn(f"exec {BOX} sh -c", asked)
-        self.assertIn('find "/proc/884/fd"', asked)
+        self.assertIn('/proc/884/fd/', asked)
         self.assertIn("/proc/884/fdinfo/", asked)
 
     def test_an_omp_resumed_by_id_whose_transcript_cannot_be_seen_may_run_any_file_of_it(self) -> None:
@@ -255,7 +303,7 @@ class OmpSessionLive(unittest.TestCase):
         self.assertIn(f"610\tits command line names {SID}", self.live(str(self.copy), stubs).stdout)
         asked = (self.root / "DOCKER").read_text(encoding="utf-8")
         self.assertIn(f"exec {BOX} sh -c", asked)
-        self.assertIn('find "/proc/885/fd"', asked)
+        self.assertIn('/proc/885/fd/', asked)
 
     def test_resuming_a_live_session_is_refused_after_a_child_dies(self) -> None:
         """A child ending does not make the session's own live omp safe to resume."""
@@ -344,6 +392,11 @@ class OmpSessionLive(unittest.TestCase):
         result = self.live(SID, stubs)
         self.assertIn(f"901\tits command line names {SID}", result.stdout)
         self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
+        # Prefer the verified box name even when this omp also names the ID in argv.
+        (self.proc / "900/cmdline").write_bytes(f"omp\0--resume\0{SID}\0".encode())
+        result = self.live(SID, stubs)
+        self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
+        self.assertNotIn("900\tits command line", result.stdout)
 
     def test_a_boxed_session_whose_transcript_was_deleted_is_still_live(self) -> None:
         """The descriptor of a transcript deleted under its omp reads `<path> (deleted)`, so no
