@@ -38,15 +38,15 @@ MODELS_OUT="${OMP_AGENT_DIR}/models.yml"
 [ -L "$MODELS_OUT" ] && rm "$MODELS_OUT"
 rm -f "${DOTFILES_DIR}/omp/models.generated.yml"
 env DOTFILES_DIR="$DOTFILES_DIR" "${DOTFILES_DIR}/scripts/omp-models-build" "$MODELS_OUT"
-# mcp.json is not linked: shims/omp builds each profile's own from omp/mcp.json at every launch,
-# without the servers omp/scopes.yml leaves out there. A machine set up earlier keeps its link
-# until the default profile's next launch replaces it with the built file.
-# A dev box's omp context (omp/scopes.yml) is `theorem`: on a machine with /etc/dev-box (the
+# mcp.json is not linked: shims/omp copies omp/mcp.<context>.json for each profile it sets up.
+# A machine set up earlier keeps its link until the default profile's next launch replaces it
+# with a copy.
+# A dev box's omp context is `theorem`: on a machine with /etc/dev-box (the
 # directory Theorem's dev-box set-up keeps the secrets broker's sign-in secret in) and no
-# ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context, this writes `theorem` there. Without the file, a
-# session there that starts outside the launchers (a person's terminal, `ssh <host> omp`) has an
-# unknown context, which loads no context-scoped MCP server or skill, Slack among them; sami-devbox
-# had none on 2026-12-15. A file that exists stays as it is, whatever it says, and so does a link.
+# ${XDG_CONFIG_HOME:-$HOME/.config}/omp/context, this writes `theorem` there. A session that
+# starts outside the launchers (a person's terminal, `ssh <host> omp`) now defaults to `theorem`
+# even without the file; sami-devbox had no context file on 2026-12-15. A file that exists stays
+# as it is, whatever it says, and so does a link.
 # dev_box_omp_context MARKER: write the file when MARKER exists.
 dev_box_omp_context() {
     local file="${XDG_CONFIG_HOME:-$HOME/.config}/omp/context"
@@ -59,7 +59,7 @@ dev_box_omp_context /etc/dev-box
 # SAMI-RULES.md holds Sami's rules, .claude/CLAUDE.md, for every omp session in every directory and
 # its task subagents: omp/config.yml names it in contextFiles.extra, a user-level file omp also gives
 # subagents (it gives them no file named AGENTS.md). omp read the rules through CLAUDE_CONFIG_DIR
-# until shims/omp stopped passing that on (the shim's scope step says why). The shim copies or
+# until shims/omp stopped passing that on when its rules link is readable. The shim copies or
 # links it into each named profile.
 ensure_link "${DOTFILES_DIR}/.claude/CLAUDE.md" "${OMP_AGENT_DIR}/SAMI-RULES.md"
 ensure_link "${DOTFILES_DIR}/omp/lsp.json"    "${OMP_AGENT_DIR}/lsp.json"
@@ -265,15 +265,14 @@ install_team_catalog
 # theorem-labs/core-ops: the company's operations skills, for the documents a customer reads.
 install_marketplace_plugin theorem-labs/core-ops core-ops@core-ops
 # slack@claude-plugins-official brings the Slack skills (slack-messaging, slack-search, ...) written
-# for the tools of the slack server in omp/mcp.json. Claude Code installs it from .claude/settings.json.
+# for the tools of the slack server in omp/mcp.theorem.json. Claude Code installs it from .claude/settings.json.
 # omp reads Claude Code's plugin registry only where Claude's user root is opted in: enabledProviders
 # lists claude or claude-plugins, or CLAUDE_CONFIG_DIR is set. .bashrc sets that variable for Claude
 # Code, and with it omp loaded the registry's stale plugin copies as duplicate skills, so shims/omp
 # starts omp without it and omp holds its own install.
 install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugins-official
 
-# Skills: pools are declared once in skills-sources.json. shims/omp's scope step lists them in
-# skills.customDirectories of each profile's agent/config.scopes.<context>.yml, which omp reads at
+# Skills: pools are listed in skills.customDirectories in omp/config.yml, which omp reads at
 # every skill discovery. omp/extensions/dotfiles-skills.ts fed them through resources_discover
 # until 2026-11-28, and omp's rediscovery for an unknown skill:// name drops those directories
 # (dispatch://HOME-380); scripts/omp-link-rules (below, and after every pull) removes its leftover
@@ -284,7 +283,7 @@ install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugi
 # retirement (real user-authored skill dirs in ~/.omp/agent/skills survive).
 [ -d "${HOME}/.omp/agent/skills" ] && find "${HOME}/.omp/agent/skills" -maxdepth 1 -type l -delete
 
-# Vendor checkouts behind the skills-sources.json pools.
+# Vendor checkouts behind the skill pools in omp/config.yml.
 # Our fork of compound-engineering: `sami` branch = the compound-engineering-v*
 # release tag plus fork-local patches (ce-simplify-code reviews on the `sol`
 # agent, a top-tier GPT model, not the Sonnet class; ce-babysit-pr's pr-snapshot reads a stack its
@@ -310,7 +309,7 @@ ensure_vendor https://github.com/DataDog/pup.git pup
 # dd-pup is wanted — the rest swamp session context. Converge fresh clones.
 find "${DOTFILES_DIR}/vendor/pup/skills" -mindepth 1 -maxdepth 1 -type d -name 'dd-*' ! -name 'dd-pup' -exec rm -rf {} +
 # Pinned: upstreams restructured after these commits (skills moved under
-# packages/); skills-sources.json expects this layout.
+# packages/); omp/config.yml expects this layout.
 ensure_vendor https://github.com/getsentry/sentry-for-ai.git sentry-for-ai 2c34b9a2ecff03005d381e60013d7d5849801a62
 ensure_vendor https://github.com/getsentry/cli.git sentry-cli 33028c2ac93e027ce3faa9045efc91d895deae1a
 # typesafe-ai/skills is a 2-commit, single-skill repo (skills/typesafe-ai/SKILL.md);
@@ -324,7 +323,7 @@ ensure_vendor https://github.com/pulumi/agent-skills.git pulumi-agent-skills ed5
 # GitHub CLI's own "gh" skill (reference for driving `gh`, dispatch://INFRA-26).
 # `gh skill install` places it in ~/.agents/skills (user scope), which OMP's
 # built-in "agents" discovery provider already reads natively (on by default) -
-# no skills-sources.json entry needed. This block only materializes/pins it:
+# no customDirectories entry needed. This block only materializes/pins it:
 # pinned to the cli/cli v2.106.1 tag commit, matching mise.toml's
 # `gh = "2.106.1"` pin (a newer skill documents flags, e.g. `--attach`, that an
 # older installed `gh` rejects) - re-pin here whenever mise.toml's gh version
@@ -347,7 +346,7 @@ if command -v gh &>/dev/null; then
 fi
 
 # agent-c skills required by instructions that apply outside agent-c, linked
-# per-skill into the farm skills-sources.json names (pointing at agent-c's whole
+# per-skill into the farm omp/config.yml names (pointing at agent-c's whole
 # skills directory would publish ~100 skills). Linked only where agent-c is checked out.
 AGENT_C_GLOBAL_SKILLS="${HOME}/src/agent-c/.claude/skills"
 OMP_AGENT_C_FARM="${HOME}/.omp/skill-farms/agent-c"

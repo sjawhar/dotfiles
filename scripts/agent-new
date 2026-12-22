@@ -30,8 +30,8 @@
 # the session its usual environment (gh-app routing, shims-first PATH, secrets-broker identity),
 # and a box gets its own from scripts/agentbox. The pane exports OMP_CONTEXT=theorem before omp
 # starts: tmux gives a new pane its server's environment, not the caller's, so a host session would
-# otherwise take the machine's omp context file, and oryx's says `personal` (shims/omp, "Where each
-# MCP server and skill loads"). When omp exits, the pane keeps a shell; a box closes with it.
+# otherwise take the machine's omp context file, and oryx's says `personal` (see shims/omp's
+# context selection). When omp exits, the pane keeps a shell; a box closes with it.
 # Why this exists: a request folded into a running session is done only where it
 # overlaps (dispatch://INFRA-897).
 set -euo pipefail

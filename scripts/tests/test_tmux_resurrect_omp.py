@@ -130,19 +130,20 @@ class ProfileSurvivesRestore(unittest.TestCase):
     def test_a_host_session_comes_back_in_the_context_it_ran_in(self) -> None:
         """A restored pane runs in the tmux server's environment, not the session's, so without the
         variable an agent's `theorem` session on oryx, whose file says `personal`, would come back
-        `personal` and load Sami's personal MCP servers. The context is the scope overlay its
-        PI_CONFIG_FILES names (shims/omp); Sami's own `personal` session keeps its own."""
+        `personal` and load Sami's personal MCP servers. Read the context overlay from
+        PI_CONFIG_FILES in either the committed or legacy form.
+        """
         for context in ("theorem", "personal"):
-            with self.subTest(context=context):
-                overlays = f"/home/u/.dotfiles/omp/config.yml:/home/u/.omp/agent/config.scopes.{context}.yml"
-                pid = self.pane_running_omp(f"{context}/.omp/agent/sessions/-src", overlays)
-                restored = self.restored_command(pid, "omp", "omp")
-                self.assertEqual(restored, f"OMP_CONTEXT={context} omp --resume {self.SID}")
-                self.assertIn(self.RESTORE_LIST, restored)
+            for dirname, name in ((".dotfiles/omp", "config"), (".omp/agent", "config.scopes")):
+                with self.subTest(context=context, name=name):
+                    overlays = f"/home/u/.dotfiles/omp/config.yml:/home/u/{dirname}/{name}.{context}.yml"
+                    pid = self.pane_running_omp(f"{context}-{name}/.omp/agent/sessions/-src", overlays)
+                    restored = self.restored_command(pid, "omp", "omp")
+                    self.assertEqual(restored, f"OMP_CONTEXT={context} omp --resume {self.SID}")
+                    self.assertIn(self.RESTORE_LIST, restored)
 
     def test_a_session_with_no_readable_context_gets_no_variable(self) -> None:
-        """An omp an older shim started names config.scopes.yml, and one whose context was unknown
-        names config.scopes.unknown.yml: the profile or the machine's file decides, as at its start."""
+        """Legacy overlays without a context name do not set OMP_CONTEXT."""
         for index, overlays in enumerate((None, "/home/u/.omp/agent/config.scopes.yml",
                                           "/home/u/.omp/agent/config.scopes.unknown.yml")):
             with self.subTest(overlays=overlays):
