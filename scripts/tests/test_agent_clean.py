@@ -177,7 +177,7 @@ class AgentClean(BoundedTestCase):
         return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **extra}, capture_output=True,
                               text=True, timeout=300, check=False)
 
-    def clean_fixture(self, *args: str, proc: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
+    def clean_fixture(self, *args: str, proc: Path | str | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
         """Run the CLI with the fixture census and an explicit bound on its reader."""
         if proc is not None:
             extra["AGENT_CLEAN_PROC"] = str(proc)
@@ -5652,40 +5652,49 @@ class InProcess(unittest.TestCase):
         self.assertEqual((step.removed, step.kept["held"]), (0, 2))
 
     def test_no_walk_stands_for_another_processs(self) -> None:
-        # Sol's check of 1f9fd878: two live processes with the same working directory name reference;
-        # the first walked reference -> a/active, the link was retargeted to b/active before the
-        # second was read, and the shared walk stood for the second's: b/active went while both
-        # holders lived. No walk is shared now.
-        here = self.root / "here"
-        here.mkdir()
-        actives = [self.root / "a" / "active", self.root / "b" / "active"]
-        for active in actives:
-            (active / "work").mkdir(parents=True)
-        reference = here / "reference"
-        reference.symlink_to(actives[0])
-        pids = [self.live_process([WAITS, "reference"], here) for _ in range(2)]
-        retargeted: list[bool] = []
-        real_walk = self.m.walk_from
+        # The first process walks reference -> a/active. The link then changes to b/active:
+        # a walk reused for the other process would leave b/active unheld.
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                base = self.root / str(workers)
+                here = base / "here"
+                here.mkdir(parents=True)
+                actives = [base / "a" / "active", base / "b" / "active"]
+                for active in actives:
+                    (active / "work").mkdir(parents=True)
+                reference = here / "reference"
+                reference.symlink_to(actives[0])
+                pids = [self.live_process([WAITS, "reference"], here) for _ in range(2)]
+                retargeted: list[bool] = []
+                walk_lock = threading.Lock()
+                real_walk = self.m.walk_from
+                real_scan_host = self.m.scan_host
 
-        def walk(*args: Any, **kwargs: Any) -> Any:
-            done = real_walk(*args, **kwargs)
-            if args[2] == "reference" and not retargeted:  # after the first walk of it, before the second
-                reference.unlink()
-                reference.symlink_to(actives[1])
-                retargeted.append(True)
-            return done
+                def walk(*args: Any, **kwargs: Any) -> Any:
+                    if args[2] != "reference":
+                        return real_walk(*args, **kwargs)
+                    # Keep the first walk's fd while changing the link, before the other walk.
+                    with walk_lock:
+                        done = real_walk(*args, **kwargs)
+                        if not retargeted:
+                            reference.unlink()
+                            reference.symlink_to(actives[1])
+                            retargeted.append(True)
+                        return done
 
-        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
-            reference.unlink()
-            reference.symlink_to(actives[0])
-            retargeted.clear()
-            return fixture_scan(self.m, *pids)
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    reference.unlink()
+                    reference.symlink_to(actives[0])
+                    retargeted.clear()
+                    return fixture_scan(self.m, *pids)
 
-        with mock.patch.object(self.m, "walk_from", side_effect=walk), mock.patch.object(self.m, "live_read", side_effect=read), \
-                contextlib.redirect_stdout(io.StringIO()):
-            step = self.folders(*actives)
-        self.assertTrue(all((a / "work").is_dir() for a in actives))
-        self.assertEqual((step.removed, step.kept["held"]), (0, 2))
+                with mock.patch.object(self.m, "walk_from", side_effect=walk), \
+                        mock.patch.object(self.m, "scan_host", side_effect=lambda scan: real_scan_host(scan, workers=workers)), \
+                        mock.patch.object(self.m, "live_read", side_effect=read), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    step = self.folders(*actives)
+                self.assertTrue(all((a / "work").is_dir() for a in actives))
+                self.assertEqual((step.removed, step.kept["held"]), (0, 2))
 
     def test_no_resolution_stands_for_another_processs(self) -> None:
         # Sol's check of 6475b51a: two live processes with the same LOOKUP=<tmp>/here/reference in
@@ -6522,7 +6531,7 @@ class InProcess(unittest.TestCase):
         def scandir(path: Any = ".") -> Any:
             where = self.origin(path) if not isinstance(path, int) else ""
             counts[where] += 1
-            if fail is not None and where == str(fail) and Path(os.fsdecode(path)) != fail:
+            if fail is not None and not isinstance(path, int) and where == str(fail) and Path(os.fsdecode(path)) != fail:
                 raise self.m.Terminated("SIGTERM from a test")
             if (slow is not None and (where == str(slow) or where.startswith(f"{slow}/"))) or (slow_fds and isinstance(path, int)):
                 time.sleep(delay)
