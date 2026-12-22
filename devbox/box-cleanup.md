@@ -151,8 +151,8 @@ line still counts successful retries
 `test_map_exhaustion_bookkeeping_errors_do_not_block_cleanup`,
 `test_third_map_race_reports_unsettled_before_any_retry_lookup`).
 
-Only map-race exhaustion gets this treatment. Unreadable maps, root link errors outside the Bazel
-device rule below, unreadable thread or fd tables, and errors while deciding holds or scope still fail closed
+Only map-race exhaustion gets this treatment. Unreadable maps, root link errors outside the device
+rules below, unreadable thread or fd tables, and errors while deciding holds or scope still fail closed
 (`test_unreadable_third_maps_read_remains_incomplete`,
 `test_map_retry_hold_failure_is_logged_even_after_another_scan_problem`).
 Mounts observed in any attempt remain held,
@@ -162,7 +162,7 @@ even if a process pins its old mount namespace and moves to another
 `(deleted)` is held by inode (`test_a_deleted_map_name_is_held_by_its_inode`).
 
 A root read fails closed on other link errors, including EPERM, even if a later map link races,
-except for the Bazel device rule below; a non-root dry run passes over a permission error it cannot inspect
+except for the device rules below; a non-root dry run passes over a permission error it cannot inspect
 (`test_a_map_file_permission_error_remains_fail_closed`,
 `test_a_map_race_does_not_discard_an_earlier_permission_error`,
 `test_a_users_dry_run_passes_over_a_link_it_may_not_stat`).

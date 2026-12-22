@@ -77,11 +77,10 @@ if the process exits or passes a handle to one already read; those holds never s
 whole read. A process found exited before the third race needs no further read. After three races the
 process is counted as read but remains unsettled: every inode from the snapshots and mapped links
 stays held, and the scan goes on. Observed network namespaces are still checked after a thread moves
-or exits. Unreadable maps, root link errors outside the Bazel device rule below, and errors deciding
+or exits. Unreadable maps, root link errors outside the device rules below, and errors deciding
 holds or scope still fail closed. A missing comm is reported as `comm=?` with its error without
-stopping the scan. A non-root
-dry run passes over an EPERM it cannot inspect. The journal and log report unsettled processes and
-successful retries.
+stopping the scan. A non-root dry run passes over an EPERM it cannot inspect. The journal and log
+report unsettled processes and successful retries.
 
 Only a handle that escaped every read and check of it, which takes a process timing its moves against
 the reads, is not held. A link whose name is longer than

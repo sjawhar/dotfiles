@@ -9350,8 +9350,8 @@ class ParallelProcScan(unittest.TestCase):
         real_spaces = m.MountSpaces
         refs: list[Any] = []
 
-        def spaces() -> Any:
-            found = real_spaces()
+        def spaces(cleanup_root: str = "") -> Any:
+            found = real_spaces(cleanup_root)
             refs.append(weakref.ref(found))
             return found
 
@@ -9945,8 +9945,8 @@ class ParallelProcScan(unittest.TestCase):
             entries = real_listdir(path)
             return sorted(entries) if str(path) == str(self.proc) else entries
 
-        def spaces() -> Any:
-            found = real_spaces()
+        def spaces(cleanup_root: str = "") -> Any:
+            found = real_spaces(cleanup_root)
             if isolate_maps:
                 found.cleaned.clear()
             return found
