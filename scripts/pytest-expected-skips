@@ -60,24 +60,26 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         return [], [f"FAIL: cannot tell what ran: {len(files)} test files under {test_dir}, "
                     f"and the report {report} is {'there' if report.is_file() else 'missing'}"]
 
-    # Each test's collected file and node id. Where a module-level skip or a collection error stopped pytest
-    # collecting a test, it wrote a record for the collector itself (a module, or a class in one): that record carries
-    # no test, and stands for its file. junit gives a collector's skip no `type`, where a test's own skip carries one.
-    cases: list[tuple[str, str, ET.Element | None]] = []
+    # Each test's collected file and node id. Where a skip or an error stopped pytest collecting a test, it wrote a
+    # record for the collector itself: that record carries no test. A module's record names its file, and the record
+    # of a class in one names the class after its file, as its node id would. junit gives a collector's skip no
+    # `type`, where a test's own skip carries one.
+    cases: list[tuple[str, str, ET.Element | None, bool]] = []
     for case in ET.parse(report).iter("testcase"):
         ids = {prop.get("name"): prop.get("value") or "" for prop in case.iter("property")}
         skip, error = case.find("skipped"), case.find("error")
         if "collected-path" in ids and "collected-nodeid" in ids:
-            path, node = ids["collected-path"], ids["collected-nodeid"]
+            path, node, collector = ids["collected-path"], ids["collected-nodeid"], False
         elif ((skip is not None and skip.get("type") is None and skip.get("message") == "collection skipped")
               or (error is not None and error.get("message") == "collection failure")):
-            path = node = case.get("file") or ""
+            path, name, collector = case.get("file") or "", case.get("name") or "", True
+            node = path if name == path.removesuffix(".py").replace("/", ".") else f"{path}::{name}"
         else:
             return [], [f"FAIL: cannot tell where pytest collected {case.get('classname')}.{case.get('name')}: the "
                         "report has no collected-path for it (run pytest with -p pytest_collected_ids)"]
-        cases.append((path, node, skip))
+        cases.append((path, node, skip, collector))
     # An entry that is a test file's path names that whole file, and is never read as a class or a test of another.
-    paths = set(files) | {path for path, _, _ in cases}
+    paths = set(files) | {path for path, _, _, _ in cases}
 
     def entry(path: str, node: str) -> str | None:
         # An entry names a whole file, or a class or a test in one: held against the file pytest collected the test
@@ -87,7 +89,7 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
             node == e or ("[" not in e[len(path):] and node.startswith((e + "::", e + "[")))))), None)
 
     ran, skipped, met, errors = dict.fromkeys(files, 0), {}, set(), []
-    for path, node, skip in cases:
+    for path, node, skip, collector in cases:
         listed_as = entry(path, node)
         if skip is not None and skip.get("type") != "pytest.xfail":
             skipped[node] = skip.get("message") or ""
@@ -96,9 +98,8 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
             else:
                 met.add(listed_as)
             continue
-        # A collector's record stands for its file, where a test's node id names the test after it: no test ran, and
-        # nothing the list names ran either.
-        if node == path:
+        # A collector's record carries no test of its own: none ran, and nothing the list names ran.
+        if collector:
             continue
         if path in ran:
             ran[path] += 1

@@ -124,6 +124,18 @@ def test_a_listed_file_that_could_not_be_collected_ran_nothing(tmp_path):
     assert "ran, and the skip list names it" not in r.stdout
 
 
+def test_a_class_whose_collection_a_hook_skipped_is_named_by_its_entry(tmp_path):
+    # pytest writes a record for the class itself, which carries no test: the class's entry names it, and the file's
+    # own tests count as they ran.
+    files = {**SUITE, "test_gen.py": "import pytest\n\n\ndef pytest_generate_tests(metafunc):\n"
+                                     "    if metafunc.cls is not None:\n        pytest.skip('generated')\n\n\n"
+                                     "class TestA:\n    def test_one(self):\n        pass\n\n\n"
+                                     "def test_runs():\n    pass\n"}
+    r = run(tmp_path, files, LISTED + "# A hook skips the class:\nt/test_gen.py::TestA\n")
+    assert r.returncode == 0, r.stdout
+    assert "    1 ran  t/test_gen.py" in r.stdout.splitlines(), r.stdout
+
+
 ELSEWHERE = "import pytest\n\n\ndef test_y():\n    pytest.skip('elsewhere')\n"
 REAL = ("import pytest\n\n\ndef test_ok():\n    pass\n\n\n@pytest.mark.parametrize('q', ['p/test_shadow.py[evil'])\n"
         "def test_x(q):\n    pytest.skip('shadowed')\n")
