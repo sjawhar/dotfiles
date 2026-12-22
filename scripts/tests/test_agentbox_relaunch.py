@@ -91,13 +91,14 @@ exec /usr/bin/python3 "$HOME/replacement.py" "$@"
 '''
 
 REPLACEMENT = r'''
-import ctypes, os, signal, sys
+import ctypes, os, sys, tty
 from pathlib import Path
 
 ctypes.CDLL(None).prctl(15, b'omp', 0, 0, 0)
 sid = Path(sys.argv[2]).stem.rsplit('_', 1)[-1]
 Path(os.environ['HOME'], sid + '.pid').write_text(str(os.getpid()))
-while True: signal.pause()
+tty.setcbreak(0)
+while os.read(0, 1) not in (b'', b'q'): pass
 '''
 
 PSQL = r'''#!/bin/bash
@@ -275,6 +276,51 @@ def test_final_read_refuses_after_waiting_for_global_lock(h: Harness, operation:
     eventually(lambda: "--restore" in h.record())
 
 
+@pytest.mark.parametrize("new_file", [False, True], ids=["append", "create"])
+def test_final_read_refuses_child_write_during_screen_capture(h: Harness, new_file: bool) -> None:
+    h.start("idle")
+    child = h.transcript().with_suffix("") / "child.jsonl"
+    child.parent.mkdir()
+    if not new_file:
+        _ = child.write_text('{"type":"message","message":{"role":"assistant","stopReason":"stop"}}\n')
+    script = r'''
+import importlib.util, sys
+from pathlib import Path
+
+source, sid, path = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("relaunch", source)
+r = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = r
+spec.loader.exec_module(r)
+s, = (s for s in r.sessions() if s.sid == sid)
+guard, reason = r.probe(s)
+assert guard is not None, reason
+tree = r.tree_snapshot(s.path)
+signals = []
+r.signal.pidfd_send_signal = lambda fd, sig: signals.append((fd, sig))
+r.wait_pid = lambda *_: True
+assert not r.replace(s, guard, -1, tree)
+assert signals == [(-1, r.signal.SIGHUP)], signals
+signals.clear()
+
+screen = r.screen
+def capture(session):
+    result = screen(session)
+    with Path(path).open("a") as handle:
+        handle.write('{"type":"custom","customType":"tool_execution_start"}\n')
+    return result
+r.screen = capture
+reason = r.replace(s, guard, -1, tree)
+assert "changed transcript" in reason and not signals, (reason, signals)
+print(reason)
+'''
+    result = subprocess.run(["/usr/bin/python3", "-B", "-c", script,
+                             str(DOTFILES / "scripts/agentbox-relaunch.py"), SID, str(child)],
+                            env=h.env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert "changed transcript" in result.stdout
+
+
 def test_restore_recovers_a_last_instant_admission_before_tool_dispatch(h: Harness) -> None:
     h.start("admission-race")
     _ = h.launch(SID)
@@ -326,6 +372,52 @@ def test_lock_survives_respawn_until_sql_lease(h: Harness) -> None:
     hold.unlink()
     eventually(lambda: f"{PODS} relaunched" in h.log())
     assert re.findall(r"(\S+) relaunched", h.log()) == [SID, PODS]
+
+
+@pytest.mark.parametrize("resolution", ["lease", "exit"])
+def test_lease_timeout_keeps_lock_until_replacement_is_resolved(h: Harness, resolution: str) -> None:
+    # Cross the deadline only once the fake database has answered "no lease".
+    # Other clocks (including the second worker's) still advance normally.
+    clock = h.home / "sitecustomize.py"
+    _ = clock.write_text(f'''import sys, time
+from pathlib import Path
+real = time.monotonic
+probed = Path({str(h.home / (SID + '.probed'))!r})
+advance = Path({str(h.home / 'advance-clock')!r})
+def monotonic():
+    if sys._getframe(1).f_code.co_name == 'wait_replacement' and probed.exists() and advance.exists():
+        return real() + 121
+    return real()
+time.monotonic = monotonic
+''')
+    h.env["PYTHONPATH"] = str(h.home)
+    h.start("idle", SID)
+    h.start("busy", PODS)
+    hold = h.home / (SID + ".hold")
+    hold.touch()
+    _ = h.launch("--all")
+    eventually(lambda: (h.home / (SID + ".probed")).exists())
+    h.send("i", PODS)
+    eventually(lambda: f"{PODS} waiting for relaunch lock" in h.log())
+    (h.home / "advance-clock").touch()
+    eventually(lambda: f"{SID} failed:" in h.log())
+    pane = h.tmux("display-message", "-p", "-t", SID, "#{pane_id}").strip()
+    assert pane in h.log()
+    with (h.pending / "lock").open("a") as lock:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert f"{SID} failed: pane {pane}" in h.log()
+    pid = int((h.home / (SID + ".pid")).read_text())
+    assert Path(f"/proc/{pid}").exists()
+    assert not h.record(PODS)
+    if resolution == "lease":
+        hold.unlink()
+    else:
+        h.send("q")
+    eventually(lambda: f"{PODS} relaunched" in h.log())
+    resolved = "holds SQL lease" if resolution == "lease" else "exited"
+    assert f"{SID} pane {pane} replacement {resolved}; releasing relaunch lock" in h.log()
+    assert f"{SID} relaunched" not in h.log()  # The timeout remains a reported failure.
 
 
 @pytest.mark.parametrize("mode", ["pane-reused", "pane-exec"])

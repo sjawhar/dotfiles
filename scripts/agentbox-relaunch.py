@@ -474,15 +474,13 @@ def replace(s: Session, guard: Guard, pidfd: int, tree: dict[Path, Snapshot]) ->
         return "changed transcript since idle observation"
     if reason:
         return reason
-    if tree_snapshot(s.path) != tree:
-        return "changed transcript tree during final checks"
     if pane_pid(s) != guard.pane:
         return "pane changed since idle observation"
     reason = screen(s) or children(s, guard.pane)
     if reason:
         return reason
-    if snapshot(s.path) != guard.snap:
-        return "changed transcript during final checks"
+    if tree_snapshot(s.path) != tree or snapshot(s.path) != guard.snap:
+        return "changed transcript tree during final checks"
     signal.pidfd_send_signal(pidfd, signal.SIGHUP)
     if not wait_pid(pidfd, 180_000):
         raise ValueError("omp did not exit after SIGHUP; did not respawn the pane")
@@ -572,26 +570,78 @@ def sql_lease(sid: str, proc: Process, timeout: float) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "1" and process(proc.pid) == proc
 
 
+def replacement_state(s: Session, pane: int, seen: set[tuple[int, int]]) -> str:
+    pending = [pane]
+    while pending:
+        pid = pending.pop()
+        try:
+            candidate = process(pid)
+            if candidate.name == "omp" and candidate.start >= s.proc.start:
+                seen.add((pid, candidate.start))
+                current = identify(candidate)
+                if (current.sid, current.server, current.pane) == (s.sid, s.server, s.pane) and sql_lease(s.sid, candidate, 4):
+                    return "holds SQL lease"
+            pending.extend(child_pids(pid))
+        except (FileNotFoundError, ProcessLookupError, subprocess.TimeoutExpired):
+            continue
+    # The respawn command execs exactly `bash -i` only after the launcher
+    # returns. An empty tree alone could mean it hasn't started omp yet.
+    argv = (PROC / str(pane) / "cmdline").read_bytes().split(b"\0")
+    if argv == [b"bash", b"-i", b""] and not child_pids(pane) and all_exited(seen):
+        return "exited"
+    return ""
+
+
+def all_exited(seen: set[tuple[int, int]]) -> bool:
+    for pid, start in seen:
+        try:
+            if process(pid).start == start:
+                return False
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return False
+    return True
+
+
+def pane_gone(s: Session) -> bool:
+    try:
+        _ = (PROC / str(s.server) / "exe").readlink()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+    try:
+        panes = [line.split() for line in s.tmux("list-panes", "-a", "-F", "#{pid} #{pane_id} #{pane_dead}").splitlines()]
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # A successful listing on the original server can distinguish a closed
+    # or dead pane from an unreadable socket.
+    return (bool(panes) and all(len(row) == 3 and row[0] == str(s.server) for row in panes)
+            and not any(row[1] == s.pane and row[2] != "1" for row in panes))
+
+
 def wait_replacement(s: Session, old_pane: int) -> bool:
     deadline = time.monotonic() + 120
-    while (remaining := deadline - time.monotonic()) > 0:
-        pane = pane_pid(s)
-        if pane == old_pane:
-            return False
-        pending = [pane]
-        while pending:
-            pid = pending.pop()
-            try:
-                candidate = process(pid)
-                if candidate.name == "omp" and candidate.start >= s.proc.start:
-                    current = identify(candidate)
-                    if (current.sid, current.server, current.pane) == (s.sid, s.server, s.pane) and sql_lease(s.sid, candidate, min(remaining, 4)):
-                        return True
-                pending.extend(child_pids(pid))
-            except (FileNotFoundError, ProcessLookupError, subprocess.TimeoutExpired):
-                continue
-        time.sleep(min(remaining, 0.25))
-    return False
+    timed_out = False
+    seen: set[tuple[int, int]] = set()
+    while True:
+        if not timed_out and time.monotonic() >= deadline:
+            note(s.sid, f"failed: pane {s.pane} replacement did not confirm its SQL lease; holding the relaunch lock")
+            timed_out = True
+        try:
+            pane = pane_pid(s)
+            state = replacement_state(s, pane, seen) if pane != old_pane else ""
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Failure to read tmux or SQL alone does not prove omp exited.
+            state = "exited" if pane_gone(s) and all_exited(seen) else ""
+        if state:
+            if timed_out:
+                note(s.sid, f"pane {s.pane} replacement {state}; releasing relaunch lock")
+            elif state == "exited":
+                note(s.sid, f"failed: pane {s.pane} replacement exited without confirming its SQL lease")
+            return not timed_out and state == "holds SQL lease"
+        time.sleep(0.25)
 
 
 def worker(pid: int, start: int, snap: Snapshot, pane: int, hook: int, limit: int) -> None:
@@ -659,12 +709,12 @@ def perform_relaunch(s: Session, guard: Guard, tree: dict[Path, Snapshot], limit
             _ = subprocess.run(["bash", str(SCRIPTS / "agentbox"), "relaunch", "--host-respawn", s.sid,
                                 s.socket, str(s.server), s.pane, str(guard.pane), s.cwd, s.context,
                                 str(s.path), encoded], check=True, timeout=120)
-            if not wait_replacement(s, guard.pane):
-                raise ValueError("replacement omp did not confirm its SQL lease")
+            confirmed = wait_replacement(s, guard.pane)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             note(s.sid, f"failed: {exc}")
         else:
-            note(s.sid, "relaunched")
+            if confirmed:
+                note(s.sid, "relaunched")
         return True
     finally:
         os.close(fd)
