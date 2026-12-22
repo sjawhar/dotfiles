@@ -607,9 +607,15 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 if snapshot(path.stat()) != snapshot(before):
                     raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
             values = ",\n".join(manifest)
+            # A disconnected client may leave a server backend waiting for a
+            # relation lock. Bound server waits independently of our timer.
+            budget_ms = min(2_147_483_647, max(1, int(remaining_time(deadline) * 1_000)))
             _ = begin.write(importer.PINNED_BEGIN + f"""
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL standard_conforming_strings = on;
+SET LOCAL statement_timeout = '{budget_ms}ms';
+SET LOCAL lock_timeout = '{min(3_000, budget_ms)}ms';
+SET LOCAL idle_in_transaction_session_timeout = '{budget_ms}ms';
 {lock_sql(key)}
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM public.omp_session_files_ids i
@@ -649,12 +655,19 @@ COMMIT;
             _ = verify.seek(0)
             before_fd, after_fd = begin.fileno(), verify.fileno()
             result = subprocess.run(
-                ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", dsn, "-f", f"/dev/fd/{before_fd}",
-                 "-f", "-", "-f", f"/dev/fd/{after_fd}"],
-                pass_fds=(before_fd, after_fd), stdin=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", dsn,
+                 "-f", f"/dev/fd/{before_fd}", "-f", "-", "-f", f"/dev/fd/{after_fd}"],
+                pass_fds=(before_fd, after_fd), stdin=payload, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, text=True, errors="replace",
                 timeout=remaining_time(deadline), env={**os.environ, "PGCONNECT_TIMEOUT": "5"}, check=False,
             )
     if result.returncode != 0:
+        # Never print server error text: PostgreSQL can quote transcript bytes.
+        codes = re.findall(r"(?m)\b(?:ERROR|FATAL):[ \t]+([A-Z0-9]{5})[ \t]*$", result.stderr)
+        if "55P03" in codes:
+            raise Refusal(f"SQL session store lock timed out while importing {root}; retry after the competing writer exits")
+        if "57014" in codes or "25P03" in codes:
+            raise Refusal(f"SQL session store deadline exceeded while importing {root}; check the store before retrying")
         raise Refusal(f"could not import and verify the session tree at {root}; check the SQL store and close any other writer, then run omp --resume again")
 
 

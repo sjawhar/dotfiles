@@ -95,6 +95,8 @@ The import never overwrites a stored row. It prepares the transcript in a
 temporary file with no directory entry before opening the database transaction. The importer
 runs in a transient systemd user scope with `CPUWeight=1000`; the omp session
 does not inherit that scope.
+If the import reports a database lock timeout, retry after the competing
+transaction ends.
 
 ## Laptop
 

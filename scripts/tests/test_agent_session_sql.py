@@ -77,6 +77,17 @@ if 'INSERT INTO public.omp_session_files' in query:
     assert query.count('COPY public.omp_session_files_parts') == 1
     assert query.count('INSERT INTO public.omp_session_files (') == 1
     assert query.count('sha256(') == 1
+    if os.environ.get('LOCKED_IMPORT'):
+        before_dml = query[:query.index('INSERT INTO')]
+        limits = {name: int(ms) for name, ms in re.findall(
+            r"SET LOCAL (\\w+_timeout) = '(\\d+)ms';", before_dml
+        )}
+        if (limits.keys() != {'statement_timeout', 'idle_in_transaction_session_timeout', 'lock_timeout'}
+                or limits['statement_timeout'] != limits['idle_in_transaction_session_timeout']
+                or not 0 < limits['lock_timeout'] <= min(3000, limits['statement_timeout']) <= 60_001):
+            sys.exit(4)
+        print('psql:/dev/fd/4:12: ERROR:  55P03', file=sys.stderr)
+        sys.exit(3)
     if root := os.environ.get('RACE_ROOT'):
         alias, sid = os.environ["RACE_ALIAS"], os.environ["RACE_SID"]
         assert root == inserts[-1][0]
@@ -176,6 +187,14 @@ def test_tree_is_prepared_before_sql_starts(launch: Fixture) -> None:
     assert rows.with_name("spool-events").read_text().splitlines() == [
         "prepared transcript", "prepared transcript", "database input is a regular file: True",
     ]
+
+
+def test_import_sets_server_deadlines_before_dml_and_reports_lock_timeout(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run("check-tree", str(transcript), LOCKED_IMPORT="1")
+    assert got.returncode == 3 and str(transcript) in got.stderr
+    assert "SQL session store lock timed out" in got.stderr
+    assert rows.read_text() == "{}"
 
 
 def test_import_uses_a_weighted_user_scope(launch: Fixture) -> None:
