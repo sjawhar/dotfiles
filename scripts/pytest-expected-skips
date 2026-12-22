@@ -61,9 +61,9 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
                     f"and the report {report} is {'there' if report.is_file() else 'missing'}"]
 
     # Each test's collected file and node id. Where a skip or an error stopped pytest collecting a test, it wrote a
-    # record for the collector itself: that record carries no test. A module's record names its file, and the record
-    # of a class in one names the class after its file, as its node id would. junit gives a collector's skip no
-    # `type`, where a test's own skip carries one.
+    # record for the collector itself: that record carries no test. A module's record is named for its file, and a
+    # class's for the class, with any class around it in the record's class name: both read as the node id pytest
+    # would give. junit gives a collector's skip no `type`, where a test's own skip carries one.
     cases: list[tuple[str, str, ET.Element | None, bool]] = []
     for case in ET.parse(report).iter("testcase"):
         ids = {prop.get("name"): prop.get("value") or "" for prop in case.iter("property")}
@@ -73,7 +73,9 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         elif ((skip is not None and skip.get("type") is None and skip.get("message") == "collection skipped")
               or (error is not None and error.get("message") == "collection failure")):
             path, name, collector = case.get("file") or "", case.get("name") or "", True
-            node = path if name == path.removesuffix(".py").replace("/", ".") else f"{path}::{name}"
+            module = path.removesuffix(".py").replace("/", ".")
+            inner = (case.get("classname") or "").removeprefix(module).lstrip(".")
+            node = path if name == module else "::".join(part for part in (path, inner, name) if part)
         else:
             return [], [f"FAIL: cannot tell where pytest collected {case.get('classname')}.{case.get('name')}: the "
                         "report has no collected-path for it (run pytest with -p pytest_collected_ids)"]

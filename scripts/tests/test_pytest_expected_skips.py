@@ -124,14 +124,18 @@ def test_a_listed_file_that_could_not_be_collected_ran_nothing(tmp_path):
     assert "ran, and the skip list names it" not in r.stdout
 
 
-def test_a_class_whose_collection_a_hook_skipped_is_named_by_its_entry(tmp_path):
-    # pytest writes a record for the class itself, which carries no test: the class's entry names it, and the file's
-    # own tests count as they ran.
+# pytest writes a record for the class itself, which carries no test: the class's entry names it, with any class
+# around it, and the file's own tests count as they ran.
+@pytest.mark.parametrize("classes,entry", [
+    ("class TestA:\n    def test_one(self):\n        pass\n", "t/test_gen.py::TestA"),
+    ("class TestOuter:\n    class TestInner:\n        def test_one(self):\n            pass\n",
+     "t/test_gen.py::TestOuter::TestInner"),
+])
+def test_a_class_whose_collection_a_hook_skipped_is_named_by_its_entry(tmp_path, classes, entry):
     files = {**SUITE, "test_gen.py": "import pytest\n\n\ndef pytest_generate_tests(metafunc):\n"
                                      "    if metafunc.cls is not None:\n        pytest.skip('generated')\n\n\n"
-                                     "class TestA:\n    def test_one(self):\n        pass\n\n\n"
-                                     "def test_runs():\n    pass\n"}
-    r = run(tmp_path, files, LISTED + "# A hook skips the class:\nt/test_gen.py::TestA\n")
+                                     + classes + "\n\ndef test_runs():\n    pass\n"}
+    r = run(tmp_path, files, LISTED + f"# A hook skips the class:\n{entry}\n")
     assert r.returncode == 0, r.stdout
     assert "    1 ran  t/test_gen.py" in r.stdout.splitlines(), r.stdout
 
