@@ -4558,10 +4558,11 @@ class HostScan(unittest.TestCase):
                 path.symlink_to(second)
                 add(str(path), "file")
 
-            def resolve(scan: Any, spelling: str) -> Any:
+            def resolve(scan: Any, spelling: str, through: str,
+                        link: str | None, info: str | None) -> Any:
                 if spelling in (str(path), str(alias)):
                     resolved.append(spelling)
-                return names_of(scan, spelling)
+                return names_of(scan, spelling, through, link, info)
 
             scan = m.Scan()
             with mock.patch.object(m, "read_whole", side_effect=observe), \
@@ -5700,15 +5701,19 @@ class InProcess(unittest.TestCase):
         reference.symlink_to(actives[0])
         pids = [self.live_process([WAITS], self.root, {"LOOKUP": str(reference)}) for _ in range(2)]
         retargeted: list[bool] = []
+        retarget_lock = threading.Lock()  # serialize the fixture's symlink change, not the scan
         real_names_of = self.m.Scan.names_of
 
-        def names_of(scan: Any, path: str) -> Any:
-            names = real_names_of(scan, path)
-            if path == str(reference) and not retargeted:  # after the first resolution, before the second
-                reference.unlink()
-                reference.symlink_to(actives[1])
-                retargeted.append(True)
-            return names
+        def names_of(scan: Any, path: str, through: str, link: str | None, info: str | None) -> Any:
+            if path != str(reference):
+                return real_names_of(scan, path, through, link, info)
+            with retarget_lock:
+                names = real_names_of(scan, path, through, link, info)
+                if not retargeted:  # after the first resolution, before the second
+                    reference.unlink()
+                    reference.symlink_to(actives[1])
+                    retargeted.append(True)
+                return names
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             reference.unlink()
