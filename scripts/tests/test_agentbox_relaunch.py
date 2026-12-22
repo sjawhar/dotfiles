@@ -85,6 +85,31 @@ printf '%s\n' "$*" >>"$HOME/$sid.record"
 if [[ "$1" == --restore ]] && tail -1 "$2" | grep -q '"role": "user"'; then
     echo 'continued interrupted turn' >>"$HOME/$sid.record"
 fi
+export OMP_SESSION_STORAGE=sql
+export OMP_SESSION_SQL_DSN_FILE="$XDG_RUNTIME_DIR/omp-session-sql/dsn"
+exec /usr/bin/python3 "$HOME/replacement.py" "$@"
+'''
+
+REPLACEMENT = r'''
+import ctypes, os, signal, sys
+from pathlib import Path
+
+ctypes.CDLL(None).prctl(15, b'omp', 0, 0, 0)
+sid = Path(sys.argv[2]).stem.rsplit('_', 1)[-1]
+Path(os.environ['HOME'], sid + '.pid').write_text(str(os.getpid()))
+while True: signal.pause()
+'''
+
+PSQL = r'''#!/bin/bash
+for arg; do
+    case "$arg" in sid=*) sid=${arg#*=};; pid=*) pid=${arg#*=};; esac
+done
+cat >/dev/null
+if [[ -e "$HOME/$sid.hold" ]]; then
+    touch "$HOME/$sid.probed"
+    exit 0
+fi
+if [[ "$(cat "$HOME/$sid.pid" 2>/dev/null)" == "$pid" ]]; then echo 1; fi
 '''
 
 
@@ -113,6 +138,16 @@ class Harness:
         self.socket = "p2" + hashlib.sha256(os.fsencode(root)).hexdigest()[:7]
         self.fake = self.home / "fake.py"
         _ = self.fake.write_text(FAKE)
+        _ = (self.home / "replacement.py").write_text(REPLACEMENT)
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        self.env["PATH"] = f"{bin_dir}:" + self.env["PATH"]
+        pg = bin_dir / "psql"
+        _ = pg.write_text(PSQL)
+        pg.chmod(0o700)
+        route = self.runtime / "omp-session-sql" / "dsn"
+        route.parent.mkdir()
+        _ = route.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
         checkout = self.home / ".dotfiles"
         (checkout / "shims").mkdir(parents=True)
         (checkout / "scripts").mkdir()
@@ -126,7 +161,12 @@ class Harness:
 
     def start(self, mode: str, sid: str = SID, *env: str) -> None:
         command = shlex.join(["env", "OMP_CONTEXT=theorem", *env, "/usr/bin/python3", str(self.fake), sid, mode, "--resume", sid])
-        _ = self.tmux("new-session", "-d", "-s", sid, "-c", str(self.home), "bash", "-c", command + "; exec bash -i")
+        then = '; exec bash -i'
+        if mode == "pane-reused":
+            then = '; sleep 45 & printf "%s\\n" "$!" >"$HOME/pane-child"; wait'
+        elif mode == "pane-exec":
+            then = '; printf "%s\\n" "$$" >"$HOME/pane-child"; exec sleep 45'
+        _ = self.tmux("new-session", "-d", "-s", sid, "-c", str(self.home), "bash", "-c", command + then)
         eventually(lambda: "╭──" in self.tmux("capture-pane", "-p", "-t", sid))
 
     def send(self, key: str, sid: str = SID) -> None:
@@ -251,5 +291,57 @@ def test_all_relaunches_pods_last(h: Harness) -> None:
     assert (h.pending / PODS).exists()
     assert not h.record(PODS)
     h.send("i")
-    eventually(lambda: not (h.pending / PODS).exists() and "--restore" in h.record(PODS))
+    eventually(lambda: f"{PODS} relaunched" in h.log())
     assert re.findall(r"(\S+) relaunched", h.log()) == [SID, PODS]
+
+
+@pytest.mark.parametrize("state", ["job", "tool"])
+def test_idle_root_refuses_active_nested_transcript(h: Harness, state: str) -> None:
+    h.start("idle")
+    child = h.transcript().with_suffix("") / "nested" / "child.jsonl"
+    child.parent.mkdir(parents=True)
+    tail = ('{"type":"message","message":{"role":"toolResult","details":{"async":{"state":"running","jobId":"bg_1"}}}}\n' +
+            '{"type":"message","message":{"role":"assistant","stopReason":"stop"}}\n'
+            if state == "job" else '{"type":"custom","customType":"tool_execution_start"}\n')
+    _ = child.write_text(tail)
+    assert f"subagent {state}" in h.launch(SID, "--dry-run")
+    _ = h.launch(SID)
+    h.send("i")
+    eventually(lambda: f"skip: subagent {state}" in h.log())
+    assert not h.record()
+
+
+def test_lock_survives_respawn_until_sql_lease(h: Harness) -> None:
+    h.start("idle", SID)
+    h.start("busy", PODS)
+    hold = h.home / (SID + ".hold")
+    hold.touch()
+    _ = h.launch("--all")
+    eventually(lambda: "--restore" in h.record())
+    h.send("i", PODS)
+    eventually(lambda: f"{PODS} waiting for relaunch lock" in h.log())
+    eventually(lambda: (h.home / (SID + ".probed")).exists() or f"{SID} relaunched" in h.log())
+    assert f"{SID} relaunched" not in h.log()
+    assert not h.record(PODS)
+    hold.unlink()
+    eventually(lambda: f"{PODS} relaunched" in h.log())
+    assert re.findall(r"(\S+) relaunched", h.log()) == [SID, PODS]
+
+
+@pytest.mark.parametrize("mode", ["pane-reused", "pane-exec"])
+def test_refuses_to_replace_pane_running_a_new_command(h: Harness, mode: str) -> None:
+    h.start(mode)
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"]
+    child = int((h.home / "pane-child").read_text())
+    assert Path(f"/proc/{child}").exists()
+
+
+def test_dry_run_does_not_create_agentbox_scratch(h: Harness) -> None:
+    h.start("idle")
+    scratch = h.home / "uncreated-scratch"
+    h.env["AGENTBOX_SCRATCH"] = str(scratch)
+    assert "would relaunch" in h.launch(SID, "--dry-run")
+    assert not scratch.exists()
+    assert not h.pending.exists()

@@ -4,19 +4,26 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import os
 import re
 import select
 import signal
+import socket
+import stat
 import subprocess
 import sys
+import time
 from collections import Counter
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import cast
+from urllib.parse import unquote, urlsplit
 
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 FILE_ID = re.compile(r"_(" + ID.pattern + r")\.jsonl$")
@@ -155,19 +162,33 @@ def walk_error(error: OSError) -> None:
     raise error
 
 
-def too_big(path: Path, limit: int) -> bool:
-    size = path.stat().st_size
+def tree_files(path: Path) -> Iterator[Path]:
+    yield path
     tree = path.with_suffix("")
     if tree.is_symlink():
         raise ValueError("subagent directory is a symlink")
     for directory, dirs, names in os.walk(tree, onerror=walk_error) if tree.exists() else ():
-        if any((Path(directory) / name).is_symlink() for name in dirs):
+        base = Path(directory)
+        if any((base / name).is_symlink() for name in dirs):
             raise ValueError("subagent directory contains a symlink")
         for name in names:
-            size += (Path(directory) / name).stat().st_size
-            if size > limit:
-                return True
-    return size > limit
+            child = base / name
+            if not stat.S_ISREG(child.lstat().st_mode):
+                raise ValueError("subagent directory contains a non-regular file")
+            yield child
+
+
+def too_big(path: Path, limit: int) -> bool:
+    size = 0
+    for file in tree_files(path):
+        size += file.stat().st_size
+        if size > limit:
+            return True
+    return False
+
+
+def tree_snapshot(path: Path) -> dict[Path, Snapshot]:
+    return {file: snapshot(file) for file in tree_files(path) if file.suffix == ".jsonl"}
 
 
 def entry(raw: bytes) -> dict[str, object]:
@@ -283,27 +304,77 @@ def ancestors_live(pid: int) -> list[Process]:
     return chain
 
 
-def children(s: Session, pane: int) -> str:
-    node, child = s.proc.pid, None
+def child_pids(pid: int) -> set[int]:
+    result: set[int] = set()
+    for task in (PROC / str(pid) / "task").iterdir():
+        try:
+            result.update(map(int, (task / "children").read_text().split()))
+        except FileNotFoundError:
+            if task.exists():
+                raise
+    return result
+
+
+def pane_chain(s: Session, pane: int) -> list[Process]:
+    chain: list[Process] = []
+    node = s.proc.pid
     while node > 0:
         state = process(node)
-        if node == s.proc.pid and state != s.proc:
+        if not chain and state != s.proc:
             break
-        # Linux puts the children of each thread in that thread's own file.
-        # Any branch off the path from pane to omp refuses, not just known tools.
-        for task in (PROC / str(node) / "task").iterdir():
-            try:
-                ids = (task / "children").read_text().split()
-            except FileNotFoundError:
-                if task.exists():
-                    raise
-                continue
-            if any(int(pid) != child for pid in ids):
-                return "children in pane process tree"
+        chain.append(state)
         if node == pane:
-            return ""
-        child, node = node, state.parent
-    return "tmux pane no longer owns omp"
+            return chain
+        node = state.parent
+    raise ValueError("tmux pane no longer owns omp")
+
+
+def children(s: Session, pane: int) -> str:
+    chain = pane_chain(s, pane)
+    for index, node in enumerate(chain):
+        expected: set[int] = {chain[index - 1].pid} if index else set()
+        if child_pids(node.pid) - expected:
+            return "children in pane process tree"
+    return ""
+
+
+def parse_process_identity(pair: str) -> tuple[int, int]:
+    pid, start = pair.split(":")
+    return int(pid), int(start)
+
+
+def executable_identity(pid: int) -> tuple[int, int]:
+    st = (PROC / str(pid) / "exe").stat()
+    return st.st_dev, st.st_ino
+
+
+def check_vacated(encoded: str) -> bool:
+    exe, _, encoded_chain = encoded.partition(",")
+    expected_exe = parse_process_identity(exe)
+    old, *launchers = [parse_process_identity(pair) for pair in encoded_chain.split(",")]
+    if not launchers or (PROC / str(old[0])).exists():
+        return False
+    pane, start = launchers[-1]
+    # Let the original shim unwind after omp exits. An unrelated child is
+    # cause to refuse, not something we wait to kill with respawn-pane.
+    known = dict(launchers[:-1])
+    deadline = time.monotonic() + 2
+    while process(pane).start == start:
+        running = child_pids(pane)
+        if not running:
+            return process(pane).start == start and executable_identity(pane) == expected_exe
+        if time.monotonic() >= deadline:
+            return False
+        while running:
+            pid = running.pop()
+            try:
+                if pid not in known or process(pid).start != known[pid]:
+                    return False
+                running.update(child_pids(pid))
+            except FileNotFoundError:
+                continue
+        time.sleep(0.02)
+    return False
 
 
 def eligible(s: Session, limit: int) -> str:
@@ -322,6 +393,17 @@ def eligible(s: Session, limit: int) -> str:
     return ""
 
 
+def tree_work(s: Session, paths: dict[Path, Snapshot]) -> str:
+    for path in paths:
+        if path != s.path:
+            reason = turn(path)
+            if reason:
+                return f"subagent {reason} ({path.name})"
+        if ledger_pending(path, s.proc.start):
+            return ("" if path == s.path else "subagent ") + "jobs in transcript without a completion"
+    return ""
+
+
 @dataclass(frozen=True)
 class Guard:
     snap: Snapshot
@@ -333,8 +415,11 @@ def probe(s: Session) -> tuple[Guard | None, str]:
     snap = snapshot(s.path)
     pane = pane_pid(s)
     reason = turn(s.path) or screen(s) or children(s, pane)
-    if not reason and ledger_pending(s.path, s.proc.start):
-        reason = "jobs in transcript without a completion"
+    if not reason:
+        tree = tree_snapshot(s.path)
+        reason = tree_work(s, tree)
+        if not reason and tree_snapshot(s.path) != tree:
+            reason = "changed subagent transcript while checking idle"
     if not reason and owned_service(s):
         reason = "jobs (owned service)"
     if not reason and snapshot(s.path) != snap:
@@ -376,7 +461,7 @@ def wait_pid(pidfd: int, milliseconds: int) -> bool:
     return bool(poll.poll(milliseconds))
 
 
-def replace(s: Session, guard: Guard, pidfd: int) -> str:
+def replace(s: Session, guard: Guard, pidfd: int, tree: dict[Path, Snapshot]) -> str:
     assert s.path is not None
     # The final reads run under the global relaunch lock. Keep everything that
     # doesn't establish that omp is still idle out of the check-to-signal path.
@@ -389,6 +474,8 @@ def replace(s: Session, guard: Guard, pidfd: int) -> str:
         return "changed transcript since idle observation"
     if reason:
         return reason
+    if tree_snapshot(s.path) != tree:
+        return "changed transcript tree during final checks"
     if pane_pid(s) != guard.pane:
         return "pane changed since idle observation"
     reason = screen(s) or children(s, guard.pane)
@@ -427,6 +514,86 @@ def sessions(*, all_homes: bool = False) -> list[Session]:
     return sorted(result, key=lambda s: (s.sid == PODS, s.sid, s.proc.pid))
 
 
+@contextmanager
+def host_lock() -> Generator[None]:
+    # This Linux socket name is independent of HOME and XDG_RUNTIME_DIR.
+    # The kernel also drops it if a worker is killed.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
+        while True:
+            try:
+                lock.bind(f"\0omp-host-relaunch-{os.getuid()}")
+                break
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                time.sleep(0.1)
+        yield
+
+
+LEASE_QUERY = """
+BEGIN READ ONLY;
+SELECT 1 FROM public.omp_session_leases
+WHERE session_id = :'sid' AND host = :'host' AND pid = :'pid'::integer
+  AND acquired_at >= :'not_before'::bigint
+  AND abs(heartbeat_at - extract(epoch FROM clock_timestamp()) * 1000) < 30000;
+COMMIT;
+"""
+
+
+def lease_connection(route: str) -> dict[str, str]:
+    url = urlsplit(Path(route).read_text().strip())
+    if (url.scheme != "postgres" or url.hostname != "127.0.0.1" or url.port != 5432
+            or not url.username or url.password is not None or url.path != "/omp_sessions"
+            or url.query != "sslmode=disable" or url.fragment):
+        raise ValueError("replacement does not use the passwordless host session database")
+    # Libpq does not expand a URI it gets from PGDATABASE. Give it the
+    # individual fields, and don't inherit a different PostgreSQL route.
+    return {
+        "PATH": os.environ.get("PATH", os.defpath), "HOME": os.environ["HOME"],
+        "PGHOST": "127.0.0.1", "PGPORT": "5432", "PGDATABASE": "omp_sessions",
+        "PGUSER": unquote(url.username), "PGSSLMODE": "disable",
+        "PGCONNECT_TIMEOUT": "3", "PGPASSFILE": "/dev/null",
+    }
+
+
+def sql_lease(sid: str, proc: Process, timeout: float) -> bool:
+    env = environment(PROC / str(proc.pid))
+    route = env.get("OMP_SESSION_SQL_DSN_FILE")
+    if env.get("OMP_SESSION_STORAGE") != "sql" or not route:
+        return False
+    boot = next(int(line.split()[1]) for line in (PROC / "stat").read_text().splitlines() if line.startswith("btime "))
+    not_before = int((boot + proc.start / os.sysconf("SC_CLK_TCK")) * 1000)
+    result = subprocess.run(
+        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", f"sid={sid}",
+         "-v", f"host={socket.gethostname()}", "-v", f"pid={proc.pid}", "-v", f"not_before={not_before}"],
+        input=LEASE_QUERY, env=lease_connection(route),
+        text=True, capture_output=True, timeout=timeout,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "1" and process(proc.pid) == proc
+
+
+def wait_replacement(s: Session, old_pane: int) -> bool:
+    deadline = time.monotonic() + 120
+    while (remaining := deadline - time.monotonic()) > 0:
+        pane = pane_pid(s)
+        if pane == old_pane:
+            return False
+        pending = [pane]
+        while pending:
+            pid = pending.pop()
+            try:
+                candidate = process(pid)
+                if candidate.name == "omp" and candidate.start >= s.proc.start:
+                    current = identify(candidate)
+                    if (current.sid, current.server, current.pane) == (s.sid, s.server, s.pane) and sql_lease(s.sid, candidate, min(remaining, 4)):
+                        return True
+                pending.extend(child_pids(pid))
+            except (FileNotFoundError, ProcessLookupError, subprocess.TimeoutExpired):
+                continue
+        time.sleep(min(remaining, 0.25))
+    return False
+
+
 def worker(pid: int, start: int, snap: Snapshot, pane: int, hook: int, limit: int) -> None:
     if hook:
         try:
@@ -443,37 +610,13 @@ def worker(pid: int, start: int, snap: Snapshot, pane: int, hook: int, limit: in
         return
     if s.home != os.environ.get("HOME"):
         return
+    initial_tree = tree_snapshot(s.path)
     note(s.sid, "waiting for relaunch lock")
     with (requests() / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if read_request(requests() / s.sid) != (pid, start, limit):
-            return
-        if s.sid == PODS and any(ID.fullmatch(p.name) and p.name != PODS for p in requests().iterdir()):
-            note(s.sid, "skip: ordered after other requested sessions")
-            return
-        if reason := eligible(s, limit):
-            note(s.sid, f"skip: {reason}")
-            (requests() / s.sid).unlink(missing_ok=True)
-            return
-        fd = open_pid(s)
-        try:
-            # The fuller background-job read is not repeated in the final check:
-            # any write since this reading invalidates its transcript snapshot.
-            if ledger_pending(s.path, s.proc.start):
-                note(s.sid, "skip: jobs in transcript without a completion")
+        with host_lock():
+            if not perform_relaunch(s, Guard(snap, pane), initial_tree, limit):
                 return
-            if owned_service(s):
-                note(s.sid, "skip: jobs (owned service)")
-                return
-            if reason := replace(s, Guard(snap, pane), fd):
-                note(s.sid, f"skip: {reason}")
-                return
-        finally:
-            os.close(fd)
-        _ = subprocess.run(["bash", str(SCRIPTS / "agentbox"), "relaunch", "--host-respawn", s.sid,
-                            s.socket, str(s.server), s.pane, str(pane), s.cwd, s.context, str(s.path)], check=True)
-        (requests() / s.sid).unlink(missing_ok=True)
-        note(s.sid, "relaunched")
     if s.sid != PODS and (requests() / PODS).is_file():
         for last in sessions():
             request = read_request(requests() / PODS)
@@ -481,6 +624,50 @@ def worker(pid: int, start: int, snap: Snapshot, pane: int, hook: int, limit: in
                 guard, _ = probe(last)
                 if guard is not None:
                     detach(last, guard, 0, request[2])
+
+
+def perform_relaunch(s: Session, guard: Guard, tree: dict[Path, Snapshot], limit: int) -> bool:
+    assert s.path is not None
+    request = requests() / s.sid
+    if read_request(request) != (s.proc.pid, s.proc.start, limit):
+        return False
+    if s.sid == PODS and any(ID.fullmatch(p.name) and p.name != PODS for p in requests().iterdir()):
+        note(s.sid, "skip: ordered after other requested sessions")
+        return False
+    if reason := eligible(s, limit):
+        note(s.sid, f"skip: {reason}")
+        request.unlink(missing_ok=True)
+        return True
+    fd = open_pid(s)
+    try:
+        if reason := tree_work(s, tree):
+            note(s.sid, f"skip: {reason}")
+            return False
+        if owned_service(s):
+            note(s.sid, "skip: jobs (owned service)")
+            return False
+        chain = pane_chain(s, guard.pane)
+        pane_dev, pane_inode = executable_identity(guard.pane)
+        if reason := replace(s, guard, fd, tree):
+            note(s.sid, f"skip: {reason}")
+            return False
+        # The pidfd proves the exact omp whose ancestry we recorded has exited.
+        # Consume this request even if respawn fails; the old omp cannot retry it.
+        request.unlink(missing_ok=True)
+        encoded = f"{pane_dev}:{pane_inode}," + ",".join(f"{node.pid}:{node.start}" for node in chain)
+        try:
+            _ = subprocess.run(["bash", str(SCRIPTS / "agentbox"), "relaunch", "--host-respawn", s.sid,
+                                s.socket, str(s.server), s.pane, str(guard.pane), s.cwd, s.context,
+                                str(s.path), encoded], check=True, timeout=120)
+            if not wait_replacement(s, guard.pane):
+                raise ValueError("replacement omp did not confirm its SQL lease")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            note(s.sid, f"failed: {exc}")
+        else:
+            note(s.sid, "relaunched")
+        return True
+    finally:
+        os.close(fd)
 
 
 def detach(s: Session, guard: Guard, hook: int, limit: int) -> None:
@@ -585,6 +772,8 @@ def main() -> int:
     _ = targets.add_argument("--all", action="store_true", help="consider every local omp session")
     _ = parser.add_argument("--dry-run", action="store_true", help="report eligibility without writing or signaling")
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == "--check-vacated":
+            return 0 if check_vacated(sys.argv[2]) else 1
         if len(sys.argv) == 3 and sys.argv[1] == "--attention":
             try:
                 attention(sys.argv[2])

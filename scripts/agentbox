@@ -129,6 +129,13 @@ if [[ -z "${DOTFILES_DIR:-}" ]]; then
     DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
 fi
 export DOTFILES_DIR
+
+# The host relaunch CLI needs none of the box setup below, which creates scratch.
+# Keep the internal pane respawn entry on the normal dispatcher.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == relaunch && "${2:-}" != --host-respawn ]]; then
+    shift
+    exec /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" "$@"
+fi
 SRC="${AGENTBOX_SRC:-$HOME/src}"
 # `agentbox new --no-host-writes`: the box gets no writable host path at all except the ones
 # its caller names with --dir. For a harness that runs untrusted or replayed sessions with
@@ -6550,6 +6557,7 @@ move_one_omp() {
 move_respawn() {
     local sid="$1" pane="$2" cwd="$3" inner="$4" what="$5" attempt=0 err run two
     local expected_pane_pid="${6:-}" completed="agentbox new $what"
+    local expected_chain="${7:-}"
     # An interactive bash, as scripts/agent-new starts a pane: the box launcher needs the
     # session environment .bashrc sets up (shims first on PATH). The shell that stays behind is
     # what makes a box that ends leave a usable pane instead of a dead one.
@@ -6563,7 +6571,8 @@ move_respawn() {
         local run_file
         run_file=""
         if [[ -n "$expected_pane_pid" ]]; then
-            if [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]]; then
+            if [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]] ||
+                ! /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --check-vacated "$expected_chain"; then
                 echo "agentbox: pane $pane changed after omp exited; not respawned" >&2
                 return 2
             fi
@@ -6840,11 +6849,9 @@ move_target_tmux() {
 }
 
 cmd_relaunch() {
-    if [[ "${1:-}" != --host-respawn ]]; then
-        exec /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" "$@"
-    fi
+    [[ "${1:-}" == --host-respawn ]] || die "invalid relaunch operation"
     shift
-    (( $# == 8 )) || die "host relaunch received an invalid pane description"
+    (( $# == 9 )) || die "host relaunch received an invalid pane description"
     local sid="$1" socket="$2" server_pid="$3" pane="$4" pane_pid="$5" cwd="$6" context="$7" transcript="$8" inner
     MOVE_TMUX=(-S "$socket")
     move_tmux_bin "$server_pid"
@@ -6853,7 +6860,7 @@ cmd_relaunch() {
     # shellcheck disable=SC2016 # Expand HOME and the guard's status in the new pane.
     printf -v inner '"$HOME/.dotfiles/scripts/omp-session-live" --wait 60 %q >/dev/null; case $? in 1) OMP_CONTEXT=%q "$HOME/.dotfiles/shims/omp" --restore %q;; *) echo "agentbox: cannot verify the previous omp is gone" >&2;; esac' \
         "$sid" "$context" "$transcript"
-    move_respawn "$sid" "$pane" "$cwd" "$inner" "the host omp launcher" "$pane_pid"
+    move_respawn "$sid" "$pane" "$cwd" "$inner" "the host omp launcher" "$pane_pid" "$9"
 }
 
 # move_relaunch PID SID PANE CWD RESUME SPEC… [-- FLAG…]
