@@ -113,8 +113,8 @@ REAL = ("import pytest\n\n\ndef test_ok():\n    pass\n\n\n@pytest.mark.parametri
 SHADOW = "# A shadow:\nt/test_real.py::test_x[p/test_shadow.py\n"
 
 
-# A whole-file entry lets a file run no test only when a test collected from that very file skipped, and it names no
-# other test. Each case is a skip elsewhere that once met such an entry: under a path that only starts with the file's
+# A whole-file entry lets a file run no test only when the report gives that very file a skip, and it names no other
+# test. Each case is a skip elsewhere that once met such an entry: under a path that only starts with the file's
 # path (a directory `test_needs.py[x]` or `test_needs.py::x`); in another file whose test id the entry spells out, with
 # the listed file empty or skipping a test of its own; or in a test imported from the listed file into another module,
 # which junit files under the listed file. Each case checks the failures that matter, not every line.
@@ -155,8 +155,16 @@ def test_a_test_counts_for_the_file_pytest_collected_it_from(tmp_path):
     assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [f"FAIL: t/test_base.py {RAN_NONE}"]
 
 
-def test_a_report_that_does_not_say_where_tests_were_collected_is_no_pass(tmp_path):
-    r = run(tmp_path, SUITE, LISTED, ids=False)
+# Without the plugin no record says where pytest collected its test, whatever the run holds: a skip of a test, which
+# junit gives the message of a module's own skip but a `type` of its own, or an error raised setting a test up.
+@pytest.mark.parametrize("files,listed", [
+    (SUITE, LISTED),
+    ({"test_needs.py": "import pytest\n\n\ndef test_one():\n    pytest.skip('collection skipped')\n"}, WHOLE),
+    ({"test_needs.py": "import pytest\n\n\n@pytest.fixture\ndef broken():\n    raise RuntimeError('setup')\n\n\n"
+                       "def test_one(broken):\n    pass\n"}, WHOLE),
+])
+def test_a_report_that_does_not_say_where_tests_were_collected_is_no_pass(tmp_path, files, listed):
+    r = run(tmp_path, files, listed, ids=False)
     assert r.returncode == 1
     assert r.stdout.startswith("FAIL: cannot tell where pytest collected t."), r.stdout
     assert r.stdout.strip().endswith(": the report has no collected-path for it (run pytest with -p pytest_collected_ids)")

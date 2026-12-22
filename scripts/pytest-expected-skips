@@ -61,14 +61,16 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
                     f"and the report {report} is {'there' if report.is_file() else 'missing'}"]
 
     # Each test's collected file and node id. A record that pytest wrote for a whole module, because a module-level
-    # skip or an error stopped it collecting any test, carries no test of its own: it stands for its file.
+    # skip or a collection error stopped it collecting any test, carries no test of its own: it stands for its file.
+    # junit gives a module-level skip no `type`, where a test's own skip carries one, such as `pytest.skip`.
     cases: list[tuple[str, str, ET.Element | None]] = []
     for case in ET.parse(report).iter("testcase"):
         ids = {prop.get("name"): prop.get("value") or "" for prop in case.iter("property")}
-        skip = case.find("skipped")
+        skip, error = case.find("skipped"), case.find("error")
         if "collected-path" in ids and "collected-nodeid" in ids:
             path, node = ids["collected-path"], ids["collected-nodeid"]
-        elif (skip is not None and skip.get("message") == "collection skipped") or case.find("error") is not None:
+        elif ((skip is not None and skip.get("type") is None and skip.get("message") == "collection skipped")
+              or (error is not None and error.get("message") == "collection failure")):
             path = node = case.get("file") or ""
         else:
             return [], [f"FAIL: cannot tell where pytest collected {case.get('classname')}.{case.get('name')}: the "
@@ -99,7 +101,7 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         if listed_as is not None:
             errors.append(f"FAIL: {node} ran, and the skip list names it ({listed_as})")
     lines = [f"{ran[file]:5d} ran  {file}" for file in files]
-    # A whole-file entry is met only by a skip collected from that file, so a file whose entry was met skipped a test.
+    # A whole-file entry is met only by a skip the report gives that file, a module-level skip included.
     errors += [f"FAIL: {file} ran no test: it collected none, or skipped every one" for file in files
                if not ran[file] and file not in met]
     errors += [f"FAIL: the skip list names {e}, which did not skip" for e in listed if e not in met]
