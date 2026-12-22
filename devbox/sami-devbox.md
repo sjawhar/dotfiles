@@ -37,6 +37,25 @@ moves a session (step 5).
 Two steps need a person, `host` and `broker`; the provisioning script's header says what each asks
 of them.
 
+The Google Cloud devbox installer masks `networkd-dispatcher.service` so container and sandbox
+link changes do not spawn `networkctl`. On sami-devbox, the `carrier`, `degraded`, `dormant`,
+`no-carrier`, `off`, and `routable` hook directories under `/etc/networkd-dispatcher` are empty.
+Under `/usr/lib/networkd-dispatcher`, only `off.d` and `routable.d` contain a hook:
+`20-chrony-onoffline`, linked to `/usr/lib/NetworkManager/dispatcher.d/20-chrony-onoffline`.
+It runs `chronyc onoffline` on those transitions. Chrony can keep its sources online on this
+VM because its network interface and time source stay reachable.
+
+In 90-second traces on sami-devbox, 18 `networkctl` runs acquired the kernel's routing netlink
+lock (`rtnl`) 8,387 times and spent 1.13 seconds waiting for it before the mask. After the mask,
+`networkctl` acquired it zero times. Bazel sandboxes and network namespace cleanup still held
+the lock for the longest periods.
+
+`systemctl is-enabled networkd-dispatcher` should print `masked`. To undo, run
+`sudo systemctl unmask networkd-dispatcher.service`. Use a separate
+`sudo systemctl start networkd-dispatcher.service` to start it immediately. The combined
+`sudo systemctl unmask --now networkd-dispatcher.service` behaves differently across systemd
+versions. The next devbox install applies the mask again.
+
 The drill's `silence` suspends the CronJob itself (its header says what it proves and how):
 dev-sjawhar@ may get and patch `cronjobs/box-monitor` in namespace `box-monitor` and nothing else
 there (agent-infra cluster-grants, theorem-labs/agent-infra#1418). Check it with the plain form,
