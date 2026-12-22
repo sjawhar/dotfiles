@@ -89,7 +89,7 @@ jobs:
             # Tests of the omp session store against PostgreSQL. The file's skip gate needs three
             # resources this job does not provide: OMP_TEST_IMPORTER, agent-infra's omp-session-sql
             # importer, from a company repository this job has no credential for; OMP_TEST_BINARY, a
-            # pinned omp build; and OMP_TEST_DSN_FILE, a DSN for a PostgreSQL that holds the session
-            # store's tables. The gate skips every test in the file without all three, so the entry
-            # names the file. They run where all three exist.
+            # pinned omp build; and OMP_TEST_DSN_FILE, a file holding the DSN of a PostgreSQL that holds
+            # the session store's tables. The gate skips every test in the file without all three, so
+            # the entry names the file. They run where all three exist.
             scripts/tests/test_agent_session_sql_limits.py

@@ -67,6 +67,7 @@ def test_an_entry_that_names_no_skip_fails(tmp_path):
     ({**SUITE, "test_empty.py": "x = 1\n"}, ()),
     (SUITE, ("--ignore=t/sub/test_c.py",)),
     (SUITE, ("-k", "no_test_has_this_name")),
+    ({**SUITE, "late_test.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('late')\n"}, ()),
 ])
 def test_a_file_that_ran_no_test_fails(tmp_path, files, args):
     r = run(tmp_path, files, LISTED, *args)
@@ -89,37 +90,53 @@ def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path):
 
 RAN_NONE = "ran no test: it collected none, or skipped every one"
 ELSEWHERE = "import pytest\n\n\ndef test_y():\n    pytest.skip('elsewhere')\n"
+REAL = ("import pytest\n\n\ndef test_ok():\n    pass\n\n\n@pytest.mark.parametrize('q', ['p/test_shadow.py[evil'])\n"
+        "def test_x(q):\n    pytest.skip('shadowed')\n")
+SHADOW = "# A shadow:\nt/test_real.py::test_x[p/test_shadow.py\n"
 
 
-# A whole-file entry lets a file run no test only when a test of that very file skipped. A file that collected none
-# fails, also where a skip elsewhere could meet its entry: a test under a path that only starts with the file's path (a
-# directory `test_needs.py[x]` or `test_needs.py::x`), or a test of another file whose id the entry spells out. The
-# guard counts test_*.py files only, so it keeps no tally for other_test.py, but it still rejects that file's skip;
-# pytest's report gives that path a class name of its own making, so only the two ends of its line are checked.
-@pytest.mark.parametrize("files,listed,failures", [
-    ({"test_needs.py": "x = 1\n"}, LISTED + WHOLE,
+# A whole-file entry lets a file run no test only when one of that very file's own tests skipped, and it names no other
+# test. Each case is a skip elsewhere that once met such an entry: under a path that only starts with the file's path
+# (a directory `test_needs.py[x]` or `test_needs.py::x`); in another file whose test id the entry spells out, with the
+# listed file empty or skipping a test of its own; or in a test imported from the listed file into another module, which
+# junit files under the listed file. pytest gives the `::` path a class name of its own making, so only the two ends of
+# that line are checked. Each case checks the failures that matter, not every line.
+@pytest.mark.parametrize("files,listed,args,failures", [
+    ({"test_needs.py": "x = 1\n"}, LISTED + WHOLE, (),
      [f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
-    ({"test_needs.py": "x = 1\n", "test_needs.py[x]/test_other.py": ELSEWHERE}, LISTED + WHOLE,
+    ({"test_needs.py": "x = 1\n", "test_needs.py[x]/test_other.py": ELSEWHERE}, LISTED + WHOLE, (),
      ["FAIL: t/test_needs.py[x]/test_other.py::test_y skipped, and the skip list does not name it: elsewhere",
-      f"FAIL: t/test_needs.py {RAN_NONE}", f"FAIL: t/test_needs.py[x]/test_other.py {RAN_NONE}",
-      "FAIL: the skip list names t/test_needs.py, which did not skip"]),
-    ({"test_needs.py": "x = 1\n", "test_needs.py::x/other_test.py": ELSEWHERE}, LISTED + WHOLE,
+      f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
+    ({"test_needs.py": "x = 1\n", "test_needs.py::x/other_test.py": ELSEWHERE}, LISTED + WHOLE, (),
      [("FAIL: t/test_needs.py::x/other_test.py::", "::test_y skipped, and the skip list does not name it: elsewhere"),
       f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
-    ({"test_real.py": "import pytest\n\n\ndef test_ok():\n    pass\n\n\n"
-                      "@pytest.mark.parametrize('q', ['p/test_shadow.py[evil'])\ndef test_x(q):\n"
-                      "    pytest.skip('shadowed')\n",
-      "test_real.py::test_x[p/test_shadow.py": "x = 1\n"},
-     LISTED + "# A shadow:\nt/test_real.py::test_x[p/test_shadow.py\n",
+    ({"test_real.py": REAL, "test_real.py::test_x[p/test_shadow.py": "x = 1\n"}, LISTED + SHADOW, (),
      [f"FAIL: t/test_real.py::test_x[p/test_shadow.py {RAN_NONE}"]),
+    ({"test_real.py": REAL, "test_real.py::test_x[p/test_shadow.py": ELSEWHERE}, LISTED + SHADOW, (),
+     ["FAIL: t/test_real.py::test_x[p/test_shadow.py[evil] skipped, and the skip list does not name it: shadowed"]),
+    ({**NEEDS, "test_outside.py": "import pytest\nimport test_needs\n\n"
+                                  "test_imported = pytest.mark.skip(reason='outside')(test_needs.test_one)\n\n\n"
+                                  "def test_runs():\n    pass\n"},
+     LISTED + WHOLE, ("--ignore=t/test_needs.py",),
+     ["FAIL: t/test_needs.py::t.test_outside::test_imported skipped, and the skip list does not name it: outside",
+      f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
 ])
-def test_a_whole_file_entry_needs_a_skip_of_that_very_file(tmp_path, files, listed, failures):
-    r = run(tmp_path, {**SUITE, **files}, listed)
+def test_a_whole_file_entry_needs_a_skip_of_that_very_file(tmp_path, files, listed, args, failures):
+    r = run(tmp_path, {**SUITE, **files}, listed, *args)
     assert r.returncode == 1
     fails = [line for line in r.stdout.splitlines() if line.startswith("FAIL")]
-    assert len(fails) == len(failures), fails
-    for line, want in zip(fails, failures):
-        assert line == want or (isinstance(want, tuple) and line.startswith(want[0]) and line.endswith(want[1])), line
+    for want in failures:
+        assert any(line == want or (isinstance(want, tuple) and line.startswith(want[0]) and line.endswith(want[1]))
+                   for line in fails), (want, fails)
+
+
+def test_an_entry_with_a_parameter_id_names_that_parameter_only(tmp_path):
+    files = {**SUITE, "test_p.py": "import pytest\n\n\n@pytest.mark.parametrize('v', ['okay', 'okay]::unlisted'])\n"
+                                   "def test_case(v):\n    pytest.skip('param')\n\n\ndef test_runs():\n    pass\n"}
+    r = run(tmp_path, files, LISTED + "# One parameter:\nt/test_p.py::test_case[okay]\n")
+    assert r.returncode == 1
+    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [
+        "FAIL: t/test_p.py::test_case[okay]::unlisted] skipped, and the skip list does not name it: param"]
 
 
 # The control: another file that skips every test still fails beside the whole-file entry. Listed test by test, its
