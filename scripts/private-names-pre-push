@@ -7,14 +7,16 @@
 # gitleaks run reads, so a secrets scan run by hand keeps gitleaks' own rules. With no readable
 # rules file a push to that repository is refused: a check that cannot see its rules does not pass.
 #
-# `gitleaks git` reads commit patches with their file paths. `gitleaks stdin` reads the
-# scanned commits' messages and changed paths, every annotation in a pushed tag chain, and ref names.
+# `gitleaks git` reads commit patches with their file paths. `gitleaks stdin` reads ref names,
+# every tag object in a pushed tag chain (name, tagger and annotation), and for each scanned commit
+# its message, its raw headers (author, committer, encoding, any mergetag with its embedded tag,
+# and any other header) and its changed paths. Signature blocks are left out.
 # A merge only needs a patch for paths whose entries differ from every parent. Compare those
 # paths with the first parent's entries. A matching line from another parent still refuses the merge, even if public.
 # The scan excludes commits reachable from the destination's old tip or default branch.
 # A large range also tries to exclude other tracked branches whose advertised tips are local.
 # The initial range trusts local tracking refs. Further exclusions and exemptions need live tips.
-# Findings in ref names or tag annotations still refuse. A scan error always refuses.
+# Findings in ref names or tag objects still refuse. A scan error always refuses.
 # A ref whose tags end at a blob or a tree is refused: only commits are scanned.
 # `gitleaks git` can return 0 when its git process fails. Treat an ERR or FTL line as an error.
 # gitleaks always reads a .gitleaksignore at the checkout's root, and has no switch to stop it; the
@@ -26,6 +28,14 @@
 #
 # git runs it as: <hook> <remote> <url>, with one "<local ref> <local oid> <remote ref> <remote oid>"
 # line per ref on standard input.
+#
+# Threat model. The hook guards against private names in what a push sends to GitHub. It fails
+# closed on the failures real git and gitleaks produce: missing objects, nonzero exits, gitleaks
+# ERR or FTL lines, unreadable rules, a broken default ref and a cut-short update list from git.
+# It does not defend against fault injection (kernel read errors on pipes or files, files cut
+# short mid-run) or against deliberate tampering by the pusher (forged local tracking refs,
+# hand-edited reports): the pusher can already skip the hook with `git push --no-verify`, or by
+# running a git that does not load it.
 set -euo pipefail
 # Keep each parsing loop (the last pipeline stage) in this shell so its state survives.
 set +m
@@ -47,7 +57,12 @@ next_record() {
   stream_ended=0
   read -r -d "$next_record_delim" "$@" || return 1
   [[ ${!1} == "$eos" ]] || return 0
-  if ! read -r -d "$next_record_delim" next_record_rest && [[ -z $next_record_rest ]]; then
+  # Nothing may follow $eos. A read that fails without assigning its name met a read error.
+  if read -r -d "$next_record_delim" next_record_rest || [[ -n ${next_record_rest-} ]]; then
+    echo "private-names: a stream went on after its end record." >&2
+  elif [[ ! -v next_record_rest ]]; then
+    echo "private-names: a read failed after the end of a stream, so it could not be confirmed complete." >&2
+  else
     stream_ended=1
   fi
   return 1
@@ -231,12 +246,12 @@ fi
 promisor_config=$(git config --type=bool --get-regexp '^remote\..*\.promisor$') || promisor_config=
 # next_record assigns the names it is given.
 promisors=() key='' value=''
-printf '%s\n' "$promisor_config" "$eos" | while next_record $'\n' key value; do
+while next_record $'\n' key value; do
   if [[ $value == true ]]; then
     key=${key#remote.}
     promisors+=("${key%.promisor}")
   fi
-done
+done <<< "$promisor_config"$'\n'"$eos"
 ((stream_ended)) || {
   echo "private-names: could not read the promisor remotes, so nothing was sent to $shown." >&2
   exit 1
@@ -525,19 +540,49 @@ scan_patches() {
   done 3>&2
 }
 
-scan_tag_chain() {
-  local oid=$local_oid kind=$local_type field
-  while [[ $kind == tag ]]; do
-    GIT_NO_LAZY_FETCH=1 git cat-file tag "$oid" > "$scratch/tag" || return
-    awk 'message { print } /^$/ { message = 1 }' "$scratch/tag" || return
-    read -r field oid < "$scratch/tag" || return
+# Set $unsigned to TEXT without its signature blocks: a gpgsig or gpgsig-sha256 header with its
+# continuation lines, and each armored signature from its BEGIN line through its END line, also
+# inside a mergetag header, whose lines start with a space.
+signature_begin='^ ?-----BEGIN (PGP SIGNATURE|PGP MESSAGE|SIGNED MESSAGE|SSH SIGNATURE)-----$'
+signature_end='^ ?-----END (PGP SIGNATURE|PGP MESSAGE|SIGNED MESSAGE|SSH SIGNATURE)-----$'
+unsigned=''
+without_signatures() {
+  local line skip=''
+  local -a lines
+  unsigned=''
+  mapfile -t lines <<< "$1"
+  for line in "${lines[@]}"; do
+    if [[ $skip == header && $line == ' '* ]]; then continue; fi
+    if [[ $skip == armor ]]; then
+      if [[ $line =~ $signature_end ]]; then skip=''; fi
+      continue
+    fi
+    skip=''
+    if [[ $line == 'gpgsig '* || $line == 'gpgsig-sha256 '* ]]; then skip=header; continue; fi
+    if [[ $line =~ $signature_begin ]]; then skip=armor; continue; fi
+    unsigned+=$line$'\n'
+  done
+  unsigned=${unsigned%$'\n'}
+}
+
+# Follow the pushed object through its tags. Keep each tag object, with its name, tagger and
+# annotation, for the metadata scan, and set the type of the object the last tag names.
+peel_tags() {
+  local oid=$local_oid tag field
+  target_type=$local_type
+  : > "$scratch/tags" || return
+  while [[ $target_type == tag ]]; do
+    tag=$(GIT_NO_LAZY_FETCH=1 git cat-file tag "$oid") || return
+    without_signatures "$tag"
+    printf '%s\n' "$unsigned" >> "$scratch/tags" || return
+    read -r field oid <<< "$tag" || return
     [[ $field == object && -n $oid ]] || return 1
-    kind=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$oid") || return
+    target_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$oid") || return
   done
 }
 
 scan_ref_metadata() {
-  scan_tag_chain || return
+  cat "$scratch/tags" || return
   printf '%s\n%s\n' "$local_ref" "$remote_ref"
 }
 
@@ -566,6 +611,31 @@ scan_commit_messages() {
     emit_metadata_source "$commit" "$message" || return
   done || return
   ((stream_ended))
+}
+
+# Each commit's raw headers without signatures: tree, parents, author, committer, encoding, any
+# mergetag with its embedded tag, and any other header. The message reader above shows none.
+scan_commit_headers() {
+  local LC_ALL=C
+  local line oid kind size rest object n=0
+  local -a expected=("$@")
+  (($#)) || return 0
+  {
+    printf '%s\n' "$@" | in_view git --no-replace-objects cat-file --batch &&
+      printf '%s\n' "$eos"
+  } |
+  while IFS= next_record $'\n' line; do
+    read -r oid kind size rest <<< "$line" || return
+    [[ $oid == "${expected[n]-}" && $kind == commit && $size =~ ^[0-9]+$ && -z $rest ]] || return 1
+    ((n += 1))
+    IFS= read -r -N "$size" object || return
+    # cat-file ends each object with a newline of its own.
+    IFS= read -r rest || return
+    [[ -z $rest ]] || return 1
+    without_signatures "${object%%$'\n\n'*}" || return
+    emit_metadata_source "$oid" "$unsigned" || return
+  done || return
+  ((stream_ended && n == $#))
 }
 
 scan_commit_paths() {
@@ -604,6 +674,7 @@ scan_stdin_input() {
   cat "$scratch/metadata-prefix" || return
   {
     scan_commit_messages "${commits[@]}" || return
+    scan_commit_headers "${commits[@]}" || return
     scan_commit_paths "${patches[@]}"
   } 3> "$scratch/metadata-sources"
 }
@@ -669,14 +740,19 @@ scan_metadata() {
 
 zero=$(git hash-object --stdin < /dev/null | tr '[:xdigit:]' 0)
 finding=0 failed=0
-default_loaded=0 default_tip='' update=''
+default_loaded=0 default_tip='' update='' target_type=''
+# Save git's update list first: a loop that stops reading a pipe early makes its producer fail.
 {
   cat || {
     echo "private-names: could not read the push updates for $shown, so nothing was sent." >&2
     exit 1
   }
   printf '%s\n' "$eos"
-} | while IFS= next_record $'\n' update; do
+} > "$scratch/updates" || {
+  echo "private-names: could not save the push updates for $shown, so nothing was sent." >&2
+  exit 1
+}
+while IFS= next_record $'\n' update; do
   # A last update with no line end runs into the end-of-stream record.
   if [[ $update == *"$eos" ]]; then
     echo "private-names: the last push update for $shown has no line end, so nothing was sent." >&2
@@ -722,19 +798,16 @@ default_loaded=0 default_tip='' update=''
     exit 1
   }
   # Only commits are scanned, so a blob or a tree, named directly or through tags, is refused.
-  target_type=$local_type
-  if [[ $local_type == tag ]]; then
-    target_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$local_oid^{}") || {
-      echo "private-names: could not read the object $local_ref points to, so nothing was sent to $shown." >&2
-      exit 1
-    }
-  fi
+  peel_tags || {
+    echo "private-names: could not read the tags $local_ref points through, so nothing was sent to $shown." >&2
+    exit 1
+  }
   if [[ $target_type != commit ]]; then
     echo "private-names: $local_ref points to a $target_type, not a commit; only commits are scanned, so nothing was sent to $shown." >&2
     exit 1
   fi
   commits=() patches=() pairs=() merges=()
-  printf '%s\n' "$sent" "$eos" | while next_record $'\n' commit first second _; do
+  while next_record $'\n' commit first second _; do
     [[ -n $commit ]] || continue
     commits+=("$commit")
     if [[ -n $second ]]; then
@@ -743,7 +816,7 @@ default_loaded=0 default_tip='' update=''
       patches+=("$commit")
       pairs+=("$commit${first:+ $first}")
     fi
-  done || exit 1
+  done <<< "$sent"$'\n'"$eos"
   ((stream_ended)) || {
     echo "private-names: could not read the commits $local_ref would send, so nothing was sent to $shown." >&2
     exit 1
@@ -756,7 +829,7 @@ default_loaded=0 default_tip='' update=''
   fi
   scan_patches "${patches[@]}"
   scan_metadata
-done
+done < "$scratch/updates"
 ((stream_ended)) || {
   echo "private-names: could not read the push updates for $shown, so nothing was sent." >&2
   exit 1

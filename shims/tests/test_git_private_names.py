@@ -413,6 +413,76 @@ class PrivateNamesPushTest(BoundedTestCase):
                 absent = self.run_command("git", f"--git-dir={self.remote}", "cat-file", "-e", blob)
                 self.assertNotEqual(absent.returncode, 0, "the canary blob reached the remote")
 
+    def test_a_private_name_in_a_commit_or_tag_header_refuses_the_push(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        commit = 'git -c commit.gpgSign=false commit -q --allow-empty -m "Clean message"'
+        cases = {
+            "author": ("refs/heads/header-author",
+                       commit + ' --author="zebracorn-fixture <author@example.com>"'),
+            "committer": ("refs/heads/header-committer",
+                          "GIT_COMMITTER_EMAIL=zebracorn-fixture@example.com " + commit),
+            "encoding": ("refs/heads/header-encoding",
+                         commit.replace("git -c", "git -c i18n.commitEncoding=zebracorn-fixture -c", 1)),
+            # A merge of a signed tag copies the tag, annotation included, into a mergetag header.
+            "mergetag": ("refs/heads/header-mergetag",
+                         'key="$TMPDIR/header-tag-key"\n'
+                         + 'ssh-keygen -q -t ed25519 -N "" -f "$key"\n'
+                         + 'git switch -qc header-side\n'
+                         + 'git -c commit.gpgSign=false commit -q --allow-empty -m "Side change"\n'
+                         + 'git -c gpg.format=ssh -c "user.signingkey=$key" tag -s -m "zebracorn-fixture" header-signed\n'
+                         + 'git switch -q header-mergetag\n'
+                         + 'git -c commit.gpgSign=false merge -q --no-ff -m "Clean merge" header-signed\n'
+                         + 'git tag -d header-signed > /dev/null'),
+            "tag name": ("refs/tags/clean-name",
+                         'printf "object %s\\ntype commit\\ntag zebracorn-fixture\\n%s\\n\\nClean annotation\\n" \\\n'
+                         + '    "$(git rev-parse HEAD)" "tagger Fixture <fixture@example.com> 1700000000 +0000" |\n'
+                         + '    git mktag | xargs git update-ref refs/tags/clean-name'),
+            "tagger": ("refs/tags/tagger-tag",
+                       'GIT_COMMITTER_NAME=zebracorn-fixture'
+                       + ' git -c tag.gpgSign=false tag -a -m "Clean annotation" tagger-tag'),
+        }
+        for field, (ref, command) in cases.items():
+            with self.subTest(field=field):
+                _ = self.ok("git", "switch", "-qC", f"header-{field.replace(' ', '-')}", base)
+                _ = self.ok("bash", "-ec", command, f"header-{field}")
+                refused = self.run_command("git", "push", "origin", f"{ref}:{ref}")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
+                absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", ref)
+                self.assertEqual(absent.returncode, 2, absent.stderr)
+
+    def test_signature_blocks_are_left_out_of_the_metadata_scan(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok(
+            "bash", "-ec",
+            'key="$TMPDIR/signing-key"\n'
+            + 'ssh-keygen -q -t ed25519 -N "" -f "$key"\n'
+            + 'sign() { git -c gpg.format=ssh -c "user.signingkey=$key" "$@"; }\n'
+            + 'git switch -qc signed-side\n'
+            + 'sign -c commit.gpgSign=true commit -q --allow-empty -m "Signed side"\n'
+            + 'sign -c tag.gpgSign=false tag -s -m "Signed annotation" signed-tag\n'
+            + 'git switch -q main\n'
+            + 'sign -c commit.gpgSign=true merge -q --no-ff -m "Signed merge" signed-tag',
+            "signed-history",
+        )
+        self.intercept_scan_command("gitleaks", '''
+if [ "$1" = stdin ]; then
+    input=$(mktemp "$TMPDIR/metadata-input.XXXXXX") || exit 70
+    cat > "$input" || exit 70
+    exec "$real" "$@" < "$input"
+fi
+''')
+        _ = self.ok("git", "push", "origin", "main", "refs/tags/signed-tag")
+        inputs = "".join(path.read_text(encoding="utf-8") for path in self.tmpdir.glob("metadata-input.*"))
+        for kept in ("\ntag signed-tag\ntagger ", "\nmergetag object ", "\n tag signed-tag\n tagger ", "\nauthor "):
+            self.assertIn(kept, inputs)
+        self.assertNotIn("SIGNATURE-----", inputs)
+        self.assertNotIn("\ngpgsig", inputs)
+
     def test_a_local_replace_ref_cannot_hide_the_pushed_history(self) -> None:
         self.install_rules()
         base = self.commit("public base")
@@ -983,6 +1053,56 @@ read() {
                 self.assertNotEqual(refused.returncode, 0, refused.stderr)
                 self.assertIn(message, refused.stderr)
                 self.assert_remote_absent(f"read-error-{n}")
+
+    def test_a_read_error_after_an_end_record_refuses_with_a_diagnostic(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.commit("clean change")
+        self.use_hook_environment('''
+read() {
+    if [[ ${@: -1} == next_record_rest ]]; then
+        : > "$TMPDIR/read-after-end-failed"
+        builtin read "$@" < "$TMPDIR"
+        return
+    fi
+    builtin read "$@"
+}
+''')
+        refused = self.run_command("git", "push", "origin", "main")
+        self.assertTrue((self.tmpdir / "read-after-end-failed").is_file(), refused.stderr)
+        self.assertIn("read error: 0: Is a directory", refused.stderr)
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn("a read failed after the end of a stream", refused.stderr)
+        self.assertNotIn("unbound variable", refused.stderr)
+        self.assert_remote_tip(base)
+
+    def test_a_read_error_in_the_update_loop_says_nothing_was_sent(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.commit("clean change")
+        self.use_hook_environment('''
+# Keep git's update list open for three seconds. The update loop's first read waits one second,
+# long enough for the list to be copied, then fails, so the loop stops reading before anything
+# that would still be written after the list.
+exec < <(command cat; sleep 3)
+read() {
+    if [[ ${@: -1} == update ]]; then
+        sleep 1
+        : > "$TMPDIR/update-read-failed"
+        builtin read "$@" < "$TMPDIR"
+        return
+    fi
+    builtin read "$@"
+}
+''')
+        refused = self.run_command("git", "push", "origin", "main")
+        self.assertTrue((self.tmpdir / "update-read-failed").is_file(), refused.stderr)
+        self.assertIn("read error: 0: Is a directory", refused.stderr)
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn(f"could not read the push updates for {self.remote}, so nothing was sent", refused.stderr)
+        self.assert_remote_tip(base)
 
     def test_git_refuses_private_content_and_pushes_clean_content_with_local_hook(self) -> None:
         self.install_rules()
