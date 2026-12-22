@@ -237,6 +237,14 @@ fails its floors or freshness stops the step; a root setting that is not an abso
 directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
 a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
 
+A directory marked as possibly partially removed stays quarantined. On the next run, a fresh process
+scan and the usual hold and mount checks must clear it before removal resumes.
+The staged name records which step owns the directory and, for a Bazel output base, the location
+of its server PID file within the directory. Recovery uses that record even if the configured roots
+change. For an older name without that record, recovery checks only the directory's own
+`server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
+quarantined without blocking recovery of other directories.
+
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
 `docker builder prune` walks every build record and takes tens of seconds even when it frees nothing.
@@ -272,6 +280,20 @@ the session is still alive, not by age. Run it with `--dry-run` first.
 A `--disk_cache` directory a repository's `.bazelrc` names, or an output base it moves with
 `--output_user_root` or `--output_base`, is outside the roots above: point `AGENT_CLEAN_BAZEL_ROOTS`
 at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header names the settings).
+
+Use `--bazel-workers=N` with `--apply bazel` to set how many separate Bazel directories can be
+removed at the same time (1–16, default 1). Bazel removal workers run at nice 19 and I/O scheduling
+class idle; if either priority cannot be set, the run logs it once and continues. Use
+`--bazel-batch=N` to set how many directories are staged before each batch's first process scan
+(1–200; the default is the shared batch setting). Workers check the process scan's age and the
+Bazel server again before changing permissions or removing a directory. The cleaner puts back a
+directory the worker refuses before removal. The workers share the run's lock and deadline. If the
+deadline expires, the cleaner sends `SIGKILL` to each worker group and waits at most one second for
+the workers to exit. It leaves partial removals quarantined. A command still in the kernel keeps the
+lock until it exits.
+If the cleaner cannot track a worker, it stops without running later cleanup steps.
+When using these options, the cleaner reports how many directories it staged or resumed and removed
+in each batch. Neither option changes the dry run.
 
 ## Every 6 hours, as root (`agent-clean.timer`)
 
@@ -339,11 +361,10 @@ stopped, with what is left of the budget (it holds no handle in the folder while
 directory it stopped in is listed again, the names it had looked at passed over). A directory goes only after a read begun after its move
 and still within the guard age when its `rm` starts: 60 s, or the first read's time and half again
 plus 10 s when that is longer. A run stopped in between (systemd's SIGTERM, an error) moves back
-each directory it has not decided before it ends. Right before its `rm` a staged directory takes a
-name that says its `rm` began (`<pid>.removing-<random>.<path>`): a run that ends during the `rm`
-leaves it so, and the next removing run finishes removing it, with no walk and no read of `/proc`,
-never moving part of a tree back; it moves back anything else left staged. The step says the age it
-uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
+each directory it has not decided before it ends. Before removal, the cleaner marks the staged
+name with `removing-`. A later run checks marked entries again before resuming removal and never
+moves a possibly partial tree back. It moves back anything else left staged. The step says the guard
+age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if
