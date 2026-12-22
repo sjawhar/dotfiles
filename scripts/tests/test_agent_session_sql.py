@@ -37,6 +37,12 @@ def launch(tmp_path: Path) -> Fixture:
     executable(scripts / "agent-secrets-session", '#!/bin/bash\nexec "$@"\n')
     executable(tmp_path / "bin/logger", "#!/bin/sh\nexit 0\n")
     executable(tmp_path / "bin/systemctl", "#!/bin/sh\nexit 1\n")
+    executable(tmp_path / "bin/systemd-run", '''#!/bin/bash
+printf '%s\\n' "$@" >"$ROWS.scope"
+while [[ "$1" != -- ]]; do shift; done
+shift
+exec "$@"
+''')
     executable(tmp_path / "bin/curl", '#!/bin/sh\n[ -n "$DSN_ACCOUNT" ] && printf "%s\\n" "$DSN_ACCOUNT"\n')
     executable(scripts / "omp-session-live", '''#!/bin/bash
 if [[ "${1:-}" == --list ]]; then
@@ -52,15 +58,23 @@ printf '%s\\0' "$@" >"$ROWS.argv"
     executable(tmp_path / "bin/psql", '''#!/usr/bin/python3
 import hashlib, json, os, re, sys
 from pathlib import Path
-query = sys.stdin.read()
 table = Path(os.environ['ROWS'])
+if '-Xq' in sys.argv:
+    import stat
+    with table.with_name('spool-events').open('a') as events:
+        events.write(f"database input is a regular file: {stat.S_ISREG(os.fstat(0).st_mode)}\\n")
+scripts = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == '-f']
+query = ''.join(sys.stdin.read() if name == '-' else Path(name).read_text() for name in scripts)
 rows = json.loads(table.read_text())
 if 'SELECT json_build_array' in query and 'sha256(' not in query:
     with table.with_name('reads.log').open('a') as log:
         log.write('read\\n')
 if 'INSERT INTO public.omp_session_files' in query:
-    inserts = re.findall(r"VALUES \\('([^']+)', '', (\\d+), 0\\)", query)
+    inserts = re.findall(r"\\('([^']+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest'\\)", query)
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
+    assert query.count('COPY public.omp_session_files_parts') == 1
+    assert query.count('INSERT INTO public.omp_session_files (') == 1
+    assert query.count('sha256(') == 1
     if root := os.environ.get('RACE_ROOT'):
         alias, sid = os.environ["RACE_ALIAS"], os.environ["RACE_SID"]
         assert root == inserts[-1][0]
@@ -120,12 +134,19 @@ else:
     importer.parent.mkdir(parents=True)
     _ = importer.write_text('''import json
 from pathlib import Path
+import os
 PINNED_BEGIN = "BEGIN;\\n"
 def header_session_id(path):
     return json.loads(Path(path).read_text().splitlines()[0])["id"]
+def title_of(head):
+    return None, None
 def write_import_script(stream, path, size, mtime_ms):
-    assert PINNED_BEGIN == "" and size == Path(path).stat().st_size
-    stream.write("DO $$ BEGIN END $$;\\nCOMMIT;\\n")
+    assert size == Path(path).stat().st_size
+    with Path(os.environ["ROWS"]).with_name("spool-events").open("a") as events:
+        events.write("prepared transcript\\n")
+    stream.write("COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\\n")
+    stream.write(f"{path}\\t0\\tfixture\\n")
+    stream.write("\\\\.\\n")
     return "verified-digest", size, 0
 ''')
     env = {
@@ -145,6 +166,23 @@ def write_import_script(stream, path, size, mtime_ms):
 
     return run, dsn, transcript, child, rows, importer
 
+
+def test_tree_is_prepared_before_sql_starts(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run("check-tree", str(transcript))
+    assert got.returncode == 0, got.stderr
+    assert rows.with_name("spool-events").read_text().splitlines() == [
+        "prepared transcript", "prepared transcript", "database input is a regular file: True",
+    ]
+
+
+def test_import_uses_a_weighted_user_scope(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run("check-tree", str(transcript))
+    assert got.returncode == 0, got.stderr
+    scope = rows.with_suffix(".json.scope")
+    assert scope.is_file(), "import did not start a transient user scope"
+    assert scope.read_text().splitlines()[:5] == ["--user", "--scope", "--quiet", "-p", "CPUWeight=1000"]
 
 def test_fresh_launch_uses_box_account_route(launch: Fixture) -> None:
     run, dsn, *_ = launch
