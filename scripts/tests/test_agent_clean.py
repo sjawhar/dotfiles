@@ -7278,19 +7278,39 @@ class InProcess(unittest.TestCase):
         # group of its own, killed whole at its end: nothing of it is left here, nor running.
         reader, marks = self.stuck_reader()
 
-        def holding_args(pid_dir: str) -> Any:  # read here, a read holding an fd when its end comes
-            _ = os.open("/", os.O_RDONLY)
-            time.sleep(3)
-            return []
+        # A new Popen can collect a prior test's child and close its pipes. Measure where there
+        # are no earlier children, and compare descriptor identities, not just their count.
+        check = """
+import os, runpy, sys, time
 
-        fds = len(os.listdir("/proc/self/fd"))
-        began = time.monotonic()
-        with mock.patch.object(self.m, "READER", reader, create=True), mock.patch.object(self.m, "GUARD_SECONDS", 1), \
-                mock.patch.object(self.m, "walked_args", side_effect=holding_args), contextlib.redirect_stdout(io.StringIO()):
-            scan = self.m.scan_processes()
-        self.assertLess(time.monotonic() - began, 3)
-        self.assertTrue(any("ran past" in problem for problem in scan.problems), scan.problems)
-        self.assertEqual(len(os.listdir("/proc/self/fd")), fds, "the read left fds in this process")
+scan_processes = runpy.run_path(sys.argv[1])["scan_processes"]
+
+def holding_args(pid_dir):
+    os.open("/", os.O_RDONLY)
+    time.sleep(3)
+    return []
+
+def descriptors():
+    found = {}
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            found[fd] = os.readlink(f"/proc/self/fd/{fd}")
+        except FileNotFoundError:
+            pass  # the descriptor used by listdir itself is already closed
+    return found
+
+scan_processes.__globals__.update(READER=sys.argv[2:], GUARD_SECONDS=1, walked_args=holding_args)
+before = descriptors()
+began = time.monotonic()
+scan = scan_processes()
+after = descriptors()
+assert time.monotonic() - began < 3, "the read ran too long"
+assert any("ran past" in problem for problem in scan.problems), scan.problems
+assert after == before, f"the read changed parent fds: before={before}, after={after}"
+"""
+        checked = subprocess.run([sys.executable, "-I", "-c", check, str(SCRIPT), *reader],
+                                 capture_output=True, text=True, timeout=CHILD_SECONDS, check=False)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         self.assertTrue((marks / "reader").exists() and (marks / "kid").exists(), "the read did not run in a child")
         # communicate() waits for the reader, not for its child to stop after SIGKILL.
         deadline = time.monotonic() + 5
