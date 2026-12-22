@@ -13,8 +13,9 @@
 # signatures, and the message as stored) and its changed paths, tree entries included, for merges
 # too. Each line reaches gitleaks byte for byte: objects pass through files, never through Bash
 # variables, which drop NUL bytes. Gitleaks 8.30.1 cuts its stdin into chunks and can cut inside a
-# line, so each gitleaks run gets lines that it reads whole (split_metadata); a line over 24,000
-# bytes never reaches it and counts as a finding instead. `gitleaks git` reads each added hunk whole.
+# line, so each gitleaks run gets lines that it reads whole (split_metadata); a line of 75,000
+# bytes or more never reaches it and counts as a finding instead. `gitleaks git` reads each added
+# hunk whole.
 # Each stdin input also starts with 100,000 newlines, so gitleaks' file-type check sees no pushed
 # byte and cannot take the input for a binary file and skip it.
 # A merge only needs a patch for paths whose entries differ from every parent. Compare those
@@ -22,8 +23,9 @@
 # The scan excludes only commits the destination is known to hold: those reachable from the
 # remote oids in git's update lines, which git read from the live remote for this push, and,
 # for a range of 33 commits or more, from the destination's branch tips as the one live lookup
-# reports them. A tip held here counts; the default branch's tip, when this clone lacks it, is
-# fetched (commits only) into a repository of the scan's own, and a failed fetch refuses the push.
+# reports them. A tip held here counts; when this clone lacks the tip of the branch the
+# destination's HEAD names, that branch is fetched by name (commits only) into a repository of the
+# scan's own, the tip the fetch returns counts instead, and a failed fetch refuses the push.
 # Local tracking refs and the default ref are never read: they can be stale after a remote branch
 # was deleted, or forged. A finding is exempt only in a commit that one of those live tips reaches.
 # A push by URL gets the same live evidence.
@@ -48,7 +50,12 @@
 # files, files cut short mid-run) or against deliberate tampering by the pusher (hand-edited
 # reports or binaries): the pusher can already skip the hook with `git push --no-verify`, or by
 # running a git that does not load it. Rules must match within one line; the scanner may split
-# its input between any two lines.
+# its input between any two lines. Known limit: `gitleaks git` reads each hunk's added lines as one
+# fragment. In a file that holds a line a rule's allowlist accepts (an exact identity line) and
+# that line ends with a name, the rule's match can take the newline after it, so a name at the
+# start of the next line loses the boundary character it needs and goes unreported. That takes
+# deliberately crafted file content, so it falls under the tampering exclusion; the metadata scan
+# puts an empty line between its lines and has no such limit.
 set -euo pipefail
 # Keep each parsing loop (the last pipeline stage) in this shell so its state survives.
 set +m
@@ -144,11 +151,13 @@ read_live_refs() {
     git ls-remote --symref "$proof_url" HEAD 'refs/heads/*'
 }
 
-# Fetch one live tip's history, commits only, from the destination into fetched.git, then let the
-# live walks read it. fetched.git reads no local objects while it fetches: from git 2.48, a fetch
-# from a promisor remote copies every local object its commits link to into its own pack.
-fetch_live_tip() {
-  local timer
+# Fetch the history of one live branch, by name and commits only, from the destination into
+# fetched.git, then let the live walks read it. Print the tip the fetch returned: the branch may
+# have moved since the lookup, and only what the destination holds now counts. fetched.git reads no
+# local objects while it fetches: from git 2.48, a fetch from a promisor remote copies every local
+# object its commits link to into its own pack.
+fetch_live_branch() {
+  local timer tip
   timer=$(command -v timeout || command -v gtimeout) || return
   in_fetched git init -q --bare --template= --initial-branch=fetched --object-format="$object_format" || return
   in_fetched git config core.repositoryformatversion 1 || return
@@ -158,30 +167,33 @@ fetch_live_tip() {
   in_fetched git config remote.destination.partialclonefilter tree:0 || return
   in_fetched env -u GIT_SSL_NO_VERIFY GIT_TERMINAL_PROMPT=0 "$timer" --kill-after=1s 60s \
     git fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance --recurse-submodules=no \
-    --filter=tree:0 destination "$1" || return
-  [[ $(in_fetched git cat-file -t "$1") == commit ]] || return 1
-  printf '%s\n' "$fetched_repo/objects" >> "$live_repo/objects/info/alternates"
+    --filter=tree:0 destination "+$1:refs/live/fetched" || return
+  tip=$(in_fetched git rev-parse --verify --quiet 'refs/live/fetched^{commit}') || return
+  printf '%s\n' "$fetched_repo/objects" >> "$live_repo/objects/info/alternates" || return
+  printf '%s\n' "$tip"
 }
 
 # The push's one live lookup, made the first time a large range or a finding needs it. live-held
-# lists "<oid> <branch>" for each live tip held here as a commit, the default branch's tip
-# included once fetched, and live-excludes the same tips as "^<oid>". Walks over them run in
-# live.git, which reads this clone's objects and the fetched ones. A failed or malformed lookup
-# leaves no live tip, so a large range is scanned whole and a finding is not exempt; a failed
-# fetch refuses the push.
+# lists "<oid> <branch>" for each live branch tip held here as a commit, the fetched default
+# branch included, and live-excludes the same tips as "^<oid>". Walks over them run in live.git,
+# which reads this clone's objects and the fetched ones. A failed or malformed lookup leaves no
+# live tip, so a large range is scanned whole and a finding is not exempt; a failed fetch refuses
+# the push.
 live=untried
 load_live_tips() {
-  local default_tip default_branch
+  local default_branch default_tip
   if [[ $live == untried ]]; then
     live=failed
-    : > "$scratch/live-refs" && : > "$scratch/live-head" && : > "$scratch/live-head-branch" || return
+    : > "$scratch/live-refs" && : > "$scratch/live-head-branch" || return
     read_live_refs > "$scratch/live-lookup" || return
-    # The patterns also match other refs, such as a tag named refs/heads/x; only HEAD and branches count.
+    # Each line must be "<oid><TAB><ref>" with a full object ID, or "ref: <target><TAB><ref>";
+    # anything else rejects the lookup. Kept: the refs/heads/ rows, and the target HEAD's symref
+    # names. Ignored: HEAD's own row and every other ref the patterns match, such as a tag named
+    # refs/tags/refs/heads/x or refs/tags/HEAD, and the symrefs of refs other than HEAD.
     awk -F '\t' -v width="${#zero}" -v dir="$scratch" '
       NF != 2 { exit 1 }
-      $1 ~ /^ref: refs\/heads\// { if ($2 == "HEAD") print substr($1, 6) > (dir "/live-head-branch"); next }
+      $1 ~ /^ref: / { if ($2 == "HEAD") print substr($1, 6) > (dir "/live-head-branch"); next }
       $1 !~ /^[0-9a-f]+$/ || length($1) != width { exit 1 }
-      $2 == "HEAD" { print $1 > (dir "/live-head"); next }
       $2 ~ /^refs\/heads\// { print $1, $2 > (dir "/live-refs") }
     ' "$scratch/live-lookup" || return
     awk '{ print $1 }' "$scratch/live-refs" |
@@ -193,17 +205,20 @@ load_live_tips() {
     in_live git init -q --bare --template= --initial-branch=live --object-format="$object_format" || return
     cp "$view/objects/info/alternates" "$live_repo/objects/info/alternates" || return
     if [[ -f $view/shallow ]]; then cp "$view/shallow" "$live_repo/shallow" || return; fi
-    default_tip=$(< "$scratch/live-head") && default_branch=$(< "$scratch/live-head-branch") || return
-    if [[ -n $default_tip ]] &&
-      ! awk -v tip="$default_tip" '$1 == tip { found = 1 } END { exit !found }' "$scratch/live-held"; then
+    # The default branch is the branch row HEAD names. A HEAD that is detached, or names a ref
+    # outside the branch table, names no branch, and nothing is fetched.
+    default_branch=$(< "$scratch/live-head-branch") || return
+    if [[ $default_branch == refs/heads/* ]] &&
+      awk -v branch="$default_branch" '$2 == branch { found = 1 } END { exit !found }' "$scratch/live-refs" &&
+      ! awk -v branch="$default_branch" '$2 == branch { found = 1 } END { exit !found }' "$scratch/live-held"; then
       # This clone's copy of the default branch is behind the destination's, or missing.
-      if ! fetch_live_tip "$default_tip"; then
+      if ! default_tip=$(fetch_live_branch "$default_branch"); then
         live=fetch-failed
-        echo "private-names: could not fetch the live tip of ${default_branch:-HEAD} from $shown, so the push cannot be checked against what $shown already holds." >&2
+        echo "private-names: could not fetch the live tip of $default_branch from $shown, so the push cannot be checked against what $shown already holds." >&2
         echo "private-names: run \`git fetch\` of the default branch, then push again." >&2
         return 1
       fi
-      printf '%s %s\n' "$default_tip" "${default_branch:-HEAD}" >> "$scratch/live-held" || return
+      printf '%s %s\n' "$default_tip" "$default_branch" >> "$scratch/live-held" || return
     fi
     awk '!seen[$1]++ { print "^" $1 }' "$scratch/live-held" > "$scratch/live-excludes" || return
     live=ready
@@ -626,41 +641,25 @@ scan_commit_objects() {
   metadata_line=$(< "$scratch/object-next-line")
 }
 
-# Each changed path, tree entries included, so a directory's own name is scanned too. KIND is
-# "plain" for commits with one parent or none, or "merge" for merges, whose combined diff lists
-# the paths that differ from every parent.
+# Each changed path, tree entries included, so a directory's own name is scanned too. One raw
+# stream frames root, plain and merge commits alike: a commit's ID, then a ":" record and its path
+# for each change. A merge's combined records list the paths that differ from every parent.
 scan_commit_paths() {
-  local kind=$1 commit='' path='' first=0
-  local -a combined=()
-  shift
+  local commit='' record path
   (($#)) || return 0
-  if [[ $kind == merge ]]; then combined=(-c); fi
   {
     printf '%s\n' "$@" |
-      in_view git --no-replace-objects diff-tree --stdin --root "${combined[@]}" -r -t --name-only --no-color -z \
-        --format='tformat:%x00%H' &&
+      in_view git --no-replace-objects diff-tree --stdin --root -c --always --raw -r -t -z --no-renames \
+        --no-abbrev --no-color &&
       printf '%s\0' "$eos"
   } |
-  while IFS= next_record '' path; do
-    if [[ -z $path ]]; then
-      IFS= read -r -d '' commit || return
-      [[ $commit =~ ^[0-9a-f]+$ && ${#commit} == "${#zero}" ]] || return 1
-      first=1
-      if [[ $kind == merge ]]; then
-        # Combined output ends the commit header with a NUL instead of a newline.
-        IFS= read -r -d '' path || return
-        [[ -z $path ]] || return 1
-        first=0
-      fi
+  while IFS= next_record '' record; do
+    if [[ $record != :* ]]; then
+      [[ $record =~ ^[0-9a-f]+$ && ${#record} == "${#zero}" ]] || return 1
+      commit=$record
       continue
     fi
-    [[ -n $commit ]] || return 1
-    if ((first)); then
-      # Git separates the commit header from its first path with one newline.
-      [[ $path == $'\n'* ]] || return 1
-      path=${path#$'\n'}
-      first=0
-    fi
+    [[ -n $commit ]] && IFS= read -r -d '' path || return
     emit_metadata_source "$commit" "$path" || return
   done || return
   ((stream_ended))
@@ -683,8 +682,7 @@ scan_stdin_input() {
   {
     scan_commit_messages "${commits[@]}" || return
     scan_commit_objects "${commits[@]}" || return
-    scan_commit_paths plain "${patches[@]}" || return
-    scan_commit_paths merge "${merges[@]}"
+    scan_commit_paths "${commits[@]}"
   } 3> "$scratch/metadata-sources"
 }
 
@@ -710,11 +708,17 @@ line_owners() {
 classify_metadata_findings() {
   local owners owner
   [[ -s $scratch/metadata-findings ]] || return 1
-  # A run's line L is body line run_first + L - 100,002: each run starts with the lead-in and one
-  # empty line.
+  # A run's content lines are its odd lines after the lead-in and one empty line, so run line L is
+  # content line (L - 100,002) / 2 of the run: body line run_first + (L - 100,002) / 2. Gitleaks
+  # reports a match on its own line, never on an empty one; a match it reports on an empty line
+  # belongs to no source.
   owners=$(awk -v guard="$type_guard" -v first="$run_first" '
-    NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $1 <= guard + 1 || $2 < $1 { print 0, 0; next }
-    { print first + $1 - guard - 2, first + $2 - guard - 2 }
+    {
+      a = $1 - guard - 1
+      b = $2 - guard - 1
+    }
+    NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || a < 1 || b < a || a % 2 == 0 || b % 2 == 0 { print 0, 0; next }
+    { print first + (a - 1) / 2, first + (b - 1) / 2 }
   ' "$scratch/metadata-findings" | line_owners) || return
   [[ -n $owners ]] || return 1
   printf '%s\n' "$owners" "$eos" | while IFS= next_record $'\n' owner; do
@@ -732,10 +736,13 @@ classify_metadata_findings() {
 # cut: each gitleaks run reads the lead-in, which its first read takes whole, then one newline and
 # whole body lines of at most 75,000 bytes together, which its second read takes whole with a
 # quarter to spare. The newline gives a run's first line the character before it that a rule such
-# as `[^[:alnum:]]name` needs; the lead-in ends in the first read's fragment. A line of 75,000 bytes
-# or more cannot fit a run: it never reaches gitleaks, its run holds an empty line in its place, so
-# every later line keeps its number, and long-lines records it as a finding in its commit, or a
-# refusal in a tag.
+# as `[^[:alnum:]]name` needs; the lead-in ends in the first read's fragment. Within a run an empty
+# line separates each line from the next, so no two lines share a boundary character: a rule that
+# matches across a line end cannot lose a name at the start of the line after one its allowlist
+# accepts. Those empty lines count toward the 75,000 bytes. A line of 75,000 bytes or more cannot
+# fit a run: it never reaches gitleaks, its run holds an empty line in its place, so every later
+# line keeps its number, and long-lines records it as a finding in its commit, or a refusal in a
+# tag.
 run_bytes=75000
 max_line=$((run_bytes - 1))
 split_metadata() {
@@ -750,11 +757,14 @@ split_metadata() {
         line = ""
       }
       size = length(line) + 1
-      if (!runs || used + size > limit) {
+      if (!runs || used + 1 + size > limit) {
         if (runs) close(file)
         file = dir "/run." ++runs
         used = 0
         print runs, FNR > (dir "/run-starts")
+      } else {
+        print "" > file
+        used += 1
       }
       print line > file
       used += size
