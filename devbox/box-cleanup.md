@@ -91,9 +91,10 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   give back;
 - **a named Docker volume**, and an anonymous one that a container, running or stopped, uses.
 
-**Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
-it was about, and the run exits 1. What processes hold is read for this user's processes from
-`/proc`; run as root, that one read covers every process in every container too. A container's
+**Unreadable checks fail closed.** A check that fails, or an answer it cannot read whole, keeps the
+thing it was about, and the run exits 1. A process whose maps race on every attempt is handled as
+unsettled below. What processes hold is read for this user's processes from `/proc`; run as root,
+that one read covers every process in every container too. A container's
 process names its paths as its mount namespace sees them, so each is also held at the host path that
 namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
 process names is looked up through its own root. Every `openat2` lookup the kernel answers with
@@ -125,26 +126,30 @@ makes the read incomplete (`test_malformed_maps_rows_fail_closed_and_anonymous_r
 A mapped link's device and inode must match its maps listing. ENOENT, ESRCH, an inode mismatch or a
 changed maps comparison makes the current read incomplete and starts the process again whole,
 including its working directories and fds. Every positive hold from every attempt remains in the
-scan; none substitutes for the fresh read. The retry drops the previous mount view before it picks a
+scan; none substitutes for a fresh read. The retry drops the previous mount view before it picks a
 live thread and reads the new view. An unreadable start time does not stop the fresh read; if that
 read fails, its current view scopes the failure, or the whole host stays when that view cannot be read
-(`test_retry_failures_never_use_an_abandoned_mount_view`). Three raced attempts make the scan
-incomplete before any further liveness or mount lookup, even if the process just exited
-(`test_third_map_race_fails_before_any_retry_lookup`,
-`test_a_third_map_race_fails_closed_even_if_the_process_just_exited`). The journal and the step's
-`map_problems` in `log.jsonl` name the process, its pid and attempt count.
-The run's journal and `map_retry_successes` count processes that succeeded on their second or third
-map attempt, once per process across its reads, even when fd churn left it unsettled
-(`test_map_retry_success_is_counted_when_fd_churn_is_unsettled`,
-`test_a_clean_second_map_attempt_keeps_a_hold_seen_only_in_the_first`,
-`test_a_verified_fd_handed_to_an_already_scanned_process_stays_held`,
-`test_three_map_races_fail_with_process_name_in_journal_and_log`,
-`test_three_changed_map_comparisons_fail_but_keep_observed_holds`,
-`test_successful_map_retries_are_reported_once_per_run`,
-`test_cross_retry_remaps_never_lose_the_mapping_only_hold`,
-`test_a_reused_map_address_cannot_replace_a_mapping_only_hold`,
-`test_vanished_links_inode_mismatch_and_changed_comparisons_share_three_attempts`,
-`test_a_map_retry_rereads_process_and_thread_fd_tables`). Mounts observed in any attempt remain held,
+(`test_retry_failures_never_use_an_abandoned_mount_view`).
+
+After three map races, the process is counted as read but remains unsettled: every device and inode
+from every maps snapshot and every verified mapped link stays held, and the scan continues. This
+decision is made before another live-thread or mount lookup, even if the process just exited. The
+existing `unsettled:` journal line gives its pid, comm, attempt count and objects held; `log.jsonl`
+records a per-run distinct-process `map_retry_exhaustions` count next to `map_retry_successes`.
+An unreadable comm is reported there as `comm=?` with its error, without stopping the scan. Errors
+in counting or formatting the report do not change the outcome. The `map_files retries:` journal
+line still counts successful retries
+(`test_three_changed_maps_reads_keep_the_second_snapshot_and_continue`,
+`test_map_exhaustions_are_reported_once_per_process_per_run`,
+`test_map_exhaustion_continues_when_comm_disappears`,
+`test_map_exhaustion_bookkeeping_errors_do_not_block_cleanup`,
+`test_third_map_race_reports_unsettled_before_any_retry_lookup`).
+
+Only map-race exhaustion gets this treatment. Unreadable maps, other root link errors, unreadable
+thread or fd tables, and errors while deciding holds or scope still fail closed
+(`test_unreadable_third_maps_read_remains_incomplete`,
+`test_map_retry_hold_failure_is_logged_even_after_another_scan_problem`).
+Mounts observed in any attempt remain held,
 even if a process pins its old mount namespace and moves to another
 (`test_a_map_retry_keeps_mounts_from_a_namespace_the_process_left`,
 `test_a_map_retry_keeps_the_process_mounts_in_the_final_read`). A mapping whose name ends in
@@ -156,8 +161,9 @@ non-root dry run passes over a permission error it cannot inspect
 `test_a_map_race_does_not_discard_an_earlier_permission_error`,
 `test_a_users_dry_run_passes_over_a_link_it_may_not_stat`).
 
-`read_whole` compares maps before it reads the command line and environment. A mapping added after
-that comparison can escape the read if no other path or handle names the file.
+`read_whole` reads arguments, environment and their thread-root walks before maps, so a map race
+does not skip those holds or their errors (`test_map_exhaustion_reads_environment_and_fails_closed_on_other_errors`).
+A mapping added after the final maps comparison can still escape if no other path or handle names it.
 
 After an fd table is read it is checked again by device and inode. An open file gone at its look,
 or a table that changed, reads the process again whole. On its last read what differs is read and

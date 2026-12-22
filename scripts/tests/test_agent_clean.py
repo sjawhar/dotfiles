@@ -3449,6 +3449,7 @@ class HostScan(unittest.TestCase):
             (at / "cwd").symlink_to(cwd)
             (at / "root").symlink_to("/")
         (d / "exe").symlink_to(sys.executable)
+        _ = (d / "comm").write_text("fixture\n", encoding="utf-8")
         for name in ("cmdline", "environ", "maps"):
             _ = (d / name).write_text("", encoding="utf-8")
         return where
@@ -3508,8 +3509,14 @@ class HostScan(unittest.TestCase):
                         self.assertTrue(scan.inodes, "nothing was held by its inode")
                         self.assertEqual(walk_held(m, dead, scan)[0], "held")
                         self.assertIsNone(walk_held(m, spare, scan))
-                    elif not problem:  # held by name, and by the inode each lookup of a name reached (its path), only
-                        self.assertEqual([why for why in scan.inodes.values() if " " in why], [])
+                    elif not problem:  # every inode's reason is a live path to that inode
+                        for identity, why in scan.inodes.items():
+                            with self.subTest(identity=identity, why=why):
+                                try:
+                                    reached = os.stat(why)
+                                except OSError as error:
+                                    self.fail(f"inode reason is not a live path: {why!r}: {error}")
+                                self.assertEqual((reached.st_dev, reached.st_ino), identity, why)
                         self.assertIsNotNone(scan.user_of(str(dead)))
 
     def test_a_working_directory_on_a_mount_its_view_does_not_show_is_held_by_its_inode(self) -> None:
@@ -4134,7 +4141,7 @@ class HostScan(unittest.TestCase):
 
     def test_a_map_that_vanishes_counts_while_any_thread_of_the_process_lives(self) -> None:
         # A mapped link belongs to the process, not its leader: a live worker makes three
-        # vanishing looks fail the scan, while an unmapped range permits a fresh whole read.
+        # vanishing looks unsettled, while an unmapped range permits a fresh whole read.
         for unmapped in (False, True):
             with self.subTest(unmapped=unmapped):
                 self.vanishing_map(unmapped)
@@ -4180,16 +4187,19 @@ class HostScan(unittest.TestCase):
             if unmapped:
                 self.assertEqual(scan.problems, [])
             else:
-                self.assertTrue(any(target in problem and "3 attempts" in problem for problem in scan.problems),
-                                scan.problems)
+                self.assertEqual(scan.problems, [])
+                self.assertTrue(any("4242" in line and "3 attempts" in line for line in scan.unsettled),
+                                scan.unsettled)
+                st = os.stat(live)
+                self.assertIn((st.st_dev, st.st_ino), scan.inodes)
 
     def test_a_process_that_changes_while_it_is_read_is_read_again_whole(self) -> None:
         # Sol's check of ca9067a1: when a map's range was gone on its check, the read only asked whether
         # it was unmapped, and never read what replaced it: the same file mapped again at another
         # range under a name that is not its own, or a new image after an exec. Now such a process is
         # read again whole (executable, every thread's working directory and root, fds, maps, each
-        # checked afresh). If three map reads race, the scan is incomplete rather than accepting a
-        # union of partial reads.
+        # checked afresh). If three map reads race, the read retains every object those reads showed
+        # and reports the process as unsettled.
         for case in ("remapped", "exec", "keeps changing", "moves in its last read", "never settles"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 dead = Path(tmp) / "dead"
@@ -4261,8 +4271,11 @@ class HostScan(unittest.TestCase):
                     self.assertIsNotNone(scan.user_of(str(new_image)))
                 else:
                     self.assertEqual(moves[0], 3)
-                    self.assertTrue(any("4242" in problem and "3 attempts" in problem for problem in scan.problems),
-                                    scan.problems)
+                    self.assertEqual(scan.problems, [])
+                    self.assertTrue(any("4242" in line and "3 attempts" in line for line in scan.unsettled),
+                                    scan.unsettled)
+                    st = os.stat(pack)
+                    self.assertIn((st.st_dev, st.st_ino), scan.inodes)
 
     def test_a_sandbox_view_holds_by_inode_only_the_candidate_it_is_in(self) -> None:
         # The first run of #504 on sami-devbox: Bazel's linux-sandbox processes, each in a mount
@@ -9295,6 +9308,7 @@ class ParallelProcScan(unittest.TestCase):
                 (at / "cwd").symlink_to("/")
                 (at / "root").symlink_to("/")
             (d / "exe").symlink_to("/")
+            _ = (d / "comm").write_text("fixture\n", encoding="utf-8")
             _ = (d / "cmdline").write_bytes(b"worker\0")
             _ = (d / "environ").write_bytes(b"")
             _ = (d / "maps").write_text("", encoding="utf-8")
@@ -9348,7 +9362,8 @@ class ParallelProcScan(unittest.TestCase):
         self.assertEqual(len(refs), 1)
         self.assertIsNone(refs[0](), "the completed scan retained its process mount snapshot")
 
-    def transactional_map_case(self, workers: int, races: int, start: str = "12345") -> tuple[Any, int, Path, Path, list[str]]:
+    def transactional_map_case(self, workers: int, races: int, start: str = "12345",
+                               *, fail_hold: bool = False, bookkeeping_fault: str = "") -> tuple[Any, int, Path, Path, list[str]]:
         m = self.m
         process = self.proc / "10001"
         task = process / "task" / "10001"
@@ -9373,16 +9388,57 @@ class ParallelProcScan(unittest.TestCase):
         real_stat, real_read, real_listdir = os.stat, m.read_whole, os.listdir
         attempts = [0]
         relists: list[str] = []
+        process_scans: list[Any] = []
+
+        class HoldFailure(dict[Any, Any]):
+            failed = False
+
+            def setdefault(self, key: Any, default: Any = None) -> Any:
+                if not self.failed:
+                    self.failed = True
+                    raise OSError(errno.EIO, "inode hold unavailable")
+                return super().setdefault(key, default)
+
+        class BadCount:
+            def __iadd__(self, _value: int) -> Any:
+                raise ValueError("count unavailable")
+
+        class BadList(list[Any]):
+            def append(self, _value: Any) -> None:
+                raise ValueError("list unavailable")
+
+        class BadSet(set[Any]):
+            def add(self, _value: Any) -> None:
+                raise ValueError("set unavailable")
+
+        class BadReason(str):
+            def __format__(self, _spec: str) -> str:
+                raise ValueError("reason formatting unavailable")
 
         def read(*args: Any, **kwargs: Any) -> Any:
             if args[3] == "10001":
                 attempts[0] += 1
+                if not process_scans:
+                    process_scans.append(args[0])
                 if not os.path.lexists(link):
                     link.symlink_to(self.mapped)
             return real_read(*args, **kwargs)
 
         def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
             if str(path) == str(link) and attempts[0] <= races:
+                if fail_hold and attempts[0] == 3:
+                    process_scans[0].inodes = HoldFailure(process_scans[0].inodes)
+                if attempts[0] == 3:
+                    if bookkeeping_fault == "union":
+                        process_scans[0].union = BadCount()
+                    elif bookkeeping_fault == "changing":
+                        process_scans[0].changing = BadList(process_scans[0].changing)
+                    elif bookkeeping_fault == "unsettled":
+                        process_scans[0].unsettled = BadList(process_scans[0].unsettled)
+                    elif bookkeeping_fault == "map_unsettled":
+                        process_scans[0].map_unsettled = BadSet(process_scans[0].map_unsettled)
+                    elif bookkeeping_fault == "reason":
+                        process_scans[0].saw(os.makedev(7, 43), 987654, BadReason("unavailable"), True)
                 link.unlink(missing_ok=True)
                 for at in (process, task):
                     (at / "cwd").unlink()
@@ -9808,28 +9864,270 @@ class ParallelProcScan(unittest.TestCase):
         self.assertEqual(scan.problems, [])
         self.assertIsNotNone(scan.user_of(str(self.candidate)))
 
-    def test_three_map_races_fail_with_process_name_in_journal_and_log(self) -> None:
+    def exhausted_maps_case(self, workers: int, failure: str = "", *, isolate_maps: bool = False) -> tuple[Any, int, tuple[int, int]]:
+        m = self.m
+        process, task = self.proc / "10001", self.proc / "10001" / "task" / "10001"
+        maps, link = process / "maps", process / "map_files" / "1000-2000"
+        base, other, alias = self.root / "map-base", self.root / "map-other", self.root / "map-alias"
+        for file in (base, other, alias):
+            _ = file.write_text("outside", encoding="utf-8")
+        link.unlink(missing_ok=True)
+        link.symlink_to(base)
+        _ = (process / "comm").write_text("fixture-browser\n", encoding="utf-8")
+        for at in (process, task):
+            _ = (at / "stat").write_text("10001 (fixture-browser) S " + "0 " * 18 + "12345\n", encoding="utf-8")
+        fd = process / "fd" / "7"
+        if failure == "thread":
+            worker = process / "task" / "10002"
+            (worker / "fd").mkdir(parents=True, exist_ok=True)
+            (worker / "fdinfo").mkdir(exist_ok=True)
+            for name in ("cwd", "root"):
+                (worker / name).unlink(missing_ok=True)
+                (worker / name).symlink_to("/")
+            _ = (worker / "stat").write_text("10002 (worker) S 1 1 1\n", encoding="utf-8")
+            fd = worker / "fd" / "7"
+            info = worker / "fdinfo" / "7"
+        else:
+            info = process / "fdinfo" / "7"
+        if failure in ("fd", "thread"):
+            fd.unlink(missing_ok=True)
+            fd.symlink_to(self.mapped)
+            _ = info.write_text(f"mnt_id:\t{m.mount_id(str(self.mapped))}\n", encoding="utf-8")
+        later = self.root / "later-process-only"
+        later.mkdir(exist_ok=True)
+        later_file = later / "open"
+        _ = later_file.write_text("later", encoding="utf-8")
+        later_fd = self.proc / "20002" / "fd" / "9"
+        later_fd.unlink(missing_ok=True)
+        later_fd.symlink_to(later_file)
+        _ = (self.proc / "20002" / "fdinfo" / "9").write_text(
+            f"mnt_id:\t{m.mount_id(str(later_file))}\n", encoding="utf-8")
+        (self.proc / "self").mkdir(exist_ok=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
+        first = mapped_line("00001000-00002000", base)
+        changed = mapped_line("00003000-00004000", other)
+        second_only = mapped_line("00005000-00006000", self.mapped, alias)
+        target = os.stat(self.mapped)
+        outside_major, outside_minor = os.major(target.st_dev) + 1, os.minor(target.st_dev)
+        outside = (os.makedev(outside_major, outside_minor), target.st_ino)
+        outside_row = (f"00007000-00008000 r--p 0 {outside_major:02x}:{outside_minor:02x} "
+                       f"{target.st_ino} [mapped-file]\n")
+        real_open, real_read, real_stat, real_spaces, real_listdir = open, m.read_whole, os.stat, m.MountSpaces, os.listdir
+        attempts, reads = [0], [0]
+        later_reads: list[bool] = []
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            if args[3] == "10001":
+                attempts[0] += 1
+                reads[0] = 0
+            elif args[3] == "20002":
+                if workers == 1:
+                    self.assertEqual(attempts[0], 3, "the later process was read before map exhaustion")
+                later_reads.append(True)
+            return real_read(*args, **kwargs)
+
+        def read_file(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if str(path) == str(maps) and mode == "rb":
+                reads[0] += 1
+                if failure == "maps" and attempts[0] == 3:
+                    raise OSError(errno.EIO, "third maps read unavailable", str(path))
+                if reads[0] == 1:
+                    return io.BytesIO(first.encode())
+                return io.BytesIO((first + second_only + outside_row if attempts[0] == 2 else changed).encode())
+            return real_open(path, mode, *args, **kwargs)
+
+        def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if failure in ("fd", "thread") and str(path) == str(fd) and attempts[0] == 3:
+                raise OSError(errno.EIO, f"third {failure} read unavailable", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        def listdir(path: Any = ".") -> Any:
+            entries = real_listdir(path)
+            return sorted(entries) if str(path) == str(self.proc) else entries
+
+        def spaces() -> Any:
+            found = real_spaces()
+            if isolate_maps:
+                found.cleaned.clear()
+            return found
+
+        scan = m.Scan()
+        with mock.patch.object(m, "read_whole", side_effect=read), \
+                mock.patch.object(m, "open", side_effect=read_file, create=True), \
+                mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                mock.patch.object(m, "MountSpaces", side_effect=spaces), \
+                mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(self.root)}):
+            m.scan_host(scan, workers=workers)
+        self.assertEqual(later_reads, [True])
+        scan.finish()
+        return scan, attempts[0], outside
+
+    def test_three_changed_maps_reads_keep_the_second_snapshot_and_continue(self) -> None:
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                scan, attempts, outside = self.exhausted_maps_case(workers)
+                self.assertEqual(attempts, 3)
+                self.assertEqual(scan.problems, [])
+                self.assertEqual(scan.map_problems, [])
+                self.assertEqual(scan.map_unsettled, {("10001", "12345")})
+                self.assertTrue(any("10001" in line and "fixture-browser" in line and "3 attempts" in line
+                                    and "objects" in line for line in scan.unsettled), scan.unsettled)
+                self.assertNotIn(str(self.mapped), scan.held)
+                st = os.stat(self.mapped)
+                self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+                self.assertIn(outside, scan.inodes)
+                self.assertTrue(walk_held(self.m, self.candidate, scan))
+                self.assertEqual(scan.processes, 4)
+                self.assertIsNotNone(scan.user_of(str(self.root / "later-process-only")))
+                step = self.m.Step("session-tmp", False)
+                with mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "box_uid", return_value=1000), \
+                        mock.patch.object(self.m, "MIN_PROCESSES", 0), mock.patch.object(self.m, "MIN_FDS", 0), \
+                        mock.patch.object(self.m, "scan_processes", return_value=scan):
+                    self.assertIs(self.m.live_read(step, quiet=True), scan)
+                self.assertTrue(step.ok)
+
+    def test_map_exhaustion_reads_environment_and_fails_closed_on_other_errors(self) -> None:
+        for failure in ("stable", "", "environ", "cmdline", "walk"):
+            for workers in (1, 4):
+                with self.subTest(failure=failure, workers=workers):
+                    f = ParallelProcScan()
+                    f.setUp()
+                    try:
+                        m = f.m
+                        process = f.proc / "10001"
+                        link, maps = process / "map_files" / "1000-2000", process / "maps"
+                        unrelated = f.root / "outside-map"
+                        _ = unrelated.write_text("outside", encoding="utf-8")
+                        link.unlink()
+                        link.symlink_to(unrelated)
+                        _ = maps.write_text(mapped_line("00001000-00002000", unrelated), encoding="utf-8")
+                        _ = (process / "environ").write_bytes(b"TMPDIR=" + os.fsencode(f.candidate) + b"\0")
+                        (f.proc / "self").mkdir()
+                        _ = shutil.copyfile("/proc/self/mountinfo", f.proc / "self" / "mountinfo")
+                        real_read, real_open, real_os_open, real_stat = m.read_whole, open, os.open, os.stat
+                        attempts, looks, faulted = [0], [], []
+
+                        def read(*args: Any, **kwargs: Any) -> Any:
+                            if args[3] == "10001":
+                                attempts[0] += 1
+                            return real_read(*args, **kwargs)
+
+                        def read_file(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                            if (failure in ("environ", "cmdline") and str(path) == str(process / failure)
+                                    and mode == "rb" and attempts[0] == 3):
+                                faulted.append(True)
+                                raise OSError(errno.EIO, f"third {failure} read unavailable", str(path))
+                            return real_open(path, mode, *args, **kwargs)
+
+                        def open_path(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+                            if failure == "walk" and str(path) == str(process / "cwd") and attempts[0] == 3:
+                                faulted.append(True)
+                                raise OSError(errno.EIO, "third path walk unavailable", str(path))
+                            return real_os_open(path, flags, *args, **kwargs)
+
+                        def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                            if str(path) == str(link):
+                                looks.append(True)
+                                if failure != "stable":
+                                    raise FileNotFoundError(errno.ENOENT, "mapping changed", str(path))
+                            return real_stat(path, *args, **kwargs)
+
+                        scan = m.Scan()
+                        with mock.patch.object(m, "read_whole", side_effect=read), \
+                                mock.patch.object(m, "open", side_effect=read_file, create=True), \
+                                mock.patch.object(m.os, "open", side_effect=open_path), \
+                                mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                                mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                                mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(f.root)}):
+                            m.scan_host(scan, workers=workers)
+                        scan.finish()
+                        self.assertIsNotNone(scan.user_of(str(f.candidate)))
+                        if failure == "stable":
+                            self.assertEqual(attempts[0], 1)
+                            self.assertEqual(scan.problems, [])
+                            self.assertEqual(scan.unsettled, [])
+                        elif not failure:
+                            self.assertEqual(attempts[0], 3)
+                            self.assertEqual(len(looks), 3)
+                            self.assertEqual(scan.problems, [])
+                            self.assertTrue(any("3 attempts" in line for line in scan.unsettled), scan.unsettled)
+                        else:
+                            self.assertEqual(attempts[0], 3)
+                            self.assertEqual(faulted, [True])
+                            self.assertEqual(len(looks), 3 if failure == "walk" else 2)
+                            expected = "third path walk unavailable" if failure == "walk" else f"third {failure} read unavailable"
+                            self.assertTrue(any(expected in problem for problem in scan.problems), scan.problems)
+                            self.assertEqual(scan.unsettled, [])
+                            self.assertEqual(scan.map_unsettled, set())
+                    finally:
+                        _ = f.doCleanups()
+
+    def test_unsettled_map_object_count_deduplicates_device_inode_pairs(self) -> None:
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                scan, attempts, outside = self.exhausted_maps_case(workers, isolate_maps=True)
+                self.assertEqual(attempts, 3)
+                self.assertEqual(scan.problems, [])
+                target = os.stat(self.mapped)
+                self.assertEqual(outside[1], target.st_ino)
+                self.assertNotEqual(outside[0], target.st_dev)
+                self.assertIn((target.st_dev, target.st_ino), scan.inodes)
+                self.assertIn(outside, scan.inodes)
+                self.assertTrue(any("10001 (fixture-browser): 3 attempts; 4 objects" in line
+                                    for line in scan.unsettled), scan.unsettled)
+
+    def test_unreadable_third_maps_read_remains_incomplete(self) -> None:
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                scan, attempts, _ = self.exhausted_maps_case(workers, failure="maps")
+                self.assertEqual(attempts, 3)
+                self.assertTrue(any("third maps read unavailable" in p for p in scan.problems), scan.problems)
+                self.assertEqual(scan.unsettled, [])
+                step = self.m.Step("session-tmp", False)
+                with mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "box_uid", return_value=1000), \
+                        mock.patch.object(self.m, "MIN_PROCESSES", 0), mock.patch.object(self.m, "MIN_FDS", 0), \
+                        mock.patch.object(self.m, "scan_processes", return_value=scan):
+                    self.assertIsNone(self.m.live_read(step, quiet=True))
+                self.assertFalse(step.ok)
+
+    def test_unreadable_third_fd_or_thread_read_remains_incomplete(self) -> None:
+        for failure in ("fd", "thread"):
+            for workers in (1, 4):
+                with self.subTest(failure=failure, workers=workers):
+                    scan, attempts, _ = self.exhausted_maps_case(workers, failure=failure)
+                    self.assertEqual(attempts, 3)
+                    self.assertTrue(any(f"third {failure} read unavailable" in p for p in scan.problems),
+                                    scan.problems)
+                    self.assertEqual(scan.unsettled, [])
+                    self.assertEqual(scan.map_unsettled, set())
+
+    def test_three_map_races_report_unsettled_in_journal_and_log(self) -> None:
         m = self.m
         for workers in (1, 4):
             scan, attempts, _, _, relists = self.transactional_map_case(workers, 3)
             self.assertEqual(attempts, 3)
             self.assertEqual(relists, [])
-            self.assertTrue(any("10001" in p and "fixture-browser" in p and "3 attempts" in p for p in scan.problems),
-                            scan.problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("10001" in line and "fixture-browser" in line and "3 attempts" in line
+                                for line in scan.unsettled), scan.unsettled)
             step, out = m.Step("session-tmp", False), io.StringIO()
-            log = self.root / f"map-failure-{workers}.jsonl"
+            log = self.root / f"map-unsettled-{workers}.jsonl"
             with mock.patch.object(m, "ROOT", True), mock.patch.object(m, "box_uid", return_value=1000), \
                     mock.patch.object(m, "MIN_PROCESSES", 0), mock.patch.object(m, "MIN_FDS", 0), \
                     mock.patch.object(m, "scan_processes", return_value=scan), contextlib.redirect_stdout(out):
-                self.assertIsNone(m.live_read(step, quiet=True))
-                m.record_line([step], False, time.time(), {}, {}, None, str(log))
+                m.report_read(scan)
+                self.assertIs(m.live_read(step, quiet=True), scan)
+                m.record_line([step], True, time.time(), {}, {}, None, str(log))
             record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
-            for text in (out.getvalue(), record["steps"][0]["error"]):
+            for text in (out.getvalue(), " ".join(scan.unsettled)):
                 self.assertIn("10001", text)
                 self.assertIn("fixture-browser", text)
                 self.assertIn("3 attempts", text)
+            self.assertEqual(record["map_retry_exhaustions"], 1)
 
-    def test_third_map_race_fails_before_any_retry_lookup(self) -> None:
+    def test_third_map_race_reports_unsettled_before_any_retry_lookup(self) -> None:
         for fault in ("none", "view", "live", "identity", "comm"):
             for workers in (1, 4):
                 with self.subTest(fault=fault, workers=workers):
@@ -9894,12 +10192,12 @@ class ParallelProcScan(unittest.TestCase):
                                 process_scans.append(args[0])
                             return real_read(*args, **kwargs)
 
-                        def name(path: str) -> str:
+                        def name(path: str, *, strict: bool = False) -> str:
                             if path == str(process) and len(races) == 3 and fault == "comm":
                                 name_checked.append(True)
                                 for problems in (process_scans[0].problems, process_scans[0].map_problems):
                                     self.assertTrue(any("10001" in p and "3 attempts" in p for p in problems), problems)
-                            return str(real_name(path))
+                            return str(real_name(path, strict=strict))
 
                         scan, step = m.Scan(), m.Step("session-tmp", False)
                         with mock.patch.object(m.os, "stat", side_effect=stat_path), \
@@ -9919,29 +10217,87 @@ class ParallelProcScan(unittest.TestCase):
                         self.assertEqual(len(races), 3)
                         self.assertEqual(len(process_scans), 1)
                         self.assertEqual(fd.resolve(), f.mapped)
-                        self.assertFalse(accepted, (scan.problems, scan.scoped))
-                        for problems in (scan.problems, scan.map_problems):
-                            self.assertTrue(any("10001" in p and "fixture" in p and "3 attempts" in p for p in problems),
-                                            problems)
+                        self.assertTrue(accepted, (scan.problems, scan.scoped))
+                        self.assertEqual(scan.problems, [])
+                        self.assertEqual(scan.map_problems, [])
+                        self.assertTrue(any("10001" in line and "fixture" in line and "3 attempts" in line
+                                            for line in scan.unsettled), scan.unsettled)
                         self.assertEqual(lookups, [], "a retry lookup occurred after the third race")
                         self.assertEqual(bool(name_checked), fault == "comm")
                     finally:
                         _ = f.doCleanups()
 
-    def test_three_map_races_fail_globally_even_if_comm_lookup_errors(self) -> None:
+    def test_map_exhaustion_ignores_comm_lookup_or_formatting_errors(self) -> None:
         m = self.m
-        for workers in (1, 4):
-            with self.subTest(workers=workers), \
-                    mock.patch.object(m, "process_name", side_effect=OSError(errno.EIO, "comm unavailable")):
-                scan, attempts, _, _, _ = self.transactional_map_case(workers, 3)
-                self.assertEqual(attempts, 3)
-                for problems in (scan.problems, scan.map_problems):
-                    self.assertTrue(any("10001" in p and "3 attempts" in p for p in problems), problems)
 
-    def test_map_retry_failure_is_logged_even_after_another_scan_problem(self) -> None:
+        class BadComm:
+            def __str__(self) -> str:
+                raise ValueError("comm formatting unavailable")
+
+        for case in ("lookup", "format"):
+            for workers in (1, 4):
+                with self.subTest(case=case, workers=workers):
+                    patcher = (mock.patch.object(m, "process_name", side_effect=OSError(errno.EIO, "comm unavailable"))
+                               if case == "lookup" else mock.patch.object(m, "process_name", return_value=BadComm()))
+                    with patcher:
+                        scan, attempts, old, _, _ = self.transactional_map_case(workers, 3)
+                    self.assertEqual(attempts, 3)
+                    self.assertEqual(scan.problems, [])
+                    self.assertEqual(scan.map_problems, [])
+                    self.assertEqual(scan.map_unsettled, {("10001", "12345")})
+                    self.assertIsNotNone(scan.user_of(str(old)))
+                    self.assertTrue(any("10001 (?)" in line and "comm=?" in line and "unavailable" in line
+                                        for line in scan.unsettled), scan.unsettled)
+
+    def test_map_exhaustion_bookkeeping_errors_do_not_block_cleanup(self) -> None:
+        for fault in ("union", "changing", "unsettled", "map_unsettled", "reason"):
+            for workers in (1, 4):
+                with self.subTest(fault=fault, workers=workers):
+                    scan, attempts, old, _, _ = self.transactional_map_case(workers, 3, bookkeeping_fault=fault)
+                    self.assertEqual(attempts, 3)
+                    self.assertEqual(scan.problems, [])
+                    self.assertEqual(scan.map_problems, [])
+                    self.assertEqual(scan.map_unsettled, {("10001", "12345")})
+                    self.assertTrue(any("10001 (fixture-browser)" in line and "3 attempts" in line
+                                        for line in scan.unsettled), scan.unsettled)
+                    self.assertIsInstance(scan.union, int)
+                    self.assertIsNotNone(scan.user_of(str(old)))
+                    if fault == "reason":
+                        self.assertIn("reason unavailable", scan.inodes[(os.makedev(7, 43), 987654)])
+
+    def test_map_exhaustion_continues_when_comm_disappears(self) -> None:
+        m = self.m
+        comm, real_open = self.proc / "10001" / "comm", open
+
+        def read_file(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if str(path) == str(comm) and mode == "rb":
+                raise FileNotFoundError(errno.ENOENT, "comm vanished", str(path))
+            return real_open(path, mode, *args, **kwargs)
+
+        for workers in (1, 4):
+            with self.subTest(workers=workers), mock.patch.object(m, "open", side_effect=read_file, create=True):
+                scan, attempts, old, _, _ = self.transactional_map_case(workers, 3)
+                self.assertEqual(attempts, 3)
+                self.assertEqual(scan.problems, [])
+                self.assertEqual(scan.map_problems, [])
+                self.assertEqual(scan.map_unsettled, {("10001", "12345")})
+                self.assertIsNotNone(scan.user_of(str(old)))
+                st = os.stat(self.mapped)
+                self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+                self.assertTrue(any("10001 (?)" in line and "comm=?" in line and "comm vanished" in line
+                                    for line in scan.unsettled), scan.unsettled)
+                step = m.Step("session-tmp", False)
+                with mock.patch.object(m, "ROOT", True), mock.patch.object(m, "box_uid", return_value=1000), \
+                        mock.patch.object(m, "MIN_PROCESSES", 0), mock.patch.object(m, "MIN_FDS", 0), \
+                        mock.patch.object(m, "scan_processes", return_value=scan):
+                    self.assertIs(m.live_read(step, quiet=True), scan)
+
+    def test_map_retry_hold_failure_is_logged_even_after_another_scan_problem(self) -> None:
         m = self.m
         for workers in (1, 4):
-            original, _, _, _, _ = self.transactional_map_case(workers, 3)
+            original, _, _, _, _ = self.transactional_map_case(workers, 3, fail_hold=True)
+            self.assertEqual(original.unsettled, [])
+            self.assertEqual(original.map_unsettled, set())
             original.problems.insert(0, "another process could not be read")
             scan = m.Scan()
             m.load_state(scan, json.loads(json.dumps(m.scan_state(original))))
@@ -9956,10 +10312,9 @@ class ParallelProcScan(unittest.TestCase):
             record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
             for text in (out.getvalue(), " ".join(record["steps"][0]["map_problems"])):
                 self.assertIn("10001", text)
-                self.assertIn("fixture-browser", text)
                 self.assertIn("3 attempts", text)
 
-    def test_three_changed_map_comparisons_fail_but_keep_observed_holds(self) -> None:
+    def test_three_changed_map_comparisons_report_unsettled_and_keep_holds(self) -> None:
         m = self.m
         process, task = self.proc / "10001", self.proc / "10001" / "task" / "10001"
         maps, directory = process / "maps", process / "map_files"
@@ -10004,8 +10359,10 @@ class ParallelProcScan(unittest.TestCase):
                 m.scan_host(scan, workers=workers)
             scan.finish()
             self.assertEqual(attempts[0], 3)
-            self.assertTrue(any("10001" in p and "fixture-browser" in p and "3 attempts" in p for p in scan.problems),
-                            scan.problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("10001" in line and "fixture-browser" in line and "3 attempts" in line
+                                for line in scan.unsettled), scan.unsettled)
+            self.assertEqual(scan.map_unsettled, {("10001", "12345")})
             self.assertIn((st.st_dev, st.st_ino), scan.inodes)
 
     def test_vanished_links_inode_mismatch_and_changed_comparisons_share_three_attempts(self) -> None:
@@ -10054,8 +10411,8 @@ class ParallelProcScan(unittest.TestCase):
                 m.scan_host(scan, workers=workers)
             scan.finish()
             self.assertEqual(attempts[0], 3)
-            self.assertTrue(any("10001" in problem and "3 attempts" in problem for problem in scan.problems),
-                            scan.problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("10001" in line and "3 attempts" in line for line in scan.unsettled), scan.unsettled)
 
     def test_successful_map_retries_are_reported_once_per_run(self) -> None:
         m = self.m
@@ -10083,6 +10440,48 @@ class ParallelProcScan(unittest.TestCase):
         self.assertIn("2 processes", out.getvalue())
         record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(record.get("map_retry_successes"), {"second": 1, "third": 1})
+
+    def test_map_exhaustions_are_reported_once_per_process_per_run(self) -> None:
+        m = self.m
+        first, _, _, _, _ = self.transactional_map_case(1, 3, "12345")
+        second, _, _, _, _ = self.transactional_map_case(4, 3, "67890")
+        third, _, _, _, _ = self.transactional_map_case(1, 3, "90123")
+        self.assertEqual(first.problems, [])
+        self.assertEqual(second.problems, [])
+        self.assertEqual(third.problems, [])
+
+        def copy_scan(scan: Any) -> Any:
+            copy = m.Scan()
+            m.load_state(copy, json.loads(json.dumps(m.scan_state(scan))))
+            copy.finish()
+            return copy
+
+        log, out = self.root / "map-exhaustions.jsonl", io.StringIO()
+        steps: list[Any] = []
+        env = {"AGENT_CLEAN_LOG": str(log), "AGENT_CLEAN_NOTIFY": "0", "AGENT_CLEAN_DISKS": ""}
+
+        def twice(step: Any) -> None:
+            self.assertIsNotNone(m.live_read(step, quiet=True))
+            self.assertIsNotNone(m.live_read(step, quiet=True))
+
+        with mock.patch.object(m, "ROOT", True), mock.patch.object(m, "box_uid", return_value=1000), \
+                mock.patch.object(m, "MIN_PROCESSES", 0), mock.patch.object(m, "MIN_FDS", 0), \
+                mock.patch.object(m, "scan_processes", side_effect=[
+                    copy_scan(first), copy_scan(second), copy_scan(first), copy_scan(third)]), \
+                mock.patch.object(m, "disks"), \
+                mock.patch.dict(m.STEPS, {"session-tmp": twice, "other": twice}), \
+                mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            m.report_read(first)
+            code = m.run_steps(["session-tmp", "other"], False, steps, True, time.time(), {})
+        self.assertEqual(code, 0)
+        self.assertEqual(steps[0].map_unsettled, {("10001", "12345"), ("10001", "67890")})
+        self.assertEqual(steps[1].map_unsettled, {("10001", "12345"), ("10001", "90123")})
+        self.assertEqual(out.getvalue().count("map_files retries:"), 1, out.getvalue())
+        self.assertIn("unsettled: process 10001 (fixture-browser): 3 attempts", out.getvalue())
+        self.assertIn("objects", out.getvalue())
+        record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(record.get("map_retry_successes"), {"second": 0, "third": 0})
+        self.assertEqual(record.get("map_retry_exhaustions"), 3)
 
     def test_maps_rows_preserve_kernel_filename_bytes(self) -> None:
         m = self.m
@@ -10511,7 +10910,9 @@ class ParallelProcScan(unittest.TestCase):
                     self.assertEqual(moves, 3)
                     self.assertEqual(link.resolve(), self.mapped)
                     outcomes.append((held, bool(scan.problems)))
-                    self.assertTrue(any("3 attempts" in problem for problem in scan.problems), scan.problems)
+                    self.assertEqual(scan.problems, [])
+                    self.assertTrue(held, scan.inodes)
+                    self.assertTrue(any("3 attempts" in line for line in scan.unsettled), scan.unsettled)
             if len(outcomes) == 2:
                 self.assertEqual(outcomes[0], outcomes[1])
 
@@ -10558,6 +10959,38 @@ class ParallelProcScan(unittest.TestCase):
             for path in (self.mapped, transient):
                 st = os.stat(path)
                 self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+
+    def test_an_unsettled_mismatched_map_link_keeps_its_other_device_inode(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        link = process / "map_files" / "1000-2000"
+        (self.proc / "self").mkdir(exist_ok=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
+        real_stat = os.stat
+        target = real_stat(self.mapped)
+        other_dev = os.makedev(7, 42)
+        for workers in (1, 4):
+            looks: list[bool] = []
+
+            def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == str(link):
+                    looks.append(True)
+                    fields = list(real_stat(path, *args, **kwargs))
+                    fields[2] = other_dev
+                    return os.stat_result(fields)
+                return real_stat(path, *args, **kwargs)
+
+            scan = m.Scan()
+            with mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                    mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                    mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(self.root)}):
+                m.scan_host(scan, workers=workers)
+            scan.finish()
+            self.assertEqual(len(looks), 3)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("3 attempts" in line for line in scan.unsettled), scan.unsettled)
+            self.assertIn((target.st_dev, target.st_ino), scan.inodes)
+            self.assertIn((other_dev, target.st_ino), scan.inodes)
 
     def test_a_map_link_that_briefly_names_another_inode_retries(self) -> None:
         m = self.m
@@ -10740,7 +11173,7 @@ class ParallelProcScan(unittest.TestCase):
                 self.assertEqual((scan.problems, scan.unsettled), ([], []))
                 self.assertIsNotNone(scan.user_of(str(self.root / "stable-map")))
 
-    def test_a_listed_but_unreadable_map_file_makes_the_read_incomplete(self) -> None:
+    def test_a_listed_map_link_that_keeps_vanishing_reports_unsettled(self) -> None:
         for error in (errno.ENOENT, errno.ESRCH):
             results = []
             for workers in (1, 4):
@@ -10748,8 +11181,12 @@ class ParallelProcScan(unittest.TestCase):
                     scan, errors, relists = self.map_file_case(workers, "listed", error)
                     self.assertEqual(len(errors), 3)
                     self.assertEqual(relists, [])
-                    self.assertTrue(any("1000-2000" in problem for problem in scan.problems), scan.problems)
-                    results.append((scan.held, scan.inodes, scan.problems))
+                    self.assertEqual(scan.problems, [])
+                    self.assertTrue(any("10001" in line and "3 attempts" in line for line in scan.unsettled),
+                                    scan.unsettled)
+                    st = os.stat(self.mapped)
+                    self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+                    results.append((scan.held, scan.inodes, scan.unsettled))
             if len(results) == 2:
                 self.assertEqual(results[0], results[1])
 
@@ -10796,13 +11233,13 @@ class ParallelProcScan(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertEqual(relists, [])
 
-    def test_a_third_map_race_fails_closed_even_if_the_process_just_exited(self) -> None:
+    def test_a_third_map_race_reports_unsettled_even_if_the_process_just_exited(self) -> None:
         for workers in (1, 4):
             scan, errors, relists = self.map_file_case(workers, "listed-then-exited", errno.ESRCH)
             self.assertEqual(len(errors), 3)
             self.assertEqual(relists, [])
-            for problems in (scan.problems, scan.map_problems):
-                self.assertTrue(any("10001" in p and "3 attempts" in p for p in problems), problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("10001" in line and "3 attempts" in line for line in scan.unsettled), scan.unsettled)
 
     def test_a_map_that_reappears_at_the_same_range_is_read_again(self) -> None:
         st = os.stat(self.mapped)
@@ -10813,12 +11250,13 @@ class ParallelProcScan(unittest.TestCase):
             self.assertEqual(scan.problems, [])
             self.assertIn((st.st_dev, st.st_ino), scan.inodes)
 
-    def test_a_map_that_keeps_disappearing_fails_closed(self) -> None:
+    def test_a_map_that_keeps_disappearing_reports_unsettled(self) -> None:
         for workers in (1, 4):
             scan, errors, relists = self.map_file_case(workers, "reappeared-many", errno.ESRCH)
             self.assertEqual(len(errors), 3)
             self.assertEqual(relists, [])
-            self.assertTrue(any("3 attempts" in problem for problem in scan.problems), scan.problems)
+            self.assertEqual(scan.problems, [])
+            self.assertTrue(any("3 attempts" in line for line in scan.unsettled), scan.unsettled)
 
     def test_a_returned_map_after_an_intervening_absence_is_held(self) -> None:
         m = self.m
