@@ -354,6 +354,26 @@ def check_named_trees(dsn: str, named: dict[Path, str]) -> None:
             require_identical_tree(dsn, local, remote, rows)
 
 
+def refuse_live_named_resume(selectors: list[str], named: dict[Path, str]) -> None:
+    # A legacy writer has no SQL lease, even when a sweep already stored its row.
+    targets = set(named.values())
+    for selector in selectors:
+        if is_id_prefix(selector.lower()):
+            if not any(sid.startswith(selector.lower()) for sid in targets):
+                targets.add(selector.lower())
+        elif selector.endswith(".jsonl") and (match := NAME.fullmatch(Path(selector).name)):
+            targets.add(match[1])
+    census = Path(__file__).with_name("omp-session-live")
+    for target in sorted(targets):
+        result = subprocess.run([str(census), target], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=35, check=False)
+        if result.returncode == 0:
+            owners = "; ".join(line.replace("\t", ": ", 1) for line in result.stdout.splitlines())
+            raise Refusal(f"session {target} is running already ({owners}); resume it after it exits")
+        if result.returncode != 1:
+            raise Refusal(f"could not check whether session {target} is running; no session was started")
+
+
 def live_ids(candidates: set[str]) -> set[str]:
     if not candidates:
         return set()
@@ -608,6 +628,8 @@ def main() -> int:
                 dirs = ([Path(os.path.abspath(args.session_dir))] if args.session_dir
                         else project_dirs(Path(args.target), root))
             named = resolve_imports(dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [])
+            if args.mode == "prepare" and not (args.dry_run or args.verify_only or in_box()):
+                refuse_live_named_resume(args.include or [], named)
             check_named_trees(dsn, named)
             if args.verify_only:
                 return 0

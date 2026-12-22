@@ -112,7 +112,8 @@ def runtime(tmp_path: Path) -> Runtime:
         "agent-secrets-session": 'exec "$@"',
         "gh-agent-config": "echo /nonexistent",
         # The census boundary is injected; a separate test exercises real host and box writers.
-        "omp-session-live": 'cat >/dev/null; if [[ -n ${LIVE_ID:-} ]]; then printf "%s\\n" "$LIVE_ID"; fi',
+        "omp-session-live": '[[ "${1:-}" == --list ]] || exit 1; cat >/dev/null\n'
+                            + 'if [[ -n ${LIVE_ID:-} ]]; then printf "%s\\n" "$LIVE_ID"; fi',
     }.items():
         script = dot / "scripts" / name
         _ = script.write_text("#!/bin/bash\n" + body + "\n")

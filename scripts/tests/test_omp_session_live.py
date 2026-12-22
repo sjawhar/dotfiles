@@ -392,6 +392,11 @@ class OmpSessionLive(unittest.TestCase):
         result = self.live(SID, stubs)
         self.assertIn(f"901\tits command line names {SID}", result.stdout)
         self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
+        # Prefer the verified box name even when this omp also names the ID in argv.
+        (self.proc / "900/cmdline").write_bytes(f"omp\0--resume\0{SID}\0".encode())
+        result = self.live(SID, stubs)
+        self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
+        self.assertNotIn("900\tits command line", result.stdout)
 
     def test_a_boxed_session_whose_transcript_was_deleted_is_still_live(self) -> None:
         """The descriptor of a transcript deleted under its omp reads `<path> (deleted)`, so no

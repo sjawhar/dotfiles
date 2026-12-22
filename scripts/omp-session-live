@@ -62,11 +62,14 @@ if [[ -z "${OMP_SESSION_LIVE_PROC:-}" && -e /.dockerenv ]]; then
 fi
 if (( wait_for > 0 )); then
     deadline=$((SECONDS + wait_for))
-    while out="$("$0" "$target")"; do
-        (( SECONDS < deadline )) || { printf '%s\n' "$out"; exit 0; }
+    while :; do
+        if out="$("$0" "$target")"; then
+            (( SECONDS < deadline )) || { printf '%s\n' "$out"; exit 0; }
+        else
+            exit "$?"
+        fi
         sleep 2
     done
-    exit 1
 fi
 uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 file="" inode=""
@@ -96,14 +99,15 @@ elif [[ "$target" =~ _(${uuid})\.jsonl$ ]]; then
     want="${BASH_REMATCH[1]}"
     file="$(realpath -m -- "$target")"
     inode="$(stat -L -c %d:%i -- "$target" 2>/dev/null)"
-elif [[ "$target" =~ ^[0-9a-f][0-9a-f-]{7,35}$ ]]; then
-    want="$target"
+elif [[ "${target,,}" =~ ^[0-9a-f][0-9a-f-]{0,35}$ ]]; then
+    want="${target,,}"
 else
     exit 1
 fi
 found=1
 pids=()
 declare -A printed=()
+declare -A reason_by_pid=()
 for d in "$P"/[0-9]*; do
     c=""; read -r c 2>/dev/null <"$d/comm" || continue
     [[ "$c" == omp ]] && pids+=("${d##*/}")
@@ -211,7 +215,7 @@ for pid in ${pids[@]+"${pids[@]}"}; do
         if [[ -z "$seen" ]]; then how="its command line names $want"
         elif [[ -n "$inode" && $'\n'"$seen"$'\n' == *$'\n'"$inode"$'\n'* ]]; then how="it holds $file open in its box"; fi
     fi
-    if [[ -n "$how" ]]; then printf '%s\t%s\n' "$pid" "$how"; found=0; printed[$pid]=1; fi
+    if [[ -n "$how" ]]; then reason_by_pid[$pid]="$how"; fi
 done
 
 # A session that runs in a box started after dispatch://INFRA-1720 is named by that box's session
@@ -276,4 +280,10 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
     done
 done
 if "$list"; then exit 0; fi
+for pid in "${pids[@]}"; do
+    if [[ -z "${printed[$pid]:-}" && -n "${reason_by_pid[$pid]:-}" ]]; then
+        printf '%s\t%s\n' "$pid" "${reason_by_pid[$pid]}"
+        found=0
+    fi
+done
 exit "$found"

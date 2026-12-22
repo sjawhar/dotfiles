@@ -259,7 +259,7 @@ if [[ "${agent##*/}" == omp ]]; then
     fi
     dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
     if [[ ! -s "$dsn" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
-        "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$dsn" || exit "$?"
+        "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$dsn" "$@" || exit "$?"
     fi
     export OMP_SESSION_EXCLUSIVE=1
     if [[ -f "$dsn" && -s "$dsn" ]]; then

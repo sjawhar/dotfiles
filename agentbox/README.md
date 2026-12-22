@@ -51,6 +51,8 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
 - If an old box fails to start omp because it has no database route, use the host command in the
   error after that box exits. It starts a replacement with the recorded transcript. A box-owned
   repository gets a new clone, not the old box's uncommitted changes.
+  Replace any marked field with the original workspace or transcript. A named resume refuses while
+  the old writer still runs, even if PostgreSQL already has a copy.
 - Use the installed `~/.dotfiles/scripts/agentbox` with the machine's home. `agentbox new` refuses
   an alternate checkout with that home before starting a container, because boxes share the
   host's writable omp configuration. Use a separate home to test an alternate checkout.

@@ -514,21 +514,50 @@ def test_pre_rollout_box_prints_host_command_that_resumes_same_session(launch: F
     assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
 
 
+def test_old_box_without_report_uses_the_explicit_transcript(launch: Fixture, tmp_path: Path) -> None:
+    run, dsn, transcript, _, _, _ = launch
+    dsn.unlink()
+    (tmp_path / "home/.omp/session-sql-enabled").touch()
+    got = run("--resume", str(transcript), AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(tmp_path))
+    assert got.returncode == 3
+    assert shlex.split(got.stderr.partition("on the host run ")[2])[-3:] == ["omp", "--resume", str(transcript)]
+
+
+def test_old_box_without_any_session_prints_a_marked_transcript_field(launch: Fixture, tmp_path: Path) -> None:
+    run, dsn, _, _, _, _ = launch
+    dsn.unlink()
+    (tmp_path / "home/.omp/session-sql-enabled").touch()
+    got = run(AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(tmp_path))
+    assert got.returncode == 3
+    assert "transcript is unknown" in got.stderr
+    assert shlex.split(got.stderr.partition("on the host run ")[2])[-3:] == ["omp", "--resume", "<transcript>"]
+
+
+def test_host_sql_resume_rejects_live_owner_even_for_known_row(launch: Fixture) -> None:
+    run, _, transcript, child, rows, _ = launch
+    _ = rows.write_text(json.dumps({str(p): 1 for p in (transcript, child)}))
+    got = run("--resume", SID, HELD="1")
+    assert got.returncode == 3 and "running already" in got.stderr
+    assert not rows.with_suffix(".json.argv").exists()
+
+
 def test_old_repo_box_recovery_names_clone_before_the_host_command(launch: Fixture, tmp_path: Path) -> None:
     _, dsn, transcript, _, _, _ = launch
     dsn.unlink()
     home = tmp_path / "home"
     (home / ".omp/session-sql-enabled").touch()
     _ = (dsn.parents[1] / "agentbox-session").write_text(f"version=1\nsession={SID}\nfile={transcript}\n")
-    clone = tmp_path / "boxes/agentbox-1234/legion"
+    root = tmp_path / "custom containers"
+    clone = root / "agentbox-1234/legion"
     clone.mkdir(parents=True)
     got = subprocess.run([str(DOTFILES / "scripts/omp-session-dsn"), "--ensure", str(dsn)], cwd=clone,
                          env={"PATH": "/usr/bin:/bin", "HOME": str(home), "AGENTBOX_BOX": "agentbox-1234",
-                              "XDG_RUNTIME_DIR": str(dsn.parents[1])},
+                              "XDG_RUNTIME_DIR": str(dsn.parents[1]), "AGENTBOX_BOXES": str(root)},
                          capture_output=True, text=True, timeout=12, check=False)
     assert got.returncode == 3, got.stderr
     notice, command = got.stderr.split("on the host run ")
-    assert f"Save or push the clone at {clone} before the old box exits." in notice
+    assert shlex.split(notice.partition("Save or push the clone at ")[2])[0] == str(clone)
+    assert "before the old box exits." in notice
     assert shlex.split(command) == [
         "agentbox", "new", "--drop-gone-dirs", "legion", "--", "omp", "--resume", str(transcript), "--resume-in-cwd",
     ]

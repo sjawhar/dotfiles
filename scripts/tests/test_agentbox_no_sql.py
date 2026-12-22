@@ -75,6 +75,7 @@ class SessionStoreInAgentbox(unittest.TestCase):
         # nothing made this test depend on the host's own ~/.docker.
         (dot / "scripts" / "agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts" / "agentbox-docker-snapshot")
         write_stub(dot / "scripts", "on-google-vm", "exit 1")
+        write_stub(dot / "scripts", "omp-session-live", "exit 1")
         write_stub(dot / "scripts", "agent-session", '[[ "${AGENT_SESSION_PREPARE_ONLY:-}" == 1 ]]')
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
@@ -202,6 +203,22 @@ trap before_new DEBUG
         self.assertIn("OMP_SESSION_STORAGE=sql", docker_argv)
         self.assertIn("127.0.0.1:5432", next(arg for arg in docker_argv if arg.startswith("AGENTBOX_FORWARD_CHANNELS=")))
         self.assertEqual(docker_argv[-3:], ["omp", "--resume", str(transcript)])
+
+    def test_sql_new_box_refuses_a_live_file_writer_by_path_id_and_prefix(self) -> None:
+        self.dsn.parent.mkdir(parents=True)
+        _ = self.dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
+        dot = Path(self.env["DOTFILES_DIR"])
+        write_stub(dot / "scripts", "omp-session-live",
+                   'printf "123\\tthe session file of box agentbox-deadbeef0000 names ' + SID + '\\n"')
+        path = self.home / ".omp/agent/sessions" / f"2026-12-21T00-00-00-000Z_{SID}.jsonl"
+        for target in (str(path), SID, SID[:8]):
+            with self.subTest(target=target):
+                got = self.run_bash(
+                    f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new repo1 -- omp --resume {shlex.quote(target)}",
+                )
+                self.assertNotEqual(got.returncode, 0, got.stderr)
+                self.assertIn("agentbox-deadbeef0000", got.stderr)
+                self.assertFalse(self.run_args.exists())
 
     def test_box_creation_stops_when_host_session_preparation_refuses(self) -> None:
         self.dsn.parent.mkdir(parents=True)

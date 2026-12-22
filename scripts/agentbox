@@ -2758,6 +2758,7 @@ box_broker_route() {
 session_env() {
     local box="$1" resume="${2:-}" e=()
     e+=(-e "XDG_RUNTIME_DIR=/run/user/$UID_")
+    e+=(-e "AGENTBOX_BOXES=$BOXES")
     e+=(-e "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID_/bus/bus")
     # What this box was given with --dir, so a session inside it can move again into a new box
     # holding these plus whatever else it has since found it needs (move_self_in_box). The
@@ -4171,7 +4172,7 @@ cmd_new() {
                     if [[ "${a,,}" =~ $BOX_SID_RE ]]; then continue_target="${a,,}"; fi ;;
             esac
             case "$a" in
-                --resume=*|--session=*|--restore=*|--session-id=*) resume_target="${a#*=}"; is_resume=1 ;;
+                --resume=*|-r=*|--session=*|--restore=*|--session-id=*) resume_target="${a#*=}"; is_resume=1 ;;
                 --resume|-r|--session|--restore|--continue|-c|--session-id) is_resume=1 ;;
             esac
             prev="$a"
@@ -4185,10 +4186,15 @@ cmd_new() {
             [[ "$resume_sid" =~ $BOX_SID_RE ]] || resume_sid=""
         fi
         BOX_RESUME_SID="$resume_sid"
-        if [[ ! -s "$SESSION_SQL_DSN" && -n "$resume_target" ]] \
-            && live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$resume_target")"; then
-            # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
-            die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it. If that omp is stuck, end it by its pid first."
+        if [[ -n "$resume_target" ]]; then
+            local live_rc=0
+            live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "${resume_sid:-$resume_target}")" || live_rc=$?
+            if (( live_rc == 0 )); then
+                # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
+                die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it."
+            elif (( live_rc != 1 )); then
+                die "could not check whether session $resume_target is running; no box was started"
+            fi
         fi
     fi
     for repo in "${box_repos[@]}"; do
