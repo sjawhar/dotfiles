@@ -1969,17 +1969,17 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("did not register on Envoy within 300s", result.stdout)
         self.assertEqual((self.root / "STUB_ENVOY").read_text(encoding="utf-8"), "")
 
-    def real_envoy(
-        self, sid: str, unregistered: int, plan: str, then: str, quoted: Sequence[str] = (),
-        command: str = "dispatch", reason: str = NOT_MINTED,
-    ) -> tuple[Listener, dict[str, str]]:
-        """scripts/envoy itself as the `envoy` move_wake runs, in a box, against a listener that
-        answers its first reads with a 503 whose body is each text of `quoted` in turn ({url} in
-        it the listener's), and lists `sid` from read `unregistered` + 1 on. Its credential command
-        (envoy_cli_stub, the file `command`) logs each trade, exits as `plan` says for the first
-        trades (0 mints, 1 could not mint, giving `reason`, 3 holds none) and as `then` says after
-        them. sleep only records its seconds. Only the credential command, the listener and sleep
-        stand in."""
+    def wake_through_real_envoy(
+        self, sid: str, unregistered: int, plan: str, then: str, notice: str = "agentbox: the restart is done",
+        quoted: Sequence[str] = (), command: str = "dispatch", reason: str = NOT_MINTED,
+    ) -> tuple[subprocess.CompletedProcess[str], Listener, list[str], list[int]]:
+        """move_wake SID NOTICE, in a box, with scripts/envoy itself as its `envoy`: its result, the
+        listener, the trades and the sleeps. The listener answers its first reads with a 503 whose
+        body is each text of `quoted` in turn ({url} in it the listener's), and lists `sid` from read
+        `unregistered` + 1 on. The credential command (envoy_cli_stub, the file `command`) logs each
+        trade, exits as `plan` says for the first trades (0 mints, 1 could not mint, giving `reason`,
+        3 holds none) and as `then` says after them. sleep only records its seconds, and
+        move_wake_landed always says the session runs here. Only these four stand in."""
         registered: list[dict[str, object]] = [{"session_id": sid, "updated_at": 99999999999999}]
 
         def answer(read: int) -> list[dict[str, object]] | str:
@@ -1993,7 +1993,7 @@ class AgentboxMove(unittest.TestCase):
         write_stub(self.stubs, "sleep", 'printf "%s\\n" "$1" >>"$STUB_SLEEPS"; exit 0')
         for name in ("trades", "sleeps"):
             _ = (self.root / name).write_text("", encoding="utf-8")
-        return listener, {
+        env = {
             **envoy_cli_env(self.root, listener.url, command),
             "AGENTBOX_BOX": "agentbox-0123456789ab",
             "STUB_CREDENTIAL_EXIT": then,
@@ -2002,13 +2002,6 @@ class AgentboxMove(unittest.TestCase):
             "STUB_CREDENTIAL_PLAN": plan,
             "STUB_SLEEPS": str(self.root / "sleeps"),
         }
-
-    def wake_through_real_envoy(
-        self, sid: str, unregistered: int, plan: str, then: str, notice: str = "agentbox: the restart is done",
-        quoted: Sequence[str] = (), command: str = "dispatch", reason: str = NOT_MINTED,
-    ) -> tuple[subprocess.CompletedProcess[str], Listener, list[str], list[int]]:
-        """move_wake through real_envoy: its result, the listener, the trades and the sleeps."""
-        listener, env = self.real_envoy(sid, unregistered, plan, then, quoted, command, reason)
         result = self.run_bash(f"move_wake_landed() {{ return 0; }}\nmove_wake {sid} '{notice}'", env)
         trades = (self.root / "trades").read_text(encoding="utf-8").splitlines()
         sleeps = [int(s) for s in (self.root / "sleeps").read_text(encoding="utf-8").split()]
@@ -2022,7 +2015,8 @@ class AgentboxMove(unittest.TestCase):
         until the box was stopped. The waker stops after MOVE_WAKE_REFUSALS (5) requests in a row
         whose credential could not be minted, reads in the fast phase or the slow one or the wake
         notice's own trade, sends nothing, and says so once. The script's own clock is the sum of
-        its sleeps, so the default MOVE_WAKE_WAIT, MOVE_WAKE_SLOW and MOVE_WAKE_TOTAL run in full."""
+        its sleeps, so MOVE_WAKE_WAIT, MOVE_WAKE_SLOW and MOVE_WAKE_TOTAL keep their defaults, and
+        the waker runs until it stops on the refusals."""
         sid = "01a19700-0000-7000-8000-000000020007"
         # Polls at 0, 5, 15, 35, 75 s, every 60 s to 555 s, at MOVE_WAKE_WAIT (600 s) and every
         # 60 s after: the 15th to 19th polls, at 660 to 900 s, are in the slow phase.

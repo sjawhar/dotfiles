@@ -6674,15 +6674,18 @@ MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
 # 0, 5, 15, 35 and 75 s), past the one minute the clients wait at most after a broker's 503; a box
 # whose trade is refused for good makes five trades, where it made 230 in 7200 s.
 MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
-# A request whose credential could not be minted is the one failure in which curl never ran:
-# after the credential command's own reason, `envoy ps` and `envoy send` write "error: Envoy at
-# <url> failed <method> <path>: " and scripts/envoy's listener_curl line for each exit of the
-# credential command but 0 and 3, last, and nothing was sent. A listener's error answer reaches
-# this text only through curl, and curl's own error ("curl: (22) ...") comes with it wherever curl
-# writes it: before a short answer, inside a long one. So the waker counts the line where it ends
-# the text, and only in a text with no curl error: an answer that quotes the line, "error: Envoy
-# at" and all, is another failure. The credential command's file name may hold any character, and
-# its reason any text but a curl error.
+# What the waker counts as a request whose credential could not be minted: after the credential
+# command's own reason, `envoy ps` or `envoy send` writes "error: Envoy at <url> failed <method>
+# <path>: " and scripts/envoy's listener_curl line for each exit of the credential command but 0
+# and 3, last; curl never ran, and nothing was sent. The waker counts that line only where it ends
+# the text, and only in a text with no curl error ("curl: (22) ..."). A listener's error answer
+# comes through a curl that failed, so curl's error comes with it, before a short answer or inside
+# a long one, and an answer that quotes the line, "error: Envoy at" and all, is another failure.
+# One answer passes curl without an error: a 2xx other than 200 to the notice's POST, which
+# `envoy send` reports as "answered POST ...: <body>". A body that ended with the line would count
+# once, but a notice goes only right after a read that minted, which starts the count again. The
+# credential command's file name and its reason may hold any text but "curl: (", which `dispatch`
+# and its reasons never hold.
 MOVE_WAKE_UNMINTED='(^|[[:space:]])error: Envoy at [^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: .+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
 # move_wake_landed SID: true when the session really is running HERE - an omp of its own on this
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying
@@ -6770,15 +6773,17 @@ move_wake() {
         fi
         # A credential that could not be minted (MOVE_WAKE_UNMINTED), for the read or for the
         # notice. After MOVE_WAKE_REFUSALS in a row, in either phase, the waker stops: each further
-        # poll would be one more trade the broker refuses. Where box_registered could keep no stderr
-        # (no temporary file), a refusal cannot be told from another failure; the backoff bounds it.
+        # poll would fail the same way, most often with one more trade the broker refuses (an exit
+        # 2 of the credential command, Envoy off or another origin, trades nothing and does not
+        # pass either). Where box_registered could keep no stderr (no temporary file), a refusal
+        # cannot be told from another failure; the backoff bounds it.
         if [[ "$why" != *"curl: ("* && "$why" =~ $MOVE_WAKE_UNMINTED ]]; then
             refused=$((refused + 1))
         else
             refused=0
         fi
         if (( refused >= MOVE_WAKE_REFUSALS )); then
-            echo "$(date -u +%FT%TZ) move $sid: this machine's Envoy credential could not be minted for $refused requests in a row, so Envoy cannot be read or written, and each further poll would be one more refused trade at the secrets broker. Stopped polling; no wake notice sent, so the session waits at its prompt until something reaches it: ${why//$'\n'/ }"
+            echo "$(date -u +%FT%TZ) move $sid: this machine's Envoy credential could not be minted for $refused requests in a row, so Envoy cannot be read or written, and each further poll would fail the same way, most often with one more refused trade at the secrets broker. Stopped polling; no wake notice sent, so the session waits at its prompt until something reaches it: ${why//$'\n'/ }"
             return 1
         fi
         # Why the listing could not be read, the first time and each time it changes: a refused
