@@ -42,6 +42,9 @@
 #                                       ask each host session over Envoy to run
 #                                       `agentbox move --self` when safe; --now relaunches
 #                                       its pane at once
+#   agentbox relaunch <session-id> | --all [--dry-run]
+#                                       relaunch host tmux omp through the SQL-enabled
+#                                       launcher when idle; dry-run only lists eligibility
 #   agentbox adopt <box>                put a running box under a launcher of this version, in
 #                                       its own pane, stopping nothing in it (the launcher a box
 #                                       started with stays its launcher otherwise)
@@ -6546,21 +6549,35 @@ move_one_omp() {
 
 move_respawn() {
     local sid="$1" pane="$2" cwd="$3" inner="$4" what="$5" attempt=0 err run two
+    local expected_pane_pid="${6:-}" completed="agentbox new $what"
     # An interactive bash, as scripts/agent-new starts a pane: the box launcher needs the
     # session environment .bashrc sets up (shims first on PATH). The shell that stays behind is
     # what makes a box that ends leave a usable pane instead of a dead one.
     run="$inner; echo; echo 'agentbox: the box has exited; this pane is a shell again'; exec bash -i"
+    if [[ -n "$expected_pane_pid" ]]; then
+        run="$inner; exec bash -i"
+        completed="$what"
+    fi
     while (( attempt < MOVE_RESPAWN_TRIES )); do
         attempt=$((attempt + 1))
         local run_file
-        run_file="$(move_pane_script "$sid" "$run")" || run_file=""
+        run_file=""
+        if [[ -n "$expected_pane_pid" ]]; then
+            if [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]]; then
+                echo "agentbox: pane $pane changed after omp exited; not respawned" >&2
+                return 2
+            fi
+        else
+            run_file="$(move_pane_script "$sid" "$run")" || run_file=""
+        fi
         if err="$(if [[ -n "$run_file" ]]; then
                 "$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" respawn-pane -k -t "$pane" -c "$cwd" bash -i "$run_file" 2>&1
             else
                 "$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" respawn-pane -k -t "$pane" -c "$cwd" bash -i -c "$run" 2>&1
             fi)"; then
-            echo "$(date -u +%FT%TZ) move $sid: pane $pane respawned into agentbox new $what"
-            if ! two="$(move_one_omp "$sid")"; then
+            echo "$(date -u +%FT%TZ) move $sid: pane $pane respawned into $completed"
+            # The host launcher checks for a live writer before opening the session.
+            if [[ -z "$expected_pane_pid" ]] && ! two="$(move_one_omp "$sid")"; then
                 echo "$(date -u +%FT%TZ) move $sid: TWO omp processes hold this session after the respawn: $(tr '\n' ' ' <<<"$two"); end the older one by its pid" >&2
                 return 3
             fi
@@ -6575,6 +6592,8 @@ move_respawn() {
         esac
         if (( attempt < MOVE_RESPAWN_TRIES )); then sleep "$MOVE_RESPAWN_WAIT"; fi
     done
+    # Never type into a host pane: after teardown it may no longer be our shell.
+    [[ -z "$expected_pane_pid" ]] || return 1
     if [[ -n "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)" ]] \
         && "$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" send-keys -t "$pane" "$inner" Enter 2>/dev/null; then
         echo "$(date -u +%FT%TZ) move $sid: pane $pane would not respawn; the launcher was typed into the shell it still runs"
@@ -6818,6 +6837,23 @@ move_target_tmux() {
     [[ "$tmuxv" == *,* ]] && rest="${tmuxv#*,}"
     move_tmux_bin "${rest%%,*}"
     return 0
+}
+
+cmd_relaunch() {
+    if [[ "${1:-}" != --host-respawn ]]; then
+        exec /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" "$@"
+    fi
+    shift
+    (( $# == 8 )) || die "host relaunch received an invalid pane description"
+    local sid="$1" socket="$2" server_pid="$3" pane="$4" pane_pid="$5" cwd="$6" context="$7" transcript="$8" inner
+    MOVE_TMUX=(-S "$socket")
+    move_tmux_bin "$server_pid"
+    # The launcher also makes its own exclusive-session check. Leave the pane
+    # at a shell if the former writer is still live or the check cannot answer.
+    # shellcheck disable=SC2016 # Expand HOME and the guard's status in the new pane.
+    printf -v inner '"$HOME/.dotfiles/scripts/omp-session-live" --wait 60 %q >/dev/null; case $? in 1) OMP_CONTEXT=%q "$HOME/.dotfiles/shims/omp" --restore %q;; *) echo "agentbox: cannot verify the previous omp is gone" >&2;; esac' \
+        "$sid" "$context" "$transcript"
+    move_respawn "$sid" "$pane" "$cwd" "$inner" "the host omp launcher" "$pane_pid"
 }
 
 # move_relaunch PID SID PANE CWD RESUME SPEC… [-- FLAG…]
@@ -11674,6 +11710,7 @@ case "${1:-}" in
     doctor)  shift; case "${1:-}" in --here|--box) cmd_doctor_here ;; "") cmd_doctor ;; *) die "doctor takes --here (this box) or no argument (host)" ;; esac ;;
     rebuild) cmd_rebuild ;;
     restart) shift; cmd_restart "$@" ;;
+    relaunch) shift; cmd_relaunch "$@" ;;
     finish)  shift; cmd_finish "$@" ;;
     # Started by `new` itself, detached, for every box (collect_start).
     collect) shift; cmd_collect "$@" ;;
@@ -11681,5 +11718,5 @@ case "${1:-}" in
     adopt)   shift; cmd_adopt "$@" ;;
     # The usage block at the top of this file, which every command above is listed in: a
     # command missing from this case would otherwise print its own documentation as the usage.
-    *) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
