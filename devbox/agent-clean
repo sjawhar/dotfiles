@@ -71,9 +71,10 @@ closed for itself only, with its holds kept and an "unsettled" line.
 A mapped link must match the device and inode in its maps listing. ENOENT, ESRCH, a different
 inode or a changed maps comparison discards the process read and starts it whole again, including
 its working directories and fds. After three mapped-file races the scan is incomplete; an exited
-process is skipped. No path or fd hold from a raced read stands in for the final one; every network
-namespace observed in it is still checked, since a socket can outlive its thread's move or exit. A
-root read fails closed on other link errors too; a non-root dry run passes over an EPERM it cannot
+process is skipped. Path and fd holds from a raced read do not stand in for the final one. Mounts
+observed on any attempt remain held, and every network namespace observed in it is still checked:
+a process can keep an old namespace or its sockets after moving.
+A root read fails closed on other link errors too; a non-root dry run passes over an EPERM it cannot
 inspect. The journal and log name a process that exhausts its attempts, and the run reports how many
 succeeded on their second or third attempt.
 
@@ -2770,11 +2771,13 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                     for named in mount.backing or []:
                         backing.extend((named, *spaces.to_host(view, named)))
                 pending_views.add(view)
+        # A process can pin this mount namespace and switch to another before its next read. Mount
+        # holds belong to the scan, not the attempt discarded on a mapped-file race.
         for used in mounts:
-            scan.add(used)
+            result.add(used)
         for under in backing:
-            scan.add(under, "tree")
-            scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
+            result.add(under, "tree")
+            result.backing.update({os.path.normpath(under), os.path.realpath(under)})
 
         def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
                        given: os.stat_result | None = None) -> None:
@@ -2986,7 +2989,6 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                     scan = Scan()
                     scan.ends = result.ends
                     scan.saw = saw
-                    pending_views.clear()
                     # A socket can outlive a thread's move or exit. Its observed network namespaces
                     # remain obligations for namespace_tables, not holds from the discarded read.
                     seen.clear()

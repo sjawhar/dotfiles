@@ -9669,6 +9669,66 @@ class ParallelProcScan(unittest.TestCase):
         record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(record.get("map_retry_successes"), {"second": 1, "third": 1})
 
+    def test_a_map_retry_keeps_mounts_from_a_namespace_the_process_left(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        maps = process / "maps"
+        link = process / "map_files" / "1000-2000"
+        alias = self.root / "mapped-outside-candidate"
+        _ = alias.write_text("unrelated", encoding="utf-8")
+        link.unlink()
+        link.symlink_to(alias)
+        _ = maps.write_text(mapped_line("00001000-00002000", alias), encoding="utf-8")
+        (self.proc / "self").mkdir(exist_ok=True)
+        (process / "ns").mkdir(exist_ok=True)
+        namespace = process / "ns" / "mnt"
+        mountfd = process / "fd" / "42"
+        info = process / "fdinfo" / "42"
+        _ = info.write_text("mnt_id:\t0\n", encoding="utf-8")
+        host_mountinfo = self.proc / "self" / "mountinfo"
+        overlay = self.root / "overlay-layer"
+        (overlay / "child").mkdir(parents=True)
+        old_mountinfo = ("10 9 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                         "11 10 259:3 /candidate /workspace rw - ext4 /dev/test rw\n"
+                         f"12 10 0:77 / /overlay rw - overlay overlay rw,lowerdir={overlay}\n")
+        new_mountinfo = "10 9 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        real_stat = os.stat
+        for switched in (False, True):
+            for workers in (1, 4):
+                with self.subTest(switched=switched, workers=workers):
+                    _ = shutil.copyfile("/proc/self/mountinfo", host_mountinfo)
+                    with host_mountinfo.open("a", encoding="utf-8") as f:
+                        _ = f.write(f"90001 1 259:3 / {self.root} rw - ext4 /dev/test rw\n")
+                    namespace.unlink(missing_ok=True)
+                    namespace.symlink_to("mnt:[7]")
+                    mountfd.unlink(missing_ok=True)
+                    mountfd.symlink_to("mnt:[7]")  # pins the previous namespace independently
+                    _ = (process / "mountinfo").write_text(old_mountinfo, encoding="utf-8")
+                    triggered: list[bool] = []
+
+                    def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                        if str(path) == str(link) and not triggered:
+                            triggered.append(True)
+                            if switched:
+                                namespace.unlink()
+                                namespace.symlink_to("mnt:[8]")
+                                _ = (process / "mountinfo").write_text(new_mountinfo, encoding="utf-8")
+                            raise FileNotFoundError(errno.ENOENT, "mapping changed", str(path))
+                        if str(path) == str(mountfd):
+                            return real_stat("/proc/self/ns/mnt")
+                        return real_stat(path, *args, **kwargs)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                            mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                            mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(self.root)}):
+                        m.scan_host(scan, workers=workers)
+                    scan.finish()
+                    self.assertEqual(triggered, [True])
+                    self.assertEqual(scan.problems, [])
+                    self.assertIsNotNone(scan.user_of(str(self.candidate)), scan.held)
+                    self.assertIsNotNone(scan.backing_over(str(overlay / "child")), scan.backing)
+
     def test_map_retry_retains_network_namespace_socket_obligations(self) -> None:
         m = self.m
         process = self.proc / "10001"

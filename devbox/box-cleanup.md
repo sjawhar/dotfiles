@@ -130,9 +130,10 @@ process across its reads, even when fd churn left that process unsettled
 `test_cross_retry_remaps_never_lose_the_mapping_only_hold`,
 `test_a_reused_map_address_cannot_replace_a_mapping_only_hold`,
 `test_vanished_links_inode_mismatch_and_changed_comparisons_share_three_attempts`,
-`test_a_map_retry_rereads_process_and_thread_fd_tables`). The final read holds its
-process's mounts, even when an earlier attempt was discarded
-(`test_a_map_retry_keeps_the_process_mounts_in_the_final_read`). A mapping whose name ends in
+`test_a_map_retry_rereads_process_and_thread_fd_tables`). Mounts observed in any attempt remain held,
+even if a process pins its old mount namespace and moves to another
+(`test_a_map_retry_keeps_mounts_from_a_namespace_the_process_left`,
+`test_a_map_retry_keeps_the_process_mounts_in_the_final_read`). A mapping whose name ends in
 `(deleted)` is held by inode (`test_a_deleted_map_name_is_held_by_its_inode`).
 
 A root read fails closed on other link errors, including EPERM, even if a later map link races; a
@@ -140,6 +141,9 @@ non-root dry run passes over a permission error it cannot inspect
 (`test_a_map_file_permission_error_remains_fail_closed`,
 `test_a_map_race_does_not_discard_an_earlier_permission_error`,
 `test_a_users_dry_run_passes_over_a_link_it_may_not_stat`).
+
+`read_whole` compares maps before it reads the command line and environment. A mapping added after
+that comparison can escape the read if no other path or handle names the file.
 
 After an fd table is read it is checked again by device and inode. An open file gone at its look,
 or a table that changed, reads the process again whole. On its last read what differs is read and
