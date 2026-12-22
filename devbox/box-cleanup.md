@@ -55,6 +55,8 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   alive only for the scan). When no thread is in the namespace now, or a pass cannot finish, or the
   table is still unread after the 3 passes, a child of the run joins the namespace through that
   handle (`setns`) and reads `/proc/self/net/unix`; the scan is incomplete when that read fails.
+  A namespace observed during a retried mapped-file read is still checked: its sockets can
+  outlive the thread that moved or exited (`test_map_retry_retains_network_namespace_socket_obligations`).
   Without root, or with no handle, a namespace no thread is in now is passed over when every thread
   the scan saw in it is gone, since nobody is left to hold a socket there (a short-lived container
   that exits during the scan), and the scan is incomplete when a live thread seen in it left it,
@@ -72,9 +74,9 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   step cleans (stacked over, or on one stacked over) is held by its inode. Every path the kernel
   names for a process on such a filesystem must be on a mount its view shows, and be the very file
   (device and inode) at the host path it was taken to; one that is not, like everything a process
-  that kept changing while it was read (git) was seen to hold, is held by the device and inode its
+  whose fd table or executable kept changing was seen to hold, is held by the device and inode its
   `/proc` link gives. Before its `rm` a candidate is walked on its own filesystem and kept when it
-  is, or holds, such an object; only an object whose inode cannot be known stops the read. A
+  is, or holds, such an object; a link whose inode cannot be known makes the read incomplete. A
   chrooted process's paths are taken from under its root, and one outside it is held by its inode
   (a later range of a mapped file, which has no link of its own, adds nothing). A process in another
   root or pid namespace (every box's, Chrome's sandbox) is read as any other, its arguments and
@@ -89,9 +91,10 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   give back;
 - **a named Docker volume**, and an anonymous one that a container, running or stopped, uses.
 
-**Every check fails closed.** A check that fails, or an answer it cannot read whole, keeps the thing
-it was about, and the run exits 1. What processes hold is read for this user's processes from
-`/proc`; run as root, that one read covers every process in every container too. A container's
+**Unreadable checks fail closed.** A check that fails, or an answer it cannot read whole, keeps the
+thing it was about, and the run exits 1. A process whose maps race on every attempt is handled as
+unsettled below. What processes hold is read for this user's processes from `/proc`; run as root,
+that one read covers every process in every container too. A container's
 process names its paths as its mount namespace sees them, so each is also held at the host path that
 namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
 process names is looked up through its own root. Every `openat2` lookup the kernel answers with
@@ -110,19 +113,72 @@ unless the lookup was the check of a held object whose name the scan does not al
 `walk_from` (an argument or environment path walked from a thread's root or working directory)
 falls back to its part-by-part walk, which does not use `openat2`, and only that walk's own failure
 makes the read not complete. A
-network namespace's unix sockets are read as the list above says. A process
-that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
-memory, files and working directory), holds nothing and is skipped. A process's open files and maps
-are read one at a time, so a handle can move while they are read: after its fd tables and maps are
-read they are checked again (each fd's file by device and inode, each mapped range by the file the
-kernel gives it), and an open file or map gone at its look, or a table or maps that changed, reads
-the process again whole. On its last read what differs is read and checked again, until 3 checks in
-all its reads have found it changed. A
-process that has not settled then (a busy build or database, opening thousands of files a second)
-fails closed for itself only: everything any read of it showed is held by its inode, with what its
-arguments and environment reach, the run names it on an `unsettled` line, and the scan goes on.
-Only a handle that escaped every read of it, which takes a process timing its moves against the
-reads, is not held. A container's process that
+network namespace's unix sockets are read as the list above says. A process found to have exited
+before the map retry limit, or begun to (the kernel's `PF_EXITING`, set before it releases memory,
+files and working directory), needs no further read. Its already observed holds remain: it may have
+passed one to a process the scan read earlier. A process's open files and maps are read one at a
+time, so a handle can move while they are read. The kernel's maps rows are split on line-feed bytes,
+and its filename bytes are decoded without loss (`test_maps_rows_preserve_kernel_filename_bytes`).
+Each nonzero inode in either maps snapshot is held by device and inode, even without a pathname and
+before its link is looked up (`test_mapped_inodes_from_each_snapshot_survive_handoff_and_exit`). A malformed maps row
+makes the read incomplete (`test_malformed_maps_rows_fail_closed_and_anonymous_rows_hold_no_inode`).
+
+A mapped link's device and inode must match its maps listing. ENOENT, ESRCH, an inode mismatch or a
+changed maps comparison makes the current read incomplete. After a link races, the scan checks every
+remaining link, even for an already anchored mapping, and reads the closing maps snapshot before
+retrying; another link's read error still fails closed
+(`test_map_exhaustion_holds_a_replacement_seen_in_the_final_listing`,
+`test_a_raced_map_does_not_hide_a_later_permission_error`). It then starts the process again whole,
+including its working directories and fds. Every positive hold from every attempt remains in the
+scan; none substitutes for a fresh read. The retry drops the previous mount view before it picks a
+live thread and reads the new view. An unreadable start time does not stop the fresh read; if that
+read fails, its current view scopes the failure, or the whole host stays when that view cannot be read
+(`test_retry_failures_never_use_an_abandoned_mount_view`).
+
+After three map races, the process is counted as read but remains unsettled: every device and inode
+from every maps snapshot and every verified mapped link stays held, and the scan continues. This
+decision is made before another live-thread or mount lookup, even if the process just exited. The
+existing `unsettled:` journal line gives its pid, comm, attempt count and objects held; `log.jsonl`
+records `map_retry_exhaustions` next to `map_retry_successes`, counting distinct pid/start-time
+pairs per run. Occurrences without a start time are deduplicated by pid and can also count beside
+an occurrence with a known start time.
+An unreadable comm is reported there as `comm=?` with its error, without stopping the scan. Errors
+in counting or formatting the report do not change the outcome. The `map_files retries:` journal
+line still counts successful retries
+(`test_three_changed_maps_reads_keep_the_second_snapshot_and_continue`,
+`test_map_exhaustions_are_reported_once_per_process_per_run`,
+`test_map_exhaustion_continues_when_comm_disappears`,
+`test_map_exhaustion_bookkeeping_errors_do_not_block_cleanup`,
+`test_third_map_race_reports_unsettled_before_any_retry_lookup`).
+
+Only map-race exhaustion gets this treatment. Unreadable maps, root link errors outside the device
+rules below, unreadable thread or fd tables, and errors while deciding holds or scope still fail closed
+(`test_unreadable_third_maps_read_remains_incomplete`,
+`test_map_retry_hold_failure_is_logged_even_after_another_scan_problem`).
+Mounts observed in any attempt remain held,
+even if a process pins its old mount namespace and moves to another
+(`test_a_map_retry_keeps_mounts_from_a_namespace_the_process_left`,
+`test_a_map_retry_keeps_the_process_mounts_in_the_final_read`). A mapping whose name ends in
+`(deleted)` is held by inode (`test_a_deleted_map_name_is_held_by_its_inode`).
+
+A root read fails closed on other link errors, including EPERM, even if a later map link races,
+except for the device rules below; a non-root dry run passes over a permission error it cannot inspect
+(`test_a_map_file_permission_error_remains_fail_closed`,
+`test_a_map_race_does_not_discard_an_earlier_permission_error`,
+`test_a_users_dry_run_passes_over_a_link_it_may_not_stat`).
+
+`read_whole` reads arguments, environment and their thread-root walks before maps, so a map race
+does not skip those holds or their errors (`test_map_exhaustion_reads_environment_and_fails_closed_on_other_errors`).
+A mapping added after the final maps comparison can still escape if no other path or handle names it.
+
+After an fd table is read it is checked again by device and inode. An open file gone at its look,
+or a table that changed, reads the process again whole. On its last read what differs is read and
+checked again, until 3 checks in all its reads have found it changed. A process that has not
+settled then (a busy build or database, opening thousands of files a second) fails closed for itself
+only: everything any read of it showed is held by its inode, with what its arguments and environment
+reach, the run names it on an `unsettled` line, and the scan goes on
+(`test_a_table_that_never_settles_holds_what_any_read_of_it_showed`). Only a handle that escaped
+every read of it, which takes a process timing its moves against the reads, is not held. A container's process that
 cannot be read blocks only the directories at, under or above the host paths its namespace's mounts
 show: each is kept, logged with what blocked it, and the rest go on. A host process that cannot be
 read, or one whose namespace's mounts cannot be read, keeps everything its step would remove.
@@ -146,7 +202,9 @@ looking up an argument or environment path through the thread's root gets a perm
 any root scan can pass it over after walking the whole path from that root, following symlinks,
 and finding the resolved object's mount ID on a filesystem outside that step's roots. A bind
 mount of a root's filesystem, an overlay, an unknown device, or an unreadable table still makes
-the scan incomplete. Failures reading whole processes or file descriptor tables are not covered.
+the scan incomplete. Failures reading whole processes or file descriptor tables are not covered
+(`test_bazel_map_pass_over_uses_the_live_threads_mount_view`,
+`test_scratch_mktemp_passes_over_a_denied_view_lookup_on_another_device`).
 
 ## What it removes, biggest first
 

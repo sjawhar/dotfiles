@@ -57,32 +57,33 @@ mnt_id, proc_pid_fdinfo(5); a lazily detached mount names its files from its own
 file at the host path it was taken to (device and inode). An object that fails either, or whose
 name cannot be trusted at all (under a mount its view hides, outside its root), is held by the
 device and inode a stat of its /proc link gives (a text path, stat'ed through the thread's root,
-that is not there yet holds its nearest ancestor that is), as is everything a process that kept changing
-while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
-walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
-inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. A
-process's fd tables and maps are read a number or range at a time, so a handle can move while they
-are read (dup2 then close, a remap) onto a number or range already read, or to one not listed yet.
-So after a table is read it is checked again: each number's object, by the device and inode a stat
-through its link gives, against the stat taken before its name was read (the name is judged against
-that very object, so a handle swapped out and back around the name is held by its inode), and the
-numbers listed (one read as nothing, closed at its look, is read again when listed);
-and the maps are read again and compared range by range (the device, inode and path the kernel
-gives each range). An fd or map gone at its look, or a table or maps that are not the same when
-checked again (a number or range new, gone, or on another object), reads the whole process again,
-as one that changed while it was read. On the read that settles it, what every read saw is held by
-its inode; an fd or map gone at its look that is listed again (closed and taken by another open, as
-a database does all the time, or a handle moved onto it) is looked at again as what it is now, up
-to FD_LOOKS (10) times; what differs at the check is read, and the table or maps checked again,
-until the process has been found changed at CHECKS (3) checks in all its reads, or a table has
-listed more distinct numbers than twice its first listing and 1024 (its new numbers read first). A
-process that has not settled then (one opening thousands of files a second, a
-busy build or database) fails closed for itself only: everything any read of it showed (each fd,
-map, working directory, root and executable, in any read or check) is held by its device and inode,
-with what its arguments and environment reach, and the scan goes on; the run names it on an
-"unsettled" line with its pid, name, reads and the number of objects held. Only a handle that
-escaped every read and check of it, which takes a process timing its moves against the reads, is
-not held. A link whose name is longer than
+that is not there yet holds its nearest ancestor that is), as is everything a process whose fd table
+kept changing was seen to hold. Before its rm, a candidate is walked on its own filesystem and kept
+when it is such an object or holds one. An object whose inode cannot be known makes the scan
+incomplete. A process's fd tables and maps are read a number
+or range at a time, so a handle can move while they are read. After an fd table is read it is checked
+again by device and inode. An fd gone at its look, or a table that changed, reads the process again
+whole; on the settling read, every earlier fd, map, working directory, root and executable seen is
+held by inode. A still-listed fd is looked at up to FD_LOOKS (10) times, and the table is checked
+until CHECKS (3) changes or its distinct-number limit. A process that does not settle then fails
+closed for itself only, with its holds kept and an "unsettled" line.
+
+Each nonzero inode in either maps snapshot is held by device and inode, before its link is checked.
+A mapped link must match its maps listing. ENOENT, ESRCH, a different inode or a changed comparison
+makes the process read incomplete. A raced link does not skip the remaining links or the closing
+maps snapshot; a separate read error still fails closed. Then the process starts again whole,
+including its working directories and fds. Every positive hold observed in any read stays held, even
+if the process exits or passes a handle to one already read; those holds never substitute for a fresh
+whole read. A process found exited before the third race needs no further read. After three races the
+process is counted as read but remains unsettled: every inode from the snapshots and mapped links
+stays held, and the scan goes on. Observed network namespaces are still checked after a thread moves
+or exits. Unreadable maps, root link errors outside the device rules below, and errors deciding
+holds or scope still fail closed. A missing comm is reported as `comm=?` with its error without
+stopping the scan. A non-root dry run passes over an EPERM it cannot inspect. The journal and log
+report unsettled processes and successful retries.
+
+Only a handle that escaped every read and check of it, which takes a process timing its moves against
+the reads, is not held. A link whose name is longer than
 the kernel gives (over PATH_MAX) is held by the device and inode a stat through it reaches. An
 overlay's lower,
 upper, work and data directories are held as trees in use,
@@ -91,13 +92,13 @@ what is outside its root. Of a process the kernel does not let this user inspect
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
 paths in its arguments are read, and the run names this user's such processes.
 Run as root, it reads every process whole, containers' too. A process every thread of which has
-exited, or is exiting (PF_EXITING), holds nothing and is skipped. The Bazel scan passes over an
-unreadable kernel-held path only when its mount ID in the thread's own mountinfo places it on a
-filesystem outside every Bazel root device. Any root scan that gets a permission error looking up
-a text path in the thread's root can walk the whole path from that root, following symlinks, and
-pass it over if the resolved object's mount is outside that step's roots. A bind of a root's
-filesystem, an overlay, or an unknown mount still fails closed. The run prints each passed-over
-path and records it in passed_over. Other errors on a live process make the scan incomplete:
+exited, or is exiting (PF_EXITING), needs no further read; its already observed holds remain. The
+Bazel scan passes over an unreadable kernel-held path only when its mount ID in the thread's own
+mountinfo places it on a filesystem outside every Bazel root device. Any root scan that gets a
+permission error looking up a text path in the thread's root can walk the whole path from that root,
+following symlinks, and pass it over if the resolved object's mount is outside that step's roots. A
+bind of a root's filesystem, an overlay, or an unknown mount still fails closed. The run prints each
+passed-over path and records it in passed_over. Other errors on a live process make the scan incomplete:
 a process in another mount namespace blocks only the directories at, under or above what its view's mounts
 reach (the host paths they show, a host mount of part of one, an overlay's lower, upper and work
 directories; a thread that cannot be read, what its own view reaches), each kept and logged with
@@ -881,12 +882,14 @@ def stat_fields(pid_dir: str) -> list[str] | None:
     return raw.rsplit(")", 1)[-1].split()
 
 
-def process_name(pid_dir: str) -> str:
-    """The name (comm) of the process at PID_DIR, or "?" when it cannot be read."""
+def process_name(pid_dir: str, *, strict: bool = False) -> str:
+    """The name (comm) of the process at PID_DIR; without STRICT use "?" if it cannot be read."""
     try:
         with open(os.path.join(pid_dir, "comm"), "rb") as f:
             return f.read().decode(errors="replace").strip()
     except OSError:
+        if strict:
+            raise
         return "?"
 
 
@@ -1009,15 +1012,13 @@ class Scan:
         self.cleanup_root: str = ""  # the parent knows how to guard passed-over file devices
         self.passed_over: dict[str, str] = {}  # diagnostic: mountinfo device (major:minor)
         self.unrelated: Callable[[str, str, str | None, str, OSError], bool] = lambda _a, _b, _c, _d, _e: False
-        # Objects a process holds, by (device, inode), with why: each one a path it names reaches
-        # (names_of, hold_walked), whatever name it has, and each whose name cannot be trusted (a wrong
-        # translation, a mount its view does not show, a path under a mount it hides or outside its
-        # root, or a process that kept changing while it was read). A directory that holds one of
+        # Objects a process holds, by (device, inode), with why: each reached by a held path or /proc
+        # link, and each whose name cannot be trusted (a wrong translation, a hidden mount, outside
+        # its root, or a process that kept changing while it was read). A directory that holds one of
         # them, or is one, stays (held_itself, TreeWalk).
         self.inodes: dict[tuple[int, int], str] = {}
-        # What each path a process holds reached when names_of looked it up, by (device, inode), with the
-        # path: added to INODES when the scan is finished, under any more telling reason the scan gave
-        # the same object, and dropped.
+        # What a held path lookup or /proc link reached, by (device, inode), with its path or link:
+        # added to INODES when the scan finishes, under any more telling reason it gave that object.
         self.reached: dict[tuple[int, int], str] = {}
         # A name a process names in a directory, held by that directory's device and inode and the
         # name, where the directory's own name cannot be placed (hold_walked; named_entry).
@@ -1028,17 +1029,21 @@ class Scan:
         # directories at, under or above one of them.
         self.scoped: list[tuple[str, list[str]]] = []
         self.unread: list[str] = []
-        # Why the process being read did not settle on the read that settles it (its fd tables or maps
-        # still changing at every check: read_fds, read_maps), and each such process, for the run's line.
+        # Why the process being read did not settle on its final fd-table read (read_fds), and each
+        # such process for the run's line.
         self.restless: list[str] = []
         self.mismatches = 0
         self.unsettled: list[str] = []
+        # A process that succeeded after mapped-file races, keyed by pid and start time.
+        self.map_retried: dict[tuple[str, str], int] = {}
+        # Processes whose mapped-file reads used all attempts, keyed by pid and start time.
+        self.map_unsettled: set[tuple[str, str]] = set()
+        self.map_problems: list[str] = []
         # How many objects the processes that kept changing or never settled added to INODES, from what
         # any read of them showed (scan_host): the union, which has bounded reads but no byte cap.
         self.union = 0
-        # What a stat of a link of the process being read reached, outside check() (read_fd, fds_changed),
-        # for what every read of it showed (scan_host sets it per process).
-        self.saw: Callable[[os.stat_result, str], None] = lambda st, link: None
+        # An fd or mapped-file inode observed outside check(); MAPPED holds it on any device (scan_host).
+        self.saw: Callable[[int, int, str, bool], None] = lambda dev, ino, why, mapped: None
         self.ordered: list[str] = []
         self.processes = 0
         self.fds = 0
@@ -1992,16 +1997,18 @@ def mount_id(link: str, info: str | None = None) -> str | None:
 
 
 class Changed(Exception):
-    """A process changed while it was read (a map it had is no longer mapped, its executable is
-    another file): its read is to be done again, whole."""
+    """An fd or executable changed while a process was read: read the process whole again."""
 
 
-# How many times a process that keeps changing while it is read is read before the read is
-# incomplete.
+class MapRace(Exception):
+    """A mapped-file link or maps listing changed: read the process whole again, keeping its holds."""
+
+
+# A mapped-file race becomes unsettled after this many whole attempts; fd or executable churn enters
+# its settling read after this many reads.
 READS = 3
-# How many checks of a process's fd tables and maps after its reads may find them changed, in all its
-# reads, before the read that settles it stops checking and takes it as unsettled (read_fds, read_maps):
-# each check stats every fd, and what any read showed is held either way.
+# How many fd-table checks after reads may find changes before the settling read stops checking
+# (read_fds): what every read showed is held either way.
 CHECKS = 3
 
 
@@ -2021,13 +2028,12 @@ def link_name(scan: Scan, link: str) -> str | None:
 
 
 class Reopened(Exception):
-    """An fd gone when it was looked at is listed again (fd_gone): it is to be looked at again
-    (read_fd). MESSAGE says what vanished."""
+    """A gone fd is still listed and must be looked at again (read_fd).
+    MESSAGE says what vanished."""
 
 
-# How many times read_fd looks at an fd that is gone at each look while its number is listed again
-# each time, before the read is incomplete for it. A database closes and opens files all the time:
-# three looks were not enough for a Postgres on sami-devbox.
+# How many times read_fd looks at a still-listed handle after it vanishes. A database closes and
+# opens files all the time: three looks were not enough for a Postgres on sami-devbox.
 FD_LOOKS = 10
 
 
@@ -2039,10 +2045,8 @@ def own_fd(link: str) -> bool:
 
 
 class Gone(Exception):
-    """On the read that settles a process, an fd or map gone at its look that its table, or its
-    process's maps, no longer list: it may have been moved, so it is skipped here and the check of
-    the whole table or maps after the read (read_fds, read_maps) reads what moved. MESSAGE says what
-    vanished."""
+    """An fd gone at its look and absent from its re-listed table; a later check reads what moved
+    (read_fds). MESSAGE says what vanished."""
 
 
 def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
@@ -2101,7 +2105,7 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
             if CHECK_LINKS and st is None:
                 return None  # passed over; the table recheck still examines this number
             if st is not None:
-                scan.saw(st, link)
+                scan.saw(st.st_dev, st.st_ino, link, False)
             name = link_name(scan, link)
         except FileNotFoundError as e:
             if own_fd(link):
@@ -2155,7 +2159,7 @@ def fds_changed(scan: Scan, fd_dir: str, info_dir: str,
                 why = why or f"fd {n} changed to an unreadable object on another device"
                 to_read.append(n)
             continue
-        scan.saw(st, link)
+        scan.saw(st.st_dev, st.st_ino, link, False)
         if read[n] is None or (st.st_dev, st.st_ino) != read[n]:
             to_read.append(n)
             why = why or f"fd {n} is open on another object"
@@ -2192,7 +2196,7 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
         if scan.late():
             return
         if settling and scan.mismatches >= CHECKS:
-            scan.restless.append(f"its fd tables or maps were found changed at {scan.mismatches} checks after its reads")
+            scan.restless.append(f"its fd tables were found changed at {scan.mismatches} checks after its reads")
             return
         to_read, why = fds_changed(scan, fd_dir, info_dir, read)
         if not why:
@@ -2211,73 +2215,98 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
             return
 
 
-def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> bool:
-    """Give ADD the mapped file PATH, through its map_files LINK; True when the link was read. A map
-    gone at its look whose range the process's maps list again is looked at again (Reopened), up to
-    FD_LOOKS times, as read_fd looks at an fd; one they no longer list (Gone) is skipped, and the check
-    of the maps after the read (read_maps) reads whatever moved, through its new range's link."""
-    last = f"{link} ({path}) vanished while its thread lives"
-    for _ in range(FD_LOOKS):
-        try:
-            add(path, "file", link)
-            return True
-        except Reopened as e:
-            last = str(e)
-        except Gone:
+def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
+             mapping: tuple[int, int, str], through: str) -> bool:
+    """Hold LINK's object and check its maps row; a Bazel read may pass a proven unrelated device."""
+    if not CHECK_LINKS:
+        add(path, "file", link)
+        return True
+    try:
+        st = os.stat(link)
+    except (FileNotFoundError, ProcessLookupError) as e:
+        raise MapRace(f"{link} ({path}) vanished") from e
+    except OSError as e:
+        if scan.bazel and scan.unrelated(through, link, None, path, e):
+            return False  # the linked object is on a filesystem outside every Bazel root
+        if ROOT or not isinstance(e, PermissionError):
+            scan.problems.append(f"cannot tell what {link} is: {e}")
             return False
-    scan.restless.append(f"{last} (gone at each of {FD_LOOKS} looks, its range listed again each time)")
-    return False
+        add(path, "file")  # a non-root dry run may not inspect another user's mapped file
+        return True
+    # Even if the maps row has changed, the object reached through this live link was held.
+    scan.saw(st.st_dev, st.st_ino, link, True)
+    if (st.st_dev, st.st_ino) != (mapping[0], mapping[1]):
+        raise MapRace(f"{link} ({path}) names another file than maps")
+    if path.endswith(" (deleted)"):
+        scan.inodes.setdefault((st.st_dev, st.st_ino), f"{link} maps a file whose name was deleted: {path}")
+    add(path, "file", link, None, st)
+    return True
 
 
-def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: bool) -> None:
-    """The files the process at D maps, from its maps read through SRC: each mapped file through its
-    first usable `map_files` link (read_map). Within one listing, a checked link stands for later
-    ranges with the same device, inode and path. A link that vanished or added a scan problem does
-    not stand for any other range. Each new listing rechecks its changed ranges through their own
-    links. `map_files` belongs to the process, not to individual threads. The maps are compared
-    range by range: a mapping moved onto a range already read changes it, one moved elsewhere is new.
-    Any difference reads the whole process again (Changed), up to READS times; on the read that settles it
-    (SETTLING) what differs is read and the maps compared again, until the process has been found
-    changed at CHECKS checks in all its reads; maps still not the same then did not settle
-    (Scan.restless): what every read of the process showed is held by its inode (scan_host). OSError
-    when the maps cannot be read."""
-    def listing() -> dict[str, tuple[str, str, str]]:
-        """The file-backed ranges ([heap], [stack], [vvar], [vdso] have no file and no map_files entry)."""
+def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str) -> None:
+    """Read both maps listings; after a raced link, check the rest before retrying."""
+    def listing() -> dict[str, tuple[int, int, str]]:
         with open(os.path.join(src, "maps"), "rb") as f:
-            lines = f.read().decode(errors="replace").splitlines()
-        return {parts[0]: (parts[3], parts[4], parts[5]) for parts in (line.split(None, 5) for line in lines)
-                if len(parts) == 6 and parts[5].startswith("/")}
-
-    def read(ranges: dict[str, tuple[str, str, str]]) -> None:
-        anchored: set[tuple[str, str, str]] = set()
-        for r, mapping in ranges.items():
-            if scan.late():  # not complete: its step removes nothing on it
-                return
-            if mapping in anchored:
+            lines = f.read().split(b"\n")
+        if not lines[-1]:  # the delimiter ends the last row; it does not add another row
+            lines.pop()
+        entries: dict[str, tuple[int, int, str]] = {}
+        for line in lines:
+            if scan.late():
+                return entries
+            parts = line.split(None, 5)
+            if len(parts) < 5:
+                scan.problems.append(f"cannot read a maps row of {src}: {os.fsdecode(line)}")
                 continue
-            problems = len(scan.problems)
-            found = read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)))
-            if found and len(scan.problems) == problems:
-                anchored.add(mapping)
+            try:
+                major, minor = (int(part, 16) for part in parts[3].split(b":"))
+                dev, ino = os.makedev(major, minor), int(parts[4])
+                if ino < 0:
+                    raise ValueError("negative inode")
+            except (ValueError, OverflowError):
+                scan.problems.append(f"cannot read the device and inode in {src}/maps: {os.fsdecode(parts[0])}")
+                continue
+            path = os.fsdecode(parts[5]) if len(parts) == 6 else ""
+            if ino:
+                scan.saw(dev, ino, path or os.path.join(src, "maps"), True)
+            if path.startswith("/"):
+                entries[os.fsdecode(parts[0])] = (dev, ino, path)
+        return entries
 
     seen = listing()
-    read(seen)
-    if not CHECK_LINKS or own_fd(os.path.join(d, "map_files")):
-        return
-    while True:
+    anchored: set[tuple[int, int, str]] = set()
+    raced: MapRace | None = None
+    failures: list[tuple[str, OSError]] = []
+    for r, mapping in seen.items():
         if scan.late():
             return
-        if settling and scan.mismatches >= CHECKS:
-            scan.restless.append(f"its fd tables or maps were found changed at {scan.mismatches} checks after its reads")
-            return
-        now = listing()
-        if now == seen:
-            return
-        scan.mismatches += 1
-        if not settling:
-            raise Changed(f"the maps of {d} changed while they were read")
-        read({r: m for r, m in now.items() if seen.get(r) != m})
-        seen = now
+        if raced is None and not failures and mapping in anchored:
+            continue
+        problems = len(scan.problems)
+        try:
+            if read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)), mapping, src):
+                if len(scan.problems) == problems:
+                    anchored.add(mapping)
+        except MapRace as error:
+            if raced is None:
+                raced = error
+        except OSError as error:
+            failures.append((os.path.join(d, "map_files", map_range(r)), error))
+    if scan.late():
+        return
+    try:
+        closing = listing()
+    except OSError as error:
+        failures.append((os.path.join(src, "maps"), error))
+        closing = seen
+    if failures:
+        for path, error in failures[1:]:
+            scan.problems.append(f"cannot read {path}: {error}")
+        raise failures[0][1]
+    if closing != seen and raced is None:
+        raced = MapRace(f"the maps of {d} changed while they were read")
+    if raced is not None:
+        raise raced
 
 
 class UnreadThread(Exception):
@@ -2344,8 +2373,6 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                 continue  # the thread exited, or began to, while it was read: it holds nothing
             raise UnreadThread(task, e) from e
     read_fds(scan, add, os.path.join(src, "fd"), os.path.join(src, "fdinfo"), settling)
-    # An mmap can outlive every fd and hold another candidate; fd or cwd holds cannot replace this read.
-    read_maps(scan, add, d, src, settling)
     add_cmdline(scan, src, add)
     named = set(walked_args(src))
     with open(os.path.join(src, "environ"), "rb") as f:
@@ -2362,6 +2389,9 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         # One that shared src's fs and has unshared it since (CLONE_FS; it cannot share one again)
         # may be somewhere else now: it is walked too.
         live = [t for t in shared if t not in walked and not shares_fs(src_tid, os.path.basename(t))]
+    # Read maps last: a map race must not skip arguments, environment, or their thread-root walks.
+    # An mmap can outlive every fd and hold another candidate; fd or cwd holds cannot replace it.
+    read_maps(scan, add, d, src)
 
 
 def proc_workers() -> int:
@@ -2402,6 +2432,9 @@ def merge_proc_scan(into: Scan, part: Scan) -> None:
     into.passed_over.update(part.passed_over)
     for name in ("scoped", "changing", "unread", "unsettled"):
         getattr(into, name).extend(getattr(part, name))
+    into.map_retried.update(part.map_retried)
+    into.map_unsettled.update(part.map_unsettled)
+    into.map_problems.extend(part.map_problems)
     into.processes += part.processes
     into.fds += part.fds
     into.overran = into.overran or part.overran
@@ -2567,6 +2600,8 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     net_lock = shared.net_lock if shared is not None else threading.Lock()
     net_scan = shared.owner if shared is not None else scan
     applied_views = shared.applied_views if shared is not None else set()
+    pending_views: set[tuple[str, int, int]] = set()
+    pending_namespaces: dict[str, list[tuple[str, str]]] = {}
 
     def view_table(key: tuple[str, int, int], through: str) -> tuple[list[Mount], bool]:
         """Publish a view only after its entire mount snapshot is ready; caller holds spaces_lock."""
@@ -2616,16 +2651,17 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     if scan.bazel and ROOT and CHECK_LINKS:
         scan.unrelated = unrelated
 
-    # What the process being read has been seen to hold on a cleaned filesystem, by (device, inode),
-    # across all its reads: what a process that kept changing holds (scan_host).
+    # The inodes seen for this process across all reads; each is held immediately, and this set also
+    # accounts for the union if its fd or executable read needs to settle.
     seen: dict[tuple[int, int], str] = {}
 
-    def saw(st: os.stat_result, link: str) -> None:
-        """What a stat of LINK reached outside check(), as seen, on a filesystem a step cleans."""
-        if f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}" in spaces.cleaned:
-            seen.setdefault((st.st_dev, st.st_ino), link)
-    # The last read of a process that kept changing (READS): what changed is held by its inode, and
-    # nothing starts the read over again.
+    def saw(dev: int, ino: int, why: str, mapped: bool) -> None:
+        """Hold every mapped inode, and other observed inodes on filesystems a step cleans."""
+        if mapped or f"{os.major(dev)}:{os.minor(dev)}" in spaces.cleaned:
+            key = (dev, ino)
+            seen.setdefault(key, why)
+            scan.reached.setdefault(key, why)
+    # The read after fd/executable churn holds what every read saw; a map race can start a fresh read.
     settling: list[bool] = [False]
 
     def check(path: str, hosts: list[str], link: str, info: str | None, ids: set[str], through: str,
@@ -2635,14 +2671,11 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         inode) at one of HOSTS, the host paths PATH was taken to. When it is not (a lazily detached
         mount names its files from its own root, fs/d_path.c; a wrong translation of any kind), or
         its name cannot be trusted at all (UNCLEAR, why), the object itself is held by the device and
-        inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. LINK vanishing
-        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its table, listed again, no longer
-        has (fd_gone; one listed again is looked at again, read_fd), or a thread that is leaving;
-        anything else of a live thread that vanishes, whose inode cannot be known, makes the read
-        incomplete."""
+        inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. A vanished fd is
+        checked against its table; a vanished map starts the whole process read again (MapRace)."""
 
         def vanished(e: OSError) -> None:
-            owner, name = os.path.split(link)
+            owner, _ = os.path.split(link)
             table = os.path.basename(owner)
             root_link = os.path.join(through, "root")
             if link.startswith(root_link + "/"):
@@ -2676,27 +2709,8 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         raise Gone(f"{link} ({path}) is no longer listed")  # the numbers new to its table are read (read_fds)
                     raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again (read_fd)
                 owner = os.path.dirname(owner)
-            if table == "map_files":
-                # A map is the process's, read through a live thread of it (a zombie leader maps
-                # nothing): one its maps no longer list was unmapped since (munmap, exec).
-                try:
-                    reader = live_dir(owner)
-                    if reader is None:
-                        return  # every thread of it is leaving
-                    if own_fd(link):
-                        return  # this process's own map
-                    if not settling[0]:
-                        # What replaced it (a remap, an exec) was never read: read it all again.
-                        raise Changed(f"{link} ({path}) was gone at its look")
-                    with open(os.path.join(reader, "maps"), "rb") as f:
-                        if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
-                            raise Gone(f"{link} ({path}) is no longer mapped")  # the ranges new to its maps are read (read_maps)
-                    raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again
-                except (FileNotFoundError, ProcessLookupError):
-                    pass  # gone or going: asked below
-                except OSError as err:
-                    scan.problems.append(f"cannot read the maps of {owner} again after {link} vanished: {err}")
-                    return
+            if table == "map_files" and e.errno in (errno.ENOENT, errno.ESRCH):
+                raise MapRace(f"{link} ({path}) vanished") from e
             # A map is gone only with the process's last thread, though its leader is a zombie;
             # anything else is its thread's.
             if exited(owner) if table == "map_files" else leaving_or_unread(owner):
@@ -2728,7 +2742,9 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
         if dev not in spaces.cleaned:
             return
-        seen.setdefault((st.st_dev, st.st_ino), f"{link} ({path})")
+        why = f"{link} ({path})"
+        seen.setdefault((st.st_dev, st.st_ino), why)
+        scan.reached.setdefault((st.st_dev, st.st_ino), why)
         if unclear:
             scan.inodes.setdefault((st.st_dev, st.st_ino), unclear)
             return
@@ -2799,13 +2815,14 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         with spaces_lock:
             table, _ = view_table(view, through)
             ids = set(spaces.ids[view])
-            if view not in applied_views:  # a bind mount into a container is in use while it runs
+            if view not in applied_views and view not in pending_views:
                 for mount in table:
                     mounts.extend(used for used in (*spaces.through(mount, mount.point), *spaces.covered(view, mount))
                                   if used != "/")
                     for named in mount.backing or []:
                         backing.extend((named, *spaces.to_host(view, named)))
-                applied_views.add(view)
+                pending_views.add(view)
+        # A process can pin this mount namespace and switch to another before its next read.
         for used in mounts:
             scan.add(used)
         for under in backing:
@@ -2908,7 +2925,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             # start time, so that thread counts as the same and, in another namespace, as one that left.
             start = start_time(task)
             if namespace != own:
-                namespaces.setdefault(namespace, []).append((task, start))
+                pending_namespaces.setdefault(namespace, []).append((task, start))
                 if ROOT:
                     with net_lock:
                         if namespace not in net_scan.netns_handles:
@@ -2943,7 +2960,15 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             except OSError:
                 pass  # under hidepid another user's arguments are hidden too
             continue
+        # Every positive hold goes into this scan immediately, including holds from reads retried
+        # after a map race. Only the process's completion and settling state starts over.
+        problem_start, scoped_start = len(scan.problems), len(scan.scoped)
+        changing_start = len(scan.changing)
+        saved_saw = scan.saw
+        pending_views.clear()
+        pending_namespaces.clear()
         view: tuple[str, int, int] | None = None
+        scope_src: str | None = src
 
         def unread(problem: str, through: str | None = None) -> None:
             """A process that cannot be read: it blocks what the view it was read through reaches, when
@@ -2972,15 +2997,47 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             # and only when every thread is leaving is it gone. A process that changes while it is
             # read (Changed) is read again whole, up to READS times; what an earlier read held stays
             # held.
-            reads = 0
+            reads, map_races = 0, 0
+            retrying = False
+            try:
+                identity = start_time(d)
+            except OSError:
+                identity = ""  # retry accounting must not change an otherwise readable process
             seen.clear()
             settling[0] = False
             scan.saw = saw
             scan.mismatches = 0
             while True:
+                if retrying:
+                    view = None
+                    scope_src = None
+                    try:
+                        following = live_dir(d)
+                    except OSError as error:
+                        scan.problems.append(f"process {pid} could not select a live thread for a map retry: {error}")
+                        break
+                    if following is None:
+                        break
+                    src = following
                 try:
+                    scope_src = src
+                    view = None
                     if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
                         view = spaces.key(src)
+                    if retrying:
+                        try:
+                            current_identity = start_time(d)
+                        except OSError:
+                            # Identity is for retry accounting; the fresh read still decides safety.
+                            identity = ""
+                            current_identity = ""
+                        if identity and current_identity and current_identity != identity:
+                            identity, map_races = current_identity, 0
+                        elif not identity:
+                            identity = current_identity
+                        if scan.late():
+                            break
+                        retrying = False
                     add = adder(view, src)
 
                     def view_of(task: str) -> Callable[..., None]:
@@ -3002,7 +3059,76 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         scan.unsettled.append(f"{pid} ({process_name(d)}): {reads} reads, {scan.mismatches} checks found "
                                               f"them changed; {len(seen)} objects it showed are held by their inode "
                                               f"({scan.restless[0]})")
+                    if (map_races and len(scan.problems) == problem_start
+                            and len(scan.scoped) == scoped_start and not scan.overran):
+                        scan.map_retried[(pid, identity)] = map_races + 1
                     break
+                except MapRace:
+                    # Record exhaustion before any retry lookup can fail or use an abandoned view.
+                    view = None
+                    scope_src = None
+                    map_races += 1
+                    if (len(scan.problems) != problem_start or len(scan.scoped) != scoped_start
+                            or scan.overran):
+                        break  # an independent error already made this process read incomplete
+                    if map_races >= READS:
+                        # Keep a global failure until every observed inode has been held.
+                        problem = f"process {pid} (?): map retry handler failed after {map_races} attempts"
+                        problem_index, map_index = len(scan.problems), len(scan.map_problems)
+                        scan.problems.append(problem)
+                        scan.map_problems.append(problem)
+                        try:
+                            before = len(scan.inodes)
+                            for key, why in seen.items():
+                                try:
+                                    reason = f"process {pid} kept changing while it was read: {why}"
+                                except Exception:
+                                    reason = f"process {pid} kept changing while it was read: reason unavailable"
+                                scan.inodes.setdefault(key, reason)
+                        except Exception:
+                            break  # holding an inode failed; keep the global failure
+                        try:
+                            comm, comm_note = str(process_name(d, strict=True)), ""
+                        except Exception as error:
+                            comm = "?"
+                            try:
+                                comm_note = f"; comm=? ({type(error).__name__}: {error})"
+                            except Exception:
+                                comm_note = f"; comm=? ({type(error).__name__}; error text unavailable)"
+                        try:
+                            del scan.changing[changing_start:]
+                            scan.changing.append(f"{pid} (mapped files)")
+                        except Exception:
+                            scan.changing = [*scan.changing[:changing_start], f"{pid} (mapped files)"]
+                        try:
+                            scan.union += len(scan.inodes) - before
+                        except Exception:
+                            scan.union = sum(1 for why in scan.inodes.values()
+                                             if why.startswith("process ") and " kept changing while it was read: " in why)
+                        try:
+                            line = (f"{pid} ({comm}): {map_races} attempts; {len(seen)} objects it showed are held "
+                                    f"by their inode (mapped files did not settle){comm_note}")
+                        except Exception:
+                            line = f"{pid} (?): {map_races} attempts; ? objects held by inode; comm=? (formatting unavailable)"
+                        try:
+                            scan.unsettled.append(line)
+                        except Exception:
+                            scan.unsettled = [*scan.unsettled, line]
+                        try:
+                            scan.map_unsettled.add((pid, identity))
+                        except Exception:
+                            scan.map_unsettled = {*scan.map_unsettled, (pid, identity)}
+                        del scan.problems[problem_index]
+                        del scan.map_problems[map_index]
+                        break
+                    # Keep all observed holds and namespace obligations; only the current attempt's
+                    # fd/executable settling state is restarted.
+                    del scan.changing[changing_start:]
+                    reads = 0
+                    scan.mismatches = 0
+                    settling[0] = False
+                    retrying = True
+                    continue
                 except Changed as e:
                     if settling[0] or reads >= READS:
                         if not settling[0]:  # read it once more, holding what changed by its inode
@@ -3012,12 +3138,16 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         break
                     continue
                 except OSError:
+                    view = None
+                    scope_src = None
                     if not leaving(src):
+                        scope_src = src
                         raise  # a live process or thread that cannot be read: not read whole
                     following = live_dir(d)
                     if following is None:
                         raise  # every thread is leaving: the handlers below skip it as exited
                     src = following
+                    scope_src = src
         except UnreadThread as e:
             if exited(d):
                 continue
@@ -3029,8 +3159,8 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         except PermissionError as e:
             if exited(d):
                 continue
-            if ROOT:
-                unread(f"process {pid} could not be read whole: {e}")
+            if ROOT or scope_src is None:
+                unread(f"process {pid} could not be read whole: {e}", scope_src)
                 continue
             try:
                 add_cmdline(scan, src)
@@ -3045,8 +3175,14 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         except OSError as e:
             if exited(d):
                 continue
-            unread(f"process {pid}{whose}, could not be read whole: {e}")
+            unread(f"process {pid}{whose}, could not be read whole: {e}", scope_src)
             continue
+        finally:
+            scan.saw = saved_saw
+            with spaces_lock:
+                applied_views.update(pending_views)
+            for namespace, members in pending_namespaces.items():
+                namespaces.setdefault(namespace, []).extend(members)
         if int(pid) == os.getpid():
             seen_self = True
     if shared is None:
@@ -3076,6 +3212,9 @@ def scan_state(scan: Scan) -> dict[str, object]:
             "entries": [[d, i, name, why] for (d, i, name), why in scan.entries.items()],
             "scoped": [[problem, reach] for problem, reach in scan.scoped],
             "passed_over": scan.passed_over,
+            "map_retried": [[pid, start, count] for (pid, start), count in scan.map_retried.items()],
+            "map_unsettled": [[pid, start] for pid, start in sorted(scan.map_unsettled)],
+            "map_problems": scan.map_problems,
             "problems": scan.problems, "changing": scan.changing, "unread": scan.unread, "unsettled": scan.unsettled,
             "union": scan.union, "processes": scan.processes, "fds": scan.fds, "overran": scan.overran}
 
@@ -3093,6 +3232,9 @@ def load_state(scan: Scan, state: dict[str, Any]) -> None:
     scan.problems += [str(p) for p in state["problems"]]
     scan.changing, scan.unread = list(state["changing"]), list(state["unread"])
     scan.unsettled = list(state["unsettled"])
+    scan.map_retried = {(str(pid), str(start)): int(count) for pid, start, count in state["map_retried"]}
+    scan.map_unsettled = {(str(pid), str(start)) for pid, start in state["map_unsettled"]}
+    scan.map_problems = [str(problem) for problem in state["map_problems"]]
     scan.union, scan.processes, scan.fds = int(state["union"]), int(state["processes"]), int(state["fds"])
     scan.overran = scan.overran or bool(state["overran"])
 
@@ -3254,6 +3396,10 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
     for line in sorted(scan.passed_over.keys() - step.passed_over):
         say(f"{step.name}: passed over {line}")
     step.passed_over.update(scan.passed_over)
+    for key, count in scan.map_retried.items():
+        step.map_retried[key] = max(step.map_retried.get(key, 0), count)
+    step.map_unsettled.update(scan.map_unsettled)
+    step.map_problems.extend(scan.map_problems)
     if not ROOT:
         boxes = containers_running()
         if boxes:
@@ -4109,6 +4255,9 @@ class Step:
         self.passed_over: set[str] = set()
         self.error = ""
         self.failures = 0
+        self.map_retried: dict[tuple[str, str], int] = {}
+        self.map_unsettled: set[tuple[str, str]] = set()
+        self.map_problems: list[str] = []
         self._exception_id: int | None = None
         self.stopped = False
         self.paused = False
@@ -5671,6 +5820,16 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
         return f"{NOT_POSTED}{type(e).__name__} while the notice was made"
 
 
+def map_retry_counts(steps: list[Step]) -> dict[str, int]:
+    """Count each process once across the run's reads, including pid reuse."""
+    processes: dict[tuple[str, str], int] = {}
+    for step in steps:
+        for key, count in step.map_retried.items():
+            processes[key] = max(processes.get(key, 0), count)
+    return {"second": sum(count == 2 for count in processes.values()),
+            "third": sum(count == 3 for count in processes.values())}
+
+
 def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]],
                 after: dict[str, tuple[int, int]], told: str | None, log: str) -> None:
     """The run's line in LOG."""
@@ -5681,7 +5840,10 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
         "ok": ok,
         "steps": [{"step": s.name, "ok": s.ok, "removed": s.removed, "bytes": s.bytes, "kept": dict(s.kept),
                    "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused,
+                   "map_problems": s.map_problems,
                    **({"passed_over": sorted(s.passed_over)} if s.passed_over else {})} for s in steps],
+        "map_retry_successes": map_retry_counts(steps),
+        "map_retry_exhaustions": len({key for step in steps for key in step.map_unsettled}),
         "disks": [{"mount": m, "total": total, "free_before": before.get(m, (None, None))[0], "free_after": free}
                   for m, (free, total) in after.items()],
         "told": told,
@@ -5778,6 +5940,9 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             if later:
                 say(f"the read of /proc ran past its end: {', '.join(later)} not run")
             break
+    retries = map_retry_counts(steps)
+    say(f"map_files retries: {sum(retries.values())} processes succeeded "
+        f"(second attempt: {retries['second']}, third attempt: {retries['third']})")
     disks("after")
     ok = leftovers_ok and all(s.ok for s in steps)
     record(steps, ok, started, before)
