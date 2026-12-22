@@ -42,9 +42,13 @@ async def rpc_snapshot(command: list[str], cwd: Path, env: dict[str, str]) -> tu
     finally:
         proc.stdin.close()
         try:
-            status = await asyncio.wait_for(proc.wait(), 10)
+            async with asyncio.timeout(45):
+                # Drain late RPC events so the child can exit even if its pipe fills.
+                _ = await proc.stdout.read()
+                status = await proc.wait()
         except TimeoutError:
             proc.kill()
+            _ = await proc.stdout.read()
             _ = await proc.wait()
             raise
     assert status == 0, (await stderr).decode()
@@ -197,6 +201,105 @@ def test_named_resume_never_opens_an_older_sql_copy(runtime: Runtime, case: str)
     if duplicate is not None:
         assert str(duplicate) in proc.stderr and duplicate.read_bytes() == newer
     assert transcript.read_bytes() == newer and stored_rows(dsn, transcript) == 1
+
+
+@pytest.mark.parametrize("case", ["prefix", "divergent-prefix", "longer", "identical", "root-and-child-prefixes"])
+def test_resume_compares_local_bytes_with_sql_prefix(runtime: Runtime, case: str) -> None:
+    launch, work, env, dsn, transcript, sid, turn = runtime
+    command = launch + ["--model", "fixture/fixture", "--resume", sid]
+    child = transcript.with_suffix("") / "child.jsonl"
+    original = transcript.read_bytes()
+    now = datetime.now(timezone.utc)
+    sql_turn = "SQL-only turn with UTF-8 é"
+    extra = (json.dumps({
+        "type": "message", "id": "1357abcd", "parentId": "2468abcd", "timestamp": now.isoformat(),
+        "message": {"role": "user", "content": [{"type": "text", "text": sql_turn}],
+                    "timestamp": int(now.timestamp() * 1_000)},
+    }, ensure_ascii=False) + "\n").encode()
+    if case in {"prefix", "divergent-prefix", "root-and-child-prefixes"}:
+        _ = transcript.write_bytes(original + extra)
+    child_prefix = '{"type":"message","content":"é"}\n'.encode()
+    if case == "root-and-child-prefixes":
+        child.parent.mkdir()
+        _ = child.write_bytes(child_prefix + b'{"type":"message"}\n')
+    # Adopt the full SQL history, then set the local files to the state at resume.
+    adopter = ["/usr/bin/python3", str(Path(env["DOTFILES_DIR"]) / "scripts/omp-session-adopt.py")]
+    adopt_env = env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn), "OMP_SESSION_IMPORT_SCOPE": "1"}
+    seeded = subprocess.run(adopter + ["adopt", str(transcript)], cwd=work, env=adopt_env,
+                            capture_output=True, text=True, timeout=30, check=False)
+    assert seeded.returncode == 0, seeded.stderr
+    if case == "divergent-prefix":
+        _ = transcript.write_bytes(original.replace(b"legacy", b"Legacy"))
+    elif case == "longer":
+        _ = transcript.write_bytes(original + extra)
+    else:
+        _ = transcript.write_bytes(original)
+    if child.exists():
+        _ = child.write_bytes(child_prefix)
+    paths = [transcript, child] if child.exists() else [transcript]
+    local = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+
+    def sql_versions() -> str:
+        return subprocess.check_output(
+            ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", f"root={transcript}", "-v", f"child={child}",
+             "-d", dsn.read_text().strip(), "-f", "-"],
+            input="""BEGIN READ ONLY;
+SELECT path, xmin, byte_len FROM public.omp_session_files WHERE path IN (:'root', :'child') ORDER BY path;
+SELECT path, xmin, start_offset FROM public.omp_session_files_parts
+WHERE path IN (:'root', :'child') ORDER BY path, start_offset;
+SELECT path, xmin, session_id FROM public.omp_session_files_ids WHERE path IN (:'root', :'child') ORDER BY path;
+COMMIT;
+""", text=True, timeout=15,
+        )
+
+    before = sql_versions()
+    assert len(before.splitlines()) == 2 * len(paths) + 1
+    checked = subprocess.run(adopter + ["adopt", str(transcript)], cwd=work, env=adopt_env,
+                             capture_output=True, text=True, timeout=30, check=False)
+    if case in {"divergent-prefix", "longer"}:
+        expected = "content differs" if case == "divergent-prefix" else "larger than"
+        assert checked.returncode == 3 and expected in checked.stderr, checked.stderr
+        refused = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True,
+                                 stdin=subprocess.DEVNULL, timeout=65, check=False)
+        assert refused.returncode == 3 and expected in refused.stderr and not refused.stdout, refused
+    else:
+        assert checked.returncode == 0, checked.stderr
+        resumed, history = asyncio.run(rpc_snapshot(command, work, env))
+        assert resumed == sid and turn in json.dumps(history)
+        assert (sql_turn in json.dumps(history, ensure_ascii=False)) == (case != "identical")
+    assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths] == local
+    assert sql_versions() == before
+
+
+@pytest.mark.parametrize(("offsets", "local", "status", "reason"), [
+    ((2, 5), b"AABOX", 0, ""),
+    ((2, 5), b"AABOY", 3, "content differs"),
+    ((3, 4), b"AABOY", 3, "noncontiguous SQL transcript parts"),
+    ((3, 4), b"AABOX", 3, "noncontiguous SQL transcript parts"),
+])
+def test_stored_prefix_refuses_noncontiguous_parts(
+    runtime: Runtime, offsets: tuple[int, int], local: bytes, status: int, reason: str,
+) -> None:
+    _, work, env, dsn, transcript, _, _ = runtime
+    _ = transcript.write_bytes(local)
+    _ = subprocess.run(
+        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", f"path={transcript}",
+         "-v", f"first={offsets[0]}", "-v", f"second={offsets[1]}", "-d", dsn.read_text().strip(), "-f", "-"],
+        input="""BEGIN;
+INSERT INTO public.omp_session_files (path, content, mtime_ms, byte_len) VALUES (:'path', 'AA', 0, 6);
+INSERT INTO public.omp_session_files_parts (path, start_offset, content)
+VALUES (:'path', :first, 'BOX'), (:'path', :second, 'Y');
+COMMIT;
+""", text=True, timeout=15, check=True,
+    )
+    result = subprocess.run(
+        ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "stored", str(transcript)],
+        cwd=work, env=env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn)},
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == status, result.stderr
+    if reason:
+        assert reason in result.stderr and str(transcript) in result.stderr, result.stderr
 
 
 def test_batched_digest_mismatch_rolls_back_the_tree(runtime: Runtime) -> None:
