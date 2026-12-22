@@ -113,11 +113,19 @@ makes the read not complete. A
 network namespace's unix sockets are read as the list above says. A process
 that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
 memory, files and working directory), holds nothing and is skipped. A process's open files and maps
-are read one at a time, so a handle can move while they are read: after its fd tables and maps are
-read they are checked again (each fd's file by device and inode, each mapped range by the file the
-kernel gives it), and an open file or map gone at its look, or a table or maps that changed, reads
-the process again whole. On its last read what differs is read and checked again, until 3 checks in
-all its reads have found it changed. A
+are read one at a time, so a handle can move while they are read. On ENOENT or ESRCH from a live
+process's `map_files` entry, the scan lists that process's `map_files` again: it skips an absent
+entry and reads a listed entry again. One that remains unreadable, or a directory that cannot be
+read, makes the read incomplete. In a root read, other entry errors, including EPERM, remain
+fail-closed. A skipped range that appears again is read again, even when its maps fields match the
+first listing; if the checks run out while a skipped range is still listed,
+the read is incomplete (`test_a_vanished_map_file_absent_from_its_relisting_is_skipped`,
+`test_a_listed_but_unreadable_map_file_makes_the_read_incomplete`,
+`test_a_map_file_permission_error_remains_fail_closed`, `test_a_map_that_reappears_at_the_same_range_is_read_again`).
+After fd tables and maps are read they are checked again (each fd's file by device and inode, each
+mapped range by the file the kernel gives it). An open file gone at its look, or a table or maps
+that changed, reads the process again whole. On its last read what differs is read and checked again,
+until 3 checks in all its reads have found it changed. A
 process that has not settled then (a busy build or database, opening thousands of files a second)
 fails closed for itself only: everything any read of it showed is held by its inode, with what its
 arguments and environment reach, the run names it on an `unsettled` line, and the scan goes on.

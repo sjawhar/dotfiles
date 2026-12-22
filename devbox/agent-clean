@@ -60,7 +60,8 @@ device and inode a stat of its /proc link gives (a text path, stat'ed through th
 that is not there yet holds its nearest ancestor that is), as is everything a process that kept changing
 while it was read (git remapping its pack windows) was seen to hold: before its rm, a candidate is
 walked on its own filesystem, and kept when it is such an object or holds one. Only an object whose
-inode cannot be known (a link of a live thread that vanished) makes the scan incomplete. A
+inode cannot be known (a live link that is still listed, or whose table cannot be read) makes the
+scan incomplete. A
 process's fd tables and maps are read a number or range at a time, so a handle can move while they
 are read (dup2 then close, a remap) onto a number or range already read, or to one not listed yet.
 So after a table is read it is checked again: each number's object, by the device and inode a stat
@@ -68,13 +69,17 @@ through its link gives, against the stat taken before its name was read (the nam
 that very object, so a handle swapped out and back around the name is held by its inode), and the
 numbers listed (one read as nothing, closed at its look, is read again when listed);
 and the maps are read again and compared range by range (the device, inode and path the kernel
-gives each range). An fd or map gone at its look, or a table or maps that are not the same when
-checked again (a number or range new, gone, or on another object), reads the whole process again,
-as one that changed while it was read. On the read that settles it, what every read saw is held by
-its inode; an fd or map gone at its look that is listed again (closed and taken by another open, as
-a database does all the time, or a handle moved onto it) is looked at again as what it is now, up
-to FD_LOOKS (10) times; what differs at the check is read, and the table or maps checked again,
-until the process has been found changed at CHECKS (3) checks in all its reads, or a table has
+gives each range). On ENOENT or ESRCH from a live process's map_files link, its map_files directory
+is listed once more: a range absent there is skipped; one still listed is read again, and one that
+remains unreadable makes the scan incomplete, as does a directory that cannot be read. A skipped
+range that appears in a later maps check is looked at again; if the checks run out while it is still
+listed, the scan is incomplete. An fd gone at its
+look, or a table or maps that are not the same when checked again (a number or range new, gone, or
+on another object), reads the whole process again, as one that changed while it was read. On the
+read that settles it, what every read saw is held by its inode; an fd gone at its look that is
+listed again is looked at again as what it is now, up to FD_LOOKS (10) times. What differs at the
+check is read, and the table or maps checked again, until the process has been found changed at
+CHECKS (3) checks in all its reads, or a table has
 listed more distinct numbers than twice its first listing and 1024 (its new numbers read first). A
 process that has not settled then (one opening thousands of files a second, a
 busy build or database) fails closed for itself only: everything any read of it showed (each fd,
@@ -2021,13 +2026,12 @@ def link_name(scan: Scan, link: str) -> str | None:
 
 
 class Reopened(Exception):
-    """An fd gone when it was looked at is listed again (fd_gone): it is to be looked at again
-    (read_fd). MESSAGE says what vanished."""
+    """A gone fd or map is still listed and must be looked at again (read_fd, read_map).
+    MESSAGE says what vanished."""
 
 
-# How many times read_fd looks at an fd that is gone at each look while its number is listed again
-# each time, before the read is incomplete for it. A database closes and opens files all the time:
-# three looks were not enough for a Postgres on sami-devbox.
+# How many times read_fd or read_map looks at a still-listed handle after it vanishes. A database
+# closes and opens files all the time: three looks were not enough for a Postgres on sami-devbox.
 FD_LOOKS = 10
 
 
@@ -2039,10 +2043,8 @@ def own_fd(link: str) -> bool:
 
 
 class Gone(Exception):
-    """On the read that settles a process, an fd or map gone at its look that its table, or its
-    process's maps, no longer list: it may have been moved, so it is skipped here and the check of
-    the whole table or maps after the read (read_fds, read_maps) reads what moved. MESSAGE says what
-    vanished."""
+    """An fd or map gone at its look and absent from its re-listed table. A later check reads what
+    moved (read_fds, read_maps). MESSAGE says what vanished."""
 
 
 def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
@@ -2212,10 +2214,7 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
 
 
 def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> bool:
-    """Give ADD the mapped file PATH, through its map_files LINK; True when the link was read. A map
-    gone at its look whose range the process's maps list again is looked at again (Reopened), up to
-    FD_LOOKS times, as read_fd looks at an fd; one they no longer list (Gone) is skipped, and the check
-    of the maps after the read (read_maps) reads whatever moved, through its new range's link."""
+    """Read a map link; retry a listed range and fail closed if it remains unreadable."""
     last = f"{link} ({path}) vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
@@ -2225,7 +2224,9 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str) -> bool
             last = str(e)
         except Gone:
             return False
-    scan.restless.append(f"{last} (gone at each of {FD_LOOKS} looks, its range listed again each time)")
+    if exited(os.path.dirname(os.path.dirname(link))):
+        return False
+    scan.problems.append(f"{last} (unreadable at each of {FD_LOOKS} looks)")
     return False
 
 
@@ -2233,14 +2234,13 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
     """The files the process at D maps, from its maps read through SRC: each mapped file through its
     first usable `map_files` link (read_map). Within one listing, a checked link stands for later
     ranges with the same device, inode and path. A link that vanished or added a scan problem does
-    not stand for any other range. Each new listing rechecks its changed ranges through their own
-    links. `map_files` belongs to the process, not to individual threads. The maps are compared
-    range by range: a mapping moved onto a range already read changes it, one moved elsewhere is new.
-    Any difference reads the whole process again (Changed), up to READS times; on the read that settles it
-    (SETTLING) what differs is read and the maps compared again, until the process has been found
-    changed at CHECKS checks in all its reads; maps still not the same then did not settle
-    (Scan.restless): what every read of the process showed is held by its inode (scan_host). OSError
-    when the maps cannot be read."""
+    not stand for any other range. Each new listing rechecks its changed ranges and any skipped range
+    that appears again, even with identical fields. `map_files` belongs to the process, not to
+    individual threads. A changed listing reads the whole process again (Changed), up to READS times;
+    on the settling read the changed or returned ranges are checked again, up to CHECKS changes.
+    A skipped range still listed at that limit makes the scan incomplete. Other maps that did not
+    settle make the process unsettled (Scan.restless); what every read showed is held by its inode.
+    OSError when the maps cannot be read."""
     def listing() -> dict[str, tuple[str, str, str]]:
         """The file-backed ranges ([heap], [stack], [vvar], [vdso] have no file and no map_files entry)."""
         with open(os.path.join(src, "maps"), "rb") as f:
@@ -2248,35 +2248,51 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
         return {parts[0]: (parts[3], parts[4], parts[5]) for parts in (line.split(None, 5) for line in lines)
                 if len(parts) == 6 and parts[5].startswith("/")}
 
-    def read(ranges: dict[str, tuple[str, str, str]]) -> None:
+    def read(ranges: dict[str, tuple[str, str, str]]) -> set[str]:
         anchored: set[tuple[str, str, str]] = set()
+        skipped: set[str] = set()
         for r, mapping in ranges.items():
             if scan.late():  # not complete: its step removes nothing on it
-                return
+                return skipped
             if mapping in anchored:
                 continue
             problems = len(scan.problems)
             found = read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)))
             if found and len(scan.problems) == problems:
                 anchored.add(mapping)
+            elif not found and len(scan.problems) == problems:
+                skipped.add(r)
+        return {r for r in skipped if ranges[r] not in anchored}
 
     seen = listing()
-    read(seen)
-    if not CHECK_LINKS or own_fd(os.path.join(d, "map_files")):
+    skipped = read(seen)
+    if not CHECK_LINKS:
         return
+    if own_fd(os.path.join(d, "map_files")):
+        if skipped and skipped.intersection(listing()):
+            scan.problems.append(f"a skipped mapping of {d} is still listed")
+        return
+    if skipped and not settling:
+        if scan.late():
+            return
+        raise Changed(f"a map of {d} was gone at its look")
     while True:
         if scan.late():
             return
         if settling and scan.mismatches >= CHECKS:
-            scan.restless.append(f"its fd tables or maps were found changed at {scan.mismatches} checks after its reads")
+            if skipped and skipped.intersection(listing()):
+                scan.problems.append(f"a skipped mapping of {d} is still listed after {scan.mismatches} checks")
+            else:
+                scan.restless.append(f"its fd tables or maps were found changed at {scan.mismatches} checks after its reads")
             return
         now = listing()
-        if now == seen:
+        returned = skipped.intersection(now)
+        if now == seen and not returned:
             return
         scan.mismatches += 1
         if not settling:
             raise Changed(f"the maps of {d} changed while they were read")
-        read({r: m for r, m in now.items() if seen.get(r) != m})
+        skipped = read({r: m for r, m in now.items() if seen.get(r) != m or r in returned})
         seen = now
 
 
@@ -2636,10 +2652,10 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         mount names its files from its own root, fs/d_path.c; a wrong translation of any kind), or
         its name cannot be trusted at all (UNCLEAR, why), the object itself is held by the device and
         inode a stat of LINK gives (Scan.inodes): a directory that holds it stays. LINK vanishing
-        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its table, listed again, no longer
-        has (fd_gone; one listed again is looked at again, read_fd), or a thread that is leaving;
-        anything else of a live thread that vanishes, whose inode cannot be known, makes the read
-        incomplete."""
+        (ENOENT, ESRCH) is skipped only when that is confirmed: an fd its table no longer lists, a
+        map its process's map_files no longer lists, or a thread that is leaving. Listed fds and maps
+        are looked at again. A still-unreadable map, or another live link whose inode cannot be known,
+        makes the read incomplete."""
 
         def vanished(e: OSError) -> None:
             owner, name = os.path.split(link)
@@ -2676,27 +2692,24 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         raise Gone(f"{link} ({path}) is no longer listed")  # the numbers new to its table are read (read_fds)
                     raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again (read_fd)
                 owner = os.path.dirname(owner)
-            if table == "map_files":
-                # A map is the process's, read through a live thread of it (a zombie leader maps
-                # nothing): one its maps no longer list was unmapped since (munmap, exec).
-                try:
-                    reader = live_dir(owner)
-                    if reader is None:
-                        return  # every thread of it is leaving
-                    if own_fd(link):
-                        return  # this process's own map
-                    if not settling[0]:
-                        # What replaced it (a remap, an exec) was never read: read it all again.
-                        raise Changed(f"{link} ({path}) was gone at its look")
-                    with open(os.path.join(reader, "maps"), "rb") as f:
-                        if name not in {map_range(line.split(None, 1)[0]) for line in f.read().decode(errors="replace").splitlines() if line}:
-                            raise Gone(f"{link} ({path}) is no longer mapped")  # the ranges new to its maps are read (read_maps)
-                    raise Reopened(f"{link} ({path}) vanished while its thread lives")  # listed again: looked at again
-                except (FileNotFoundError, ProcessLookupError):
-                    pass  # gone or going: asked below
-                except OSError as err:
-                    scan.problems.append(f"cannot read the maps of {owner} again after {link} vanished: {err}")
+            if table == "map_files" and e.errno in (errno.ENOENT, errno.ESRCH):
+                # A map belongs to the whole process, not its possibly exiting leader.
+                if exited(owner):
                     return
+                try:
+                    entries = os.listdir(os.path.join(owner, "map_files"))
+                except OSError as err:
+                    if err.errno in (errno.ENOENT, errno.ESRCH) and exited(owner):
+                        return
+                    scan.problems.append(f"cannot list the map_files of {owner} after {link} vanished: {err}")
+                    return
+                if name not in entries:
+                    raise Gone(f"{link} ({path}) is no longer mapped")
+                if exited(owner):
+                    return
+                if not settling[0]:
+                    raise Changed(f"{link} ({path}) was gone at its look")
+                raise Reopened(f"{link} ({path}) vanished while its thread lives")
             # A map is gone only with the process's last thread, though its leader is a zombie;
             # anything else is its thread's.
             if exited(owner) if table == "map_files" else leaving_or_unread(owner):

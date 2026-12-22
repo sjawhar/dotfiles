@@ -4120,6 +4120,7 @@ class HostScan(unittest.TestCase):
             def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
                 if str(path) == target:
                     if unmapped:  # the worker unmapped it (or exec'd) after its maps were read
+                        Path(target).unlink(missing_ok=True)
                         _ = (worker / "maps").write_text("", encoding="utf-8")
                     raise FileNotFoundError(2, "No such file or directory", target)
                 return real_stat(path, *args, **kwargs)
@@ -4128,10 +4129,10 @@ class HostScan(unittest.TestCase):
             with mock.patch.object(m.os, "stat", side_effect=stat):
                 m.scan_host(scan)
             scan.finish()
-            self.assertEqual(scan.problems, [])
-            if not unmapped:  # gone at each look while its maps list it: the process is unsettled, its file held by name
-                self.assertTrue(any(u.startswith("4242 (") and f"{target} ({live})" in u and f"each of {m.FD_LOOKS} looks" in u
-                                    for u in scan.unsettled), scan.unsettled)
+            if unmapped:
+                self.assertEqual(scan.problems, [])
+            else:  # A live worker's still-listed but unreadable map makes the read incomplete.
+                self.assertTrue(any(target in problem for problem in scan.problems), scan.problems)
                 self.assertIsNotNone(scan.user_of(str(live)))
 
     def test_a_process_that_changes_while_it_is_read_is_read_again_whole(self) -> None:
@@ -4182,6 +4183,7 @@ class HostScan(unittest.TestCase):
                             moves[0] == 0 or (case == "keeps changing" and moves[0] < 3) or case == "never settles"
                             or (case == "moves in its last read" and moves[0] < 4)):
                         moves[0] += 1  # the range goes; what replaces it is mapped elsewhere
+                        p.unlink(missing_ok=True)
                         start = 0x1000 * (2 * moves[0] + 1)
                         ranged = f"{start:x}-{start + 0x1000:x}"
                         if case == "exec":
@@ -9278,6 +9280,212 @@ class ParallelProcScan(unittest.TestCase):
             m.scan_host(scan, workers=workers)
         scan.finish()
         return scan
+
+    def map_file_case(self, workers: int, case: str, error: int) -> tuple[Any, list[str], list[str]]:
+        m = self.m
+        process = self.proc / "10001"
+        maps, directory = process / "maps", process / "map_files"
+        link, stable_link = directory / "1000-2000", directory / "3000-4000"
+        stable, alias = self.root / "stable-map", self.root / "map-alias"
+        _ = stable.write_text("stable", encoding="utf-8")
+        _ = alias.write_text("other", encoding="utf-8")
+        link.unlink(missing_ok=True)
+        stable_link.unlink(missing_ok=True)
+        link.symlink_to(self.mapped)
+        stable_link.symlink_to(stable)
+        for at in (process, process / "task" / "10001"):
+            _ = (at / "stat").write_text("10001 (fixture) S 1 1 1\n", encoding="utf-8")
+        mapped_stat = os.stat(self.mapped)
+        first = (f"00001000-00002000 r--p 0 {os.major(mapped_stat.st_dev):02x}:"
+                 f"{os.minor(mapped_stat.st_dev):02x} {mapped_stat.st_ino} {alias}\n")
+        second = f"00003000-00004000 r--p 0 00:00 2 {stable}\n"
+        _ = maps.write_text(first + second, encoding="utf-8")
+        (self.proc / "self").mkdir(exist_ok=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
+        real_stat, real_listdir, real_mount_id, real_exited = os.stat, os.listdir, m.mount_id, m.exited
+        errors: list[str] = []
+        relists: list[str] = []
+        last_checks = [0]
+
+        def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if case != "gone-mount" and str(path) == str(link) and (
+                    not errors or case in ("listed", "denied", "reappeared-many", "listed-then-exited")):
+                errors.append(str(path))
+                if case in ("gone", "relist-error", "exited", "exited-relist", "reappeared", "reappeared-many"):
+                    link.unlink()
+                    if case not in ("reappeared", "reappeared-many"):
+                        _ = maps.write_text(second, encoding="utf-8")
+                if case == "exited":
+                    for at in (process, process / "task" / "10001"):
+                        _ = (at / "stat").write_text("10001 (fixture) Z 1 1 1\n", encoding="utf-8")
+                raise OSError(error, os.strerror(error), str(path))
+            return real_stat(path, *args, **kwargs)
+
+        def mount_id(path: str, info: str | None = None) -> Any:
+            if case == "gone-mount" and path == str(link) and not errors:
+                errors.append(path)
+                link.unlink()
+                _ = maps.write_text(second, encoding="utf-8")
+                raise OSError(error, os.strerror(error), path)
+            return real_mount_id(path, info)
+
+        def listdir(path: Any = ".") -> Any:
+            if str(path) == str(directory):
+                relists.append(str(path))
+                if case == "exited-relist":
+                    for at in (process, process / "task" / "10001"):
+                        _ = (at / "stat").write_text("10001 (fixture) Z 1 1 1\n", encoding="utf-8")
+                    _ = maps.write_text("", encoding="utf-8")
+                    raise ProcessLookupError(errno.ESRCH, "process exited", str(path))
+                if case in ("relist-error", "exited"):
+                    err = errno.EIO if case == "relist-error" else errno.ESRCH
+                    raise OSError(err, "cannot list map_files", str(path))
+                found = real_listdir(path)
+                if case in ("reappeared", "reappeared-many") and not os.path.lexists(link):
+                    link.symlink_to(self.mapped)  # The same range and mapping return after the listing.
+                return found
+            return real_listdir(path)
+
+        def exited(path: str) -> bool:
+            result = bool(real_exited(path))
+            if case == "listed-then-exited" and path == str(process) and len(errors) == m.READS + m.FD_LOOKS:
+                last_checks[0] += 1
+                if last_checks[0] == 2:
+                    for at in (process, process / "task" / "10001"):
+                        _ = (at / "stat").write_text("10001 (fixture) Z 1 1 1\n", encoding="utf-8")
+                    _ = maps.write_text("", encoding="utf-8")
+            return result
+
+        scan = m.Scan()
+        with mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                mock.patch.object(m, "mount_id", side_effect=mount_id), \
+                mock.patch.object(m, "exited", side_effect=exited), \
+                mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(self.root)}):
+            m.scan_host(scan, workers=workers)
+        scan.finish()
+        return scan, errors, relists
+
+    def test_a_vanished_map_file_absent_from_its_relisting_is_skipped(self) -> None:
+        for error in (errno.ENOENT, errno.ESRCH):
+            results = []
+            for workers in (1, 4):
+                with self.subTest(error=error, workers=workers):
+                    scan, errors, relists = self.map_file_case(workers, "gone", error)
+                    self.assertEqual(len(errors), 1)
+                    self.assertEqual(len(relists), 1)
+                    self.assertEqual((scan.problems, scan.unsettled), ([], []))
+                    self.assertIsNotNone(scan.user_of(str(self.root / "stable-map")))
+                    results.append((scan.held, scan.inodes, scan.problems, scan.unsettled))
+            if len(results) == 2:
+                self.assertEqual(results[0], results[1])
+
+    def test_a_map_that_vanishes_during_mount_lookup_is_skipped(self) -> None:
+        for error in (errno.ENOENT, errno.ESRCH):
+            for workers in (1, 4):
+                scan, errors, relists = self.map_file_case(workers, "gone-mount", error)
+                self.assertEqual(len(errors), 1)
+                self.assertEqual(len(relists), 1)
+                self.assertEqual((scan.problems, scan.unsettled), ([], []))
+                self.assertIsNotNone(scan.user_of(str(self.root / "stable-map")))
+
+    def test_a_listed_but_unreadable_map_file_makes_the_read_incomplete(self) -> None:
+        for error in (errno.ENOENT, errno.ESRCH):
+            results = []
+            for workers in (1, 4):
+                with self.subTest(error=error, workers=workers):
+                    scan, errors, relists = self.map_file_case(workers, "listed", error)
+                    self.assertEqual(len(errors), self.m.READS + self.m.FD_LOOKS)
+                    self.assertEqual(len(relists), len(errors))
+                    self.assertTrue(any("1000-2000" in problem for problem in scan.problems), scan.problems)
+                    results.append((scan.held, scan.inodes, scan.problems))
+            if len(results) == 2:
+                self.assertEqual(results[0], results[1])
+
+    def test_a_listed_map_file_that_becomes_readable_is_held(self) -> None:
+        st = os.stat(self.mapped)
+        for workers in (1, 4):
+            scan, errors, relists = self.map_file_case(workers, "listed-once", errno.ESRCH)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(len(relists), 1)
+            self.assertEqual(scan.problems, [])
+            self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+
+    def test_a_map_file_permission_error_remains_fail_closed(self) -> None:
+        for error in (errno.EPERM, errno.EIO):
+            results = []
+            for workers in (1, 4):
+                scan, errors, relists = self.map_file_case(workers, "denied", error)
+                self.assertTrue(errors)
+                self.assertEqual(relists, [])
+                self.assertTrue(any("1000-2000" in problem for problem in scan.problems), scan.problems)
+                results.append((scan.held, scan.inodes, scan.problems))
+            self.assertEqual(results[0], results[1])
+
+    def test_a_map_files_directory_that_cannot_be_relisted_fails_closed(self) -> None:
+        for workers in (1, 4):
+            scan, errors, relists = self.map_file_case(workers, "relist-error", errno.ESRCH)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(len(relists), 1)
+            self.assertTrue(any("map_files" in problem for problem in scan.problems), scan.problems)
+
+    def test_a_vanished_map_file_of_an_exited_process_is_skipped(self) -> None:
+        for workers in (1, 4):
+            scan, errors, relists = self.map_file_case(workers, "exited", errno.ESRCH)
+            self.assertEqual(scan.problems, [])
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(relists, [])
+
+    def test_a_process_that_exits_during_the_map_files_relisting_is_skipped(self) -> None:
+        for error in (errno.ENOENT, errno.ESRCH):
+            for workers in (1, 4):
+                scan, errors, relists = self.map_file_case(workers, "exited-relist", error)
+                self.assertEqual(scan.problems, [])
+                self.assertEqual(len(errors), 1)
+                self.assertEqual(len(relists), 1)
+
+    def test_a_process_that_exits_after_the_last_map_retry_is_skipped(self) -> None:
+        for workers in (1, 4):
+            scan, errors, relists = self.map_file_case(workers, "listed-then-exited", errno.ESRCH)
+            self.assertEqual(len(errors), self.m.READS + self.m.FD_LOOKS)
+            self.assertEqual(len(relists), len(errors))
+            self.assertEqual(scan.problems, [])
+
+    def test_a_map_that_reappears_at_the_same_range_is_read_again(self) -> None:
+        st = os.stat(self.mapped)
+        for workers in (1, 4):
+            scan, errors, relists = self.map_file_case(workers, "reappeared", errno.ENOENT)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(len(relists), 1)
+            self.assertEqual(scan.problems, [])
+            self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+
+    def test_a_skipped_range_still_listed_when_checks_run_out_fails_closed(self) -> None:
+        for workers in (1, 4):
+            scan, errors, relists = self.map_file_case(workers, "reappeared-many", errno.ESRCH)
+            self.assertTrue(errors)
+            self.assertEqual(len(relists), len(errors))
+            self.assertTrue(any("skipped mapping" in problem for problem in scan.problems), scan.problems)
+
+    def test_a_skipped_own_map_that_reappears_fails_closed(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        maps = process / "maps"
+        line = f"00001000-00002000 r--p 0 00:00 1 {self.mapped}\n"
+        for reappeared in (False, True):
+            with self.subTest(reappeared=reappeared):
+                _ = maps.write_text(line, encoding="utf-8")
+                scan = m.Scan()
+
+                def add(path: str, kind: str, link: str) -> None:
+                    if not reappeared:
+                        _ = maps.write_text("", encoding="utf-8")
+                    raise m.Gone(link)
+
+                with mock.patch.object(m, "CHECK_LINKS", True), mock.patch.object(m, "own_fd", return_value=True):
+                    m.read_maps(scan, add, str(process), str(process), False)
+                self.assertEqual(bool(scan.problems), reappeared, scan.problems)
 
     def test_parallel_process_results_match_serial_including_exit_and_errors(self) -> None:
         for fault in ("", "gone", "unreadable"):
