@@ -468,3 +468,7 @@ origin = "https://github.com/sjawhar/reclient"
 [repos.kata-containers]
 upstream = "https://github.com/kata-containers/kata-containers.git"
 origin = "https://github.com/sjawhar/kata-containers.git"
+
+[repos.kata-containers.series."4.4"]
+base = "base/kata-4.4.0"
+base_remote = "origin"
