@@ -6662,8 +6662,8 @@ MOVE_WAKE_NOTICE='agentbox: the move is done: this session was resumed in its ag
 # hour, about 70 agent-hours in one afternoon. A poll costs one `envoy ps --json`, and in a box
 # that is one credential trade at the secrets broker: at a poll every 5 s, a box whose trade was
 # refused made 104 refused trades from 22:57:01Z to 23:08:25Z on 2026-12-21, until it was stopped.
-# The /proc census of move_wake_landed, 5.7 s here, runs only after a registration newer than the
-# waker is seen, so it is paid once.
+# The /proc census of move_wake_landed, 5.7 s here, runs only on a poll that sees a registration
+# newer than the waker, so it is paid once, or once a poll while the wake notice fails after it.
 MOVE_WAKE_WAIT="${AGENTBOX_WAKE_WAIT:-600}"
 MOVE_WAKE_SLOW="${AGENTBOX_WAKE_SLOW:-60}"
 MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
@@ -6803,7 +6803,8 @@ move_wake() {
             echo "$(date -u +%FT%TZ) move $sid: still not registered after ${MOVE_WAKE_WAIT}s; this box is slow to come up. Polling every ${MOVE_WAKE_SLOW}s now, up to ${MOVE_WAKE_TOTAL}s in all"
         fi
         # Each wait ends at MOVE_WAKE_WAIT and at MOVE_WAKE_TOTAL at the latest, so the slow phase
-        # begins, and the waker gives up, on time.
+        # begins, and the waker gives up, on time. The waker's clock counts its sleeps only: the
+        # time each request takes (up to the credential command's 20 s deadline) comes on top.
         limit=$(( waited < MOVE_WAKE_WAIT && MOVE_WAKE_WAIT < MOVE_WAKE_TOTAL ? MOVE_WAKE_WAIT : MOVE_WAKE_TOTAL ))
         nap=$(( step < limit - waited ? step : limit - waited ))
         sleep "$nap"
