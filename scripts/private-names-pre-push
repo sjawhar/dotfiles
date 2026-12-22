@@ -15,6 +15,7 @@
 # A large range also tries to exclude other tracked branches whose advertised tips are local.
 # The initial range trusts local tracking refs. Further exclusions and exemptions need live tips.
 # Findings in ref names or tag annotations still refuse. A scan error always refuses.
+# A ref whose tags end at a blob or a tree is refused: only commits are scanned.
 # `gitleaks git` can return 0 when its git process fails. Treat an ERR or FTL line as an error.
 # gitleaks always reads a .gitleaksignore at the checkout's root, and has no switch to stop it; the
 # guarded repository commits none.
@@ -26,10 +27,31 @@
 # git runs it as: <hook> <remote> <url>, with one "<local ref> <local oid> <remote ref> <remote oid>"
 # line per ref on standard input.
 set -euo pipefail
-# A checked producer distinguishes a file read error from EOF. Keep the
-# parsing loop (the last pipeline stage) in this shell so its state survives.
+# Keep each parsing loop (the last pipeline stage) in this shell so its state survives.
 set +m
 shopt -s lastpipe
+
+# `read` returns 1 at a read error as at the end of input, and drops a last record that has
+# no terminator. So each stream a loop reads ends with the record $eos, written only after
+# the stream's producer succeeds, and the loop must read that record last:
+#   { producer && printf '%s\n' "$eos"; } | while next_record $'\n' NAME...; do ...; done
+#   ((stream_ended)) || return 1
+# A NUL-separated stream ends with printf '%s\0' "$eos" and is read with next_record ''.
+# A read error, a cut-short stream (whose last record runs into $eos), or anything after
+# $eos leaves stream_ended at 0. No object ID, ref name, config key or git path starts with "/".
+eos=/private-names-end-of-stream
+stream_ended=0
+next_record() {
+  local next_record_delim=$1 next_record_rest
+  shift
+  stream_ended=0
+  read -r -d "$next_record_delim" "$@" || return 1
+  [[ ${!1} == "$eos" ]] || return 0
+  if ! read -r -d "$next_record_delim" next_record_rest && [[ -z $next_record_rest ]]; then
+    stream_ended=1
+  fi
+  return 1
+}
 
 # The guarded repository, github.com/cybermonklabs/legion, also under its former name sjawhar/legion,
 # which GitHub redirects to it; in any case, with or without .git: over https, ssh (also through
@@ -207,13 +229,18 @@ fi
 # A failed lookup only removes fetch candidates; the scan still requires
 # every object it reads and refuses if it cannot get one.
 promisor_config=$(git config --type=bool --get-regexp '^remote\..*\.promisor$') || promisor_config=
-promisors=()
-while read -r key value; do
+# next_record assigns the names it is given.
+promisors=() key='' value=''
+printf '%s\n' "$promisor_config" "$eos" | while next_record $'\n' key value; do
   if [[ $value == true ]]; then
     key=${key#remote.}
     promisors+=("${key%.promisor}")
   fi
-done <<< "$promisor_config"
+done
+((stream_ended)) || {
+  echo "private-names: could not read the promisor remotes, so nothing was sent to $shown." >&2
+  exit 1
+}
 partial_clone=$(git config --get extensions.partialClone) || partial_clone=
 if [[ -n $partial_clone && " ${promisors[*]} " != *" $partial_clone "* ]]; then
   promisors+=("$partial_clone")
@@ -252,9 +279,12 @@ fetch_changed_blobs() {
 inventory_merges() (
   local commit='' header path colons count first_mode result_mode first_oid result_oid quoted seen=0 selected=0
   local -a fields
-  printf '%s\n' "$@" |
-    GIT_NO_LAZY_FETCH=1 git diff-tree --stdin -c --always --raw -r -z --no-renames --no-abbrev |
-  while IFS= read -r -d '' header; do
+  {
+    printf '%s\n' "$@" |
+      GIT_NO_LAZY_FETCH=1 git diff-tree --stdin -c --always --raw -r -z --no-renames --no-abbrev &&
+      printf '%s\0' "$eos"
+  } |
+  while IFS= next_record '' header; do
     if [[ $header != :* ]]; then
       [[ $header =~ ^[0-9a-f]+$ && ${#header} == "${#zero}" ]] || return 1
       commit=$header
@@ -289,7 +319,7 @@ inventory_merges() (
       if [[ $result_mode != 160000 ]]; then printf '%s\n' "$result_oid" >&5 || return; fi
     fi
   done 5> "$scratch/merge-blobs" || return
-  ((seen == $#))
+  ((stream_ended && seen == $#))
 )
 
 declare -A prepared_merges=()
@@ -297,11 +327,14 @@ declare -A prepared_merges=()
 emit_scan_commits() {
   # fast-import's data lengths are in bytes.
   local LC_ALL=C
-  local commit tree message branch mark=0 base_mark
+  local commit='' tree message branch mark=0 base_mark
   printf 'feature done\n' || return
-  printf '%s\n' "$@" |
-    in_view git --no-replace-objects log --stdin --no-walk=unsorted --no-color -z --format='tformat:%H%x00%T%x00%B' |
-  while IFS= read -r -d '' commit; do
+  {
+    printf '%s\n' "$@" |
+      in_view git --no-replace-objects log --stdin --no-walk=unsorted --no-color -z --format='tformat:%H%x00%T%x00%B' &&
+      printf '%s\0' "$eos"
+  } |
+  while IFS= next_record '' commit; do
     IFS= read -r -d '' tree || return
     IFS= read -r -d '' message || return
     branch=refs/heads/scan-$commit
@@ -318,26 +351,28 @@ emit_scan_commits() {
     printf '\n' || return
     printf ':%s %s\n' "$mark" "$commit" >&3 || return
   done 3> "$scratch/targets" || return
-  ((mark == 2 * $#)) || return
+  ((stream_ended && mark == 2 * $#)) || return 1
   printf 'done\n'
 }
 
 create_replacements() {
-  local mark oid commit written=0
+  local mark='' oid commit='' written=0
   local -A targets=()
   # These plain temporary commits leave all signed source objects unchanged.
   emit_scan_commits "$@" |
     in_view git fast-import --quiet --date-format=now --export-marks="$scratch/marks" || return
-  cat "$scratch/targets" | while read -r mark commit; do targets[$mark]=$commit; done || return
+  { cat "$scratch/targets" && printf '%s\n' "$eos"; } |
+    while next_record $'\n' mark commit; do targets[$mark]=$commit; done || return
+  ((stream_ended)) || return 1
   {
-    cat "$scratch/marks" | while read -r mark oid; do
+    { cat "$scratch/marks" && printf '%s\n' "$eos"; } | while next_record $'\n' mark oid; do
       commit=${targets[$mark]-}
       if [[ -n $commit ]]; then
         printf 'update refs/replace/%s %s\n' "$commit" "$oid" || return
         ((written+=1))
       fi
     done || return
-    ((written == $#)) || return
+    ((stream_ended && written == $#)) || return 1
   } > "$scratch/replacements" || return
   cat "$scratch/replacements" | in_view git update-ref --stdin
 }
@@ -389,12 +424,13 @@ verify_commit_findings() {
       rows=$(GIT_NO_LAZY_FETCH=1 git for-each-ref --contains "$commit" \
         --format='%(objectname) %(refname)' "refs/remotes/$remote/") || return
       if [[ -z $rows ]]; then finding=1; continue; fi
-      printf '%s\n' "$rows" | while read -r oid tracking; do
+      printf '%s\n' "$rows" "$eos" | while next_record $'\n' oid tracking; do
         ref=${tracking#"refs/remotes/$remote/"}
         if [[ $ref != HEAD ]]; then ref=refs/heads/$ref; fi
         wanted[$ref]=1
         printf '%s %s %s %s\n' "$commit" "$oid" "$tracking" "$ref" || return
       done || return
+      ((stream_ended)) || return 1
     done
   } > "$scratch/finding-candidates" || return
   ((${#wanted[@]})) || return 0
@@ -403,27 +439,34 @@ verify_commit_findings() {
     failed) return 1 ;;
     *) advertised=$(read_live_refs "" "${!wanted[@]}") || return ;;
   esac
-  printf '%s\n' "$advertised" | while read -r oid ref; do
+  printf '%s\n' "$advertised" "$eos" | while next_record $'\n' oid ref; do
     [[ -n $ref && ${wanted[$ref]-} && $oid =~ ^[0-9a-f]+$ && ${#oid} == "${#zero}" ]] || continue
     advertised_tips[$ref]=$oid
   done || return
-  cat "$scratch/finding-candidates" | while read -r commit oid tracking ref; do
+  ((stream_ended)) || return 1
+  { cat "$scratch/finding-candidates" && printf '%s\n' "$eos"; } |
+  while next_record $'\n' commit oid tracking ref; do
     live=${advertised_tips[$ref]-}
     if [[ -n $live && $live == "$oid" && ! ${proven[$commit]-} ]]; then proven[$commit]=$tracking; fi
   done || return
+  ((stream_ended)) || return 1
 
   # Try ancestry only for findings without an exact live match and tips already held here.
-  cat "$scratch/finding-candidates" | while read -r commit oid tracking ref; do
+  { cat "$scratch/finding-candidates" && printf '%s\n' "$eos"; } |
+  while next_record $'\n' commit oid tracking ref; do
     live=${advertised_tips[$ref]-}
     if [[ ! ${proven[$commit]-} && -n $live ]]; then needed[$live]=1; fi
   done || return
+  ((stream_ended)) || return 1
   if ((${#needed[@]})); then
     present=$(printf '%s\n' "${!needed[@]}" |
       GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)') || return
-    printf '%s\n' "$present" | while read -r oid kind; do
+    printf '%s\n' "$present" "$eos" | while next_record $'\n' oid kind; do
       if [[ $kind == commit ]]; then available[$oid]=1; fi
     done || return
-    cat "$scratch/finding-candidates" | while read -r commit oid tracking ref; do
+    ((stream_ended)) || return 1
+    { cat "$scratch/finding-candidates" && printf '%s\n' "$eos"; } |
+    while next_record $'\n' commit oid tracking ref; do
       live=${advertised_tips[$ref]-}
       [[ ! ${proven[$commit]-} && -n $live && ${available[$live]-} ]] || continue
       pair="$commit $live"
@@ -433,6 +476,7 @@ verify_commit_findings() {
         proven[$commit]=$tracking
       fi
     done || return
+    ((stream_ended)) || return 1
   fi
 
   for commit in "${!commits_with_findings[@]}"; do
@@ -445,12 +489,14 @@ verify_commit_findings() {
 }
 
 classify_patch_findings() {
-  local commit
-  [[ -s $scratch/findings ]] || return 1
-  cat "$scratch/findings" | while IFS= read -r commit; do
+  local commit classified=0
+  { cat "$scratch/findings" && printf '%s\n' "$eos"; } | while IFS= next_record $'\n' commit; do
     [[ $commit =~ ^[0-9a-f]+$ && ${#commit} == "${#zero}" ]] || return 1
     commit_finding "$commit" || return
-  done
+    ((classified += 1))
+  done || return
+  # Gitleaks reported a finding, so at least one row must name its commit.
+  ((stream_ended && classified))
 }
 
 # Gitleaks can report an input or Git error without a nonzero exit status.
@@ -509,21 +555,28 @@ emit_metadata_source() {
 scan_commit_messages() {
   local commit message
   (($#)) || return 0
-  printf '%s\n' "$@" |
-    in_view git --no-replace-objects log --stdin --no-walk --no-color -z --format='tformat:%H%x00%B' |
-  while IFS= read -r -d '' commit; do
+  {
+    printf '%s\n' "$@" |
+      in_view git --no-replace-objects log --stdin --no-walk --no-color -z --format='tformat:%H%x00%B' &&
+      printf '%s\0' "$eos"
+  } |
+  while IFS= next_record '' commit; do
     [[ $commit =~ ^[0-9a-f]+$ && ${#commit} == "${#zero}" ]] || return 1
     IFS= read -r -d '' message || return
     emit_metadata_source "$commit" "$message" || return
-  done
+  done || return
+  ((stream_ended))
 }
 
 scan_commit_paths() {
-  local commit='' path first=0
+  local commit='' path='' first=0
   (($#)) || return 0
-  printf '%s\n' "$@" |
-    in_view git diff-tree --stdin --root -r --name-only --no-color -z --format='tformat:%x00%H' |
-  while IFS= read -r -d '' path; do
+  {
+    printf '%s\n' "$@" |
+      in_view git diff-tree --stdin --root -r --name-only --no-color -z --format='tformat:%x00%H' &&
+      printf '%s\0' "$eos"
+  } |
+  while IFS= next_record '' path; do
     if [[ -z $path ]]; then
       IFS= read -r -d '' commit || return
       [[ $commit =~ ^[0-9a-f]+$ && ${#commit} == "${#zero}" ]] || return 1
@@ -538,7 +591,8 @@ scan_commit_paths() {
       first=0
     fi
     emit_metadata_source "$commit" "$path" || return
-  done
+  done || return
+  ((stream_ended))
 }
 
 scan_stdin_input() {
@@ -580,11 +634,12 @@ classify_metadata_findings() {
     }
   ' "$scratch/metadata-sources" "$scratch/metadata-findings") || return
   [[ -n $owners ]] || return 1
-  printf '%s\n' "$owners" | while IFS= read -r owner; do
+  printf '%s\n' "$owners" "$eos" | while IFS= next_record $'\n' owner; do
     if [[ $owner == - ]]; then finding=1
     else commit_finding "$owner" || return
     fi
-  done
+  done || return
+  ((stream_ended))
 }
 
 scan_metadata() {
@@ -614,21 +669,23 @@ scan_metadata() {
 
 zero=$(git hash-object --stdin < /dev/null | tr '[:xdigit:]' 0)
 finding=0 failed=0
-default_loaded=0 default_tip=
+default_loaded=0 default_tip='' update=''
 {
   cat || {
     echo "private-names: could not read the push updates for $shown, so nothing was sent." >&2
     exit 1
   }
-} | while IFS= read -r update || {
-  # read also fails at the end of input after it assigns a record with no line end.
-  [[ -z $update ]] || {
+  printf '%s\n' "$eos"
+} | while IFS= next_record $'\n' update; do
+  # A last update with no line end runs into the end-of-stream record.
+  if [[ $update == *"$eos" ]]; then
     echo "private-names: the last push update for $shown has no line end, so nothing was sent." >&2
     exit 1
+  fi
+  read -r local_ref local_oid remote_ref remote_oid <<< "$update" || {
+    echo "private-names: could not read the push updates for $shown, so nothing was sent." >&2
+    exit 1
   }
-  false
-}; do
-  read -r local_ref local_oid remote_ref remote_oid <<< "$update"
   [[ $local_oid == "$zero" ]] && continue
   if ((!default_loaded)); then
     default_tip=$(destination_default) || {
@@ -664,8 +721,20 @@ default_loaded=0 default_tip=
     echo "private-names: could not read $local_ref, so nothing was sent to $shown." >&2
     exit 1
   }
+  # Only commits are scanned, so a blob or a tree, named directly or through tags, is refused.
+  target_type=$local_type
+  if [[ $local_type == tag ]]; then
+    target_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$local_oid^{}") || {
+      echo "private-names: could not read the object $local_ref points to, so nothing was sent to $shown." >&2
+      exit 1
+    }
+  fi
+  if [[ $target_type != commit ]]; then
+    echo "private-names: $local_ref points to a $target_type, not a commit; only commits are scanned, so nothing was sent to $shown." >&2
+    exit 1
+  fi
   commits=() patches=() pairs=() merges=()
-  printf '%s\n' "$sent" | while read -r commit first second _; do
+  printf '%s\n' "$sent" "$eos" | while next_record $'\n' commit first second _; do
     [[ -n $commit ]] || continue
     commits+=("$commit")
     if [[ -n $second ]]; then
@@ -675,6 +744,10 @@ default_loaded=0 default_tip=
       pairs+=("$commit${first:+ $first}")
     fi
   done || exit 1
+  ((stream_ended)) || {
+    echo "private-names: could not read the commits $local_ref would send, so nothing was sent to $shown." >&2
+    exit 1
+  }
   if ! prepare_scan 2> "$scratch/fetch.log"; then
     cat "$scratch/fetch.log" >&2
     echo "private-names: could not prepare the scan for $local_ref." >&2
@@ -684,6 +757,10 @@ default_loaded=0 default_tip=
   scan_patches "${patches[@]}"
   scan_metadata
 done
+((stream_ended)) || {
+  echo "private-names: could not read the push updates for $shown, so nothing was sent." >&2
+  exit 1
+}
 if ((${#commits_with_findings[@]})) && ! verify_commit_findings; then
   echo "private-names: could not verify that the findings were already public at $shown." >&2
   failed=1

@@ -395,6 +395,24 @@ class PrivateNamesPushTest(BoundedTestCase):
         absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/outer")
         self.assertEqual(absent.returncode, 2, absent.stderr)
 
+    def test_a_tag_on_a_blob_or_a_tree_refuses_the_push(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        blob = self.ok("bash", "-ec", 'printf "zebracorn-fixture\\n" | git hash-object -w --stdin', "blob-fixture")
+        tree = self.ok("bash", "-ec", 'printf "100644 blob %s\\tcanary\\n" "$1" | git mktree', "tree-fixture", blob)
+        # Lightweight tags name the object itself; the annotated one names it through a tag object.
+        _ = self.ok("git", "update-ref", "refs/tags/light-blob", blob)
+        _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "-a", "-m", "Public annotation", "annotated-blob", blob)
+        _ = self.ok("git", "update-ref", "refs/tags/light-tree", tree)
+        for tag, kind in (("light-blob", "blob"), ("annotated-blob", "blob"), ("light-tree", "tree")):
+            with self.subTest(tag=tag):
+                refused = self.run_command("git", "push", "origin", f"refs/tags/{tag}")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn(f"refs/tags/{tag} points to a {kind}, not a commit", refused.stderr)
+                absent = self.run_command("git", f"--git-dir={self.remote}", "cat-file", "-e", blob)
+                self.assertNotEqual(absent.returncode, 0, "the canary blob reached the remote")
+
     def test_a_local_replace_ref_cannot_hide_the_pushed_history(self) -> None:
         self.install_rules()
         base = self.commit("public base")
@@ -587,6 +605,39 @@ fi
         self.assertNotEqual(refused.returncode, 0, output)
         self.assert_remote_tip(base)
 
+    def test_a_patch_report_without_a_complete_row_refuses_the_push(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.commit("zebracorn-fixture")
+        self.intercept_scan_command("gitleaks", '''
+if [ "$1" = git ]; then
+    "$real" "$@"; status=$?
+    [ "$status" = 42 ] || exit "$status"
+    for report in "$TMPDIR"/private-names.*/findings; do
+        cp "$report" "$TMPDIR/report-full" || exit 70
+        case $FIXTURE_REPORT in
+            partial) head -c -1 "$TMPDIR/report-full" > "$report" || exit 70 ;;
+            empty) : > "$report" || exit 70 ;;
+        esac
+        cp "$report" "$TMPDIR/report-sent" || exit 70
+    done
+    exit "$status"
+fi
+''')
+        # A last row without its newline, and a finding exit with no row at all.
+        for case in ("partial", "empty"):
+            with self.subTest(report=case):
+                self.env["FIXTURE_REPORT"] = case
+                refused = self.run_command("git", "push", "origin", f"HEAD:refs/heads/report-{case}")
+                full = (self.tmpdir / "report-full").read_text(encoding="utf-8")
+                self.assertRegex(full, r"\A[0-9a-f]{40}\n\Z")
+                sent = (self.tmpdir / "report-sent").read_text(encoding="utf-8")
+                self.assertEqual(sent, full[:-1] if case == "partial" else "")
+                self.assertNotEqual(refused.returncode, 0, refused.stderr)
+                self.assertIn("could not classify the patch findings", refused.stderr)
+                self.assert_remote_absent(f"report-{case}")
+
     def test_a_metadata_read_error_refuses_the_push(self) -> None:
         self.install_rules()
         base = self.commit("public base")
@@ -619,6 +670,33 @@ env() {
                 self.assertIn("Is a directory", output)
                 self.assertIn("could not read metadata", output)
                 self.assert_remote_absent(f"metadata-{kind}")
+
+    def test_a_path_list_without_its_last_terminator_refuses_the_push(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = (self.repo / "zebracorn-fixture").write_text("public content\n", encoding="utf-8")
+        _ = self.ok("git", "add", "zebracorn-fixture")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-qm", "Add a file")
+        self.use_hook_environment('''
+env() {
+    if [[ " $* " == *" --format=tformat:%x00%H "* ]]; then
+        # Hand the scan Git's path list without the NUL that ends its last path.
+        command env "$@" > "$TMPDIR/paths-full" || return
+        head -c -1 "$TMPDIR/paths-full" > "$TMPDIR/paths-sent" || return
+        cat "$TMPDIR/paths-sent"
+    else
+        command env "$@"
+    fi
+}
+''')
+        refused = self.run_command("git", "push", "origin", "main")
+        full = (self.tmpdir / "paths-full").read_bytes()
+        self.assertTrue(full.endswith(b"\nzebracorn-fixture\0"), full)
+        self.assertEqual((self.tmpdir / "paths-sent").read_bytes(), full[:-1])
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn("could not read metadata", refused.stderr)
+        self.assert_remote_tip(base)
 
     def planted_merge(self) -> None:
         self.install_rules()
@@ -879,6 +957,39 @@ exec < "$TMPDIR/updates"
         self.assertNotEqual(refused.returncode, 0, refused.stderr)
         self.assertIn(f"the last push update for {self.remote} has no line end", refused.stderr)
         self.assert_remote_tip(base)
+
+    def test_a_read_error_inside_a_scan_loop_refuses_the_push(self) -> None:
+        self.install_rules()
+        _ = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.commit("zebracorn-fixture")
+        self.use_hook_environment('''
+read() {
+    local caller
+    for caller in "${FUNCNAME[@]:1}" "${@: -1}"; do
+        if [[ $caller == "$FIXTURE_READ_TARGET" ]]; then
+            # Let the producer finish, so that only this read fails.
+            command cat > /dev/null || return
+            : > "$TMPDIR/read-error-$FIXTURE_READ_TARGET"
+            builtin read "$@" < "$TMPDIR"
+            return
+        fi
+    done
+    builtin read "$@"
+}
+''')
+        # The update list, the commit list (whose rows end in the name _) and the patch report.
+        for n, (target, message) in enumerate((("update", "could not read the push updates"),
+                                                ("_", "could not read the commits"),
+                                                ("classify_patch_findings", "could not classify the patch findings"))):
+            with self.subTest(target=target):
+                self.env["FIXTURE_READ_TARGET"] = target
+                refused = self.run_command("git", "push", "origin", f"HEAD:refs/heads/read-error-{n}")
+                self.assertTrue((self.tmpdir / f"read-error-{target}").is_file(), refused.stderr)
+                self.assertIn("read error: 0: Is a directory", refused.stderr)
+                self.assertNotEqual(refused.returncode, 0, refused.stderr)
+                self.assertIn(message, refused.stderr)
+                self.assert_remote_absent(f"read-error-{n}")
 
     def test_git_refuses_private_content_and_pushes_clean_content_with_local_hook(self) -> None:
         self.install_rules()
