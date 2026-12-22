@@ -84,7 +84,7 @@
       "source": {
         "source": "github",
         "repo": "sjawhar/knives",
-        "ref": "v7.5.3"
+        "ref": "v7.5.4"
       }
     },
     "gws-accounts": {

@@ -3,7 +3,7 @@
   "private": true,
   "dependencies": {
     "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#a7e7c416bc11d7c606923502c6a8fc680bd4be14",
-    "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.5.3",
+    "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.5.4",
     "@sjawhar/pi-envoy": "27.1.0",
     "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v27.27.0/sjawhar-pi-legion-27.27.0.tgz",
     "ctx-memory": "github:sjawhar/ctx-memory#v0.4.26",
