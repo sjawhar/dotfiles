@@ -10,19 +10,21 @@
 # `gitleaks git` reads commit patches with their file paths. `gitleaks stdin` reads ref names,
 # every tag object in a pushed tag chain, and for each scanned commit its message, its whole raw
 # object (author, committer, encoding, any mergetag with its embedded tag, any other header,
-# signatures, and the message as stored) and its changed paths. Objects reach gitleaks byte for
-# byte: they pass through files, never through Bash variables, which drop NUL bytes.
+# signatures, and the message as stored) and its changed paths. Each line reaches gitleaks byte
+# for byte: objects pass through files, never through Bash variables, which drop NUL bytes.
 # Gitleaks 8.30.1 reads stdin in chunks and cuts a chunk at an empty line when one comes within
-# 25,000 bytes; otherwise it cuts mid-line, and a name across that cut is never matched. So each
-# metadata source ends with an empty line, and a push whose metadata has a longer run of text
-# without an empty line is refused. `gitleaks git` reads each added hunk whole and does not cut.
+# 25,000 bytes; otherwise it cuts mid-line, and a name across that cut is never matched. So every
+# metadata line is followed by an empty line, and a push with a metadata line longer than 24,000
+# bytes is refused. `gitleaks git` reads each added hunk whole and does not cut.
 # The stdin input also starts with 100,000 newlines, so gitleaks' file-type check sees no pushed
 # byte and cannot take the input for a binary file and skip it.
 # A merge only needs a patch for paths whose entries differ from every parent. Compare those
 # paths with the first parent's entries. A matching line from another parent still refuses the merge, even if public.
-# The scan excludes commits reachable from the destination's old tip or default branch.
-# A large range also tries to exclude other tracked branches whose advertised tips are local.
-# The initial range trusts local tracking refs. Further exclusions and exemptions need live tips.
+# The scan excludes only commits the destination is known to hold: those reachable from the
+# remote oids in git's update lines, which git read from the live remote for this push, and,
+# for a range of 33 commits or more, from tracked branches' tips as the one live lookup reports
+# them. A local tracking ref or default ref is never trusted on its own: it can be stale after
+# a remote branch was deleted, or forged. Exemptions for findings also need live tips.
 # Findings in ref names or tag objects still refuse. A scan error always refuses.
 # A ref whose tags end at a blob or a tree is refused: only commits are scanned.
 # `gitleaks git` can return 0 when its git process fails. Treat an ERR or FTL line as an error.
@@ -38,11 +40,13 @@
 #
 # Threat model. The hook guards against private names in what a push sends to GitHub. It fails
 # closed on the failures real git and gitleaks produce: missing objects, nonzero exits, gitleaks
-# ERR or FTL lines, unreadable rules, a broken default ref and a cut-short update list from git.
-# It does not defend against fault injection (kernel read errors on pipes or files, files cut
-# short mid-run) or against deliberate tampering by the pusher (forged local tracking refs,
-# hand-edited reports): the pusher can already skip the hook with `git push --no-verify`, or by
-# running a git that does not load it.
+# ERR or FTL lines, unreadable rules and a cut-short update list from git. Local tracking refs
+# count only when the live lookup confirms them, and the scan's git ignores system and global
+# configuration. It does not defend against fault injection (kernel read errors on pipes or
+# files, files cut short mid-run) or against deliberate tampering by the pusher (hand-edited
+# reports or binaries): the pusher can already skip the hook with `git push --no-verify`, or by
+# running a git that does not load it. Rules must match within one line; the scanner may insert
+# line breaks between lines.
 set -euo pipefail
 # Keep each parsing loop (the last pipeline stage) in this shell so its state survives.
 set +m
@@ -106,65 +110,26 @@ if [[ ! -r $rules ]]; then
   exit 1
 fi
 
-# Trust tracking refs only when their fetch URL is the guarded repository. A different fetch
-# remote can hold commits the guarded repository has never seen.
-# On lookup failure do not exclude anything based on unverified tracking refs.
+# The metadata layout relies on how Gitleaks 8.30.1 cuts its input and checks file types
+# (scan_metadata), so refuse any other version.
+gitleaks_version=8.30.1
+found_version=$(gitleaks version 2> /dev/null) || found_version=
+if [[ $found_version != "$gitleaks_version" ]]; then
+  echo "private-names: this hook needs Gitleaks $gitleaks_version, the version pinned in mise.toml, and found ${found_version:-none}, so nothing was sent to $shown." >&2
+  exit 1
+fi
+
+# Use tracking ref names only when their fetch URL is the guarded repository: they pick which live
+# tips a large range tries to exclude, and which live tips can show a finding is already public.
 fetch_url=$(git config --get "remote.$remote.url") || fetch_url=
 tracks_destination=0
 if [[ -n $fetch_url ]] && guarded "$fetch_url"; then tracks_destination=1; fi
 
-ref_exists() {
-  local diagnostic status=0
-  diagnostic=$(git show-ref --exists "$1" 2>&1) || status=$?
-  # Git reports normal absence (2) on stderr too; keep actual errors visible.
-  if ((status != 2)) && [[ -n $diagnostic ]]; then printf '%s\n' "$diagnostic" >&2; fi
-  return "$status"
-}
-
-destination_default() {
-  local tip status links head="refs/remotes/$remote/HEAD"
-  if ((tracks_destination)); then
-    if tip=$(GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet "$head^{commit}"); then
-      printf '%s\n' "$tip"
-      return
-    fi
-    # Only an absent HEAD allows the fallback. An unreadable HEAD could name
-    # a different branch, so substituting main on error is not safe.
-    status=0
-    ref_exists "$head" || status=$?
-    case $status in
-      2) printf 'refs/remotes/%s/main\n' "$remote" ;;
-      0)
-        # A dangling symbolic HEAD proves no default tip. A present but
-        # unreadable target is a scan error, not a missing exclusion.
-        # Check each link of the chain: a lookup error in any link refuses,
-        # and so does a cycle or a chain of more than five links.
-        tip=$head
-        for ((links = 0; links < 5; links++)); do
-          tip=$(git symbolic-ref --quiet --no-recurse "$tip") || return
-          ref_exists "$tip" || status=$?
-          ((status == 0)) || break
-        done
-        ((status == 2))
-        ;;
-      *) return 1 ;;
-    esac
-  else
-    git ls-remote "$url" HEAD | awk '$2 == "HEAD" { print $1 }'
-  fi
-}
-
+# Exclude what the destination's tips in this push reach, when held here. Missing tips exclude
+# nothing. Resolve only these tips, without fetching.
 known_commits() {
-  local dest=$1 old_tip=$2
-  local -a tips=()
-  if [[ -n $default_tip ]]; then tips+=("$default_tip"); fi
-  if [[ $old_tip != "$zero" ]]; then tips+=("$old_tip"); fi
-  if ((tracks_destination)) && [[ $dest == refs/heads/* ]]; then
-    tips+=("refs/remotes/$remote/${dest#refs/heads/}")
-  fi
-  # Missing tips exclude nothing. Resolve only these tips, without fetching.
-  ((${#tips[@]})) || return 0
-  printf '%s^{commit}\n' "${tips[@]}" |
+  ((${#pushed_over[@]})) || return 0
+  printf '%s^{commit}\n' "${pushed_over[@]}" |
     GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' |
     awk '$2 == "commit" { print "^" $1 }'
 }
@@ -180,8 +145,7 @@ read_live_refs() {
     /*|file:///*) proof_url=$url ;;
     *) proof_url=https://github.com/cybermonklabs/legion.git ;;
   esac
-  in_view env -u GIT_SSL_NO_VERIFY GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    GIT_TERMINAL_PROMPT=0 "${limit[@]}" git ls-remote "$proof_url" "$@"
+  in_view env -u GIT_SSL_NO_VERIFY GIT_TERMINAL_PROMPT=0 "${limit[@]}" git ls-remote "$proof_url" "$@"
 }
 
 wide_refs=untried
@@ -214,8 +178,10 @@ gitleaks_flags+=(--exit-code="$finding_exit")
 # A line's own gitleaks:allow marker exempts nothing: the pusher would be the one who wrote it.
 gitleaks_flags+=(--ignore-gitleaks-allow)
 # Configuration and attributes must not change the patch text gitleaks reads: an external diff,
-# a textconv driver, colour codes, or a `-diff` attribute that shows a file as binary.
-diff_opts=(--no-ext-diff --no-textconv --no-color --text)
+# a textconv driver, colour codes, or a `-diff` attribute that shows a file as binary. A root
+# commit's patch is its whole tree, whatever log.showRoot says. The scan's git also reads no
+# system or global configuration (in_view).
+diff_opts=(--no-ext-diff --no-textconv --no-color --text --root)
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/private-names.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -225,7 +191,7 @@ view=$scratch/view.git
 in_view() {
   env -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_WORK_TREE -u GIT_INDEX_FILE \
     -u GIT_CONFIG -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u GIT_NO_REPLACE_OBJECTS -u GIT_REPLACE_REF_BASE \
-    GIT_DIR="$view" GIT_NO_LAZY_FETCH=1 "$@"
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_DIR="$view" GIT_NO_LAZY_FETCH=1 "$@"
 }
 object_format=$(git rev-parse --show-object-format) || {
   echo "private-names: could not read the repository object format." >&2
@@ -565,7 +531,7 @@ peel_tags() {
   : > "$scratch/tags" || return
   while [[ $target_type == tag ]]; do
     GIT_NO_LAZY_FETCH=1 git cat-file tag "$oid" > "$scratch/tag" || return
-    { cat "$scratch/tag" && printf '\n\n'; } >> "$scratch/tags" || return
+    { cat "$scratch/tag" && printf '\n'; } >> "$scratch/tags" || return
     read -r field oid < "$scratch/tag" || return
     [[ $field == object && -n $oid ]] || return 1
     target_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$oid") || return
@@ -574,19 +540,19 @@ peel_tags() {
 
 scan_ref_metadata() {
   cat "$scratch/tags" || return
-  printf '%s\n%s\n\n' "$local_ref" "$remote_ref"
+  printf '%s\n%s\n' "$local_ref" "$remote_ref"
 }
 
-# Record the line range of each message or path in the exact input sent to Gitleaks.
-# A rule can span lines, so the whole match must fit within a single range.
-# The empty line after each source gives Gitleaks a place to cut the input between sources.
+# Record the line range of each message or path in the metadata body. Every body line is
+# followed by an empty line in the input Gitleaks reads (scan_metadata), so a finding must
+# fit within one line, and that line within one range.
 emit_metadata_source() {
   local commit=$1 text=$2 newlines end
   newlines=${text//[!$'\n']/}
   end=$((metadata_line + ${#newlines}))
-  printf '%s\n\n' "$text" || return
+  printf '%s\n' "$text" || return
   printf '%s %s %s\n' "$metadata_line" "$end" "$commit" >&3 || return
-  metadata_line=$((end + 2))
+  metadata_line=$((end + 1))
 }
 
 scan_commit_messages() {
@@ -608,7 +574,7 @@ scan_commit_messages() {
 # Each commit's whole raw object as the push sends it, signatures included: tree, parents, author,
 # committer, encoding, any mergetag with its embedded tag, any other header, and the stored
 # message. The message reader above shows none of the headers. Awk copies the bytes, which a Bash
-# variable cannot hold, ends each object with an empty line, and records its line range.
+# variable cannot hold, ends the object's last line with a newline, and records its line range.
 scan_commit_objects() {
   (($#)) || return 0
   printf '%s\n' "$@" > "$scratch/commit-list" || return
@@ -627,11 +593,8 @@ scan_commit_objects() {
       if (need < 0) { bad = 1; exit 1 }
       if (need > 0) { print; line++; next }
       # The last line: an empty one is the newline after an object that ends with a newline.
-      if ($0 == "") last = line - 1
-      else { print; last = line; line++ }
-      print ""
-      line++
-      printf "%d %d %s\n", first, last, want[seen] > ranges
+      if ($0 != "") { print; line++ }
+      printf "%d %d %s\n", first, line - 1, want[seen] > ranges
     }
     END {
       if (bad || need || seen != wanted) exit 1
@@ -674,13 +637,14 @@ scan_commit_paths() {
 # (sources/file.go, fileFragments). So the input starts with 100,000 newlines, the only bytes
 # that check sees, and the pushed text begins after them.
 type_guard=100000
+# The metadata body: tags, ref names, then each commit's message, raw object and changed paths.
+# Source line ranges count body lines from 1.
 scan_stdin_input() {
   local metadata_line
-  printf "%${type_guard}s" '' | tr ' ' '\n' || return
   # The prefix contains tags and ref names. Its lines do not belong to any commit.
   scan_ref_metadata > "$scratch/metadata-prefix" || return
   metadata_line=$(wc -l < "$scratch/metadata-prefix") || return
-  ((metadata_line += type_guard + 1))
+  ((metadata_line += 1))
   cat "$scratch/metadata-prefix" || return
   {
     scan_commit_messages "${commits[@]}" || return
@@ -692,7 +656,8 @@ scan_stdin_input() {
 classify_metadata_findings() {
   local owners owner
   [[ -s $scratch/metadata-findings ]] || return 1
-  owners=$(awk '
+  # Gitleaks counts the 100,000 lead-in lines, then each body line followed by an empty line.
+  owners=$(awk -v guard="$type_guard" '
     FILENAME == ARGV[1] {
       first[++n] = $1
       last[n] = $2
@@ -700,17 +665,19 @@ classify_metadata_findings() {
       next
     }
     {
-      if (NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $1 < 1 || $2 < $1) {
+      start = $1 - guard; end = $2 - guard
+      if (NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || start < 1 || end < start || start % 2 == 0 || end % 2 == 0) {
         print "-"
         next
       }
+      start = (start + 1) / 2; end = (end + 1) / 2
       low = 1; high = n + 1
       while (low < high) {
         mid = int((low + high) / 2)
-        if (last[mid] < $1) low = mid + 1
+        if (last[mid] < start) low = mid + 1
         else high = mid
       }
-      if (low <= n && first[low] <= $1 && $2 <= last[low]) print commit[low]
+      if (low <= n && first[low] <= start && end <= last[low]) print commit[low]
       else print "-"
     }
   ' "$scratch/metadata-sources" "$scratch/metadata-findings") || return
@@ -725,40 +692,44 @@ classify_metadata_findings() {
 
 # Gitleaks 8.30.1 cuts its stdin into chunks. At a chunk's end it reads on for at most 25,000 bytes
 # to reach an empty line, and cuts mid-text when none comes (maxPeekSize and readUntilSafeBoundary
-# in sources/common.go). A name across that cut is never matched. Every metadata source ends with
-# an empty line, so only a run of text inside one source can be that long. Print the commit that
-# holds the first run over the limit, "-" when a tag holds it, or nothing when there is none.
-# A line of only spaces is not empty here: gitleaks does not always cut at one.
-max_unbroken=24000
-long_metadata_run() {
-  LC_ALL=C awk -v limit="$max_unbroken" '
+# in sources/common.go). A name across that cut is never matched. Every body line is followed by
+# an empty line, so only a single line can be that long. Print once each commit that holds a line
+# over the limit, and "-" when a tag or ref name holds one.
+max_line=24000
+long_metadata_lines() {
+  LC_ALL=C awk -v limit="$max_line" '
     FILENAME == ARGV[1] { first[++n] = $1; last[n] = $2; commit[n] = $3; next }
-    $0 == "" { run = 0; next }
-    { run += length($0) + 1 }
-    run > limit { at = FNR; exit }
-    END {
-      if (!at) exit
+    length($0) > limit {
       owner = "-"
-      for (i = 1; i <= n; i++) if (first[i] <= at && at <= last[i]) owner = commit[i]
-      print owner
+      for (i = 1; i <= n; i++) if (first[i] <= FNR && FNR <= last[i]) owner = commit[i]
+      if (!seen[owner]++) print owner
     }
-  ' "$scratch/metadata-sources" "$scratch/metadata"
+  ' "$scratch/metadata-sources" "$scratch/metadata-body"
 }
 
 scan_metadata() {
-  local log status=0 long where
-  # A pipe can give Gitleaks short reads that split a multiline match between sources.
-  if ! scan_stdin_input > "$scratch/metadata" || ! long=$(long_metadata_run); then
+  local log status=0 long owner
+  # A pipe can give Gitleaks short reads, so it reads a file.
+  if ! scan_stdin_input > "$scratch/metadata-body" || ! long=$(long_metadata_lines) || ! {
+    printf "%${type_guard}s" '' | tr ' ' '\n' && LC_ALL=C awk '{ print; print "" }' "$scratch/metadata-body"
+  } > "$scratch/metadata"; then
     echo "private-names: could not read metadata for $local_ref." >&2
     failed=1
     return
   fi
+  # A commit's long line counts as a finding in that commit: it passes only when the commit is
+  # already public. A long line in a tag or ref name always refuses.
   if [[ -n $long ]]; then
-    if [[ $long == - ]]; then where="a tag that $local_ref points through"; else where="commit $long"; fi
-    echo "private-names: $where has more than $max_unbroken bytes of text without an empty line, which Gitleaks could cut mid-name." >&2
-    echo "private-names: break that commit message or tag annotation into paragraphs separated by empty lines, then push again." >&2
-    failed=1
-    return
+    printf '%s\n' "$long" "$eos" | while IFS= next_record $'\n' owner; do
+      if [[ $owner == - ]]; then
+        echo "private-names: a tag that $local_ref points through has a line of more than $max_line bytes, which Gitleaks could cut mid-name; break that line of its annotation into shorter lines, then push again." >&2
+        failed=1
+      else
+        echo "private-names: commit $owner has a line of more than $max_line bytes, which Gitleaks could cut mid-name; unless the commit is already public, break that line into shorter lines, then push again." >&2
+        commit_finding "$owner" || return
+      fi
+    done || failed=1
+    ((stream_ended)) || failed=1
   fi
   : > "$scratch/metadata-findings"
   log=$(gitleaks stdin "${gitleaks_flags[@]}" --report-format=template \
@@ -769,7 +740,7 @@ scan_metadata() {
 
 zero=$(git hash-object --stdin < /dev/null | tr '[:xdigit:]' 0)
 finding=0 failed=0
-default_loaded=0 default_tip='' update='' target_type=''
+update='' target_type='' remote_oid=''
 # Save git's update list first: a loop that stops reading a pipe early makes its producer fail.
 {
   cat || {
@@ -781,6 +752,22 @@ default_loaded=0 default_tip='' update='' target_type=''
   echo "private-names: could not save the push updates for $shown, so nothing was sent." >&2
   exit 1
 }
+# The destination's tips that git read from the live remote for this push: each update's remote
+# oid. A malformed update adds none here, and the loop below refuses it.
+pushed_over=()
+while IFS= next_record $'\n' update; do
+  read -r _ _ _ remote_oid <<< "$update" || continue
+  if [[ $remote_oid =~ ^[0-9a-f]+$ && ${#remote_oid} == "${#zero}" && $remote_oid != "$zero" ]]; then
+    pushed_over+=("$remote_oid")
+  fi
+done < "$scratch/updates"
+known=$(known_commits) || {
+  echo "private-names: could not read the destination tips for $shown, so nothing was sent." >&2
+  exit 1
+}
+exclude=()
+# Fewer exclusions only widen the scan if the read stops early.
+if [[ -n $known ]]; then mapfile -t exclude <<< "$known"; fi
 while IFS= next_record $'\n' update; do
   # A last update with no line end runs into the end-of-stream record.
   if [[ $update == *"$eos" ]]; then
@@ -792,35 +779,27 @@ while IFS= next_record $'\n' update; do
     exit 1
   }
   [[ $local_oid == "$zero" ]] && continue
-  if ((!default_loaded)); then
-    default_tip=$(destination_default) || {
-      echo "private-names: could not read the default branch for $shown, so nothing was sent." >&2
-      exit 1
-    }
-    default_loaded=1
-  fi
-  known=$(known_commits "$remote_ref" "$remote_oid") || {
-    echo "private-names: could not read the destination tips for $shown, so nothing was sent." >&2
-    exit 1
-  }
-  exclude=()
-  # Fewer exclusions only widen the scan if the read stops early.
-  if [[ -n $known ]]; then mapfile -t exclude <<< "$known"; fi
-  sent=$(GIT_NO_LAZY_FETCH=1 git rev-list --parents "$local_oid" "${exclude[@]}") || {
+  # Count at most 33 commits before listing any. A new branch reaches the destination's whole
+  # history, and only the one live lookup can exclude it; a small push never needs that lookup.
+  count=$(GIT_NO_LAZY_FETCH=1 git rev-list --count --max-count=33 "$local_oid" "${exclude[@]}") &&
+    [[ $count =~ ^[0-9]+$ ]] || {
     echo "private-names: could not list the commits $local_ref would send, so nothing was sent to $shown." >&2
     exit 1
   }
-  # Keep the common small push off the wide walk. Read at most 33 commit rows.
-  if ((tracks_destination)) && [[ $sent == *$'\n'* ]]; then
-    mapfile -t -n 33 head_lines <<< "$sent"
-    if ((${#head_lines[@]} >= 33)) &&
-      narrow_with_live_refs "$local_oid" "${exclude[@]}" > "$scratch/narrowed" 2> /dev/null; then
-      if narrowed=$(cat "$scratch/narrowed"); then
-        sent=$narrowed
-      else
-        echo "private-names: could not read the narrowed range for $local_ref; scanning the original range." >&2
-      fi
+  narrowed=0
+  if ((tracks_destination && count >= 33)) &&
+    narrow_with_live_refs "$local_oid" "${exclude[@]}" > "$scratch/narrowed" 2> /dev/null; then
+    if sent=$(cat "$scratch/narrowed"); then
+      narrowed=1
+    else
+      echo "private-names: could not read the narrowed range for $local_ref; scanning the original range." >&2
     fi
+  fi
+  if ((!narrowed)); then
+    sent=$(GIT_NO_LAZY_FETCH=1 git rev-list --parents "$local_oid" "${exclude[@]}") || {
+      echo "private-names: could not list the commits $local_ref would send, so nothing was sent to $shown." >&2
+      exit 1
+    }
   fi
   local_type=$(GIT_NO_LAZY_FETCH=1 git cat-file -t "$local_oid") || {
     echo "private-names: could not read $local_ref, so nothing was sent to $shown." >&2
