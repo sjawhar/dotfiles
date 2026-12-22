@@ -87,16 +87,8 @@ mise_paths() {
 # may give omp a HOME of its own (shims/tests/test_shim_moved_home.py).
 _omp_self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
 DOTFILES_DIR="${DOTFILES_DIR:-${_omp_self%/shims/*}}"
-# An agent box shares its machine's ~/.omp (scripts/agentbox binds it), so the shared SAMI-RULES.md
-# link and mcp.json must come from a checkout the machine has. In a box (AGENTBOX_BOX, which
-# session_env in scripts/agentbox sets) a launch therefore takes the checkout this file is in,
-# which scripts/agentbox binds at the machine's own path and puts first on PATH, whatever
-# DOTFILES_DIR says. The box image's omp launcher (devpods/ in theorem-labs/sami) sets DOTFILES_DIR
-# to the image's copy, /opt/sami/dotfiles, for the box's omp and every process it starts. At
-# 22:00:57Z on 2026-12-20 an omp started there pointed the rules link and the old skill overlay at
-# that copy, which only boxes have, and every session on sami-devbox lost Sami's rules and its skills
-# until a host launch wrote them back at 22:03:15Z. To try another checkout's shim in a box, run that
-# checkout's shims/omp.
+# The image shim exports its own checkout. A box instead uses the host checkout of the
+# shim on PATH; only the live bind may update shared agent configuration (below).
 [[ -z "${AGENTBOX_BOX:-}" ]] || DOTFILES_DIR="${_omp_self%/shims/*}"
 
 # mise's environment for this directory. A session keeps the PATH it started with, so a PATH can
@@ -419,6 +411,35 @@ share_links() { # share_links SRC DST KEEP_NAME...
     [[ -n "$dotglob_was" ]] || shopt -u dotglob
 }
 root="$HOME/${PI_CONFIG_DIR:-.omp}"
+if [[ ! "${_omp_self%/shims/*}" -ef "$HOME/.dotfiles" || ! "$DOTFILES_DIR" -ef "$HOME/.dotfiles" ]]; then
+    # MCP reads mcp.json from the active agent directory, and named profiles derive that
+    # directory from OMP_CONFIG_ROOT. Put the whole generated configuration there, not
+    # just the skill overlay: omp and its subagents must read the same private files.
+    source_root="$root"
+    if [[ "${OMP_CONFIG_ROOT:-}" == /* ]]; then source_root="$OMP_CONFIG_ROOT"; fi
+    if [[ ! -v DOTFILES_OMP_ADOPTION_ROOT ]]; then
+        # The private config must not hide the file-backed sessions this launch can adopt.
+        export DOTFILES_OMP_ADOPTION_ROOT="${OMP_CONFIG_ROOT:-}"
+        export DOTFILES_OMP_ADOPTION_AGENT_DIR="${PI_CODING_AGENT_DIR:-}"
+    fi
+    root="$(mktemp -d "${TMPDIR:-/tmp}/omp-checkout-XXXXXXXX")"
+    copy_agent_settings() {
+        local src="$1" dst="$2" name
+        mkdir -p "$dst"
+        for name in config.yml models.yml models.overlay.yml; do
+            if [[ -f "$src/$name" ]]; then
+                (umask 077; cp -- "$src/$name" "$dst/$name")
+            fi
+        done
+    }
+    copy_agent_settings "${PI_CODING_AGENT_DIR:-$source_root/agent}" "$root/agent"
+    if [[ -n "$profile" ]]; then
+        copy_agent_settings "$source_root/profiles/$profile/agent" "$root/profiles/$profile/agent"
+    fi
+    export OMP_CONFIG_ROOT="$root"
+    unset PI_CODING_AGENT_DIR
+    printf 'omp: %s is not the installed checkout; using private agent configuration in %s\n' "$DOTFILES_DIR" "$root" >&2
+fi
 # Sami's rules, for every session and its task subagents: ~/.omp/agent/SAMI-RULES.md, a link to
 # .claude/CLAUDE.md that omp/config.yml names in contextFiles.extra. installers/omp.sh makes it, but a
 # machine that takes a change through scripts/dotfiles-follow never runs that installer, so each
@@ -737,14 +758,27 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
         echo "omp: the session ended by signal $((status - 128)), and its scope ${1##*/} still held $n processes; the shim stopped them. They are listed in $log, and 'omp --resume $sid' gives the list to the session." >&2 || true
     }
     if scope_probe || { sleep 10 && scope_probe; }; then
+        # The child writes this before exec. A scope-manager failure and an
+        # agent-session failure can return the same status; only the former is safe to retry.
+        if ! scope_start=$(mktemp "${TMPDIR:-/tmp}/omp-scope-start.XXXXXXXX"); then
+            echo "omp: cannot track scoped startup; starting without a memory ceiling" >&2
+            exec "$DOTFILES_DIR/scripts/agent-session" omp "$@"
+        fi
+        # Keep the marker by descriptor so a long-running session cannot lose it to temp cleanup.
+        exec {scope_start_fd}<>"$scope_start"
+        rm -- "$scope_start"
+        scope_start="/proc/$$/fd/$scope_start_fd"
         # A non-interactive shell gives a background job /dev/null as stdin unless the job names
         # its own, and interactive omp then refuses to start ("stdin is not a TTY"). So hand the
         # job the wrapper's own stdin through a spare descriptor. With job control off the job
         # stays in this shell's process group, so it still owns the terminal.
         exec 3<&0
+        # The scoped shell, not this one, expands its arguments.
+        # shellcheck disable=SC2016
         systemd-run --user --scope -q -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p TasksMax="$tasks_max" \
-            -p OOMPolicy=continue \
-            -- "$DOTFILES_DIR/scripts/agent-session" omp "$@" <&3 3<&- &
+            -p OOMPolicy=continue --expand-environment=no \
+            -- /bin/bash -c 'printf "started\n" >&4 || exit; exec 4>&-; exec "$@"' omp-scoped \
+                "$DOTFILES_DIR/scripts/agent-session" omp "$@" <&3 4>&"$scope_start_fd" 3<&- {scope_start_fd}>&- &
         omp_pid=$!
         omp_since=$(date +%s)
         exec 3<&-
@@ -761,6 +795,12 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
             omp_status=$?
             kill -0 "$omp_pid" 2>/dev/null || break
         done
+        if ((omp_status > 0 && omp_status < 128)) && [[ -e "$scope_start" && ! -s "$scope_start" ]]; then
+            exec {scope_start_fd}>&-
+            echo "omp: systemd-run refused a $mem_max scope; starting without a memory ceiling" >&2
+            exec "$DOTFILES_DIR/scripts/agent-session" omp "$@"
+        fi
+        exec {scope_start_fd}>&-
         if ((omp_status == 137)); then
             case $(scope_oom "$omp_scope" "$omp_since") in
                 oom)

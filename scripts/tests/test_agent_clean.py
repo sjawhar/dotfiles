@@ -1185,6 +1185,192 @@ class AgentClean(BoundedTestCase):
         self.assertIn(f"keep {running}: its server, pid {os.getpid()}, runs", r.stdout)
         self.assertIn(f"keep {garbled}: its server.pid.txt holds no pid", r.stdout)
 
+    def bazel_with_unstatable_path(self, mount: str, kind: str = "fd") -> tuple[Path, str, subprocess.CompletedProcess[str]]:
+        """Run the real Bazel step as root and inject EACCES at one path lookup."""
+        base = self.bazel_base("unused", None)
+        alias = self.root / "alias"
+        alias.mkdir()
+        held = alias / "entry"
+        if mount == "bind":
+            held.symlink_to(base / "execroot" / "ro" / "f")
+        else:
+            _ = held.write_text("open", encoding="utf-8")
+        if kind != "fd":
+            require_capability(self, ("test", "-w", "/dev/shm"), "needs writable /dev/shm")
+            external = tempfile.TemporaryDirectory(dir="/dev/shm")
+            self.addCleanup(external.cleanup)
+            alias = Path(external.name)
+            held = alias / "entry" if kind in ("map", "view") else alias
+            if kind == "view" and mount == "symlink":
+                held.symlink_to(base / "execroot" / "ro" / "f")
+            elif kind == "map" or (kind == "view" and mount != "missing"):
+                _ = held.write_text("entry", encoding="utf-8")
+        proc = self.fake_proc(4242, files=(held if kind == "fd" else self.root / "pressure",), cmdline=b"",
+                              cwd=held if kind == "cwd" else Path("/"))
+        d = proc / "4242"
+        own = proc / "self"
+        own.mkdir()
+        dev = os.stat(base).st_dev
+        root_dev = f"{os.major(dev)}:{os.minor(dev)}"
+        link = d / "fd" / "3"
+        if kind == "fd":
+            root_row = f"1 0 {root_dev} / / rw - ext4 /dev/fixture rw\n"
+            _ = (own / "mountinfo").write_text(root_row, encoding="utf-8")
+            if mount != "unreadable":
+                row = (f"2 1 {root_dev} {base} {alias} rw - ext4 /dev/fixture rw\n" if mount == "bind" else
+                       f"2 1 0:12345 / {alias} rw - tmpfs tmpfs rw\n")
+                _ = (d / "mountinfo").write_text(root_row + row, encoding="utf-8")
+            else:
+                (d / "mountinfo").mkdir()  # even root cannot read it as a mount table
+            (d / "fdinfo").mkdir()
+            _ = (d / "fdinfo" / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
+            if mount == "vanishes":
+                (d / "fd" / "4").symlink_to(self.root / "pressure")
+                _ = (d / "fdinfo" / "4").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t12\n", encoding="utf-8")
+        else:
+            self.assertNotEqual(dev, alias.stat().st_dev, "the fixture needs a distinct filesystem")
+            mount_rows = Path("/proc/self/mountinfo").read_bytes()
+            if kind == "view":
+                # Model a separate namespace using the real mount IDs for the test files. Its
+                # fixture table has no overlay backing paths for the scanner to inspect.
+                mount_rows = b"".join(
+                    row.partition(b" - ")[0] + b" - ext4 fixture rw\n" if b" - overlay " in row else row
+                    for row in mount_rows.splitlines(keepends=True)
+                )
+                (d / "ns").mkdir()
+                (d / "ns" / "mnt").symlink_to("mnt:[4242]")
+                _ = (d / "environ").write_bytes(os.fsencode(f"FIXTURE_PATH={held}\0"))
+            _ = (own / "mountinfo").write_bytes(mount_rows)
+            _ = (d / "mountinfo").write_bytes(mount_rows)
+            (d / "fdinfo").mkdir()
+            fd = os.open(self.root / "pressure", os.O_PATH | os.O_CLOEXEC)
+            try:
+                _ = (d / "fdinfo" / "3").write_bytes(Path(f"/proc/self/fdinfo/{fd}").read_bytes())
+            finally:
+                os.close(fd)
+            if kind in ("cwd", "root"):
+                link = d / kind
+                if kind == "root":
+                    (d / "root").unlink()
+                    (d / "root").symlink_to(held)
+            elif kind == "map":
+                st = held.stat()
+                device = f"{os.major(st.st_dev):x}:{os.minor(st.st_dev):x}"
+                _ = (d / "maps").write_text(f"1000-2000 r--p 00000000 {device} {st.st_ino} {held}\n", encoding="utf-8")
+                link = d / "map_files" / "1000-2000"
+                link.parent.mkdir()
+                link.symlink_to(held)
+        log = self.root / "run.jsonl"
+        cmd = self.root_command("--apply", "bazel", AGENT_CLEAN_PROC=str(proc), AGENT_CLEAN_PROC_LINKS="1",
+                                AGENT_CLEAN_LOG=str(log))
+        # The fault must survive both the initial and post-staging scans; only replace spawning
+        # the child, then use its real scan and the same round trip through the scan record.
+        code = """
+import errno, json, os, runpy, sys
+from unittest import mock
+
+script, link, path, kind, mount, *args = sys.argv[1:]
+m = runpy.run_path(script)
+main = m["main"]
+m = main.__globals__
+real_stat, real_open = os.stat, os.open
+real_stat_in_root = m["stat_in_root"]
+
+def stat_in_root(root, text):
+    if kind == "view" and text == path:
+        raise PermissionError(errno.EACCES, "Permission denied", text.lstrip("/"))
+    return real_stat_in_root(root, text)
+
+def stat(name, *args, **kwargs):
+    if name == link and kind not in ("root", "view"):
+        if mount == "vanishes":
+            os.unlink(name)
+        raise PermissionError(errno.EACCES, "Permission denied", name)
+    return real_stat(name, *args, **kwargs)
+
+def open_path(name, *args, **kwargs):
+    if name == path and kind != "view":
+        raise PermissionError(errno.EACCES, "Permission denied", name)
+    return real_open(name, *args, **kwargs)
+
+def reader(scan):
+    m["scan_host"](scan, workers=2)
+    state = json.loads(json.dumps(m["scan_state"](scan)))
+    m["load_state"](scan, state)
+
+with mock.patch.dict(m, read_in_child=reader, stat_in_root=stat_in_root):
+    with mock.patch.object(os, "stat", stat), mock.patch.object(os, "open", open_path):
+        sys.exit(main(args))
+"""
+        pos = cmd.index(sys.executable)
+        cmd[pos + 1:pos + 1] = ["-c", code]
+        cmd[pos + 4:pos + 4] = [str(link), str(held), kind, mount]
+        return base, str(held), subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+
+    def test_bazel_passes_over_a_denied_fd_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertIn("passed over", r.stdout)
+        self.assertIn(held, r.stdout)
+        line = json.loads((self.root / "run.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(line["steps"][0]["removed"], 1)
+        self.assertTrue(any(held in saved for saved in line["steps"][0]["passed_over"]), line)
+
+    def test_bazel_passes_over_a_denied_cwd_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "cwd")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_passes_over_a_denied_map_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "map")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_passes_over_a_denied_root_name_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "root")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_fd_on_a_bind_of_its_device(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("bind")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("the read of /proc is not complete", r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_fd_without_mountinfo(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("unreadable")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("the read of /proc is not complete", r.stdout)
+
+    def test_bazel_rereads_a_process_when_a_denied_fd_closes_during_the_lookup(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("vanishes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertNotIn("passed over", r.stdout)
+
+    def test_bazel_passes_over_a_denied_view_lookup_on_another_device(self) -> None:
+        base, held, r = self.bazel_with_unstatable_path("other", "view")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+        self.assertTrue(any("passed over" in line and held in line for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_view_lookup_through_a_symlink_to_its_device(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("symlink", "view")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("cannot be looked up in its view", r.stdout)
+
+    def test_bazel_cannot_pass_over_a_denied_view_lookup_that_does_not_reach_the_file(self) -> None:
+        base, _, r = self.bazel_with_unstatable_path("missing", "view")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+        self.assertIn("cannot be looked up in its view", r.stdout)
+
     @unittest.skipIf(IS_ROOT, "root reads every file")
     def test_bazel_keeps_an_output_base_whose_pid_file_cannot_be_read(self) -> None:
         base = self.bazel_base("hidden", "1")

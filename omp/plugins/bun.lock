@@ -7,9 +7,9 @@
       "dependencies": {
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#a7e7c416bc11d7c606923502c6a8fc680bd4be14",
         "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.5.3",
-        "@sjawhar/pi-envoy": "25.29.0",
+        "@sjawhar/pi-envoy": "27.1.0",
         "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v27.27.0/sjawhar-pi-legion-27.27.0.tgz",
-        "ctx-memory": "github:sjawhar/ctx-memory#v0.4.22",
+        "ctx-memory": "github:sjawhar/ctx-memory#v0.4.26",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.1.12",
         "secretsd": "github:sjawhar/forward#v3.8.6",
         "superpowers": "github:obra/superpowers#v7.1.0",
@@ -151,7 +151,7 @@
 
     "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#a456420", {}, "sjawhar-knives-a456420", "sha512-pti5EKrOXvJpMdNZ9+Fpo+W0UbcNkVjNjBfWjM/tT49IruasDSCC6ls0NCGKZxWijDlQ3a++yUmfKvD4LjNThw=="],
 
-    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@25.29.0", "", {}, "sha512-uFVYO+T5O55q4YahiAWOd7Qr+qYPPjO5R0hRSIynEDU6Wgh9gxvos6sZ0C1MUJQUsQ13sTOWiqjwjwfYC/GnMA=="],
+    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@27.1.0", "", {}, "sha512-qFbPbp7YtJ2S6Z2/PZv+PC/or576RrESa+vGZ9scUyfwlAzLfGjjx5LyIj83glM1lN2Xj02YomYZKVbovUu0Zg=="],
 
     "@sjawhar/pi-legion": ["@sjawhar/pi-legion@https://github.com/cybermonklabs/legion/releases/download/pi-legion-v27.27.0/sjawhar-pi-legion-27.27.0.tgz", { "dependencies": { "compound-engineering": "github:EveryInc/compound-engineering-plugin#compound-engineering-v3.39.0", "superpowers": "github:obra/superpowers#v7.0.2" } }, "sha512-84UuQEpfvkdEOC4+WlM1UWx3yOvXH37E5AJrnCvb/2ewifLTn50DSvjVGmKzexju532kTVSBdS/TtdDkgcTVqg=="],
 
@@ -197,7 +197,7 @@
 
     "cross-spawn": ["cross-spawn@7.0.6", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="],
 
-    "ctx-memory": ["ctx-memory@github:sjawhar/ctx-memory#7a79afe", {}, "sjawhar-ctx-memory-7a79afe", "sha512-snsccPvH0Cfi+94772xb4HkAIM1tqE1IkjISIBDdK4Oyqqvcg3dZEplRPzmqXpB7JHRTgCPcsc8fE0NCL4Bhtw=="],
+    "ctx-memory": ["ctx-memory@github:sjawhar/ctx-memory#37e2a5e", {}, "sjawhar-ctx-memory-37e2a5e", "sha512-dJjQBfqQt1QUnNVBtRUrPpdABjmGuJXxHPYAU941aLi0Jrh01pslxDlYFbwGDF6AAqcfetri6NwSh86+bWSNqw=="],
 
     "data-uri-to-buffer": ["data-uri-to-buffer@4.0.1", "", {}, "sha512-0R9ikRb668HB7QDxT1vkpuUBtqc53YyAwMwGeUFKRojY/NWKvdZ+9UYtRfGmhqNbRkTSVpMbmyhXipFFv2cb/A=="],
 

@@ -14,6 +14,9 @@
 # is a token and nothing more carries none, and neither does a name that starts with an issue key: a
 # capital, capitals or digits, `-` and digits (`SAMI-12`, `INFRA-9191`), case kept, then the name's
 # end, `/`, `-` or `_`. That key names the work even where its project's key is a token.
+# For a Git push only, a user.email at example.com, example.net or example.org marks a test identity.
+# Its email and name tokens are ignored when Git confirms all push destinations use its file transport.
+# USER and shims/person-names still apply, even if they supply the same token.
 #
 # First, with no network, it lists every name the push could create, as a superset: each push
 # argument that is not an option (every one after `--` or `--end-of-options`, either of which ends
@@ -70,13 +73,14 @@ shift
 push=("$@")
 
 tokens=() sources=()
+fixture=0
 # add_token WORD SOURCE MINIMUM: WORD, lowercased, as a token from SOURCE, when it has MINIMUM
-# characters or more. A token already held keeps its first source.
+# characters or more. Keep distinct sources so an ignored fixture token cannot hide a second source.
 add_token() {
     local t="${1,,}" k
     ((${#t} >= $3)) || return 0
-    for k in "${tokens[@]}"; do
-        [[ "$k" != "$t" ]] || return 0
+    for k in "${!tokens[@]}"; do
+        [[ "${tokens[k]}" != "$t" || "${sources[k]}" != "$2" ]] || return 0
     done
     tokens+=("$t")
     sources+=("$2")
@@ -84,6 +88,11 @@ add_token() {
 add_token "${USER:-}" USER 3
 if email="$("${git[@]}" config --get user.email 2> /dev/null)"; then
     add_token "${email%@*}" user.email 3
+    case "${email,,}" in
+        ?*@example.com | ?*@example.net | ?*@example.org)
+            if [[ "$tool" == git ]]; then fixture=1; fi
+            ;;
+    esac
 fi
 if name="$("${git[@]}" config --get user.name 2> /dev/null)"; then
     read -r -a words <<< "$name"
@@ -102,7 +111,7 @@ if [[ -f "$list" ]]; then
 fi
 ((${#tokens[@]})) || exit 0
 
-# carries NAME: true when NAME starts with a token and then `/`, `-` or `_`, compared as literal
+# carries NAME [IGNORE_FIXTURE]: true when NAME starts with a token and then `/`, `-` or `_`, compared as literal
 # strings, so a token holding `[` or `*` matches only itself, and NAME does not start with an issue
 # key. Sets `hit` to that token's index.
 hit=0
@@ -112,6 +121,7 @@ carries() {
     for k in "${!tokens[@]}"; do
         case "$n" in
             "${tokens[k]}"/* | "${tokens[k]}"-* | "${tokens[k]}"_*)
+                if [[ "${2:-0}" == 1 && "${sources[k]}" == user.* ]]; then continue; fi
                 hit=$k
                 return 0
                 ;;
@@ -201,12 +211,13 @@ redact() {
 for ((d = 0; d < ${#push[@]}; d++)); do
     [[ "${push[d]}" != -- && "${push[d]}" != --end-of-options ]] || break
 done
+probe=("${git[@]}" push "${push[@]:0:d}" --dry-run --dry-run --porcelain --no-verify --no-quiet
+       --no-signed --no-recurse-submodules "${push[@]:d}")
 rc=0
-out="$(timeout -s KILL 10 env GIT_TERMINAL_PROMPT=0 "${git[@]}" push "${push[@]:0:d}" \
-    --dry-run --dry-run --porcelain --no-verify --no-quiet --no-signed --no-recurse-submodules "${push[@]:d}" \
-    2> /dev/null < /dev/null)" || rc=$?
+out="$(timeout -s KILL 10 env GIT_TERMINAL_PROMPT=0 "${probe[@]}" 2> /dev/null < /dev/null)" || rc=$?
 
 url="" asked=0 refusals=()
+file_only=""
 while IFS= read -r line; do
     if [[ "$line" == 'To '* ]]; then
         url="$(redact "${line#To }")"
@@ -220,6 +231,18 @@ while IFS= read -r line; do
     [[ "$line" == refs/heads/?* ]] || continue
     name="${line#refs/heads/}"
     carries "$name" || continue
+    if ((fixture && rc == 0 && asked)) && [[ "${sources[hit]}" == user.* ]]; then
+        if [[ -z "$file_only" ]]; then
+            # Let Git resolve pushurl, rewrites and all other destination choices. Do not infer
+            # transport from the displayed URL, or relax a mixed local and network push.
+            file_only=0
+            if local_out="$(timeout -s KILL 10 env GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file \
+                "${probe[@]}" 2> /dev/null < /dev/null)" && [[ "$out" == "$local_out" ]]; then
+                file_only=1
+            fi
+        fi
+        if ((file_only)); then carries "$name" 1 || continue; fi
+    fi
     refusals+=("this push would create the branch $name on $url, and the name starts with \"${tokens[hit]}\" (${sources[hit]}), a person's name.")
 done <<< "$out"
 if ((rc != 0 && !asked)); then

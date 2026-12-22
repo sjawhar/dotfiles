@@ -61,8 +61,11 @@ supply the rules.
 On a dev box configured for PostgreSQL, the launcher imports idle file-only
 sessions from the last 14 days. Name an older session with
 `omp --resume <id-or-prefix>` to import it on demand. If an explicitly named
-session already has a stored copy that differs from the local files, the
-launcher refuses and leaves both copies unchanged.
+session already has a stored copy, each local transcript must be identical to
+its stored counterpart or be an exact byte prefix of it. The launcher uses
+the stored copy without importing or overwriting that session. It refuses if
+the trees have different paths, a local file is longer, any bytes differ, or
+the stored parts do not make one contiguous transcript.
 A full session ID passed as a standalone argument is checked, even if it is
 prompt text.
 If an ID or prefix matches more than one local transcript, use the exact path.
@@ -92,9 +95,14 @@ OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql
 ```
 
 The import never overwrites a stored row. It prepares the transcript in a
-temporary file with no directory entry before opening the database transaction. The importer
-runs in a transient systemd user scope with `CPUWeight=1000`; the omp session
-does not inherit that scope.
+temporary file with no directory entry before opening the database transaction.
+The launcher announces the host liveness checks and gives them one shared,
+load-scaled deadline of 60 to 300 seconds. The checks and importer share a
+systemd user scope with `CPUWeight=1000`; if it cannot start after two attempts,
+both run without it. The omp session does not inherit the scope.
+Transient database read errors are retried. If preparation still fails, the
+launcher does not start the session and prints a retry command with the launch
+arguments and session configuration settings.
 If the import reports a database lock timeout, retry after the competing
 transaction ends.
 

@@ -37,13 +37,17 @@ class OmpScopes(BoundedTestCase):
     def agent(self, profile: str | None = None) -> Path:
         return self.scratch.omp / "agent" if profile is None else self.scratch.omp / "profiles" / profile / "agent"
 
-    def run_omp(self, *args: str, shim: Path = links.SHIM, **extra: str) -> subprocess.CompletedProcess[str]:
+    def run_omp(self, *args: str, shim: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
+        # The scratch checkout's own shim by default: HOME/.dotfiles names that checkout, so its
+        # launches count as the installed one's and write the scratch agent dir (shims/omp's
+        # live-checkout guard sends any other checkout's launch to private configuration).
+        shim = shim or self.scratch.dotfiles / "shims" / "omp"
         # BoundedTestCase.launch returns strings when text=True.
         return cast("subprocess.CompletedProcess[str]", self.launch(  # pyright: ignore[reportUnknownMemberType]
             [str(shim), *args], env={**self.scratch.env, **extra}, text=True, timeout=60,
         ))
 
-    def omp(self, *args: str, shim: Path = links.SHIM, **extra: str) -> dict[str, str]:
+    def omp(self, *args: str, shim: Path | None = None, **extra: str) -> dict[str, str]:
         result = self.run_omp(*args, shim=shim, **extra)
         self.assertEqual(result.returncode, 0, result.stderr)
         fields = fields_of(result.stdout)
@@ -148,32 +152,94 @@ class OmpScopes(BoundedTestCase):
                     self.assertIn(str(alternate / "omp" / name), warnings[0])
                 self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [])
 
-    def test_worktree_launch_leaves_shared_settings_untouched(self) -> None:
-        alternate = links.dotfiles_tree(self.root / "worktree")
-        # An older checkout still supplies the inputs the original shim would generate from.
-        _ = (alternate / "omp" / "scopes.yml").write_text("{}\n", encoding="utf-8")
-        _ = (alternate / "omp" / "mcp.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
-        pools = alternate / "skills-sources.json"
-        pools.unlink(missing_ok=True)
-        _ = pools.write_text('{"sources":[{"root":"vendor/compound-engineering"}]}\n', encoding="utf-8")
-        shared = self.agent()
-        watching = shared / "config.scopes.theorem.yml"
-        original = "skills:\n  customDirectories:\n    - ~/.dotfiles/vendor/compound-engineering/skills\n"
-        _ = watching.write_text(original, encoding="utf-8")
-        original_stat = watching.stat()
-        base = shared / "config.yml"
-        settings_before = base.read_bytes()
-        other_overlay = links.shared_profile(self.scratch, "other") / watching.name
-        _ = other_overlay.write_text("skills: {}\n", encoding="utf-8")
+    def private_agent(self, stderr: str, profile: str | None) -> Path:
+        """The agent dir of the private configuration a launch from a checkout that is not the
+        installed one uses, read from the shim's notice."""
+        notice = next((line for line in stderr.splitlines() if "using private agent configuration in" in line), "")
+        self.assertTrue(notice, stderr)
+        root = Path(notice.rsplit(" ", 1)[-1])
+        return root / "agent" if profile is None else root / "profiles" / profile / "agent"
 
-        _ = self.omp(DOTFILES_DIR=str(alternate), OMP_CONTEXT="theorem")
+    def test_other_checkout_builds_privately_without_writing_machine_state(self) -> None:
+        # A machine install uses this checkout; a later launch from a different tree must
+        # not repoint its existing rules or rebuild its default or named profile files.
+        self.context_file("theorem\n")
+        for args in ((), ("--profile", "theorem")):
+            result = self.scratch.run(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for profile in (None, "theorem"):
+            self.assertTrue((self.agent(profile) / "SAMI-RULES.md").exists())
+        before = links.record(self.scratch.omp)
 
-        self.assertEqual(watching.read_text(encoding="utf-8"), original)
-        self.assertEqual(watching.stat().st_ino, original_stat.st_ino)
-        self.assertEqual(watching.stat().st_mtime_ns, original_stat.st_mtime_ns)
-        self.assertEqual(base.read_bytes(), settings_before)
-        self.assertEqual(other_overlay.read_text(encoding="utf-8"), "skills: {}\n")
-        self.assertEqual(set(self.scratch.omp.rglob("config.scopes*")), {watching, other_overlay})
+        other = links.dotfiles_tree(self.root / "other")
+        for profile in (None, "theorem"):
+            args = ("--profile", profile) if profile else ()
+            result = self.scratch.run(*args, DOTFILES_DIR=str(other), TMPDIR=str(self.root))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(links.record(self.scratch.omp), before, "machine rules, MCP and mirrors changed")
+            self.assertIn("private", result.stderr)
+            self.assertIn(str(other / "omp" / "config.theorem.yml"), fields_of(result.stdout)["CONFIG"].split(":"))
+            agent = self.private_agent(result.stderr, profile)
+            self.assertFalse(agent.is_relative_to(self.scratch.omp))
+            self.assertTrue((agent / "mcp.json").is_file())
+
+    def run_bound_omp(self, checkout: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        # Run with the same PATH ordering as agentbox, without a shared Docker daemon.
+        shim = checkout / "shims/omp"
+        command = [str(shim)]
+        if bun := shutil.which("bun"):
+            command = [bun, str(checkout / "scripts/agentbox-run.ts"), "omp"]
+            run_dir = self.root / "box-runtime"
+            run_dir.mkdir(exist_ok=True)
+            env = {**env, "PATH": f"{shim.parent}:{env['PATH']}", "XDG_RUNTIME_DIR": str(run_dir)}
+        return subprocess.run(command, capture_output=True, text=True, env=env, check=False, timeout=60)
+
+    def test_a_box_bound_worktree_cannot_rewrite_shared_state(self) -> None:
+        self.context_file("theorem\n")
+        result = self.scratch.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = links.record(self.scratch.omp)
+        other = links.dotfiles_tree(self.root / "bound")
+        (other / "shims").unlink()
+        (other / "shims").mkdir()
+        _ = shutil.copy2(links.DOTFILES / "shims/omp", other / "shims/omp")
+        env = {**self.scratch.env, "DOTFILES_DIR": str(other), "AGENTBOX_BOX": "agentbox-guard-test",
+               "TMPDIR": str(self.root)}
+        result = self.run_bound_omp(other, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(links.record(self.scratch.omp), before)
+        self.assertIn("private", result.stderr)
+        if shutil.which("bun"):
+            self.assertRegex(result.stderr, r"agentbox-run \S+ agentbox-guard-test: omp ")
+
+    def test_non_live_shim_cannot_write_even_with_inherited_live_checkout(self) -> None:
+        self.context_file("theorem\n")
+        result = self.scratch.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = links.record(self.scratch.omp)
+        other = self.root / "other-shim"
+        (other / "shims").mkdir(parents=True)
+        _ = shutil.copy2(links.DOTFILES / "shims/omp", other / "shims/omp")
+        result = subprocess.run([str(other / "shims/omp")], capture_output=True, text=True,
+                                env=self.scratch.env, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("private", result.stderr)
+        self.assertEqual(links.record(self.scratch.omp), before)
+
+    def test_the_image_checkout_outside_a_box_builds_privately(self) -> None:
+        """The image's DOTFILES_DIR selected outside a box is not the installed checkout: its launch
+        uses private configuration, names the image's committed files and leaves the machine's alone."""
+        self.context_file("theorem\n")
+        result = self.scratch.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = links.record(self.scratch.omp)
+        image = links.dotfiles_tree(self.root / "opt" / "sami")
+        result = self.scratch.run(DOTFILES_DIR=str(image), OMP_CONTEXT="theorem", TMPDIR=str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("private", result.stderr)
+        self.assertEqual(links.record(self.scratch.omp), before)
+        config = fields_of(result.stdout)["CONFIG"].split(":")
+        self.assertEqual(config[:2], [str(image / "omp" / "config.yml"), str(image / "omp" / "config.theorem.yml")])
 
     def box_session_env(self) -> dict[str, str]:
         script = shlex.quote(str(links.DOTFILES / "scripts" / "agentbox"))
@@ -193,10 +259,7 @@ class OmpScopes(BoundedTestCase):
 
     def test_box_uses_host_checkout_and_theorem_context(self) -> None:
         host = self.scratch.dotfiles
-        (host / "shims").unlink()
-        (host / "shims").mkdir()
-        shim = host / "shims" / "omp"
-        _ = shutil.copy2(links.SHIM, shim)
+        shim = host / "shims" / "omp"  # default_layout's own copy of the shim
         image = links.dotfiles_tree(self.root / "opt" / "sami")
         self.context_file("personal\n")
         box = self.box_session_env()

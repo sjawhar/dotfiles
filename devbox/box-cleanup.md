@@ -139,8 +139,14 @@ when workers are still running (`test_a_short_process_batch_makes_the_guard_refu
 The kernel does not let this user inspect some processes: another user's outside a container, and
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
 paths in their arguments are read and held. The run names each such process of this user, so you
-can stop it or leave what it may hold. Run as root, `agent-clean` reads every process whole, and
-any error on a live one, a permission error too, makes the scan incomplete.
+can stop it or leave what it may hold. Run as root, `agent-clean` reads every process whole.
+The `bazel` step passes over an unreadable path only if the resolved object's mount ID appears
+in that thread's `/proc/<tid>/mountinfo` on a filesystem outside all Bazel roots. If looking up
+an argument or environment path through the thread's root gets a permission error, the scan must
+first walk the whole path from that root, following symlinks, to get the object's mount ID.
+A bind mount of a root's filesystem, an overlay, an unknown device, or an unreadable table still
+makes the scan incomplete. Failures reading whole processes are not covered. Other steps keep
+the same fail-closed rules.
 
 ## What it removes, biggest first
 
@@ -278,9 +284,10 @@ uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if
-there was none). The line also records which directories `stale-tmp` did not enter and why, the free
-and total bytes of `/mnt/scratch` and `/mnt/nvme` before and after, what came of the run's notice
-(`told`), and whether the run reached its time budget (`budget_reached`).
+there was none). For `bazel`, `passed_over` lists the unreadable paths the scan proved were on
+other filesystems; the run prints them too. The line also records which directories `stale-tmp`
+did not enter and why, the free and total bytes of `/mnt/scratch` and `/mnt/nvme` before and after,
+what came of the run's notice (`told`), and whether the run reached its time budget (`budget_reached`).
 `journalctl -u agent-clean` has every line it printed.
 
 A step that raises, or a run systemd stops at its time limit, moves back what it staged and had not decided, still writes its line, with the error, and still speaks; the run then exits 1.

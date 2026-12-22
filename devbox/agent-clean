@@ -91,9 +91,14 @@ what is outside its root. Of a process the kernel does not let this user inspect
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
 paths in its arguments are read, and the run names this user's such processes.
 Run as root, it reads every process whole, containers' too. A process every thread of which has
-exited, or is exiting (PF_EXITING), holds nothing and is skipped. Any other error on a live
-process makes the scan incomplete, and how far that reaches decides what it keeps: a process in
-another mount namespace blocks only the directories at, under or above what its view's mounts
+exited, or is exiting (PF_EXITING), holds nothing and is skipped. The Bazel scan passes over an
+unreadable path only when its mount ID in the thread's own mountinfo places it on a filesystem
+outside every Bazel root device. For a permission error looking up a text path in the thread's
+root, it must first reach the whole path by walking from that root, following symlinks. A bind of
+a root's filesystem, an overlay, or an unknown mount still fails closed. The run prints the path
+and records it in passed_over. Other errors on a live process make the scan incomplete; how far
+that reaches decides what it keeps:
+a process in another mount namespace blocks only the directories at, under or above what its view's mounts
 reach (the host paths they show, a host mount of part of one, an overlay's lower, upper and work
 directories; a thread that cannot be read, what its own view reaches), each kept and logged with
 what blocked it; one in this mount namespace, or one whose
@@ -992,6 +997,9 @@ class Scan:
         # An overlay's lower, upper and work directories, which hold everything inside them.
         self.backing: set[str] = set()
         self.problems: list[str] = []
+        self.bazel: bool = False
+        self.passed_over: dict[str, str] = {}  # diagnostic: mountinfo device (major:minor)
+        self.unrelated: Callable[[str, str, str | None, str, OSError], bool] = lambda _a, _b, _c, _d, _e: False
         # Objects a process holds, by (device, inode), with why: each one a path it names reaches
         # (names_of, hold_walked), whatever name it has, and each whose name cannot be trusted (a wrong
         # translation, a mount its view does not show, a path under a mount it hides or outside its
@@ -1052,9 +1060,10 @@ class Scan:
             self.problems.append(SCAN_LATE)
         return self.overran
 
-    def add(self, path: str, kind: str = "named") -> None:
-        """PATH, as a process holds it: KIND "tree" (its working directory or root), "exe", "file"
-        (open or mapped), or "named" (in its arguments or environment, or a container's mount)."""
+    def add(self, path: str, kind: str = "named", *, through: str = "", link: str | None = None,
+            info: str | None = None) -> None:
+        """Hold PATH as a tree (cwd or root), executable, file, or name. For a kernel-held path
+        LINK identifies the object in THROUGH's view, and INFO is the fdinfo file when available."""
         if not path.startswith("/"):
             return
         # Resolved at every occurrence: the same spelling may name another object for the next
@@ -1066,7 +1075,7 @@ class Scan:
         if not nameable(path):
             self.held.add(path)
             return
-        for p, st in self.names_of(path).items():
+        for p, st in self.names_of(path, through, link, info).items():
             self.hold(p, kind, st)
 
     def add_from(self, cwd_link: str, root_link: str, texts: list[str], thread: str,
@@ -1200,7 +1209,8 @@ class Scan:
             except OSError:
                 self.named.add(p)  # cannot be told: held as a directory too
 
-    def names_of(self, path: str) -> dict[str, os.stat_result | None]:
+    def names_of(self, path: str, through: str = "", link: str | None = None,
+                 info: str | None = None) -> dict[str, os.stat_result | None]:
         """PATH as named, and resolved once, by the kernel, each name with what a stat of it gave when
         that is known (else None). The kernel decides: a lookup of PATH (following the link) opens a
         handle on what it reaches, which is held by its device and inode (Scan.reached, then inodes)
@@ -1208,10 +1218,9 @@ class Scan:
         what the kernel makes it mean), when it is an absolute name of a live object (not an error, a
         name too long for it, or a deleted object's). When the lookup says PATH names nothing there now
         (names_nothing), it can appear only under its nearest part that is there, which is held the
-        same way, with the rest as named. Any other
-        lookup error makes the scan incomplete; without root, a path this user may not see is held as
-        named only. Every lookup takes PATH as spelled, never normalized (normpath is an extra name
-        only)."""
+        same way, with the rest as named. Other errors make the scan incomplete unless the run is
+        unprivileged and gets a permission error, or it can rule out a Bazel device for LINK.
+        Every lookup takes PATH as spelled, never normalized (normpath is an extra name only)."""
         names: dict[str, os.stat_result | None] = {os.path.normpath(path): None}
         reached = path
         while True:
@@ -1222,7 +1231,8 @@ class Scan:
                 if names_nothing(e, reached) and reached != "/":
                     reached = os.path.dirname(reached.rstrip("/")) or "/"  # as spelled: it can appear only under what is there
                     continue
-                if not (not ROOT and isinstance(e, PermissionError)):
+                if not (not ROOT and isinstance(e, PermissionError)) and not (
+                        link is not None and self.unrelated(through, link, info, path, e)):
                     self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
                 return names
         real = ""
@@ -1234,7 +1244,8 @@ class Scan:
             except OSError as e:
                 why = str(e)
         except OSError as e:
-            self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
+            if link is None or not self.unrelated(through, link, info, path, e):
+                self.problems.append(f"{path}, which a process holds, cannot be read: {e}")
             return names
         finally:
             os.close(fd)
@@ -1824,6 +1835,7 @@ class MountSpaces:
         # there, hidden ones too), and every host mount below it (a root may appear there later).
         host_tree = mount_tree(host)
         self.cleaned: set[str] = set()
+        self.bazel_devices: set[str] = set()
         for name in ROOT_SETTINGS:
             for word in root_words(name):
                 if not os.path.isabs(word):
@@ -1835,11 +1847,14 @@ class MountSpaces:
                 for path in {fixed, *(os.path.realpath(found) for found in glob.glob(word))}:
                     holding = [m for m in host if path == m.point or path.startswith(m.point.rstrip("/") + "/")]
                     longest = max((len(m.point) for m in holding), default=-1)
-                    self.cleaned.update(m.dev for m in holding if len(m.point) == longest)
+                    devices = {m.dev for m in holding if len(m.point) == longest}
                     seen = walk(host_tree, path)
                     if seen is not None:
-                        self.cleaned.add(seen.dev)
-                    self.cleaned.update(m.dev for m in host if m.point.startswith(path.rstrip("/") + "/"))
+                        devices.add(seen.dev)
+                    devices.update(m.dev for m in host if m.point.startswith(path.rstrip("/") + "/"))
+                    self.cleaned.update(devices)
+                    if name == "AGENT_CLEAN_BAZEL_ROOTS":
+                        self.bazel_devices.update(devices)
         self.tables: dict[tuple[str, int, int], list[Mount]] = {}
         self.ids: dict[tuple[str, int, int], dict[str, Mount]] = {}  # a view's mounts by mount ID
         # A view's mounts by the mount they are mounted on ("" for one whose parent the view does not
@@ -2040,6 +2055,26 @@ def fd_gone(scan: Scan, link: str, what: str, e: OSError) -> bool:
     return True
 
 
+def stat_fd(scan: Scan, link: str, info: str) -> os.stat_result | None:
+    """Stat the fd, or return None when its mount rules out a Bazel hold. If it closes while
+    checking the mount, let the caller take the same retry path as when the stat finds it gone."""
+    try:
+        return os.stat(link)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        if not scan.bazel:
+            raise
+        try:
+            if scan.unrelated(os.path.dirname(os.path.dirname(link)), link, info, os.readlink(link), e):
+                return None
+            # Missing fdinfo alone also describes a live fd whose mount we could not identify.
+            _ = os.readlink(link)
+        except ProcessLookupError as gone:
+            raise FileNotFoundError(errno.ENOENT, "fd vanished", link) from gone
+        raise
+
+
 def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling: bool) -> tuple[int, int] | None:
     """Give ADD the file open at the fd LINK, with its fdinfo INFO (link_name), and the device and
     inode of the object the fd was open on when it was looked at (a stat through LINK, taken before
@@ -2053,7 +2088,9 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
     last = f"{link} vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
-            st = os.stat(link) if CHECK_LINKS else None  # follows the fd whatever the length of its name
+            st = stat_fd(scan, link, info) if CHECK_LINKS else None
+            if CHECK_LINKS and st is None:
+                return None  # passed over; the table recheck still examines this number
             if st is not None:
                 scan.saw(st, link)
             name = link_name(scan, link)
@@ -2079,7 +2116,8 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
     return None
 
 
-def fds_changed(scan: Scan, fd_dir: str, read: dict[str, tuple[int, int] | None]) -> tuple[list[str], str]:
+def fds_changed(scan: Scan, fd_dir: str, info_dir: str,
+                read: dict[str, tuple[int, int] | None]) -> tuple[list[str], str]:
     """The fd table FD_DIR checked against READ, what read_fd gave for each number it read: the
     numbers to read (new to the table, open on another object now, by device and inode, or open now
     where nothing was read: one closed at its look, a handle maybe moved onto it since), and why the
@@ -2097,12 +2135,18 @@ def fds_changed(scan: Scan, fd_dir: str, read: dict[str, tuple[int, int] | None]
             to_read.append(n)
             why = why or f"fd {n} is new"
             continue
+        link = os.path.join(fd_dir, n)
         try:
-            st = os.stat(os.path.join(fd_dir, n))
+            st = stat_fd(scan, link, os.path.join(info_dir, n))
         except FileNotFoundError:
             why = why or f"fd {n} was closed"
             continue
-        scan.saw(st, os.path.join(fd_dir, n))
+        if st is None:
+            if read[n] is not None:
+                why = why or f"fd {n} changed to an unreadable object on another device"
+                to_read.append(n)
+            continue
+        scan.saw(st, link)
         if read[n] is None or (st.st_dev, st.st_ino) != read[n]:
             to_read.append(n)
             why = why or f"fd {n} is open on another object"
@@ -2141,7 +2185,7 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
         if settling and scan.mismatches >= CHECKS:
             scan.restless.append(f"its fd tables or maps were found changed at {scan.mismatches} checks after its reads")
             return
-        to_read, why = fds_changed(scan, fd_dir, read)
+        to_read, why = fds_changed(scan, fd_dir, info_dir, read)
         if not why:
             return
         scan.mismatches += 1
@@ -2346,6 +2390,7 @@ def merge_proc_scan(into: Scan, part: Scan) -> None:
     for problem in part.problems:
         if problem != SCAN_LATE or SCAN_LATE not in into.problems:
             into.problems.append(problem)
+    into.passed_over.update(part.passed_over)
     for name in ("scoped", "changing", "unread", "unsettled"):
         getattr(into, name).extend(getattr(part, name))
     into.processes += part.processes
@@ -2388,6 +2433,7 @@ def _scan_host_parallel(scan: Scan, workers: int) -> None:
 
     def read_batch(batch: list[str]) -> tuple[Scan, dict[str, list[tuple[str, str]]]]:
         part = Scan()
+        part.bazel = scan.bazel
         part.ends = scan.ends
         namespaces: dict[str, list[tuple[str, str]]] = {}
         _scan_host_serial(part, pids=batch, shared=shared, namespaces=namespaces)
@@ -2476,9 +2522,9 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     The kernel shows this user nothing else of a process it may not inspect: another user's, or one
     of this user's that holds capabilities this user lacks or is not dumpable (a permission error on
     its /proc entries). Such a process is named, and the paths in its arguments are held; any other
-    error on a live process makes the scan incomplete. As root, every process is read whole, and any
-    error on a live one, a permission error too, makes the scan incomplete. A process that exits, or
-    begins to (`leaving`), while it is read is skipped, and so is a kernel thread, which holds no
+    error on a live process makes the scan incomplete. As root, permission errors also fail closed,
+    except for the Bazel step's device check on held paths. A process that exits or begins to
+    (`leaving`) while it is read is skipped, and so is a kernel thread, which holds no
     path. A process whose main thread is leaving is read through a live thread, the next one when
     that one starts leaving during the read (read_whole).
 
@@ -2528,6 +2574,33 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                 for cached in [entry for entry in spaces.cache if entry[0] == key]:
                     del spaces.cache[cached]
             raise
+
+    def unrelated(through: str, link: str, info: str | None, path: str, error: OSError,
+                  view: tuple[str, int, int] | None = None) -> bool:
+        """Use the resolved object's mount ID, not its pathname, which could point elsewhere."""
+        if not path.startswith("/") or not spaces.bazel_devices:
+            return False
+        try:
+            before = spaces.key(through)
+            if view is not None and view != before:
+                return False
+            mnt = mount_id(link, info)
+            table = mountinfo(os.path.join(through, "mountinfo"))
+            if mnt is None or spaces.key(through) != before or mount_id(link, info) != mnt:
+                return False
+        except OSError:
+            return False
+        mount = next((m for m in table if m.id == mnt), None)
+        # A detached mount is absent. An overlay can still hold objects through its backing dirs.
+        if mount is None or not mount.fstype or mount.fstype == "overlay" or not re.fullmatch(r"[0-9]+:[0-9]+", mount.dev):
+            return False
+        if mount.dev in spaces.bazel_devices:
+            return False
+        scan.passed_over[f"{path!r} ({link}): mount device {mount.dev} is outside the Bazel roots ({error})"] = mount.dev
+        return True
+
+    if scan.bazel and ROOT and CHECK_LINKS:
+        scan.unrelated = unrelated
 
     # What the process being read has been seen to hold on a cleaned filesystem, by (device, inode),
     # across all its reads: what a process that kept changing holds (scan_host).
@@ -2633,6 +2706,8 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             if text is not None and e.errno == 38:  # ENOSYS: no way to resolve it in its own root
                 scan.problems.append(f"cannot resolve {text} in the root of {through} (no openat2): {path}")
                 return
+            if text is None and scan.unrelated(through, link, info, path, e):
+                return
             if ROOT or (unclear and not isinstance(e, PermissionError)):  # without root, one it may not see
                 scan.problems.append(f"cannot tell what {link} is: {e}" + (f" ({unclear})" if unclear else ""))
             return
@@ -2701,7 +2776,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         if view is None or (view[0] == spaces.own and view[1:] == spaces.own_root):
             def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
                      given: os.stat_result | None = None) -> None:
-                scan.add(path, kind)
+                scan.add(path, kind, through=through, link=link, info=info)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
                     check(path, [path], link, info, spaces.host_ids, through, kind, given=given)
             return held
@@ -2725,7 +2800,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
 
         def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
                        given: os.stat_result | None = None) -> None:
-            scan.add(path, kind)
+            scan.add(path, kind, through=through, link=link, info=info)
             if not path.startswith("/"):
                 return
             where: str | None = path.removesuffix(" (deleted)")
@@ -2752,26 +2827,52 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                 hosts = spaces.to_host(view, where)
             for host in hosts:
                 if host != path:  # The exact spelling was already resolved in this call.
-                    scan.add(host, kind)
+                    scan.add(host, kind, through=through, link=link, info=info)
             if link is not None and not path.endswith(" (deleted)"):
                 check(path, hosts, link, info, ids, through, kind, given=given)
             elif link is None and kind == "named":
-                looked_up(where, hosts, through)
+                looked_up(where, hosts, through, view)
         return translated
 
-    def looked_up(text: str, hosts: list[str], through: str) -> None:
+    def unrelated_view_path(root_link: str, text: str, through: str, error: OSError,
+                            view: tuple[str, int, int]) -> bool:
+        """A failed whole-path lookup may still resolve one component at a time. Prove the mount
+        of that object, never the mount selected by the spelling of a still-unresolved path."""
+        if not (scan.bazel and ROOT and CHECK_LINKS and isinstance(error, PermissionError)):
+            return False
+        try:
+            root = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                st = os.fstat(root)
+                if (st.st_dev, st.st_ino) != view[1:]:
+                    return False
+                fd, rest = walk_from(root, root, text, through)
+                try:
+                    return not rest and unrelated(through, root_link + text, f"/proc/self/fdinfo/{fd}", text, error, view)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(root)
+        except OSError:
+            return False
+
+    def looked_up(text: str, hosts: list[str], through: str, view: tuple[str, int, int]) -> None:
         """TEXT, a path a process in another mount namespace names, as its kernel looks it up: through
         its root (stat_in_root), `..` and symlinks as they are there, where HOSTS took its spelling to
         the host as text. What that reaches, when it is none of HOSTS, is held by its inode. A path
-        that names nothing there now adds nothing; any other error on a live thread makes the scan
-        incomplete (without root, one it may not see, and without openat2, the text alone is held)."""
+        that names nothing there now adds nothing. A live thread's other errors fail closed
+        unless a root Bazel read resolves the name on an unrelated mount, or a non-root lookup
+        cannot inspect it. Without openat2, the text alone is held."""
+        root_link = os.path.join(through, "root")
         try:
-            st = stat_in_root(os.path.join(through, "root"), text)
+            st = stat_in_root(root_link, text)
         except OSError as e:
             # EXDEV: a magic link on the way (/dev/stderr to /proc/self/fd/2, the host's procfs in another
             # mount namespace), which openat2 will not follow in a root; the host text is held already.
             if (names_nothing(e, text) or e.errno in (errno.ENOSYS, errno.EXDEV)
                     or (not ROOT and isinstance(e, PermissionError))):
+                return
+            if unrelated_view_path(root_link, text, through, e, view):
                 return
             if not leaving_or_unread(through):
                 scan.problems.append(f"{text}, which the process at {through} names, cannot be looked up in its view: {e}")
@@ -2960,6 +3061,7 @@ def scan_state(scan: Scan) -> dict[str, object]:
             "reached": [[d, i, why] for (d, i), why in scan.reached.items()],
             "entries": [[d, i, name, why] for (d, i, name), why in scan.entries.items()],
             "scoped": [[problem, reach] for problem, reach in scan.scoped],
+            "passed_over": scan.passed_over,
             "problems": scan.problems, "changing": scan.changing, "unread": scan.unread, "unsettled": scan.unsettled,
             "union": scan.union, "processes": scan.processes, "fds": scan.fds, "overran": scan.overran}
 
@@ -2973,6 +3075,7 @@ def load_state(scan: Scan, state: dict[str, Any]) -> None:
     scan.reached = {(int(d), int(i)): str(why) for d, i, why in state["reached"]}
     scan.entries = {(int(d), int(i), str(name)): str(why) for d, i, name, why in state["entries"]}
     scan.scoped = [(str(problem), [str(r) for r in reach]) for problem, reach in state["scoped"]]
+    scan.passed_over = dict(state["passed_over"])
     scan.problems += [str(p) for p in state["problems"]]
     scan.changing, scan.unread = list(state["changing"]), list(state["unread"])
     scan.unsettled = list(state["unsettled"])
@@ -2980,7 +3083,7 @@ def load_state(scan: Scan, state: dict[str, Any]) -> None:
     scan.overran = scan.overran or bool(state["overran"])
 
 
-def read_proc_child(ends: float) -> int:
+def read_proc_child(ends: float, bazel: bool = False) -> int:
     """The child's side of a read (scan_processes, `agent-clean --read-proc ENDS`): every process read
     (scan_host) until the monotonic clock reaches ENDS, and what it found written to stdout as JSON.
     Nothing else goes to stdout."""
@@ -2988,6 +3091,7 @@ def read_proc_child(ends: float) -> int:
     out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     sys.stdout = sys.stderr
     scan = Scan()
+    scan.bazel = bazel
     scan.ends = ends
     try:
         scan_host(scan)
@@ -2999,7 +3103,7 @@ def read_proc_child(ends: float) -> int:
     return 0
 
 
-def scan_processes() -> Scan:
+def scan_processes(bazel: bool = False) -> Scan:
     """A read of every process (scan_host), run in a child process of this script (READER) in a process
     group of its own, which hands back what it found (scan_state). The read has until its end:
     GUARD_SECONDS from now, or the run's time budget if sooner. At its end the parent kills the whole
@@ -3008,6 +3112,7 @@ def scan_processes() -> Scan:
     started (the budget already spent), killed, or that ran past its end, is not complete (Scan.late);
     so is one whose child fails or answers what cannot be read."""
     scan = Scan()
+    scan.bazel = bazel
     scan.ends = min(time.monotonic() + GUARD_SECONDS, BUDGET.ends)
     if BUDGET.spent() or time.monotonic() >= scan.ends:
         _ = scan.late()  # not started
@@ -3045,8 +3150,9 @@ def read_in_child(scan: Scan) -> None:
     # it starts still kills it below.
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     try:
-        child = subprocess.Popen([*READER, repr(scan.ends)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, start_new_session=True)
+        child = subprocess.Popen([*READER, repr(scan.ends), *(["bazel"] if scan.bazel else [])],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
     except OSError as e:
         _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         scan.problems.append(f"the read of /proc could not start: {e}")
@@ -3120,7 +3226,10 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
             step.fail(why)
             return None
     started = time.monotonic()
-    scan = scan_processes()
+    scan = scan_processes(bazel=True) if step.name == "bazel" and ROOT else scan_processes()
+    for line in sorted(scan.passed_over.keys() - step.passed_over):
+        say(f"{step.name}: passed over {line}")
+    step.passed_over.update(scan.passed_over)
     if not ROOT:
         boxes = containers_running()
         if boxes:
@@ -3972,6 +4081,7 @@ class Step:
         self.bytes = 0
         self.kept: Counter[str] = Counter()
         self.not_entered: Counter[str] = Counter()
+        self.passed_over: set[str] = set()
         self.error = ""
         self.failures = 0
         self._exception_id: int | None = None
@@ -4396,6 +4506,22 @@ class Step:
             cause = "the scan of what processes hold is not complete"
             self.fail(f"{cause} ({scan.problems[0]})" if scan is not None else cause)
             return ("unknown", cause)
+        # A root can change mounts after a scan (including while a candidate is being staged).
+        # Do not reuse the scan on a filesystem it passed over.
+        if scan.passed_over:
+            try:
+                device = os.lstat(path).st_dev
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # the old name of a staged candidate; its staged name is guarded too
+            except OSError as e:
+                cause = f"cannot check its filesystem against the scan: {e}"
+                self.fail(f"{path}: {cause}")
+                return ("unknown", cause)
+            else:
+                if f"{os.major(device)}:{os.minor(device)}" in scan.passed_over.values():
+                    cause = "the scan passed over a path on its filesystem"
+                    self.fail(f"{path}: {cause}")
+                    return ("unknown", cause)
         blocker = scan.blocker(path)
         if blocker:
             return ("blocked", f"a process that may reach it could not be read: {blocker}")
@@ -5516,7 +5642,8 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
         "apply": bool(steps and steps[0].apply),
         "ok": ok,
         "steps": [{"step": s.name, "ok": s.ok, "removed": s.removed, "bytes": s.bytes, "kept": dict(s.kept),
-                   "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused} for s in steps],
+                   "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused,
+                   **({"passed_over": sorted(s.passed_over)} if s.passed_over else {})} for s in steps],
         "disks": [{"mount": m, "total": total, "free_before": before.get(m, (None, None))[0], "free_after": free}
                   for m, (free, total) in after.items()],
         "told": told,
@@ -5532,8 +5659,8 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
 
 
 def main(argv: list[str]) -> int:
-    if argv[:1] == ["--read-proc"] and len(argv) == 2:  # a read of /proc for its parent (scan_processes)
-        return read_proc_child(float(argv[1]))
+    if argv[:1] == ["--read-proc"] and (len(argv) == 2 or argv[2:] == ["bazel"]):
+        return read_proc_child(float(argv[1]), bazel=len(argv) == 3)
     apply = "--apply" in argv
     names = [a for a in argv if a != "--apply"]
     if names == ["all"]:
