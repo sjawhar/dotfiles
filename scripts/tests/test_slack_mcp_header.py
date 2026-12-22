@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts/slack-mcp-header"
 REASON = "the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
@@ -32,7 +34,9 @@ args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
     print(json.dumps(args), file=log)
 if args[0] == "status":
-    print(json.dumps({"state": os.environ["STATUS_STATE"]}))
+    state = os.environ["STATUS_STATE"]
+    print(json.dumps({"state": "granted" if state == "read_failed" else state}))
+    sys.exit(1 if state == "read_failed" else 0)
 elif args[0] == "request":
     state = os.environ["REQUEST_STATE"]
     print(json.dumps({"request_id": "r2" if state == "denied" else "r1", "state": state}))
@@ -70,8 +74,28 @@ def test_pending_exits_75_and_records_the_request(tmp_path: Path) -> None:
     assert (result.returncode, result.stdout) == (75, "")
     assert (broker.state / "request").read_text() == "r1\n"
     assert broker.calls() == [REQUEST]
+    result = broker.run()
+    assert broker.calls() == [REQUEST, STATUS]
+    assert (result.returncode, result.stdout) == (75, "")
+    assert (broker.state / "request").read_text() == "r1\n"
+
+
+@pytest.mark.parametrize("status", ["read_failed", "unknown"])
+def test_unreadable_saved_status_does_not_request_again(tmp_path: Path, status: str) -> None:
+    broker = Broker(tmp_path)
     assert broker.run(request="pending").returncode == 75
-    assert broker.calls() == [REQUEST, STATUS, REQUEST]
+    result = broker.run(status=status)
+    assert broker.calls() == [REQUEST, STATUS]
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert (broker.state / "request").read_text() == "r1\n"
+
+
+def test_granted_after_waiting_prints_bearer(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run(request="pending").returncode == 75
+    result = broker.run(status="granted")
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
 
 
 def test_denied_after_waiting_asks_no_more(tmp_path: Path) -> None:

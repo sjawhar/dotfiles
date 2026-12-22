@@ -12,10 +12,17 @@ state="${XDG_RUNTIME_DIR:-/tmp}/slack-mcp-$(id -u)"
 umask 077
 { mkdir -p "$state" && [ ! -L "$state" ] && chmod 0700 "$state"; } || exit 1
 [ ! -e "$state/denied" ] || exit 77
-if [ -s "$state/request" ] &&
-    [ "$(agent-secrets status "$(cat "$state/request")" --json 2>/dev/null | jq -r '.state // empty' 2>/dev/null)" = denied ]; then
-    : >"$state/denied"
-    exit 77
+if [ -s "$state/request" ]; then
+    request_id=$(cat "$state/request") || exit 1
+    [ -n "$request_id" ] || exit 1
+    answer=$(agent-secrets status "$request_id" --json 2>/dev/null) || exit 1
+    request_state=$(printf '%s' "$answer" | jq -er '.state | strings' 2>/dev/null) || exit 1
+    case "$request_state" in
+        denied) : >"$state/denied"; exit 77 ;;
+        pending) exit 75 ;;
+        granted) ;;
+        *) exit 1 ;;
+    esac
 fi
 answer=$(agent-secrets request SLACK_MCP --reason "$reason" --json 2>/dev/null)
 rc=$?

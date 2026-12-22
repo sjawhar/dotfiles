@@ -15,6 +15,9 @@ import sys
 MCP_URL = "https://mcp.slack.com/mcp"
 AUTH_URL = "https://slack.com/api/auth.test"
 PROTOCOL = "2025-03-26"
+MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+EXPECTED_USER = "U0C27K7UMRP"
+EXPECTED_TEAM = "T09GS3LJ8PP"
 
 
 class ProbeError(Exception):
@@ -104,9 +107,7 @@ def rpc_result(headers, body, call_id):
     raise ProbeError("rpc_missing_response")
 
 
-def identity(token):
-    auth = {"Authorization": f"Bearer {token}"} if token else {}
-    mcp = {**auth, "Accept": "application/json, text/event-stream"}
+def initialize(mcp):
     hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": PROTOCOL, "capabilities": {},
         "clientInfo": {"name": "slack-mcp-probe", "version": "1"},
@@ -116,6 +117,13 @@ def identity(token):
     version = result.get("protocolVersion")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", version):
         raise ProbeError("invalid_protocol_version")
+    return headers, version
+
+
+def identity(token):
+    auth = {"Authorization": f"Bearer {token}"}
+    mcp = {**MCP_HEADERS, **auth}
+    headers, version = initialize(mcp)
     mcp["MCP-Protocol-Version"] = version
     if session := headers.get("mcp-session-id"):
         if not re.fullmatch(r"[!-~]+", session):
@@ -148,6 +156,10 @@ def identity(token):
     } if isinstance(content, list) else set()
     if ids != {user}:
         raise ProbeError("profile_user_mismatch")
+    if user != EXPECTED_USER:
+        raise ProbeError("unexpected_user_id")
+    if team != EXPECTED_TEAM:
+        raise ProbeError("unexpected_team_id")
     return user, team
 
 
@@ -158,10 +170,13 @@ def main():
     chain = sys.argv[2]
     user = team = fingerprint = error = "-"
     try:
-        token = broker_token() if chain == "broker" else ""
-        if token:
+        if chain == "none":
+            initialize(MCP_HEADERS)
+            error = "unexpected_initialize_success"
+        else:
+            token = broker_token()
             fingerprint = hashlib.sha256(token.encode()).hexdigest()[:12]
-        user, team = identity(token)
+            user, team = identity(token)
     except ProbeError as exc:
         error = str(exc)
     except (ValueError, UnicodeError):
