@@ -31,6 +31,7 @@ import glob
 import importlib.machinery
 import io
 import json
+import mmap
 import os
 import pwd
 import re
@@ -9641,7 +9642,7 @@ class ParallelProcScan(unittest.TestCase):
         maps = self.proc / "10001" / "maps"
         (self.proc / "self").mkdir(exist_ok=True)
         _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
-        cases = (("short", "bad row\n", True),
+        cases = (("short", "bad row\n", True), ("blank", "\n", True),
                  ("device", "1000-2000 r--p 0 zz:01 4 /file\n", True),
                  ("inode", "1000-2000 r--p 0 00:01 -1 /file\n", True),
                  ("anonymous", "1000-2000 rw-p 0 00:00 0 [heap]\n", False))
@@ -9973,6 +9974,181 @@ class ParallelProcScan(unittest.TestCase):
         self.assertIn("2 processes", out.getvalue())
         record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(record.get("map_retry_successes"), {"second": 1, "third": 1})
+
+    def test_maps_rows_preserve_kernel_filename_bytes(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        maps, link = process / "maps", process / "map_files" / "1000-2000"
+        (self.proc / "self").mkdir(exist_ok=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
+        names = ("ordinary", "line\u2028separator", "carriage\rreturn", os.fsdecode(b"nonutf8-\xff"))
+        for name in names:
+            for workers in (1, 4):
+                with self.subTest(name=repr(name), workers=workers):
+                    file = self.candidate / name
+                    _ = file.write_bytes(b"mapped content")
+                    with file.open("rb") as fd, mmap.mmap(fd.fileno(), 0, access=mmap.ACCESS_READ):
+                        with open("/proc/self/maps", "rb") as actual:
+                            rows = [row for row in actual.read().split(b"\n") if row.endswith(os.fsencode(file))]
+                        self.assertEqual(len(rows), 1, rows)
+                        row = rows[0]
+                        if name == "line\u2028separator":
+                            self.assertIn(b"\xe2\x80\xa8", row)
+                        if name == "carriage\rreturn":
+                            self.assertIn(b"carriage\rreturn", row)
+                        _ = maps.write_bytes(b"00001000-00002000 " + row.split(None, 1)[1] + b"\n")
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(file)
+                    scan = m.Scan()
+                    with mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                            mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(self.root)}):
+                        m.scan_host(scan, workers=workers)
+                    scan.finish()
+                    self.assertEqual(scan.problems, [])
+                    self.assertIn(str(file), scan.held)
+                    st = os.stat(file)
+                    self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+
+    def test_retry_failures_never_use_an_abandoned_mount_view(self) -> None:
+        cases = (("same", False, ""), ("same-identity", False, "identity"),
+                 ("moved", True, ""), ("moved-identity", True, "identity"),
+                 ("moved-live-dir", True, "live-dir"), ("worker-live-dir", True, "worker-live-dir"),
+                 ("worker-replacement", True, "worker-replacement"), ("moved-view", True, "view"),
+                 ("moved-read", True, "read"))
+        for label, switched, fault in cases:
+            for workers in (1, 4):
+                with self.subTest(case=label, workers=workers):
+                    f = ParallelProcScan()
+                    f.setUp()
+                    try:
+                        m = f.m
+                        process = f.proc / "10001"
+                        link, maps = process / "map_files" / "1000-2000", process / "maps"
+                        unrelated = f.root / "unrelated"
+                        _ = unrelated.write_text("non-candidate", encoding="utf-8")
+                        link.unlink()
+                        link.symlink_to(unrelated)
+                        _ = maps.write_text(mapped_line("00001000-00002000", unrelated), encoding="utf-8")
+                        (process / "ns").mkdir()
+                        namespace = process / "ns" / "mnt"
+                        namespace.symlink_to("mnt:[7]")
+                        narrow = f.root / "narrow"
+                        narrow.mkdir()
+                        (f.proc / "self").mkdir()
+                        host_root = "1 0 8:1 / / rw - ext4 /dev/root rw\n"
+                        _ = (f.proc / "self" / "mountinfo").write_text(
+                            host_root + f"2 1 259:3 / {narrow} rw - ext4 /dev/other rw\n", encoding="utf-8")
+                        _ = (process / "mountinfo").write_text("10 9 259:3 / / rw - ext4 /dev/other rw\n", encoding="utf-8")
+                        fd = process / "fd" / "7"
+                        _ = (process / "fdinfo" / "7").write_text("mnt_id:\t1\n", encoding="utf-8")
+                        target_namespace = namespace
+                        target_mountinfo = process / "mountinfo"
+                        if fault in ("worker-live-dir", "worker-replacement"):
+                            worker = process / "task" / "10002"
+                            (worker / "ns").mkdir(parents=True)
+                            (worker / "ns" / "mnt").symlink_to("mnt:[7]")
+                            (worker / "fd").mkdir()
+                            (worker / "fdinfo").mkdir()
+                            (worker / "cwd").symlink_to("/")
+                            (worker / "root").symlink_to("/")
+                            _ = (worker / "stat").write_text("10002 (worker) S 1 1 1\n", encoding="utf-8")
+                            _ = (worker / "mountinfo").write_text("10 9 259:3 / / rw - ext4 /dev/other rw\n",
+                                                                  encoding="utf-8")
+                            target_namespace = worker / "ns" / "mnt"
+                            target_mountinfo = worker / "mountinfo"
+                            fd = worker / "fd" / "7"
+                            _ = (worker / "fdinfo" / "7").write_text("mnt_id:\t1\n", encoding="utf-8")
+                        real_stat, real_start, real_live, real_leave = os.stat, m.start_time, m.live_dir, m.leaving
+                        real_key, real_read = m.MountSpaces.key, m.read_whole
+                        raced: list[bool] = []
+                        faulted: list[bool] = []
+                        refreshed: list[str] = []
+                        replacement_started: list[bool] = []
+
+                        def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                            if str(path) == str(link) and not raced:
+                                raced.append(True)
+                                if switched:
+                                    target_namespace.unlink()
+                                    target_namespace.symlink_to("mnt:[8]")
+                                    _ = target_mountinfo.write_text(host_root, encoding="utf-8")
+                                    fd.symlink_to(f.mapped)
+                                raise FileNotFoundError(errno.ENOENT, "mapping changed", str(path))
+                            return real_stat(path, *args, **kwargs)
+
+                        def start(path: str) -> str:
+                            if path == str(process) and raced:
+                                self.assertEqual(refreshed[-1] if refreshed else None, os.readlink(namespace),
+                                                 "retry identity was read before the current mount view")
+                            if path == str(process) and raced and fault == "identity":
+                                faulted.append(True)
+                                raise OSError(errno.EIO, "start time unavailable", path)
+                            return real_start(path)
+
+                        def live(path: str) -> Any:
+                            if path == str(process) and raced and (fault in ("live-dir", "worker-live-dir")
+                                    or (fault == "worker-replacement" and replacement_started)):
+                                faulted.append(True)
+                                raise OSError(errno.EIO, "live thread unavailable", path)
+                            return real_live(path)
+
+                        def leaving(path: str) -> bool:
+                            if path == str(process) and replacement_started and fault == "worker-replacement":
+                                return True
+                            return bool(real_leave(path))
+
+                        def key(spaces: Any, path: str) -> Any:
+                            if path == str(process) and raced and fault == "view":
+                                faulted.append(True)
+                                raise OSError(errno.EIO, "mount view unavailable", path)
+                            found = real_key(spaces, path)
+                            if path == str(process) and raced:
+                                refreshed.append(found[0])
+                            return found
+
+                        def read(*args: Any, **kwargs: Any) -> Any:
+                            if args[3] == "10001" and raced and fault in ("read", "worker-replacement"):
+                                faulted.append(True)
+                                if fault == "worker-replacement":
+                                    replacement_started.append(True)
+                                raise OSError(errno.EIO, "fresh read unavailable")
+                            return real_read(*args, **kwargs)
+
+                        scan, step = m.Scan(), m.Step("session-tmp", False)
+                        with mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                                mock.patch.object(m, "start_time", side_effect=start), \
+                                mock.patch.object(m, "live_dir", side_effect=live), \
+                                mock.patch.object(m, "leaving", side_effect=leaving), \
+                                mock.patch.object(m.MountSpaces, "key", new=key), \
+                                mock.patch.object(m, "read_whole", side_effect=read), \
+                                mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                                mock.patch.object(m, "box_uid", return_value=1000), \
+                                mock.patch.object(m, "MIN_PROCESSES", 0), mock.patch.object(m, "MIN_FDS", 0), \
+                                mock.patch.object(m, "scan_processes", return_value=scan), \
+                                mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(f.root)}):
+                            m.scan_host(scan, workers=workers)
+                            scan.finish()
+                            accepted = m.live_read(step, quiet=True) is not None
+                        self.assertEqual(raced, [True])
+                        self.assertEqual(bool(faulted), bool(fault))
+                        if fault in ("live-dir", "worker-live-dir", "worker-replacement", "view", "read"):
+                            self.assertTrue(fd.is_symlink())
+                            if fault in ("live-dir", "worker-live-dir", "worker-replacement", "view"):
+                                self.assertFalse(accepted)
+                                self.assertTrue(scan.problems)
+                            else:
+                                self.assertTrue(accepted, scan.problems)
+                                self.assertIsNotNone(scan.blocker(str(f.candidate)), scan.scoped)
+                        else:
+                            self.assertTrue(accepted, (scan.problems, scan.scoped))
+                            self.assertEqual(scan.scoped, [])
+                            if switched:
+                                self.assertTrue(fd.is_symlink())
+                                self.assertIsNotNone(scan.user_of(str(f.candidate)))
+                            else:
+                                self.assertIsNotNone(scan.user_of(str(narrow)))
+                    finally:
+                        _ = f.doCleanups()
 
     def test_a_map_retry_keeps_mounts_from_a_namespace_the_process_left(self) -> None:
         m = self.m

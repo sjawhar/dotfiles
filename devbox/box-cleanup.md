@@ -116,14 +116,20 @@ network namespace's unix sockets are read as the list above says. A process that
 read, or begins to (the kernel's `PF_EXITING`, set before it releases its memory, files and working
 directory), needs no further read. Its already observed holds remain: it may have passed one to a
 process the scan read earlier. A process's open files and maps are read one at a time, so a handle
-can move while they are read. Each nonzero inode in either maps snapshot is held by device and inode,
-even without a pathname and before its link is looked up
-(`test_mapped_inodes_from_each_snapshot_survive_handoff_and_exit`). A malformed maps row makes the
-read incomplete (`test_malformed_maps_rows_fail_closed_and_anonymous_rows_hold_no_inode`). A mapped
-link's device and inode must match its maps listing. ENOENT, ESRCH, an inode mismatch or a changed
-maps comparison makes the current read incomplete and starts the process again whole, including its
-working directories and fds. Every positive hold from every attempt remains in the scan; none
-substitutes for the fresh read. If three attempts race, the scan is incomplete. The journal and the
+can move while they are read. The kernel's maps rows are split on line-feed bytes, and the filename
+bytes it emits are decoded without loss (`test_maps_rows_preserve_kernel_filename_bytes`). Each
+nonzero inode in either maps snapshot is held by device and inode, even without a pathname and
+before its link is looked up (`test_mapped_inodes_from_each_snapshot_survive_handoff_and_exit`). A malformed maps row
+makes the read incomplete (`test_malformed_maps_rows_fail_closed_and_anonymous_rows_hold_no_inode`).
+
+A mapped link's device and inode must match its maps listing. ENOENT, ESRCH, an inode mismatch or a
+changed maps comparison makes the current read incomplete and starts the process again whole,
+including its working directories and fds. Every positive hold from every attempt remains in the
+scan; none substitutes for the fresh read. The retry drops the previous mount view before it picks a
+live thread and reads the new view. An unreadable start time does not stop the fresh read; if that
+read fails, its current view scopes the failure, or the whole host stays when that view cannot be read
+(`test_retry_failures_never_use_an_abandoned_mount_view`). If three attempts race, the scan is
+incomplete. The journal and the
 step's `map_problems` in `log.jsonl` name the process, its pid and attempt count. The run's journal
 and `map_retry_successes` count processes that succeeded on their second or third map attempt, once
 per process across its reads, even when fd churn left it unsettled
