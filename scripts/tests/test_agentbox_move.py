@@ -1888,6 +1888,13 @@ class AgentboxMove(unittest.TestCase):
                 "envoy ps --json exited 1: the broker refused the trade: reason B its second line",
             ], {}),
             ("read at once", [], [], {}),
+            # A listener's own answer that names minting is not scripts/envoy's line for a
+            # credential that could not be minted: the waker logs it and polls on.
+            ("a listener answer that names minting", [
+                'error: Envoy at http://x failed GET /v1/sessions: {"error":"token could not be minted"}',
+            ], [
+                'envoy ps --json exited 1: error: Envoy at http://x failed GET /v1/sessions: {"error":"token could not be minted"}',
+            ], {}),
             ("refused, with no temporary file", ["the broker refused the trade: reason A"], [
                 "envoy ps --json exited 1: no temporary file could be made to keep its stderr",
             ], {"TMPDIR": str(self.root / "no-such-dir")}),
@@ -1926,9 +1933,10 @@ class AgentboxMove(unittest.TestCase):
         """A box slow to come up is the normal case on a loaded host, not a reason to leave a
         session asleep: after the 17:0xZ resumes on 2026-11-04, 76 of 83 wake logs ended in the
         give-up line (35 at 17:09Z) and each of those sessions sat at its prompt for about an
-        hour. The waker polls after 5 s, then waits twice as long each time up to MOVE_WAKE_SLOW,
-        and goes on every MOVE_WAKE_SLOW until MOVE_WAKE_TOTAL; past MOVE_WAKE_WAIT it says once
-        that the box is slow, and it names the total when it gives up."""
+        hour. The waker polls at once, then waits 5 s and twice as long each time after, up to
+        MOVE_WAKE_SLOW, and goes on every MOVE_WAKE_SLOW until MOVE_WAKE_TOTAL; no wait runs past
+        MOVE_WAKE_WAIT or MOVE_WAKE_TOTAL. At MOVE_WAKE_WAIT it says once that the box is slow, and
+        it names the total when it gives up."""
         sid = "01a19700-0000-7000-8000-000000020004"
         write_stub(
             self.stubs,
@@ -1943,9 +1951,10 @@ class AgentboxMove(unittest.TestCase):
             {"STUB_SLEEPS": str(sleeps)},
         )
         self.assertEqual(result.returncode, 1, result.stderr)
-        # Polls at 0, 5, 15, 35 and 75 s, then one every 60 s to the total: 75 + 4 * 60 = 315.
+        # Polls at 0, 5, 15, 35 and 75 s, one at MOVE_WAKE_WAIT (100 s), then one every 60 s, and
+        # the last wait ends at the total.
         self.assertEqual(sleeps.read_text(encoding="utf-8").split(),
-                         ["5", "10", "20", "40", "60", "60", "60", "60"])
+                         ["5", "10", "20", "40", "25", "60", "60", "60", "20"])
         slowed = [line for line in result.stdout.splitlines() if "slow to come up" in line]
         self.assertEqual(len(slowed), 1, result.stdout)
         self.assertIn("still not registered after 100s", slowed[0])
@@ -1979,33 +1988,41 @@ class AgentboxMove(unittest.TestCase):
         trades the machine's identity at the secrets broker once. A box whose trade is refused can
         never read the session list, and each poll was one more refused trade: on 2026-12-21 one
         box's restart waker made 104 of them from 22:57:01Z to 23:08:25Z, about one every 5 s,
-        until the box was stopped. The waker stops at the first refusal, in the fast phase or the
-        slow one, sends nothing, and says why once. The script's own clock is the sum of its
-        sleeps, so the default MOVE_WAKE_WAIT, MOVE_WAKE_SLOW and MOVE_WAKE_TOTAL run in full."""
+        until the box was stopped. The waker stops at the first refusal, in the fast phase, in the
+        slow one, or at the wake notice's own trade, sends nothing, and says why once. The script's
+        own clock is the sum of its sleeps, so the default MOVE_WAKE_WAIT, MOVE_WAKE_SLOW and
+        MOVE_WAKE_TOTAL run in full."""
         sid = "01a19700-0000-7000-8000-000000020007"
-        # Polls at 0, 5, 15, 35, 75 s and every 60 s after: the 15th poll, at 675 s, is past
-        # MOVE_WAKE_WAIT (600 s).
-        for name, minted in (("refused at the first trade", 0), ("refused in the slow phase", 14)):
+        # Polls at 0, 5, 15, 35, 75 s, every 60 s to 555 s, at MOVE_WAKE_WAIT (600 s) and every
+        # 60 s after: the 15th poll, at 660 s, is in the slow phase.
+        # Each case: the reads that list no session, the trades that mint, the trades the waker
+        # makes, the reads that reach the listener (a refused one sends nothing), the sleeps, and
+        # whether the slow phase began.
+        cases = (
+            ("refused at the first read", 10**6, 0, ["GET"], 0, 0, 0),
+            ("refused at a read in the slow phase", 10**6, 14, ["GET"] * 15, 14, 14, 1),
+            ("refused at the wake notice", 0, 1, ["GET", "POST"], 1, 0, 0),
+        )
+        for name, unregistered, minted, methods, reads, slept, slow in cases:
             with self.subTest(name):
-                listener, env = self.real_envoy(sid, unregistered=10**6, minted=minted)
+                listener, env = self.real_envoy(sid, unregistered=unregistered, minted=minted)
                 result = self.run_bash(f"move_wake_landed() {{ return 0; }}\nmove_wake {sid}", env)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 trades = (self.root / "trades").read_text(encoding="utf-8").splitlines()
                 sleeps = [int(s) for s in (self.root / "sleeps").read_text(encoding="utf-8").split()]
                 polled = list(itertools.accumulate([0, *sleeps]))
                 self.assertEqual(
-                    len(trades), minted + 1,
+                    trades, [f"{method} {sid}" for method in methods],
                     f"{len(trades)} trades over {polled[-1]} s, {sum(t < 600 for t in polled)} of them in the first 600 s",
                 )
-                self.assertEqual(set(trades), {f"GET {sid}"})
-                # No sleep after the refusal, and the refused read reached no listener.
-                self.assertEqual(len(sleeps), minted, result.stdout)
-                self.assertEqual((listener.gets, listener.posts), (["/v1/sessions"] * minted, []))
+                # No sleep after the refusal, and the refused request reached no listener.
+                self.assertEqual(len(sleeps), slept, result.stdout)
+                self.assertEqual((listener.gets, listener.posts), (["/v1/sessions"] * reads, []))
                 said = [line for line in result.stdout.splitlines() if NOT_MINTED in line]
                 self.assertEqual(len(said), 1, result.stdout)
                 self.assertIn("could not be minted", said[0])
                 slowed = [line for line in result.stdout.splitlines() if "slow to come up" in line]
-                self.assertEqual(len(slowed), 1 if minted else 0, result.stdout)
+                self.assertEqual(len(slowed), slow, result.stdout)
 
     def test_a_minted_credential_still_wakes_the_session_once_it_registers(self) -> None:
         """The control for the test above, through the same real scripts/envoy: with each trade

@@ -6654,16 +6654,16 @@ move_respawn() {
 # when its move had failed and it was resumed back on the machine it started on.
 MOVE_WAKE_NOTICE='agentbox: the move is done: this session was resumed in its agent box on %HOST%. Go on with the work you were doing before the move. (An automated notice from agentbox, not a person.)'
 # The waker polls at once, then waits 5 s and twice as long each time after, up to MOVE_WAKE_SLOW
-# (5, 10, 20, 40, 60 s), and goes on every MOVE_WAKE_SLOW until MOVE_WAKE_TOTAL; past
-# MOVE_WAKE_WAIT it says once that the box is slow. A box that is slow to come up is the normal
-# case on a loaded host and not a reason to leave a session asleep: after the 17:0xZ resumes on
-# 2026-11-04, 76 of 83 wake logs in ~/.cache/omp/agentbox ended in the give-up line (35 at
-# 17:09Z alone) and each of those sessions then sat at its prompt for about an hour, about 70
-# agent-hours in one afternoon. A poll costs one `envoy ps --json`, and in a box that is one
-# credential trade at the secrets broker: at a poll every 5 s, a box whose trade was refused made
-# 104 refused trades from 22:57:01Z to 23:08:25Z on 2026-12-21, until it was stopped. The /proc
-# census of move_wake_landed, 5.7 s here, runs only after a registration newer than the waker is
-# seen, so it is paid once.
+# (5, 10, 20, 40, 60 s), and goes on every MOVE_WAKE_SLOW until MOVE_WAKE_TOTAL; no wait runs past
+# MOVE_WAKE_WAIT, where it says once that the box is slow, or past MOVE_WAKE_TOTAL. A box that is
+# slow to come up is the normal case on a loaded host and not a reason to leave a session asleep:
+# after the 17:0xZ resumes on 2026-11-04, 76 of 83 wake logs in ~/.cache/omp/agentbox ended in the
+# give-up line (35 at 17:09Z alone) and each of those sessions then sat at its prompt for about an
+# hour, about 70 agent-hours in one afternoon. A poll costs one `envoy ps --json`, and in a box
+# that is one credential trade at the secrets broker: at a poll every 5 s, a box whose trade was
+# refused made 104 refused trades from 22:57:01Z to 23:08:25Z on 2026-12-21, until it was stopped.
+# The /proc census of move_wake_landed, 5.7 s here, runs only after a registration newer than the
+# waker is seen, so it is paid once.
 MOVE_WAKE_WAIT="${AGENTBOX_WAKE_WAIT:-600}"
 MOVE_WAKE_SLOW="${AGENTBOX_WAKE_SLOW:-60}"
 MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
@@ -6733,18 +6733,27 @@ move_wake() {
         export AGENT_SECRETS_SESSION
     fi
     since="$(date +%s%3N)"
-    local said_why=""
+    local said_why="" why limit nap
     while (( waited < MOVE_WAKE_TOTAL )); do
-        if box_registered "$sid" "$since" \
-            && envoy_send_text --source envoy "$sid" "$notice" >/dev/null; then
-            echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
-            return 0
+        why=""
+        if box_registered "$sid" "$since"; then
+            if why="$(envoy_send_text --source envoy "$sid" "$notice" 2>&1 >/dev/null)"; then
+                echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
+                return 0
+            fi
+            # Why the notice failed goes to the log, as it did before it was read here.
+            [[ -z "$why" ]] || printf '%s\n' "$why" >&2
+        else
+            why="$BOX_REGISTERED_ERROR"
         fi
-        # A credential that could not be minted: scripts/envoy says "could not be minted" for
-        # each exit of its credential command but 0 and 3, and sends nothing. Each further poll
-        # would be one more trade the broker refuses, so the waker stops here, in either phase.
-        if [[ "$BOX_REGISTERED_ERROR" == *"could not be minted"* ]]; then
-            echo "$(date -u +%FT%TZ) move $sid: this machine's Envoy credential could not be minted, so Envoy's session list cannot be read, and each further poll would be one more refused trade at the secrets broker. Stopped polling; no wake notice sent, so the session waits at its prompt until something reaches it: $BOX_REGISTERED_ERROR"
+        # A credential that could not be minted, for the read or for the notice: scripts/envoy's
+        # listener_curl writes this line for each exit of its credential command but 0 and 3, and
+        # sends nothing. Each further poll would be one more trade the broker refuses, so the
+        # waker stops here, in either phase. The line is matched whole: a listener's own answer
+        # that names minting is another failure. Where box_registered could keep no stderr (no
+        # temporary file), a refusal cannot be told from another failure; the backoff bounds it.
+        if [[ "$why" == *"envoy: the credential for "*" could not be minted: "*"envoy-credential exited "*"nothing was sent"* ]]; then
+            echo "$(date -u +%FT%TZ) move $sid: this machine's Envoy credential could not be minted, so Envoy cannot be read or written, and each further poll would be one more refused trade at the secrets broker. Stopped polling; no wake notice sent, so the session waits at its prompt until something reaches it: ${why//$'\n'/ }"
             return 1
         fi
         # Why the listing could not be read otherwise, the first time and each time it changes:
@@ -6761,8 +6770,12 @@ move_wake() {
             slow_said=true
             echo "$(date -u +%FT%TZ) move $sid: still not registered after ${MOVE_WAKE_WAIT}s; this box is slow to come up. Polling every ${MOVE_WAKE_SLOW}s now, up to ${MOVE_WAKE_TOTAL}s in all"
         fi
-        sleep "$step"
-        waited=$((waited + step))
+        # Each wait ends at MOVE_WAKE_WAIT and at MOVE_WAKE_TOTAL at the latest, so the slow phase
+        # begins, and the waker gives up, on time.
+        limit=$(( waited < MOVE_WAKE_WAIT && MOVE_WAKE_WAIT < MOVE_WAKE_TOTAL ? MOVE_WAKE_WAIT : MOVE_WAKE_TOTAL ))
+        nap=$(( step < limit - waited ? step : limit - waited ))
+        sleep "$nap"
+        waited=$((waited + nap))
         step=$(( step * 2 < MOVE_WAKE_SLOW ? step * 2 : MOVE_WAKE_SLOW ))
     done
     echo "$(date -u +%FT%TZ) move $sid: the resumed session did not register on Envoy within ${MOVE_WAKE_TOTAL}s; no wake notice sent, so it waits at its prompt until something reaches it"

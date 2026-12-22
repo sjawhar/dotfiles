@@ -9,7 +9,8 @@ with a reason on stderr. STUB_CREDENTIAL_EXIT picks the exit (0 by default) and
 STUB_CREDENTIAL_TOKEN the token (MINTED by default). Each call is one broker trade: where
 STUB_CREDENTIAL_LOG names a file, each call adds a line to it with the request's method and the
 session name the trade goes under (AGENT_SECRETS_SESSION), and with STUB_CREDENTIAL_MINTED=N too,
-the first N calls mint whatever STUB_CREDENTIAL_EXIT says. Nothing here is a credential.
+the first N calls mint (exit 0) and each later one exits as STUB_CREDENTIAL_EXIT says. Nothing
+here is a credential.
 
 As a library: `envoy_cli_env(directory, url)` writes the credential command into DIRECTORY and
 returns the settings that send scripts/envoy's requests to the listener at URL with its credential;
