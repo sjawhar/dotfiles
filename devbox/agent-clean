@@ -92,10 +92,12 @@ outside a container, or one of this user's that holds capabilities or is not dum
 paths in its arguments are read, and the run names this user's such processes.
 Run as root, it reads every process whole, containers' too. A process every thread of which has
 exited, or is exiting (PF_EXITING), holds nothing and is skipped. The Bazel scan passes over an
-unreadable kernel-held path only when its mount ID in the thread's own mountinfo places it on a
-filesystem outside every Bazel root device. A bind of a root's filesystem, an overlay, or an
-unknown mount still fails closed. The run prints the path and records it in passed_over. Other
-errors on a live process make the scan incomplete; how far that reaches decides what it keeps:
+unreadable path only when its mount ID in the thread's own mountinfo places it on a filesystem
+outside every Bazel root device. For a permission error looking up a text path in the thread's
+root, it must first reach the whole path by walking from that root, following symlinks. A bind of
+a root's filesystem, an overlay, or an unknown mount still fails closed. The run prints the path
+and records it in passed_over. Other errors on a live process make the scan incomplete; how far
+that reaches decides what it keeps:
 a process in another mount namespace blocks only the directories at, under or above what its view's mounts
 reach (the host paths they show, a host mount of part of one, an overlay's lower, upper and work
 directories; a thread that cannot be read, what its own view reaches), each kept and logged with
@@ -2573,12 +2575,15 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                     del spaces.cache[cached]
             raise
 
-    def unrelated(through: str, link: str, info: str | None, path: str, error: OSError) -> bool:
-        """Use the held object's mount ID, not the pathname, which may now resolve elsewhere."""
+    def unrelated(through: str, link: str, info: str | None, path: str, error: OSError,
+                  view: tuple[str, int, int] | None = None) -> bool:
+        """Use the resolved object's mount ID, not its pathname, which could point elsewhere."""
         if not path.startswith("/") or not spaces.bazel_devices:
             return False
         try:
             before = spaces.key(through)
+            if view is not None and view != before:
+                return False
             mnt = mount_id(link, info)
             table = mountinfo(os.path.join(through, "mountinfo"))
             if mnt is None or spaces.key(through) != before or mount_id(link, info) != mnt:
@@ -2826,22 +2831,48 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             if link is not None and not path.endswith(" (deleted)"):
                 check(path, hosts, link, info, ids, through, kind, given=given)
             elif link is None and kind == "named":
-                looked_up(where, hosts, through)
+                looked_up(where, hosts, through, view)
         return translated
 
-    def looked_up(text: str, hosts: list[str], through: str) -> None:
+    def unrelated_view_path(root_link: str, text: str, through: str, error: OSError,
+                            view: tuple[str, int, int]) -> bool:
+        """A failed whole-path lookup may still resolve one component at a time. Prove the mount
+        of that object, never the mount selected by the spelling of a still-unresolved path."""
+        if not (scan.bazel and ROOT and CHECK_LINKS and isinstance(error, PermissionError)):
+            return False
+        try:
+            root = os.open(root_link, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                st = os.fstat(root)
+                if (st.st_dev, st.st_ino) != view[1:]:
+                    return False
+                fd, rest = walk_from(root, root, text, through)
+                try:
+                    return not rest and unrelated(through, root_link + text, f"/proc/self/fdinfo/{fd}", text, error, view)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(root)
+        except OSError:
+            return False
+
+    def looked_up(text: str, hosts: list[str], through: str, view: tuple[str, int, int]) -> None:
         """TEXT, a path a process in another mount namespace names, as its kernel looks it up: through
         its root (stat_in_root), `..` and symlinks as they are there, where HOSTS took its spelling to
         the host as text. What that reaches, when it is none of HOSTS, is held by its inode. A path
-        that names nothing there now adds nothing; any other error on a live thread makes the scan
-        incomplete (without root, one it may not see, and without openat2, the text alone is held)."""
+        that names nothing there now adds nothing. A live thread's other errors fail closed
+        unless a root Bazel read resolves the name on an unrelated mount, or a non-root lookup
+        cannot inspect it. Without openat2, the text alone is held."""
+        root_link = os.path.join(through, "root")
         try:
-            st = stat_in_root(os.path.join(through, "root"), text)
+            st = stat_in_root(root_link, text)
         except OSError as e:
             # EXDEV: a magic link on the way (/dev/stderr to /proc/self/fd/2, the host's procfs in another
             # mount namespace), which openat2 will not follow in a root; the host text is held already.
             if (names_nothing(e, text) or e.errno in (errno.ENOSYS, errno.EXDEV)
                     or (not ROOT and isinstance(e, PermissionError))):
+                return
+            if unrelated_view_path(root_link, text, through, e, view):
                 return
             if not leaving_or_unread(through):
                 scan.problems.append(f"{text}, which the process at {through} names, cannot be looked up in its view: {e}")
