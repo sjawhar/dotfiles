@@ -394,7 +394,7 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # Roll back the capture lifecycle fixes to 18.18.6-sami.20261221-131505 with capture off.
 # Roll back the roster-wait fix to 18.18.6-sami.20261221-153502.
 # Roll back to 18.18.6-sami.20261221-171620. Capture stays off.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261221-184018"
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261222-071131"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
