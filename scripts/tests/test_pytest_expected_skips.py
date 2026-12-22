@@ -74,6 +74,41 @@ def test_a_file_that_ran_no_test_fails(tmp_path, files, args):
     assert "ran no test: it collected none, or skipped every one" in r.stdout
 
 
+NEEDS = {"test_needs.py": "import pytest\n\npytestmark = pytest.mark.skip(reason='needs a resource')\n\n\n"
+                          "def test_one():\n    pass\n\n\n@pytest.mark.parametrize('n', [1, 2])\ndef test_two(n):\n"
+                          "    pass\n"}
+WHOLE = "# A resource the run lacks:\nt/test_needs.py\n"
+
+
+def test_a_file_the_list_names_whole_may_skip_every_test(tmp_path):
+    r = run(tmp_path, {**SUITE, **NEEDS}, LISTED + WHOLE)
+    assert r.returncode == 0, r.stdout
+    assert "    0 ran  t/test_needs.py" in r.stdout.splitlines()
+    assert "10 collected, 4 ran, 6 skipped, in 4 files" in r.stdout
+
+
+def test_a_whole_file_entry_for_a_file_that_collected_none_fails(tmp_path):
+    r = run(tmp_path, {**SUITE, "test_needs.py": "x = 1\n"}, LISTED + WHOLE)
+    assert r.returncode == 1
+    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [
+        "FAIL: the skip list names t/test_needs.py, which did not skip"]
+
+
+# The control: another file that skips every test still fails beside the whole-file entry. Listed test by test, its
+# skip passes every check but the file's own, so the file's check is the one that must catch it.
+@pytest.mark.parametrize("listed,failures", [
+    (LISTED + WHOLE, ["FAIL: t/sub/test_c.py::test_runs skipped, and the skip list does not name it: planted",
+                      "FAIL: t/sub/test_c.py ran no test: it collected none, or skipped every one"]),
+    (LISTED + WHOLE + "# Planted:\nt/sub/test_c.py::test_runs\n",
+     ["FAIL: t/sub/test_c.py ran no test: it collected none, or skipped every one"]),
+])
+def test_only_a_whole_file_entry_lets_a_file_skip_every_test(tmp_path, listed, failures):
+    planted = {**SUITE, **NEEDS, "sub/test_c.py": "import pytest\n\n\ndef test_runs():\n    pytest.skip('planted')\n"}
+    r = run(tmp_path, planted, listed)
+    assert r.returncode == 1
+    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == failures
+
+
 def test_no_report_is_no_pass(tmp_path):
     (tmp_path / "t").mkdir()
     (tmp_path / "t" / "test_x.py").write_text("def test_x():\n    pass\n", encoding="utf-8")

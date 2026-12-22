@@ -86,3 +86,9 @@ jobs:
             # A live test of this machine's own state, which a runner does not have: it scans the omp
             # sessions running on this host, and a runner runs none.
             scripts/tests/test_devbox_offbox_act_live.py::test_live_answers_inside_its_budget_on_this_host
+            # Tests of the pinned omp against a PostgreSQL session store, which a runner cannot set up:
+            # OMP_TEST_IMPORTER is agent-infra's omp-session-sql importer, from a company repository
+            # this job has no credential for; OMP_TEST_BINARY is a pinned omp build, and
+            # OMP_TEST_DSN_FILE a DSN for a PostgreSQL that holds the session store's tables. They run
+            # where all three exist. Every test in the file needs them, so the entry names the file.
+            scripts/tests/test_agent_session_sql_limits.py
