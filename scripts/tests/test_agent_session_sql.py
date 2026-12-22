@@ -820,6 +820,21 @@ def test_pre_rollout_box_prints_host_command_that_resumes_same_session(launch: F
     assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
 
 
+@pytest.mark.parametrize("command", ["plugin", "plugins"])
+@pytest.mark.parametrize("has_route", [False, True])
+def test_plugin_command_does_not_prepare_session_storage(
+    launch: Fixture, tmp_path: Path, has_route: bool, command: str,
+) -> None:
+    run, dsn, _, _, rows, _ = launch
+    (tmp_path / "home/.omp/session-sql-enabled").touch()
+    if not has_route:
+        dsn.unlink()
+    got = run(command, "marketplace", "list", AGENTBOX_BOX="agentbox-1234")
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines() == ["files", "none", "unset", "unset"]
+    assert rows.with_suffix(".json.argv").read_bytes() == command.encode() + b"\0marketplace\0list\0"
+
+
 def test_old_box_without_report_uses_the_explicit_transcript(launch: Fixture, tmp_path: Path) -> None:
     run, dsn, transcript, _, _, _ = launch
     dsn.unlink()
