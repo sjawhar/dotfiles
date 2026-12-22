@@ -124,7 +124,11 @@ before its link is looked up (`test_mapped_inodes_from_each_snapshot_survive_han
 makes the read incomplete (`test_malformed_maps_rows_fail_closed_and_anonymous_rows_hold_no_inode`).
 
 A mapped link's device and inode must match its maps listing. ENOENT, ESRCH, an inode mismatch or a
-changed maps comparison makes the current read incomplete and starts the process again whole,
+changed maps comparison makes the current read incomplete. After a link races, the scan checks every
+remaining link, even for an already anchored mapping, and reads the closing maps snapshot before
+retrying; another link's read error still fails closed
+(`test_map_exhaustion_holds_a_replacement_seen_in_the_final_listing`,
+`test_a_raced_map_does_not_hide_a_later_permission_error`). It then starts the process again whole,
 including its working directories and fds. Every positive hold from every attempt remains in the
 scan; none substitutes for a fresh read. The retry drops the previous mount view before it picks a
 live thread and reads the new view. An unreadable start time does not stop the fresh read; if that

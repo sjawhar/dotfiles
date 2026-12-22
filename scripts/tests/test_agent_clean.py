@@ -6937,7 +6937,7 @@ class InProcess(unittest.TestCase):
                             self.m.read_maps(scan, add, src, src)
                     else:
                         self.m.read_maps(scan, add, src, src)
-                self.assertEqual(opened, ["1000-2000"] if gone else ["1000-2000", "2000-3000"])
+                self.assertEqual(opened, ["1000-2000", "2000-3000", "3000-4000"] if gone else ["1000-2000", "2000-3000"])
                 self.assertEqual(scan.problems, [] if gone else ["first map link was unreadable"])
 
     def test_a_socket_table_read_stops_at_the_read_end(self) -> None:
@@ -9963,6 +9963,127 @@ class ParallelProcScan(unittest.TestCase):
         self.assertEqual(later_reads, [True])
         scan.finish()
         return scan, attempts[0], outside
+
+    def terminal_maps_case(self, workers: int, case: str) -> tuple[Any, bool, bool, bool, int, int, int]:
+        f = ParallelProcScan()
+        f.setUp()
+        try:
+            m = f.m
+            process = f.proc / "10001"
+            directory, maps = process / "map_files", process / "maps"
+            first, second, replacement = (directory / name for name in ("1000-2000", "3000-4000", "5000-6000"))
+            outside = f.root / "outside"
+            _ = outside.write_text("outside candidate", encoding="utf-8")
+            first.unlink()
+            first.symlink_to(outside)
+            initial = mapped_line("00001000-00002000", outside)
+            protected = mapped_line("00003000-00004000", f.mapped)
+            final = mapped_line("00005000-00006000", f.mapped)
+            if case == "denied-duplicate":
+                first.unlink()
+                first.symlink_to(f.mapped)
+                second.symlink_to(outside)
+                replacement.symlink_to(f.mapped)
+                rows = (mapped_line("00001000-00002000", f.mapped) +
+                        mapped_line("00003000-00004000", outside) + final)
+            elif case.startswith("denied"):
+                second.symlink_to(f.mapped)
+                rows = initial + protected
+                if case == "denied-adders":
+                    extra = f.root / "extra"
+                    _ = extra.write_text("another mapping", encoding="utf-8")
+                    replacement.symlink_to(extra)
+                    rows += mapped_line("00005000-00006000", extra)
+            else:
+                rows = initial
+            _ = maps.write_text(rows, encoding="utf-8")
+            (f.proc / "self").mkdir()
+            _ = shutil.copyfile("/proc/self/mountinfo", f.proc / "self" / "mountinfo")
+            real_stat, real_open = os.stat, open
+            races: list[bool] = []
+            denied: list[bool] = []
+            listings: list[bool] = []
+
+            def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if case == "denied-duplicate" and str(path) == str(second):
+                    races.append(True)
+                    raise FileNotFoundError(errno.ENOENT, "mapping changed", str(path))
+                if case == "denied-duplicate" and str(path) == str(replacement):
+                    denied.append(True)
+                    raise PermissionError(errno.EPERM, "still-listed mapping cannot be inspected", str(path))
+                if case == "denied-duplicate":
+                    return real_stat(path, *args, **kwargs)
+                if str(path) == str(first) and case != "denied-control":
+                    races.append(True)
+                    if case == "replacement" and len(races) == 3:
+                        replacement.symlink_to(f.mapped)
+                        first.unlink()
+                        _ = maps.write_text(final, encoding="utf-8")
+                    raise FileNotFoundError(errno.ENOENT, "mapping changed", str(path))
+                if str(path) == str(second) and case.startswith("denied") and case not in ("denied-adder", "denied-adders"):
+                    denied.append(True)
+                    raise PermissionError(errno.EPERM, "still-listed mapping cannot be inspected", str(path))
+                return real_stat(path, *args, **kwargs)
+
+            def read_file(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                if str(path) == str(maps) and mode == "rb":
+                    listings.append(True)
+                return real_open(path, mode, *args, **kwargs)
+
+            real_add = m.Scan.add
+
+            def add_path(scan: Any, path: str, *args: Any, **kwargs: Any) -> None:
+                if ((case == "denied-adder" and kwargs.get("link") == str(second)) or
+                        (case == "denied-adders" and kwargs.get("link") in (str(second), str(replacement)))):
+                    denied.append(True)
+                    raise OSError(errno.EIO, "still-listed mapping cannot be inspected", kwargs["link"])
+                real_add(scan, path, *args, **kwargs)
+
+            scan, step = m.Scan(), m.Step("session-tmp", False)
+            with mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                    mock.patch.object(m, "open", side_effect=read_file, create=True), \
+                    mock.patch.object(m.Scan, "add", new=add_path), \
+                    mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                    mock.patch.object(m, "box_uid", return_value=1000), \
+                    mock.patch.object(m, "MIN_PROCESSES", 0), mock.patch.object(m, "MIN_FDS", 0), \
+                    mock.patch.object(m, "scan_processes", return_value=scan), \
+                    mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(f.root)}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                m.scan_host(scan, workers=workers)
+                scan.finish()
+                accepted = m.live_read(step, quiet=True) is not None
+            st = os.stat(f.mapped)
+            held = (st.st_dev, st.st_ino) in scan.inodes
+            walked = bool(walk_held(m, f.candidate, scan))
+            if case == "replacement":
+                self.assertTrue(replacement.is_symlink())
+            return scan, accepted, held, walked, len(races), len(denied), len(listings)
+        finally:
+            _ = f.doCleanups()
+
+    def test_map_exhaustion_holds_a_replacement_seen_in_the_final_listing(self) -> None:
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                scan, accepted, held, walked, races, _, listings = self.terminal_maps_case(workers, "replacement")
+                self.assertTrue(held, "the last maps snapshot's inode was lost")
+                self.assertTrue(walked, "the last maps snapshot must keep the candidate")
+                self.assertEqual((races, listings), (3, 6))
+                self.assertEqual(scan.problems, [])
+                self.assertTrue(accepted)
+                self.assertTrue(scan.map_unsettled)
+
+    def test_a_raced_map_does_not_hide_a_later_permission_error(self) -> None:
+        for case in ("denied-control", "denied-behind-race", "denied-duplicate", "denied-adder", "denied-adders"):
+            for workers in (1, 4):
+                with self.subTest(case=case, workers=workers):
+                    scan, accepted, _, _, races, denied, listings = self.terminal_maps_case(workers, case)
+                    self.assertFalse(accepted, "a later unreadable mapping must fail closed")
+                    self.assertTrue(any("still-listed mapping cannot be inspected" in p for p in scan.problems), scan.problems)
+                    self.assertEqual(races, 0 if case == "denied-control" else 1)
+                    self.assertEqual((denied, listings), (2 if case == "denied-adders" else 1, 2))
+                    if case == "denied-adders":
+                        self.assertTrue(any("3000-4000" in p for p in scan.problems), scan.problems)
+                        self.assertTrue(any("5000-6000" in p for p in scan.problems), scan.problems)
 
     def test_three_changed_maps_reads_keep_the_second_snapshot_and_continue(self) -> None:
         for workers in (1, 4):

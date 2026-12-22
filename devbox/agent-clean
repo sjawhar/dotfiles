@@ -70,14 +70,16 @@ closed for itself only, with its holds kept and an "unsettled" line.
 
 Each nonzero inode in either maps snapshot is held by device and inode, before its link is checked.
 A mapped link must match its maps listing. ENOENT, ESRCH, a different inode or a changed comparison
-makes the process read incomplete and starts it whole again, including its working directories and
-fds. Every positive hold observed in any read stays held, even if the process exits or passes a
-handle to one already read; those holds never substitute for a fresh whole read. A process found
-exited before the third race needs no further read. After three races the process is counted as read
-but remains unsettled: every inode from the snapshots and mapped links stays held, and the scan goes
-on. Observed network namespaces are still checked after a thread moves or exits. Unreadable maps,
-root link errors outside the Bazel device rule below, and errors deciding holds or scope still fail
-closed. A missing comm is reported as `comm=?` with its error without stopping the scan. A non-root
+makes the process read incomplete. A raced link does not skip the remaining links or the closing
+maps snapshot; a separate read error still fails closed. Then the process starts again whole,
+including its working directories and fds. Every positive hold observed in any read stays held, even
+if the process exits or passes a handle to one already read; those holds never substitute for a fresh
+whole read. A process found exited before the third race needs no further read. After three races the
+process is counted as read but remains unsettled: every inode from the snapshots and mapped links
+stays held, and the scan goes on. Observed network namespaces are still checked after a thread moves
+or exits. Unreadable maps, root link errors outside the Bazel device rule below, and errors deciding
+holds or scope still fail closed. A missing comm is reported as `comm=?` with its error without
+stopping the scan. A non-root
 dry run passes over an EPERM it cannot inspect. The journal and log report unsettled processes and
 successful retries.
 
@@ -2243,7 +2245,7 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
 
 
 def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str) -> None:
-    """Read mapped files against one maps listing, then require the listing to stay the same."""
+    """Read both maps listings; after a raced link, check the rest before retrying."""
     def listing() -> dict[str, tuple[int, int, str]]:
         with open(os.path.join(src, "maps"), "rb") as f:
             lines = f.read().split(b"\n")
@@ -2274,17 +2276,38 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str) -> None:
 
     seen = listing()
     anchored: set[tuple[int, int, str]] = set()
+    raced: MapRace | None = None
+    failures: list[tuple[str, OSError]] = []
     for r, mapping in seen.items():
         if scan.late():
             return
-        if mapping in anchored:
+        if raced is None and not failures and mapping in anchored:
             continue
         problems = len(scan.problems)
-        if read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)), mapping, src):
-            if len(scan.problems) == problems:
-                anchored.add(mapping)
-    if CHECK_LINKS and not scan.late() and listing() != seen:
-        raise MapRace(f"the maps of {d} changed while they were read")
+        try:
+            if read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)), mapping, src):
+                if len(scan.problems) == problems:
+                    anchored.add(mapping)
+        except MapRace as error:
+            if raced is None:
+                raced = error
+        except OSError as error:
+            failures.append((os.path.join(d, "map_files", map_range(r)), error))
+    if scan.late():
+        return
+    try:
+        closing = listing()
+    except OSError as error:
+        failures.append((os.path.join(src, "maps"), error))
+        closing = seen
+    if failures:
+        for path, error in failures[1:]:
+            scan.problems.append(f"cannot read {path}: {error}")
+        raise failures[0][1]
+    if closing != seen and raced is None:
+        raced = MapRace(f"the maps of {d} changed while they were read")
+    if raced is not None:
+        raise raced
 
 
 class UnreadThread(Exception):
