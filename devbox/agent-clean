@@ -158,8 +158,8 @@ parent is still under its root (the root's device and inode on the parent's way)
 .agent-clean-staging at the mount of its filesystem's own root (mountinfo's root field "/"; for a
 directory under a bind of part of a filesystem, through that filesystem's root mount, and kept when
 that is not mounted), a directory of the run's user (root) with mode 0700 (made when missing; one
-of another owner or mode is not used), under a name that carries its whole old path
-(<pid>.<random>.<its path in URL-safe base64>). After the move no process but root can enter it by
+of another owner or mode is not used), under a name that carries its old path in URL-safe base64,
+the cleanup step and any relative server PID file. After the move no process but root can enter it by
 any path; only a handle a process already held reaches inside. The one exception,
 accepted by the owner: a real host root process (uid 0: systemd services, dockerd, a command run
 with sudo) can still enter the staging directory in the seconds between the judging read and the
@@ -183,7 +183,7 @@ the step decides the rest; at the step's end that walk goes on from there (it ho
 waits: the directory it stopped in is listed again, the names it had looked at passed over). A directory goes only
 after a read begun after its move and still within the guard age when its rm starts (read again,
 up to READS times, else kept), with the memory pressure waited out first. Right before its rm it
-takes the name <pid>.removing-<random>.<its path>. A run stopped in between (a SIGTERM, an error)
+prefixes its suffix with "removing-". A run stopped in between (a SIGTERM, an error)
 moves back each directory it has not decided before it ends. The next removing run keeps marked
 directories staged until a fresh guard clears them for removal, since they may no longer be whole.
 It moves back anything else a run left staged, found
@@ -3809,13 +3809,15 @@ def staging_for(path: str) -> tuple[str, str, str | None]:
 # run that ends during the rm leaves a name that says so, and the next one finishes the removal
 # (restore_leftovers) rather than move a tree back that is no longer whole.
 REMOVING = "removing-"
+BAZEL_PID_FILE = "server/server.pid.txt"
+BAZEL_PID_TAG = base64.urlsafe_b64encode(BAZEL_PID_FILE.encode("ascii")).decode().rstrip("=")
+BAZEL_SHARED_DIRS = ("cache", "install")
 
 
-def quarantine_name(path: str, staging: str) -> str | None:
-    """A fresh name in STAGING for PATH, which carries PATH whole, with room for REMOVING
-    (removing_name); None when PATH is too long."""
+def quarantine_name(path: str, staging: str, step: str, pid_tag: str) -> str | None:
+    """Carry the original path, step and relative server PID file in the rename itself."""
     encoded = base64.urlsafe_b64encode(os.fsencode(os.path.abspath(path))).decode().rstrip("=")
-    name = f"{os.getpid()}.{secrets.token_hex(6)}.{encoded}"
+    name = f"{os.getpid()}.{secrets.token_hex(6)}~{step}~{pid_tag}.{encoded}"
     return os.path.join(staging, name) if len(os.fsencode(name)) + len(REMOVING) <= 255 else None
 
 
@@ -3841,6 +3843,25 @@ def quarantined_from(q: str) -> str | None:
     except ValueError:
         return None
     return path if os.path.isabs(path) and os.path.normpath(path) == path and path != "/" else None
+
+
+def recovery_server_hold(staged: str) -> Keep | None:
+    """Check the recorded Bazel guard, or the entry's own PID file if it predates provenance."""
+    _, suffix, _ = os.path.basename(staged).split(".", 2)
+    fields = suffix.removeprefix(REMOVING).split("~")
+    if len(fields) == 1:
+        return bazel_pid_holds(os.path.join(staged, BAZEL_PID_FILE), unreadable="server")
+    if len(fields) != 3 or fields[1] not in STEPS:
+        return ("unknown", "the staged name has invalid cleanup provenance")
+    _, step, pid_tag = fields
+    if step == "bazel":
+        if not pid_tag:
+            return bazel_servers_running()
+        if pid_tag == BAZEL_PID_TAG:
+            return bazel_pid_holds(os.path.join(staged, BAZEL_PID_FILE), unreadable="server")
+    elif not pid_tag:
+        return None
+    return ("unknown", "the staged name has invalid server PID provenance")
 
 
 def open_dir(path: str, like: os.stat_result | None = None, purpose: str = "") -> tuple[int, list[tuple[int, int]]]:
@@ -3976,7 +3997,7 @@ def root_part(name: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(name, pattern)
 
 
-def under_a_root(path: str, root_setting: str | None = None) -> bool:
+def under_a_root(path: str) -> bool:
     """True when PATH is where a step that stages directories could have chosen it, judged as roots()
     expands its setting: a directory the expansion of a word reaches now, at any depth of it (globs
     as glob.glob matches them), is on the way from / to PATH's nearest existing ancestor by its device
@@ -4022,7 +4043,7 @@ def under_a_root(path: str, root_setting: str | None = None) -> bool:
                 return False  # there in the expansion, and not what is on PATH's way (a mount over it)
             d, k, n = child, k + 1, n + 1
 
-    for name in ROOT_SETTINGS if root_setting is None else (root_setting,):
+    for name in ROOT_SETTINGS:
         if name == "AGENT_CLEAN_STALE_ROOTS":
             continue  # stale-tmp removes files, never stages a directory
         for word in root_words(name):
@@ -4272,8 +4293,6 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None) -> 
         waited = PACER.waited
         if not PACER.check():
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
-        server_check = (partial(bazel_running, path, staged, invalid_pid_kind="invalid pid")
-                        if under_a_root(path, "AGENT_CLEAN_BAZEL_ROOTS") else None)
         fresh = step.scan
         if fresh is None or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck:
             step.scan = fresh = live_read(step, quiet=fresh is not None)
@@ -4298,7 +4317,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None) -> 
                 raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "the new process scan failed"))
             if why := step.guarded(path, fresh) or step.guarded(staged, fresh) or walk.held(fresh.inodes):
                 raise RemovalRefused(why)
-        check = partial(check_removal_guard, fresh.taken + step.recheck, server_check)
+        check = partial(check_removal_guard, fresh.taken + step.recheck, partial(recovery_server_hold, staged))
         check()
         cause = remove(staged, True, writable=True, name=f"{path} (its rm began in an earlier run)", lock_fd=lock_fd,
                        before_rm=check)
@@ -4682,8 +4701,9 @@ class Step:
             self.keep(path, ("unknown", f"cannot be staged: {untrusted}"))
             return False
         q, why = "", ("unknown", "no free name in its staging directory")
+        pid_tag = BAZEL_PID_TAG if self.name == "bazel" and os.path.basename(path) not in BAZEL_SHARED_DIRS else ""
         for _ in range(5):
-            name = quarantine_name(source, staging)
+            name = quarantine_name(source, staging, self.name, pid_tag)
             if name is None:
                 why = ("unknown", "its path is too long to carry in a staged name")
                 break
@@ -5113,33 +5133,38 @@ def step_go_caches(step: Step) -> None:
     step.flush()
 
 
-def bazel_running(base: str, at: str | None = None, *, invalid_pid_kind: str = "unknown") -> Keep | None:
-    """Why the Bazel directory BASE stays for a server: for the repository cache and the unpacked
-    releases, any Bazel server running; for an output base, its own (a pid file it cannot read keeps
-    it), read at AT, where BASE is staged, when given."""
-    if os.path.basename(base) in ("cache", "install"):
-        servers, problems = running("bazel")
-        if problems == [BUDGET_KEEP[1]]:  # the budget ran out first: kept for the next run, nothing failed
-            return BUDGET_KEEP
-        if problems:
-            return ("unknown", f"cannot tell whether a Bazel server runs ({problems[0]})")
-        return ("running", f"a Bazel server runs ({', '.join(servers)})") if servers else None
-    pid_file = os.path.join(at or base, "server", "server.pid.txt")
+def bazel_running(base: str, at: str | None = None) -> Keep | None:
+    """Check the shared caches against all servers, and an output base against only its own."""
+    if os.path.basename(base) in BAZEL_SHARED_DIRS:
+        return bazel_servers_running()
+    return bazel_pid_holds(os.path.join(at or base, BAZEL_PID_FILE))
+
+
+def bazel_servers_running() -> Keep | None:
+    servers, problems = running("bazel")
+    if problems == [BUDGET_KEEP[1]]:
+        return BUDGET_KEEP
+    if problems:
+        return ("unknown", f"cannot tell whether a Bazel server runs ({problems[0]})")
+    return ("running", f"a Bazel server runs ({', '.join(servers)})") if servers else None
+
+
+def bazel_pid_holds(pid_file: str, *, unreadable: str = "unknown") -> Keep | None:
+    """Why the entry stays for its own server; an absent PID file names no server."""
     try:
-        _ = os.lstat(pid_file)
+        if not stat.S_ISREG(os.lstat(pid_file).st_mode):
+            return (unreadable, "its server's pid file is not a regular file")
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as e:
-        return ("unknown", f"its server's pid file cannot be read: {e}")
+        return (unreadable, f"its server's pid file cannot be read: {e}")
     try:
         with open(pid_file, encoding="utf-8") as f:
             pid = f.read().strip()
-    except UnicodeDecodeError as e:
-        return (invalid_pid_kind, f"its server's pid cannot be read: {e}")
-    except OSError as e:
-        return ("unknown", f"its server's pid cannot be read: {e}")
+    except (OSError, UnicodeDecodeError) as e:
+        return (unreadable, f"its server's pid cannot be read: {e}")
     if not pid.isascii() or not pid.isdecimal():
-        return (invalid_pid_kind, f"its server.pid.txt holds no pid ({pid!r})")
+        return (unreadable, f"its server.pid.txt holds no pid ({pid!r})")
     return ("running", f"its server, pid {pid}, runs") if not exited(os.path.join(PROC, pid)) else None
 
 

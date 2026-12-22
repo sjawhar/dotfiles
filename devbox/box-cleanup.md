@@ -239,8 +239,11 @@ a bind mount of the same filesystem is caught before, by the mount check, which 
 
 A directory marked as possibly partially removed stays quarantined. On the next run, a fresh process
 scan and the usual hold and mount checks must clear it before removal resumes.
-Only directories under the configured Bazel roots also get a Bazel server check. An invalid
-server PID file leaves that directory quarantined without blocking recovery of other directories.
+The staged name records which step owns the directory and, for a Bazel output base, the location
+of its server PID file within the directory. Recovery uses that record even if the configured roots
+change. For an older name without that record, recovery checks only the directory's own
+`server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
+quarantined without blocking recovery of other directories.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
@@ -358,11 +361,10 @@ stopped, with what is left of the budget (it holds no handle in the folder while
 directory it stopped in is listed again, the names it had looked at passed over). A directory goes only after a read begun after its move
 and still within the guard age when its `rm` starts: 60 s, or the first read's time and half again
 plus 10 s when that is longer. A run stopped in between (systemd's SIGTERM, an error) moves back
-each directory it has not decided before it ends. Right before its `rm` a staged directory takes a
-name that says its `rm` began (`<pid>.removing-<random>.<path>`): a run that ends during the `rm`
-leaves it so, and the next removing run finishes removing it, with no walk and no read of `/proc`,
-never moving part of a tree back; it moves back anything else left staged. The step says the age it
-uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
+each directory it has not decided before it ends. Before removal, the cleaner marks the staged
+name with `removing-`. A later run checks marked entries again before resuming removal and never
+moves a possibly partial tree back. It moves back anything else left staged. The step says the guard
+age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if

@@ -7723,16 +7723,27 @@ class InProcess(unittest.TestCase):
             finally:
                 child.kill()
 
-    def test_bazel_recovery_server_checks_are_limited_to_bazel_roots(self) -> None:
+    def mark_bazel_recovery_fixture(self, base: Path, step_name: str) -> Path:
+        base.mkdir()
+        step = self.m.Step(step_name, True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(step.take(str(base), str(base.parent)), out.getvalue())
+        [item] = step.pending
+        marked = Path(self.m.removing_name(item.q))
+        os.rename(item.q, marked)
+        return marked
+
+    def test_bazel_recovery_server_checks_follow_staging_step_not_current_roots(self) -> None:
         sessions, bazel = self.root / "sessions", self.root / "bazel"
         for root in (sessions, bazel):
             root.mkdir()
-        session_cache, session_with_pid, bazel_cache = (Path(self.m.removing_name(str(self.quarantined(base))))
-                                                       for base in (sessions / "cache", sessions / "session-1", bazel / "cache"))
-        for staged in (session_cache, session_with_pid, bazel_cache):
-            (staged / "server").mkdir(parents=True)
-            _ = (staged / "server" / "server.pid.txt").write_text("not a PID", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(sessions), "AGENT_CLEAN_BAZEL_ROOTS": str(bazel)}), \
+        session_cache = Path(self.m.removing_name(str(self.quarantined(sessions / "cache"))))
+        session_cache.mkdir()
+        session_with_pid = self.mark_bazel_recovery_fixture(sessions / "session-1", "session-tmp")
+        bazel_cache = self.mark_bazel_recovery_fixture(bazel / "cache", "bazel")
+        (session_with_pid / "server").mkdir()
+        _ = (session_with_pid / "server" / "server.pid.txt").write_text("not a PID", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(sessions), "AGENT_CLEAN_BAZEL_ROOTS": str(sessions)}), \
                 mock.patch.object(self.m, "running", return_value=(["live-bazel-server"], [])), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             ok = self.m.restore_leftovers()
@@ -7742,6 +7753,22 @@ class InProcess(unittest.TestCase):
         self.assertTrue(ok, out.getvalue())
         self.assertIn("a Bazel server runs (live-bazel-server)", out.getvalue())
 
+    def test_bazel_recovery_keeps_live_server_after_roots_change_with_or_without_provenance(self) -> None:
+        original = self.root / "old-bazel"
+        original.mkdir()
+        tagged = self.mark_bazel_recovery_fixture(original / "tagged", "bazel")
+        legacy = Path(self.m.removing_name(str(self.quarantined(original / "legacy"))))
+        for staged in (tagged, legacy):
+            (staged / "server").mkdir(parents=True)
+            _ = (staged / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
+        for configured in ("", str(self.root / "new-bazel")):
+            with self.subTest(configured=configured), mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": configured}), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+            self.assertTrue(tagged.is_dir(), out.getvalue())
+            self.assertTrue(legacy.is_dir(), out.getvalue())
+            self.assertEqual(out.getvalue().count(f"its server, pid {os.getpid()}, runs"), 2, out.getvalue())
+
     def test_bazel_recovery_keeps_an_invalid_server_pid_without_failing(self) -> None:
         root = self.root / "bazel"
         root.mkdir()
@@ -7749,11 +7776,15 @@ class InProcess(unittest.TestCase):
             staged = Path(self.m.removing_name(str(self.quarantined(root / name))))
             (staged / "server").mkdir(parents=True)
             _ = (staged / "server" / "server.pid.txt").write_bytes(contents)
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), contextlib.redirect_stdout(io.StringIO()) as out:
+        staged_link = Path(self.m.removing_name(str(self.quarantined(root / "broken-link"))))
+        (staged_link / "server").mkdir(parents=True)
+        (staged_link / "server" / "server.pid.txt").symlink_to("missing")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertTrue(self.m.restore_leftovers(), out.getvalue())
-        self.assertEqual(len(self.staged()), 2, out.getvalue())
+        self.assertEqual(len(self.staged()), 3, out.getvalue())
         self.assertIn("holds no pid", out.getvalue())
         self.assertIn("server's pid cannot be read", out.getvalue())
+        self.assertIn("pid file is not a regular file", out.getvalue())
 
     def test_bazel_parent_kills_stalled_workers_at_the_run_deadline(self) -> None:
         step = self.m.Step("bazel", True)
@@ -8325,8 +8356,8 @@ class InProcess(unittest.TestCase):
         alias.symlink_to(top)
         real_name = self.m.quarantine_name
 
-        def name(source: str, staging: str) -> Any:
-            return real_name(source.replace(str(top), str(alias), 1), staging)
+        def name(source: str, staging: str, step: str, pid_tag: str) -> Any:
+            return real_name(source.replace(str(top), str(alias), 1), staging, step, pid_tag)
 
         step, out = self.worktree_rm_fails(trees, False, mock.patch.object(self.m, "quarantine_name", side_effect=name))
         self.assertFalse((trees / "a").exists())
@@ -8661,7 +8692,9 @@ class InProcess(unittest.TestCase):
         # passed over for another.
         candidate = self.root / "candidate"
         candidate.mkdir()
-        q = self.quarantined(candidate, "fixed")
+        self.staging.mkdir(mode=0o700)
+        with mock.patch.object(self.m.secrets, "token_hex", return_value="fixed"):
+            q = Path(self.m.quarantine_name(str(candidate), str(self.staging), "session-tmp", ""))
         q.mkdir()
         p = subprocess.Popen(["sleep", "infinity"], cwd=q)
         self.addCleanup(p.wait, CHILD_SECONDS)
@@ -8671,8 +8704,9 @@ class InProcess(unittest.TestCase):
                 break
             time.sleep(0.05)
         suffixes = iter(["fixed", "other", "third"])
-        with mock.patch.object(self.m.secrets, "token_hex", side_effect=lambda n=None: next(suffixes)):
+        with mock.patch.object(self.m.secrets, "token_hex", side_effect=suffixes) as token:
             step = self.folders(candidate)
+        self.assertEqual(token.call_count, 2)
         self.assertEqual(os.readlink(f"/proc/{p.pid}/cwd"), str(q), "the live process's directory was replaced")
         self.assertFalse(candidate.exists())
         self.assertEqual(step.removed, 1)
