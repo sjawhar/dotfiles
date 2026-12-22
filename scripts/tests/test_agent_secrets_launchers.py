@@ -834,6 +834,103 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(self.lines("calls"), [])
         self.assertEqual(self.lines("serves"), [])
 
+    # An agent box of this image: scripts/agentbox's session_env sets AGENTBOX_BOX and
+    # AGENT_SECRETS_KEY_DIR, and the image itself sets DOTFILES_AGENT_SECRETS_POD_DIR.
+    BOX: str = "agentbox-0123456789ab"
+    # What a box's key dir holds (scripts/agentbox, enroll_attempts and enroll_failed): once enrolled,
+    # the key and the enrollment id beside it; while the launcher enrolls, its marker alone.
+    ENROLLED: dict[str, str] = {"key.pem": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n", "enrollment": "enr_box\n"}
+    ENROLLING: dict[str, str] = {"enrollment.pending": ""}
+
+    def key_dir_holding(self, name: str, files: dict[str, str]) -> Path:
+        """A key dir of its own for one case, holding exactly files."""
+        directory = self.root / f"keys-{name}"
+        directory.mkdir()
+        for file, text in files.items():
+            _ = (directory / file).write_text(text)
+        return directory
+
+    def test_a_box_keeps_its_key_dir(self) -> None:
+        """An agent box has no projected token, so the pod does not enroll as its owner. The
+        launcher enrolls the box as its omp session, which binds the session's name to the person, and
+        the broker refuses a trade of any other identity under that name. So while the key dir holds
+        the enrollment, or the launcher's marker that it is on its way (a fresh box's omp starts
+        before the launcher enrolls it), the agent keeps the key dir: no helper starts, nothing
+        registers, and nothing is said."""
+        for case, files in {"enrolled": self.ENROLLED, "enrolling": self.ENROLLING}.items():
+            with self.subTest(case=case):
+                keys = self.key_dir_holding(case, files)
+                result, pid = self.session(AGENTBOX_BOX=self.BOX, AGENT_SECRETS_KEY_DIR=str(keys))
+                self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"], result.stderr)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(self.lines("enrolls"), [])
+                self.assertEqual(self.lines("calls"), [])
+                self.assertEqual(self.lines("serves"), [])
+
+    def test_a_pod_with_an_enrolled_key_dir_keeps_its_helper(self) -> None:
+        """With no AGENTBOX_BOX the same key dir is a Legion pod's own enrollment, and the pod
+        registers with its helper with the key dir unset, as before."""
+        self.helper_answers("issued")
+        for case, files in {"enrolled": self.ENROLLED, "enrolling": self.ENROLLING}.items():
+            with self.subTest(case=case):
+                keys = self.key_dir_holding(case, files)
+                result, pid = self.session(AGENT_SECRETS_KEY_DIR=str(keys))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    [f"REGISTER --wait 10 --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
+                )
+                self.assertEqual(
+                    result.stderr.splitlines(),
+                    [self.not_enrolled(f"this pod has no readable projected token at {self.token}")],
+                )
+
+    def test_a_role_pod_enrolls_itself_over_an_enrolled_key_dir(self) -> None:
+        """A role pod's own enrollment comes first, box or not: enroll --pod into the key dir, which
+        the agent keeps, and no helper."""
+        subject = "system:serviceaccount:engineering:agent-session"
+        self.write_token(pod_token(subject))
+        for case, box in {"pod": {}, "box": {"AGENTBOX_BOX": self.BOX}}.items():
+            with self.subTest(case=case):
+                (self.root / "enrolls").unlink(missing_ok=True)
+                keys = self.key_dir_holding(case, self.ENROLLED)
+                result, pid = self.session(AGENT_SECRETS_KEY_DIR=str(keys), **box)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    self.lines("enrolls"),
+                    [f"ENROLL [--pod] [--pod-token-file] [{self.token}] [--out] [{keys}] KEYDIR=unset"],
+                )
+                self.assertEqual(self.lines("serves"), [])
+                self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"])
+                self.assertEqual(result.stderr, "")
+
+    def test_a_box_without_an_enrollment_keeps_the_pod_path(self) -> None:
+        """A box with no broker identity (the host's helper held no launcher credential: no key, no
+        marker), one whose enrollment failed (the launcher removed key.pem and the marker and left
+        enrollment.error), and key dirs with a key but no enrollment id: the helper, with the key dir
+        unset, as before."""
+        self.helper_answers("issued")
+        cases = {
+            "empty": {},
+            "failed": {"enrollment.error": "agent-secrets enroll failed: broker 503\n"},
+            "key alone": {"key.pem": self.ENROLLED["key.pem"]},
+            "empty enrollment": {"key.pem": self.ENROLLED["key.pem"], "enrollment": ""},
+        }
+        for case, files in cases.items():
+            with self.subTest(case=case):
+                keys = self.key_dir_holding(case.replace(" ", "-"), files)
+                result, pid = self.session(AGENTBOX_BOX=self.BOX, AGENT_SECRETS_KEY_DIR=str(keys))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    [f"REGISTER --wait 10 --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
+                )
+                self.assertEqual(
+                    result.stderr.splitlines(),
+                    [self.not_enrolled(f"this pod has no readable projected token at {self.token}")],
+                )
+
 
 class SourcedBrokerUrl(unittest.TestCase):
     """.bashrc, which every shell sources, and scripts/agentbox, sourced as its own tests source it:
