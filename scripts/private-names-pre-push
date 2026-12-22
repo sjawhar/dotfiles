@@ -575,11 +575,10 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     echo "private-names: could not list the commits $local_ref would send, so nothing was sent to $shown." >&2
     exit 1
   }
-  # Keep the common small push off the wide walk. Command substitution strips
-  # the final newline, so 32 separators means more than 32 commits.
+  # Keep the common small push off the wide walk. Read at most 33 commit rows.
   if ((tracks_destination)) && [[ $sent == *$'\n'* ]]; then
-    separators=${sent//[!$'\n']/}
-    if ((${#separators} >= 32)) &&
+    mapfile -t -n 33 head_lines <<< "$sent"
+    if ((${#head_lines[@]} >= 33)) &&
       narrow_with_live_refs "$local_oid" "${exclude[@]}" > "$scratch/narrowed" 2> /dev/null; then
       sent=$(< "$scratch/narrowed")
     fi
