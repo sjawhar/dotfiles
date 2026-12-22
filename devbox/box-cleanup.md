@@ -116,13 +116,17 @@ network namespace's unix sockets are read as the list above says. A process that
 read, or begins to (the kernel's `PF_EXITING`, set before it releases its memory, files and working
 directory), needs no further read. Its already observed holds remain: it may have passed one to a
 process the scan read earlier. A process's open files and maps are read one at a time, so a handle
-can move while they are read. A mapped link's device and inode must match its maps listing. ENOENT,
-ESRCH, an inode mismatch or a changed maps comparison makes the current read incomplete and starts
-the process again whole, including its working directories and fds. Every positive hold from every
-attempt remains in the scan; none substitutes for the fresh read. If three attempts race, the scan
-is incomplete. The journal and the step's `map_problems` in `log.jsonl` name the process, its pid
-and attempt count. The run's journal and `map_retry_successes` count processes that succeeded on their
-second or third map attempt, once per process across its reads, even when fd churn left it unsettled
+can move while they are read. Each nonzero inode in either maps snapshot is held by device and inode,
+even without a pathname and before its link is looked up
+(`test_mapped_inodes_from_each_snapshot_survive_handoff_and_exit`). A malformed maps row makes the
+read incomplete (`test_malformed_maps_rows_fail_closed_and_anonymous_rows_hold_no_inode`). A mapped
+link's device and inode must match its maps listing. ENOENT, ESRCH, an inode mismatch or a changed
+maps comparison makes the current read incomplete and starts the process again whole, including its
+working directories and fds. Every positive hold from every attempt remains in the scan; none
+substitutes for the fresh read. If three attempts race, the scan is incomplete. The journal and the
+step's `map_problems` in `log.jsonl` name the process, its pid and attempt count. The run's journal
+and `map_retry_successes` count processes that succeeded on their second or third map attempt, once
+per process across its reads, even when fd churn left it unsettled
 (`test_map_retry_success_is_counted_when_fd_churn_is_unsettled`,
 `test_a_clean_second_map_attempt_keeps_a_hold_seen_only_in_the_first`,
 `test_a_verified_fd_handed_to_an_already_scanned_process_stays_held`,

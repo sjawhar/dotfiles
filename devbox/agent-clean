@@ -68,8 +68,9 @@ held by inode. A still-listed fd is looked at up to FD_LOOKS (10) times, and the
 until CHECKS (3) changes or its distinct-number limit. A process that does not settle then fails
 closed for itself only, with its holds kept and an "unsettled" line.
 
-A mapped link must match the device and inode in its maps listing. ENOENT, ESRCH, a different
-inode or a changed maps comparison makes the process read incomplete and starts it whole again,
+Each nonzero inode in either maps snapshot is held by device and inode, before its link is checked.
+A mapped link must match its maps listing. ENOENT, ESRCH, a different inode or a changed comparison
+makes the process read incomplete and starts it whole again,
 including its working directories and fds. Every positive hold observed in any read stays held,
 even if the process exits or passes a handle to one already read; those holds never substitute for
 the fresh whole read. After three mapped-file races the scan is incomplete; an exited process needs
@@ -1034,9 +1035,8 @@ class Scan:
         # How many objects the processes that kept changing or never settled added to INODES, from what
         # any read of them showed (scan_host): the union, which has bounded reads but no byte cap.
         self.union = 0
-        # What a stat of a link of the process being read reached, outside check() (read_fd, fds_changed),
-        # for what every read of it showed (scan_host sets it per process).
-        self.saw: Callable[[os.stat_result, str], None] = lambda st, link: None
+        # An inode observed in a process's fd or mapped-file read, outside check() (scan_host).
+        self.saw: Callable[[int, int, str], None] = lambda dev, ino, why: None
         self.ordered: list[str] = []
         self.processes = 0
         self.fds = 0
@@ -2098,7 +2098,7 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
             if CHECK_LINKS and st is None:
                 return None  # passed over; the table recheck still examines this number
             if st is not None:
-                scan.saw(st, link)
+                scan.saw(st.st_dev, st.st_ino, link)
             name = link_name(scan, link)
         except FileNotFoundError as e:
             if own_fd(link):
@@ -2152,7 +2152,7 @@ def fds_changed(scan: Scan, fd_dir: str, info_dir: str,
                 why = why or f"fd {n} changed to an unreadable object on another device"
                 to_read.append(n)
             continue
-        scan.saw(st, link)
+        scan.saw(st.st_dev, st.st_ino, link)
         if read[n] is None or (st.st_dev, st.st_ino) != read[n]:
             to_read.append(n)
             why = why or f"fd {n} is open on another object"
@@ -2209,7 +2209,7 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
 
 
 def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
-             mapping: tuple[str, str, str]) -> bool:
+             mapping: tuple[int, int, str]) -> bool:
     """Hold what LINK reaches, and require it to match the maps listing before completing."""
     if not CHECK_LINKS:
         add(path, "file", link)
@@ -2225,14 +2225,8 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
         add(path, "file")  # a non-root dry run may not inspect another user's mapped file
         return True
     # Even if the maps row has changed, the object reached through this live link was held.
-    scan.saw(st, link)
-    try:
-        major, minor = (int(part, 16) for part in mapping[0].split(":"))
-        expected = (os.makedev(major, minor), int(mapping[1]))
-    except (ValueError, OverflowError):
-        scan.problems.append(f"cannot read the device and inode of {link} from maps")
-        return False
-    if (st.st_dev, st.st_ino) != expected:
+    scan.saw(st.st_dev, st.st_ino, link)
+    if (st.st_dev, st.st_ino) != (mapping[0], mapping[1]):
         raise MapRace(f"{link} ({path}) names another file than maps")
     if path.endswith(" (deleted)"):
         scan.inodes.setdefault((st.st_dev, st.st_ino), f"{link} maps a file whose name was deleted: {path}")
@@ -2242,14 +2236,33 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
 
 def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str) -> None:
     """Read mapped files against one maps listing, then require the listing to stay the same."""
-    def listing() -> dict[str, tuple[str, str, str]]:
+    def listing() -> dict[str, tuple[int, int, str]]:
         with open(os.path.join(src, "maps"), "rb") as f:
             lines = f.read().decode(errors="replace").splitlines()
-        return {parts[0]: (parts[3], parts[4], parts[5]) for parts in (line.split(None, 5) for line in lines)
-                if len(parts) == 6 and parts[5].startswith("/")}
+        entries: dict[str, tuple[int, int, str]] = {}
+        for line in lines:
+            if scan.late():
+                return entries
+            parts = line.split(None, 5)
+            if len(parts) < 5:
+                scan.problems.append(f"cannot read a maps row of {src}: {line}")
+                continue
+            try:
+                major, minor = (int(part, 16) for part in parts[3].split(":"))
+                dev, ino = os.makedev(major, minor), int(parts[4])
+                if ino < 0:
+                    raise ValueError("negative inode")
+            except (ValueError, OverflowError):
+                scan.problems.append(f"cannot read the device and inode in {src}/maps: {parts[0]}")
+                continue
+            if ino:
+                scan.saw(dev, ino, parts[5] if len(parts) == 6 else os.path.join(src, "maps"))
+            if len(parts) == 6 and parts[5].startswith("/"):
+                entries[parts[0]] = (dev, ino, parts[5])
+        return entries
 
     seen = listing()
-    anchored: set[tuple[str, str, str]] = set()
+    anchored: set[tuple[int, int, str]] = set()
     for r, mapping in seen.items():
         if scan.late():
             return
@@ -2607,12 +2620,12 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     # accounts for the union if its fd or executable read needs to settle.
     seen: dict[tuple[int, int], str] = {}
 
-    def saw(st: os.stat_result, link: str) -> None:
-        """What a stat of LINK reached outside check(), as seen, on a filesystem a step cleans."""
-        if f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}" in spaces.cleaned:
-            key = (st.st_dev, st.st_ino)
-            seen.setdefault(key, link)
-            scan.reached.setdefault(key, link)
+    def saw(dev: int, ino: int, why: str) -> None:
+        """Hold an observed inode on a filesystem a step cleans."""
+        if f"{os.major(dev)}:{os.minor(dev)}" in spaces.cleaned:
+            key = (dev, ino)
+            seen.setdefault(key, why)
+            scan.reached.setdefault(key, why)
     # The read after fd/executable churn holds what every read saw; a map race can start a fresh read.
     settling: list[bool] = [False]
 
