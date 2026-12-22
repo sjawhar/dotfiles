@@ -47,7 +47,7 @@ exec @REAL@ "$@"
 # no user.* in its git configuration.
 FIXTURE_IDENTITY = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com")
 GITCONFIG = "[push]\n\tautoSetupRemote = true\n[init]\n\tdefaultBranch = main\n"
-IDENTITY = "[user]\n\tname = Stub Person\n\temail = stub@example.com\n"
+IDENTITY = "[user]\n\tname = Stub Person\n\temail = stub@example.invalid\n"
 JJ_CONFIG = '[user]\nname = "Stub Person"\nemail = "stub@example.com"\n\n[signing]\nbehavior = "drop"\n'
 # A line of `git push -h` for an option that requires a value, with its short form when it has one:
 # `--[no-]repo <repository>`, `--[no-]recurse-submodules (check|on-demand|no)`, `-o, --[no-]push-option
@@ -356,7 +356,7 @@ class PersonBranchGuardTest(unittest.TestCase):
 
     def test_a_token_from_the_mail_alone_is_refused(self):
         w = self.git_repo()
-        self.fixture(w, "git", "config", "user.email", "mailonly@example.com")
+        self.fixture(w, "git", "config", "user.email", "mailonly@example.invalid")
         result = self.git(w, "push", "origin", "HEAD:refs/heads/mailonly/x", user="other")
         self.assert_refused(result, "mailonly/x")
         self.assertIn('starts with "mailonly" (user.email)', result.stderr)
@@ -366,6 +366,41 @@ class PersonBranchGuardTest(unittest.TestCase):
         result = self.git(w, "push", "origin", "HEAD:refs/heads/person_x")
         self.assert_refused(result, "person_x")
         self.assertIn('starts with "person" (user.name)', result.stderr)
+
+    def test_a_fixture_identity_can_push_to_local_remotes(self):
+        w = self.git_repo("release-1.1")
+        self.fixture(w, "git", "config", "user.email", "release@example.com")
+        self.fixture(w, "git", "config", "user.name", "Test Release Manager")
+        file_remote = self.bare("file.git")
+        self.fixture(w, "git", "remote", "add", "local-file", file_remote.as_uri())
+        self.assert_passed(self.git(w, "push", "origin", "release-1.1"), "release-1.1")
+        self.assert_passed(self.git(w, "push", "local-file", "release-1.1"), "release-1.1", file_remote)
+
+    def test_a_fixture_identity_is_still_refused_on_a_network_push(self):
+        w = self.git_repo("release-1.1")
+        self.fixture(w, "git", "config", "user.email", "release@example.com")
+        self.fixture(w, "git", "config", "user.name", "Test Release Manager")
+        # Git selects SSH and gets a real receive-pack advertisement, without a network connection.
+        ssh = self.stubs / "ssh"
+        write_executable(ssh, f"#!/bin/bash\nexec {shlex.quote(str(self.git_bin))} receive-pack "
+                         f"{shlex.quote(str(self.origin))}\n")
+        url = "ssh://git@example.invalid/fixture.git"
+        self.fixture(w, "git", "remote", "set-url", "--push", "origin", url)
+        result = self.git(w, "push", "origin", "release-1.1", GIT_ALLOW_PROTOCOL="file:ssh",
+                          GIT_SSH_COMMAND=str(ssh), GIT_SSH_VARIANT="ssh")
+        self.assert_refused(result, "release-1.1")
+        self.assertIn('starts with "release" (user.email)', result.stderr)
+
+    def test_a_fixture_identity_does_not_hide_a_name_from_the_person_list(self):
+        w = self.git_repo()
+        self.fixture(w, "git", "config", "user.email", "sami@example.com")
+        result = self.git(w, "push", "origin", "HEAD:refs/heads/sami-x")
+        self.assert_refused(result, "sami-x")
+
+    def test_a_fixture_identity_does_not_hide_the_login(self):
+        w = self.git_repo("release-1.1")
+        self.fixture(w, "git", "config", "user.email", "release@example.com")
+        self.assert_refused(self.git(w, "push", "origin", "release-1.1", user="release"), "release-1.1")
 
     def test_a_token_from_the_name_list_alone_is_refused(self):
         w = self.git_repo()
@@ -382,9 +417,9 @@ class PersonBranchGuardTest(unittest.TestCase):
 
     def test_a_mail_part_of_three_characters_is_a_token_and_of_two_is_not(self):
         w = self.git_repo()
-        self.fixture(w, "git", "config", "user.email", "ali@example.com")
+        self.fixture(w, "git", "config", "user.email", "ali@example.invalid")
         self.assert_refused(self.git(w, "push", "origin", "HEAD:refs/heads/ali-x"), "ali-x")
-        self.fixture(w, "git", "config", "user.email", "al@example.com")
+        self.fixture(w, "git", "config", "user.email", "al@example.invalid")
         self.assert_passed(self.git(w, "push", "origin", "HEAD:refs/heads/al-x"), "al-x")
 
     def test_a_name_word_of_three_characters_or_more_is_a_token_and_of_two_is_not(self):
