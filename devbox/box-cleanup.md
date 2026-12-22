@@ -55,7 +55,7 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   alive only for the scan). When no thread is in the namespace now, or a pass cannot finish, or the
   table is still unread after the 3 passes, a child of the run joins the namespace through that
   handle (`setns`) and reads `/proc/self/net/unix`; the scan is incomplete when that read fails.
-  A namespace observed during a discarded mapped-file read is still checked: its sockets can
+  A namespace observed during a retried mapped-file read is still checked: its sockets can
   outlive the thread that moved or exited (`test_map_retry_retains_network_namespace_socket_obligations`).
   Without root, or with no handle, a namespace no thread is in now is passed over when every thread
   the scan saw in it is gone, since nobody is left to hold a socket there (a short-lived container
@@ -112,20 +112,22 @@ unless the lookup was the check of a held object whose name the scan does not al
 `walk_from` (an argument or environment path walked from a thread's root or working directory)
 falls back to its part-by-part walk, which does not use `openat2`, and only that walk's own failure
 makes the read not complete. A
-network namespace's unix sockets are read as the list above says. A process
-that exits while it is read, or begins to (the kernel's `PF_EXITING`, set before it releases its
-memory, files and working directory), holds nothing and is skipped. A process's open files and maps
-are read one at a time, so a handle can move while they are read. A mapped link's device and inode
-must match its maps listing. ENOENT, ESRCH, an inode mismatch or a changed maps comparison discards
-the process read and starts it whole again, including its working directories and fds. If three
-attempts race, the scan is incomplete. The journal and the step's `map_problems` in `log.jsonl` name
-the process, its pid and attempt count; an exited process is skipped. The run's journal and
-`map_retry_successes` count processes that succeeded on their second or third map attempt, once per
-process across its reads, even when fd churn left that process unsettled
+network namespace's unix sockets are read as the list above says. A process that exits while it is
+read, or begins to (the kernel's `PF_EXITING`, set before it releases its memory, files and working
+directory), needs no further read. Its already observed holds remain: it may have passed one to a
+process the scan read earlier. A process's open files and maps are read one at a time, so a handle
+can move while they are read. A mapped link's device and inode must match its maps listing. ENOENT,
+ESRCH, an inode mismatch or a changed maps comparison makes the current read incomplete and starts
+the process again whole, including its working directories and fds. Every positive hold from every
+attempt remains in the scan; none substitutes for the fresh read. If three attempts race, the scan
+is incomplete. The journal and the step's `map_problems` in `log.jsonl` name the process, its pid
+and attempt count. The run's journal and `map_retry_successes` count processes that succeeded on their
+second or third map attempt, once per process across its reads, even when fd churn left it unsettled
 (`test_map_retry_success_is_counted_when_fd_churn_is_unsettled`,
-`test_a_clean_second_map_attempt_discards_the_failed_attempt`,
+`test_a_clean_second_map_attempt_keeps_a_hold_seen_only_in_the_first`,
+`test_a_verified_fd_handed_to_an_already_scanned_process_stays_held`,
 `test_three_map_races_fail_with_process_name_in_journal_and_log`,
-`test_three_changed_map_comparisons_fail_and_discard_each_attempt`,
+`test_three_changed_map_comparisons_fail_but_keep_observed_holds`,
 `test_successful_map_retries_are_reported_once_per_run`,
 `test_cross_retry_remaps_never_lose_the_mapping_only_hold`,
 `test_a_reused_map_address_cannot_replace_a_mapping_only_hold`,

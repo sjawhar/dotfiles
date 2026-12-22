@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import gc
 import glob
 import importlib.machinery
 import io
@@ -45,6 +46,7 @@ import threading
 import time
 import types
 import unittest
+import weakref
 from collections import Counter
 from collections.abc import Callable, Iterator
 from functools import cache
@@ -9328,6 +9330,23 @@ class ParallelProcScan(unittest.TestCase):
         scan.finish()
         return scan
 
+    def test_finished_scan_releases_its_process_mount_snapshot(self) -> None:
+        m = self.m
+        real_spaces = m.MountSpaces
+        refs: list[Any] = []
+
+        def spaces() -> Any:
+            found = real_spaces()
+            refs.append(weakref.ref(found))
+            return found
+
+        scan = m.Scan()
+        with mock.patch.object(m, "MountSpaces", side_effect=spaces):
+            m.scan_host(scan, workers=1)
+        _ = gc.collect()
+        self.assertEqual(len(refs), 1)
+        self.assertIsNone(refs[0](), "the completed scan retained its process mount snapshot")
+
     def transactional_map_case(self, workers: int, races: int, start: str = "12345") -> tuple[Any, int, Path, Path, list[str]]:
         m = self.m
         process = self.proc / "10001"
@@ -9385,21 +9404,152 @@ class ParallelProcScan(unittest.TestCase):
         scan.finish()
         return scan, attempts[0], old, new, relists
 
-    def test_a_clean_second_map_attempt_discards_the_failed_attempt(self) -> None:
+    def test_a_clean_second_map_attempt_keeps_a_hold_seen_only_in_the_first(self) -> None:
         st = os.stat(self.mapped)
         outcomes = []
         for workers in (1, 4):
-            scan, attempts, old, new, relists = self.transactional_map_case(workers, 1)
-            self.assertEqual(attempts, 2)
-            self.assertEqual(relists, [])
-            self.assertEqual(scan.problems, [])
-            self.assertNotIn(str(old), scan.held)
-            self.assertNotIn((os.stat(old).st_dev, os.stat(old).st_ino), scan.inodes)
-            self.assertIsNotNone(scan.user_of(str(new)))
+            with self.subTest(workers=workers):
+                scan, attempts, old, new, relists = self.transactional_map_case(workers, 1)
+                self.assertEqual(attempts, 2)
+                self.assertEqual(relists, [])
+                self.assertEqual(scan.problems, [])
+                self.assertIn(str(old), scan.held)
+                self.assertIn((os.stat(old).st_dev, os.stat(old).st_ino), scan.inodes)
+                self.assertIsNotNone(scan.user_of(str(new)))
+                self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+                self.assertEqual(scan.map_retried.get(("10001", "12345")), 2)
+                outcomes.append((scan.held, scan.inodes, scan.problems))
+        if len(outcomes) == 2:
+            self.assertEqual(outcomes[0], outcomes[1])
+
+    def test_a_verified_fd_handed_to_an_already_scanned_process_stays_held(self) -> None:
+        for handoff in (False, True):
+            for thread_fd in (False, True):
+                for workers in (1, 4):
+                    with self.subTest(handoff=handoff, thread_fd=thread_fd, workers=workers):
+                        f = ParallelProcScan()
+                        f.setUp()
+                        try:
+                            m = f.m
+                            receiver, sender = f.proc / "10001", f.proc / "20002"
+                            owner = sender / "task" / "20003" if thread_fd else sender
+                            if thread_fd:
+                                (owner / "fd").mkdir(parents=True)
+                                (owner / "fdinfo").mkdir()
+                                _ = (owner / "stat").write_text("20003 (worker) S 1 1 1\n", encoding="utf-8")
+                                (owner / "cwd").symlink_to("/")
+                                (owner / "root").symlink_to("/")
+                            _ = (receiver / "maps").write_text("", encoding="utf-8")
+                            (receiver / "map_files" / "1000-2000").unlink()
+                            (sender / "map_files").mkdir()
+                            distraction = f.root / "unrelated-mapping"
+                            _ = distraction.write_text("unrelated", encoding="utf-8")
+                            maplink = sender / "map_files" / "1000-2000"
+                            maplink.symlink_to(distraction)
+                            _ = (sender / "maps").write_text(mapped_line("00001000-00002000", distraction), encoding="utf-8")
+                            (f.proc / "self").mkdir()
+                            _ = shutil.copyfile("/proc/self/mountinfo", f.proc / "self" / "mountinfo")
+                            sfd, rfd = owner / "fd" / "7", receiver / "fd" / "8"
+                            sfd.symlink_to(f.mapped)
+                            mount = m.mount_id(str(f.mapped))
+                            _ = (owner / "fdinfo" / "7").write_text(f"mnt_id:\t{mount}\n", encoding="utf-8")
+                            _ = (receiver / "fdinfo" / "8").write_text(f"mnt_id:\t{mount}\n", encoding="utf-8")
+                            real_read, real_stat, real_listdir = m.read_whole, os.stat, os.listdir
+                            receiver_read = threading.Event()
+                            fd_stats: list[str] = []
+                            raced: list[bool] = []
+
+                            def read(*args: Any, **kwargs: Any) -> Any:
+                                result = real_read(*args, **kwargs)
+                                if args[3] == "10001":
+                                    receiver_read.set()
+                                return result
+
+                            def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                                if str(path) == str(sfd):
+                                    fd_stats.append("sender")
+                                elif str(path) == str(rfd):
+                                    fd_stats.append("receiver")
+                                if str(path) == str(maplink) and not raced:
+                                    self.assertTrue(receiver_read.wait(5), "receiver was not read before the handoff")
+                                    self.assertEqual(fd_stats, ["sender", "sender"])
+                                    raced.append(True)
+                                    if handoff:
+                                        rfd.symlink_to(f.mapped)  # SCM_RIGHTS completes before the sender closes
+                                        sfd.unlink()
+                                    raise FileNotFoundError(errno.ENOENT, "unrelated mapping changed", str(path))
+                                return real_stat(path, *args, **kwargs)
+
+                            def listdir(path: Any = ".") -> Any:
+                                entries = real_listdir(path)
+                                return sorted(entries) if str(path) == str(f.proc) else entries
+
+                            scan = m.Scan()
+                            with mock.patch.object(m, "read_whole", side_effect=read), \
+                                    mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                                    mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                                    mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                                    mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(f.root)}):
+                                m.scan_host(scan, workers=workers)
+                            scan.finish()
+                            self.assertEqual(raced, [True])
+                            self.assertEqual(scan.problems, [])
+                            self.assertEqual((rfd if handoff else sfd).resolve(), f.mapped)
+                            st = os.stat(f.mapped)
+                            self.assertIn((st.st_dev, st.st_ino), scan.inodes)
+                            self.assertIsNotNone(scan.user_of(str(f.candidate)))
+                            self.assertTrue(walk_held(m, f.candidate, scan))
+                        finally:
+                            _ = f.doCleanups()
+
+    def test_a_map_retry_proceeds_after_a_different_process_fails(self) -> None:
+        m = self.m
+        sender = self.proc / "20002"
+        task = sender / "task" / "20002"
+        (sender / "map_files").mkdir()
+        link = sender / "map_files" / "1000-2000"
+        link.symlink_to(self.mapped)
+        _ = (sender / "maps").write_text(mapped_line("00001000-00002000", self.mapped), encoding="utf-8")
+        for at in (sender, task):
+            _ = (at / "stat").write_text("20002 (fixture) S " + "0 " * 18 + "67890\n", encoding="utf-8")
+        (self.proc / "self").mkdir(exist_ok=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
+        real_read, real_stat, real_listdir = m.read_whole, os.stat, os.listdir
+        for workers in (1, 4):
+            attempts: list[int] = []
+            raced: list[bool] = []
+
+            def read(*args: Any, **kwargs: Any) -> Any:
+                if args[3] == "10001":
+                    raise OSError(errno.EIO, "first process unavailable")
+                if args[3] == "20002":
+                    attempts.append(1)
+                return real_read(*args, **kwargs)
+
+            def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) == str(link) and not raced:
+                    raced.append(True)
+                    raise FileNotFoundError(errno.ENOENT, "mapping changed", str(path))
+                return real_stat(path, *args, **kwargs)
+
+            def listdir(path: Any = ".") -> Any:
+                entries = real_listdir(path)
+                return sorted(entries) if str(path) == str(self.proc) else entries
+
+            scan = m.Scan()
+            with mock.patch.object(m, "read_whole", side_effect=read), \
+                    mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                    mock.patch.object(m.os, "listdir", side_effect=listdir), \
+                    mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                    mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(self.root)}):
+                m.scan_host(scan, workers=workers)
+            scan.finish()
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(raced, [True])
+            self.assertTrue(any("first process unavailable" in p for p in scan.problems), scan.problems)
+            self.assertEqual(scan.map_retried.get(("20002", "67890")), 2)
+            st = os.stat(self.mapped)
             self.assertIn((st.st_dev, st.st_ino), scan.inodes)
-            self.assertEqual(getattr(scan, "map_retried", {}).get(("10001", "12345")), 2)
-            outcomes.append((scan.held, scan.inodes, scan.problems))
-        self.assertEqual(outcomes[0], outcomes[1])
 
     def test_a_map_retry_rereads_process_and_thread_fd_tables(self) -> None:
         m = self.m
@@ -9450,8 +9600,8 @@ class ParallelProcScan(unittest.TestCase):
             self.assertEqual(scan.problems, [])
             for path in before:
                 st = os.stat(path)
-                self.assertNotIn(str(path), scan.held)
-                self.assertNotIn((st.st_dev, st.st_ino), scan.inodes)
+                self.assertIn(str(path), scan.held)
+                self.assertIn((st.st_dev, st.st_ino), scan.inodes)
             for path in after:
                 st = os.stat(path)
                 self.assertIn(str(path), scan.held)
@@ -9544,7 +9694,7 @@ class ParallelProcScan(unittest.TestCase):
                 self.assertIn("fixture-browser", text)
                 self.assertIn("3 attempts", text)
 
-    def test_three_changed_map_comparisons_fail_and_discard_each_attempt(self) -> None:
+    def test_three_changed_map_comparisons_fail_but_keep_observed_holds(self) -> None:
         m = self.m
         process, task = self.proc / "10001", self.proc / "10001" / "task" / "10001"
         maps, directory = process / "maps", process / "map_files"
@@ -9591,7 +9741,7 @@ class ParallelProcScan(unittest.TestCase):
             self.assertEqual(attempts[0], 3)
             self.assertTrue(any("10001" in p and "fixture-browser" in p and "3 attempts" in p for p in scan.problems),
                             scan.problems)
-            self.assertNotIn((st.st_dev, st.st_ino), scan.inodes)
+            self.assertIn((st.st_dev, st.st_ino), scan.inodes)
 
     def test_vanished_links_inode_mismatch_and_changed_comparisons_share_three_attempts(self) -> None:
         m = self.m
