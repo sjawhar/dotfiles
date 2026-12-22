@@ -19,8 +19,8 @@
 #   - turns gcloud's file logging off (CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true) unless the caller
 #     set it, so a gcloud run past shims/gcloud writes no token into a log file (below);
 #   - turns CodeGraph's usage telemetry off (CODEGRAPH_TELEMETRY=0) unless the caller set it (below);
-#   - exports OMP_CONTEXT=theorem, so each omp the session starts loads no MCP server or skill that
-#     omp/scopes.yml scopes to Sami's personal context (below);
+#   - exports OMP_CONTEXT=theorem, so each omp the session starts selects the theorem settings
+#     and MCP defaults rather than Sami's personal files (below);
 #   - gives the session a TMPDIR of its own on the big disk and points the uv, cargo and Go
 #     caches there, on a machine that has one (below); on one that has not, nothing changes;
 #   - exports the model-spend telemetry variables when this machine holds the collector's token (below);
@@ -224,7 +224,7 @@ export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:
 # own settings. A value the caller set is kept. session_env in scripts/agentbox does the same in a box.
 export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 
-# The omp context (omp/scopes.yml) of each omp started from this session's environment: theorem, so
+# The omp context of each omp started from this session's environment: theorem, so
 # an agent's session loads no MCP server or skill scoped to Sami's personal context. shims/omp reads
 # OMP_CONTEXT after a `personal` or `theorem` profile and before the machine's omp/context file, and
 # it reads it before it execs this script: the variable decides the context of each omp this session
