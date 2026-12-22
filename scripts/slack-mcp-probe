@@ -1,0 +1,177 @@
+#!/bin/sh
+# slack-mcp-probe --chain broker|none: compare the Slack MCP and auth.test identities.
+# Print a single result line, with a fingerprint rather than the credential.
+set +x
+exec python3 -I - "$@" <<'PY'
+import hashlib
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+MCP_URL = "https://mcp.slack.com/mcp"
+AUTH_URL = "https://slack.com/api/auth.test"
+PROTOCOL = "2025-03-26"
+
+
+class ProbeError(Exception):
+    pass
+
+
+def broker_token():
+    root = Path(os.environ.get("DOTFILES_DIR") or Path.home() / ".dotfiles")
+    try:
+        header = subprocess.run(
+            [root / "scripts/slack-mcp-header"], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        raise ProbeError("header_timeout") from None
+    except OSError:
+        raise ProbeError("header_exec") from None
+    if header.returncode:
+        raise ProbeError(f"header_{header.returncode}")
+    match = re.fullmatch(rb"Bearer ([A-Za-z0-9._~+/=-]+)", header.stdout)
+    if not match:
+        raise ProbeError("header_invalid")
+    return match[1].decode("ascii")
+
+
+def post(url, payload, headers):
+    # curl's config is a pipe; neither the bearer nor the session id belongs in argv.
+    config = "".join(f"header = {json.dumps(f'{key}: {value}')}\n" for key, value in headers.items())
+    try:
+        response = subprocess.run(
+            ["curl", "-q", "-K", "-", "--silent", "--max-time", "20", "--include",
+             "--suppress-connect-headers", "--header", "Content-Type: application/json",
+             "--data-binary", json.dumps(payload), url],
+            input=config.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        raise ProbeError("curl_exec") from None
+    if response.returncode:
+        raise ProbeError(f"curl_{response.returncode}")
+    data = response.stdout.replace(b"\r\n", b"\n")
+    while True:
+        head, sep, body = data.partition(b"\n\n")
+        fields = head.splitlines()
+        status = re.fullmatch(rb"HTTP/\S+ ([1-5][0-9]{2})(?: .*)?", fields[0]) if fields else None
+        if not sep or not status:
+            raise ProbeError("invalid_http")
+        code = int(status[1])
+        if code >= 200:
+            break
+        data = body
+    if not 200 <= code < 300:
+        raise ProbeError(f"http_{code}")
+    return {
+        name.decode("ascii").lower(): value.strip().decode("latin-1")
+        for line in fields[1:] if b":" in line
+        for name, _, value in [line.partition(b":")]
+    }, body
+
+
+def object_json(raw):
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ProbeError("invalid_response")
+    return value
+
+
+def rpc_result(headers, body, call_id):
+    content_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type == "text/event-stream":
+        # A response event may follow heartbeats or notifications and span several data lines.
+        messages = (
+            object_json(b"\n".join(line[5:].removeprefix(b" ") for line in event.splitlines()
+                                   if line.startswith(b"data:")))
+            for event in body.split(b"\n\n") if any(line.startswith(b"data:") for line in event.splitlines())
+        )
+    elif content_type == "application/json":
+        messages = iter([object_json(body)])
+    else:
+        raise ProbeError("invalid_content_type")
+    for message in messages:
+        if message.get("id") != call_id:
+            continue
+        result = message.get("result")
+        if message.get("jsonrpc") != "2.0" or "error" in message or not isinstance(result, dict):
+            raise ProbeError("rpc_error")
+        return result
+    raise ProbeError("rpc_missing_response")
+
+
+def identity(token):
+    auth = {"Authorization": f"Bearer {token}"} if token else {}
+    mcp = {**auth, "Accept": "application/json, text/event-stream"}
+    hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": PROTOCOL, "capabilities": {},
+        "clientInfo": {"name": "slack-mcp-probe", "version": "1"},
+    }}
+    headers, body = post(MCP_URL, hello, mcp)
+    result = rpc_result(headers, body, 1)
+    version = result.get("protocolVersion")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", version):
+        raise ProbeError("invalid_protocol_version")
+    mcp["MCP-Protocol-Version"] = version
+    if session := headers.get("mcp-session-id"):
+        if not re.fullmatch(r"[!-~]+", session):
+            raise ProbeError("invalid_session_id")
+        mcp["Mcp-Session-Id"] = session
+    post(MCP_URL, {"jsonrpc": "2.0", "method": "notifications/initialized"}, mcp)
+    headers, body = post(MCP_URL, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "slack_read_user_profile", "arguments": {},
+    }}, mcp)
+    profile = rpc_result(headers, body, 2)
+    if profile.get("isError", False) is not False:
+        raise ProbeError("profile_error")
+    _, body = post(AUTH_URL, {}, auth)
+    account = object_json(body)
+    if account.get("ok") is not True:
+        code = account.get("error")
+        if code not in ("invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive", "ratelimited"):
+            code = "auth_test_failed"
+        raise ProbeError(code)
+    user, team = account.get("user_id"), account.get("team_id")
+    if not isinstance(user, str) or not re.fullmatch(r"[UW][A-Z0-9]+", user):
+        raise ProbeError("invalid_user_id")
+    if not isinstance(team, str) or not re.fullmatch(r"T[A-Z0-9]+", team):
+        raise ProbeError("invalid_team_id")
+    content = profile.get("content")
+    ids = {
+        found for item in content
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+        for found in re.findall(r"^User ID:[ \t]*([UW][A-Z0-9]+)[ \t]*$", item["text"], re.MULTILINE)
+    } if isinstance(content, list) else set()
+    if ids != {user}:
+        raise ProbeError("profile_user_mismatch")
+    return user, team
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] != "--chain" or sys.argv[2] not in ("broker", "none"):
+        print("usage: slack-mcp-probe --chain broker|none", file=sys.stderr)
+        return 2
+    chain = sys.argv[2]
+    user = team = fingerprint = error = "-"
+    try:
+        token = broker_token() if chain == "broker" else ""
+        if token:
+            fingerprint = hashlib.sha256(token.encode()).hexdigest()[:12]
+        user, team = identity(token)
+    except ProbeError as exc:
+        error = str(exc)
+    except (ValueError, UnicodeError):
+        # A malformed HTTP or JSON reply can echo the credential; never print its exception.
+        error = "invalid_response"
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ok = error == "-"
+    print(f"{now} chain={chain} ok={str(ok).lower()} user={user} team={team} token={fingerprint} error={error}")
+    return 0 if ok else 1
+
+
+sys.exit(main())
+PY

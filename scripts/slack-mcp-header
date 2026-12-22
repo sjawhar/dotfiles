@@ -1,0 +1,29 @@
+#!/bin/sh
+# slack-mcp-header [--request]: supply the pod's Slack Authorization header, or only ask
+# for the grant before omp starts. Pending approval exits 75 without blocking omp.
+# Once a request is decided the broker client may ask again, so keep the id locally
+# to detect and remember a denial across runs on this machine.
+set +x
+set -u
+# shellcheck source=/dev/null
+. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
+reason="the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
+state="${XDG_RUNTIME_DIR:-/tmp}/slack-mcp-$(id -u)"
+umask 077
+{ mkdir -p "$state" && [ ! -L "$state" ] && chmod 0700 "$state"; } || exit 1
+[ ! -e "$state/denied" ] || exit 77
+if [ -s "$state/request" ] &&
+    [ "$(agent-secrets status "$(cat "$state/request")" --json 2>/dev/null | jq -r '.state // empty' 2>/dev/null)" = denied ]; then
+    : >"$state/denied"
+    exit 77
+fi
+answer=$(agent-secrets request SLACK_MCP --reason "$reason" --json 2>/dev/null)
+rc=$?
+id=$(printf '%s' "$answer" | jq -r '.request_id // empty' 2>/dev/null)
+[ -z "$id" ] || printf '%s\n' "$id" >"$state/request"
+[ "$rc" -ne 77 ] || { : >"$state/denied"; exit 77; }
+[ "$rc" -eq 0 ] || exit "$rc"
+[ "${1:-}" != --request ] || exit 0
+# The child shell alone has the released credential.
+# shellcheck disable=SC2016
+exec agent-secrets SLACK_MCP --reason "$reason" --wait 0s -- sh -c 'printf "Bearer %s" "$SLACK_MCP"'
