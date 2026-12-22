@@ -129,8 +129,13 @@ def indexed_paths(dsn: str, sid: str, *, prefix: bool = False) -> list[Path]:
     ]
 
 
-def store_rows(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Path, tuple[int, int]]:
+def store_rows(dsn: str, paths: list[Path], root: Path | None = None, *,
+               descendants: Path | None = None) -> dict[Path, tuple[int, int]]:
     names = ",".join(quote(str(path)) for path in paths)
+    where = f"path IN ({names})"
+    if descendants is not None:
+        begin, end = quote(f"{descendants}/"), quote(f"{descendants}0")
+        where += f' OR (path COLLATE "C" >= {begin} AND path COLLATE "C" < {end})'
     lock = ""
     if root is not None:
         match = NAME.fullmatch(root.name)
@@ -139,7 +144,7 @@ def store_rows(dsn: str, paths: list[Path], root: Path | None = None) -> dict[Pa
                         + f"WHERE path = {quote(str(root))}), {key}))")
     result: dict[Path, tuple[int, int]] = {}
     for line in sql(dsn, lock + "SELECT json_build_array(path, mtime_ms, coalesce(byte_len, octet_length(content))) "
-                        + f"FROM public.omp_session_files WHERE path IN ({names});"):
+                        + f"FROM public.omp_session_files WHERE {where};"):
         path, mtime, size = cast(tuple[str, int, int], json.loads(line))
         result[Path(path)] = (mtime, size)
     return result
@@ -311,6 +316,43 @@ def tree_stats(root: Path) -> dict[Path, os.stat_result]:
             continue
     stats[root] = root.stat()
     return stats
+
+
+def require_identical_tree(dsn: str, local: Path, remote: Path, rows: dict[Path, tuple[int, int]]) -> None:
+    try:
+        stats = tree_stats(local)
+        local_to_remote = {
+            path: remote if path == local else remote.with_suffix("") / path.relative_to(local.with_suffix(""))
+            for path in stats
+        }
+        if set(local_to_remote.values()) != rows.keys():
+            raise Refusal("the local and stored trees contain different transcript paths")
+        digests = store_digests(dsn, {
+            stored: rows[stored] for path, stored in local_to_remote.items()
+            if stats[path].st_size == rows[stored][1]
+        })
+        for path, stored in local_to_remote.items():
+            ensure_unchanged(path, stats[path], rows[stored], digests.get(stored))
+    except (Refusal, OSError) as error:
+        raise Refusal(f"{local}: the stored copy is older or different ({error}); "
+                      + "reconcile the transcripts before resuming; nothing was overwritten") from error
+
+
+def check_named_trees(dsn: str, named: dict[Path, str]) -> None:
+    for local, sid in named.items():
+        exact = store_rows(dsn, [local], descendants=local.with_suffix(""))
+        alternatives = (
+            indexed_paths(dsn, sid) or
+            [Path(cast(str, json.loads(line))) for line in sql(
+                dsn, "SELECT to_json(f.path) FROM public.omp_session_files f "
+                + f"WHERE right(f.path, 43) = {quote(f'_{sid}.jsonl')};"
+            )]
+        ) if local not in exact else [local]
+        for remote in alternatives:
+            rows = exact if remote == local else store_rows(
+                dsn, [remote], descendants=remote.with_suffix(""),
+            )
+            require_identical_tree(dsn, local, remote, rows)
 
 
 def live_ids(candidates: set[str]) -> set[str]:
@@ -526,6 +568,7 @@ class Arguments(argparse.Namespace):
     moved_index: Path | None = None
     dry_run: bool = False
     include: list[str] | None = None
+    verify_only: bool = False
 
 
 def main() -> int:
@@ -538,6 +581,7 @@ def main() -> int:
     _ = parser.add_argument("--moved-index", type=Path)
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--include", action="append")
+    _ = parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_intermixed_args(namespace=Arguments())
     try:
         if args.mode == "locate":
@@ -564,12 +608,14 @@ def main() -> int:
             else:
                 dirs = ([Path(os.path.abspath(args.session_dir))] if args.session_dir
                         else project_dirs(Path(args.target), root))
+            named = resolve_imports(dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [])
+            check_named_trees(dsn, named)
+            if args.verify_only:
+                return 0
             local_roots = collect_roots(dirs)
             if args.mode == "prepare":
                 local_roots = recent_roots(local_roots)
-                local_roots.update(resolve_imports(
-                    dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [],
-                ))
+                local_roots.update(named)
             counts = prepare(dsn, local_roots, index, args.dry_run)
             if args.dry_run:
                 print(json.dumps(counts))
@@ -584,7 +630,12 @@ def main() -> int:
             return 0
         if args.mode == "stored":
             path = Path(args.target)
-            return 0 if path in store_rows(dsn, [path]) else 1
+            rows = store_rows(dsn, [path], descendants=path.with_suffix("") if path.is_file() else None)
+            if path not in rows:
+                return 1
+            if path.is_file():
+                require_identical_tree(dsn, path, path, rows)
+            return 0
         path = find_local(args.target, args.session_dir, args.profile)
         if path:
             adopt(dsn, path)

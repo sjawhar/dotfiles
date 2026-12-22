@@ -329,6 +329,35 @@ def test_equal_size_requires_identical_contents(launch: Fixture, same_content: b
     assert rows.read_text() == original
 
 
+@pytest.mark.parametrize("selector", ["id", "prefix", "path"])
+@pytest.mark.parametrize("change", ["root", "child", "stored-only-child", "identical"])
+def test_named_resume_requires_identical_stored_tree(launch: Fixture, selector: str, change: str) -> None:
+    run, _, transcript, child, rows, _ = launch
+    sql_contents = {str(path): path.read_text() for path in (transcript, child)}
+    times = {str(path): path.stat().st_mtime_ns // 1_000_000 + 1_000 for path in (transcript, child)}
+    if change == "root":
+        sql_contents[str(transcript)] = sql_contents[str(transcript)].replace('"session"', '"Session"')
+    elif change == "child":
+        sql_contents[str(child)] = sql_contents[str(child)].replace('"child"', '"Child"')
+    elif change == "stored-only-child":
+        missing = str(child.with_name("other.jsonl"))
+        times[missing] = times[str(child)]
+        sql_contents[missing] = sql_contents[str(child)]
+    original = json.dumps(times)
+    _ = rows.write_text(original)
+    target = {"id": SID, "prefix": SID[:8], "path": str(transcript)}[selector]
+    got = run("--resume", target, ROW_CONTENTS=json.dumps(sql_contents),
+              ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql_contents.items()}))
+    if change == "identical":
+        assert got.returncode == 0, got.stderr
+    else:
+        assert got.returncode == 3 and str(transcript) in got.stderr
+        assert "stored copy is older" in got.stderr and got.stdout == ""
+        # An unnamed launch still leaves all choices to omp.
+        assert run("--continue").returncode == 0
+    assert rows.read_text() == original
+
+
 @pytest.mark.parametrize("indexed", [True, False])
 def test_existing_sql_row_at_another_path_keeps_same_id_out_of_adoption(launch: Fixture, indexed: bool) -> None:
     run, _, transcript, _, rows, _ = launch

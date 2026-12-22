@@ -46,7 +46,8 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   ID. `agentbox move --to` refuses SQL-backed sessions before stopping them: that move copies
   transcript files, which may be absent or stale. Use `theorem-session launch --move store:<session-id>`
   to move a SQL-backed session into a pod from `omp_sessions` under the same ID. See
-  [the omp guide](../omp/AGENTS.md) for adoption.
+  [the session store guide](../README.md#omp-session-store) for adoption, when an implicit resume
+  starts a new ID, and how to import or resume the original session by name.
 
 This is part of Sami's dotfiles, not a stand-alone tool. It expects a host set up by this repository's
 `install.sh`. (`devbox/gce-host.sh` is for Sami's own Google Cloud devbox only: it needs its disks and must run

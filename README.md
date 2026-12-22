@@ -56,6 +56,32 @@ name or cannot run the check. Install the deployment's rules at
 `PRIVATE_NAMES_GITLEAKS_CONFIG` to the path of that file. The dotfiles do not
 supply the rules.
 
+## omp session store
+
+On a dev box configured for PostgreSQL, the launcher imports idle file-only
+sessions from the last 14 days. Name an older session with
+`omp --resume <id-or-prefix>` to import it on demand. If an explicitly named
+session already has a stored copy that differs from the local files, the
+launcher refuses and leaves both copies unchanged.
+
+Implicit resume has two limits:
+
+- If the newest file-only session still has a writer, `--continue` or
+  `autoResume` can start a new session ID. The old session keeps running.
+  After it exits, use `omp --resume <id-or-prefix>` to resume its conversation.
+- If the only prior session is a file older than 14 days, bare `-c` starts a
+  new ID. The old transcript stays on disk. Use `omp --resume <id-or-prefix>`
+  to import and resume it.
+
+To import an idle local transcript explicitly, run this on the host:
+
+```sh
+OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql/dsn" \
+  ~/.dotfiles/scripts/omp-session-adopt.py adopt '<id-or-transcript-path>'
+```
+
+The import never overwrites a stored row.
+
 ## Laptop
 
 After setup, use `ssh oryx` for a terminal on oryx. The browser asks for a

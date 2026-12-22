@@ -1,0 +1,136 @@
+"""Pinned omp and PostgreSQL controls; opt in with the OMP_TEST_* paths below."""
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import cast
+from uuid import UUID, uuid4
+
+import pytest
+
+DOTFILES = Path(__file__).resolve().parents[2]
+BINARY = os.environ.get("OMP_TEST_BINARY")
+DSN_FILE = os.environ.get("OMP_TEST_DSN_FILE")
+IMPORTER = os.environ.get("OMP_TEST_IMPORTER")
+pytestmark = pytest.mark.skipif(not (BINARY and DSN_FILE and IMPORTER), reason="pinned omp, importer and local SQL route required")
+
+
+async def rpc_snapshot(command: list[str], cwd: Path, env: dict[str, str]) -> tuple[str, list[object]]:
+    proc = await asyncio.create_subprocess_exec(*command, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
+                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stderr = asyncio.create_task(proc.stderr.read())
+    answers: dict[str, dict[str, object]] = {}
+    try:
+        for key in ("get_state", "get_messages"):
+            proc.stdin.write((json.dumps({"id": key, "type": key}) + "\n").encode())
+        await proc.stdin.drain()
+        async with asyncio.timeout(55):
+            while len(answers) != 2:
+                line = await proc.stdout.readline()
+                if not line:
+                    raise AssertionError((await stderr).decode())
+                event = cast(dict[str, object], json.loads(line))
+                key = event.get("id")
+                if isinstance(key, str) and key in {"get_state", "get_messages"}:
+                    assert event.get("success"), event
+                    answers[key] = cast(dict[str, object], event["data"])
+    finally:
+        proc.stdin.close()
+        try:
+            status = await asyncio.wait_for(proc.wait(), 10)
+        except TimeoutError:
+            proc.kill()
+            _ = await proc.wait()
+            raise
+    assert status == 0, (await stderr).decode()
+    return cast(str, answers["get_state"]["sessionId"]), cast(list[object], answers["get_messages"]["messages"])
+
+
+def stored_rows(dsn: Path, transcript: Path) -> int:
+    result = subprocess.check_output(
+        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", f"transcript={transcript}",
+         "-d", dsn.read_text().strip(), "-f", "-"],
+        input="BEGIN READ ONLY;\nSELECT count(*) FROM public.omp_session_files WHERE path = :'transcript';\nCOMMIT;\n",
+        text=True, timeout=15,
+    )
+    return int(result)
+
+
+@pytest.mark.parametrize("case", ["live-continue", "live-autoResume", "old-continue"])
+def test_implicit_resume_leaves_skipped_transcript_recoverable(tmp_path: Path, case: str) -> None:
+    assert BINARY is not None and DSN_FILE is not None and IMPORTER is not None
+    binary = Path(BINARY).resolve()
+    home = tmp_path / "home"
+    agent = home / ".omp/agent"
+    session_dir = agent / "sessions/-work"
+    session_dir.mkdir(parents=True)
+    work = home / "work"
+    work.mkdir()
+    runtime = tmp_path / "runtime"
+    dsn = runtime / "omp-session-sql/dsn"
+    dsn.parent.mkdir(parents=True)
+    _ = shutil.copyfile(DSN_FILE, dsn)
+    importer = home / ".local/libexec/omp-session-sql/sweep"
+    importer.parent.mkdir(parents=True)
+    _ = shutil.copyfile(IMPORTER, importer)
+    _ = (agent / "models.yml").write_text("""providers:
+  fixture:
+    api: openai-completions
+    baseUrl: http://127.0.0.1:1/v1
+    auth: none
+    models:
+      - id: fixture
+        name: Offline fixture; no model requests
+""")
+    dot = tmp_path / "dotfiles"
+    (dot / "scripts").mkdir(parents=True)
+    for name in ("agent-spend-env.sh", "omp-session-adopt.py"):
+        (dot / "scripts" / name).symlink_to(DOTFILES / "scripts" / name)
+    for name, body in {
+        "agent-secrets-session": 'exec "$@"',
+        "gh-agent-config": "echo /nonexistent",
+        # The census boundary is injected; a separate test exercises real host and box writers.
+        "omp-session-live": 'cat >/dev/null; if [[ -n ${LIVE_ID:-} ]]; then printf "%s\\n" "$LIVE_ID"; fi',
+    }.items():
+        script = dot / "scripts" / name
+        _ = script.write_text("#!/bin/bash\n" + body + "\n")
+        script.chmod(0o755)
+    sid = str(uuid4())
+    turn = f"legacy user turn for cutover control {sid}"
+    now = datetime.now(timezone.utc)
+    timestamp = now.isoformat()
+    transcript = session_dir / f"{now.strftime('%Y-%m-%dT%H-%M-%S')}-000Z_{sid}.jsonl"
+    records = [
+        {"type": "session", "version": 3, "id": sid, "timestamp": timestamp, "cwd": str(work)},
+        {"type": "message", "id": "2468abcd", "parentId": None, "timestamp": timestamp,
+         "message": {"role": "user", "content": [{"type": "text", "text": turn}],
+                     "timestamp": int(now.timestamp() * 1_000)}},
+    ]
+    original = "".join(json.dumps(record) + "\n" for record in records).encode()
+    _ = transcript.write_bytes(original)
+    if case == "old-continue":
+        past = transcript.stat().st_mtime_ns - 30 * 86_400 * 1_000_000_000
+        os.utime(transcript, ns=(past, past))
+    before = transcript.stat().st_mtime_ns
+    env = {"HOME": str(home), "PATH": f"{binary.parent}:/usr/bin:/bin", "DOTFILES_DIR": str(dot),
+           "XDG_RUNTIME_DIR": str(runtime), "AGENT_SESSION_NVME_HOME": str(tmp_path / "nvme")}
+    launch = [str(DOTFILES / "scripts/agent-session"), "omp", "--mode", "rpc", "--no-ui",
+              "--no-extensions", "--no-rules", "--no-context-files", "--no-skills", "--no-tools", "--no-lsp",
+              "--model", "fixture/fixture"]
+    if case == "live-autoResume":
+        _ = (agent / "config.yml").write_text("autoResume: true\n")
+    implicit = [] if case == "live-autoResume" else ["--continue"]
+    live = {"LIVE_ID": sid} if case.startswith("live-") else {}
+    new_id, empty_history = asyncio.run(rpc_snapshot(launch + implicit, work, env | live))
+    assert UUID(new_id) != UUID(sid) and not empty_history
+    assert transcript.read_bytes() == original and transcript.stat().st_mtime_ns == before
+    assert stored_rows(dsn, transcript) == 0
+    resumed, history = asyncio.run(rpc_snapshot(launch + ["--resume", sid], work, env))
+    assert resumed == sid and turn in json.dumps(history)
+    assert transcript.read_bytes() == original
+    assert stored_rows(dsn, transcript) == 1
