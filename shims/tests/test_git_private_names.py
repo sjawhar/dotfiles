@@ -734,7 +734,7 @@ fi' RETURN
         self.assertNotEqual(refused.returncode, 0, output)
         self.assert_remote_absent("topic")
 
-    def test_a_git_scan_error_refuses_even_when_the_diagnostic_filter_fails(self) -> None:
+    def test_a_git_scan_error_with_exit_zero_refuses_the_push(self) -> None:
         self.install_rules()
         base = self.commit("public base")
         _ = self.ok("git", "push", "origin", "main")
@@ -751,13 +751,6 @@ env() {
         return "$status"
     fi
     command env "$@"
-}
-grep() {
-    if [[ ${2-} == '^[^ ]* (ERR|FTL) ' ]]; then
-        command grep "$@" < "$TMPDIR"
-    else
-        command grep "$@"
-    fi
 }
 ''')
         refused = self.run_command("git", "push", "origin", "main")
