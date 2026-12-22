@@ -12,9 +12,9 @@ It prints each file's count of tests that ran, then a count line, then each fail
 - a test that skipped and that the list does not name;
 - a listed test that ran;
 - a list entry that names no test that skipped (a test renamed or gone, or one that now runs);
-- a test file under TEST_DIR that ran no test: it collected none, or skipped every one. A file the list names as a
-  whole is the one exception: its entry says that no test in it runs here (and fails, as an entry that names no test
-  that skipped, if the file collected none);
+- a test file under TEST_DIR that ran no test: it collected none, or skipped every one. The one exception is a file
+  the list names as a whole, and only when the report holds a test of that very file that skipped: its entry says
+  that no test in it runs here;
 - no report, or no test file: what ran cannot be told, which is no pass.
 
 An expected failure (xfail) ran: junit records it as a skip of type pytest.xfail, and it counts as a test that ran.
@@ -62,7 +62,7 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         return next((e for e in listed if e == file or (e.startswith(file + "::") and (
             node == e or node.startswith((e + "::", e + "["))))), None)
 
-    ran, skipped, met, errors = dict.fromkeys(files, 0), {}, set(), []
+    ran, skipped, met, skipped_in, errors = dict.fromkeys(files, 0), {}, set(), set(), []
     cases = list(ET.parse(report).iter("testcase"))
     for case in cases:
         file = case.get("file") or ""
@@ -73,6 +73,7 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         skip = case.find("skipped")
         if skip is not None and skip.get("type") != "pytest.xfail":
             skipped[node] = skip.get("message") or ""
+            skipped_in.add(file)
             if listed_as is None:
                 errors.append(f"FAIL: {node} skipped, and the skip list does not name it: {skipped[node]}")
             else:
@@ -84,7 +85,7 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
             errors.append(f"FAIL: {node} ran, and the skip list names it ({listed_as})")
     lines = [f"{ran[file]:5d} ran  {file}" for file in files]
     errors += [f"FAIL: {file} ran no test: it collected none, or skipped every one" for file in files
-               if not ran[file] and file not in listed]
+               if not ran[file] and not (file in listed and file in skipped_in)]
     errors += [f"FAIL: the skip list names {e}, which did not skip" for e in listed if e not in met]
     lines.append(f"{len(cases)} collected, {sum(ran.values())} ran, {len(skipped)} skipped, in {len(files)} files")
     return lines, errors
