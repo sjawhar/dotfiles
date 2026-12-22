@@ -2234,8 +2234,9 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
     """The files the process at D maps, from its maps read through SRC: each mapped file through its
     first usable `map_files` link (read_map). Within one listing, a checked link stands for later
     ranges with the same device, inode and path. A link that vanished or added a scan problem does
-    not stand for any other range. Each new listing rechecks its changed ranges and any skipped range
-    that appears again, even with identical fields. `map_files` belongs to the process, not to
+    not stand for any other range. A skipped range stays pending across listings until it or an
+    equivalent mapping in that listing is read successfully; if it appears again it is rechecked,
+    even with identical fields. `map_files` belongs to the process, not to
     individual threads. A changed listing reads the whole process again (Changed), up to READS times;
     on the settling read the changed or returned ranges are checked again, up to CHECKS changes.
     A skipped range still listed at that limit makes the scan incomplete. Other maps that did not
@@ -2248,24 +2249,27 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
         return {parts[0]: (parts[3], parts[4], parts[5]) for parts in (line.split(None, 5) for line in lines)
                 if len(parts) == 6 and parts[5].startswith("/")}
 
-    def read(ranges: dict[str, tuple[str, str, str]]) -> set[str]:
+    def read(ranges: dict[str, tuple[str, str, str]], skipped: set[str]) -> None:
         anchored: set[tuple[str, str, str]] = set()
-        skipped: set[str] = set()
         for r, mapping in ranges.items():
             if scan.late():  # not complete: its step removes nothing on it
-                return skipped
+                return
             if mapping in anchored:
+                skipped.discard(r)
                 continue
             problems = len(scan.problems)
             found = read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)))
             if found and len(scan.problems) == problems:
                 anchored.add(mapping)
+                skipped.discard(r)
             elif not found and len(scan.problems) == problems:
                 skipped.add(r)
-        return {r for r in skipped if ranges[r] not in anchored}
+        # A later range in this listing may have anchored an earlier skipped mapping.
+        skipped.difference_update({r for r in skipped if r in ranges and ranges[r] in anchored})
 
     seen = listing()
-    skipped = read(seen)
+    skipped: set[str] = set()  # keep absent ranges pending until a later successful read
+    read(seen, skipped)
     if not CHECK_LINKS:
         return
     if own_fd(os.path.join(d, "map_files")):
@@ -2292,7 +2296,7 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str, settling: 
         scan.mismatches += 1
         if not settling:
             raise Changed(f"the maps of {d} changed while they were read")
-        skipped = read({r: m for r, m in now.items() if seen.get(r) != m or r in returned})
+        read({r: m for r, m in now.items() if seen.get(r) != m or r in returned}, skipped)
         seen = now
 
 

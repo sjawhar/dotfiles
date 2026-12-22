@@ -9468,6 +9468,86 @@ class ParallelProcScan(unittest.TestCase):
             self.assertEqual(len(relists), len(errors))
             self.assertTrue(any("skipped mapping" in problem for problem in scan.problems), scan.problems)
 
+    def test_skipped_ranges_survive_an_intervening_absence(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        maps, directory = process / "maps", process / "map_files"
+        link_a, link_b = directory / "1000-2000", directory / "3000-4000"
+        target_b = self.root / "mapped-b"
+        alias_a, alias_b = self.root / "alias-a", self.root / "alias-b"
+        for path in (target_b, alias_a, alias_b):
+            _ = path.write_text("other", encoding="utf-8")
+        (self.proc / "self").mkdir(exist_ok=True)
+        _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
+        target_a_stat, target_b_stat = os.stat(self.mapped), os.stat(target_b)
+        def line(start: str, st: os.stat_result, path: Path) -> str:
+            return (f"{start} r--p 0 {os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x} "
+                    f"{st.st_ino} {path}\n")
+        line_a = line("00001000-00002000", target_a_stat, alias_a)
+        line_b = line("00003000-00004000", target_b_stat, alias_b)
+        real_open, real_stat, real_maps = open, os.stat, m.read_maps
+
+        for prior in (1, 2):
+            outcomes = []
+            for workers in (1, 4):
+                with self.subTest(prior=prior, workers=workers):
+                    for link, target in ((link_a, self.mapped), (link_b, target_b)):
+                        link.unlink(missing_ok=True)
+                        link.symlink_to(target)
+                    observed: list[tuple[str, ...]] = []
+
+                    def read_file(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                        if str(path) == str(maps) and mode == "rb":
+                            n = len(observed)
+                            if n == 0:
+                                observed.append(("A", "B"))
+                                text = line_a + line_b
+                            elif n == 1:
+                                observed.append(("B",))
+                                if not os.path.lexists(link_b):
+                                    link_b.symlink_to(target_b)
+                                text = line_b
+                            else:
+                                observed.append(("A",))
+                                if not os.path.lexists(link_a):
+                                    link_a.symlink_to(self.mapped)
+                                text = line_a
+                            return io.BytesIO(text.encode())
+                        return real_open(path, mode, *args, **kwargs)
+
+                    def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                        if (str(path) == str(link_a) and len(observed) == 1) or (
+                                str(path) == str(link_b) and len(observed) <= 2):
+                            Path(str(path)).unlink(missing_ok=True)
+                            raise FileNotFoundError(errno.ENOENT, "mapping disappeared", str(path))
+                        return real_stat(path, *args, **kwargs)
+
+                    def read_maps(scan: Any, add: Any, d: str, src: str, settling: bool) -> None:
+                        if d == str(process):
+                            scan.mismatches = prior
+                            real_maps(scan, add, d, src, True)
+                        else:
+                            real_maps(scan, add, d, src, settling)
+
+                    scan = m.Scan()
+                    with mock.patch.object(m, "open", side_effect=read_file, create=True), \
+                            mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                            mock.patch.object(m, "read_maps", side_effect=read_maps), \
+                            mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                            mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(self.root)}):
+                        m.scan_host(scan, workers=workers)
+                    scan.finish()
+                    self.assertEqual(observed[:3], [("A", "B"), ("B",), ("A",)])
+                    held = (target_a_stat.st_dev, target_a_stat.st_ino) in scan.inodes
+                    outcomes.append((held, bool(scan.problems)))
+                    if prior == 1:
+                        self.assertEqual(scan.problems, [])
+                        self.assertTrue(held, scan.inodes)
+                    else:
+                        self.assertTrue(held or scan.problems, "the guard accepted without holding mapping A")
+            if len(outcomes) == 2:
+                self.assertEqual(outcomes[0], outcomes[1])
+
     def test_a_skipped_own_map_that_reappears_fails_closed(self) -> None:
         m = self.m
         process = self.proc / "10001"
