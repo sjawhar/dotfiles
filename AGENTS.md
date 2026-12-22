@@ -18,6 +18,8 @@ In `~/.dotfiles`, a colocated jj checkout whose git HEAD is detached by design:
 2. `jj commit <your paths> -m '<what and why>'`: one described commit per topic, so a session's work is one or two commits, never one per step or file.
 3. `scripts/dotfiles-publish <commit>`.
 
+If publish refuses a stale copy, reapply the intended edits to current main in a scratch checkout. For a deliberate revert, use `scripts/dotfiles-publish --revert <main-commit> <commit>`. Repeat `--revert` for each commit the refusal says would lose lines.
+
 In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `git push` to main, `--force`, or a `git switch` or `git checkout` of a branch: a rebase that conflicts writes conflict markers into files every session runs. `scripts/dotfiles-sync local` moves the checkout onto origin's main and keeps uncommitted edits. In any other clone, push a branch and open a pull request with `gh pr create`.
 
 ## Conventions

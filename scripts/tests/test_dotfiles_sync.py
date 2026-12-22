@@ -394,8 +394,8 @@ class Publish(DotfilesCheckout):
         (self.checkout / "wip.txt").write_text("another session's edit\n")
         return self.jj("log", "-r", "@-", "--no-graph", "-T", "change_id")
 
-    def publish(self, rev: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", str(PUBLISH), rev], env=self.env, capture_output=True, text=True)
+    def publish(self, rev: str, *options: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(PUBLISH), *options, rev], env=self.env, capture_output=True, text=True)
 
     def gh(self) -> dict:
         """The fake GitHub's pull requests and the calls it took (fake_gh.py)."""
@@ -422,6 +422,153 @@ class Publish(DotfilesCheckout):
         self.assertEqual(prs[0]["merge_commit"], main)
         self.assertEqual(self.run_ok("git", "branch", "--list", "dotfiles-publish/*", cwd=self.origin), "")
         return main
+
+    def main_adds_lines(self, path: str, content: str) -> str:
+        (self.upstream / path).write_text(content)
+        self.commit_upstream(f"main changes {path}")
+        self.jj("git", "fetch", "--quiet")
+        self.jj("new", "--quiet", "main@origin")
+        return self.origin_main()
+
+    def assert_publish_refused(self, result: subprocess.CompletedProcess[str], main: str) -> None:
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.origin_main(), main)
+        self.assertEqual(self.gh()["calls"], [])
+        self.assertEqual(self.run_ok("git", "branch", "--list", "dotfiles-publish/*", cwd=self.origin), "")
+
+    def test_stale_copy_on_current_main_is_refused(self) -> None:
+        original = self.origin_main()
+        main = self.main_adds_lines("shared.txt", "base\nnew on main\n")
+        change = self.my_commit("shared.txt", "base\n")
+
+        result = self.publish(change)
+
+        self.assert_publish_refused(result, main)
+        for text in ("shared.txt", original[:12], main[:12], "Rebase"):
+            self.assertIn(text, result.stderr)
+
+    def test_ordinary_edit_on_current_main_publishes(self) -> None:
+        main = self.main_adds_lines("shared.txt", "base\nnew on main\n")
+        change = self.my_commit("shared.txt", "base\nedited main's new line\n")
+
+        result = self.publish(change)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_squash_merged(main, "shared.txt", "base\nedited main's new line\n")
+
+    def test_deliberate_revert_publishes_only_with_the_named_commits(self) -> None:
+        original = self.origin_main()
+        first = self.main_adds_lines("shared.txt", "base\nfirst new line\n")
+        main = self.main_adds_lines("shared.txt", "base\nfirst new line\nsecond new line\n")
+        change = self.my_commit("shared.txt", "base\n")
+
+        incomplete = self.publish(change, "--revert", main)
+        self.assert_publish_refused(incomplete, main)
+        self.assertIn(first[:12], incomplete.stderr)
+        wrong = self.publish(change, "--revert", main, "--revert", original)
+        self.assert_publish_refused(wrong, main)
+        self.assertIn(first[:12], wrong.stderr)
+        result = self.publish(change, "--revert", main, "--revert", first)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_squash_merged(main, "shared.txt", "base\n")
+
+    def test_stale_copy_with_unrelated_edits_is_refused(self) -> None:
+        original = self.origin_main()
+        first = self.main_adds_lines("shared.txt", "base\nB1\nB2\nB3\n")
+        main = self.main_adds_lines("shared.txt", "base\nB1\nB2\nB3\nC1\nC2\n")
+        (self.checkout / "shared.txt").write_text("base\nmy edit in the stale file\n")
+        (self.checkout / "other.txt").write_text("my unrelated edit\n")
+        self.jj("commit", "--quiet", "-m", "copy from an older checkout and edit", "shared.txt", "other.txt")
+        change = self.jj("log", "-r", "@-", "--no-graph", "-T", "change_id")
+
+        result = self.publish(change)
+
+        self.assert_publish_refused(result, main)
+        for text in ("shared.txt", original[:12], first[:12], main[:12]):
+            self.assertIn(text, result.stderr)
+        self.assertNotIn("other.txt", result.stderr)
+
+    def test_stale_trial_copy_is_refused_even_if_only_the_copy_could_publish(self) -> None:
+        self.main_adds_lines("shared.txt", "base\nnew on main\n")
+        change = self.my_commit("shared.txt", "base\n")
+        (self.upstream / "wip.txt").write_text("conflicts with the uncommitted working copy\n")
+        self.commit_upstream("new main requires a trial rebase")
+        main = self.origin_main()
+
+        result = self.publish(change)
+
+        self.assert_publish_refused(result, main)
+        self.assertIn("stale copy: 'shared.txt'", result.stderr)
+        self.assertEqual((self.checkout / "wip.txt").read_text(), "another session's edit\n")
+
+    def test_push_uses_checked_commit_even_if_another_session_moves_the_bookmark(self) -> None:
+        base = self.origin_main()
+        change = self.my_commit("other.txt", "publish this\n")
+        self.jj("commit", "--quiet", "-m", "do not publish this", "wip.txt")
+        unchecked = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
+        root = Path(self.temp_dir.name)
+        wrapper_dir = root / "wrapper"
+        wrapper_dir.mkdir()
+        branch = f"dotfiles-publish/{change[:12]}"
+        raced = root / "raced"
+        conditions = {
+            "jj": "git && ${2:-} == push && ${5:-} == --bookmark",
+            "git": f"push && ${{!#}} == ?*\":refs/heads/{branch}\"",
+        }
+        for tool, condition in conditions.items():
+            wrapper = wrapper_dir / tool
+            wrapper.write_text(
+                "#!/bin/bash\nset -e\n"
+                f"if [[ ${{1:-}} == {condition} ]]; then\n"
+                f"  {str(root / 'bin' / 'jj')!r} bookmark set --allow-backwards {branch} -r {unchecked}\n"
+                f"  touch {str(raced)!r}\n"
+                "fi\n"
+                f'exec {str(root / "bin" / tool)!r} "$@"\n'
+            )
+            wrapper.chmod(0o755)
+        self.env["PATH"] = f"{wrapper_dir}:{self.env['PATH']}"
+        self.env["DOTFILES_PUBLISH_TRIES"] = "1"
+        pushed = root / "pushed"
+        hook = self.origin / "hooks" / "pre-receive"
+        hook.write_text(f"#!/bin/sh\ncat >> {str(pushed)!r}\n")
+        hook.chmod(0o755)
+
+        result = self.publish(change)
+
+        self.assertTrue(raced.is_file(), result.stdout + result.stderr)
+        self.assertNotIn(unchecked, pushed.read_text())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_squash_merged(base, "other.txt", "publish this\n")
+
+    def test_recent_match_without_dropped_lines_does_not_hide_older_match(self) -> None:
+        legacy = "base\nlegacy1\nlegacy2\nlegacy3\nlegacy4\nlegacy5\n"
+        older = self.main_adds_lines("shared.txt", legacy)
+        added = self.main_adds_lines("shared.txt", legacy + "new-setting\n")
+        main = self.main_adds_lines("shared.txt", "base\nnew-setting\n")
+        change = self.my_commit("shared.txt", legacy + "comment\n")
+
+        result = self.publish(change)
+
+        self.assert_publish_refused(result, main)
+        for text in ("shared.txt", older[:12], added[:12]):
+            self.assertIn(text, result.stderr)
+
+    def test_historical_file_is_found_before_same_bytes_became_a_symlink(self) -> None:
+        older = self.origin_main()
+        path = self.upstream / "shared.txt"
+        path.unlink()
+        path.symlink_to("base\n")
+        self.commit_upstream("replace file with symlink whose target has the same bytes")
+        path.unlink()
+        main = self.main_adds_lines("shared.txt", "new regular content\n")
+        change = self.my_commit("shared.txt", "base\n")
+
+        result = self.publish(change)
+
+        self.assert_publish_refused(result, main)
+        for text in ("shared.txt", older[:12], main[:12]):
+            self.assertIn(text, result.stderr)
 
     def timer_installer(self) -> Path:
         """A box can have the same on-disk unit links as a host."""
@@ -689,6 +836,28 @@ class Publish(DotfilesCheckout):
         self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
         self.assertEqual(len([c for c in self.gh()["calls"] if c[:2] == ["pr", "create"]]), 1)
 
+    def test_approval_retry_includes_deliberate_revert(self) -> None:
+        self.with_codeowners()
+        self.main_adds_lines("AGENTS.md", "base\n")
+        base = self.main_adds_lines("AGENTS.md", "base\nnew instruction\n")
+        change = self.my_commit("AGENTS.md", "base\n")
+
+        waiting = self.publish(change, "--revert", base)
+
+        self.assertEqual(waiting.returncode, 3, waiting.stdout + waiting.stderr)
+        retry = re.search(r"run (dotfiles-publish .+) again", waiting.stderr)
+        self.assertIsNotNone(retry)
+        assert retry is not None
+        options = retry[1].split()[1:]
+        self.assertEqual(options[:-1], ["--revert", base])
+        state = self.gh()
+        state["prs"][0]["latestReviews"] = [{"state": "APPROVED", "author": {"login": "sjawhar"}}]
+        self.gh_state.write_text(json.dumps(state))
+        merged = subprocess.run(["bash", str(PUBLISH), *options], env=self.env, capture_output=True, text=True)
+
+        self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        self.assert_squash_merged(base, "AGENTS.md", "base\n")
+
     def test_an_approval_by_someone_who_is_not_an_owner_does_not_merge(self) -> None:
         base = self.with_codeowners()
         (self.checkout / "plugins" / "skills" / "x").mkdir(parents=True)
@@ -753,8 +922,8 @@ class Publish(DotfilesCheckout):
 class PublishByCommitId(Publish):
     """Every publish case again, the commit named by its commit id instead of its change id."""
 
-    def publish(self, rev: str) -> subprocess.CompletedProcess[str]:
-        return super().publish(self.jj("log", "-r", rev, "--no-graph", "-T", "commit_id"))
+    def publish(self, rev: str, *options: str) -> subprocess.CompletedProcess[str]:
+        return super().publish(self.jj("log", "-r", rev, "--no-graph", "-T", "commit_id"), *options)
 
 
 ME = "01a1aaaa-0000-7000-8000-000000000001"

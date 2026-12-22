@@ -6,6 +6,11 @@
 # that exact commit. A branch push or a merge that loses a race to another session's publish
 # fetches and tries again.
 #
+# Before any push, the script checks the proposed tree against the fetched main. If a changed
+# text file resembles an older main version and drops newer lines, publishing stops. For a
+# deliberate revert, pass --revert <main commit id> for each commit whose lines it drops.
+# --check <commit> <main-commit> runs just the stale-file check on local Git objects.
+#
 # main takes no direct push: every change reaches it as a pull request, so that one that changes a
 # file CODEOWNERS on main gives an owner (every AGENTS.md, CLAUDE.md, SKILL.md and skills/ file)
 # waits for that owner's review. So a commit that changes such a file is not merged: the run opens
@@ -74,10 +79,28 @@ WAITS=3
 
 die() { echo "dotfiles-publish: $*" >&2; exit 1; }
 
-[[ $# -eq 1 && "$1" != -* ]] || die "usage: dotfiles-publish <commit>"
-rev="$1"
+usage=$'usage: dotfiles-publish [--revert <main-commit>]... <commit>\n       dotfiles-publish --check <commit> <main-commit>'
 # shellcheck disable=SC1007
-tools="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/dotfiles-sync"
+script_dir="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+tools="$script_dir/dotfiles-sync"
+reverts=()
+check_stale() {
+    /usr/bin/python3 -I "$script_dir/dotfiles-publish-check.py" "$@" "${reverts[@]}"
+}
+if [[ "${1:-}" == --check ]]; then
+    [[ $# -eq 3 ]] || die "$usage"
+    cd "${DOTFILES_DIR:-$(git rev-parse --show-toplevel)}"
+    check_stale "$2" "$3"
+    printf 'dotfiles-publish: check passed for %s against main at %s\n' "$2" "$3"
+    exit 0
+fi
+while [[ "${1:-}" == --revert ]]; do
+    [[ $# -ge 2 && "$2" != -* ]] || die "$usage"
+    reverts+=("$2")
+    shift 2
+done
+[[ $# -eq 1 && "$1" != -* ]] || die "$usage"
+rev="$1"
 cd "${DOTFILES_DIR:-$HOME/.dotfiles}"
 [[ -d .jj ]] || die "$PWD is not a jj checkout"
 start="$(jj log -r @- --no-graph -T 'commit_id ++ " "')"
@@ -258,24 +281,25 @@ attempt=0
 while :; do
     attempt=$((attempt + 1))
     jj git fetch --quiet
+    main="$(jj log -r main@origin --no-graph -T 'commit_id')"
     settle_divergence
     commit="$(current)"
     [[ "$(jj log -r "$commit" --no-graph -T 'empty')" != true ]] || die "$rev is empty: nothing to publish"
-    if [[ -n "$(jj log -r "$commit & ::main@origin" --no-graph -T 'commit_id')" ]]; then
+    if [[ -n "$(jj log -r "$commit & ::$main" --no-graph -T 'commit_id')" ]]; then
         echo "dotfiles-publish: main@origin already has $rev ($commit); nothing to publish"
         exit 0
     fi
     push="$commit"
     # Commits under <commit> that main does not have are someone else's unpublished work.
-    below="$(jj log -r "::$commit- ~ ::main@origin" --no-graph -T 'commit_id ++ " "')"
-    if [[ -n "$below" || -z "$(jj log -r "main@origin & ::$commit-" --no-graph -T 'commit_id')" ]]; then
+    below="$(jj log -r "::$commit- ~ ::$main" --no-graph -T 'commit_id ++ " "')"
+    if [[ -n "$below" || -z "$(jj log -r "$main & ::$commit-" --no-graph -T 'commit_id')" ]]; then
         # Trial first. jj reports "Duplicated <old commit> as <change> <new commit>"; awk reads
         # all of it, since jj exits 3 when its output pipe closes early.
         olds=() news=() own=""
         while read -r old new; do
             olds+=("$old") news+=("$new")
             [[ "$commit" != "$old"* ]] || own="$new"
-        done < <(jj duplicate --color never "$commit::" --onto main@origin 2>&1 \
+        done < <(jj duplicate --color never "$commit::" --onto "$main" 2>&1 \
             | awk '/^Duplicated / {print $2, $5}')
         if (( ${#news[@]} )); then
             copies="$(jj log -r "$(IFS='|'; echo "${news[*]}")" --no-graph -T 'commit_id ++ "|"')"
@@ -286,6 +310,7 @@ while :; do
         if [[ "$(jj log -r "$own" --no-graph -T 'conflict')" == true ]]; then
             die "CONFLICT: $rev conflicts with main@origin; nothing moved and no file on disk changed. Merge main's change into your commit by hand, then run this again."
         fi
+        check_stale "$own" "$main"
         above="" files=""
         wc="$(jj log -r @ --no-graph -T 'commit_id')"
         for c in $(jj log -r "($copies) ~ $own & conflicts()" --no-graph -T 'commit_id ++ " "'); do
@@ -301,7 +326,6 @@ while :; do
         # the working copy; commits below whose changes main already has do not.
         blocked="$above"
         if [[ -n "$below" ]]; then
-            main="$(jj log -r main@origin --no-graph -T 'commit_id')"
             fork="$(git merge-base "$main" "$commit")"
             main_patches="$(git log -p --no-merges "$fork..$main" | git patch-id --stable | cut -d' ' -f1)"
             main_hunks="$(git rev-list --no-merges "$fork..$main" | git diff-tree --stdin -p -U0 --no-renames | hunks)"
@@ -327,13 +351,19 @@ while :; do
             fi
             echo "dotfiles-publish: $above. Publishing $rev alone, as a copy on main; $rev and the working copy stay on their old base, and no file on disk changes. $next" >&2
         else
+            trial_tree="$(git rev-parse "$own^{tree}")"
             drop_copies
-            jj rebase --quiet -s "$commit" -d main@origin
+            jj rebase --quiet -s "$commit" -d "$main"
             push="$(current)"
             if [[ -n "$(jj log -r "$push:: & conflicts()" --no-graph -T 'commit_id')" ]]; then
                 die "CONFLICT after the rebase although the trial had none; resolve it in $PWD now"
             fi
+            if [[ "$(git rev-parse "$push^{tree}")" != "$trial_tree" ]]; then
+                check_stale "$push" "$main"
+            fi
         fi
+    else
+        check_stale "$push" "$main"
     fi
     if [[ "$(jj log -r "$push" --no-graph -T 'empty')" == true ]]; then
         # main has the change already, under another commit id: an earlier run's squash merge, or
@@ -345,11 +375,14 @@ while :; do
     fi
     title="$(jj log -r "$push" --no-graph -T 'description.first_line()')"
     body="$(jj log -r "$push" --no-graph -T 'description' | sed '1d' | sed '/./,$!d')"
-    # The branch is a bookmark of this checkout, pushed by jj so that it is tracked on origin: an
-    # untracked remote bookmark (a plain `git push` makes one) would make the commit it names one
-    # that no jj here may rewrite. A run again moves it, whichever way the rebase took the commit.
-    if ! err="$(jj bookmark set --quiet --allow-backwards "$branch" -r "$push" 2>&1 \
-        && jj git push --remote origin --bookmark "$branch" 2>&1)"; then
+    # Keep jj's push checks, but send the exact checked commit to Git. A jj bookmark
+    # can move between set and push, and --named cannot move an existing bookmark.
+    remote_ref="refs/heads/$branch"
+    expected="$(jj log -r "present($branch@origin)" --no-graph -T 'commit_id')"
+    if ! err="$({
+        jj git push --remote origin --dry-run --named "$branch-check-$push=$push" &&
+        git push --no-follow-tags --force-with-lease="$remote_ref:$expected" origin "$push:$remote_ref"
+    } 2>&1)"; then
         # A copy that lost the race is made again from the new main. A rebased <commit> stays: the
         # next try rebases it again.
         drop_copies
@@ -357,6 +390,7 @@ while :; do
         echo "dotfiles-publish: push refused (another session pushed first?) on $branch; fetching and trying again" >&2
         continue
     fi
+    jj bookmark track --quiet "$branch@origin"
     pr="$(gh pr view "$branch" -R "$slug" --json url,state --jq 'select(.state == "OPEN") | .url' 2>/dev/null)" || pr=""
     if [[ -z "$pr" ]]; then
         gh pr create -R "$slug" --base main --head "$branch" --title "$title" \
@@ -367,10 +401,13 @@ while :; do
     fi
     owned="$(owned_paths "$push")"
     if [[ -n "$owned" ]] && ! approved "$pr" "$owned"; then
+        retry=(dotfiles-publish)
+        for reverted in "${reverts[@]}"; do retry+=(--revert "$reverted"); done
+        printf -v retry_command '%q ' "${retry[@]}" "$rev"
         {
             echo "dotfiles-publish: $rev changes files that CODEOWNERS on main gives an owner, so it waits for that owner's review:"
             while IFS=$'\t' read -r path owners; do echo "  $path: $owners"; done <<< "$owned"
-            echo "  Pull request: $pr. Nothing was merged, and main is as it was. Once the owner approves it, run dotfiles-publish $rev again to merge it."
+            echo "  Pull request: $pr. Nothing was merged, and main is as it was. Once the owner approves it, run ${retry_command}again to merge it."
         } >&2
         exit "$WAITS"
     fi
@@ -389,10 +426,13 @@ while :; do
         sleep "${DOTFILES_PUBLISH_RETRY_SLEEP:-3}"
         continue
     fi
-    jj git fetch --quiet
+    # Delete only the branch we merged, and only if its remote head is still the same.
+    # A bookmark delete followed by a push could upload a new local target instead.
+    git push --force-with-lease="$remote_ref:$push" origin ":$remote_ref" > /dev/null 2>&1 \
+        || echo "dotfiles-publish: could not delete the branch $branch at $push on origin" >&2
+    # Keep the old commit and its descendants until the checkout moves onto the squash.
+    jj --config git.abandon-unreachable-commits=false git fetch --quiet
     main_id="$(jj log -r main@origin --no-graph -T 'commit_id')"
-    { jj bookmark delete --quiet "$branch" && jj git push --remote origin --bookmark "$branch"; } > /dev/null 2>&1 \
-        || echo "dotfiles-publish: could not delete the branch $branch on origin; delete it by hand" >&2
     if [[ "$push" == "$copies" ]]; then
         # The exit drops the copy: main holds it as the squash.
         echo "dotfiles-publish: main is $main_id (pull request $pr, the squash of a copy of $rev). $next"
