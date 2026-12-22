@@ -1,4 +1,15 @@
-"""Pinned omp and PostgreSQL controls; opt in with the OMP_TEST_* paths below."""
+"""PostgreSQL controls for session adoption and resume.
+
+Run every case on the dev box from the repository root:
+
+    OMP_TEST_BINARY="$(mise which omp)" \
+    OMP_TEST_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql/dsn" \
+    OMP_TEST_IMPORTER="$HOME/.local/libexec/omp-session-sql/sweep" \
+    PYTHONPATH=. uvx pytest@9.2.0 scripts/tests/test_agent_session_sql_limits.py
+
+The scripts-tests workflow uses the pinned omp and a disposable PostgreSQL
+database. It runs the stored-prefix cases without the private importer.
+"""
 
 import asyncio
 import json
@@ -16,7 +27,8 @@ DOTFILES = Path(__file__).resolve().parents[2]
 BINARY = os.environ.get("OMP_TEST_BINARY")
 DSN_FILE = os.environ.get("OMP_TEST_DSN_FILE")
 IMPORTER = os.environ.get("OMP_TEST_IMPORTER")
-pytestmark = pytest.mark.skipif(not (BINARY and DSN_FILE and IMPORTER), reason="pinned omp, importer and local SQL route required")
+pytestmark = pytest.mark.skipif(not (BINARY and DSN_FILE), reason="pinned omp and SQL route required")
+requires_importer = pytest.mark.skipif(not IMPORTER, reason="private session importer required")
 
 
 async def rpc_snapshot(command: list[str], cwd: Path, env: dict[str, str]) -> tuple[str, list[object]]:
@@ -77,7 +89,7 @@ class Runtime(NamedTuple):
 
 @pytest.fixture
 def runtime(tmp_path: Path) -> Runtime:
-    assert BINARY is not None and DSN_FILE is not None and IMPORTER is not None
+    assert BINARY and DSN_FILE
     binary = Path(BINARY).resolve()
     home = tmp_path / "home"
     agent = home / ".omp/agent"
@@ -89,9 +101,10 @@ def runtime(tmp_path: Path) -> Runtime:
     dsn = runtime / "omp-session-sql/dsn"
     dsn.parent.mkdir(parents=True)
     _ = shutil.copyfile(DSN_FILE, dsn)
-    importer = home / ".local/libexec/omp-session-sql/sweep"
-    importer.parent.mkdir(parents=True)
-    _ = shutil.copyfile(IMPORTER, importer)
+    if IMPORTER:
+        importer = home / ".local/libexec/omp-session-sql/sweep"
+        importer.parent.mkdir(parents=True)
+        _ = shutil.copyfile(IMPORTER, importer)
     _ = (agent / "models.yml").write_text("""providers:
   fixture:
     api: openai-completions
@@ -144,6 +157,7 @@ def runtime(tmp_path: Path) -> Runtime:
     return Runtime(launch, work, env, dsn, transcript, sid, turn)
 
 
+@requires_importer
 @pytest.mark.parametrize("case", ["live-continue", "live-autoResume", "old-continue"])
 def test_implicit_resume_leaves_skipped_transcript_recoverable(runtime: Runtime, case: str) -> None:
     launch, work, env, dsn, transcript, sid, turn = runtime
@@ -167,6 +181,7 @@ def test_implicit_resume_leaves_skipped_transcript_recoverable(runtime: Runtime,
     assert stored_rows(dsn, transcript) == 1
 
 
+@requires_importer
 @pytest.mark.parametrize("case", ["separated-id", "duplicate-id"])
 def test_named_resume_never_opens_an_older_sql_copy(runtime: Runtime, case: str) -> None:
     launch, work, env, dsn, transcript, sid, turn = runtime
@@ -203,6 +218,7 @@ def test_named_resume_never_opens_an_older_sql_copy(runtime: Runtime, case: str)
     assert transcript.read_bytes() == newer and stored_rows(dsn, transcript) == 1
 
 
+@requires_importer
 @pytest.mark.parametrize("case", ["prefix", "divergent-prefix", "longer", "identical", "root-and-child-prefixes"])
 def test_resume_compares_local_bytes_with_sql_prefix(runtime: Runtime, case: str) -> None:
     launch, work, env, dsn, transcript, sid, turn = runtime
@@ -302,6 +318,7 @@ COMMIT;
         assert reason in result.stderr and str(transcript) in result.stderr, result.stderr
 
 
+@requires_importer
 def test_batched_digest_mismatch_rolls_back_the_tree(runtime: Runtime) -> None:
     _, work, env, dsn, transcript, _, _ = runtime
     importer = Path(env["HOME"]) / ".local/libexec/omp-session-sql/sweep"

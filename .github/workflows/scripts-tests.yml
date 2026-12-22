@@ -22,6 +22,17 @@ jobs:
     # and 13 in test_agentbox_move.py, whose relauncher tests wait out real deadlines. A hung test
     # stops here.
     timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        env:
+          POSTGRES_DB: omp_sessions
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d omp_sessions"
+          --health-interval 2s --health-timeout 5s --health-retries 15
     steps:
       # No credential stays in .git/config: no test fetches from GitHub.
       - uses: actions/checkout@v5
@@ -38,10 +49,10 @@ jobs:
       #     finds).
       - uses: ./.github/actions/dev-box-tools
         with:
-          apt: zsh socat inotify-tools
+          apt: zsh socat inotify-tools postgresql-client
           tools: >-
             github:sjawhar/jj github:sjawhar/knives yq bun github:sjawhar/tmux-builds
-            github:colbymchenry/codegraph age
+            github:colbymchenry/codegraph age github:sjawhar/oh-my-pi
           binaries: jj knives yq bun tmux codegraph age
       # sami-devbox's layout, where the tests read it:
       #   - Unprivileged user namespaces, which Ubuntu 24.04's AppArmor restricts and sami-devbox
@@ -71,6 +82,30 @@ jobs:
       # The cleaner and reaper tests use BoundedTestCase to run commands in a transient user scope.
       - name: a scope of the user manager
         run: systemd-run --user --scope --quiet --collect -p TasksMax=64 -- true
+      # Let the pinned runtime create its own schema; no private importer or copied schema.
+      - name: create the session tables in the test database
+        run: |
+          set -euo pipefail
+          binary="$(mise which omp)"
+          home="$(mktemp -d "$RUNNER_TEMP/omp-home.XXXXXXXX")"
+          dsn="$RUNNER_TEMP/omp-session-dsn"
+          printf '%s\n' 'postgres://postgres@127.0.0.1:5432/omp_sessions?sslmode=disable' > "$dsn"
+          mkdir -p "$home/.omp/agent"
+          cat > "$home/.omp/agent/models.yml" <<'YAML'
+          providers:
+            fixture:
+              api: openai-completions
+              baseUrl: http://127.0.0.1:1/v1
+              auth: none
+              models:
+                - id: fixture
+                  name: Offline fixture; no model requests
+          YAML
+          (cd "$home" && timeout 60s env -i HOME="$home" PATH=/usr/bin:/bin \
+            OMP_SESSION_STORAGE=sql OMP_SESSION_SQL_DSN_FILE="$dsn" OMP_SESSION_SQL_CREATE_TABLE=1 \
+            "$binary" --mode rpc --no-ui --no-extensions --no-rules --no-context-files \
+            --no-skills --no-tools --no-lsp --model fixture/fixture </dev/null)
+          printf 'OMP_TEST_BINARY=%s\nOMP_TEST_DSN_FILE=%s\n' "$binary" "$dsn" >> "$GITHUB_ENV"
       - uses: ./.github/actions/pytest-guarded
         env:
           PYTHONPATH: .
@@ -86,3 +121,9 @@ jobs:
             # A live test of this machine's own state, which a runner does not have: it scans the omp
             # sessions running on this host, and a runner runs none.
             scripts/tests/test_devbox_offbox_act_live.py::test_live_answers_inside_its_budget_on_this_host
+            # These cases adopt a file into SQL or inject a failure into the real importer.
+            # The private importer is installed on the dev box, not on GitHub runners.
+            scripts/tests/test_agent_session_sql_limits.py::test_implicit_resume_leaves_skipped_transcript_recoverable
+            scripts/tests/test_agent_session_sql_limits.py::test_named_resume_never_opens_an_older_sql_copy
+            scripts/tests/test_agent_session_sql_limits.py::test_resume_compares_local_bytes_with_sql_prefix
+            scripts/tests/test_agent_session_sql_limits.py::test_batched_digest_mismatch_rolls_back_the_tree
