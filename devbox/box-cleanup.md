@@ -140,13 +140,13 @@ The kernel does not let this user inspect some processes: another user's outside
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
 paths in their arguments are read and held. The run names each such process of this user, so you
 can stop it or leave what it may hold. Run as root, `agent-clean` reads every process whole.
-The `bazel` step passes over an unreadable path only if the resolved object's mount ID appears
-in that thread's `/proc/<tid>/mountinfo` on a filesystem outside all Bazel roots. If looking up
-an argument or environment path through the thread's root gets a permission error, the scan must
-first walk the whole path from that root, following symlinks, to get the object's mount ID.
-A bind mount of a root's filesystem, an overlay, an unknown device, or an unreadable table still
-makes the scan incomplete. Failures reading whole processes are not covered. Other steps keep
-the same fail-closed rules.
+For an unreadable kernel-held path, `bazel` can pass over the error if the object's mount ID
+appears in that thread's `/proc/<tid>/mountinfo` on a filesystem outside the Bazel roots. If
+looking up an argument or environment path through the thread's root gets a permission error,
+any root scan can pass it over after walking the whole path from that root, following symlinks,
+and finding the resolved object's mount ID on a filesystem outside that step's roots. A bind
+mount of a root's filesystem, an overlay, an unknown device, or an unreadable table still makes
+the scan incomplete. Failures reading whole processes or file descriptor tables are not covered.
 
 ## What it removes, biggest first
 
