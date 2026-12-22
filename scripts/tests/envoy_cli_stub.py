@@ -8,9 +8,9 @@ credential at all, and any other exit for a credential that exists and could not
 with a reason on stderr. STUB_CREDENTIAL_EXIT picks the exit (0 by default) and
 STUB_CREDENTIAL_TOKEN the token (MINTED by default). Each call is one broker trade: where
 STUB_CREDENTIAL_LOG names a file, each call adds a line to it with the request's method and the
-session name the trade goes under (AGENT_SECRETS_SESSION), and with STUB_CREDENTIAL_MINTED=N too,
-the first N calls mint (exit 0) and each later one exits as STUB_CREDENTIAL_EXIT says. Nothing
-here is a credential.
+session name the trade goes under (AGENT_SECRETS_SESSION), and STUB_CREDENTIAL_PLAN, a list of
+exits one word a call, picks the exit of each of the first calls; each later call exits as
+STUB_CREDENTIAL_EXIT says. Nothing here is a credential.
 
 As a library: `envoy_cli_env(directory, url)` writes the credential command into DIRECTORY and
 returns the settings that send scripts/envoy's requests to the listener at URL with its credential;
@@ -35,8 +35,10 @@ STUB = f"""#!/bin/bash
 code="${{STUB_CREDENTIAL_EXIT:-0}}"
 if [ -n "${{STUB_CREDENTIAL_LOG:-}}" ]; then
     printf '%s %s\\n' "$3" "${{AGENT_SECRETS_SESSION-<unset>}}" >>"$STUB_CREDENTIAL_LOG"
-    if [ -n "${{STUB_CREDENTIAL_MINTED:-}}" ] && [ "$(wc -l <"$STUB_CREDENTIAL_LOG")" -le "$STUB_CREDENTIAL_MINTED" ]; then
-        code=0
+    read -r -a plan <<<"${{STUB_CREDENTIAL_PLAN:-}}"
+    call="$(wc -l <"$STUB_CREDENTIAL_LOG")"
+    if [ "$call" -le "${{#plan[@]}}" ]; then
+        code="${{plan[call - 1]}}"
     fi
 fi
 case "$code" in

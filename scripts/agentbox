@@ -6667,6 +6667,13 @@ MOVE_WAKE_NOTICE='agentbox: the move is done: this session was resumed in its ag
 MOVE_WAKE_WAIT="${AGENTBOX_WAKE_WAIT:-600}"
 MOVE_WAKE_SLOW="${AGENTBOX_WAKE_SLOW:-60}"
 MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
+# The waker stops after MOVE_WAKE_REFUSALS requests in a row whose credential could not be minted.
+# One is not final: the Dispatch CLI fails fast, so a broker's 429 or 503, a dropped connection or
+# no answer ends the credential command at once with the exit a refusal has, and a relaunch is when
+# the box's new omp and its waker trade together. Five in a row on the backoff span 75 s (polls at
+# 0, 5, 15, 35 and 75 s), past the one minute the clients wait at most after a broker's 503; a box
+# whose trade is refused for good makes five trades, where it made 230 in 7200 s.
+MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
 # move_wake_landed SID: true when the session really is running HERE - an omp of its own on this
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying
 # it left this machine.
@@ -6733,7 +6740,7 @@ move_wake() {
         export AGENT_SECRETS_SESSION
     fi
     since="$(date +%s%3N)"
-    local said_why="" why limit nap
+    local said_why="" why limit nap refused=0
     while (( waited < MOVE_WAKE_TOTAL )); do
         why=""
         if box_registered "$sid" "$since"; then
@@ -6748,16 +6755,23 @@ move_wake() {
         fi
         # A credential that could not be minted, for the read or for the notice: scripts/envoy's
         # listener_curl writes this line for each exit of its credential command but 0 and 3, and
-        # sends nothing. Each further poll would be one more trade the broker refuses, so the
-        # waker stops here, in either phase. The line is matched whole: a listener's own answer
-        # that names minting is another failure. Where box_registered could keep no stderr (no
-        # temporary file), a refusal cannot be told from another failure; the backoff bounds it.
+        # sends nothing. After MOVE_WAKE_REFUSALS in a row, in either phase, the waker stops: each
+        # further poll would be one more trade the broker refuses. The line is matched whole: a
+        # listener's own answer that names minting is another failure. Where box_registered could
+        # keep no stderr (no temporary file), a refusal cannot be told from another failure; the
+        # backoff bounds it.
         if [[ "$why" == *"envoy: the credential for "*" could not be minted: "*"envoy-credential exited "*"nothing was sent"* ]]; then
-            echo "$(date -u +%FT%TZ) move $sid: this machine's Envoy credential could not be minted, so Envoy cannot be read or written, and each further poll would be one more refused trade at the secrets broker. Stopped polling; no wake notice sent, so the session waits at its prompt until something reaches it: ${why//$'\n'/ }"
+            refused=$((refused + 1))
+        else
+            refused=0
+        fi
+        if (( refused >= MOVE_WAKE_REFUSALS )); then
+            echo "$(date -u +%FT%TZ) move $sid: this machine's Envoy credential could not be minted for $refused requests in a row, so Envoy cannot be read or written, and each further poll would be one more refused trade at the secrets broker. Stopped polling; no wake notice sent, so the session waits at its prompt until something reaches it: ${why//$'\n'/ }"
             return 1
         fi
-        # Why the listing could not be read otherwise, the first time and each time it changes:
-        # a listener that does not answer is otherwise the same few lines as a box slow to come up.
+        # Why the listing could not be read, the first time and each time it changes: a refused
+        # credential or a listener that does not answer is otherwise the same few lines as a box
+        # slow to come up.
         if [[ -n "$BOX_REGISTERED_ERROR" && "$BOX_REGISTERED_ERROR" != "$said_why" ]]; then
             said_why="$BOX_REGISTERED_ERROR"
             echo "$(date -u +%FT%TZ) move $sid: Envoy's session list could not be read, so this waker cannot see the session register: $said_why"
