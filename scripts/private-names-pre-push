@@ -78,7 +78,7 @@ ref_exists() {
 }
 
 destination_default() {
-  local tip status head="refs/remotes/$remote/HEAD"
+  local tip status links head="refs/remotes/$remote/HEAD"
   if ((tracks_destination)); then
     if tip=$(GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet "$head^{commit}"); then
       printf '%s\n' "$tip"
@@ -93,8 +93,14 @@ destination_default() {
       0)
         # A dangling symbolic HEAD proves no default tip. A present but
         # unreadable target is a scan error, not a missing exclusion.
-        tip=$(git symbolic-ref --quiet --no-recurse "$head") || return
-        ref_exists "$tip" || status=$?
+        # Check each link of the chain: a lookup error in any link refuses,
+        # and so does a cycle or a chain of more than five links.
+        tip=$head
+        for ((links = 0; links < 5; links++)); do
+          tip=$(git symbolic-ref --quiet --no-recurse "$tip") || return
+          ref_exists "$tip" || status=$?
+          ((status == 0)) || break
+        done
         ((status == 2))
         ;;
       *) return 1 ;;
@@ -614,7 +620,15 @@ default_loaded=0 default_tip=
     echo "private-names: could not read the push updates for $shown, so nothing was sent." >&2
     exit 1
   }
-} | while read -r local_ref local_oid remote_ref remote_oid; do
+} | while IFS= read -r update || {
+  # read also fails at the end of input after it assigns a record with no line end.
+  [[ -z $update ]] || {
+    echo "private-names: the last push update for $shown has no line end, so nothing was sent." >&2
+    exit 1
+  }
+  false
+}; do
+  read -r local_ref local_oid remote_ref remote_oid <<< "$update"
   [[ $local_oid == "$zero" ]] && continue
   if ((!default_loaded)); then
     default_tip=$(destination_default) || {

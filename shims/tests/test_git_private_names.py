@@ -669,6 +669,7 @@ env() {
         mv "$FIXTURE_BLOB" "$TMPDIR/held-blob" || return
         command env "$@"; local status=$?
         mv "$TMPDIR/held-blob" "$FIXTURE_BLOB" || return
+        builtin printf '%s\\n' "$status" > "$TMPDIR/gitleaks-git-status" || return
         return "$status"
     fi
     command env "$@"
@@ -684,6 +685,8 @@ grep() {
         refused = self.run_command("git", "push", "origin", "main")
         output = refused.stdout + refused.stderr
         self.assertRegex(output, f"ERR .*{blob}")
+        # Gitleaks exits 0 here, so only the hook's diagnostic check can refuse.
+        self.assertEqual((self.tmpdir / "gitleaks-git-status").read_text(encoding="utf-8"), "0\n", output)
         self.assertNotEqual(refused.returncode, 0, output)
         self.assert_remote_tip(base)
 
@@ -695,7 +698,10 @@ grep() {
         self.use_hook_environment('''
 gitleaks() {
     if [[ $1 == stdin ]]; then
-        command gitleaks "$@" < "$TMPDIR"
+        local status=0
+        command gitleaks "$@" < "$TMPDIR" || status=$?
+        builtin printf '%s\\n' "$status" > "$TMPDIR/gitleaks-stdin-status" || return
+        return "$status"
     else
         command gitleaks "$@"
     fi
@@ -704,6 +710,8 @@ gitleaks() {
         refused = self.run_command("git", "push", "origin", "main")
         output = refused.stdout + refused.stderr
         self.assertRegex(output, r"ERR .*could not read file")
+        # Gitleaks exits 0 here, so only the hook's diagnostic check can refuse.
+        self.assertEqual((self.tmpdir / "gitleaks-stdin-status").read_text(encoding="utf-8"), "0\n", output)
         self.assertNotEqual(refused.returncode, 0, output)
         self.assert_remote_tip(base)
 
@@ -808,6 +816,14 @@ git() {
         self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
         self.assertNotIn("reference does not exist", pushed.stderr)
         self.assert_remote_tip(tip, "topic")
+        # The same missing target, reached through a second symbolic ref.
+        _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/link")
+        _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/link", "refs/remotes/origin/untracked")
+        tip = self.commit("second clean change")
+        pushed = self.run_command("git", "push", "origin", "HEAD:refs/heads/linked")
+        self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
+        self.assertNotIn("reference does not exist", pushed.stderr)
+        self.assert_remote_tip(tip, "linked")
 
     def test_a_broken_default_ref_reports_the_lookup_error_and_refuses(self) -> None:
         self.install_rules()
@@ -817,14 +833,19 @@ git() {
         _ = (self.repo / ".git" / "refs" / "remotes" / "origin" / "broken").write_text(
             "not an object name\n", encoding="utf-8",
         )
+        _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/link", "refs/remotes/origin/broken")
         tip = self.commit("clean change")
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            [str(ROOT / "scripts" / "private-names-pre-push"), "origin", str(self.remote)],
-            cwd=self.repo, env=self.env, input=f"HEAD {tip} refs/heads/topic {'0' * 40}\n", text=True,
-        )
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn("failed to look up reference", result.stderr)
-        self.assertIn("could not read the default branch", result.stderr)
+        # HEAD names the broken ref directly, then through a second symbolic ref.
+        for target in ("broken", "link"):
+            with self.subTest(target=target):
+                _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{target}")
+                result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                    [str(ROOT / "scripts" / "private-names-pre-push"), "origin", str(self.remote)],
+                    cwd=self.repo, env=self.env, input=f"HEAD {tip} refs/heads/topic {'0' * 40}\n", text=True,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("failed to look up reference", result.stderr)
+                self.assertIn("could not read the default branch", result.stderr)
 
     def test_an_unreadable_push_update_list_refuses_the_push(self) -> None:
         self.install_rules()
@@ -839,6 +860,24 @@ exec < "$TMPDIR"
         refused = self.run_command("git", "push", "origin", "main")
         self.assertIn("Is a directory", refused.stderr)
         self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assert_remote_tip(base)
+
+    def test_an_unterminated_last_push_update_refuses_the_push(self) -> None:
+        self.install_rules()
+        base = self.commit("public base")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.commit("zebracorn-fixture")
+        self.use_hook_environment('''
+# Git ends each update with a newline. Hand the hook its input without the last one.
+updates=$(command cat) || exit
+builtin printf '%s' "$updates" > "$TMPDIR/updates" || exit
+exec < "$TMPDIR/updates"
+''')
+        refused = self.run_command("git", "push", "origin", "main")
+        updates = (self.tmpdir / "updates").read_text(encoding="utf-8")
+        self.assertTrue(updates and not updates.endswith("\n"), updates)
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn(f"the last push update for {self.remote} has no line end", refused.stderr)
         self.assert_remote_tip(base)
 
     def test_git_refuses_private_content_and_pushes_clean_content_with_local_hook(self) -> None:
