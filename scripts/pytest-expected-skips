@@ -74,8 +74,8 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
               or (error is not None and error.get("message") == "collection failure")):
             path, name, collector = case.get("file") or "", case.get("name") or "", True
             module = path.removesuffix(".py").replace("/", ".")
-            inner = (case.get("classname") or "").removeprefix(module).lstrip(".")
-            node = path if name == module else "::".join(part for part in (path, inner, name) if part)
+            inner = (case.get("classname") or "").removeprefix(module).strip(".").split(".")
+            node = path if name == module else "::".join([path, *(part for part in inner if part), name])
         else:
             return [], [f"FAIL: cannot tell where pytest collected {case.get('classname')}.{case.get('name')}: the "
                         "report has no collected-path for it (run pytest with -p pytest_collected_ids)"]

@@ -130,6 +130,8 @@ def test_a_listed_file_that_could_not_be_collected_ran_nothing(tmp_path):
     ("class TestA:\n    def test_one(self):\n        pass\n", "t/test_gen.py::TestA"),
     ("class TestOuter:\n    class TestInner:\n        def test_one(self):\n            pass\n",
      "t/test_gen.py::TestOuter::TestInner"),
+    ("class TestOuter:\n    class TestMiddle:\n        class TestInner:\n            def test_one(self):\n"
+     "                pass\n", "t/test_gen.py::TestOuter::TestMiddle::TestInner"),
 ])
 def test_a_class_whose_collection_a_hook_skipped_is_named_by_its_entry(tmp_path, classes, entry):
     files = {**SUITE, "test_gen.py": "import pytest\n\n\ndef pytest_generate_tests(metafunc):\n"
