@@ -383,7 +383,32 @@ def census_timeout() -> float:
     return min(300, 60 * max(1, os.getloadavg()[0] / max(1, cpus)))
 
 
-def refuse_live_named_resume(selectors: list[str], named: dict[Path, str]) -> None:
+class Census:
+    def __init__(self) -> None:
+        self.deadline: float | None = None
+        self.budget: float = 0.0
+
+    def run(self, *args: str, input_text: str = "") -> subprocess.CompletedProcess[str]:
+        now = time.monotonic()
+        if self.deadline is None:
+            self.budget = census_timeout()
+            print(f"omp-session-adopt: checking live sessions (up to {self.budget:.0f} s)…",
+                  file=sys.stderr, flush=True)
+            self.deadline = now + self.budget
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise self.timed_out()
+        try:
+            return subprocess.run([str(Path(__file__).with_name("omp-session-live")), *args],
+                                  input=input_text, capture_output=True, text=True, timeout=remaining, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise self.timed_out() from error
+
+    def timed_out(self) -> Refusal:
+        return Refusal(f"cannot check live sessions: the host census timed out after {self.budget:.0f} seconds")
+
+
+def refuse_live_named_resume(selectors: list[str], named: dict[Path, str], census: Census) -> None:
     # A legacy writer has no SQL lease, even when a sweep already stored its row.
     targets = set(named.values())
     for selector in selectors:
@@ -392,10 +417,8 @@ def refuse_live_named_resume(selectors: list[str], named: dict[Path, str]) -> No
                 targets.add(selector.lower())
         elif selector.endswith(".jsonl") and (match := NAME.fullmatch(Path(selector).name)):
             targets.add(match[1])
-    census = Path(__file__).with_name("omp-session-live")
     for target in sorted(targets):
-        result = subprocess.run([str(census), target], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=census_timeout(), check=False)
+        result = census.run(target)
         if result.returncode == 0:
             owners = "; ".join(line.replace("\t", ": ", 1) for line in result.stdout.splitlines())
             raise Refusal(f"session {target} is running already ({owners}); resume it after it exits")
@@ -403,16 +426,10 @@ def refuse_live_named_resume(selectors: list[str], named: dict[Path, str]) -> No
             raise Refusal(f"could not check whether session {target} is running; no session was started")
 
 
-def live_ids(candidates: set[str]) -> set[str]:
+def live_ids(candidates: set[str], census: Census) -> set[str]:
     if not candidates:
         return set()
-    timeout = census_timeout()
-    try:
-        result = subprocess.run([str(Path(__file__).with_name("omp-session-live")), "--list", "--stdin"],
-                                input="\n".join(candidates) + "\n", capture_output=True, text=True,
-                                timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as error:
-        raise Refusal(f"cannot enumerate live sessions: the host census timed out after {timeout:.0f} seconds") from error
+    result = census.run("--list", "--stdin", input_text="\n".join(candidates) + "\n")
     ids = set(result.stdout.splitlines())
     if result.returncode != 0 or any(not re.fullmatch(UUID, sid) for sid in ids):
         raise Refusal("cannot enumerate live sessions; run omp-session-live --list on the host before retrying")
@@ -429,7 +446,7 @@ def has_moved(path: Path, sid: str, marker_index: Path, machine: str) -> bool:
     return False
 
 
-def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool) -> dict[str, int]:
+def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool, census: Census) -> dict[str, int]:
     machine = os.environ.get("AGENTBOX_HOST") or socket.gethostname().split(".")[0]
     counts = dict(trees=len(roots), files=0, ready=0, stored=0, live=0, moved=0, conflicts=0, adopted=0)
     if not roots:
@@ -463,7 +480,7 @@ def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool)
         if dry_run:
             raise Refusal("run the adoption report on the host so it can see every file writer")
         raise host_resume(next(iter(candidates)))
-    live = live_ids(set(candidates.values()))
+    live = live_ids(set(candidates.values()), census)
     # The retired importer could store a differently located transcript without an
     # ID index entry. Only unresolved idle IDs need this extra legacy name lookup.
     suffixes = ", ".join(quote(f"_{sid}.jsonl") for sid in candidates.values() if sid not in live)
@@ -588,7 +605,7 @@ def adopt(dsn: str, root: Path) -> None:
             raise host_resume(root)
         importer = load_importer()
         sid = importer.header_session_id(str(root))
-        if sid and sid in live_ids({sid}):
+        if sid and sid in live_ids({sid}, Census()):
             raise Refusal(f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}")
         import_tree(dsn, root, stats, stored, digests, importer)
 
@@ -785,6 +802,7 @@ def main() -> int:
                 or url.query != "sslmode=disable" or url.fragment):
             raise Refusal(f"{dsn_file} is not the passwordless loopback session store URL; run systemctl --user start omp-session-dsn.service on the host")
         if args.mode in ("prepare", "all"):
+            census = Census()
             root = args.session_root or session_root(args.profile)
             index = args.moved_index or Path.home() / ".omp/agentbox-moved"
             if args.mode == "all":
@@ -794,7 +812,7 @@ def main() -> int:
                         else project_dirs(Path(args.target), root))
             named = resolve_imports(dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [])
             if args.mode == "prepare" and not (args.dry_run or args.verify_only or in_box()):
-                refuse_live_named_resume(args.include or [], named)
+                refuse_live_named_resume(args.include or [], named, census)
             check_named_trees(dsn, named)
             if args.verify_only:
                 return 0
@@ -802,7 +820,7 @@ def main() -> int:
             if args.mode == "prepare":
                 local_roots = recent_roots(local_roots)
                 local_roots.update(named)
-            counts = prepare(dsn, local_roots, index, args.dry_run)
+            counts = prepare(dsn, local_roots, index, args.dry_run, census)
             if args.dry_run:
                 print(json.dumps(counts))
             else:

@@ -226,11 +226,18 @@ trap before_new DEBUG
         dot = Path(self.env["DOTFILES_DIR"])
         write_stub(dot / "scripts", "agent-session", '[[ "$AGENT_SESSION_PREPARE_ONLY" == 1 && "$1" == omp ]] || exit 6\n'
                    + 'echo "writer visible on the host" >&2; exit 3')
-        got = self.run_bash(f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new repo1 -- omp --resume {SID}")
+        custom = str(self.root / "outside 'default buckets'")
+        got = self.run_bash(
+            f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new -e PI_CODING_AGENT_SESSION_DIR repo1 -- omp --resume {SID}",
+            {"PI_CODING_AGENT_SESSION_DIR": custom},
+        )
         self.assertEqual(got.returncode, 3, got.stderr)
         self.assertIn("writer visible on the host", got.stderr)
         self.assertIn("session was not started", got.stderr)
-        self.assertIn(f"agentbox new repo1 -- omp --resume {SID}", got.stderr)
+        retry = shlex.split(got.stderr.partition("Retry with:\n")[2])
+        self.assertEqual(retry[-9:],
+                         ["agentbox", "new", "-e", "PI_CODING_AGENT_SESSION_DIR", "repo1", "--", "omp", "--resume", SID])
+        self.assertIn(f"PI_CODING_AGENT_SESSION_DIR={custom}", retry)
         self.assertFalse(self.run_args.exists())
 
     def test_no_dsn_leaves_box_on_file_storage(self) -> None:

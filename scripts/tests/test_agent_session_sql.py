@@ -89,7 +89,9 @@ if 'SELECT json_build_array' in query and 'sha256(' not in query:
     with table.with_name('reads.log').open('a') as log:
         log.write('read\\n')
 if 'INSERT INTO public.omp_session_files' in query:
-    inserts = re.findall(r"\\('([^']+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest'\\)", query)
+    inserts = [(path.replace("''", "'"), mtime) for path, mtime in re.findall(
+        r"\\('((?:[^']|'')+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest'\\)", query
+    )]
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
     assert query.count('COPY public.omp_session_files_parts') == 1
     assert query.count('INSERT INTO public.omp_session_files (') == 1
@@ -248,9 +250,87 @@ def test_startup_refusal_prints_exact_retry_command(
     assert (int(calls.read_text()) if calls.exists() else 0) == attempts
     assert got.returncode == 3 and not rows.with_suffix(".json.argv").exists()
     assert "session was not started" in got.stderr
-    assert shlex.split(got.stderr.partition("Retry with:\n")[2]) == ["cd", "--", str(tmp_path), "&&", "omp", *args]
+    retry = shlex.split(got.stderr.partition("Retry with:\n")[2])
+    assert retry[:5] == ["cd", "--", str(tmp_path), "&&", "env"]
+    assert retry[-(len(args) + 1):] == ["omp", *args]
+    assert f"PI_CODING_AGENT_SESSION_DIR={transcript.parent}" in retry
     assert rows.with_suffix(".json.scope-attempts").read_text().splitlines() == ["."]
     assert "CPUWeight scope unavailable" not in got.stderr
+
+
+def test_retry_replays_command_local_session_directory(launch: Fixture, tmp_path: Path) -> None:
+    run, dsn, transcript, child, rows, _ = launch
+    custom = tmp_path / "outside 'default buckets'"
+    _ = transcript.parent.rename(custom)
+    config = "first overlay:second 'overlay'"
+    refused = run("--resume", SID, PI_CODING_AGENT_SESSION_DIR=str(custom), OMP_CONTEXT="personal",
+                  PI_CONFIG_FILES=config, CENSUS_FAIL="1")
+    assert refused.returncode == 3 and not rows.with_suffix(".json.argv").exists()
+    retry = refused.stderr.partition("Retry with:\n")[2]
+    shim = tmp_path / "shims/omp"
+    executable(shim, f'#!/bin/bash\nexec {shlex.quote(str(DOTFILES / "scripts/agent-session"))} omp "$@"\n')
+    replay = subprocess.run(
+        ["/bin/bash", "-c", retry], cwd=tmp_path.parent, capture_output=True, text=True, timeout=10,
+        env={"PATH": f"{shim.parent}:{tmp_path}/bin:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+             "DOTFILES_DIR": str(tmp_path / "dotfiles"), "XDG_RUNTIME_DIR": str(dsn.parents[1]),
+             "ROWS": str(rows)},
+    )
+    assert replay.returncode == 0, replay.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {
+        str(custom / transcript.name), str(custom / child.relative_to(transcript.parent)),
+    }
+    assert {"env", f"PI_CODING_AGENT_SESSION_DIR={custom}", "OMP_CONTEXT=personal",
+            f"PI_CONFIG_FILES={config}"} <= set(shlex.split(retry))
+
+
+@pytest.mark.parametrize("scan_cost", [100, 150])
+def test_named_and_candidate_censuses_share_one_budget(
+    launch: Fixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], scan_cost: int,
+) -> None:
+    _, dsn, transcript, _, rows, _ = launch
+    tmp_path = rows.parent
+    other = transcript.with_name(transcript.name.replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
+    _ = other.write_text(transcript.read_text().replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
+    for key, value in {
+        "PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+        "ROWS": str(rows), "OMP_SESSION_SQL_DSN_FILE": str(dsn), "OMP_SESSION_IMPORT_SCOPE": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr("sys.argv", ["omp-session-adopt.py", "prepare", "--session-dir", str(transcript.parent),
+                                    "--include", str(transcript), "--include", str(other), str(tmp_path)])
+    adopter = runpy.run_path(str(tmp_path / "dotfiles/scripts/omp-session-adopt.py"))
+    main = cast("Callable[[], int]", adopter["main"])
+    main.__globals__["census_timeout"] = lambda: 300
+    clock = 0.0
+    budgets: list[float] = []
+    progress: list[str] = []
+    real_run = cast("Callable[..., subprocess.CompletedProcess[str]]", subprocess.run)
+
+    def monotonic() -> float:
+        return clock
+
+    def run_census(argv: list[str], *, timeout: float, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal clock
+        if Path(argv[0]).name != "omp-session-live":
+            return real_run(argv, timeout=timeout, **kwargs)
+        progress.append(capsys.readouterr().err)
+        budgets.append(timeout)
+        clock += scan_cost
+        return subprocess.CompletedProcess(argv, 0 if argv[1] == "--list" else 1, "", "")
+
+    monkeypatch.setattr("time.monotonic", monotonic)
+    monkeypatch.setattr(subprocess, "run", run_census)
+    status = main()
+    if scan_cost == 150:
+        assert status == 3 and rows.read_text() == "{}"
+        assert budgets == [300, 150]
+        assert "host census timed out" in capsys.readouterr().err
+    else:
+        assert status == 0
+        assert budgets == [300, 200, 100]
+    assert "checking live sessions (up to 300 s)" in progress[0]
+    assert "checking live sessions" not in "".join(progress[1:])
+
 
 
 def test_census_timeout_scales_with_load_and_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:

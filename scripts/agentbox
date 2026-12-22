@@ -4038,6 +4038,21 @@ prepare_box_session() (
     env AGENT_SESSION_PREPARE_ONLY=1 "${overrides[@]}" "$DOTFILES_DIR/scripts/agent-session" "$@"
 )
 
+print_box_session_retry() {
+    local key retry_env=()
+    # Include configuration selectors read by host preparation, including its inherited -e names.
+    # Do not print arbitrary environment values: a box's -e NAME can refer to a credential.
+    for key in HOME DOTFILES_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR \
+        TMPDIR TEMP TMP OMP_CONTEXT OMP_PROFILE PI_PROFILE OMP_IN_DEFAULT_PROFILE OMP_CONFIG_ROOT PI_CONFIG_DIR \
+        PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR PI_CONFIG_FILES; do
+        [[ ! -v "$key" ]] || retry_env+=("$key=${!key}")
+    done
+    printf 'cd -- %q &&' "$PWD" >&2
+    if (( ${#retry_env[@]} )); then printf ' %q' env "${retry_env[@]}" >&2; fi
+    printf ' %q' agentbox "$@" >&2
+    printf '\n' >&2
+}
+
 cmd_new() {
     local usage="usage: agentbox new [-e NAME[=VALUE]]… [--memory SIZE] [--cpus N] [--pids N] [--disk SIZE] [--dir PATH]… [--no-host-writes] [--drop-gone-dirs] [<repo>…] -- <cmd> [args…]"
     local user_env=() box_repos=() repo a drop_gone=false dirs_seen=0
@@ -4293,9 +4308,8 @@ cmd_new() {
     if [[ "$1" == omp && -s "$SESSION_SQL_DSN" ]]; then
         prepare_box_session "$workdir" "${user_env[@]}" "$@" || {
             prepare_rc=$?
-            printf 'agentbox: session was not started. Retry with:\ncd -- %q && agentbox new' "$PWD" >&2
-            printf ' %q' "${launch_argv[@]}" >&2
-            printf '\n' >&2
+            printf 'agentbox: session was not started. Retry with:\n' >&2
+            print_box_session_retry new "${launch_argv[@]}"
             exit "$prepare_rc"
         }
     fi
@@ -4588,12 +4602,11 @@ restart_box() {
         fi
         prepare_box_session "$PWD" omp --session-dir "${BOX_SESSION_FILE%/*}" || {
             local prepare_rc=$?
-            local retry=(agentbox restart)
+            local retry=(restart)
             [[ "$now" != true ]] || retry+=(--now)
             retry+=("$box")
             printf 'agentbox: session was not restarted. Retry with:\n' >&2
-            printf '%q ' "${retry[@]}" >&2
-            printf '\n' >&2
+            print_box_session_retry "${retry[@]}"
             return "$prepare_rc"
         }
     fi
