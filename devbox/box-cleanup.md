@@ -135,7 +135,9 @@ After three map races, the process is counted as read but remains unsettled: eve
 from every maps snapshot and every verified mapped link stays held, and the scan continues. This
 decision is made before another live-thread or mount lookup, even if the process just exited. The
 existing `unsettled:` journal line gives its pid, comm, attempt count and objects held; `log.jsonl`
-records a per-run distinct-process `map_retry_exhaustions` count next to `map_retry_successes`.
+records `map_retry_exhaustions` next to `map_retry_successes`, counting distinct pid/start-time
+pairs per run. Occurrences without a start time are deduplicated by pid and can also count beside
+an occurrence with a known start time.
 An unreadable comm is reported there as `comm=?` with its error, without stopping the scan. Errors
 in counting or formatting the report do not change the outcome. The `map_files retries:` journal
 line still counts successful retries
