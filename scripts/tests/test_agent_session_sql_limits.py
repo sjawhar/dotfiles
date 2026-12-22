@@ -133,6 +133,8 @@ def runtime(tmp_path: Path) -> Runtime:
     _ = transcript.write_bytes(original)
     env = {"HOME": str(home), "PATH": f"{binary.parent}:/usr/bin:/bin", "DOTFILES_DIR": str(dot),
            "XDG_RUNTIME_DIR": str(runtime), "AGENT_SESSION_NVME_HOME": str(tmp_path / "nvme")}
+    if bus := os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = bus
     launch = [str(DOTFILES / "scripts/agent-session"), "omp", "--mode", "rpc", "--no-ui",
               "--no-extensions", "--no-rules", "--no-context-files", "--no-skills", "--no-tools", "--no-lsp"]
     return Runtime(launch, work, env, dsn, transcript, sid, turn)
@@ -195,3 +197,28 @@ def test_named_resume_never_opens_an_older_sql_copy(runtime: Runtime, case: str)
     if duplicate is not None:
         assert str(duplicate) in proc.stderr and duplicate.read_bytes() == newer
     assert transcript.read_bytes() == newer and stored_rows(dsn, transcript) == 1
+
+
+def test_batched_digest_mismatch_rolls_back_the_tree(runtime: Runtime) -> None:
+    _, work, env, dsn, transcript, _, _ = runtime
+    importer = Path(env["HOME"]) / ".local/libexec/omp-session-sql/sweep"
+    with importer.open("a") as fixture:
+        _ = fixture.write("""
+_real_write_import_script = write_import_script
+def write_import_script(stream, path, size, mtime_ms):
+    _, stored_size, nuls = _real_write_import_script(stream, path, size, mtime_ms)
+    return "0" * 64, stored_size, nuls
+""")
+    child = transcript.with_suffix("") / "child.jsonl"
+    child.parent.mkdir()
+    _ = child.write_text('{"type":"message"}\n')
+    proc_dir = work / "proc"
+    proc_dir.mkdir()
+    result = subprocess.run(
+        ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "adopt", str(transcript)],
+        cwd=work, env=env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn), "OMP_SESSION_LIVE_PROC": str(proc_dir),
+                             "AGENTBOX_RUN_BASE": str(work / "boxes")},
+        text=True, capture_output=True, timeout=65, check=False,
+    )
+    assert result.returncode == 3 and "could not import and verify the session tree" in result.stderr, result
+    assert stored_rows(dsn, transcript) == stored_rows(dsn, child) == 0

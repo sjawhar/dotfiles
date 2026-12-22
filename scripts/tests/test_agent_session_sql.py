@@ -2,7 +2,9 @@
 
 import json
 import os
+import select
 import shlex
+import signal
 import subprocess
 from pathlib import Path
 from typing import Protocol, cast
@@ -37,6 +39,12 @@ def launch(tmp_path: Path) -> Fixture:
     executable(scripts / "agent-secrets-session", '#!/bin/bash\nexec "$@"\n')
     executable(tmp_path / "bin/logger", "#!/bin/sh\nexit 0\n")
     executable(tmp_path / "bin/systemctl", "#!/bin/sh\nexit 1\n")
+    executable(tmp_path / "bin/systemd-run", '''#!/bin/bash
+printf '%s\\n' "$@" >"$ROWS.scope"
+while [[ "$1" != -- ]]; do shift; done
+shift
+exec "$@"
+''')
     executable(tmp_path / "bin/curl", '#!/bin/sh\n[ -n "$DSN_ACCOUNT" ] && printf "%s\\n" "$DSN_ACCOUNT"\n')
     executable(scripts / "omp-session-live", '''#!/bin/bash
 if [[ "${1:-}" == --list ]]; then
@@ -52,15 +60,34 @@ printf '%s\\0' "$@" >"$ROWS.argv"
     executable(tmp_path / "bin/psql", '''#!/usr/bin/python3
 import hashlib, json, os, re, sys
 from pathlib import Path
-query = sys.stdin.read()
 table = Path(os.environ['ROWS'])
+if '-Xq' in sys.argv:
+    import stat
+    with table.with_name('spool-events').open('a') as events:
+        events.write(f"database input is a regular file: {stat.S_ISREG(os.fstat(0).st_mode)}\\n")
+scripts = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == '-f']
+query = ''.join(sys.stdin.read() if name == '-' else Path(name).read_text() for name in scripts)
 rows = json.loads(table.read_text())
 if 'SELECT json_build_array' in query and 'sha256(' not in query:
     with table.with_name('reads.log').open('a') as log:
         log.write('read\\n')
 if 'INSERT INTO public.omp_session_files' in query:
-    inserts = re.findall(r"VALUES \\('([^']+)', '', (\\d+), 0\\)", query)
+    inserts = re.findall(r"\\('([^']+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest'\\)", query)
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
+    assert query.count('COPY public.omp_session_files_parts') == 1
+    assert query.count('INSERT INTO public.omp_session_files (') == 1
+    assert query.count('sha256(') == 1
+    if os.environ.get('LOCKED_IMPORT'):
+        before_dml = query[:query.index('INSERT INTO')]
+        limits = {name: int(ms) for name, ms in re.findall(
+            r"SET LOCAL (\\w+_timeout) = '(\\d+)ms';", before_dml
+        )}
+        if (limits.keys() != {'statement_timeout', 'idle_in_transaction_session_timeout', 'lock_timeout'}
+                or limits['statement_timeout'] != limits['idle_in_transaction_session_timeout']
+                or not 0 < limits['lock_timeout'] <= min(3000, limits['statement_timeout']) <= 60_001):
+            sys.exit(4)
+        print('psql:/dev/fd/4:12: ERROR:  55P03', file=sys.stderr)
+        sys.exit(3)
     if root := os.environ.get('RACE_ROOT'):
         alias, sid = os.environ["RACE_ALIAS"], os.environ["RACE_SID"]
         assert root == inserts[-1][0]
@@ -120,12 +147,19 @@ else:
     importer.parent.mkdir(parents=True)
     _ = importer.write_text('''import json
 from pathlib import Path
+import os
 PINNED_BEGIN = "BEGIN;\\n"
 def header_session_id(path):
     return json.loads(Path(path).read_text().splitlines()[0])["id"]
+def title_of(head):
+    return None, None
 def write_import_script(stream, path, size, mtime_ms):
-    assert PINNED_BEGIN == "" and size == Path(path).stat().st_size
-    stream.write("DO $$ BEGIN END $$;\\nCOMMIT;\\n")
+    assert size == Path(path).stat().st_size
+    with Path(os.environ["ROWS"]).with_name("spool-events").open("a") as events:
+        events.write("prepared transcript\\n")
+    stream.write("COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\\n")
+    stream.write(f"{path}\\t0\\tfixture\\n")
+    stream.write("\\\\.\\n")
     return "verified-digest", size, 0
 ''')
     env = {
@@ -144,6 +178,84 @@ def write_import_script(stream, path, size, mtime_ms):
                               capture_output=True, text=True, timeout=10)
 
     return run, dsn, transcript, child, rows, importer
+
+
+def test_tree_is_prepared_before_sql_starts(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run("check-tree", str(transcript))
+    assert got.returncode == 0, got.stderr
+    assert rows.with_name("spool-events").read_text().splitlines() == [
+        "prepared transcript", "prepared transcript", "database input is a regular file: True",
+    ]
+
+
+def test_import_sets_server_deadlines_before_dml_and_reports_lock_timeout(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run("check-tree", str(transcript), LOCKED_IMPORT="1")
+    assert got.returncode == 3 and str(transcript) in got.stderr
+    assert "SQL session store lock timed out" in got.stderr
+    assert rows.read_text() == "{}"
+
+
+def test_import_uses_a_weighted_user_scope(launch: Fixture) -> None:
+    run, _, transcript, _, rows, _ = launch
+    got = run("check-tree", str(transcript))
+    assert got.returncode == 0, got.stderr
+    scope = rows.with_suffix(".json.scope")
+    assert scope.is_file(), "import did not start a transient user scope"
+    assert scope.read_text().splitlines()[:5] == ["--user", "--scope", "--quiet", "-p", "CPUWeight=1000"]
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP, None])
+def test_stalled_serialization_cancels_without_leaving_spool(tmp_path: Path, stop: signal.Signals | None) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    root = tmp_path / f"fixture_{SID}.jsonl"
+    _ = root.write_text('{"type":"session","id":"' + SID + '"}\n')
+    fixture = '''
+import runpy, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+
+module = runpy.run_path(sys.argv[1])
+fn = module["import_tree"]
+fn.__globals__["import_timeout"] = lambda _: float(sys.argv[3])
+path = Path(sys.argv[2])
+def serialize(stream, path, size, mtime):
+    stream.write("COPY fixture FROM STDIN;\\\\n")
+    stream.write("private transcript bytes" * 100000 + "\\\\n")
+    print("serializer stalled", flush=True)
+    time.sleep(5)
+    stream.write("\\\\\\\\.\\\\n")
+    return "unused", size, 0
+fixture = SimpleNamespace(header_session_id=lambda _: path.stem.rsplit("_", 1)[1],
+                          title_of=lambda _: (None, None), write_import_script=serialize)
+try:
+    fn("postgres://unused", path, {path: path.stat()}, {}, {}, fixture)
+except module["Refusal"] as error:
+    print(error, file=sys.stderr)
+    sys.exit(3)
+'''
+    with subprocess.Popen(
+        ["/usr/bin/python3", "-c", fixture, str(DOTFILES / "scripts/omp-session-adopt.py"), str(root),
+         "0.5" if stop is None else "20"],
+        env={**os.environ, "TMPDIR": str(spool)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as proc:
+        assert proc.stdout is not None
+        try:
+            ready, _, _ = select.select([proc.stdout], [], [], 15)
+            assert ready and cast(str, proc.stdout.readline()).strip() == "serializer stalled"
+            if stop is not None:
+                proc.send_signal(stop)
+            _, stderr = proc.communicate(timeout=1.8)
+            assert proc.returncode != 0
+            if stop is None:
+                assert proc.returncode == 3 and "size-scaled deadline" in stderr
+            assert not list(spool.iterdir())
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                _ = proc.wait()
 
 
 def test_fresh_launch_uses_box_account_route(launch: Fixture) -> None:
