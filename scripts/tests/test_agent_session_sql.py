@@ -499,7 +499,7 @@ def test_pre_rollout_box_prints_host_command_that_resumes_same_session(launch: F
     _ = (dsn.parents[1] / "agentbox-session").write_text(f"version=1\nsession={SID}\nfile={transcript}\n")
     work = tmp_path / "work tree"
     work.mkdir()
-    got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(work))
+    got = run(AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(work))
     assert got.returncode == 3 and got.stdout == ""
     assert not dsn.exists() and rows.read_text() == "{}"
     hint = next(line.partition("on the host run ")[2] for line in got.stderr.splitlines()
@@ -523,6 +523,32 @@ def test_old_box_without_report_uses_the_explicit_transcript(launch: Fixture, tm
     assert shlex.split(got.stderr.partition("on the host run ")[2])[-3:] == ["omp", "--resume", str(transcript)]
 
 
+@pytest.mark.parametrize("selector", ["sql-only", "archive", "id"])
+def test_old_box_recovery_prefers_explicit_selector_over_report(
+    launch: Fixture, tmp_path: Path, selector: str,
+) -> None:
+    run, dsn, transcript, _, _, _ = launch
+    dsn.unlink()
+    (tmp_path / "home/.omp/session-sql-enabled").touch()
+    _ = (dsn.parents[1] / "agentbox-session").write_text(f"version=1\nsession={SID}\nfile={transcript}\n")
+    other_id = SID[:-1] + "2"
+    if selector == "archive":
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        alias = archive / transcript.name
+        alias.symlink_to(transcript)
+        (archive / transcript.stem).mkdir()
+        target = str(alias)
+    elif selector == "sql-only":
+        target = str(transcript.with_name(transcript.name.replace(SID, other_id)))
+        assert not Path(target).exists()
+    else:
+        target = SID[:8]
+    got = run("--resume", target, AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(tmp_path))
+    assert got.returncode == 3
+    assert shlex.split(got.stderr.partition("on the host run ")[2])[-3:] == ["omp", "--resume", target]
+
+
 def test_old_box_without_any_session_prints_a_marked_transcript_field(launch: Fixture, tmp_path: Path) -> None:
     run, dsn, _, _, _, _ = launch
     dsn.unlink()
@@ -541,7 +567,8 @@ def test_host_sql_resume_rejects_live_owner_even_for_known_row(launch: Fixture) 
     assert not rows.with_suffix(".json.argv").exists()
 
 
-def test_old_repo_box_recovery_names_clone_before_the_host_command(launch: Fixture, tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_old_repo_box_recovery_names_clone_before_the_host_command(launch: Fixture, tmp_path: Path, legacy: bool) -> None:
     _, dsn, transcript, _, _, _ = launch
     dsn.unlink()
     home = tmp_path / "home"
@@ -550,9 +577,10 @@ def test_old_repo_box_recovery_names_clone_before_the_host_command(launch: Fixtu
     root = tmp_path / "custom containers"
     clone = root / "agentbox-1234/legion"
     clone.mkdir(parents=True)
+    box_env = {"AGENTBOX_WORKSPACE": str(clone.parent)} if legacy else {"AGENTBOX_BOXES": str(root)}
     got = subprocess.run([str(DOTFILES / "scripts/omp-session-dsn"), "--ensure", str(dsn)], cwd=clone,
                          env={"PATH": "/usr/bin:/bin", "HOME": str(home), "AGENTBOX_BOX": "agentbox-1234",
-                              "XDG_RUNTIME_DIR": str(dsn.parents[1]), "AGENTBOX_BOXES": str(root)},
+                              "XDG_RUNTIME_DIR": str(dsn.parents[1]), **box_env},
                          capture_output=True, text=True, timeout=12, check=False)
     assert got.returncode == 3, got.stderr
     notice, command = got.stderr.split("on the host run ")

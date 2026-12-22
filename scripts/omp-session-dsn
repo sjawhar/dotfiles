@@ -25,12 +25,12 @@ boxed=false
 if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
 
 box_sql_recovery() {
-    local box="${AGENTBOX_BOX:-$(hostname -s)}" sid="" file="" line repo="" dir previous="" arg candidate prefix
+    local box="${AGENTBOX_BOX:-$(hostname -s)}" sid="" file="" line repo="" dir previous="" arg candidate
     local report="${d%/*}/agentbox-session" working
     local uuid='[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
-    local template="00000000-0000-0000-0000-000000000000"
+    local workspace clone_root=""
     local dirs=() roots=() command=(agentbox new --drop-gone-dirs) missing=()
-    working="$(pwd -P)"
+    working="$(pwd -L)"
     if [[ -f "$report" && ! -L "$report" ]]; then
         while IFS= read -r line; do
             case "$line" in
@@ -46,31 +46,32 @@ box_sql_recovery() {
         candidate=""
         case "$previous" in --resume|-r|--restore|--session|--session-id) candidate="$arg" ;; esac
         case "$arg" in --resume=*|-r=*|--restore=*|--session=*|--session-id=*) candidate="${arg#*=}" ;; esac
-        if [[ "$candidate" == *.jsonl && -f "$candidate" ]]; then
-            file="$(realpath -m -- "$candidate")"
-        else
-            prefix="${candidate,,}"
-            if [[ -n "$prefix" && "${prefix}${template:${#prefix}}" =~ ^$uuid$ ]]; then
-                [[ "$sid" == "$prefix"* && -n "$file" ]] || file="$prefix"
-            fi
+        if [[ -n "$candidate" && "$candidate" != -* ]]; then
+            # SQL-only paths need not exist on disk. Keep the logical path,
+            # including the archive symlink that names its subagent tree.
+            case "$candidate" in
+                /*) file="$candidate" ;;
+                */*|*.jsonl) file="$working/$candidate" ;;
+                *) file="$candidate" ;;
+            esac
         fi
         previous="$arg"
     done
     if [[ -z "$file" ]]; then file='<transcript>'; missing+=("the transcript is unknown"); fi
 
-    if [[ -n "${AGENTBOX_BOXES:-}" ]]; then
-        roots=("$(realpath -m -- "$AGENTBOX_BOXES")")
+    if [[ -n "${AGENTBOX_WORKSPACE:-}" ]]; then
+        # Even a pre-rollout box has the root that contains its own clones.
+        roots=("${AGENTBOX_WORKSPACE%/}")
+    elif [[ -n "${AGENTBOX_BOXES:-}" ]]; then
+        roots=("${AGENTBOX_BOXES%/}/$box")
     else
-        # Older boxes did not receive BOXES. Match either launcher default
-        # using the host user in HOME, not the container login name.
-        roots=("$HOME/boxes" "/mnt/nvme/${HOME##*/}/agentbox/boxes")
+        roots=("$HOME/boxes/$box" "/mnt/nvme/${HOME##*/}/agentbox/boxes/$box")
     fi
-    local root clone_root=""
-    for root in "${roots[@]}"; do
-        if [[ "$working" == "$root/$box/"* ]]; then
-            repo="${working#"$root/$box/"}"
+    for workspace in "${roots[@]}"; do
+        if [[ "$working" == "$workspace/"* ]]; then
+            repo="${working#"$workspace/"}"
             repo="${repo%%/*}"
-            clone_root="$root/$box/$repo"
+            clone_root="$workspace/$repo"
             break
         fi
     done
