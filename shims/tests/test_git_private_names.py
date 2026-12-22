@@ -625,6 +625,29 @@ class PrivateNamesPushTest(BoundedTestCase):
                     self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
                     self.assertEqual(stored.returncode, 0, stored.stderr)
 
+    def test_a_name_that_starts_an_edited_line_is_refused(self) -> None:
+        # `gitleaks git` scans a hunk's added lines as a fragment that starts at the changed line's first
+        # byte, with no newline before it, so a rule that needs a character before the name must allow `^`.
+        self.rules.parent.mkdir()
+        _ = self.rules.write_text(
+            '[[rules]]\nid = "fixture-line-start"\nregex = \'(^|[^[:alnum:]])zebracorn-fixture\'\n',
+            encoding="utf-8",
+        )
+        notes = self.repo / "notes"
+        _ = notes.write_text("first line\nsecond line\nthird line\n", encoding="utf-8")
+        _ = self.ok("git", "add", "notes")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-qm", "Add notes")
+        _ = self.ok("git", "push", "origin", "main")
+        _ = self.ok("git", "switch", "-qc", "line-start")
+        _ = notes.write_text("first line\nzebracorn-fixture line\nthird line\n", encoding="utf-8")
+        _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-qam", "Edit the second line")
+        self.assertEqual(self.ok("git", "diff", "--unified=0", "HEAD^", "HEAD").splitlines()[-2:],
+                         ["-second line", "+zebracorn-fixture line"])
+        refused = self.run_command("git", "push", "origin", "line-start")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("fixture-line-start", refused.stdout + refused.stderr)
+        self.assert_remote_absent("line-start")
+
     def test_a_private_name_on_an_empty_directory_refuses_the_push(self) -> None:
         self.install_rules()
         base = self.commit("public base")

@@ -50,7 +50,9 @@
 # files, files cut short mid-run) or against deliberate tampering by the pusher (hand-edited
 # reports or binaries): the pusher can already skip the hook with `git push --no-verify`, or by
 # running a git that does not load it. Rules must match within one line; the scanner may split
-# its input between any two lines. Known limit: `gitleaks git` reads each hunk's added lines as one
+# its input between any two lines. A rule that requires a character before a name must also allow
+# `^` there, because `gitleaks git` scans each hunk's added lines as a fragment that starts at a
+# line's first byte. Known limit: `gitleaks git` reads each hunk's added lines as one
 # fragment. In a file that holds a line a rule's allowlist accepts (an exact identity line) and
 # that line ends with a name, the rule's match can take the newline after it, so a name at the
 # start of the next line loses the boundary character it needs and goes unreported. That takes
@@ -159,16 +161,16 @@ read_live_refs() {
 fetch_live_branch() {
   local timer tip
   timer=$(command -v timeout || command -v gtimeout) || return
-  in_fetched git init -q --bare --template= --initial-branch=fetched --object-format="$object_format" || return
-  in_fetched git config core.repositoryformatversion 1 || return
-  in_fetched git config extensions.partialClone destination || return
-  in_fetched git config remote.destination.url "$proof_url" || return
-  in_fetched git config remote.destination.promisor true || return
-  in_fetched git config remote.destination.partialclonefilter tree:0 || return
-  in_fetched env -u GIT_SSL_NO_VERIFY GIT_TERMINAL_PROMPT=0 "$timer" --kill-after=1s 60s \
+  in_repo "$fetched_repo" git init -q --bare --template= --initial-branch=fetched --object-format="$object_format" || return
+  in_repo "$fetched_repo" git config core.repositoryformatversion 1 || return
+  in_repo "$fetched_repo" git config extensions.partialClone destination || return
+  in_repo "$fetched_repo" git config remote.destination.url "$proof_url" || return
+  in_repo "$fetched_repo" git config remote.destination.promisor true || return
+  in_repo "$fetched_repo" git config remote.destination.partialclonefilter tree:0 || return
+  in_repo "$fetched_repo" env -u GIT_SSL_NO_VERIFY GIT_TERMINAL_PROMPT=0 "$timer" --kill-after=1s 60s \
     git fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance --recurse-submodules=no \
     --filter=tree:0 destination "+$1:refs/live/fetched" || return
-  tip=$(in_fetched git rev-parse --verify --quiet 'refs/live/fetched^{commit}') || return
+  tip=$(in_repo "$fetched_repo" git rev-parse --verify --quiet 'refs/live/fetched^{commit}') || return
   printf '%s\n' "$fetched_repo/objects" >> "$live_repo/objects/info/alternates" || return
   printf '%s\n' "$tip"
 }
@@ -202,7 +204,7 @@ load_live_tips() {
       FILENAME == ARGV[1] { if ($2 == "commit") held[$1] = 1; next }
       $1 in held { print }
     ' "$scratch/live-types" "$scratch/live-refs" > "$scratch/live-held" || return
-    in_live git init -q --bare --template= --initial-branch=live --object-format="$object_format" || return
+    in_repo "$live_repo" git init -q --bare --template= --initial-branch=live --object-format="$object_format" || return
     cp "$view/objects/info/alternates" "$live_repo/objects/info/alternates" || return
     if [[ -f $view/shallow ]]; then cp "$view/shallow" "$live_repo/shallow" || return; fi
     # The default branch is the branch row HEAD names. A HEAD that is detached, or names a ref
@@ -230,7 +232,7 @@ narrow_with_live_refs() {
   local timer
   timer=$(command -v timeout || command -v gtimeout) || return
   [[ $live == ready && -s $scratch/live-excludes ]] || return 1
-  in_live "$timer" --kill-after=1s 20s git rev-list --parents "$@" --stdin < "$scratch/live-excludes"
+  in_repo "$live_repo" "$timer" --kill-after=1s 20s git rev-list --parents "$@" --stdin < "$scratch/live-excludes"
 }
 
 gitleaks_flags=(--no-banner --no-color --redact --verbose --log-level=warn --config="$rules")
@@ -273,18 +275,16 @@ else
     exit 1
   fi
 fi
-# live.git and fetched.git: see load_live_tips and fetch_live_tip. Neither reads replacements.
+# live.git and fetched.git: see load_live_tips and fetch_live_branch. Neither reads replacements.
 live_repo=$scratch/live.git
 fetched_repo=$scratch/fetched.git
-in_live() {
+# Run a command in REPO, live.git or fetched.git, with only that repository's own configuration.
+in_repo() {
+  local repo=$1
+  shift
   env -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
     -u GIT_CONFIG -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u GIT_REPLACE_REF_BASE \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_DIR="$live_repo" GIT_NO_LAZY_FETCH=1 "$@"
-}
-in_fetched() {
-  env -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
-    -u GIT_CONFIG -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u GIT_REPLACE_REF_BASE \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_DIR="$fetched_repo" GIT_NO_LAZY_FETCH=1 "$@"
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_DIR="$repo" GIT_NO_LAZY_FETCH=1 "$@"
 }
 
 # The promisor remotes in the order git asks them for a missing object.
@@ -489,7 +489,7 @@ verify_commit_findings() {
   : > "$scratch/finding-unproven" || return
   if [[ -s $scratch/finding-walk && -s $scratch/live-excludes ]]; then
     cat "$scratch/finding-walk" "$scratch/live-excludes" |
-      in_live "$timer" --kill-after=1s 60s git rev-list --stdin > "$scratch/finding-unproven" || return
+      in_repo "$live_repo" "$timer" --kill-after=1s 60s git rev-list --stdin > "$scratch/finding-unproven" || return
   elif [[ -s $scratch/finding-walk ]]; then
     cp "$scratch/finding-walk" "$scratch/finding-unproven" || return
   fi
