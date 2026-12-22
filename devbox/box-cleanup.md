@@ -112,13 +112,13 @@ unless the lookup was the check of a held object whose name the scan does not al
 `walk_from` (an argument or environment path walked from a thread's root or working directory)
 falls back to its part-by-part walk, which does not use `openat2`, and only that walk's own failure
 makes the read not complete. A
-network namespace's unix sockets are read as the list above says. A process that exits while it is
-read, or begins to (the kernel's `PF_EXITING`, set before it releases its memory, files and working
-directory), needs no further read. Its already observed holds remain: it may have passed one to a
-process the scan read earlier. A process's open files and maps are read one at a time, so a handle
-can move while they are read. The kernel's maps rows are split on line-feed bytes, and the filename
-bytes it emits are decoded without loss (`test_maps_rows_preserve_kernel_filename_bytes`). Each
-nonzero inode in either maps snapshot is held by device and inode, even without a pathname and
+network namespace's unix sockets are read as the list above says. A process found to have exited
+before the map retry limit, or begun to (the kernel's `PF_EXITING`, set before it releases memory,
+files and working directory), needs no further read. Its already observed holds remain: it may have
+passed one to a process the scan read earlier. A process's open files and maps are read one at a
+time, so a handle can move while they are read. The kernel's maps rows are split on line-feed bytes,
+and its filename bytes are decoded without loss (`test_maps_rows_preserve_kernel_filename_bytes`).
+Each nonzero inode in either maps snapshot is held by device and inode, even without a pathname and
 before its link is looked up (`test_mapped_inodes_from_each_snapshot_survive_handoff_and_exit`). A malformed maps row
 makes the read incomplete (`test_malformed_maps_rows_fail_closed_and_anonymous_rows_hold_no_inode`).
 
@@ -128,11 +128,13 @@ including its working directories and fds. Every positive hold from every attemp
 scan; none substitutes for the fresh read. The retry drops the previous mount view before it picks a
 live thread and reads the new view. An unreadable start time does not stop the fresh read; if that
 read fails, its current view scopes the failure, or the whole host stays when that view cannot be read
-(`test_retry_failures_never_use_an_abandoned_mount_view`). If three attempts race, the scan is
-incomplete. The journal and the
-step's `map_problems` in `log.jsonl` name the process, its pid and attempt count. The run's journal
-and `map_retry_successes` count processes that succeeded on their second or third map attempt, once
-per process across its reads, even when fd churn left it unsettled
+(`test_retry_failures_never_use_an_abandoned_mount_view`). Three raced attempts make the scan
+incomplete before any further liveness or mount lookup, even if the process just exited
+(`test_third_map_race_fails_before_any_retry_lookup`,
+`test_a_third_map_race_fails_closed_even_if_the_process_just_exited`). The journal and the step's
+`map_problems` in `log.jsonl` name the process, its pid and attempt count.
+The run's journal and `map_retry_successes` count processes that succeeded on their second or third
+map attempt, once per process across its reads, even when fd churn left it unsettled
 (`test_map_retry_success_is_counted_when_fd_churn_is_unsettled`,
 `test_a_clean_second_map_attempt_keeps_a_hold_seen_only_in_the_first`,
 `test_a_verified_fd_handed_to_an_already_scanned_process_stays_held`,

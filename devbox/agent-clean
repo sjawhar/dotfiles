@@ -73,8 +73,9 @@ A mapped link must match its maps listing. ENOENT, ESRCH, a different inode or a
 makes the process read incomplete and starts it whole again,
 including its working directories and fds. Every positive hold observed in any read stays held,
 even if the process exits or passes a handle to one already read; those holds never substitute for
-the fresh whole read. After three mapped-file races the scan is incomplete; an exited process needs
-no further read. Observed network namespaces are still checked after a thread moves or exits.
+the fresh whole read. A process found exited before the third race needs no further read. Three races
+make the scan incomplete before another lookup, even if the process just exited. Observed network
+namespaces are still checked after a thread moves or exits.
 A root read fails closed on other link errors too; a non-root dry run passes over an EPERM it cannot
 inspect. The journal and log name a process that exhausts its attempts, and the run reports how many
 succeeded on their second or third attempt.
@@ -2966,6 +2967,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             # read (Changed) is read again whole, up to READS times; what an earlier read held stays
             # held.
             reads, map_races = 0, 0
+            retrying = False
             try:
                 identity = start_time(d)
             except OSError:
@@ -2975,11 +2977,36 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             scan.saw = saw
             scan.mismatches = 0
             while True:
+                if retrying:
+                    view = None
+                    scope_src = None
+                    try:
+                        following = live_dir(d)
+                    except OSError as error:
+                        scan.problems.append(f"process {pid} could not select a live thread for a map retry: {error}")
+                        break
+                    if following is None:
+                        break
+                    src = following
                 try:
                     scope_src = src
                     view = None
                     if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
                         view = spaces.key(src)
+                    if retrying:
+                        try:
+                            current_identity = start_time(d)
+                        except OSError:
+                            # Identity is for retry accounting; the fresh read still decides safety.
+                            identity = ""
+                            current_identity = ""
+                        if identity and current_identity and current_identity != identity:
+                            identity, map_races = current_identity, 0
+                        elif not identity:
+                            identity = current_identity
+                        if scan.late():
+                            break
+                        retrying = False
                     add = adder(view, src)
 
                     def view_of(task: str) -> Callable[..., None]:
@@ -3006,42 +3033,32 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         scan.map_retried[(pid, identity)] = map_races + 1
                     break
                 except MapRace as e:
-                    # No failure at this boundary may use the view of the abandoned attempt.
+                    # Record exhaustion before any retry lookup can fail or use an abandoned view.
                     view = None
                     scope_src = None
-                    if len(scan.problems) != problem_start:  # another error made this read incomplete
-                        break
                     map_races += 1
+                    if map_races >= READS:
+                        problem = f"process {pid} (?): mapped files changed in {map_races} attempts"
+                        problem_index, map_index = len(scan.problems), len(scan.map_problems)
+                        scan.problems.append(problem)
+                        scan.map_problems.append(problem)
+                        try:
+                            problem = (f"process {pid} ({process_name(d)}): mapped files changed "
+                                       f"in {map_races} attempts: {e}")
+                        except Exception:
+                            break  # the global failure was already recorded
+                        scan.problems[problem_index] = problem
+                        scan.map_problems[map_index] = problem
+                        break
+                    if len(scan.problems) != problem_start:
+                        break  # another error already made this process read incomplete
                     # Keep all observed holds and namespace obligations; only the current attempt's
                     # fd/executable settling state is restarted.
                     del scan.changing[changing_start:]
                     reads = 0
                     scan.mismatches = 0
                     settling[0] = False
-                    following = live_dir(d)
-                    if following is None:
-                        break
-                    src = following
-                    scope_src = src
-                    if REAL_PROC or os.path.islink(os.path.join(src, "ns", "mnt")):
-                        view = spaces.key(src)
-                    try:
-                        current_identity = start_time(d)
-                    except OSError:
-                        # Identity is for retry accounting; the fresh read still decides safety.
-                        identity = ""
-                        current_identity = ""
-                    if identity and current_identity and current_identity != identity:
-                        identity, map_races = current_identity, 0
-                    elif not identity:
-                        identity = current_identity
-                    if map_races >= READS:
-                        problem = f"process {pid} ({process_name(d)}): mapped files changed in {map_races} attempts: {e}"
-                        scan.problems.append(problem)
-                        scan.map_problems.append(problem)
-                        break
-                    if scan.late():
-                        break
+                    retrying = True
                     continue
                 except Changed as e:
                     if settling[0] or reads >= READS:

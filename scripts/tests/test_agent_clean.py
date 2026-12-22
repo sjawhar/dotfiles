@@ -9829,6 +9829,115 @@ class ParallelProcScan(unittest.TestCase):
                 self.assertIn("fixture-browser", text)
                 self.assertIn("3 attempts", text)
 
+    def test_third_map_race_fails_before_any_retry_lookup(self) -> None:
+        for fault in ("none", "view", "live", "identity", "comm"):
+            for workers in (1, 4):
+                with self.subTest(fault=fault, workers=workers):
+                    f = ParallelProcScan()
+                    f.setUp()
+                    try:
+                        m = f.m
+                        process = f.proc / "10001"
+                        _ = (process / "comm").write_text("fixture\n", encoding="utf-8")
+                        link = process / "map_files" / "1000-2000"
+                        unrelated = f.root / "unrelated-mapping"
+                        _ = unrelated.write_text("unrelated", encoding="utf-8")
+                        link.unlink()
+                        link.symlink_to(unrelated)
+                        _ = (process / "maps").write_text(mapped_line("00001000-00002000", unrelated), encoding="utf-8")
+                        narrow = f.root / "narrow"
+                        narrow.mkdir()
+                        (process / "ns").mkdir()
+                        (process / "ns" / "mnt").symlink_to("mnt:[7]")
+                        _ = (process / "mountinfo").write_text("10 9 259:3 / / rw - ext4 /dev/other rw\n", encoding="utf-8")
+                        (f.proc / "self").mkdir()
+                        _ = (f.proc / "self" / "mountinfo").write_text(
+                            "1 0 8:1 / / rw - ext4 /dev/root rw\n"
+                            f"2 1 259:3 / {narrow} rw - ext4 /dev/other rw\n", encoding="utf-8")
+                        fd = process / "fd" / "7"
+                        _ = (process / "fdinfo" / "7").write_text("mnt_id:\t7\n", encoding="utf-8")
+                        real_stat, real_key, real_live, real_start = os.stat, m.MountSpaces.key, m.live_dir, m.start_time
+                        real_name, real_read = m.process_name, m.read_whole
+                        races: list[bool] = []
+                        lookups: list[str] = []
+                        name_checked: list[bool] = []
+                        process_scans: list[Any] = []
+
+                        def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                            if str(path) == str(link):
+                                races.append(True)
+                                if len(races) == 3:
+                                    fd.symlink_to(f.mapped)
+                                raise FileNotFoundError(errno.ENOENT, "unrelated mapping changed", str(path))
+                            return real_stat(path, *args, **kwargs)
+
+                        def key(spaces: Any, path: str) -> Any:
+                            if path == str(process) and len(races) == 3 and fault == "view" and not lookups:
+                                lookups.append("view")
+                                raise OSError(errno.EIO, "retry view unavailable", path)
+                            return real_key(spaces, path)
+
+                        def live(path: str) -> Any:
+                            if path == str(process) and len(races) == 3 and fault == "live" and not lookups:
+                                lookups.append("live")
+                                raise OSError(errno.EIO, "live thread unavailable", path)
+                            return real_live(path)
+
+                        def start(path: str) -> str:
+                            if path == str(process) and len(races) == 3 and fault == "identity" and not lookups:
+                                lookups.append("identity")
+                                raise OSError(errno.EIO, "identity unavailable", path)
+                            return real_start(path)
+
+                        def read(*args: Any, **kwargs: Any) -> Any:
+                            if args[3] == "10001" and not process_scans:
+                                process_scans.append(args[0])
+                            return real_read(*args, **kwargs)
+
+                        def name(path: str) -> str:
+                            if path == str(process) and len(races) == 3 and fault == "comm":
+                                name_checked.append(True)
+                                for problems in (process_scans[0].problems, process_scans[0].map_problems):
+                                    self.assertTrue(any("10001" in p and "3 attempts" in p for p in problems), problems)
+                            return str(real_name(path))
+
+                        scan, step = m.Scan(), m.Step("session-tmp", False)
+                        with mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                                mock.patch.object(m.MountSpaces, "key", new=key), \
+                                mock.patch.object(m, "live_dir", side_effect=live), \
+                                mock.patch.object(m, "start_time", side_effect=start), \
+                                mock.patch.object(m, "process_name", side_effect=name), \
+                                mock.patch.object(m, "read_whole", side_effect=read), \
+                                mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
+                                mock.patch.object(m, "box_uid", return_value=1000), \
+                                mock.patch.object(m, "MIN_PROCESSES", 0), mock.patch.object(m, "MIN_FDS", 0), \
+                                mock.patch.object(m, "scan_processes", return_value=scan), \
+                                mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(f.root)}):
+                            m.scan_host(scan, workers=workers)
+                            scan.finish()
+                            accepted = m.live_read(step, quiet=True) is not None
+                        self.assertEqual(len(races), 3)
+                        self.assertEqual(len(process_scans), 1)
+                        self.assertEqual(fd.resolve(), f.mapped)
+                        self.assertFalse(accepted, (scan.problems, scan.scoped))
+                        for problems in (scan.problems, scan.map_problems):
+                            self.assertTrue(any("10001" in p and "fixture" in p and "3 attempts" in p for p in problems),
+                                            problems)
+                        self.assertEqual(lookups, [], "a retry lookup occurred after the third race")
+                        self.assertEqual(bool(name_checked), fault == "comm")
+                    finally:
+                        _ = f.doCleanups()
+
+    def test_three_map_races_fail_globally_even_if_comm_lookup_errors(self) -> None:
+        m = self.m
+        for workers in (1, 4):
+            with self.subTest(workers=workers), \
+                    mock.patch.object(m, "process_name", side_effect=OSError(errno.EIO, "comm unavailable")):
+                scan, attempts, _, _, _ = self.transactional_map_case(workers, 3)
+                self.assertEqual(attempts, 3)
+                for problems in (scan.problems, scan.map_problems):
+                    self.assertTrue(any("10001" in p and "3 attempts" in p for p in problems), problems)
+
     def test_map_retry_failure_is_logged_even_after_another_scan_problem(self) -> None:
         m = self.m
         for workers in (1, 4):
@@ -10687,12 +10796,13 @@ class ParallelProcScan(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertEqual(relists, [])
 
-    def test_a_process_that_exits_after_the_last_map_retry_is_skipped(self) -> None:
+    def test_a_third_map_race_fails_closed_even_if_the_process_just_exited(self) -> None:
         for workers in (1, 4):
             scan, errors, relists = self.map_file_case(workers, "listed-then-exited", errno.ESRCH)
             self.assertEqual(len(errors), 3)
             self.assertEqual(relists, [])
-            self.assertEqual(scan.problems, [])
+            for problems in (scan.problems, scan.map_problems):
+                self.assertTrue(any("10001" in p and "3 attempts" in p for p in problems), problems)
 
     def test_a_map_that_reappears_at_the_same_range_is_read_again(self) -> None:
         st = os.stat(self.mapped)
