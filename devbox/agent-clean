@@ -76,9 +76,10 @@ handle to one already read; those holds never substitute for a fresh whole read.
 exited before the third race needs no further read. After three races the process is counted as read
 but remains unsettled: every inode from the snapshots and mapped links stays held, and the scan goes
 on. Observed network namespaces are still checked after a thread moves or exits. Unreadable maps,
-other root link errors, and errors deciding holds or scope still fail closed. A missing comm is
-reported as `comm=?` with its error without stopping the scan. A non-root dry run passes over an
-EPERM it cannot inspect. The journal and log report unsettled processes and successful retries.
+root link errors outside the Bazel device rule below, and errors deciding holds or scope still fail
+closed. A missing comm is reported as `comm=?` with its error without stopping the scan. A non-root
+dry run passes over an EPERM it cannot inspect. The journal and log report unsettled processes and
+successful retries.
 
 Only a handle that escaped every read and check of it, which takes a process timing its moves against
 the reads, is not held. A link whose name is longer than
@@ -90,13 +91,13 @@ what is outside its root. Of a process the kernel does not let this user inspect
 outside a container, or one of this user's that holds capabilities or is not dumpable) only the
 paths in its arguments are read, and the run names this user's such processes.
 Run as root, it reads every process whole, containers' too. A process every thread of which has
-exited, or is exiting (PF_EXITING), holds nothing and is skipped. The Bazel scan passes over an
-unreadable kernel-held path only when its mount ID in the thread's own mountinfo places it on a
-filesystem outside every Bazel root device. Any root scan that gets a permission error looking up
-a text path in the thread's root can walk the whole path from that root, following symlinks, and
-pass it over if the resolved object's mount is outside that step's roots. A bind of a root's
-filesystem, an overlay, or an unknown mount still fails closed. The run prints each passed-over
-path and records it in passed_over. Other errors on a live process make the scan incomplete:
+exited, or is exiting (PF_EXITING), needs no further read; its already observed holds remain. The
+Bazel scan passes over an unreadable kernel-held path only when its mount ID in the thread's own
+mountinfo places it on a filesystem outside every Bazel root device. Any root scan that gets a
+permission error looking up a text path in the thread's root can walk the whole path from that root,
+following symlinks, and pass it over if the resolved object's mount is outside that step's roots. A
+bind of a root's filesystem, an overlay, or an unknown mount still fails closed. The run prints each
+passed-over path and records it in passed_over. Other errors on a live process make the scan incomplete:
 a process in another mount namespace blocks only the directories at, under or above what its view's mounts
 reach (the host paths they show, a host mount of part of one, an overlay's lower, upper and work
 directories; a thread that cannot be read, what its own view reaches), each kept and logged with
@@ -2214,8 +2215,8 @@ def read_fds(scan: Scan, add: Callable[..., None], fd_dir: str, info_dir: str, s
 
 
 def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
-             mapping: tuple[int, int, str]) -> bool:
-    """Hold what LINK reaches, and require it to match the maps listing before completing."""
+             mapping: tuple[int, int, str], through: str) -> bool:
+    """Hold LINK's object and check its maps row; a Bazel read may pass a proven unrelated device."""
     if not CHECK_LINKS:
         add(path, "file", link)
         return True
@@ -2224,6 +2225,8 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
     except (FileNotFoundError, ProcessLookupError) as e:
         raise MapRace(f"{link} ({path}) vanished") from e
     except OSError as e:
+        if scan.bazel and scan.unrelated(through, link, None, path, e):
+            return False  # the linked object is on a filesystem outside every Bazel root
         if ROOT or not isinstance(e, PermissionError):
             scan.problems.append(f"cannot tell what {link} is: {e}")
             return False
@@ -2277,7 +2280,7 @@ def read_maps(scan: Scan, add: Callable[..., None], d: str, src: str) -> None:
         if mapping in anchored:
             continue
         problems = len(scan.problems)
-        if read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)), mapping):
+        if read_map(scan, add, mapping[2], os.path.join(d, "map_files", map_range(r)), mapping, src):
             if len(scan.problems) == problems:
                 anchored.add(mapping)
     if CHECK_LINKS and not scan.late() and listing() != seen:

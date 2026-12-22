@@ -11210,6 +11210,39 @@ class ParallelProcScan(unittest.TestCase):
                 results.append((scan.held, scan.inodes, scan.problems))
             self.assertEqual(results[0], results[1])
 
+    def test_bazel_map_pass_over_uses_the_live_threads_mount_view(self) -> None:
+        m = self.m
+        process = self.proc / "10001"
+        task = process / "task" / "10001"
+        link = process / "map_files" / "1000-2000"
+        _ = (task / "maps").write_text(mapped_line("00001000-00002000", self.mapped), encoding="utf-8")
+        real_stat = os.stat
+        for error in (errno.EACCES, errno.EIO):
+            for bazel, unrelated in ((True, True), (True, False), (False, True)):
+                with self.subTest(error=error, bazel=bazel, unrelated=unrelated):
+                    calls: list[tuple[str, str, str | None, str, int | None]] = []
+                    scan = m.Scan()
+                    scan.bazel = bazel
+
+                    def outside(through: str, found: str, info: str | None, path: str, why: OSError) -> bool:
+                        calls.append((through, found, info, path, why.errno))
+                        return unrelated
+
+                    def stat_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+                        if str(path) == str(link):
+                            raise OSError(error, "unreadable mapped link", str(path))
+                        return real_stat(path, *args, **kwargs)
+
+                    scan.unrelated = outside
+                    with mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                            mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True):
+                        m.read_maps(scan, lambda *_args: None, str(process), str(task))
+                    if bazel and unrelated:
+                        self.assertEqual(scan.problems, [])
+                    else:
+                        self.assertTrue(any("unreadable mapped link" in p for p in scan.problems), scan.problems)
+                    self.assertEqual(calls, [(str(task), str(link), None, str(self.mapped), error)] if bazel else [])
+
     def test_a_map_retry_does_not_relist_the_map_files_directory(self) -> None:
         for workers in (1, 4):
             scan, errors, relists = self.map_file_case(workers, "relist-error", errno.ESRCH)

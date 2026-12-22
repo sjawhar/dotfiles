@@ -147,8 +147,8 @@ line still counts successful retries
 `test_map_exhaustion_bookkeeping_errors_do_not_block_cleanup`,
 `test_third_map_race_reports_unsettled_before_any_retry_lookup`).
 
-Only map-race exhaustion gets this treatment. Unreadable maps, other root link errors, unreadable
-thread or fd tables, and errors while deciding holds or scope still fail closed
+Only map-race exhaustion gets this treatment. Unreadable maps, root link errors outside the Bazel
+device rule below, unreadable thread or fd tables, and errors while deciding holds or scope still fail closed
 (`test_unreadable_third_maps_read_remains_incomplete`,
 `test_map_retry_hold_failure_is_logged_even_after_another_scan_problem`).
 Mounts observed in any attempt remain held,
@@ -157,8 +157,8 @@ even if a process pins its old mount namespace and moves to another
 `test_a_map_retry_keeps_the_process_mounts_in_the_final_read`). A mapping whose name ends in
 `(deleted)` is held by inode (`test_a_deleted_map_name_is_held_by_its_inode`).
 
-A root read fails closed on other link errors, including EPERM, even if a later map link races; a
-non-root dry run passes over a permission error it cannot inspect
+A root read fails closed on other link errors, including EPERM, even if a later map link races,
+except for the Bazel device rule below; a non-root dry run passes over a permission error it cannot inspect
 (`test_a_map_file_permission_error_remains_fail_closed`,
 `test_a_map_race_does_not_discard_an_earlier_permission_error`,
 `test_a_users_dry_run_passes_over_a_link_it_may_not_stat`).
@@ -198,7 +198,9 @@ looking up an argument or environment path through the thread's root gets a perm
 any root scan can pass it over after walking the whole path from that root, following symlinks,
 and finding the resolved object's mount ID on a filesystem outside that step's roots. A bind
 mount of a root's filesystem, an overlay, an unknown device, or an unreadable table still makes
-the scan incomplete. Failures reading whole processes or file descriptor tables are not covered.
+the scan incomplete. Failures reading whole processes or file descriptor tables are not covered
+(`test_bazel_map_pass_over_uses_the_live_threads_mount_view`,
+`test_scratch_mktemp_passes_over_a_denied_view_lookup_on_another_device`).
 
 ## What it removes, biggest first
 
