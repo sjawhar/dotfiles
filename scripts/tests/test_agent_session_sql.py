@@ -451,6 +451,37 @@ def test_machine_without_dsn_keeps_file_storage(launch: Fixture) -> None:
     assert got.stdout.splitlines() == ["files", "none", "unset", "1"]
 
 
+def list_file_storage(home: Path, *ids: str, mode: int = 0o600) -> None:
+    listed = home / ".config/agent-session/file-storage-sessions"
+    listed.parent.mkdir(parents=True, exist_ok=True)
+    _ = listed.write_text("".join(f"{sid}\n" for sid in ids))
+    listed.chmod(mode)
+
+
+@pytest.mark.parametrize("args", [("--resume", SID), (f"--resume={SID}",), ("--session", SID.upper())])
+def test_listed_session_keeps_file_storage_inside_an_sql_session(
+    launch: Fixture, tmp_path: Path, args: tuple[str, ...],
+) -> None:
+    run, dsn, _, _, rows, _ = launch
+    list_file_storage(tmp_path / "home", "01b1f00d-0000-7000-8000-00000000a099", SID)
+    got = run(*args, OMP_SESSION_STORAGE="sql", OMP_SESSION_SQL_DSN_FILE=str(dsn), OMP_SESSION_SQL_CREATE_TABLE="0")
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines() == ["files", "none", "unset", "1"]
+    assert json.loads(rows.read_text()) == {}
+    assert "keeps file storage" in got.stderr
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o620])
+def test_unlisted_or_writable_list_keeps_the_sql_import(launch: Fixture, tmp_path: Path, mode: int) -> None:
+    run, dsn, transcript, child, rows, _ = launch
+    list_file_storage(tmp_path / "home", "01b1f00d-0000-7000-8000-00000000a099" if mode == 0o600 else SID, mode=mode)
+    got = run("--resume", SID)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
+    assert list(cast(dict[str, int], json.loads(rows.read_text()))) == [str(child), str(transcript)]
+    assert ("ignoring" in got.stderr) == (mode != 0o600)
+
+
 @pytest.mark.parametrize("selector", ["id", "prefix", "path"])
 def test_missing_row_imports_tree_before_resume(launch: Fixture, selector: str) -> None:
     run, dsn, transcript, child, rows, _ = launch
