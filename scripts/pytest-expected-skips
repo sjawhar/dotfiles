@@ -12,7 +12,9 @@ It prints each file's count of tests that ran, then a count line, then each fail
 - a test that skipped and that the list does not name;
 - a listed test that ran;
 - a list entry that names no test that skipped (a test renamed or gone, or one that now runs);
-- a test file under TEST_DIR that ran no test: it collected none, or skipped every one;
+- a test file under TEST_DIR that ran no test: it collected none, or skipped every one. A file the list names as a
+  whole is the one exception: its entry says that no test in it runs here (and fails, as an entry that names no test
+  that skipped, if the file collected none);
 - no report, or no test file: what ran cannot be told, which is no pass.
 
 An expected failure (xfail) ran: junit records it as a skip of type pytest.xfail, and it counts as a test that ran.
@@ -75,7 +77,8 @@ def check(report: Path, test_dir: Path, listed: dict[str, str]) -> tuple[list[st
         if entry(node) is not None:
             errors.append(f"FAIL: {node} ran, and the skip list names it ({entry(node)})")
     lines = [f"{ran[file]:5d} ran  {file}" for file in files]
-    errors += [f"FAIL: {file} ran no test: it collected none, or skipped every one" for file in files if not ran[file]]
+    errors += [f"FAIL: {file} ran no test: it collected none, or skipped every one" for file in files
+               if not ran[file] and file not in listed]
     errors += [f"FAIL: the skip list names {e}, which did not skip" for e in listed
                if not any(entry(node) == e for node in skipped)]
     lines.append(f"{len(cases)} collected, {sum(ran.values())} ran, {len(skipped)} skipped, in {len(files)} files")
