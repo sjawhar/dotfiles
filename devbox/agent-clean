@@ -3,8 +3,8 @@
 agent-clean.timer runs its docker-volumes, session-tmp, scratch-mktemp and stale-tmp steps as root
 every 6 hours.
 
-    agent-clean [--apply] STEP...     STEP: go-caches bazel buck2 worktrees session-tmp
-                                      scratch-mktemp stale-tmp docker docker-volumes, or all
+    agent-clean [--apply] [--bazel-workers=N] [--bazel-batch=N] STEP...
+    STEP: go-caches bazel buck2 worktrees session-tmp scratch-mktemp stale-tmp docker docker-volumes, or all
 
 Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
 the rest. A run prints `df -h` of /mnt/nvme and /mnt/scratch before and after it, and one line,
@@ -172,6 +172,9 @@ each by its old path and by its staged one (the kernel names a working directory
 by where it is now), the step's last check, and its one walk in the run, on its own filesystem after
 that read, for an object a read holds by its inode (what the batch's earlier reads held counts too);
 then rm, or it is moved back.
+With --bazel-workers=N, the Bazel apply can remove up to N already-judged directories at
+once (1–16, default 1). Use --bazel-batch=N (1–200) to override the staging batch size for
+that step. Discovery, staging and the final guards still run one at a time.
 A read after the walk is checked against the inodes the walk kept, with no new walk. A walk that
 passes AGENT_CLEAN_WALK_SECONDS (600) leaves its directory staged, its walk where it stopped, and
 the step decides the rest; at the step's end that walk goes on from there (it holds no fd while it
@@ -351,6 +354,7 @@ import pwd
 import re
 import resource
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -362,6 +366,7 @@ import traceback
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Iterator
+from functools import partial
 from typing import Any, NamedTuple
 
 ROOT = os.geteuid() == 0
@@ -429,6 +434,10 @@ RECHECK_SET = "AGENT_CLEAN_RECHECK_SECONDS" in os.environ
 # One removing run at a time: each --apply run takes an flock on this file, in a directory only root
 # writes, and a second one exits 0.
 LOCK = os.environ.get("AGENT_CLEAN_LOCK", "/run/agent-clean/run.lock")
+BAZEL_WORKERS = 1
+BAZEL_WORKERS_MAX = 16
+BAZEL_BATCH_MAX = 200
+BAZEL_WORKER_BUDGET = 75
 # A walk reads millions of dentries and inodes, which stay in the slab, so it waits while the box's
 # memory is under pressure: every PRESSURE_EVERY entries it reads `full avg10` from PRESSURE_FILE, and
 # while that is over PRESSURE_FULL, or cannot be read, it sleeps PRESSURE_SLEEP seconds and reads
@@ -784,12 +793,13 @@ def outside(path: str, root: str) -> str | None:
 
 
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
-        stdin: str | None = None) -> subprocess.CompletedProcess[str] | str:
+        stdin: str | None = None, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str] | str:
     """ARGS' result, with STDIN as its input, or why it could not start or timed out."""
     try:
         # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
         return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
                               check=False, stdin=None if stdin is not None else subprocess.DEVNULL,
+                              pass_fds=pass_fds,
                               preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
     except subprocess.TimeoutExpired:
         return f"timed out after {timeout:g} s"
@@ -3377,7 +3387,7 @@ def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.Compl
 # --- removal -----------------------------------------------------------------------------------
 
 
-def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> str | None:
+def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lock_fd: int | None = None) -> str | None:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
     filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
     write access back first (Bazel makes parts read-only). Neither command starts once the run's time
@@ -3396,13 +3406,16 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "") -> st
     DOING.now(f"removing {name or path}")
     if spent():
         return "the run's time budget is spent"
+    # A worker can be killed while its rm is still in uninterruptible I/O.
+    # Keep the lock open in that subprocess as well as in the worker itself.
+    run_removal = run if lock_fd is None else partial(run, pass_fds=(lock_fd,))
     if writable:
-        chmod = run(["chmod", "-R", "u+w", "--", path], timeout=min(3600.0, max(1.0, BUDGET.left())))
+        chmod = run_removal(["chmod", "-R", "u+w", "--", path], timeout=min(3600.0, max(1.0, BUDGET.left())))
         if isinstance(chmod, str):
             say(f"chmod {path}: {chmod}")
         if spent():
             return "the run's time budget is spent"
-    r = run(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())))
+    r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())))
     try:
         _ = os.lstat(path)
         said = r if isinstance(r, str) else r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "rm left the path"
@@ -4095,12 +4108,88 @@ class Staged(NamedTuple):
     walk: TreeWalk
     inodes: dict[tuple[int, int], str]
 
+def remove_guarded_bazel(ends: str, staged: str, name: str, writable: str, lock_fd: str) -> int:
+    """Child of the guarded parent only; not a mode of the public CLI."""
+    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGUSR1})
+    BUDGET.ends = float(ends)
+    if remove(staged, True, writable == "1", name=name, lock_fd=int(lock_fd)) is None:
+        return 0
+    return BAZEL_WORKER_BUDGET if BUDGET.reached else 1
+
+
+class BazelRemovals:
+    """Run only the removal of already-judged, disjoint quarantine paths in parallel."""
+
+    def __init__(self, limit: int, lock_fd: int) -> None:
+        self.limit = limit
+        self.lock_fd = lock_fd
+        self.active: dict[int, tuple[subprocess.Popen[bytes], Staged]] = {}
+
+    def start(self, staged: str, item: Staged) -> None:
+        # SIGTERM becomes SIGUSR1 on the main thread. Register the child before an
+        # interrupt can unwind the batch, so we can always reap it before rollback.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+        try:
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-c",
+                 "import runpy, sys; sys.exit(runpy.run_path(sys.argv[1])['remove_guarded_bazel'](*sys.argv[2:]))",
+                 os.path.abspath(__file__),
+                 repr(BUDGET.ends), staged, item.path, "1" if item.writable else "0", str(self.lock_fd)],
+                stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(self.lock_fd,))
+            try:
+                fd = os.pidfd_open(child.pid)
+            except BaseException:
+                self.kill(child)
+                _ = child.wait()
+                raise
+            self.active[fd] = (child, item)
+        finally:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    @staticmethod
+    def kill(child: subprocess.Popen[bytes]) -> None:
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def finish(self, step: Step, fd: int, *, aborted: bool = False) -> None:
+        child, item = self.active[fd]
+        status = child.wait()
+        del self.active[fd]
+        os.close(fd)
+        if status == 0:
+            step.removed += 1
+            step.removed_staged.append(item.walk)
+        elif status == BAZEL_WORKER_BUDGET:
+            _ = BUDGET.spent()  # update the parent record, not the outcome of another worker
+        elif not aborted or status != -signal.SIGKILL:
+            step.fail(f"cannot remove {item.path}: removal worker exited {status}")
+
+    def reap(self, step: Step) -> None:
+        DOING.now(f"bazel: waiting for {len(self.active)} guarded removals")
+        poller = select.poll()
+        for fd in self.active:
+            poller.register(fd, select.POLLIN)
+        for fd, _ in poller.poll():
+            self.finish(step, fd)
+
+    def abort(self, step: Step) -> None:
+        for child, _ in self.active.values():
+            self.kill(child)
+        for fd in list(self.active):
+            self.finish(step, fd, aborted=True)
+
+
 
 class Step:
     def __init__(self, name: str, apply: bool) -> None:
         self.name = name
         self.apply = apply
         self.quarantine_batch = SCRATCH_QUARANTINE_BATCH if name == "scratch-mktemp" else QUARANTINE_BATCH
+        self.bazel_removals: BazelRemovals | None = None
+        self.bazel_progress = False
         self.ok = True
         self.removed = 0
         self.bytes = 0
@@ -4290,11 +4379,16 @@ class Step:
         if not self.pending:
             self.batch_inodes, self.merged = {}, None
             return
+        size, removed, started = len(self.pending), self.removed, time.monotonic()
         try:
             self.decide(self.pending, cap)
         finally:
             self.batch_inodes, self.merged = {}, None
         self.forget_records()
+        if self.bazel_progress:
+            kind = "staged" if cap else "resumed"
+            say(f"bazel: batch complete: {size} {kind}, {self.removed - removed} removed "
+                f"in {time.monotonic() - started:.1f} s")
 
     def finish_slow(self) -> None:
         """Walk on, from where it stopped, and decide each directory left staged when its walk passed
@@ -4398,7 +4492,12 @@ class Step:
         finishes (restore_leftovers)."""
         try:
             self.judge(pending, cap)
+            workers = self.bazel_removals
+            while workers is not None and workers.active:
+                workers.reap(self)
         except BaseException as e:
+            if self.bazel_removals is not None:
+                self.bazel_removals.abort(self)
             self.fail_exception(e)
             self.put_back(pending, ("unknown", "the run stopped before it was decided"))
             raise
@@ -4426,6 +4525,9 @@ class Step:
         fresh = self.read()
         late = time.monotonic() - fresh.taken if fresh is not None else 0.0  # its age as it was handed over
         while undecided:
+            workers = self.bazel_removals
+            if workers is not None and len(workers.active) >= workers.limit:
+                workers.reap(self)  # wait before the final freshness and pressure checks
             item = undecided[0]
             why: Keep | None = None
             for attempt in range(READS):
@@ -4501,6 +4603,9 @@ class Step:
                 continue
             _ = undecided.pop(0)
             item.walk.close()
+            if workers is not None:
+                workers.start(gone, item)
+                continue
             if cause := remove(gone, True, item.writable, name=item.path):
                 if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
                     self.fail(cause)
@@ -5700,11 +5805,27 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["--read-proc"] and (len(argv) == 2 or (len(argv) == 3 and argv[2] in ("bazel", *ROOT_SETTINGS))):
         return read_proc_child(float(argv[1]), argv[2] if len(argv) == 3 else "")
     apply = "--apply" in argv
-    names = [a for a in argv if a != "--apply"]
+    names: list[str] = []
+    bazel_workers = BAZEL_WORKERS
+    bazel_batch: int | None = None
+    for arg in argv:
+        flag, separator, value = arg.partition("=")
+        if separator and flag in ("--bazel-workers", "--bazel-batch"):
+            limit = BAZEL_WORKERS_MAX if flag == "--bazel-workers" else BAZEL_BATCH_MAX
+            if len(value) > 3 or not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= limit:
+                print(f"agent-clean: {flag} must be 1–{limit}", file=sys.stderr)
+                return 2
+            if flag == "--bazel-workers":
+                bazel_workers = int(value)
+            else:
+                bazel_batch = int(value)
+        elif arg != "--apply":
+            names.append(arg)
     if names == ["all"]:
         names = list(STEPS)
     if not names or any(n not in STEPS for n in names):
-        print(f"usage: agent-clean [--apply] STEP...   (STEP: {' '.join(STEPS)}, or all)", file=sys.stderr)
+        print("usage: agent-clean [--apply] [--bazel-workers=N] [--bazel-batch=N] STEP..."
+              f"   (STEP: {', '.join(STEPS)}, or all)", file=sys.stderr)
         return 2
     if apply and not ROOT:
         # Only root reads every process whole: as this user a process the kernel keeps from it (one
@@ -5712,7 +5833,8 @@ def main(argv: list[str]) -> int:
         print("agent-clean: --apply removes, and needs every process read whole: run as root (sudo)", file=sys.stderr)
         return 2
     try:
-        if apply and run_lock() is None:  # a dry run removes nothing, so it takes no lock
+        lock_fd = run_lock() if apply else None
+        if apply and lock_fd is None:  # a dry run removes nothing, so it takes no lock
             return 0
     except OSError as e:
         print(f"agent-clean: cannot take the run's lock {LOCK}: {e}", file=sys.stderr)
@@ -5727,7 +5849,8 @@ def main(argv: list[str]) -> int:
         steps: list[Step] = []
         put_back = take_sigterm()
         try:
-            return run_steps(names, apply, steps, leftovers_ok, started, before)
+            return run_steps(names, apply, steps, leftovers_ok, started, before, bazel_workers=bazel_workers,
+                             bazel_batch=bazel_batch, lock_fd=lock_fd)
         finally:
             put_back()
     finally:
@@ -5735,7 +5858,8 @@ def main(argv: list[str]) -> int:
 
 
 def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bool, started: float,
-              before: dict[str, tuple[int, int]]) -> int:
+              before: dict[str, tuple[int, int]], *, bazel_workers: int = 1, bazel_batch: int | None = None,
+              lock_fd: int | None = None) -> int:
     """main's steps, one at a time, into STEPS; then the run's record. The exit code."""
     for n, name in enumerate(names):  # one step at a time
         if BUDGET.spent():  # the budget is spent: no later step runs, and none fails for it
@@ -5743,6 +5867,12 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             break
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
+        if name == "bazel" and apply:
+            step.bazel_progress = bazel_batch is not None or bazel_workers > 1
+            if bazel_batch is not None:
+                step.quarantine_batch = bazel_batch
+            if bazel_workers > 1 and lock_fd is not None:
+                step.bazel_removals = BazelRemovals(bazel_workers, lock_fd)
         steps.append(step)
         # A step that raises, or a SIGTERM (systemd's time limit, or whatever else sent it: the line names
         # the sender, take_sigterm), still gets its log line and its notice, and the run exits 1, so a

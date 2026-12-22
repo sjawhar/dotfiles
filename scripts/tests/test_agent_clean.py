@@ -1185,6 +1185,81 @@ class AgentClean(BoundedTestCase):
         self.assertIn(f"keep {running}: its server, pid {os.getpid()}, runs", r.stdout)
         self.assertIn(f"keep {garbled}: its server.pid.txt holds no pid", r.stdout)
 
+    def test_bazel_overlaps_only_the_configured_number_of_guarded_removals(self) -> None:
+        idle = [self.bazel_base(f"idle-{i}", None) for i in range(5)]
+        running = self.bazel_base("running", str(os.getpid()))
+        held = self.bazel_base("held", None)
+        proc = self.fake_proc(os.getpid(), files=(held / "execroot" / "ro" / "f",))
+        rm = self.root / "bin" / "rm"
+        events = self.root / "unlink-events"
+        _ = rm.write_text(f"""#!/usr/bin/python3
+import os, pathlib, sys, time
+events = pathlib.Path({str(events)!r})
+def log(message):
+    with events.open("a") as f:
+        f.write(message + "\\n")
+log("start")
+end = time.monotonic() + 3
+while events.read_text().splitlines().count("start") < 2:
+    if time.monotonic() >= end:
+        sys.exit("the second guarded removal did not start")
+    time.sleep(0.01)
+time.sleep(0.15)
+log("end")
+os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
+""", encoding="utf-8")
+        rm.chmod(0o755)
+        r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2", proc=proc)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        active = peak = 0
+        for event in events.read_text(encoding="utf-8").splitlines():
+            active += 1 if event == "start" else -1
+            peak = max(peak, active)
+        self.assertEqual((active, peak), (0, 2))
+        self.assertTrue(all(not p.exists() for p in idle), r.stdout)
+        self.assertTrue(held.is_dir(), r.stdout)
+        self.assertTrue(running.is_dir(), r.stdout)
+
+    def test_interrupted_bazel_workers_stop_and_undecided_bases_go_back(self) -> None:
+        bases = [self.bazel_base(f"idle-{i}", None) for i in range(3)]
+        rm = self.root / "bin" / "rm"
+        workers = self.root / "unlink-pids"
+        _ = rm.write_text(f"""#!/usr/bin/python3
+import fcntl, os, pathlib, signal, sys, time
+worker = os.getppid()
+cleaner = int(pathlib.Path(f"/proc/{{worker}}/stat").read_text().rsplit(")", 1)[1].split()[1])
+with open({str(workers)!r}, "a+") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.seek(0)
+    other = f.read()
+    f.write(f"{{os.getpid()}}\\n")
+    f.flush()
+    if other:
+        os.kill(cleaner, signal.SIGTERM)
+time.sleep(15)
+pathlib.Path({str(workers.with_suffix(".finished"))!r}).touch()
+sys.exit("the interrupted cleaner did not stop its removals")
+""", encoding="utf-8")
+        rm.chmod(0o755)
+        r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("stopped by Terminated", r.stdout)
+        pids = workers.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(pids), 2)
+        self.assertFalse(workers.with_suffix(".finished").exists(), r.stdout)
+        leftovers = subprocess.check_output(
+            ["sudo", "-n", "/usr/bin/find", str(self.root / ".staging"), "-mindepth", "1", "-maxdepth", "1", "-printf", "%f\n"],
+            text=True, timeout=CAPABILITY_TIMEOUT).splitlines()
+        self.assertEqual(len(leftovers), 2)
+        self.assertTrue(all(".removing-" in name for name in leftovers), leftovers)
+        self.assertTrue(bases[2].is_dir(), r.stdout)
+
+    def test_the_public_cli_cannot_bypass_the_bazel_removal_guards(self) -> None:
+        base = self.bazel_base("held", str(os.getpid()))
+        r = self.as_root("--remove-staged-bazel", "inf", str(base), str(base), "0", "0")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertTrue(base.is_dir(), r.stdout)
+
     def bazel_with_unstatable_path(self, mount: str, kind: str = "fd", *,
                                    step: str = "bazel") -> tuple[Path, str, subprocess.CompletedProcess[str]]:
         """Run a cleanup step as root and inject EACCES at one path lookup."""
@@ -7383,6 +7458,18 @@ class InProcess(unittest.TestCase):
         self.assertIn("not complete (process 4242 could not be read whole", said)
         self.assertTrue((x / "sub" / "f").exists(), said)
 
+    def test_a_failed_bazel_worker_is_not_hidden_by_the_parents_expired_budget(self) -> None:
+        step = self.m.Step("bazel", True)
+        workers = self.m.BazelRemovals(2, -1)
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"]) as child:
+            fd = os.pidfd_open(child.pid)
+            _ = child.wait()
+            workers.active[fd] = (child, mock.Mock(path="failed-output-base"))
+            with mock.patch.object(self.m.BUDGET, "ends", time.monotonic() - 1), contextlib.redirect_stdout(io.StringIO()):
+                workers.finish(step, fd)
+        self.assertFalse(step.ok)
+        self.assertIn("failed-output-base", step.error)
+
     def test_a_leftover_goes_back_even_when_its_root_has_gone(self) -> None:
         # Sol's fixture at 18f2df39: root/candidate was staged, then the emptied root went, and the
         # next run, finding staging directories only through the roots there now, reported all well
@@ -7940,6 +8027,35 @@ class InProcess(unittest.TestCase):
             self.m.step_bazel(step)
         self.assertTrue((base / "server" / "server.pid.txt").exists())
         self.assertEqual((step.removed, step.kept["running"]), (0, 1))
+
+    def test_a_larger_bazel_batch_shares_a_census_and_restores_its_held_base(self) -> None:
+        root = self.root / "bazel"
+        bases = [root / f"base-{n:02d}" for n in range(23)]
+        for base in bases:
+            (base / "execroot").mkdir(parents=True)
+            (base / "execroot" / "file").touch()
+        kept = bases[-1]
+        st = (kept / "execroot" / "file").stat()
+        staged_counts: list[int] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            staged_counts.append(len(self.staged()))
+            scan = self.m.Scan()
+            if staged_counts[-1]:
+                scan.inodes[(st.st_dev, st.st_ino)] = "held through a file descriptor after staging"
+            scan.finish()
+            return scan
+
+        code, said = self.run_main(
+            ["--apply", "bazel", "--bazel-batch=23"],
+            mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}),
+            mock.patch.object(self.m, "live_read", side_effect=read),
+        )
+        self.assertEqual(code, 0, said)
+        self.assertEqual(staged_counts, [0, 23], said)
+        self.assertIn("bazel: batch complete: 23 staged, 22 removed", said)
+        self.assertTrue((kept / "execroot" / "file").exists(), said)
+        self.assertTrue(all(not base.exists() for base in bases[:-1]), said)
 
     def test_a_staging_directory_changed_after_its_check_is_not_used(self) -> None:
         # Review of 76c5d6b5: the staging directory was checked by path (staging_for), then used. Its

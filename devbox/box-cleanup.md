@@ -215,6 +215,13 @@ A `--disk_cache` directory a repository's `.bazelrc` names, or an output base it
 `--output_user_root` or `--output_base`, is outside the roots above: point `AGENT_CLEAN_BAZEL_ROOTS`
 at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header names the settings).
 
+Use `--bazel-workers=N` with `--apply bazel` to set how many separate Bazel directories can be
+removed at the same time (1–16, default 1). Use `--bazel-batch=N` to set how many are staged before
+each batch's first process scan (1–200; the default is the shared batch setting). The cleaner
+still rechecks each directory before removal. When using the options, it reports how many
+directories it staged or resumed and removed in each batch. All workers share the run's lock and deadline. Neither
+option changes the dry run or other steps.
+
 ## Every 6 hours, as root (`agent-clean.timer`)
 
 `agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp scratch-mktemp
