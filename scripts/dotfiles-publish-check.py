@@ -51,20 +51,14 @@ def older_versions(main: str, path: str) -> Iterator[tuple[str, str]]:
                 yield parent, old_blob.decode()
 
 
-def historical_matches(main: str, path: str, proposed: str, distance_from_main: int) -> Iterator[tuple[str, bool]]:
-    versions = list(older_versions(main, path))
-    for rev, blob in versions:
-        if blob == proposed:
-            yield rev, True
-    for rev, blob in versions:
-        if blob == proposed:
-            continue
+def historical_matches(main: str, path: str, proposed: str, distance_from_main: int) -> Iterator[tuple[str, int]]:
+    for rev, blob in older_versions(main, path):
         counts = line_counts(blob, proposed)
         # A small change to an old copy is still stale. Require strong evidence: less than
         # half the line edits needed from main. A one-line replacement is not a stale copy
         # just because an older version did not yet contain that line.
-        if counts is not None and 2 * sum(counts) < distance_from_main:
-            yield rev, False
+        if counts is not None and 2 * (distance := sum(counts)) < distance_from_main:
+            yield rev, distance
 
 
 def removed_line_sources(main: str, path: str, old: str, new: str) -> set[str]:
@@ -94,15 +88,20 @@ def stale_paths(main: str, proposed: str) -> Iterator[tuple[str, str, bool, list
         counts = line_counts(old, new)
         if counts is None or not counts[1]:
             continue
-        sources: set[str] | None = None
-        for earlier, exact in historical_matches(main, path, new, sum(counts)):
-            if sources is None:
-                sources = removed_line_sources(main, path, old, new)
-            later = git("rev-list", "--first-parent", f"{earlier}..{main}").decode().splitlines()
-            dropped = [rev for rev in reversed(later) if rev in sources]
-            if dropped:
-                yield path, earlier, exact, dropped
-                break
+        closest = cutoff = ""
+        best_distance = sum(counts)
+        for earlier, distance in historical_matches(main, path, new, best_distance):
+            # The oldest match's range includes every commit newer than any match.
+            cutoff = earlier
+            if distance < best_distance:
+                closest, best_distance = earlier, distance
+        if not cutoff:
+            continue
+        sources = removed_line_sources(main, path, old, new)
+        later = git("rev-list", "--first-parent", f"{cutoff}..{main}").decode().splitlines()
+        dropped = [rev for rev in reversed(later) if rev in sources]
+        if dropped:
+            yield path, closest, best_distance == 0, dropped
 
 
 def check(proposed_rev: str, main_rev: str, overrides: list[str]) -> int:
@@ -133,6 +132,8 @@ def check(proposed_rev: str, main_rev: str, overrides: list[str]) -> int:
     if not missing:
         return 0
     print("dotfiles-publish: Refusing to publish. Rebase the edit onto current main, then republish.", file=sys.stderr)
+    missing_ids = ", ".join(rev[:12] for rev in sorted(missing))
+    print(f"dotfiles-publish: Missing --revert commits: {missing_ids}.", file=sys.stderr)
     print("dotfiles-publish: For a deliberate revert, pass --revert <commit> for each commit whose lines it drops.", file=sys.stderr)
     return 1
 

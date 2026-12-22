@@ -473,6 +473,25 @@ class Publish(DotfilesCheckout):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_squash_merged(main, "shared.txt", "base\n")
 
+    def test_deliberate_revert_names_lines_dropped_across_multiple_matches(self) -> None:
+        original = self.origin_main()
+        first = self.main_adds_lines("shared.txt", "base\nA\n")
+        main = self.main_adds_lines("shared.txt", "base\nA\nB1\nB2\nB3\nB4\nB5\nB6\n")
+        change = self.my_commit("shared.txt", "base\nnew local line\n")
+
+        incomplete = self.publish(change, "--revert", main)
+        self.assert_publish_refused(incomplete, main)
+        self.assertIn(f"Missing --revert commits: {first[:12]}.", incomplete.stderr)
+
+        refused = self.publish(change)
+        self.assert_publish_refused(refused, main)
+        for text in ("shared.txt", original[:12], first[:12], main[:12]):
+            self.assertIn(text, refused.stderr)
+
+        accepted = self.publish(change, "--revert", main, "--revert", first)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assert_squash_merged(main, "shared.txt", "base\nnew local line\n")
+
     def test_stale_copy_with_unrelated_edits_is_refused(self) -> None:
         original = self.origin_main()
         first = self.main_adds_lines("shared.txt", "base\nB1\nB2\nB3\n")
