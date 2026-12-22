@@ -73,16 +73,16 @@ def envoy_cli_env(directory: Path, url: str) -> dict[str, str]:
 class Listener:
     """An Envoy listener on 127.0.0.1 that records each POST's path and JSON body (posts) and its
     Authorization and DPoP headers (auth, proofs), and answers CODES[path], 200 by default. It
-    records each GET's path (gets) and answers the Nth GET with SESSIONS(N), the session list:
-    no session by default."""
+    records each GET's path (gets) and answers the Nth GET with SESSIONS(N): a list is the session
+    list (200), a string an error answer (503, the string its body); no session by default."""
 
     def __init__(
         self,
         codes: dict[str, int] | None = None,
-        sessions: Callable[[int], list[dict[str, object]]] | None = None,
+        sessions: Callable[[int], list[dict[str, object]] | str] | None = None,
     ) -> None:
         self.codes: dict[str, int] = codes or {}
-        self.sessions: Callable[[int], list[dict[str, object]]] = sessions or (lambda _: [])
+        self.sessions: Callable[[int], list[dict[str, object]] | str] = sessions or (lambda _: [])
         self.posts: list[tuple[str, dict[str, str]]] = []
         self.gets: list[str] = []
         self.auth: list[str] = []
@@ -92,9 +92,13 @@ class Listener:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 (the http.server name)
                 listener.gets.append(self.path)
-                body = json.dumps(listener.sessions(len(listener.gets))).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                answer = listener.sessions(len(listener.gets))
+                if isinstance(answer, str):
+                    code, kind, body = 503, "text/plain", answer.encode()
+                else:
+                    code, kind, body = 200, "application/json", json.dumps(answer).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", kind)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 _ = self.wfile.write(body)

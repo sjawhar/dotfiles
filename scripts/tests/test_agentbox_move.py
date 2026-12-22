@@ -1875,9 +1875,14 @@ class AgentboxMove(unittest.TestCase):
             f'{ENVOY_RECORD}; exit 0',
         )
         write_stub(self.stubs, "sleep", "exit 0")
-        wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=100\nMOVE_WAKE_TOTAL=100\nmove_wake {sid}"
+        wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=200\nMOVE_WAKE_TOTAL=200\nmove_wake {sid}"
         env = {"STUB_PS_PLAN": str(plan), "STUB_PS_COUNT": str(count)}
         said = "Envoy's session list could not be read, so this waker cannot see the session register: "
+        # A 503 whose body quotes scripts/envoy's line for a credential that could not be minted,
+        # as `envoy ps` reports it with curl's own error after the body.
+        quoted = ("error: Envoy at http://x failed GET /v1/sessions: envoy: the credential for GET "
+                  "http://x/v1/sessions could not be minted: dispatch envoy-credential exited 1, with its "
+                  "reason on stderr; nothing was sent\\ncurl: (22) The requested URL returned error: 503")
         cases: list[tuple[str, list[str], list[str], dict[str, str]]] = [
             ("failed, failed again, then failed for another reason", [
                 "the listener did not answer: reason A",
@@ -1888,12 +1893,13 @@ class AgentboxMove(unittest.TestCase):
                 "envoy ps --json exited 1: the listener did not answer: reason B its second line",
             ], {}),
             ("read at once", [], [], {}),
-            # A listener's own answer that names minting is not scripts/envoy's line for a
-            # credential that could not be minted: the waker logs it and polls on.
-            ("a listener answer that names minting", [
-                'error: Envoy at http://x failed GET /v1/sessions: {"error":"token could not be minted"}',
-            ], [
-                'envoy ps --json exited 1: error: Envoy at http://x failed GET /v1/sessions: {"error":"token could not be minted"}',
+            # A listener's error answer that quotes the line is not that line: curl's own error
+            # comes with it, here after it (before it with the real curl, in
+            # test_a_listener_answer_that_quotes_the_unminted_line_does_not_end_the_wake). Five
+            # in a row, as many as the refusals that stop the waker: it logs the answer once and
+            # polls on.
+            ("a listener answer that quotes the unminted line, five times", [quoted] * 5, [
+                "envoy ps --json exited 1: " + quoted.replace("\\n", " "),
             ], {}),
             ("failed, with no temporary file", ["the listener did not answer: reason A"], [
                 "envoy ps --json exited 1: no temporary file could be made to keep its stderr",
@@ -1962,14 +1968,24 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("did not register on Envoy within 300s", result.stdout)
         self.assertEqual((self.root / "STUB_ENVOY").read_text(encoding="utf-8"), "")
 
-    def real_envoy(self, sid: str, unregistered: int, plan: str, then: str) -> tuple[Listener, dict[str, str]]:
+    def real_envoy(
+        self, sid: str, unregistered: int, plan: str, then: str, quoted: int = 0,
+    ) -> tuple[Listener, dict[str, str]]:
         """scripts/envoy itself as the `envoy` move_wake runs, in a box, against a listener that
-        lists `sid` from read `unregistered` + 1 on. Its credential command (envoy_cli_stub) logs
-        each trade, exits as `plan` says for the first trades (0 mints, 1 could not mint) and as
-        `then` says after them. sleep only records its seconds. Only the credential command, the
-        listener and sleep stand in."""
+        answers its first `quoted` reads with a 503 whose body is scripts/envoy's own line for a
+        credential that could not be minted, and lists `sid` from read `unregistered` + 1 on. Its
+        credential command (envoy_cli_stub) logs each trade, exits as `plan` says for the first
+        trades (0 mints, 1 could not mint) and as `then` says after them. sleep only records its
+        seconds. Only the credential command, the listener and sleep stand in."""
         registered: list[dict[str, object]] = [{"session_id": sid, "updated_at": 99999999999999}]
-        listener = Listener(sessions=lambda read: registered if read > unregistered else [])
+
+        def answer(read: int) -> list[dict[str, object]] | str:
+            if read <= quoted:
+                return (f"envoy: the credential for GET {listener.url}/v1/sessions could not be minted: "
+                        "dispatch envoy-credential exited 1, with its reason on stderr; nothing was sent")
+            return registered if read > unregistered else []
+
+        listener = Listener(sessions=answer)
         self.addCleanup(listener.close)
         write_stub(self.stubs, "envoy", f'exec "{ENVOY_CLI}" "$@"')
         write_stub(self.stubs, "sleep", 'printf "%s\\n" "$1" >>"$STUB_SLEEPS"; exit 0')
@@ -1986,9 +2002,10 @@ class AgentboxMove(unittest.TestCase):
 
     def wake_through_real_envoy(
         self, sid: str, unregistered: int, plan: str, then: str, notice: str = "agentbox: the restart is done",
+        quoted: int = 0,
     ) -> tuple[subprocess.CompletedProcess[str], Listener, list[str], list[int]]:
         """move_wake through real_envoy: its result, the listener, the trades and the sleeps."""
-        listener, env = self.real_envoy(sid, unregistered, plan, then)
+        listener, env = self.real_envoy(sid, unregistered, plan, then, quoted)
         result = self.run_bash(f"move_wake_landed() {{ return 0; }}\nmove_wake {sid} '{notice}'", env)
         trades = (self.root / "trades").read_text(encoding="utf-8").splitlines()
         sleeps = [int(s) for s in (self.root / "sleeps").read_text(encoding="utf-8").split()]
@@ -2037,17 +2054,43 @@ class AgentboxMove(unittest.TestCase):
         """A credential that could not be minted once is not refused for good: the Dispatch CLI
         fails fast, so a broker's 429 or 503, a dropped connection, or no answer exits 1 at once,
         as a refusal does, and a relaunch is when the box's new omp and its waker trade together.
-        Up to four such trades in a row, the waker polls on and wakes the session."""
+        Up to four such trades in a row, the waker polls on and wakes the session. A read whose
+        credential minted starts the count again, so five notices that could not be minted, each
+        after a read that minted, are not five in a row."""
         sid = "01a19700-0000-7000-8000-000000020009"
-        for name, plan, refused in (("could not mint once", "1", 1), ("could not mint four times", "1 1 1 1", 4)):
+        get, post = f"GET {sid}", f"POST {sid}"
+        # Each case: the credential plan, the trades the waker makes, the reads that reach the
+        # listener, and the sleeps.
+        cases = (
+            ("could not mint once", "1", [get] * 2 + [post], 1, 1),
+            ("could not mint four times", "1 1 1 1", [get] * 5 + [post], 1, 4),
+            ("the notice could not mint five times, each after a read that minted", "0 1 " * 5, [get, post] * 6, 6, 5),
+        )
+        for name, plan, methods, reads, slept in cases:
             with self.subTest(name):
                 result, listener, trades, sleeps = self.wake_through_real_envoy(sid, 0, plan, "0")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("wake notice sent", result.stdout)
-                self.assertEqual(trades, [f"GET {sid}"] * (refused + 1) + [f"POST {sid}"])
-                self.assertEqual(len(sleeps), refused)
+                self.assertEqual(trades, methods)
+                self.assertEqual(len(sleeps), slept)
                 self.assertEqual((listener.gets, [path for path, _ in listener.posts]),
-                                 (["/v1/sessions"], ["/v1/messages/send"]))
+                                 (["/v1/sessions"] * reads, ["/v1/messages/send"]))
+
+    def test_a_listener_answer_that_quotes_the_unminted_line_does_not_end_the_wake(self) -> None:
+        """Only scripts/envoy's own line for a credential that could not be minted counts, and
+        only where scripts/envoy puts it (MOVE_WAKE_UNMINTED): a listener's error answer that
+        quotes the line comes with curl's own error, which the real curl writes before the body.
+        Five such answers in a row, as many as the refusals that stop the waker, are five failed
+        reads whose credential minted: the waker polls on and wakes the session."""
+        sid = "01a19700-0000-7000-8000-000000020010"
+        result, listener, trades, sleeps = self.wake_through_real_envoy(sid, 0, "", "0", quoted=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("wake notice sent", result.stdout)
+        self.assertNotIn("Stopped polling", result.stdout)
+        self.assertEqual(trades, [f"GET {sid}"] * 6 + [f"POST {sid}"])
+        self.assertEqual(len(sleeps), 5)
+        self.assertEqual((listener.gets, [path for path, _ in listener.posts]),
+                         (["/v1/sessions"] * 6, ["/v1/messages/send"]))
 
     def test_a_minted_credential_still_wakes_the_session_once_it_registers(self) -> None:
         """The control for the tests above, through the same real scripts/envoy: with each trade

@@ -6674,6 +6674,12 @@ MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
 # 0, 5, 15, 35 and 75 s), past the one minute the clients wait at most after a broker's 503; a box
 # whose trade is refused for good makes five trades, where it made 230 in 7200 s.
 MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
+# A request whose credential could not be minted, as `envoy ps` and `envoy send` report it:
+# scripts/envoy's listener_curl writes its line for each exit of the credential command but 0 and 3
+# and sends nothing, and the command writes it straight after its own "error: Envoy at <url> failed
+# <method> <path>: ", as its last line. A listener's error answer that quotes the line is another
+# failure, and never stands there: curl's own error comes with the answer, before it or after it.
+MOVE_WAKE_UNMINTED='(^|[[:space:]])error: Envoy at [^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: [^[:space:]]+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
 # move_wake_landed SID: true when the session really is running HERE - an omp of its own on this
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying
 # it left this machine.
@@ -6744,6 +6750,9 @@ move_wake() {
     while (( waited < MOVE_WAKE_TOTAL )); do
         why=""
         if box_registered "$sid" "$since"; then
+            # The read's credential minted, so the count starts again; the notice's own trade
+            # comes next.
+            refused=0
             if why="$(envoy_send_text --source envoy "$sid" "$notice" 2>&1 >/dev/null)"; then
                 echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
                 return 0
@@ -6753,14 +6762,11 @@ move_wake() {
         else
             why="$BOX_REGISTERED_ERROR"
         fi
-        # A credential that could not be minted, for the read or for the notice: scripts/envoy's
-        # listener_curl writes this line for each exit of its credential command but 0 and 3, and
-        # sends nothing. After MOVE_WAKE_REFUSALS in a row, in either phase, the waker stops: each
-        # further poll would be one more trade the broker refuses. The line is matched whole: a
-        # listener's own answer that names minting is another failure. Where box_registered could
-        # keep no stderr (no temporary file), a refusal cannot be told from another failure; the
-        # backoff bounds it.
-        if [[ "$why" == *"envoy: the credential for "*" could not be minted: "*"envoy-credential exited "*"nothing was sent"* ]]; then
+        # A credential that could not be minted (MOVE_WAKE_UNMINTED), for the read or for the
+        # notice. After MOVE_WAKE_REFUSALS in a row, in either phase, the waker stops: each further
+        # poll would be one more trade the broker refuses. Where box_registered could keep no stderr
+        # (no temporary file), a refusal cannot be told from another failure; the backoff bounds it.
+        if [[ "$why" =~ $MOVE_WAKE_UNMINTED ]]; then
             refused=$((refused + 1))
         else
             refused=0
