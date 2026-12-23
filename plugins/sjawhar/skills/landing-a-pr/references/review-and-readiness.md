@@ -31,7 +31,7 @@ gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<node
   2. Files and delta, one sentence per change. Cite only line ranges you read; otherwise name the diff.
   3. Each open finding's ID, status and evidence; for threads, the node ID and original commit ID.
   4. The probes or mutants each reviewer reruns at the new head.
-  5. What to post: one comment, verdict first, in the verdict-line format `pr-gate` parses (read its source for the pattern). Do not write a verdict line in the request itself: the parser can read it as an approval.
+  5. What to post: one comment, verdict first.
 - Set a re-review's depth from what the round changed, not from how long it took: by default a delta review of the change and every open finding ("Review gates tied to a head"); real re-proof, not a textual re-cite, for a change to what the code reads or reaches at run time (a config, a credential, a schema, a service); a review of the change at the highest effort for a rewritten head whose diff changed.
 - For silent failure modes, several readings of one guard cannot show coverage outside its reach. Use complementary reviewers, and have the tester plant the defect where the guard does not look (`guard-probes.md`).
 
@@ -47,10 +47,10 @@ gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<node
 
 - Bind a verdict to a commit ID, never a branch. If posting failed, the reviewer says so and posts it before you cite it. In a repo another person maintains, verdicts go on the tracking issue, and the PR links them in one line.
 - The reviewer is a different agent, not a different account: dispatch your own fresh subagent to review the head, then post its verdict yourself as the COMMENT below. Do not send your PR to another session for review, and do not review or place reviews for other sessions' PRs: a session that reviews for others becomes the queue every author waits on.
-- GitHub rejects APPROVE and REQUEST_CHANGES from a shared App identity on its own PR. Post a COMMENT review or issue comment with the verdict first, in the verdict-line format `pr-gate` parses. When the base branch requires an approving review, explain the COMMENT state in that comment: a COMMENT never changes `reviewDecision`, so that rule still needs an approval from another identity (`repo-merge-rules.md`).
+- GitHub rejects APPROVE and REQUEST_CHANGES from a shared App identity on its own PR. Post a COMMENT review or issue comment with the verdict first. When the base branch requires an approving review, explain the COMMENT state in that comment: a COMMENT never changes `reviewDecision`, so that rule still needs an approval from another identity (`repo-merge-rules.md`).
 - A REST reply can create an empty COMMENTED review; check its reply link before you call it malformed.
-- A malformed verdict can hold a real defect: act on it, but do not cite it, and ask the reviewer to fix the form, with a link to the original. A valid approval in the wrong format needs one new comment in the format `pr-gate` parses, then a gate rerun. `pr-gate` reads the sha from the verdict line, not the first hex string.
-- A rejection stands until a positive verdict supersedes it, as `pr-gate`'s source decides. No verdict closes an open finding without its disposition.
+- A malformed verdict can hold a real defect: act on it, but do not cite it, and ask the reviewer to fix the form, with a link to the original.
+- A rejection stands until a positive verdict supersedes it. No verdict closes an open finding without its disposition.
 
 ## Public text
 

@@ -38,7 +38,7 @@ Invoke `ce-babysit-pr` with posture `target`, and give it "The babysitter's brie
 
 ## 3. One fix round
 
-Fix conflicts, then findings, then CI, and push the round as `opening-a-pr`'s step 10 says. While the previous head's checks run, push only to fix a red. While a reviewer that must approve this head (a review `pr-gate` tracks) judges it, push nothing; stage on an unpushed child or a scratch copy (`references/history-and-pushes.md`).
+Fix conflicts, then findings, then CI, and push the round as `opening-a-pr`'s step 10 says. While the previous head's checks run, push only to fix a red. While a required reviewer judges this head, push nothing; stage on an unpushed child or a scratch copy (`references/history-and-pushes.md`).
 
 Review findings:
 
@@ -57,10 +57,9 @@ CI:
 ## 5. Report readiness
 
 1. Reread the live PR, checks, reviews, mergeability and deploy claims.
-2. Run `pr-gate` on the PR (its header gives the arguments) and read its reasons, not only its exit code. Run it also before a review gate tied to a head, and after a base move that may conflict. Decide readiness from its output and cite that output in the report: a script or checklist of your own drifts from what the gate checks.
-3. Not ready while any item is unread, a finding is unresolved, an expected review has not posted and branch rules would let auto-merge go without it, or a required scenario has neither passed nor been waived by the person who owns the work. Report the blocker, the command that shows it and a link to its record; keep watching, and finish each item that does not wait on that blocker.
-4. Write the report as `references/readiness-report.md` says.
-5. Once ready, enable auto-merge (or merge a migration by hand). Then change the head only for a failed check or review.
+2. Not ready while any item is unread, a finding is unresolved, an expected review has not posted and branch rules would let auto-merge go without it, or a required scenario has neither passed nor been waived by the person who owns the work. Report the blocker, the command that shows it and a link to its record; keep watching, and finish each item that does not wait on that blocker.
+3. Write the report as `references/readiness-report.md` says.
+4. Once ready, enable auto-merge (or merge a migration by hand). Then change the head only for a failed check or review.
 
 ## 6. After the merge
 
