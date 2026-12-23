@@ -66,6 +66,29 @@ def refuse(text):
     sys.exit(1)
 
 
+def fetch_catalog(name, source):
+    catalog = state["catalogs"][key(source)]
+    location = config / "plugins" / "marketplaces" / name
+    if "packages" in catalog:
+        entries = []
+        for plugin, skills in catalog["packages"].items():
+            package = location / "plugins" / plugin
+            (package / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+            (package / ".claude-plugin/plugin.json").write_text(json.dumps({
+                "name": plugin, "version": catalog["plugins"][plugin],
+            }))
+            for skill in skills:
+                folder = package / "skills" / skill
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "SKILL.md").write_text("synthetic skill\n")
+            entries.append({"name": plugin, "source": "./plugins/" + plugin, "version": catalog["plugins"][plugin]})
+        (location / ".claude-plugin").mkdir(exist_ok=True)
+        (location / ".claude-plugin/marketplace.json").write_text(json.dumps({"name": name, "plugins": entries}))
+    known[name] = {"source": source, "installLocation": str(location), "lastUpdated": now}
+    state.setdefault("fetched", {})[name] = key(source)
+    save()
+
+
 if " ".join(args) in state.get("fail", []):
     refuse("simulated failure: " + " ".join(args))
 if args[:3] == ["plugin", "marketplace", "add"]:
@@ -77,9 +100,7 @@ if args[:3] == ["plugin", "marketplace", "add"]:
     if name in known and known[name]["source"] == source:
         print(f"Marketplace '{name}' already on disk")
         sys.exit(0)
-    known[name] = {"source": source, "installLocation": "/x/" + name, "lastUpdated": now}
-    state.setdefault("fetched", {})[name] = key(source)
-    save()
+    fetch_catalog(name, source)
     # Claude Code writes the marketplace it adds into the user settings, the whole file in its own
     # key order and indentation; FAKE_CLAUDE_SETTINGS_EDIT stands for a change of what it holds.
     rewritten = json.loads((config / "settings.json").read_text())
@@ -90,16 +111,29 @@ elif args[:3] == ["plugin", "marketplace", "update"]:
     name = args[3]
     if name not in known or (name in declared and declared[name] != known[name]["source"]):
         refuse(f"Marketplace '{name}' not found")
-    known[name]["lastUpdated"] = now
-    state.setdefault("fetched", {})[name] = key(known[name]["source"])
-    save()
+    fetch_catalog(name, known[name]["source"])
+elif args[:2] == ["plugin", "list"] and args[2:] == ["--json"]:
+    print(json.dumps([{"id": plugin, **record, "enabled": settings.get("enabledPlugins", {}).get(plugin, False)
+                       and plugin not in state.get("inactive", [])}
+                      for plugin, entries in installed["plugins"].items() for record in entries]))
 elif args[:2] == ["plugin", "update"]:
     plugin, _, market = args[2].rpartition("@")
     fetched = state.get("fetched", {}).get(market)
     if fetched is None:
         refuse(f'Plugin "{plugin}" not found')
     catalog = state["catalogs"][fetched]
-    installed["plugins"][args[2]] = [{"scope": "user", "version": catalog["plugins"][plugin], "gitCommitSha": catalog["sha"]}]
+    record = {"scope": "user", "version": catalog["plugins"][plugin], "gitCommitSha": catalog["sha"]}
+    if "packages" in catalog:
+        import shutil
+        package = Path(known[market]["installLocation"]) / "plugins" / plugin
+        target = config / "plugins" / "cache" / market / plugin / record["version"]
+        shutil.copytree(package, target, dirs_exist_ok=True)
+        record["installPath"] = str(target)
+    other_scopes = [r for r in installed["plugins"].get(args[2], []) if r["scope"] != "user"]
+    if args[3:] == ["--scope", "user"] or not other_scopes:
+        installed["plugins"][args[2]] = [record, *other_scopes]
+    else:
+        installed["plugins"][args[2]] = [*other_scopes[1:], {**record, "scope": other_scopes[0]["scope"]}]
     save()
 else:
     refuse("fake claude: unexpected call " + " ".join(args))
@@ -411,6 +445,131 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("no claude on PATH; Claude Code plugins not updated", r.stdout)
         self.assertEqual(self.calls(), [])
+
+
+@final
+class ClaudeLegacyMigration(FakeClaudeMachine):
+    def prepare(self, *legacy: str, publish_shims: bool = True, producer_enabled: bool | None = None) -> None:
+        team = {"source": "github", "repo": "theorem-labs/verification-skills"}
+        producer = {"source": "github", "repo": "theorem-labs/agent-infra"}
+        self.register({"theorem-skills": (team, LONG_AGO),
+                       **({"agent-infra": (producer, FRESH)} if producer_enabled is not None else {})})
+        self.declare({"theorem-skills": {"source": team}})
+        settings = self.checkout / ".claude/settings.json"
+        data = cast(dict[str, object], json.loads(settings.read_bytes()))
+        _ = settings.write_text(json.dumps({
+            **data, "enabledPlugins": {**{name+"@theorem-skills": True for name in legacy},
+                                       "tasks@theorem-skills": True, "agent-infra@agent-infra": producer_enabled is True},
+            "permissions": {"deny": ["Read(./private.txt)"]},
+        }))
+        rows: dict[str, list[dict[str, str]]] = {
+            "tasks@theorem-skills": [{"scope": "user", "version": "1.0.0", "gitCommitSha": "a"*40}],
+        }
+        for name, skill in (("engineering", "example-one"), ("dev-infra", "example-two")):
+            if name in legacy:
+                rows[name+"@theorem-skills"] = [self.seed_cache(name, skill)]
+        if producer_enabled is not None:
+            rows["agent-infra@agent-infra"] = [self.seed_cache("agent-infra", "example-one", "example-two")]
+        _ = (self.plugins_dir / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": rows}))
+        self.set_state(catalogs={
+            team["repo"]: {"name": "theorem-skills", "sha": "c"*40,
+                           "plugins": {"engineering": "2.0.0", "dev-infra": "2.0.0", "tasks": "1.0.0"},
+                           "packages": {"engineering": [] if publish_shims else ["example-one"],
+                                        "dev-infra": [] if publish_shims else ["example-two"], "tasks": ["keep"]}},
+        })
+
+    def seed_cache(self, plugin: str, *skills: str) -> dict[str, str]:
+        root = self.plugins_dir / "synthetic-cache" / plugin
+        (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        _ = (root / ".claude-plugin/plugin.json").write_text(json.dumps({"name": plugin, "version": "1.0.0"}))
+        for skill in skills:
+            folder = root / "skills" / skill
+            folder.mkdir(parents=True, exist_ok=True)
+            _ = (folder / "SKILL.md").write_text("synthetic archived skill\n")
+        return {"scope": "user", "version": "1.0.0", "gitCommitSha": "a"*40, "installPath": str(root)}
+
+    def test_updates_legacy_in_user_scope_when_replacement_is_already_active(self) -> None:
+        self.prepare("engineering", "dev-infra", producer_enabled=True)
+        registry = self.plugins_dir / "installed_plugins.json"
+        records = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(registry.read_bytes()))
+        override = {"scope": "project", "version": "7.0.0", "projectPath": "/synthetic/project"}
+        records["plugins"]["engineering@theorem-skills"].append(override)
+        _ = registry.write_text(json.dumps(records))
+        settings = self.checkout / ".claude/settings.json"
+        before = settings.read_bytes()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.calls()
+        self.assertFalse([call for call in calls if "agent-infra" in call], calls)
+        verified = calls.index("plugin list --json")
+        for name in ("engineering", "dev-infra"):
+            self.assertLess(verified, calls.index(f"plugin update {name}@theorem-skills --scope user"))
+            self.assertEqual(self.installed()[name+"@theorem-skills"]["version"], "2.0.0")
+        self.assertEqual(self.installed()["agent-infra@agent-infra"], records["plugins"]["agent-infra@agent-infra"][0])
+        updated = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(registry.read_bytes()))
+        self.assertEqual(updated["plugins"]["engineering@theorem-skills"][1], override)
+        self.assertEqual(settings.read_bytes(), before)
+
+    def test_refuses_manifest_only_update_without_an_active_replacement(self) -> None:
+        for case, producer in (("missing", None), ("disabled", False), ("inactive", True), ("missing skill", True)):
+            with self.subTest(case=case):
+                self.prepare("dev-infra", producer_enabled=producer)
+                if case == "inactive":
+                    state = cast(dict[str, object], json.loads(self.state.read_bytes()))
+                    state["inactive"] = ["agent-infra@agent-infra"]
+                    _ = self.state.write_text(json.dumps(state))
+                if case == "missing skill":
+                    (self.plugins_dir / "synthetic-cache/agent-infra/skills/example-two/SKILL.md").unlink()
+                before = self.installed()["dev-infra@theorem-skills"]
+                skill = Path(before["installPath"]) / "skills/example-two/SKILL.md"
+                payload = skill.read_bytes()
+                settings = self.checkout / ".claude/settings.json"
+                prior_settings = settings.read_bytes()
+                r = self.update()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("agent-infra@agent-infra", r.stdout)
+                self.assertIn("legacy theorem-skills installs were not changed", r.stdout)
+                self.assertEqual(self.installed()["dev-infra@theorem-skills"], before)
+                self.assertEqual(skill.read_bytes(), payload)
+                self.assertEqual(settings.read_bytes(), prior_settings)
+                self.assertFalse([call for call in self.calls() if "agent-infra" in call or "dev-infra@" in call],
+                                 self.calls())
+                self.log.unlink()
+
+    def test_refusal_survives_a_fresh_catalog_and_recovers_after_manual_enable(self) -> None:
+        self.prepare("dev-infra", producer_enabled=False)
+        first = self.update()
+        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        self.log.unlink()
+        retry = self.update()
+        self.assertEqual(retry.returncode, 1, retry.stdout + retry.stderr)
+        self.assertEqual(self.calls(), [])
+        settings = self.checkout / ".claude/settings.json"
+        data = cast(dict[str, dict[str, object]], json.loads(settings.read_bytes()))
+        data["enabledPlugins"]["agent-infra@agent-infra"] = True
+        _ = settings.write_text(json.dumps(data))
+        recovered = self.update()
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertEqual(self.calls(), ["plugin list --json", "plugin update dev-infra@theorem-skills --scope user"])
+        self.assertEqual(self.installed()["dev-infra@theorem-skills"]["version"], "2.0.0")
+
+    def test_a_machine_with_a_legacy_install_reports_missing_claude(self) -> None:
+        self.prepare("engineering")
+        (self.root / "bin" / "claude").unlink()
+        before = self.installed()
+        r = self.update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no claude on PATH", r.stdout)
+        self.assertEqual(self.installed(), before)
+
+    def test_does_not_migrate_without_a_legacy_install_or_before_release(self) -> None:
+        for legacy, publish in (((), True), (("engineering",), False)):
+            with self.subTest(legacy=legacy, publish=publish):
+                self.prepare(*legacy, publish_shims=publish)
+                r = self.update()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertFalse([call for call in self.calls() if "agent-infra" in call], self.calls())
+                self.log.unlink()
 
 
 @final
