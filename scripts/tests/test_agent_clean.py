@@ -7628,7 +7628,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertIn("not complete (process 4242 could not be read whole", said)
         self.assertTrue((x / "sub" / "f").exists(), said)
 
-    def run_bazel_with_worker_start(self, base: Path, start: Callable[[Path], None], age: float) -> tuple[int, str]:
+    def run_bazel_with_worker_start(self, base: Path, start: Callable[[Path], None], *, expire: bool = False) -> tuple[int, str]:
         real_popen = subprocess.Popen
         dispatched = False
 
@@ -7640,23 +7640,30 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         def popen(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
             nonlocal dispatched
             if argv[1:3] == ["-I", "-c"] and "remove_guarded_bazel" in argv[3]:
-                [staged] = self.staged()
+                [staged] = [p for p in self.staged() if self.m.quarantined_from(str(p)) == str(base)]
                 dispatched = True
                 start(staged)
+                if expire:
+                    # Expire the worker's deadline after the parent has decided, without a short
+                    # guard or a sleep that also makes the parent's own check fail on a loaded host.
+                    self.assertGreater(float(argv[6]), time.monotonic())
+                    argv = [*argv[:6], repr(time.monotonic() - 1), *argv[7:]]
             return real_popen(argv, *args, **kwargs)
 
         code, said = self.run_main(["--apply", "bazel", "--bazel-workers=2"],
-                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}),
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent),
+                                                                "AGENT_CLEAN_STAGING": str(self.staging)}),
                                    mock.patch.object(self.m, "live_read", side_effect=fresh_scan),
                                    mock.patch.object(self.m.subprocess, "Popen", side_effect=popen),
-                                   LOCK=str(self.root / f"{base.name}.lock"), RECHECK_SECONDS=age, RECHECK_SET=True)
+                                   LOCK=str(self.root / f"{base.name}.lock"), RECHECK_SECONDS=60, RECHECK_SET=True)
         self.assertTrue(dispatched, said)
         return code, said
 
     def test_bazel_worker_rechecks_its_guard_age_and_server_after_launch(self) -> None:
-        for name, age in (("expired", 0.25), ("live-server", 60.0)):
+        for name in ("expired", "live-server"):
             with self.subTest(name=name), contextlib.ExitStack() as handles:
-                base = self.root / "bazel" / name
+                _ = handles.enter_context(mock.patch.object(self, "staging", self.root / f"staging-{name}"))
+                base = self.root / name / name
                 (base / "server").mkdir(parents=True)
                 payload = base / "server" / "payload"
                 _ = payload.write_bytes(b"held")
@@ -7665,10 +7672,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                     _ = handles.enter_context((staged / "server" / "payload").open("rb"))
                     if name == "live-server":
                         _ = (staged / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
-                    else:
-                        time.sleep(0.35)
 
-                _, said = self.run_bazel_with_worker_start(base, after_guard, age)
+                _, said = self.run_bazel_with_worker_start(base, after_guard, expire=name == "expired")
                 self.assertTrue(payload.is_file(), said)
                 self.assertEqual(self.staged(), [], said)
                 self.assertIn("guard expired" if name == "expired" else "its server, pid", said)
@@ -7683,7 +7688,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         def fail(_: Path) -> None:
             raise OSError(errno.EAGAIN, "could not spawn test worker")
 
-        code, said = self.run_bazel_with_worker_start(base, fail, 60)
+        code, said = self.run_bazel_with_worker_start(base, fail)
         self.assertEqual(code, 1, said)
         self.assertIn("could not spawn test worker", said)
         self.assertTrue(payload.is_file(), said)
