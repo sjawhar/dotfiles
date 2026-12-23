@@ -7753,6 +7753,94 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         os.rename(item.q, marked)
         return marked
 
+    def staged_bazel_duplicate(self, *, legacy: bool = False, dangling: bool = False) -> tuple[Path, Path]:
+        base = self.root / "bazel" / "out"
+        base.parent.mkdir()
+        if legacy:
+            staged = self.quarantined(base)
+            staged.mkdir()
+        else:
+            base.mkdir()
+            step = self.m.Step("bazel", True)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(step.take(str(base), str(base.parent)), out.getvalue())
+            [item] = step.pending
+            staged = Path(item.q)
+        (staged / "execroot").mkdir()
+        _ = (staged / "execroot" / "old").write_bytes(b"x" * 8192)
+        if dangling:
+            base.symlink_to("missing")
+        else:
+            base.mkdir()
+            (base / "new").touch()
+        return base, staged
+
+    def test_bazel_recovery_removes_only_the_unheld_staged_duplicate_and_logs_its_size(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        size = sum(p.lstat().st_blocks * 512 for p in (staged, *staged.rglob("*")))
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertFalse(staged.exists(), out.getvalue())
+        self.assertTrue((base / "new").is_file(), out.getvalue())
+        self.assertIn("removed staged duplicate", out.getvalue())
+        self.assertIn(f"{size} allocated bytes", out.getvalue())
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_with_a_live_hold(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        with (staged / "execroot" / "old").open("rb") as f:
+            opened = os.fstat(f.fileno())
+            self.guard.inodes[(opened.st_dev, opened.st_ino)] = "a live open file"
+            said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertTrue((base / "new").is_file(), said)
+        self.assertIn("a process holds", said)
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_without_provenance(self) -> None:
+        base, staged = self.staged_bazel_duplicate(legacy=True)
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertTrue((base / "new").is_file(), said)
+        self.assertIn("FAILED to rename", said)
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_when_only_a_dangling_link_exists(self) -> None:
+        base, staged = self.staged_bazel_duplicate(dangling=True)
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertTrue(base.is_symlink(), said)
+        self.assertIn("FAILED to rename", said)
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_with_its_own_running_server(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        (staged / "server").mkdir()
+        _ = (staged / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertIn(f"its server, pid {os.getpid()}, runs", said)
+
+    def test_bazel_recovery_rechecks_the_live_original_before_removing_a_staged_duplicate(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        real_run = self.m.run
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            result = real_run(args, **kwargs)
+            if args[0] == "chmod":
+                shutil.rmtree(base)
+            return result
+
+        roots = {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}
+        said = self.recover(roots, mock.patch.object(self.m, "run", side_effect=run))
+        self.assertFalse(base.exists(), said)
+        remaining, = self.staged()
+        self.assertTrue((remaining / "execroot" / "old").is_file(), said)
+        said = self.recover(roots)
+        self.assertFalse(base.exists(), said)
+        self.assertTrue(remaining.is_dir(), said)
+        base.mkdir()
+        said = self.recover(roots)
+        self.assertFalse(remaining.exists(), said)
+        self.assertTrue(base.is_dir(), said)
+
     def test_bazel_recovery_server_checks_follow_staging_step_not_current_roots(self) -> None:
         sessions, bazel = self.root / "sessions", self.root / "bazel"
         for root in (sessions, bazel):
